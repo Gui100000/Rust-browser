@@ -1,0 +1,22 @@
+[package]
+name = "browser-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Unified Headless + GUI entrypoint structured as an embeddable library for Desktop, Android, and iOS host shells."
+
+[features]
+default = ["desktop-profiles"]
+desktop-profiles = ["browser-migrator/desktop-profiles"]
+
+[dependencies]
+agent-mcp.workspace = true
+browser-core.workspace = true
+browser-migrator.workspace = true
+browser-ui.workspace = true
+file-normalizer.workspace = true
+media-describer.workspace = true
+serde.workspace = true
+web-engine.workspace = true

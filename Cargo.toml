@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/browser-core",
+    "crates/web-engine",
+    "crates/file-normalizer",
+    "crates/agent-mcp",
+    "crates/browser-migrator",
+    "crates/media-describer",
+    "crates/browser-ui",
+    "crates/browser-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["EnigMatematica"]
+repository = "https://github.com/Gui100000/Rust-browser"
+
+[workspace.dependencies]
+# Lightweight, 100% Pure Rust foundational dependencies (Phase 1)
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+thiserror = { version = "2.0", default-features = false, features = ["std"] }
+
+# Internal workspace crates
+browser-core = { path = "crates/browser-core" }
+web-engine = { path = "crates/web-engine" }
+file-normalizer = { path = "crates/file-normalizer" }
+agent-mcp = { path = "crates/agent-mcp" }
+browser-migrator = { path = "crates/browser-migrator", default-features = false }
+media-describer = { path = "crates/media-describer" }
+browser-ui = { path = "crates/browser-ui" }

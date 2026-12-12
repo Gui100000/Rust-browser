@@ -1,0 +1,60 @@
+# cargo-deny configuration for Gui100000/Rust-browser (Pure Rust AI Hybrid Browser)
+# Enforces 100% Pure-Rust dependency hygiene and permissive licensing.
+# Verify locally with: cargo deny check licenses bans
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = []
+
+[licenses]
+# Strictly allow permissive licenses. Any license not listed here (including
+# GPL, AGPL, LGPL, and other copyleft licenses) is automatically rejected.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unlicense",
+]
+confidence-threshold = 0.8
+
+# Isolated MPL-2.0 exceptions strictly scoped to future adblock/audio components.
+# Do NOT add MPL-2.0 to the global `allow` list.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "adblock" },
+    { allow = ["MPL-2.0"], crate = "symphonia" },
+    { allow = ["MPL-2.0"], crate = "symphonia-core" },
+    { allow = ["MPL-2.0"], crate = "symphonia-metadata" },
+    { allow = ["MPL-2.0"], crate = "symphonia-utils-xiph" },
+]
+
+[bans]
+# Encourage clean dependency trees and pure-Rust `default-features = false` hygiene.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Deny known C/C++ FFI traps and non-Pure-Rust bindings.
+deny = [
+    { crate = "openssl-sys", reason = "Use Pure-Rust rustls with default-features = false instead of OpenSSL C FFI." },
+    { crate = "native-tls", reason = "Use Pure-Rust rustls instead of platform native-tls/OpenSSL bindings." },
+    { crate = "zstd-sys", reason = "Avoid C zstd FFI bindings; use Pure-Rust compression crates." },
+    { crate = "deno_core", reason = "Pulls in C++ V8 runtime; use Pure-Rust boa_engine instead." },
+    { crate = "v8", reason = "C++ V8 runtime violates 100% Pure-Rust requirement; use boa_engine." },
+    { crate = "tesseract-sys", reason = "C++ Tesseract FFI violates Pure-Rust requirement; use ocrs." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

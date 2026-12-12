@@ -1,0 +1,206 @@
+//! Unified library entrypoint for `Gui100000/Rust-browser`.
+//!
+//! Exposes [`BrowserApp`] as a clean library boundary so desktop binaries (`src/main.rs`)
+//! and mobile host shells (Android/iOS) can embed the same Headless + GUI hybrid runtime.
+
+use agent_mcp::SharedStateOrchestrator;
+use browser_core::{
+    BrowserConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode,
+    InMemoryTabManager, TabId, TabManager, ViewportSize,
+};
+use browser_migrator::{JsonPortableMigrator, PortableMigrationBundle, PortableMigrator};
+use browser_ui::{HeadlessUiShell, LayoutMode, SafeAreaInsets, UiShell};
+use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer};
+use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
+use serde::{Deserialize, Serialize};
+use web_engine::MockWebEngine;
+
+/// Host embedding target for [`BrowserApp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppHostTarget {
+    Desktop,
+    Android,
+    Ios,
+}
+
+/// Summary snapshot of the running [`BrowserApp`] instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStatusSummary {
+    pub host_target: AppHostTarget,
+    pub execution_mode: ExecutionMode,
+    pub layout_mode: LayoutMode,
+    pub active_tab_count: usize,
+    pub desktop_profiles_enabled: bool,
+    pub handoff_badge: String,
+}
+
+/// Unified hybrid browser application supporting Headless <-> GUI hot-swap and cross-device embedding.
+pub struct BrowserApp {
+    host_target: AppHostTarget,
+    config: BrowserConfig,
+    tabs: InMemoryTabManager,
+    orchestrator: SharedStateOrchestrator<MockWebEngine>,
+    ui: HeadlessUiShell,
+    taint_firewall: DefaultTaintFirewall,
+    normalizer: PlainTextNormalizer,
+    migrator: JsonPortableMigrator,
+    media_describer: MetadataFallbackDescriber,
+}
+
+impl BrowserApp {
+    /// Instantiates a new [`BrowserApp`] for the specified host target, config, and initial viewport.
+    #[must_use]
+    pub fn new(host_target: AppHostTarget, config: BrowserConfig, viewport: ViewportSize) -> Self {
+        let initial_control_mode = match config.execution_mode {
+            ExecutionMode::Headless => ControlMode::HeadlessGrounding,
+            ExecutionMode::Gui => ControlMode::HumanGui,
+        };
+        let mut tabs = InMemoryTabManager::new("default-session");
+        tabs.create_tab(config.default_homepage.clone());
+
+        let orchestrator = SharedStateOrchestrator::new(MockWebEngine::new(), initial_control_mode);
+        let ui = HeadlessUiShell::new(viewport, orchestrator.handoff().state());
+        let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
+
+        Self {
+            host_target,
+            config,
+            tabs,
+            orchestrator,
+            ui,
+            taint_firewall,
+            normalizer: PlainTextNormalizer,
+            migrator: JsonPortableMigrator,
+            media_describer: MetadataFallbackDescriber,
+        }
+    }
+
+    /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs or session state.
+    pub fn hot_swap_mode(&mut self, next_mode: ExecutionMode) {
+        self.config.execution_mode = next_mode;
+        self.ui.sync_handoff(self.orchestrator.handoff().state());
+    }
+
+    /// Updates viewport dimensions and safe-area insets (e.g., window resize or mobile orientation change).
+    pub fn handle_viewport_resize(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
+        self.ui.update_viewport(viewport, safe_area);
+    }
+
+    /// Opens a new tab in the shared session manager.
+    pub fn open_tab(&mut self, url: impl Into<String>) -> TabId {
+        self.tabs.create_tab(url)
+    }
+
+    /// Closes a tab by ID.
+    pub fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
+        self.tabs.close_tab(id)
+    }
+
+    /// Normalizes a text/Markdown document through the workspace `file-normalizer` boundary.
+    pub fn normalize_document(
+        &self,
+        input: &NormalizationInput,
+    ) -> Result<NormalizedBundle, file_normalizer::NormalizerError> {
+        self.normalizer.normalize(input)
+    }
+
+    /// Exports a portable migration bundle safe for all targets (Desktop, Android, iOS).
+    pub fn export_portable_bundle(
+        &self,
+        bundle: &PortableMigrationBundle,
+    ) -> Result<String, browser_migrator::MigrationError> {
+        self.migrator.export_bundle(bundle)
+    }
+
+    /// Exposes the taint firewall for policy evaluation.
+    #[must_use]
+    pub const fn taint_firewall(&self) -> &DefaultTaintFirewall {
+        &self.taint_firewall
+    }
+
+    /// Exposes the async [`MediaDescriber`] boundary.
+    #[must_use]
+    pub fn media_describer(&self) -> &dyn MediaDescriber {
+        &self.media_describer
+    }
+
+    /// Returns a diagnostic future for a media asset using the configured [`MediaDescriber`].
+    pub fn describe_media<'a>(
+        &'a self,
+        metadata: &'a MediaMetadata,
+    ) -> media_describer::BoxFuture<'a, Result<media_describer::MediaDescription, media_describer::MediaError>> {
+        self.media_describer.describe(metadata)
+    }
+
+    /// Returns a structured status summary of the active browser instance.
+    #[must_use]
+    pub fn status_summary(&self) -> AppStatusSummary {
+        AppStatusSummary {
+            host_target: self.host_target,
+            execution_mode: self.config.execution_mode,
+            layout_mode: self.ui.layout().mode,
+            active_tab_count: self.tabs.list_tabs().len(),
+            desktop_profiles_enabled: browser_migrator::DESKTOP_PROFILES_ENABLED,
+            handoff_badge: self.ui.handoff_switch().status_badge.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browser_core::{ActionSensitivity, TaintDecision, TaintFirewall, TrustLevel};
+
+    #[test]
+    fn workspace_integration_hot_swap_and_cross_device_embedding() {
+        let cfg = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            cfg,
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let initial = app.status_summary();
+        assert_eq!(initial.execution_mode, ExecutionMode::Headless);
+        assert_eq!(initial.layout_mode, LayoutMode::DesktopMultiPane);
+        assert_eq!(initial.active_tab_count, 1);
+
+        // Hot-swap Headless -> GUI without dropping tab state
+        app.open_tab("https://rust-lang.org");
+        app.hot_swap_mode(ExecutionMode::Gui);
+        assert_eq!(app.status_summary().execution_mode, ExecutionMode::Gui);
+        assert_eq!(app.status_summary().active_tab_count, 2);
+
+        // Mobile viewport adaptation
+        app.handle_viewport_resize(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        assert_eq!(
+            app.status_summary().layout_mode,
+            LayoutMode::PhoneCompactSinglePane
+        );
+
+        // Taint firewall integration
+        assert!(matches!(
+            app.taint_firewall()
+                .evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::CredentialAccess),
+            TaintDecision::Deny { .. }
+        ));
+
+        // Portable migration bundle integration
+        let encoded = app
+            .export_portable_bundle(&PortableMigrationBundle::default())
+            .expect("portable bundle export should work across all host targets");
+        assert!(encoded.contains("\"schema_version\": 1"));
+    }
+}

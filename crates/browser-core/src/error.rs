@@ -1,0 +1,27 @@
+use thiserror::Error;
+
+use crate::tab::TabId;
+
+/// Errors returned by core browser domain operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CoreError {
+    /// Requested tab does not exist in the active session.
+    #[error("tab {0:?} not found")]
+    TabNotFound(TabId),
+
+    /// Failed to parse or serialize TOML configuration.
+    #[error("configuration error: {0}")]
+    ConfigError(String),
+
+    /// Action was rejected because the handoff controller is waiting for human input.
+    #[error("agent action blocked: browser is waiting for human intervention")]
+    WaitingForHuman,
+
+    /// Action was rejected by the taint firewall.
+    #[error("taint firewall blocked action: {0}")]
+    TaintBlocked(String),
+
+    /// Invalid state transition requested.
+    #[error("invalid state transition: {0}")]
+    InvalidTransition(String),
+}

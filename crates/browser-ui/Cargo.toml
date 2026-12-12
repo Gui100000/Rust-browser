@@ -1,0 +1,13 @@
+[package]
+name = "browser-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Responsive, touch-and-desktop-ready UI architecture boundaries for PC, Tablet, and Phone."
+
+[dependencies]
+browser-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

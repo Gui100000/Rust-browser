@@ -1,0 +1,23 @@
+//! Core domain types and policies for the Pure Rust AI Hybrid Browser.
+//!
+//! `browser-core` is intentionally free of concrete GUI toolkits (`iced`, `egui`),
+//! concrete web engines (`blitz`, `boa_engine`), and desktop-only filesystem or
+//! process assumptions so it can run identically on Desktop, Tablet, and Phone targets.
+
+pub mod circuit_breaker;
+pub mod config;
+pub mod device;
+pub mod error;
+pub mod handoff;
+pub mod tab;
+pub mod taint;
+
+pub use circuit_breaker::{AntiLoopCircuitBreaker, CircuitBreakerStatus, MerkleCircuitBreaker};
+pub use config::{AgentConfig, BrowserConfig, ExecutionMode, PrivacyConfig};
+pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
+pub use error::CoreError;
+pub use handoff::{ControlMode, HandoffController, HandoffReason, HandoffState};
+pub use tab::{InMemoryTabManager, SessionId, TabId, TabManager, TabState, TabSummary};
+pub use taint::{
+    ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,
+};

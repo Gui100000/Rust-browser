@@ -480,4 +480,53 @@ mod tests {
             .expect("boa eval should succeed");
         assert_eq!(res, "JS Page:42");
     }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn pure_rust_engine_enforces_default_js_limits_on_adversarial_scripts() {
+        let mut engine = PureRustWebEngine::new();
+        engine.load_html(
+            "https://example.org/\"quoted\"'single'\\\u{2028}\u{2029}",
+            "<html><head><title>Adversarial</title></head><body></body></html>",
+        );
+
+        assert!(matches!(
+            engine.evaluate_script("while (true) {}"),
+            Err(EngineError::ScriptError(_))
+        ));
+        assert!(matches!(
+            engine.evaluate_script("(function f() { return f(); })()"),
+            Err(EngineError::ScriptError(_))
+        ));
+        assert!(matches!(
+            engine.evaluate_script("({ toString() { while (true) {} } })"),
+            Err(EngineError::ScriptError(_))
+        ));
+        assert!(matches!(
+            engine.evaluate_script("({ [Symbol.toPrimitive]() { while (true) {} } })"),
+            Err(EngineError::ScriptError(_))
+        ));
+
+        let oversized = "1+".repeat(crate::js::JsExecutionLimits::DEFAULT_MAX_SCRIPT_BYTES);
+        assert!(matches!(
+            engine.evaluate_script(&oversized),
+            Err(EngineError::ScriptError(_))
+        ));
+    }
+
+    #[cfg(not(feature = "js"))]
+    #[test]
+    fn pure_rust_engine_uses_disabled_js_runtime_without_js_feature() {
+        let mut engine = PureRustWebEngine::new();
+        let err = engine.evaluate_script("1 + 1").unwrap_err();
+        assert!(matches!(err, EngineError::ScriptError(_)));
+    }
+
+    #[test]
+    fn pure_rust_engine_supports_custom_disabled_js_runtime() {
+        let mut engine =
+            PureRustWebEngine::new().with_js_runtime(Box::new(crate::js::DisabledJsRuntime));
+        let err = engine.evaluate_script("1 + 1").unwrap_err();
+        assert!(matches!(err, EngineError::ScriptError(_)));
+    }
 }

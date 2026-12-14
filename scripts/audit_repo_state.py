@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Standalone repository-state and specification governance audit script.
+
+Stdlib-only Python 3 (3.11+) tool for Gui100000/Rust-browser that:
+  1. Validates `repo-state.json` against `Cargo.toml` workspace members,
+     on-disk `governance_files`, and `deny.toml` Pure-Rust / license rules.
+  2. Optionally scans Markdown/JSON specification files (`--check-spec <path>`)
+     for stale pre-scaffold assertions and Pure-Rust / license policy
+     contradictions.
+  3. Provides a built-in `--self-test` mode verifying live manifest validation,
+     drift detection, stale-claim detection, and policy-contradiction detection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+
+REQUIRED_BANNED_CRATES = (
+    "openssl-sys",
+    "native-tls",
+    "zstd-sys",
+    "deno_core",
+    "v8",
+    "tesseract-sys",
+    "cc",
+    "cmake",
+    "bindgen",
+    "aws-lc-sys",
+    "ring",
+    "libsqlite3-sys",
+    "yeslogic-fontconfig-sys",
+)
+
+# Negation / rejection cues that indicate a line is *forbidding* or *rejecting*
+# a prohibited pattern (e.g., in an ADR or governance policy) rather than
+# proposing or asserting it.
+NEGATION_CONTEXT_RE = re.compile(
+    r"\b("
+    r"do\s+not|don't|never|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|"
+    r"reject(?:s|ed|ing)?|ban(?:s|ned|ning)?|disallow(?:s|ed|ing)?|"
+    r"out\s+of\s+scope|not\s+allowed|must\s+not|cannot|strictly\s+prohibited|"
+    r"explicitly\s+denied|no\s+global|keep\s+`?mpl-2\.0`?\s+out|"
+    r"without\s+global|zero\s+c/c\+\+|zero\s+active\s+assessments"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class SpecRule:
+    rule_id: str
+    category: str
+    description: str
+    pattern: re.Pattern[str]
+    respect_negation: bool = True
+
+
+SPEC_RULES: tuple[SpecRule, ...] = (
+    # --- Stale pre-scaffold assertions ---
+    SpecRule(
+        rule_id="stale-license-only",
+        category="stale-pre-scaffold",
+        description="Claims the repository contains only LICENSE or is pre-scaffold",
+        pattern=re.compile(
+            r"(?:"
+            r"contains\s+only\s+(?:a\s+)?`?LICENSE`?|"
+            r"only\s+contains\s+(?:a\s+)?`?LICENSE`?|"
+            r"only\s+has\s+(?:a\s+)?`?LICENSE`?|"
+            r"`?LICENSE`?-only\s+repo(?:sitory)?|"
+            r"empty\s+(?:except\s+for\s+`?LICENSE`?|pre-scaffold\s+repo(?:sitory)?)"
+            r")",
+            re.IGNORECASE,
+        ),
+        respect_negation=True,
+    ),
+    SpecRule(
+        rule_id="stale-missing-cargo-toml",
+        category="stale-pre-scaffold",
+        description="Claims the repository lacks Cargo.toml or workspace scaffolding",
+        pattern=re.compile(
+            r"(?:"
+            r"(?:lacks|missing|has\s+no|does\s+not\s+(?:have|contain))\s+(?:a\s+)?`?Cargo\.toml`?|"
+            r"no\s+`?Cargo\.toml`?\s+(?:exists|yet|in\s+the\s+repo)"
+            r")",
+            re.IGNORECASE,
+        ),
+        respect_negation=True,
+    ),
+    SpecRule(
+        rule_id="stale-missing-crates-dir",
+        category="stale-pre-scaffold",
+        description="Claims the repository lacks crates/ or workspace members",
+        pattern=re.compile(
+            r"(?:"
+            r"(?:lacks|missing|has\s+no|does\s+not\s+(?:have|contain))\s+(?:a\s+)?`?crates/?`?\s*(?:directory|folder|workspace)?|"
+            r"no\s+`?crates/?`?\s+(?:directory|folder|exist)"
+            r")",
+            re.IGNORECASE,
+        ),
+        respect_negation=True,
+    ),
+    # --- Policy contradictions ---
+    SpecRule(
+        rule_id="policy-global-mpl2",
+        category="policy-contradiction",
+        description="Proposes global MPL-2.0 approval in deny.toml [licenses].allow",
+        pattern=re.compile(
+            r"(?:"
+            r"(?:add|allow|approve|enable|include)\s+`?MPL-2\.0`?\s+(?:globally|in\s+`?\[licenses\]\.allow`?|to\s+`?\[licenses\]\.allow`?|to\s+global\s+`?allow`?)|"
+            r"global\s+`?MPL-2\.0`?\s+(?:approval|allowlist|allowance|license\s+approval)"
+            r")",
+            re.IGNORECASE,
+        ),
+        respect_negation=True,
+    ),
+    SpecRule(
+        rule_id="policy-external-cpp-engine",
+        category="policy-contradiction",
+        description="Proposes an external C++ browser engine fallback (Blink/Chromium/V8/Gecko IPC)",
+        pattern=re.compile(
+            r"(?:"
+            r"(?:add|use|introduce|enable|implement|adopt|propose[sd]?)\s+(?:an?\s+)?(?:external|out-of-process)\s+C\+\+\s+(?:browser\s+)?engine\s+fallback|"
+            r"(?:external|out-of-process)\s+(?:C\+\+\s+browser\s+engine|Chromium|Blink|V8|Gecko)\s+(?:IPC\s+)?fallback"
+            r")",
+            re.IGNORECASE,
+        ),
+        respect_negation=True,
+    ),
+    SpecRule(
+        rule_id="policy-uncoordinated-c-ffi",
+        category="policy-contradiction",
+        description="Proposes adding banned C/C++ FFI crates without ADR opt-in gating",
+        pattern=re.compile(
+            r"(?:add|use|adopt|enable|introduce|depend\s+on)\s+(?:the\s+)?"
+            r"`?(?:rusqlite|libsqlite3-sys|openssl-sys|native-tls|aws-lc-sys|ring|deno_core|tesseract-sys|yeslogic-fontconfig-sys)`?"
+            r"(?:\s+as\s+(?:a\s+)?default|\s+in\s+default\s+builds|\s+for\s+(?:TLS|SQLite|font|OCR|JS))",
+            re.IGNORECASE,
+        ),
+        respect_negation=True,
+    ),
+)
+
+
+def parse_workspace_crates(cargo_toml_path: Path) -> list[str]:
+    """Extract workspace member crate names from root Cargo.toml."""
+    data = tomllib.loads(cargo_toml_path.read_text(encoding="utf-8"))
+    members = data.get("workspace", {}).get("members", [])
+    if not isinstance(members, list):
+        raise ValueError("Cargo.toml [workspace].members is not a list")
+
+    crates: list[str] = []
+    for member in members:
+        member_path = cargo_toml_path.parent / member / "Cargo.toml"
+        if member_path.is_file():
+            pkg_data = tomllib.loads(member_path.read_text(encoding="utf-8"))
+            pkg_name = pkg_data.get("package", {}).get("name")
+            if isinstance(pkg_name, str) and pkg_name:
+                crates.append(pkg_name)
+                continue
+        crates.append(Path(member).name)
+    return crates
+
+
+def validate_repo_state(repo_root: Path, manifest_path: Path) -> list[str]:
+    """Validate repo-state.json against Cargo.toml, disk files, and deny.toml."""
+    errors: list[str] = []
+
+    if not manifest_path.is_file():
+        return [f"Repository state manifest not found at {manifest_path}"]
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"Invalid JSON in {manifest_path}: {exc}"]
+
+    if not isinstance(manifest, dict):
+        return [f"{manifest_path} must contain a top-level JSON object"]
+
+    # 1. Schema version and milestone_phase
+    if manifest.get("schema_version") != 1:
+        errors.append(
+            f"Expected schema_version == 1 in {manifest_path.name}, "
+            f"found {manifest.get('schema_version')!r}"
+        )
+
+    milestone_phase = manifest.get("milestone_phase")
+    if not isinstance(milestone_phase, str) or not milestone_phase.strip():
+        errors.append("manifest.milestone_phase must be a non-empty string")
+
+    # 2. Workspace crates vs Cargo.toml
+    cargo_toml_path = repo_root / "Cargo.toml"
+    if not cargo_toml_path.is_file():
+        errors.append(f"Root Cargo.toml not found at {cargo_toml_path}")
+    else:
+        try:
+            actual_crates = parse_workspace_crates(cargo_toml_path)
+        except Exception as exc:
+            errors.append(f"Failed to parse {cargo_toml_path}: {exc}")
+            actual_crates = []
+
+        manifest_crates = manifest.get("workspace_crates")
+        if not isinstance(manifest_crates, list) or not all(
+            isinstance(c, str) for c in manifest_crates
+        ):
+            errors.append("manifest.workspace_crates must be a list of strings")
+        elif sorted(manifest_crates) != sorted(actual_crates):
+            missing = sorted(set(actual_crates) - set(manifest_crates))
+            extra = sorted(set(manifest_crates) - set(actual_crates))
+            errors.append(
+                "manifest.workspace_crates drifted from Cargo.toml: "
+                f"missing={missing}, extra={extra}"
+            )
+        elif manifest_crates != actual_crates:
+            errors.append(
+                "manifest.workspace_crates order drifted from Cargo.toml: "
+                f"manifest={manifest_crates}, Cargo.toml={actual_crates}"
+            )
+
+    # 3. Governance files exist on disk
+    gov_files = manifest.get("governance_files")
+    if not isinstance(gov_files, list) or not all(
+        isinstance(f, str) and f.strip() for f in gov_files
+    ):
+        errors.append("manifest.governance_files must be a non-empty list of file paths")
+    else:
+        for rel_path in gov_files:
+            resolved = (repo_root / rel_path).resolve()
+            try:
+                resolved.relative_to(repo_root.resolve())
+            except ValueError:
+                errors.append(
+                    f"governance_files entry `{rel_path}` escapes repository root"
+                )
+                continue
+            if not resolved.is_file():
+                errors.append(
+                    f"Missing governance file declared in {manifest_path.name}: `{rel_path}`"
+                )
+
+    # 4. Pure-Rust policy vs deny.toml
+    policy = manifest.get("pure_rust_policy")
+    if not isinstance(policy, dict):
+        errors.append("manifest.pure_rust_policy must be an object")
+        return errors
+
+    required_bool_keys = (
+        "zero_sys_crates_default",
+        "global_mpl2_allowed",
+        "external_cpp_engine_fallback_allowed",
+    )
+    for key in required_bool_keys:
+        if not isinstance(policy.get(key), bool):
+            errors.append(f"manifest.pure_rust_policy.{key} must be a boolean")
+
+    scoped_mpl2 = policy.get("scoped_mpl2_crates")
+    if not isinstance(scoped_mpl2, list) or not all(
+        isinstance(c, str) for c in scoped_mpl2
+    ):
+        errors.append("manifest.pure_rust_policy.scoped_mpl2_crates must be a list of strings")
+        scoped_mpl2 = []
+
+    deny_toml_path = repo_root / "deny.toml"
+    if not deny_toml_path.is_file():
+        errors.append(f"deny.toml not found at {deny_toml_path}")
+    else:
+        try:
+            deny_data = tomllib.loads(deny_toml_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"Failed to parse {deny_toml_path}: {exc}")
+            return errors
+
+        licenses_cfg = deny_data.get("licenses", {})
+        allowed_licenses = licenses_cfg.get("allow", [])
+        if policy.get("global_mpl2_allowed") is False and "MPL-2.0" in allowed_licenses:
+            errors.append(
+                "Policy drift: repo-state.json sets global_mpl2_allowed=false, "
+                "but deny.toml [licenses].allow contains MPL-2.0"
+            )
+
+        deny_mpl2_crates = sorted(
+            entry["crate"]
+            for entry in licenses_cfg.get("exceptions", [])
+            if isinstance(entry, dict)
+            and "MPL-2.0" in entry.get("allow", [])
+            and isinstance(entry.get("crate"), str)
+        )
+        if sorted(scoped_mpl2) != deny_mpl2_crates:
+            errors.append(
+                "Policy drift: manifest.pure_rust_policy.scoped_mpl2_crates "
+                f"{sorted(scoped_mpl2)} does not match deny.toml [licenses].exceptions "
+                f"MPL-2.0 crates {deny_mpl2_crates}"
+            )
+
+        if policy.get("zero_sys_crates_default") is True:
+            denied_crates = {
+                entry["crate"]
+                for entry in deny_data.get("bans", {}).get("deny", [])
+                if isinstance(entry, dict) and isinstance(entry.get("crate"), str)
+            }
+            missing_bans = [c for c in REQUIRED_BANNED_CRATES if c not in denied_crates]
+            if missing_bans:
+                errors.append(
+                    "Policy drift: deny.toml [bans].deny is missing required C/C++ FFI bans: "
+                    f"{missing_bans}"
+                )
+
+    return errors
+
+
+def _iter_spec_lines(spec_path: Path) -> Iterable[tuple[int, str]]:
+    """Yield (line_number, text) pairs from a Markdown, JSON, or text file."""
+    raw = spec_path.read_text(encoding="utf-8")
+    if spec_path.suffix.lower() == ".json":
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            for idx, line in enumerate(raw.splitlines(), start=1):
+                yield idx, line
+            return
+
+        def walk(node: object) -> Iterable[str]:
+            if isinstance(node, str):
+                yield from node.splitlines()
+            elif isinstance(node, list):
+                for item in node:
+                    yield from walk(item)
+            elif isinstance(node, dict):
+                for value in node.values():
+                    yield from walk(value)
+
+        for idx, line in enumerate(walk(parsed), start=1):
+            yield idx, line
+    else:
+        for idx, line in enumerate(raw.splitlines(), start=1):
+            yield idx, line
+
+
+def scan_spec_file(spec_path: Path) -> list[str]:
+    """Scan a single spec/assessment file for stale claims and policy contradictions."""
+    findings: list[str] = []
+    if not spec_path.exists():
+        return [f"Spec path not found: {spec_path}"]
+
+    files_to_scan: list[Path]
+    if spec_path.is_dir():
+        files_to_scan = sorted(
+            p
+            for p in spec_path.rglob("*")
+            if p.is_file() and p.suffix.lower() in {".md", ".json", ".txt"}
+        )
+    else:
+        files_to_scan = [spec_path]
+
+    for file_path in files_to_scan:
+        for line_no, line in _iter_spec_lines(file_path):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            for rule in SPEC_RULES:
+                if not rule.pattern.search(stripped):
+                    continue
+                if rule.respect_negation and NEGATION_CONTEXT_RE.search(stripped):
+                    continue
+                findings.append(
+                    f"{file_path}:{line_no} [{rule.category}/{rule.rule_id}] "
+                    f"{rule.description}: {stripped}"
+                )
+    return findings
+
+
+def run_self_test(repo_root: Path, manifest_path: Path) -> int:
+    """Run built-in self-tests for live validation, drift, and spec scanning."""
+    failures: list[str] = []
+
+    # 1. Live repo-state.json validation must pass
+    live_errors = validate_repo_state(repo_root, manifest_path)
+    if live_errors:
+        failures.append(f"Live repo-state.json validation failed: {live_errors}")
+
+    with tempfile.TemporaryDirectory(prefix="audit_repo_state_test_") as tmp_dir:
+        tmp = Path(tmp_dir)
+
+        # 2. Drift detection on a mutated manifest
+        bad_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        bad_manifest["workspace_crates"] = bad_manifest["workspace_crates"][:-1]
+        bad_manifest["governance_files"].append("docs/does-not-exist.md")
+        bad_manifest["pure_rust_policy"]["scoped_mpl2_crates"] = ["adblock"]
+        bad_manifest_path = tmp / "bad-repo-state.json"
+        bad_manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+
+        drift_errors = validate_repo_state(repo_root, bad_manifest_path)
+        if len(drift_errors) < 3:
+            failures.append(
+                f"Expected >= 3 drift diagnostics on mutated manifest, got {drift_errors}"
+            )
+
+        # 3. Stale pre-scaffold claim detection (Markdown)
+        stale_md = tmp / "stale-spec.md"
+        stale_md.write_text(
+            "# Stale Proposal\n"
+            "Currently the repository contains only LICENSE and lacks Cargo.toml.\n"
+            "There is no crates/ directory yet.\n",
+            encoding="utf-8",
+        )
+        stale_findings = scan_spec_file(stale_md)
+        stale_rules_hit = {
+            f.split("[", 1)[1].split("]", 1)[0] for f in stale_findings if "[" in f
+        }
+        expected_stale = {
+            "stale-pre-scaffold/stale-license-only",
+            "stale-pre-scaffold/stale-missing-cargo-toml",
+            "stale-pre-scaffold/stale-missing-crates-dir",
+        }
+        if not expected_stale.issubset(stale_rules_hit):
+            failures.append(
+                f"Stale-claim detection missed expected rules: hit={stale_rules_hit}"
+            )
+
+        # 4. Policy contradiction detection (JSON)
+        contradiction_json = tmp / "contradiction.json"
+        contradiction_json.write_text(
+            json.dumps(
+                {
+                    "title": "Conflicting assessment",
+                    "recommendations": [
+                        "Add MPL-2.0 to [licenses].allow for global MPL-2.0 approval.",
+                        "Adopt an external C++ browser engine fallback via Chromium IPC.",
+                        "Use rusqlite as a default dependency for profile migration.",
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        policy_findings = scan_spec_file(contradiction_json)
+        policy_rules_hit = {
+            f.split("[", 1)[1].split("]", 1)[0] for f in policy_findings if "[" in f
+        }
+        expected_policy = {
+            "policy-contradiction/policy-global-mpl2",
+            "policy-contradiction/policy-external-cpp-engine",
+            "policy-contradiction/policy-uncoordinated-c-ffi",
+        }
+        if not expected_policy.issubset(policy_rules_hit):
+            failures.append(
+                f"Policy-contradiction detection missed expected rules: hit={policy_rules_hit}"
+            )
+
+        # 5. Compliant spec & governance rejection phrasing must not false-positive
+        clean_md = tmp / "compliant-spec.md"
+        clean_md.write_text(
+            "# Compliant Architecture Spec\n"
+            "Targets the 8-crate Pure-Rust workspace in Cargo.toml.\n"
+            "Do not add MPL-2.0 to [licenses].allow and reject external C++ browser engine fallback proposals.\n"
+            "Prohibit rusqlite in default builds.\n",
+            encoding="utf-8",
+        )
+        clean_findings = scan_spec_file(clean_md)
+        if clean_findings:
+            failures.append(
+                f"Compliant spec triggered unexpected false positives: {clean_findings}"
+            )
+
+    if failures:
+        print("Self-test FAILED:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+
+    print(
+        "Self-test PASSED "
+        "(live repo-state.json validation, drift detection, stale-claim detection, "
+        "policy-contradiction detection, and clean-spec verification)."
+    )
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    default_root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(
+        description="Audit repo-state.json against Cargo.toml/deny.toml and scan specs for drift."
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=default_root,
+        help="Repository root directory (defaults to parent of scripts/).",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Path to repo-state.json (defaults to <repo-root>/repo-state.json).",
+    )
+    parser.add_argument(
+        "--check-spec",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Scan a Markdown/JSON spec file or directory for stale claims or policy contradictions (repeatable).",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in verification tests for manifest validation, drift, and spec scanning.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    repo_root = args.repo_root.resolve()
+    manifest_path = (
+        args.manifest.resolve() if args.manifest is not None else repo_root / "repo-state.json"
+    )
+
+    if args.self_test:
+        return run_self_test(repo_root, manifest_path)
+
+    errors = validate_repo_state(repo_root, manifest_path)
+    spec_findings: list[str] = []
+    for raw_spec in args.check_spec:
+        spec_findings.extend(scan_spec_file(Path(raw_spec)))
+
+    all_issues = errors + spec_findings
+    if all_issues:
+        print("Repository state audit FAILED:", file=sys.stderr)
+        for issue in all_issues:
+            print(f"  - {issue}", file=sys.stderr)
+        return 1
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    print(
+        "Repository state audit PASSED "
+        f"(schema_version={manifest['schema_version']}, "
+        f"crates={len(manifest['workspace_crates'])}, "
+        f"governance_files={len(manifest['governance_files'])}, "
+        f"specs_checked={len(args.check_spec)})."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

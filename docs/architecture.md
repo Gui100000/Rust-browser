@@ -99,4 +99,4 @@ All three operating modes share one in-memory session, tab manager, and web engi
 - **Responsive UI layout, input & handoff view models:** [`crates/browser-ui/`](../crates/browser-ui/README.md)
 - **Application assembly & host embedding:** [`crates/browser-app/`](../crates/browser-app/README.md)
 
-See [`docs/adr/0001-pure-rust-workspace-boundaries.md`](./adr/0001-pure-rust-workspace-boundaries.md) for the rationale behind these boundaries.
+See [`docs/adr/0001-pure-rust-workspace-boundaries.md`](./adr/0001-pure-rust-workspace-boundaries.md) for workspace boundary rationale, [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./adr/0003-pure-rust-policy-and-exception-registry.md) for canonical Pure-Rust/`deny.toml` policy and exception governance, and [`repo-state.json`](../repo-state.json) for the machine-readable workspace manifest.

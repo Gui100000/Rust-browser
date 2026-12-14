@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod dom;
 pub mod js;
 pub mod layout;
+pub mod render;
 pub mod semantic;
 
 #[cfg(feature = "adblock")]
@@ -30,6 +31,10 @@ pub use dom::{
 pub use js::BoaJsRuntime;
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
 pub use layout::{LayoutBoundsMap, LayoutViewport, compute_layout, compute_layout_with_scale};
+pub use render::{
+    AutoFallbackRenderer, CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderMode, RenderedFrame,
+    ScreenshotRenderer,
+};
 pub use semantic::{
     AriaLive, AriaRole, AriaStates, BoundingBox, DiffStats, NavigationLink, NodeId, NodeIdRegistry,
     SemanticDiff, SemanticGraph, SemanticNode, TokenBudgetFilter, VolatilityFilter,

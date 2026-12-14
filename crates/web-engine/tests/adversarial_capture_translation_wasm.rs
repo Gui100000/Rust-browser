@@ -77,6 +77,114 @@ mod wasm_adversarial_tests {
         ]
     }
 
+    fn encode_leb_i32(mut value: i32, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            let done = (value == 0 && (byte & 0x40) == 0) || (value == -1 && (byte & 0x40) != 0);
+            if !done {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if done {
+                break;
+            }
+        }
+    }
+
+    /// Valid Core Wasm multi-memory module declaring `count` linear memories of `initial_pages`
+    /// (64 KiB each).
+    fn build_multi_memory_module(count: u32, initial_pages: u32) -> Vec<u8> {
+        let mut section = Vec::new();
+        encode_leb_u32(count, &mut section);
+        for _ in 0..count {
+            section.push(0x00); // min-only limits
+            encode_leb_u32(initial_pages, &mut section);
+        }
+
+        let mut wasm = Vec::from(&b"\0asm\x01\x00\x00\x00"[..]);
+        wasm.push(0x05); // Memory section ID
+        encode_leb_u32(section.len() as u32, &mut wasm);
+        wasm.extend_from_slice(&section);
+        wasm
+    }
+
+    /// Valid Core Wasm module declaring `count` `funcref` tables with `initial_elements` each.
+    fn build_funcref_tables_module(count: u32, initial_elements: u32) -> Vec<u8> {
+        let mut section = Vec::new();
+        encode_leb_u32(count, &mut section);
+        for _ in 0..count {
+            section.push(0x70); // funcref
+            section.push(0x00); // min-only limits
+            encode_leb_u32(initial_elements, &mut section);
+        }
+
+        let mut wasm = Vec::from(&b"\0asm\x01\x00\x00\x00"[..]);
+        wasm.push(0x04); // Table section ID
+        encode_leb_u32(section.len() as u32, &mut wasm);
+        wasm.extend_from_slice(&section);
+        wasm
+    }
+
+    /// Valid Core Wasm module with 1 linear memory of `initial_pages` and an exported `main() -> i32`
+    /// that executes `memory.grow(grow_pages)` and returns the result (`-1` on failure).
+    fn build_dynamic_memory_grow_module(initial_pages: u32, grow_pages: i32) -> Vec<u8> {
+        let mut wasm = Vec::from(&b"\0asm\x01\x00\x00\x00"[..]);
+        // Type section (1): () -> i32
+        wasm.extend_from_slice(&[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f]);
+        // Function section (3): 1 func (type 0)
+        wasm.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        // Memory section (5): 1 memory with initial_pages
+        let mut mem_sec = vec![0x01, 0x00];
+        encode_leb_u32(initial_pages, &mut mem_sec);
+        wasm.push(0x05);
+        encode_leb_u32(mem_sec.len() as u32, &mut wasm);
+        wasm.extend_from_slice(&mem_sec);
+        // Export section (7): export "main" -> func 0
+        wasm.extend_from_slice(&[0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00]);
+        // Code section (10): i32.const grow_pages; memory.grow 0; end
+        let mut body = vec![0x00, 0x41];
+        encode_leb_i32(grow_pages, &mut body);
+        body.extend_from_slice(&[0x40, 0x00, 0x0b]);
+        let mut code_sec = vec![0x01];
+        encode_leb_u32(body.len() as u32, &mut code_sec);
+        code_sec.extend_from_slice(&body);
+        wasm.push(0x0a);
+        encode_leb_u32(code_sec.len() as u32, &mut wasm);
+        wasm.extend_from_slice(&code_sec);
+        wasm
+    }
+
+    /// Valid Core Wasm module with 1 `funcref` table of `initial_elements` and an exported
+    /// `main() -> i32` that executes `table.grow(ref.null func, grow_elements)` and returns the
+    /// result (`-1` on failure).
+    fn build_dynamic_table_grow_module(initial_elements: u32, grow_elements: i32) -> Vec<u8> {
+        let mut wasm = Vec::from(&b"\0asm\x01\x00\x00\x00"[..]);
+        // Type section (1): () -> i32
+        wasm.extend_from_slice(&[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f]);
+        // Function section (3): 1 func (type 0)
+        wasm.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        // Table section (4): 1 funcref table with initial_elements
+        let mut tbl_sec = vec![0x01, 0x70, 0x00];
+        encode_leb_u32(initial_elements, &mut tbl_sec);
+        wasm.push(0x04);
+        encode_leb_u32(tbl_sec.len() as u32, &mut wasm);
+        wasm.extend_from_slice(&tbl_sec);
+        // Export section (7): export "main" -> func 0
+        wasm.extend_from_slice(&[0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00]);
+        // Code section (10): ref.null funcref; i32.const grow_elements; table.grow 0; end
+        let mut body = vec![0x00, 0xd0, 0x70, 0x41];
+        encode_leb_i32(grow_elements, &mut body);
+        body.extend_from_slice(&[0xfc, 0x0f, 0x00, 0x0b]);
+        let mut code_sec = vec![0x01];
+        encode_leb_u32(body.len() as u32, &mut code_sec);
+        code_sec.extend_from_slice(&body);
+        wasm.push(0x0a);
+        encode_leb_u32(code_sec.len() as u32, &mut wasm);
+        wasm.extend_from_slice(&code_sec);
+        wasm
+    }
+
     fn build_core_module_with_func_imports(imports: &[(&str, &str)]) -> Vec<u8> {
         let mut section = Vec::new();
         encode_leb_u32(imports.len() as u32, &mut section);
@@ -191,6 +299,99 @@ mod wasm_adversarial_tests {
                 && d.message.contains("wasi:http/outgoing-handler")
                 && d.message.contains("wasi:filesystem/types")
         }));
+    }
+
+    #[test]
+    fn wasmi_enforces_aggregate_memory_and_table_budgets_against_red_team_bypasses() {
+        let runtime = WasmiRuntime::new();
+        let limits = WasmExecutionLimits::default()
+            .with_max_fuel(10_000)
+            .with_max_memory_bytes(131_072); // 128 KiB
+
+        // 1. Control: 1 linear memory of 3 pages (192 KiB) fails instantiation.
+        let control_3_pages = build_memory_module(3);
+        let control_err = runtime
+            .execute_module(&control_3_pages, &limits)
+            .expect_err("control 192 KiB single-memory module must fail under 128 KiB limit");
+        assert!(matches!(control_err, EngineError::WasmError(_)));
+
+        // 2. Multi-memory bypass: 8 linear memories of 2 pages (128 KiB) each (1 MiB total)
+        //    must fail instantiation under the 128 KiB aggregate budget.
+        let multi_memory_bypass = build_multi_memory_module(8, 2);
+        assert_eq!(multi_memory_bypass.len(), 27);
+        let multi_mem_err = runtime
+            .execute_module(&multi_memory_bypass, &limits)
+            .expect_err("8x128 KiB multi-memory module must fail under 128 KiB aggregate budget");
+        assert!(matches!(multi_mem_err, EngineError::WasmError(_)));
+
+        // 3. Unbounded table bypass: 1 funcref table with 500,000 initial elements must fail
+        //    instantiation under the 128 KiB aggregate budget.
+        let huge_table_bypass = build_funcref_tables_module(1, 500_000);
+        assert_eq!(huge_table_bypass.len(), 16);
+        let table_err = runtime
+            .execute_module(&huge_table_bypass, &limits)
+            .expect_err("500,000-element funcref table must fail under 128 KiB aggregate budget");
+        assert!(matches!(table_err, EngineError::WasmError(_)));
+
+        // 4. Positive compatibility: 2 linear memories of 1 page (64 KiB) each (128 KiB total)
+        //    must succeed under the 128 KiB aggregate budget.
+        let compatible_multi_mem = build_multi_memory_module(2, 1);
+        let report = runtime
+            .execute_module(&compatible_multi_mem, &limits)
+            .expect("2x64 KiB memories (128 KiB total) must succeed under 128 KiB budget");
+        assert_eq!(report.kind, WasmBinaryKind::CoreModule);
+        assert_eq!(report.runtime_kind, WasmRuntimeKind::PureRustInterpreter);
+        assert!(report.diagnostics.is_empty());
+
+        // 5. Hard entity count caps reject modules declaring more memories/tables than allowed
+        //    even when initial sizes are 0.
+        let too_many_memories = build_multi_memory_module(limits.max_memories as u32 + 1, 0);
+        assert!(matches!(
+            runtime.execute_module(&too_many_memories, &limits),
+            Err(EngineError::WasmError(_))
+        ));
+        let too_many_tables = build_funcref_tables_module(limits.max_tables as u32 + 1, 0);
+        assert!(matches!(
+            runtime.execute_module(&too_many_tables, &limits),
+            Err(EngineError::WasmError(_))
+        ));
+    }
+
+    #[test]
+    fn wasmi_dynamic_memory_grow_and_table_grow_respect_remaining_aggregate_budget() {
+        let runtime = WasmiRuntime::new();
+        let limits = WasmExecutionLimits::default()
+            .with_max_fuel(10_000)
+            .with_max_memory_bytes(131_072); // 128 KiB (2 pages)
+
+        // Start with 1 page (64 KiB), grow by 1 page -> 128 KiB total (within budget): returns 1.
+        let mem_grow_ok = build_dynamic_memory_grow_module(1, 1);
+        let ok_report = runtime
+            .execute_module(&mem_grow_ok, &limits)
+            .expect("in-budget memory.grow should execute cleanly");
+        assert_eq!(ok_report.output.as_deref(), Some("1"));
+
+        // Start with 1 page (64 KiB), grow by 2 pages -> 192 KiB total (exceeds 128 KiB): returns -1.
+        let mem_grow_denied = build_dynamic_memory_grow_module(1, 2);
+        let denied_report = runtime
+            .execute_module(&mem_grow_denied, &limits)
+            .expect("denied memory.grow should fail cleanly with -1");
+        assert_eq!(denied_report.output.as_deref(), Some("-1"));
+
+        // Start with 16 funcref elements, grow by 16 -> 32 elements (512 B, within budget): returns 16.
+        let table_grow_ok = build_dynamic_table_grow_module(16, 16);
+        let tbl_ok_report = runtime
+            .execute_module(&table_grow_ok, &limits)
+            .expect("in-budget table.grow should execute cleanly");
+        assert_eq!(tbl_ok_report.output.as_deref(), Some("16"));
+
+        // Start with 16 funcref elements, grow by 9,000 -> exceeds both 128 KiB byte budget
+        // (9,016 * 16 = 144,256 > 131,072) and remaining aggregate budget: returns -1.
+        let table_grow_denied = build_dynamic_table_grow_module(16, 9_000);
+        let tbl_denied_report = runtime
+            .execute_module(&table_grow_denied, &limits)
+            .expect("denied table.grow should fail cleanly with -1");
+        assert_eq!(tbl_denied_report.output.as_deref(), Some("-1"));
     }
 }
 

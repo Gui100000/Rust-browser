@@ -85,8 +85,18 @@ pub struct WasmExecutionLimits {
     pub max_module_bytes: usize,
     /// Maximum deterministic instruction fuel budget per execution (default: `1_000_000`).
     pub max_fuel: u64,
-    /// Maximum linear memory allocation in bytes (default: 16 MiB).
+    /// Maximum aggregate host memory budget in bytes across all linear memories and tables
+    /// combined (default: 16 MiB).
     pub max_memory_bytes: usize,
+    /// Maximum aggregate number of elements across all WebAssembly tables (default: `10_000`).
+    #[serde(default = "default_max_table_elements")]
+    pub max_table_elements: usize,
+    /// Maximum number of WebAssembly tables per store (default: `8`).
+    #[serde(default = "default_max_tables")]
+    pub max_tables: usize,
+    /// Maximum number of WebAssembly linear memories per store (default: `8`).
+    #[serde(default = "default_max_memories")]
+    pub max_memories: usize,
 }
 
 impl WasmExecutionLimits {
@@ -94,8 +104,14 @@ impl WasmExecutionLimits {
     pub const DEFAULT_MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
     /// Default maximum deterministic instruction fuel budget (`1_000_000`).
     pub const DEFAULT_MAX_FUEL: u64 = 1_000_000;
-    /// Default maximum linear memory budget (`16 MiB`).
+    /// Default maximum aggregate memory budget (`16 MiB`).
     pub const DEFAULT_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+    /// Default maximum aggregate table element count (`10_000`).
+    pub const DEFAULT_MAX_TABLE_ELEMENTS: usize = 10_000;
+    /// Default maximum number of WebAssembly tables per store (`8`).
+    pub const DEFAULT_MAX_TABLES: usize = 8;
+    /// Default maximum number of WebAssembly linear memories per store (`8`).
+    pub const DEFAULT_MAX_MEMORIES: usize = 8;
 
     /// Minimum allowed module byte cap (`8` bytes — the size of the WebAssembly preamble).
     pub const MIN_MODULE_BYTES: usize = 8;
@@ -112,7 +128,23 @@ impl WasmExecutionLimits {
     /// Hard upper ceiling on linear memory budget (`256 MiB`).
     pub const MAX_MEMORY_BYTES_CAP: usize = 256 * 1024 * 1024;
 
-    /// Creates a new [`WasmExecutionLimits`] clamping each limit into its safe bounded range.
+    /// Minimum allowed aggregate table element cap (`1`).
+    pub const MIN_TABLE_ELEMENTS: usize = 1;
+    /// Hard upper ceiling on aggregate table elements (`65_536`).
+    pub const MAX_TABLE_ELEMENTS_CAP: usize = 65_536;
+
+    /// Minimum allowed number of WebAssembly tables (`1`).
+    pub const MIN_TABLES: usize = 1;
+    /// Hard upper ceiling on WebAssembly tables per store (`64`).
+    pub const MAX_TABLES_CAP: usize = 64;
+
+    /// Minimum allowed number of WebAssembly linear memories (`1`).
+    pub const MIN_MEMORIES: usize = 1;
+    /// Hard upper ceiling on WebAssembly linear memories per store (`64`).
+    pub const MAX_MEMORIES_CAP: usize = 64;
+
+    /// Creates a new [`WasmExecutionLimits`] clamping each limit into its safe bounded range
+    /// and initializing table/memory entity limits to their safe defaults.
     #[must_use]
     pub const fn new(max_module_bytes: usize, max_fuel: u64, max_memory_bytes: usize) -> Self {
         Self {
@@ -127,6 +159,9 @@ impl WasmExecutionLimits {
                 Self::MIN_MEMORY_BYTES,
                 Self::MAX_MEMORY_BYTES_CAP,
             ),
+            max_table_elements: Self::DEFAULT_MAX_TABLE_ELEMENTS,
+            max_tables: Self::DEFAULT_MAX_TABLES,
+            max_memories: Self::DEFAULT_MAX_MEMORIES,
         }
     }
 
@@ -158,6 +193,32 @@ impl WasmExecutionLimits {
         );
         self
     }
+
+    /// Returns a copy with `max_table_elements` clamped to
+    /// `[MIN_TABLE_ELEMENTS, MAX_TABLE_ELEMENTS_CAP]`.
+    #[must_use]
+    pub const fn with_max_table_elements(mut self, max_table_elements: usize) -> Self {
+        self.max_table_elements = clamp_usize(
+            max_table_elements,
+            Self::MIN_TABLE_ELEMENTS,
+            Self::MAX_TABLE_ELEMENTS_CAP,
+        );
+        self
+    }
+
+    /// Returns a copy with `max_tables` clamped to `[MIN_TABLES, MAX_TABLES_CAP]`.
+    #[must_use]
+    pub const fn with_max_tables(mut self, max_tables: usize) -> Self {
+        self.max_tables = clamp_usize(max_tables, Self::MIN_TABLES, Self::MAX_TABLES_CAP);
+        self
+    }
+
+    /// Returns a copy with `max_memories` clamped to `[MIN_MEMORIES, MAX_MEMORIES_CAP]`.
+    #[must_use]
+    pub const fn with_max_memories(mut self, max_memories: usize) -> Self {
+        self.max_memories = clamp_usize(max_memories, Self::MIN_MEMORIES, Self::MAX_MEMORIES_CAP);
+        self
+    }
 }
 
 impl Default for WasmExecutionLimits {
@@ -166,8 +227,23 @@ impl Default for WasmExecutionLimits {
             max_module_bytes: Self::DEFAULT_MAX_MODULE_BYTES,
             max_fuel: Self::DEFAULT_MAX_FUEL,
             max_memory_bytes: Self::DEFAULT_MAX_MEMORY_BYTES,
+            max_table_elements: Self::DEFAULT_MAX_TABLE_ELEMENTS,
+            max_tables: Self::DEFAULT_MAX_TABLES,
+            max_memories: Self::DEFAULT_MAX_MEMORIES,
         }
     }
+}
+
+const fn default_max_table_elements() -> usize {
+    WasmExecutionLimits::DEFAULT_MAX_TABLE_ELEMENTS
+}
+
+const fn default_max_tables() -> usize {
+    WasmExecutionLimits::DEFAULT_MAX_TABLES
+}
+
+const fn default_max_memories() -> usize {
+    WasmExecutionLimits::DEFAULT_MAX_MEMORIES
 }
 
 const fn clamp_usize(value: usize, min: usize, max: usize) -> usize {

@@ -21,11 +21,29 @@ pub const MAX_RENDER_DIMENSION: u32 = 4096;
 /// Standard 8-byte PNG file signature (`\x89PNG\r\n\x1a\n`).
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Maximum payload length for a single RFC 1951 Deflate stored block (`u16::MAX`).
-const MAX_DEFLATE_STORED_BLOCK: usize = 65_535;
+/// Fast RFC 1950 zlib DEFLATE compression level (`1..=3` balances speed and high ratio on flat UI frames).
+const PNG_DEFLATE_LEVEL: u8 = 2;
 
-/// Adler-32 prime modulus (RFC 1950).
-const ADLER32_MOD: u32 = 65_521;
+/// Precomputed 256-entry IEEE 802.3 CRC-32 lookup table (polynomial `0xEDB88320`).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 /// Rendering backend selection mode for headless and GUI screenshot capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -85,7 +103,8 @@ pub trait ScreenshotRenderer: Send + Sync {
 ///
 /// Draws semantic node bounding boxes color-coded by [`AriaRole`], overlays optional Set-of-Mark
 /// `(x, y, w, h)` bounding rectangles with deterministic numeric marker badges, and encodes
-/// standard RGBA8 PNG bytes using pure-Rust CRC-32, Adler-32, and zlib/deflate stored blocks.
+/// standard RGBA8 PNG bytes using pure-Rust CRC-32, PNG Sub scanline filtering, and `miniz_oxide`
+/// zlib/DEFLATE compression.
 ///
 /// # Examples
 ///
@@ -500,18 +519,15 @@ fn draw_som_item(canvas: &mut RgbaCanvas, item: &SetOfMarkItem) -> bool {
 fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
 
 /// Appends a length-prefixed, CRC32-authenticated PNG chunk to `out`.
 fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    let len = data.len() as u32;
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(chunk_type);
     out.extend_from_slice(data);
@@ -519,77 +535,35 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
-/// Streaming RFC 1950 zlib + RFC 1951 Deflate stored-block encoder with incremental Adler-32.
-struct ZlibStoredWriter {
-    out: Vec<u8>,
-    pending: Vec<u8>,
-    adler_s1: u32,
-    adler_s2: u32,
-}
+/// Applies PNG Filter Type 1 (Sub, bpp = 4) across RGBA8 scanlines to maximize DEFLATE compression
+/// on flat UI surfaces and horizontal runs.
+fn build_filtered_rgba_scanlines(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let row_bytes = (width as usize).saturating_mul(4);
+    let total_scanline_bytes = (height as usize).saturating_mul(row_bytes.saturating_add(1));
+    let mut scanlines = Vec::with_capacity(total_scanline_bytes);
 
-impl ZlibStoredWriter {
-    fn new(estimated_uncompressed: usize) -> Self {
-        let blocks = (estimated_uncompressed / MAX_DEFLATE_STORED_BLOCK) + 1;
-        let mut out = Vec::with_capacity(estimated_uncompressed + blocks * 5 + 6);
-        // Zlib header: CMF = 0x78 (deflate, 32K window), FLG = 0x01 (check bits valid, no dict).
-        out.push(0x78);
-        out.push(0x01);
-        Self {
-            out,
-            pending: Vec::with_capacity(estimated_uncompressed.min(MAX_DEFLATE_STORED_BLOCK)),
-            adler_s1: 1,
-            adler_s2: 0,
-        }
-    }
-
-    fn write_bytes(&mut self, mut data: &[u8]) {
-        while !data.is_empty() {
-            if self.pending.len() == MAX_DEFLATE_STORED_BLOCK {
-                self.flush_block(false);
-            }
-            let space = MAX_DEFLATE_STORED_BLOCK - self.pending.len();
-            let take = space.min(data.len());
-            let slice = &data[..take];
-            self.pending.extend_from_slice(slice);
-            for &b in slice {
-                self.adler_s1 = (self.adler_s1 + u32::from(b)) % ADLER32_MOD;
-                self.adler_s2 = (self.adler_s2 + self.adler_s1) % ADLER32_MOD;
-            }
-            data = &data[take..];
-        }
-    }
-
-    fn flush_block(&mut self, is_final: bool) {
-        let len = self.pending.len() as u16;
-        let nlen = !len;
-        self.out.push(u8::from(is_final));
-        self.out.extend_from_slice(&len.to_le_bytes());
-        self.out.extend_from_slice(&nlen.to_le_bytes());
-        self.out.extend_from_slice(&self.pending);
-        self.pending.clear();
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        self.flush_block(true);
-        let adler32 = (self.adler_s2 << 16) | self.adler_s1;
-        self.out.extend_from_slice(&adler32.to_be_bytes());
-        self.out
-    }
-}
-
-/// Encodes an RGBA8 pixel buffer (`width * height * 4` bytes) into standard PNG bytes.
-pub(crate) fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let row_bytes = (width as usize) * 4;
-    let total_scanline_bytes = (height as usize) * (1 + row_bytes);
-
-    let mut zlib = ZlibStoredWriter::new(total_scanline_bytes);
     for y in 0..(height as usize) {
-        // Filter type 0 (None) followed by raw RGBA scanline.
-        zlib.write_bytes(&[0u8]);
-        let start = y * row_bytes;
-        zlib.write_bytes(&rgba[start..start + row_bytes]);
+        let start = y.saturating_mul(row_bytes);
+        let end = start.saturating_add(row_bytes);
+        let Some(row) = rgba.get(start..end) else {
+            break;
+        };
+        // Filter type 1 (Sub): each byte stores `raw[x] - raw[x - 4] (mod 256)`.
+        scanlines.push(1u8);
+        let first_pixel_len = row_bytes.min(4);
+        scanlines.extend_from_slice(&row[..first_pixel_len]);
+        for i in first_pixel_len..row_bytes {
+            scanlines.push(row[i].wrapping_sub(row[i - 4]));
+        }
     }
-    let idat_payload = zlib.finish();
+
+    scanlines
+}
+
+/// Encodes an RGBA8 pixel buffer (`width * height * 4` bytes) into standard compressed PNG bytes.
+pub(crate) fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let scanlines = build_filtered_rgba_scanlines(width, height, rgba);
+    let idat_payload = miniz_oxide::deflate::compress_to_vec_zlib(&scanlines, PNG_DEFLATE_LEVEL);
 
     let mut png = Vec::with_capacity(8 + 25 + 12 + idat_payload.len() + 12);
     png.extend_from_slice(&PNG_SIGNATURE);
@@ -642,19 +616,22 @@ mod tests {
     }
 
     #[test]
-    fn zlib_stored_writer_handles_multi_block_payloads() {
-        let payload = vec![0x42u8; MAX_DEFLATE_STORED_BLOCK + 10];
-        let mut writer = ZlibStoredWriter::new(payload.len());
-        writer.write_bytes(&payload);
-        let encoded = writer.finish();
-        // Header (2) + Block 1 (5 + 65535) + Block 2 (5 + 10) + Adler32 (4)
-        assert_eq!(
-            encoded.len(),
-            2 + (5 + MAX_DEFLATE_STORED_BLOCK) + (5 + 10) + 4
+    fn encode_rgba_png_compresses_flat_720p_frame_well_below_512_kib() {
+        let width = 1280u32;
+        let height = 720u32;
+        let mut rgba = vec![248u8; (width as usize) * (height as usize) * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = 248;
+            px[1] = 250;
+            px[2] = 252;
+            px[3] = 255;
+        }
+        let png = encode_rgba_png(width, height, &rgba);
+        assert!(png.starts_with(&PNG_SIGNATURE));
+        assert!(
+            png.len() < 512 * 1024,
+            "compressed 720p PNG should be well below 512 KiB, got {} bytes",
+            png.len()
         );
-        assert_eq!(encoded[0], 0x78);
-        assert_eq!(encoded[1], 0x01);
-        assert_eq!(encoded[2], 0x00); // First block is non-final
-        assert_eq!(encoded[2 + 5 + MAX_DEFLATE_STORED_BLOCK], 0x01); // Second block is final
     }
 }

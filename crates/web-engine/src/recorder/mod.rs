@@ -133,6 +133,73 @@ impl ViewportRecorder {
         Ok(())
     }
 
+    /// Validates `elapsed_ms`, monotonic timestamps, and `(width, height)` against the active
+    /// session, and if static-frame deduplication is enabled and `semantic_root_hash` matches the
+    /// previous frame, extends the previous frame's duration without rendering or hashing pixels.
+    ///
+    /// Returns `Ok(Some(CaptureOutcome::Deduplicated { .. }))` when deduplicated, or `Ok(None)`
+    /// when the caller must render and submit the frame to [`Self::capture_rendered_frame`].
+    pub(crate) fn try_deduplicate_before_render(
+        &mut self,
+        source_url: &str,
+        semantic_root_hash: u64,
+        width: u32,
+        height: u32,
+        elapsed_ms: u64,
+    ) -> Result<Option<CaptureOutcome>, RecordingError> {
+        let session = self.active.as_mut().ok_or(RecordingError::NotActive)?;
+
+        if elapsed_ms > session.config.max_duration_ms {
+            return Err(RecordingError::DurationLimitExceeded {
+                elapsed_ms,
+                max_duration_ms: session.config.max_duration_ms,
+            });
+        }
+
+        if let Some(last_ts) = session.last_sample_ms
+            && elapsed_ms < last_ts
+        {
+            return Err(RecordingError::NonMonotonicTimestamp {
+                elapsed_ms,
+                last_timestamp_ms: last_ts,
+            });
+        }
+
+        if let Some((expected_width, expected_height)) = session.dimensions
+            && (width != expected_width || height != expected_height)
+        {
+            return Err(RecordingError::DimensionMismatch {
+                expected_width,
+                expected_height,
+                actual_width: width,
+                actual_height: height,
+            });
+        }
+
+        if session.config.deduplicate_unchanged_frames
+            && let Some(last_frame) = session.frames.last_mut()
+            && last_frame.semantic_root_hash == semantic_root_hash
+            && last_frame.width == width
+            && last_frame.height == height
+        {
+            let nominal_interval = session.config.nominal_frame_duration_ms();
+            let span_since_start = elapsed_ms.saturating_sub(last_frame.timestamp_ms);
+            last_frame.duration_ms = span_since_start.saturating_add(nominal_interval);
+            let extended_duration_ms = last_frame.duration_ms;
+            session.deduplicated_frame_count = session.deduplicated_frame_count.saturating_add(1);
+            session.last_sample_ms = Some(elapsed_ms);
+            if !source_url.is_empty() {
+                session.source_url = source_url.to_owned();
+            }
+            return Ok(Some(CaptureOutcome::Deduplicated {
+                frame_index: session.frames.len().saturating_sub(1),
+                extended_duration_ms,
+            }));
+        }
+
+        Ok(None)
+    }
+
     /// Captures a single viewport frame from `engine` at `elapsed_ms` milliseconds since recording
     /// start, reusing [`WebEngineBackend::render_viewport_png`] and [`crate::semantic::SemanticGraph::merkle_root_hash`].
     pub fn capture_frame<E: WebEngineBackend + ?Sized>(
@@ -147,10 +214,17 @@ impl ViewportRecorder {
             .config
             .include_set_of_mark;
 
-        let graph = engine.extract_semantic_graph();
-        let semantic_root_hash = graph.merkle_root_hash();
-        let frame = engine.render_viewport_png(include_som)?;
+        let (width, height) = engine.viewport_dimensions();
+        let semantic_root_hash = engine.semantic_root_hash();
         let url = engine.current_url().to_owned();
+
+        if let Some(outcome) =
+            self.try_deduplicate_before_render(&url, semantic_root_hash, width, height, elapsed_ms)?
+        {
+            return Ok(outcome);
+        }
+
+        let frame = engine.render_viewport_png(include_som)?;
         self.capture_rendered_frame(&url, semantic_root_hash, frame, elapsed_ms)
     }
 

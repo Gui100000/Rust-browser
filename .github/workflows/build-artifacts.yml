@@ -1,0 +1,463 @@
+name: Build Artifacts (No Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Cargo build profile for desktop executables
+        required: false
+        default: release
+        type: choice
+        options:
+          - release
+          - debug
+      include_gui_wgpu:
+        description: Include opt-in gui-wgpu desktop GUI feature in browser-app
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop-artifacts:
+    name: Desktop Binary (${{ matrix.artifact_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: rust-browser-windows-x86_64
+            bin_name: browser-app.exe
+            archive_ext: zip
+          - os: ubuntu-latest
+            artifact_name: rust-browser-linux-x86_64
+            bin_name: browser-app
+            archive_ext: tar.gz
+          - os: macos-latest
+            artifact_name: rust-browser-macos-aarch64
+            bin_name: browser-app
+            archive_ext: tar.gz
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build browser-app executable
+        shell: bash
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'release' }}
+          INCLUDE_GUI_WGPU: ${{ inputs.include_gui_wgpu }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set -euo pipefail
+          if [ "${INCLUDE_GUI_WGPU}" = "false" ]; then
+            features="desktop-profiles,wasmi"
+          else
+            features="desktop-profiles,gui-wgpu,wasmi"
+          fi
+
+          if [ "${BUILD_PROFILE}" = "debug" ]; then
+            cargo build -p browser-app --features "${features}"
+            bin_path="target/debug/${BIN_NAME}"
+          else
+            cargo build --release -p browser-app --features "${features}"
+            bin_path="target/release/${BIN_NAME}"
+          fi
+
+          if [ ! -f "${bin_path}" ]; then
+            echo "ERROR: Expected binary not found at ${bin_path}" >&2
+            exit 1
+          fi
+          echo "BIN_PATH=${bin_path}" >> "$GITHUB_ENV"
+          echo "BUILD_FEATURES=${features}" >> "$GITHUB_ENV"
+          ls -lh "${bin_path}"
+
+      - name: Smoke test binary (--help, --dry-run, --mcp-stdio initialize)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+
+          "$PYTHON" - "$BIN_PATH" <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          bin_path = sys.argv[1]
+
+          # 1. Verify --help
+          help_res = subprocess.run(
+              [bin_path, "--help"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          if help_res.returncode != 0 or "Usage: browser-app" not in help_res.stdout:
+              raise SystemExit(
+                  f"--help smoke test failed (rc={help_res.returncode})\n"
+                  f"stdout:\n{help_res.stdout}\nstderr:\n{help_res.stderr}"
+              )
+          print("PASS: --help")
+
+          # 2. Verify --dry-run
+          dry_res = subprocess.run(
+              [bin_path, "--dry-run"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          if dry_res.returncode != 0 or "Rust-browser Phase 1 initialized" not in dry_res.stdout:
+              raise SystemExit(
+                  f"--dry-run smoke test failed (rc={dry_res.returncode})\n"
+                  f"stdout:\n{dry_res.stdout}\nstderr:\n{dry_res.stderr}"
+              )
+          print("PASS: --dry-run")
+
+          # 3. Verify live --mcp-stdio JSON-RPC 2.0 initialize handshake
+          init_req = json.dumps(
+              {
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {
+                      "protocolVersion": "2026-07-28",
+                      "capabilities": {},
+                      "clientInfo": {"name": "ci-smoke-test", "version": "1.0.0"},
+                  },
+              }
+          ) + "\n"
+
+          mcp_res = subprocess.run(
+              [bin_path, "--mcp-stdio"],
+              input=init_req,
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          if mcp_res.returncode != 0:
+              raise SystemExit(
+                  f"--mcp-stdio exited with rc={mcp_res.returncode}\n"
+                  f"stdout:\n{mcp_res.stdout}\nstderr:\n{mcp_res.stderr}"
+              )
+
+          lines = [line.strip() for line in mcp_res.stdout.splitlines() if line.strip()]
+          if not lines:
+              raise SystemExit(
+                  f"--mcp-stdio produced empty stdout\nstderr:\n{mcp_res.stderr}"
+              )
+
+          resp = json.loads(lines[0])
+          if resp.get("jsonrpc") != "2.0" or resp.get("id") != 1:
+              raise SystemExit(f"Unexpected JSON-RPC envelope: {resp}")
+          result = resp.get("result")
+          if not isinstance(result, dict):
+              raise SystemExit(f"Missing result in initialize response: {resp}")
+          if result.get("protocolVersion") != "2026-07-28":
+              raise SystemExit(
+                  f"Unexpected MCP protocolVersion: {result.get('protocolVersion')!r}"
+              )
+          server_info = result.get("serverInfo") or {}
+          server_name = server_info.get("name", "")
+          if not isinstance(server_name, str) or not server_name.startswith("rust-browser"):
+              raise SystemExit(f"Unexpected MCP serverInfo: {server_info!r}")
+          print(
+              f"PASS: --mcp-stdio initialize "
+              f"(protocolVersion={result['protocolVersion']}, server={server_name})"
+          )
+          PY
+
+      - name: Stage desktop bundle and generate SHA-256 checksums
+        shell: bash
+        env:
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          stage_dir="dist/${ARTIFACT_NAME}"
+          rm -rf dist
+          mkdir -p "${stage_dir}"
+
+          cp "${BIN_PATH}" "${stage_dir}/${BIN_NAME}"
+          cp README.md THIRD_PARTY_LICENSES.md "${stage_dir}/"
+          for license_file in LICENSE*; do
+            cp "${license_file}" "${stage_dir}/"
+          done
+
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+
+          "$PYTHON" - "${stage_dir}" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          stage = pathlib.Path(sys.argv[1])
+          entries = []
+          for file_path in sorted(p for p in stage.iterdir() if p.is_file()):
+              digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+              entries.append(f"{digest}  {file_path.name}")
+
+          checksums_path = stage / "SHA256SUMS.txt"
+          checksums_path.write_text("\n".join(entries) + "\n", encoding="utf-8")
+          print(checksums_path.read_text(encoding="utf-8"))
+          PY
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        run: |
+          set -euo pipefail
+          tar -C dist -czf "dist/${ARTIFACT_NAME}.tar.gz" "${ARTIFACT_NAME}"
+          python3 - "dist/${ARTIFACT_NAME}.tar.gz" "dist/SHA256SUMS.txt" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          archive = pathlib.Path(sys.argv[1])
+          out = pathlib.Path(sys.argv[2])
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          out.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8").strip())
+          PY
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stageDir = "dist\$env:ARTIFACT_NAME"
+          $archivePath = "dist\$env:ARTIFACT_NAME.zip"
+          Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
+          $hash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $env:ARTIFACT_NAME.zip" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding utf8NoBOM
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+  mobile-ffi-android:
+    name: Mobile C-ABI FFI (Android ARM64 & Linux Host)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Add Android ARM64 target stdlib
+        run: rustup target add aarch64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate C99 FFI header
+        run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
+
+      - name: Build host Linux staticlib (--no-default-features --release)
+        run: cargo build -p browser-app-ffi --no-default-features --release
+
+      - name: Check and build Android ARM64 FFI library (--no-default-features --release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p browser-app-ffi --no-default-features --target aarch64-linux-android
+
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          android_linker=""
+          if [ -n "${ndk_dir}" ] && [ -d "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            android_linker="$(ls "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin"/aarch64-linux-android*-clang 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -n "${android_linker}" ] && [ -x "${android_linker}" ]; then
+            echo "Building Android ARM64 staticlib + cdylib with NDK linker: ${android_linker}"
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${android_linker}" \
+              cargo build -p browser-app-ffi --no-default-features --release --target aarch64-linux-android
+          else
+            echo "Android NDK linker not found on runner; building Android ARM64 staticlib via cargo rustc"
+            cargo rustc -p browser-app-ffi --no-default-features --release --target aarch64-linux-android --lib --crate-type staticlib
+          fi
+
+      - name: Stage Android and Linux host FFI outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -rf dist/mobile-ffi-android
+          mkdir -p dist/mobile-ffi-android/include \
+                   dist/mobile-ffi-android/lib/linux-x86_64 \
+                   dist/mobile-ffi-android/lib/android-aarch64
+
+          cp crates/browser-app-ffi/include/browser_app_ffi.h dist/mobile-ffi-android/include/
+          cp target/release/libbrowser_app_ffi.a dist/mobile-ffi-android/lib/linux-x86_64/
+          cp target/aarch64-linux-android/release/libbrowser_app_ffi.a dist/mobile-ffi-android/lib/android-aarch64/
+          if [ -f target/aarch64-linux-android/release/libbrowser_app_ffi.so ]; then
+            cp target/aarch64-linux-android/release/libbrowser_app_ffi.so dist/mobile-ffi-android/lib/android-aarch64/
+          fi
+
+          cp README.md THIRD_PARTY_LICENSES.md dist/mobile-ffi-android/
+          for license_file in LICENSE*; do
+            cp "${license_file}" dist/mobile-ffi-android/
+          done
+
+      - name: Upload Android & Linux host FFI staging artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-ffi-android-staging
+          path: dist/mobile-ffi-android
+          retention-days: 1
+
+  mobile-ffi-ios:
+    name: Mobile C-ABI FFI (iOS ARM64 & macOS Host)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Add iOS ARM64 target stdlib
+        run: rustup target add aarch64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate C99 FFI header
+        run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
+
+      - name: Build host macOS staticlib (--no-default-features --release)
+        run: cargo build -p browser-app-ffi --no-default-features --release
+
+      - name: Check and build iOS ARM64 staticlib (--no-default-features --release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p browser-app-ffi --no-default-features --target aarch64-apple-ios
+          cargo rustc -p browser-app-ffi --no-default-features --release --target aarch64-apple-ios --lib --crate-type staticlib
+
+      - name: Stage iOS and macOS host FFI outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist/mobile-ffi-ios
+          mkdir -p dist/mobile-ffi-ios/lib/macos-aarch64 \
+                   dist/mobile-ffi-ios/lib/ios-aarch64
+
+          cp target/release/libbrowser_app_ffi.a dist/mobile-ffi-ios/lib/macos-aarch64/
+          cp target/aarch64-apple-ios/release/libbrowser_app_ffi.a dist/mobile-ffi-ios/lib/ios-aarch64/
+
+      - name: Upload iOS & macOS host FFI staging artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-ffi-ios-staging
+          path: dist/mobile-ffi-ios
+          retention-days: 1
+
+  mobile-ffi-bundle:
+    name: Package Unified Mobile C-ABI FFI Artifact
+    needs:
+      - mobile-ffi-android
+      - mobile-ffi-ios
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download staged mobile FFI artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist/rust-browser-mobile-ffi
+          pattern: mobile-ffi-*-staging
+          merge-multiple: true
+
+      - name: Verify C99 header and package mobile FFI bundle with SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="dist/rust-browser-mobile-ffi"
+
+          cc -std=c99 -Wall -Wextra -Werror -fsyntax-only "${bundle_dir}/include/browser_app_ffi.h"
+
+          for required in \
+            "${bundle_dir}/include/browser_app_ffi.h" \
+            "${bundle_dir}/lib/linux-x86_64/libbrowser_app_ffi.a" \
+            "${bundle_dir}/lib/android-aarch64/libbrowser_app_ffi.a" \
+            "${bundle_dir}/lib/macos-aarch64/libbrowser_app_ffi.a" \
+            "${bundle_dir}/lib/ios-aarch64/libbrowser_app_ffi.a" \
+            "${bundle_dir}/README.md" \
+            "${bundle_dir}/THIRD_PARTY_LICENSES.md"; do
+            if [ ! -f "${required}" ]; then
+              echo "ERROR: Missing expected mobile FFI artifact file: ${required}" >&2
+              exit 1
+            fi
+          done
+
+          python3 - "${bundle_dir}" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          entries = []
+          for file_path in sorted(p for p in root.rglob("*") if p.is_file()):
+              rel = file_path.relative_to(root).as_posix()
+              digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+              entries.append(f"{digest}  {rel}")
+
+          checksums_path = root / "SHA256SUMS.txt"
+          checksums_path.write_text("\n".join(entries) + "\n", encoding="utf-8")
+          print(checksums_path.read_text(encoding="utf-8"))
+          PY
+
+          tar -C dist -czf dist/rust-browser-mobile-ffi.tar.gz rust-browser-mobile-ffi
+          (cd dist && sha256sum rust-browser-mobile-ffi.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload unified mobile FFI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-browser-mobile-ffi
+          path: |
+            dist/rust-browser-mobile-ffi.tar.gz
+            dist/SHA256SUMS.txt
+          retention-days: 14

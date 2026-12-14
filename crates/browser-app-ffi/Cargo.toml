@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "Pure-Rust panic-safe C-ABI FFI bridge for embedding BrowserApp in Desktop, Android, and iOS host shells."
+keywords = ["ffi", "c-abi", "browser", "android", "ios"]
+categories = ["development-tools::ffi", "web-programming"]
 
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]

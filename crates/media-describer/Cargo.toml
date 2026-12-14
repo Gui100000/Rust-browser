@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "Async MediaDescriber trait and metadata/alt-text description scaffolding."
+keywords = ["media", "alt-text", "accessibility", "multimodal", "async"]
+categories = ["multimedia", "accessibility", "asynchronous"]
 
 [dependencies]
 browser-core = { path = "../browser-core", default-features = false }

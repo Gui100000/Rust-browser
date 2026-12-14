@@ -19,6 +19,8 @@ rust-version = "1.100.1"
 license = "MIT"
 authors = ["EnigMatematica"]
 repository = "https://github.com/Gui100000/Rust-browser"
+homepage = "https://github.com/Gui100000/Rust-browser#readme"
+documentation = "https://github.com/Gui100000/Rust-browser/blob/main/README.md"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

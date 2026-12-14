@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "4-channel document normalization bundle types (raw, markdown, semantic_graph, code_blocks) with 100% code indentation preservation."
+keywords = ["markdown", "normalization", "document", "ocr", "search"]
+categories = ["text-processing", "parser-implementations", "encoding"]
 
 [features]
 default = ["documents", "pdf", "search", "ocr"]

@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "Responsive, touch-and-desktop-ready UI architecture boundaries for PC, Tablet, and Phone."
+keywords = ["browser", "ui", "responsive", "accessibility", "accesskit"]
+categories = ["gui", "accessibility"]
 
 [features]
 default = []

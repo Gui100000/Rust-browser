@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "WebEngineBackend trait, DOM/ARIA semantic graph, deterministic Merkle diffing, and compatibility diagnostics."
+keywords = ["browser", "web-engine", "dom", "html", "wasm"]
+categories = ["web-programming", "parser-implementations", "gui"]
 
 [features]
 default = ["js", "layout", "wasmi"]

@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "Shared-state orchestration interfaces for MCP (rmcp-ready), CDP, and headless LLM web grounding endpoints."
+keywords = ["mcp", "cdp", "ai-agent", "llm", "browser"]
+categories = ["artificial-intelligence", "web-programming", "asynchronous"]
 
 [dependencies]
 browser-core.workspace = true

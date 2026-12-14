@@ -16,7 +16,10 @@ pub mod taint;
 pub mod url_policy;
 
 pub use circuit_breaker::{AntiLoopCircuitBreaker, CircuitBreakerStatus, MerkleCircuitBreaker};
-pub use config::{AgentConfig, BrowserConfig, ExecutionMode, PrivacyConfig};
+pub use config::{
+    AccessibilityConfig, AgentAutonomyLevel, AgentConfig, BrowserConfig, ExecutionMode,
+    PrivacyConfig,
+};
 pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
 pub use error::CoreError;
 pub use handoff::{ControlMode, HandoffController, HandoffReason, HandoffState};

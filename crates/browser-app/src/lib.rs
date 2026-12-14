@@ -14,7 +14,7 @@ use browser_core::{
     TrustLevel, ViewportSize,
 };
 use browser_migrator::{JsonPortableMigrator, PortableMigrationBundle, PortableMigrator};
-use browser_ui::{HeadlessUiShell, LayoutMode, SafeAreaInsets, UiShell};
+use browser_ui::{GranularSettingsModel, HeadlessUiShell, LayoutMode, SafeAreaInsets, UiShell};
 use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,7 @@ impl BrowserApp {
             }
         }
 
-        let ui = HeadlessUiShell::new(viewport, orchestrator.handoff().state());
+        let ui = HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
 
         Self {
             host_target,
@@ -109,6 +109,24 @@ impl BrowserApp {
             migrator: JsonPortableMigrator,
             media_describer: MetadataFallbackDescriber,
         }
+    }
+
+    /// Returns a shared reference to the active [`BrowserConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &BrowserConfig {
+        &self.config
+    }
+
+    /// Returns the active UI [`GranularSettingsModel`].
+    #[must_use]
+    pub fn settings(&self) -> &GranularSettingsModel {
+        self.ui.settings()
+    }
+
+    /// Updates UI settings and synchronizes them back onto [`BrowserConfig`].
+    pub fn update_settings(&mut self, settings: GranularSettingsModel) {
+        settings.apply_to_config(&mut self.config);
+        self.ui.update_settings(settings);
     }
 
     /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs or session state.
@@ -753,5 +771,59 @@ mod tests {
         assert_eq!(loaded.description, "Loaded from filesystem");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn browser_app_syncs_accessibility_and_autonomy_settings_across_startup_and_save() {
+        use browser_core::AgentAutonomyLevel;
+
+        let mut initial_cfg = BrowserConfig::default();
+        initial_cfg.accessibility.high_contrast_mode = true;
+        initial_cfg.accessibility.font_scale = 2.0;
+        initial_cfg.agent.autonomy_level = AgentAutonomyLevel::ReadOnly;
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            initial_cfg,
+            ViewportSize::new(1440, 900, 1.0),
+        );
+
+        // Startup propagates BrowserConfig into the UI shell settings
+        assert!(app.settings().high_contrast_mode);
+        assert!((app.settings().font_scale - 2.0).abs() < f32::EPSILON);
+        assert_eq!(app.settings().autonomy_level, AgentAutonomyLevel::ReadOnly);
+
+        // Updating settings through BrowserApp updates both UI shell and BrowserConfig
+        let mut updated = app.settings().clone();
+        updated.high_contrast_mode = false;
+        updated.font_scale = 4.5; // should clamp to 3.0
+        updated.autonomy_level = AgentAutonomyLevel::Autonomous;
+        app.update_settings(updated);
+
+        assert!(!app.settings().high_contrast_mode);
+        assert!((app.settings().font_scale - 3.0).abs() < f32::EPSILON);
+        assert_eq!(app.settings().autonomy_level, AgentAutonomyLevel::Autonomous);
+        assert!(!app.config().accessibility.high_contrast_mode);
+        assert!((app.config().accessibility.font_scale - 3.0).abs() < f32::EPSILON);
+        assert_eq!(
+            app.config().agent.autonomy_level,
+            AgentAutonomyLevel::Autonomous
+        );
+
+        // TOML round-trip reload into a new BrowserApp preserves updated settings
+        let saved_toml = app.config().to_toml().expect("config should serialize");
+        let reloaded_cfg =
+            BrowserConfig::from_toml(&saved_toml).expect("saved config should deserialize");
+        let reloaded_app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            reloaded_cfg,
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        assert!(!reloaded_app.settings().high_contrast_mode);
+        assert!((reloaded_app.settings().font_scale - 3.0).abs() < f32::EPSILON);
+        assert_eq!(
+            reloaded_app.settings().autonomy_level,
+            AgentAutonomyLevel::Autonomous
+        );
     }
 }

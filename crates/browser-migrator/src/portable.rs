@@ -52,13 +52,13 @@ pub struct PortableHistoryEntry {
 }
 
 /// Cross-platform portable settings snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortableSettings {
     pub config: BrowserConfig,
 }
 
 /// Self-contained portable migration bundle safe for Desktop, Android, and iOS.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortableMigrationBundle {
     pub schema_version: u32,
     pub bookmarks: Vec<PortableBookmark>,

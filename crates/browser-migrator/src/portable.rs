@@ -1,3 +1,5 @@
+use std::fmt;
+
 use browser_core::{BrowserConfig, config::validate_safe_url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -6,64 +8,124 @@ use thiserror::Error;
 pub const MAX_PORTABLE_BUNDLE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Errors returned during portable or desktop browser migration.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum MigrationError {
+    /// Failed to serialize or deserialize a portable migration bundle as JSON.
     #[error("serialization error: {0}")]
-    Serialization(String),
+    Serialization(#[from] serde_json::Error),
 
+    /// The decoded migration bundle uses an unsupported schema version.
     #[error("unsupported bundle version: {0}")]
     UnsupportedVersion(u32),
 
+    /// A requested desktop browser profile could not be located on disk.
     #[error("desktop profile not found: {0}")]
     ProfileNotFound(String),
 
+    /// A migration bundle failed security or schema validation rules.
     #[error("validation error: {0}")]
     Validation(String),
 
+    /// Desktop profile scraping was attempted without valid explicit user consent.
     #[error("unauthorized desktop profile access: {0}")]
     Unauthorized(String),
 
+    /// A desktop profile path failed traversal, tilde, root-containment, or symlink checks.
     #[error("invalid desktop profile path: {0}")]
     InvalidProfilePath(String),
 
+    /// An encoded portable migration bundle exceeded [`MAX_PORTABLE_BUNDLE_BYTES`].
     #[error(
         "portable migration bundle exceeds maximum size of {max_bytes} bytes (got {actual_bytes} bytes)"
     )]
     PayloadTooLarge {
+        /// Actual byte length of the rejected payload.
         actual_bytes: usize,
+        /// Maximum permitted byte length.
         max_bytes: usize,
     },
 }
 
 /// Cross-platform portable bookmark record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Implements a redacted [`fmt::Debug`] representation so bookmark titles,
+/// URLs, and folder names are not leaked into debug logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortableBookmark {
+    /// Human-readable title of the bookmark.
     pub title: String,
+    /// Destination URL of the bookmark.
     pub url: String,
+    /// Optional bookmark folder or collection name.
     pub folder: Option<String>,
 }
 
+impl fmt::Debug for PortableBookmark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortableBookmark")
+            .field("title", &"[REDACTED]")
+            .field("url", &"[REDACTED]")
+            .field("folder", &self.folder.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// Cross-platform portable browsing history record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Implements a redacted [`fmt::Debug`] representation so visited URLs and
+/// page titles are not leaked into debug logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortableHistoryEntry {
+    /// Visited page URL.
     pub url: String,
+    /// Recorded page title.
     pub title: String,
+    /// Number of recorded visits to this URL.
     pub visit_count: u64,
+}
+
+impl fmt::Debug for PortableHistoryEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortableHistoryEntry")
+            .field("url", &"[REDACTED]")
+            .field("title", &"[REDACTED]")
+            .field("visit_count", &self.visit_count)
+            .finish()
+    }
 }
 
 /// Cross-platform portable settings snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortableSettings {
+    /// Serialized browser configuration snapshot.
     pub config: BrowserConfig,
 }
 
 /// Self-contained portable migration bundle safe for Desktop, Android, and iOS.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Implements a redacted [`fmt::Debug`] representation that exposes only the
+/// schema version and item counts so bookmark URLs, history entries, and
+/// settings URLs are never leaked into debug logs.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortableMigrationBundle {
+    /// Schema format version (currently `1`).
     pub schema_version: u32,
+    /// Portable bookmark entries included in the bundle.
     pub bookmarks: Vec<PortableBookmark>,
+    /// Portable browsing history entries included in the bundle.
     pub history: Vec<PortableHistoryEntry>,
+    /// Portable browser configuration snapshot.
     pub settings: PortableSettings,
+}
+
+impl fmt::Debug for PortableMigrationBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortableMigrationBundle")
+            .field("schema_version", &self.schema_version)
+            .field("bookmarks_count", &self.bookmarks.len())
+            .field("history_count", &self.history.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PortableMigrationBundle {
@@ -81,18 +143,39 @@ impl Default for PortableMigrationBundle {
 
 /// Cross-platform portable import/export trait requiring zero desktop FS or OS keyring APIs.
 pub trait PortableMigrator: Send + Sync {
+    /// Serializes `bundle` into a portable string representation.
     fn export_bundle(&self, bundle: &PortableMigrationBundle) -> Result<String, MigrationError>;
+    /// Parses and validates an encoded portable migration bundle.
     fn import_bundle(&self, encoded: &str) -> Result<PortableMigrationBundle, MigrationError>;
 }
 
 /// Pure-Rust JSON implementation of [`PortableMigrator`].
+///
+/// # Examples
+///
+/// ```
+/// use browser_migrator::{
+///     JsonPortableMigrator, PortableBookmark, PortableMigrationBundle, PortableMigrator,
+/// };
+///
+/// let migrator = JsonPortableMigrator;
+/// let mut bundle = PortableMigrationBundle::default();
+/// bundle.bookmarks.push(PortableBookmark {
+///     title: "Rust".to_owned(),
+///     url: "https://www.rust-lang.org".to_owned(),
+///     folder: Some("Dev".to_owned()),
+/// });
+///
+/// let encoded = migrator.export_bundle(&bundle).expect("export should succeed");
+/// let decoded = migrator.import_bundle(&encoded).expect("import should succeed");
+/// assert_eq!(decoded, bundle);
+/// ```
 #[derive(Debug, Default, Clone, Copy)]
 pub struct JsonPortableMigrator;
 
 impl PortableMigrator for JsonPortableMigrator {
     fn export_bundle(&self, bundle: &PortableMigrationBundle) -> Result<String, MigrationError> {
-        serde_json::to_string_pretty(bundle)
-            .map_err(|err| MigrationError::Serialization(err.to_string()))
+        Ok(serde_json::to_string_pretty(bundle)?)
     }
 
     fn import_bundle(&self, encoded: &str) -> Result<PortableMigrationBundle, MigrationError> {
@@ -103,8 +186,7 @@ impl PortableMigrator for JsonPortableMigrator {
             });
         }
 
-        let bundle: PortableMigrationBundle = serde_json::from_str(encoded)
-            .map_err(|err| MigrationError::Serialization(err.to_string()))?;
+        let bundle: PortableMigrationBundle = serde_json::from_str(encoded)?;
         if bundle.schema_version != 1 {
             return Err(MigrationError::UnsupportedVersion(bundle.schema_version));
         }
@@ -274,13 +356,14 @@ mod tests {
     fn import_bundle_rejects_oversized_payload_before_deserialization() {
         let migrator = JsonPortableMigrator;
         let oversized = " ".repeat(MAX_PORTABLE_BUNDLE_BYTES + 1);
-        assert_eq!(
+        assert!(matches!(
             migrator.import_bundle(&oversized),
             Err(MigrationError::PayloadTooLarge {
-                actual_bytes: MAX_PORTABLE_BUNDLE_BYTES + 1,
-                max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
-            })
-        );
+                actual_bytes,
+                max_bytes,
+            }) if actual_bytes == MAX_PORTABLE_BUNDLE_BYTES + 1
+                && max_bytes == MAX_PORTABLE_BUNDLE_BYTES
+        ));
     }
 
     #[test]
@@ -293,15 +376,69 @@ mod tests {
                 ..PortableMigrationBundle::default()
             };
             let encoded = migrator.export_bundle(&bundle).expect("export");
-            assert_eq!(
+            assert!(matches!(
                 migrator.import_bundle(&encoded),
-                Err(MigrationError::UnsupportedVersion(bad_version))
-            );
+                Err(MigrationError::UnsupportedVersion(version)) if version == bad_version
+            ));
         }
 
-        assert!(matches!(
-            migrator.import_bundle("{not valid json"),
-            Err(MigrationError::Serialization(_))
-        ));
+        let err = migrator
+            .import_bundle("{not valid json")
+            .expect_err("malformed JSON must fail");
+        assert!(matches!(err, MigrationError::Serialization(_)));
+    }
+
+    #[test]
+    fn serialization_error_preserves_serde_json_error_source() {
+        use std::error::Error;
+
+        let migrator = JsonPortableMigrator;
+        let err = migrator
+            .import_bundle("{invalid json")
+            .expect_err("invalid JSON should return MigrationError::Serialization");
+
+        assert!(matches!(err, MigrationError::Serialization(_)));
+        let source = err
+            .source()
+            .expect("MigrationError::Serialization must expose underlying error source");
+        assert!(source.downcast_ref::<serde_json::Error>().is_some());
+    }
+
+    #[test]
+    fn portable_types_redact_sensitive_fields_in_debug_output() {
+        let bookmark = PortableBookmark {
+            title: "Secret Banking Portal".to_owned(),
+            url: "https://bank.example.org/account?token=secret123".to_owned(),
+            folder: Some("Private Finance".to_owned()),
+        };
+        let bookmark_debug = format!("{bookmark:?}");
+        assert!(bookmark_debug.contains("PortableBookmark"));
+        assert!(!bookmark_debug.contains("Secret Banking Portal"));
+        assert!(!bookmark_debug.contains("bank.example.org"));
+        assert!(!bookmark_debug.contains("secret123"));
+        assert!(!bookmark_debug.contains("Private Finance"));
+
+        let history = PortableHistoryEntry {
+            url: "https://medical.example.org/records/42".to_owned(),
+            title: "Confidential Lab Results".to_owned(),
+            visit_count: 7,
+        };
+        let history_debug = format!("{history:?}");
+        assert!(history_debug.contains("PortableHistoryEntry"));
+        assert!(history_debug.contains("7"));
+        assert!(!history_debug.contains("medical.example.org"));
+        assert!(!history_debug.contains("Confidential Lab Results"));
+
+        let mut bundle = PortableMigrationBundle::default();
+        bundle.settings.config.default_homepage = "https://private-home.example.org".to_owned();
+        bundle.bookmarks.push(bookmark);
+        bundle.history.push(history);
+        let bundle_debug = format!("{bundle:?}");
+        assert!(bundle_debug.contains("PortableMigrationBundle"));
+        assert!(bundle_debug.contains("bookmarks_count: 1"));
+        assert!(bundle_debug.contains("history_count: 1"));
+        assert!(!bundle_debug.contains("bank.example.org"));
+        assert!(!bundle_debug.contains("medical.example.org"));
+        assert!(!bundle_debug.contains("private-home.example.org"));
     }
 }

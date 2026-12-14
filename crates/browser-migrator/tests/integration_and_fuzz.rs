@@ -117,10 +117,10 @@ fn portable_migrator_rejects_downgrades_unsafe_urls_and_oversized_payloads() {
         ..PortableMigrationBundle::default()
     };
     let encoded = migrator.export_bundle(&bad_version).expect("export");
-    assert_eq!(
+    assert!(matches!(
         migrator.import_bundle(&encoded),
         Err(MigrationError::UnsupportedVersion(99))
-    );
+    ));
 
     let oversized = "a".repeat(browser_migrator::portable::MAX_PORTABLE_BUNDLE_BYTES + 1);
     assert!(matches!(

@@ -633,6 +633,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             .services
             .tab_context_registry
             .remove_tab_context(tab_id);
+        self.services
+            .clear_agent_translation_override_for_tab(tab_id);
 
         // Wake parked waiters strictly outside any registry lock.
         removed.handoff_gate.notify_closed();

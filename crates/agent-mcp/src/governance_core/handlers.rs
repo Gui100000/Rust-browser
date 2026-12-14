@@ -9,8 +9,10 @@ use crate::protocol::{AgentError, McpToolCall, McpToolResponse};
 use crate::session_handoff::SessionHandoffWorkspace;
 
 use super::{
-    ActionLogDeleteTarget, GovernanceServices, PreAuthRevokeTarget, execute_pre_auth_respond,
-    execute_tab_context_inspect, execute_tab_context_selective_copy, execute_tab_context_set_mode,
+    ActionLogDeleteTarget, GovernanceServices, PreAuthRevokeTarget,
+    execute_get_agent_translation_override, execute_pre_auth_respond,
+    execute_set_agent_translation_override, execute_tab_context_inspect,
+    execute_tab_context_selective_copy, execute_tab_context_set_mode,
     parse_action_log_analyze_arguments, parse_action_log_delete_arguments,
     parse_action_log_export_arguments, parse_action_log_filter, parse_bridge_inspect_arguments,
     parse_bridge_intervene_arguments, parse_handoff_delete_arguments, parse_handoff_list_arguments,
@@ -467,6 +469,25 @@ pub(crate) fn try_execute_privileged_mcp_tool(
                 return Some(Err(AgentError::Core(CoreError::TabNotFound(TabId(0)))));
             };
             Some(execute_tab_context_inspect(services, tab_id))
+        }
+        "set_agent_translation_override" => {
+            let Some(tab_id) = target_tab else {
+                return Some(Err(AgentError::Core(CoreError::TabNotFound(TabId(0)))));
+            };
+            Some(execute_set_agent_translation_override(
+                services,
+                tab_id,
+                &call.arguments,
+                actor,
+                call.trust,
+                correlation_id,
+            ))
+        }
+        "get_agent_translation_override" if call.trust == TrustLevel::UserDirect => {
+            let Some(tab_id) = target_tab else {
+                return Some(Err(AgentError::Core(CoreError::TabNotFound(TabId(0)))));
+            };
+            Some(Ok(execute_get_agent_translation_override(services, tab_id)))
         }
         "pre_auth_revoke" => {
             if call.trust != TrustLevel::UserDirect {

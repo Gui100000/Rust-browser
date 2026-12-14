@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use browser_core::{
     ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind, AuditOutcome, AuditRecord,
@@ -10,7 +11,7 @@ use browser_core::{
     ValidatedUrl, VaultConfig, WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, NormalizedBundle};
-use web_engine::{SemanticDiff, SemanticGraph};
+use web_engine::{AuthorizedAgentTranslationOverride, SemanticDiff, SemanticGraph};
 
 use crate::multi_agent_bridge::{HumanInspectionPolicy, MultiAgentBridge};
 use crate::protocol::{
@@ -31,6 +32,8 @@ pub(crate) struct GovernanceServices {
     pub action_log: BrowserActionLogStore,
     pub pre_auth_store: PreAuthorizationStore,
     pub tab_context_registry: TabContextRegistry,
+    pub agent_translation_overrides: RwLock<BTreeMap<TabId, AuthorizedAgentTranslationOverride>>,
+    pub exact_copy_export_dir: RwLock<Option<PathBuf>>,
     pub subscription_events: Mutex<VecDeque<SubscriptionEvent>>,
 }
 
@@ -49,8 +52,17 @@ impl GovernanceServices {
             action_log: BrowserActionLogStore::new(),
             pre_auth_store: PreAuthorizationStore::new(),
             tab_context_registry: TabContextRegistry::new(),
+            agent_translation_overrides: RwLock::new(BTreeMap::new()),
+            exact_copy_export_dir: RwLock::new(None),
             subscription_events: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub(crate) fn clear_agent_translation_override_for_tab(&self, tab_id: TabId) {
+        self.agent_translation_overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&tab_id);
     }
 
     pub(crate) fn enqueue_subscription_event(&self, event: SubscriptionEvent) {

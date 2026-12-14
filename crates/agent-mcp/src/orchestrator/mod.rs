@@ -7,6 +7,7 @@ mod tab_context;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod translation_and_copy;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

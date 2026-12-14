@@ -16,6 +16,7 @@ mod pipeline;
 mod policy;
 mod services;
 mod tab_context;
+mod translation_and_copy;
 
 pub use tab_context::TabContextInspection;
 
@@ -53,6 +54,12 @@ pub(crate) use tab_context::{
     inspect_tab_context_inner, map_tab_context_error, opt_in_unified_shared_inner,
     parse_optional_auth_message_arg, restore_dual_isolated_inner,
     selective_copy_human_to_agent_inner,
+};
+pub(crate) use translation_and_copy::{
+    agent_translation_override_inner, clear_agent_translation_override_inner,
+    execute_exact_copy_text, execute_get_agent_translation_override,
+    execute_set_agent_translation_override, prepare_exact_copy_document_inner,
+    set_agent_translation_override_inner,
 };
 
 /// Maximum number of concurrent active MCP resource subscriptions per orchestrator.

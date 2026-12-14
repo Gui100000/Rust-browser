@@ -16,6 +16,7 @@ use crate::diagnostics::{
 use crate::dom::{DomDocument, MAX_DOM_DEPTH};
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
+use crate::render::{CpuSoftwareRenderer, RenderedFrame, ScreenshotRenderer};
 use crate::semantic::{
     AriaRole, BoundingBox, NodeId, NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode,
     extract_semantic_graph_from_dom,
@@ -903,6 +904,15 @@ pub trait WebEngineBackend: Send + Sync {
             diagnostic: Some(unsupported_wasm_diagnostic()),
         })
     }
+
+    /// Renders the current viewport to a PNG [`RenderedFrame`] using the GPU-free
+    /// [`CpuSoftwareRenderer`], optionally overlaying Set-of-Mark visual grounding badges.
+    fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
+        let viewport = LayoutViewport::default();
+        let graph = self.extract_semantic_graph();
+        let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
+        CpuSoftwareRenderer::new().render_png(&graph, som.as_ref(), viewport)
+    }
 }
 
 /// Concrete 100% Pure-Rust [`WebEngineBackend`] combining `html5ever` DOM/CSS parsing,
@@ -1234,6 +1244,12 @@ impl WebEngineBackend for PureRustWebEngine {
             output: None,
             diagnostic: Some(diag),
         })
+    }
+
+    fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
+        let viewport = self.viewport_metrics();
+        let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
+        CpuSoftwareRenderer::new().render_png(&self.graph, som.as_ref(), viewport)
     }
 }
 

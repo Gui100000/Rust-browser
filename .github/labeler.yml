@@ -1,5 +1,5 @@
 # Auto-label rules for actions/labeler@v7
-# Matches the 8-crate workspace layout in Cargo.toml plus repo-level areas.
+# Matches the 9-crate workspace layout in Cargo.toml plus repo-level areas.
 
 browser-core:
   - changed-files:
@@ -40,6 +40,11 @@ browser-app:
   - changed-files:
       - any-glob-to-any-file:
           - "crates/browser-app/**"
+
+browser-app-ffi:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-app-ffi/**"
 
 ci:
   - changed-files:

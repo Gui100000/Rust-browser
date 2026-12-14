@@ -1,0 +1,39 @@
+# Rust-browser
+
+> A 100% Pure Rust, cross-device (Desktop, Tablet, Phone) AI-native hybrid browser with triple-mode shared-state orchestration (Human GUI, Autonomous MCP/CDP Agent, Headless LLM Grounding), Zero-Token Sleep handoff, and strict permissive licensing.
+
+Rust-browser is organized as a strict 9-crate Directed Acyclic Graph (DAG) workspace targeting Rust 2024 (`rust-toolchain.toml`: `1.100.1`) with zero C/C++ `-sys` crates enforced by `deny.toml`. Phases 1–2 and core Phases 3–5 foundations are implemented on `main`; concrete network transports, live GPU/GUI chrome, desktop profile scrapers, and Phase 6 local ML backends remain planned behind clean traits.
+
+## Core Documentation
+
+- [README](./README.md): Workspace overview, 9-crate dependency DAG, implemented vs. planned status, and local verification commands.
+- [Architecture](./docs/architecture.md): Expanded 9-crate DAG, trait boundaries, `#![forbid(unsafe_code)]` invariants, and triple-mode orchestration.
+- [Security Model](./docs/security.md): Fail-closed taint firewall, 3-action anti-loop circuit breaker, Zero-Token Sleep (`WaitingForHuman`), audit/disclosure, BYOK vault, WASI/terminal HITL boundaries, and supply-chain governance.
+- [Roadmap](./docs/roadmap.md): 6-phase roadmap with entry/exit gates separating implemented `main` features from planned work.
+- [GitHub Automation](./docs/github-automation.md): CI/CD workflows (`ci.yml`, `docs.yml`, `pr-automation.yml`, `pr-recovery.yml`, `release.yml`), release targets/SBOMs, and repository settings.
+- [Contributing](./CONTRIBUTING.md): Rust toolchain setup, `deny.toml` Pure-Rust/license rules, local verification commands, and PR expectations.
+- [Changelog](./CHANGELOG.md): Keep a Changelog summary of implemented milestones on `main`.
+- [Agents Guide](./AGENTS.md): Mandatory navigation order, workspace boundary rules, and security invariants for AI coding agents.
+- [Cross-Device Strategy](./docs/cross-device.md): Desktop/Tablet/Phone breakpoints, embeddable `BrowserApp` boundary, and `--no-default-features` portability.
+
+## Workspace Crates
+
+- [browser-core](./crates/browser-core/README.md): Domain types, TOML config, tab/session manager, Handoff controller (Zero-Token Sleep), circuit breaker, taint firewall, audit sink, BYOK vault, WASI/terminal sandbox boundaries, rights policy, action logs, pre-authorizations, and `DeviceFormFactor`.
+- [web-engine](./crates/web-engine/README.md): `WebEngineBackend` & `AsyncWebEngineBackend`, `PureRustWebEngine` (`html5ever`, `taffy`, worker-thread `BoaJsRuntime`, optional `adblock`), `wasmi` `WasmRuntime`, CPU PNG/SoM rasterizer, viewport video recording, translation engine, and Merkle semantic diffing.
+- [file-normalizer](./crates/file-normalizer/README.md): Two-layer 4-channel document normalization (`PlainTextNormalizer`, `HtmlNormalizer`, optional `yolowdoc`/`yolowpdf`/`ocrs`, `tantivy` BM25 search) with 100% code indentation preservation and Pure-Rust bidirectional media format conversion.
+- [media-describer](./crates/media-describer/README.md): Async `MediaDescriber` trait, `MetadataFallbackDescriber`, and functional/visual site text description (ready for Phase 6 local ML).
+- [agent-mcp](./crates/agent-mcp/README.md): `SharedStateOrchestrator` & per-tab `AsyncSharedStateOrchestrator`, MCP `2026-07-28` handoff tickets, `HandoffWaitGate`, action checkpointing/rollback, multi-agent & non-agentic LLM bridge, `CdpBridge`, and headless LLM `GroundingEndpoint`.
+- [browser-migrator](./crates/browser-migrator/README.md): Portable JSON migration (`JsonPortableMigrator`), Argon2id+XChaCha20Poly1305 encrypted exports, Netscape HTML & CSV formats, read-only Pure-Rust SQLite 3 B-tree parser, and desktop-gated `desktop-profiles` scaffolding.
+- [browser-ui](./crates/browser-ui/README.md): Responsive PC/Tablet/Phone layout breakpoints, unified input, HiDPI/WCAG 2.2 preferences, opt-in AccessKit `0.25.2` bridge, main-thread `UiHost` boundary, and `HeadlessUiShell`.
+- [browser-app](./crates/browser-app/README.md): Embeddable `BrowserApp` library and unified desktop CLI entrypoint (`--headless`), desktop-gated `FileAuditSink` & `DesktopOsTerminalRunner`, and Pure-Rust TLS provider policy.
+- [browser-app-ffi](./crates/browser-app-ffi/README.md): Panic-safe Pure-Rust C-ABI FFI bridge (`rlib`, `staticlib`, `cdylib`) and C99 header (`include/browser_app_ffi.h`) for Desktop, Android, and iOS host shells.
+
+## Optional
+
+- [Security Policy](./SECURITY.md): Private vulnerability disclosure policy and response SLAs.
+- [Privacy Policy](./PRIVACY.md): Zero-telemetry disclosure, GDPR/CCPA data flows, and external LLM data-sharing boundaries.
+- [Accessibility](./ACCESSIBILITY.md): WCAG 2.2 settings and AccessKit native accessibility roadmap.
+- [Support](./SUPPORT.md): Support, troubleshooting, and Q&A routing.
+- [Code of Conduct](./CODE_OF_CONDUCT.md): Contributor Covenant v2.1 community standards.
+- [Third-Party Licenses](./THIRD_PARTY_LICENSES.md): Auto-generated crate license inventory and `MPL-2.0` source-availability notices.
+- [Repository State Manifest](./repo-state.json): Machine-readable workspace crate list, governance files, and Pure-Rust policy manifest.

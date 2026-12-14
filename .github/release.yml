@@ -1,0 +1,58 @@
+# Automated release note categories for `gh release create --generate-notes`
+# Uses labels defined in .github/labeler.yml plus standard GitHub issue/PR labels.
+
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+      - wontfix
+  categories:
+    - title: Features
+      labels:
+        - enhancement
+        - feature
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Security & Privacy
+      labels:
+        - security
+        - privacy
+    - title: Architecture & Pure-Rust
+      labels:
+        - browser-core
+        - browser-app
+        - browser-migrator
+        - architecture
+    - title: Agent/MCP
+      labels:
+        - agent-mcp
+    - title: Web Engine & Normalization
+      labels:
+        - web-engine
+        - file-normalizer
+        - media-describer
+    - title: UI & Accessibility
+      labels:
+        - browser-ui
+        - accessibility
+    - title: FFI & Mobile
+      labels:
+        - browser-app-ffi
+        - mobile
+        - ffi
+    - title: Docs & Governance
+      labels:
+        - docs
+    - title: Maintenance
+      labels:
+        - ci
+        - dependencies
+        - chore
+        - auto-merge
+    - title: Other Changes
+      labels:
+        - "*"

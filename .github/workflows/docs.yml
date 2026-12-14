@@ -37,6 +37,10 @@ jobs:
               "README.md",
               "CONTRIBUTING.md",
               "AGENTS.md",
+              "CODE_OF_CONDUCT.md",
+              "SUPPORT.md",
+              "CHANGELOG.md",
+              "llms.txt",
               "PRIVACY.md",
               "SECURITY.md",
               "ACCESSIBILITY.md",
@@ -45,6 +49,7 @@ jobs:
               "docs/roadmap.md",
               "docs/security.md",
               "docs/cross-device.md",
+              "docs/github-automation.md",
               "docs/adr/template.md",
               "docs/adr/0001-pure-rust-workspace-boundaries.md",
               "crates/browser-core/README.md",
@@ -80,6 +85,10 @@ jobs:
               Path("README.md"),
               Path("CONTRIBUTING.md"),
               Path("AGENTS.md"),
+              Path("CODE_OF_CONDUCT.md"),
+              Path("SUPPORT.md"),
+              Path("CHANGELOG.md"),
+              Path("llms.txt"),
               Path("PRIVACY.md"),
               Path("SECURITY.md"),
               Path("ACCESSIBILITY.md"),
@@ -156,3 +165,60 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
+
+      - name: Prepare rustdoc root redirect for GitHub Pages
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        run: |
+          cat > target/doc/index.html <<'HTML'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta http-equiv="refresh" content="0; url=browser_app/index.html">
+            <title>Rust-browser API Documentation</title>
+          </head>
+          <body>
+            <p>Redirecting to <a href="browser_app/index.html">Rust-browser rustdoc (<code>browser_app</code>)</a>...</p>
+          </body>
+          </html>
+          HTML
+
+      - name: Upload rustdoc GitHub Pages artifact
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/doc
+
+  deploy-pages:
+    name: Deploy Rustdoc to GitHub Pages
+    needs: docs-lint
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check if GitHub Pages (GitHub Actions source) is enabled
+        id: check-pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          build_type="$(gh api "repos/$REPO/pages" --jq '.build_type // ""' 2>/dev/null || true)"
+          if [ "$build_type" = "workflow" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "GitHub Pages is enabled with GitHub Actions workflow publishing."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GitHub Pages (GitHub Actions source) is not enabled on $REPO yet (build_type='${build_type:-none}'). Skipping deployment without failing CI; rustdoc Pages artifact was uploaded."
+          fi
+
+      - name: Deploy rustdoc artifact to GitHub Pages
+        id: deployment
+        if: steps.check-pages.outputs.enabled == 'true'
+        uses: actions/deploy-pages@v4

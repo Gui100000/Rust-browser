@@ -1,0 +1,10 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+# Staged native FFI binaries copied during CI or local builds
+app/src/main/jniLibs/

@@ -1,0 +1,325 @@
+#[cfg(feature = "adblock")]
+use web_engine::{AdblockContentBlocker, ContentBlocker};
+#[cfg(feature = "js")]
+use web_engine::BoaJsRuntime;
+use web_engine::{
+    AriaRole, CompatibilityAnalyzer, CompatibilitySeverity, DisabledJsRuntime, DomDocument,
+    EngineError, EngineNavigationPolicy, JsExecutionLimits, JsPageContext, JsRuntime,
+    NoopContentBlocker, PureRustWebEngine, TokenBudgetFilter, WebEngineBackend, WebFeatureCategory,
+    compute_layout, extract_semantic_graph_from_dom,
+};
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        (self.next_u64() as usize) % upper
+    }
+
+    fn gen_html_fragment(&mut self, max_tokens: usize) -> String {
+        const TOKENS: &[&str] = &[
+            "<div>",
+            "</div>",
+            "<span>",
+            "</span>",
+            "<pre><code>",
+            "</code></pre>",
+            "<button style=\"width: 120px; height: 32px\">",
+            "</button>",
+            "<a href=\"https://example.org\">",
+            "</a>",
+            "<style>.x { display: -webkit-box; white-space: pre; /* unclosed }</style>",
+            "<script>function ( { while(true){} document.write('x'); }</script>",
+            "<input type=\"checkbox\" aria-label=\"ok\">",
+            "<!-- comment",
+            "-->",
+            "<![CDATA[raw]]>",
+            "   indented\tline\n",
+            "&lt;escaped&gt;",
+            "<embed src=\"x.swf\">",
+            "<p style=\"display: none\">hidden</p>",
+        ];
+        let count = self.gen_range(max_tokens) + 1;
+        let mut out = String::with_capacity(count * 24);
+        for _ in 0..count {
+            out.push_str(TOKENS[self.gen_range(TOKENS.len())]);
+        }
+        out
+    }
+}
+
+#[test]
+fn integration_pure_rust_engine_dom_semantic_diff_som_and_policy() {
+    let mut engine = PureRustWebEngine::new()
+        .with_navigation_policy(EngineNavigationPolicy::default())
+        .with_content_blocker(Box::new(NoopContentBlocker));
+
+    // SSRF & dangerous schemes are rejected before updating current_url.
+    for blocked in [
+        "http://127.0.0.1:8080/",
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+    ] {
+        assert!(matches!(
+            engine.navigate(blocked),
+            Err(EngineError::NavigationFailed { .. })
+        ));
+    }
+    assert_eq!(engine.current_url(), "about:blank");
+
+    let html_v1 = r#"<!doctype html>
+    <html>
+      <head>
+        <title>Workspace Portal</title>
+        <style>.legacy { display: -webkit-box; }</style>
+      </head>
+      <body>
+        <nav><a href="https://docs.rs">Docs</a></nav>
+        <main>
+          <h1>Portal</h1>
+          <button style="width: 150px; height: 40px;">Launch</button>
+          <p style="display: none;">Invisible</p>
+        </main>
+      </body>
+    </html>"#;
+
+    engine.load_html("https://portal.example.org/", html_v1);
+    assert!(engine.take_semantic_diff().is_none());
+
+    let graph = engine.extract_semantic_graph();
+    assert_eq!(graph.title, "Workspace Portal");
+    assert_eq!(graph.navigation_links().len(), 1);
+    assert!(graph.nodes.values().all(|n| n.text != "Invisible"));
+
+    let filtered = graph.filtered_view(&TokenBudgetFilter {
+        max_tokens: Some(128),
+        interactive_only: true,
+        allowed_roles: None,
+        include_attributes: false,
+    });
+    assert!(filtered.nodes.values().any(|n| n.role == AriaRole::Button));
+    assert!(filtered.nodes.values().all(|n| n.attributes.is_empty()));
+
+    let som = engine.capture_set_of_mark(1280, 720);
+    assert_eq!(som.items.len(), 2);
+    assert!(
+        engine
+            .diagnostics()
+            .iter()
+            .any(|d| d.category == WebFeatureCategory::NonStandardCss
+                && d.severity == CompatibilitySeverity::Warning)
+    );
+
+    let html_v2 = html_v1.replace("Launch", "Running");
+    engine.load_html("https://portal.example.org/", &html_v2);
+    let diff = engine
+        .take_semantic_diff()
+        .expect("second call should emit incremental diff");
+    assert!(!diff.is_empty());
+    assert!(diff.modified.iter().any(|n| n.text == "Running"));
+}
+
+#[test]
+fn integration_disabled_js_runtime_and_limits_defaults() {
+    let limits = JsExecutionLimits::default();
+    assert!(limits.loop_iteration_limit > 0);
+    assert!(limits.recursion_limit > 0);
+    assert!(limits.max_script_bytes > 0);
+
+    let mut rt = DisabledJsRuntime;
+    let err = rt
+        .eval("1 + 2", &JsPageContext::default())
+        .expect_err("disabled JS runtime must return ScriptError");
+    assert!(matches!(err, EngineError::ScriptError(_)));
+
+    let mut engine = PureRustWebEngine::new().with_js_runtime(Box::new(DisabledJsRuntime));
+    assert!(matches!(
+        engine.evaluate_script("1 + 1"),
+        Err(EngineError::ScriptError(_))
+    ));
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn feature_js_boa_runtime_evaluates_and_enforces_limits() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/dashboard",
+        "<html><head><title>JS Integration</title></head><body></body></html>",
+    );
+    let out = engine
+        .evaluate_script("document.title + ' | ' + location.href + ' | ' + (20 + 22)")
+        .expect("boa_engine should evaluate valid ECMAScript");
+    assert_eq!(
+        out,
+        "JS Integration | https://app.example.org/dashboard | 42"
+    );
+
+    let mut tight = BoaJsRuntime::with_limits(JsExecutionLimits {
+        loop_iteration_limit: 16,
+        recursion_limit: 16,
+        stack_size_limit: 256,
+        backtrace_limit: 8,
+        max_script_bytes: 128,
+    });
+    let ctx = JsPageContext {
+        url: "https://app.example.org".to_owned(),
+        title: "Tight".to_owned(),
+    };
+    assert!(matches!(
+        tight.eval("while (true) {}", &ctx),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert!(matches!(
+        tight.eval("(function f(n){ return f(n+1); })(0)", &ctx),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert!(matches!(
+        tight.eval(&"a".repeat(200), &ctx),
+        Err(EngineError::ScriptError(_))
+    ));
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn feature_layout_taffy_computes_flexbox_and_handles_deep_nesting() {
+    let html = r#"<html><body>
+        <div style="display: flex; flex-direction: row; padding: 8px;">
+            <button style="width: 100px; height: 40px;">First</button>
+            <button style="width: 120px; height: 40px;">Second</button>
+        </div>
+    </body></html>"#;
+    let doc = DomDocument::parse_html(html);
+    let bounds = compute_layout(&doc, 1280, 720);
+
+    let buttons: Vec<_> = doc
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(&n.data, web_engine::DomNodeData::Element(el) if el.tag_name == "button")
+        })
+        .collect();
+    assert_eq!(buttons.len(), 2);
+    let b1 = bounds
+        .get(&buttons[0].id)
+        .expect("first button should have bounds");
+    let b2 = bounds
+        .get(&buttons[1].id)
+        .expect("second button should have bounds");
+    assert!((b1.width - 100.0).abs() < 0.01);
+    assert!((b2.width - 120.0).abs() < 0.01);
+    assert!(
+        b2.x > b1.x,
+        "row flexbox should place second button to the right of first"
+    );
+}
+
+#[cfg(feature = "adblock")]
+#[test]
+fn feature_adblock_blocks_trackers_and_gates_engine_navigation() {
+    let blocker = AdblockContentBlocker::from_filter_list(
+        "||ads.example.com^\n||tracker.example.net/pixel.js\n@@||allowed.ads.example.com^\n",
+    );
+    assert!(
+        blocker
+            .check_request(
+                "https://ads.example.com/banner.js",
+                "https://news.example.org",
+                "script"
+            )
+            .blocked
+    );
+    assert!(
+        !blocker
+            .check_request(
+                "https://allowed.ads.example.com/ok.js",
+                "https://news.example.org",
+                "script"
+            )
+            .blocked
+    );
+    assert!(
+        blocker
+            .check_request("not-a-valid-url", "https://news.example.org", "document")
+            .blocked
+    );
+
+    let mut engine = PureRustWebEngine::new().with_content_blocker(Box::new(blocker));
+    assert!(matches!(
+        engine.navigate("https://ads.example.com/landing"),
+        Err(EngineError::NavigationFailed { .. })
+    ));
+    engine
+        .navigate("https://news.example.org/article")
+        .expect("non-blocked URL should navigate");
+    assert_eq!(engine.current_url(), "https://news.example.org/article");
+}
+
+#[test]
+fn fuzz_dom_document_layout_semantic_and_diagnostics_no_panics() {
+    let mut rng = SplitMix64::new(0xD0A1_F022_0000_0001);
+    for _ in 0..120 {
+        let html = rng.gen_html_fragment(32);
+        let doc = DomDocument::parse_html(&html);
+        let bounds = compute_layout(&doc, 1024, 768);
+        let graph = extract_semantic_graph_from_dom("https://fuzz.example.org/", &doc, &bounds);
+        let _ = graph.merkle_root_hash();
+        let _ = CompatibilityAnalyzer::analyze_document(&doc);
+    }
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn fuzz_boa_js_runtime_adversarial_scripts_no_panics() {
+    let mut rng = SplitMix64::new(0xB0A0_F022_0000_0002);
+    let mut rt = BoaJsRuntime::with_limits(JsExecutionLimits {
+        loop_iteration_limit: 250,
+        recursion_limit: 24,
+        stack_size_limit: 256,
+        backtrace_limit: 8,
+        max_script_bytes: 256,
+    });
+    let fragments = [
+        "1 + 2",
+        "while(true){}",
+        "for(;;){}",
+        "function(",
+        "throw new Error('x')",
+        "({toString(){while(true){}}})",
+        "document.title",
+        "location.href",
+        "((f)=>f(f))((f)=>f(f))",
+        "try { JSON.parse('{') } catch (e) { e.message }",
+        "Array(50).fill(1).join(',')",
+        "`${1+1}`",
+    ];
+    let ctx = JsPageContext {
+        url: "https://fuzz.example.org/?q=\"'\\\n".to_owned(),
+        title: "Fuzz <script>".to_owned(),
+    };
+
+    for _ in 0..64 {
+        let parts = rng.gen_range(3) + 1;
+        let mut script = String::new();
+        for _ in 0..parts {
+            script.push_str(fragments[rng.gen_range(fragments.len())]);
+            script.push(';');
+        }
+        let _ = rt.eval(&script, &ctx);
+    }
+}

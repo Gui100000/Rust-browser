@@ -1,12 +1,12 @@
 use browser_core::{
-    ActionSensitivity, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode, CoreError,
-    DefaultTaintFirewall, HandoffController, HandoffReason, HandoffState, HookDecision,
+    ActionSensitivity, AgentConfig, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode,
+    CoreError, DefaultTaintFirewall, HandoffController, HandoffReason, HandoffState, HookDecision,
     InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook, MerkleCircuitBreaker,
     NavigationPolicy, SkillManifest, SkillRegistry, TabId, TaintDecision, TaintFirewall,
     TrustLevel, ValidatedUrl,
 };
 use serde_json::json;
-use web_engine::{SemanticGraph, WebEngineBackend};
+use web_engine::{SemanticDiff, SemanticGraph, WebEngineBackend};
 
 use crate::protocol::{
     AgentError, CdpBridge, CdpCommand, CdpResponse, GroundingEndpoint, GroundingRequest,
@@ -20,7 +20,65 @@ pub const MAX_SUBSCRIPTIONS: usize = 64;
 /// Maximum byte length allowed for an MCP resource URI.
 pub const MAX_RESOURCE_URI_LEN: usize = 256;
 
+/// Default maximum number of changed nodes emitted in an MCP `semantic_diff` payload.
+pub const DEFAULT_MAX_DIFF_NODES: usize = 256;
+
+/// Hard upper bound on changed nodes emitted in an MCP `semantic_diff` payload.
+pub const HARD_MAX_DIFF_NODES: usize = 2048;
+
 const ALLOWED_RESOURCE_SCHEME: &str = "browser://";
+
+fn parse_optional_bool(
+    arguments: &serde_json::Value,
+    key: &str,
+    default: bool,
+) -> Result<bool, AgentError> {
+    match arguments.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| AgentError::Protocol(format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn parse_max_diff_nodes(arguments: &serde_json::Value) -> Result<usize, AgentError> {
+    match arguments.get("max_diff_nodes") {
+        None | Some(serde_json::Value::Null) => Ok(DEFAULT_MAX_DIFF_NODES),
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                AgentError::Protocol("`max_diff_nodes` must be a non-negative integer".to_owned())
+            })?;
+            let clamped = usize::try_from(raw)
+                .unwrap_or(HARD_MAX_DIFF_NODES)
+                .min(HARD_MAX_DIFF_NODES);
+            Ok(clamped)
+        }
+    }
+}
+
+fn bounded_semantic_diff_json(
+    diff: &SemanticDiff,
+    max_diff_nodes: usize,
+) -> (serde_json::Value, bool, usize) {
+    let total_changed_nodes = diff.added.len() + diff.modified.len() + diff.removed.len();
+    let mut remaining = max_diff_nodes;
+
+    let added_take = diff.added.len().min(remaining);
+    remaining -= added_take;
+    let modified_take = diff.modified.len().min(remaining);
+    remaining -= modified_take;
+    let removed_take = diff.removed.len().min(remaining);
+
+    let truncated = total_changed_nodes > max_diff_nodes;
+    let diff_json = json!({
+        "previous_root_hash": diff.previous_root_hash,
+        "current_root_hash": diff.current_root_hash,
+        "added": &diff.added[..added_take],
+        "modified": &diff.modified[..modified_take],
+        "removed": &diff.removed[..removed_take],
+    });
+    (diff_json, truncated, total_changed_nodes)
+}
 
 fn validate_resource_uri(resource_uri: &str) -> Result<(), AgentError> {
     if resource_uri.is_empty() {
@@ -58,8 +116,8 @@ fn validate_resource_uri(resource_uri: &str) -> Result<(), AgentError> {
 /// [`ActionSensitivity::PaymentOrDestructive`] for unrecognized tools.
 fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
     match tool_name {
-        "noop_probe" | "read_dom" | "extract_semantic_graph" | "get_url" | "screenshot"
-        | "list_skills" | "get_skill" => ActionSensitivity::ReadOnly,
+        "noop_probe" | "read_dom" | "extract_semantic_graph" | "get_semantic_diff" | "get_url"
+        | "screenshot" | "list_skills" | "get_skill" => ActionSensitivity::ReadOnly,
         "navigate" | "go_back" | "go_forward" | "reload" | "download" => {
             ActionSensitivity::Navigation
         }
@@ -113,6 +171,7 @@ const fn classify_grounding_request(_request: &GroundingRequest) -> ActionSensit
 /// navigation policy, taint firewall boundaries, Zero-Token Sleep, and the 3-action anti-loop circuit breaker.
 pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     engine: E,
+    config: AgentConfig,
     handoff: HandoffController,
     taint_firewall: Box<dyn TaintFirewall>,
     navigation_policy: NavigationPolicy,
@@ -121,6 +180,7 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     skill_registry: InMemorySkillRegistry,
     skills_enabled: bool,
     last_graph: SemanticGraph,
+    last_diff: Option<SemanticDiff>,
     subscriptions: Vec<McpResourceSubscription>,
     next_subscription_id: u64,
     pending_elicitation: Option<McpElicitationRequest>,
@@ -128,14 +188,22 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
 
 impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     /// Creates a new shared-state orchestrator wrapping a [`WebEngineBackend`] with a strict
-    /// [`DefaultTaintFirewall`] and default [`NavigationPolicy`].
+    /// [`DefaultTaintFirewall`], default [`NavigationPolicy`], and default [`AgentConfig`].
     #[must_use]
     pub fn new(engine: E, initial_mode: ControlMode) -> Self {
-        Self::with_policies(
+        Self::with_config(engine, initial_mode, AgentConfig::default())
+    }
+
+    /// Creates a new shared-state orchestrator configured with an explicit [`AgentConfig`],
+    /// strict [`DefaultTaintFirewall`], and default [`NavigationPolicy`].
+    #[must_use]
+    pub fn with_config(engine: E, initial_mode: ControlMode, config: AgentConfig) -> Self {
+        Self::with_policies_and_config(
             engine,
             initial_mode,
             DefaultTaintFirewall::new(true),
             NavigationPolicy::default(),
+            config,
         )
     }
 
@@ -163,21 +231,50 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         taint_firewall: F,
         navigation_policy: NavigationPolicy,
     ) -> Self {
+        Self::with_policies_and_config(
+            engine,
+            initial_mode,
+            taint_firewall,
+            navigation_policy,
+            AgentConfig::default(),
+        )
+    }
+
+    fn with_policies_and_config<F: TaintFirewall + 'static>(
+        engine: E,
+        initial_mode: ControlMode,
+        taint_firewall: F,
+        navigation_policy: NavigationPolicy,
+        config: AgentConfig,
+    ) -> Self {
         let initial_graph = engine.extract_semantic_graph();
+        let mut circuit_breaker = MerkleCircuitBreaker::new(config.circuit_breaker_max_repeats);
+        let _ = circuit_breaker.record_action_hash(initial_graph.merkle_root_hash());
+        let zero_token_sleep = config.zero_token_sleep_enabled;
+        let hooks_enabled = config.hooks_enabled;
+        let skills_enabled = config.skills_enabled;
         Self {
             engine,
-            handoff: HandoffController::new(initial_mode, true),
+            config,
+            handoff: HandoffController::new(initial_mode, zero_token_sleep),
             taint_firewall: Box::new(taint_firewall),
             navigation_policy,
-            circuit_breaker: MerkleCircuitBreaker::default(),
-            hook_bus: InMemoryHookBus::new(),
+            circuit_breaker,
+            hook_bus: InMemoryHookBus::with_enabled(hooks_enabled),
             skill_registry: InMemorySkillRegistry::new(),
-            skills_enabled: true,
+            skills_enabled,
             last_graph: initial_graph,
+            last_diff: None,
             subscriptions: Vec::new(),
             next_subscription_id: 1,
             pending_elicitation: None,
         }
+    }
+
+    /// Returns a shared reference to the configured [`AgentConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &AgentConfig {
+        &self.config
     }
 
     /// Overrides the configured [`NavigationPolicy`].
@@ -353,17 +450,51 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         });
     }
 
-    /// Resumes agent execution after human intervention and resets the circuit breaker.
+    /// Immediately halts agent execution ("Stop Agent / Take Control"), transitions
+    /// [`HandoffController`] into [`HandoffState::WaitingForHuman`] with
+    /// [`HandoffReason::ManualEmergencyStop`], pauses active hooks and resource subscriptions,
+    /// and records an MCP elicitation request.
+    pub fn emergency_stop(&mut self) {
+        let prompt = "Emergency stop activated by human operator; agent execution halted.";
+        let entering_waiting = !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+        if entering_waiting {
+            let _ = self.hook_bus.dispatch(&LifecycleEvent::OnHandoff {
+                tab_id: TabId(1),
+                reason: HandoffReason::ManualEmergencyStop,
+                prompt: prompt.to_owned(),
+            });
+        }
+        self.handoff.emergency_stop();
+        self.hook_bus.set_paused(true);
+        for sub in &mut self.subscriptions {
+            sub.paused_for_human = true;
+        }
+        self.pending_elicitation = Some(McpElicitationRequest {
+            tab_id: TabId(1),
+            reason: HandoffReason::ManualEmergencyStop,
+            prompt: prompt.to_owned(),
+        });
+    }
+
+    /// Resumes agent execution after human intervention, resets and re-seeds the circuit breaker
+    /// with the current semantic graph root hash, and unpauses hooks and subscriptions.
     pub fn resume_from_human(
         &mut self,
         override_mode: Option<ControlMode>,
     ) -> Result<ControlMode, AgentError> {
         let mode = self.handoff.resume_from_human(override_mode)?;
+        let current = self.engine.extract_semantic_graph();
         self.circuit_breaker.reset();
+        let _ = self
+            .circuit_breaker
+            .record_action_hash(current.merkle_root_hash());
+        self.last_graph = current;
+        self.last_diff = None;
         self.pending_elicitation = None;
         self.hook_bus.set_paused(false);
+        let paused = !self.handoff.can_emit_agent_updates();
         for sub in &mut self.subscriptions {
-            sub.paused_for_human = false;
+            sub.paused_for_human = paused;
         }
         Ok(mode)
     }
@@ -415,6 +546,12 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                 let validated = validated_nav_url.ok_or_else(|| {
                     AgentError::Protocol("navigate requires string argument `url`".to_owned())
                 })?;
+                let include_diff = parse_optional_bool(
+                    &call.arguments,
+                    "include_diff",
+                    self.config.incremental_semantic_diff,
+                )?;
+                let max_diff_nodes = parse_max_diff_nodes(&call.arguments)?;
                 self.dispatch_hook(
                     LifecycleEvent::OnNavigate {
                         tab_id: TabId(1),
@@ -425,23 +562,85 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                 )?;
                 self.engine.navigate(validated.as_str())?;
                 let current = self.engine.extract_semantic_graph();
-                let diff = self.last_graph.diff(&current);
-                self.dispatch_hook(
-                    LifecycleEvent::OnDomReady {
-                        tab_id: TabId(1),
-                        url: self.engine.current_url().to_owned(),
-                        root_hash: diff.current_root_hash,
-                    },
-                    TabId(1),
-                )?;
-                self.check_circuit_breaker(diff.current_root_hash)?;
-                self.last_graph = current;
+                if include_diff {
+                    let diff = self.last_graph.diff(&current);
+                    self.dispatch_hook(
+                        LifecycleEvent::OnDomReady {
+                            tab_id: TabId(1),
+                            url: self.engine.current_url().to_owned(),
+                            root_hash: diff.current_root_hash,
+                        },
+                        TabId(1),
+                    )?;
+                    self.check_circuit_breaker(diff.current_root_hash)?;
+                    let (semantic_diff_json, truncated, total_changed_nodes) =
+                        bounded_semantic_diff_json(&diff, max_diff_nodes);
+                    let root_hash = diff.current_root_hash;
+                    let changed = !diff.is_empty();
+                    self.last_graph = current;
+                    self.last_diff = Some(diff);
+                    Ok(McpToolResponse {
+                        success: true,
+                        payload: json!({
+                            "url": self.engine.current_url(),
+                            "root_hash": root_hash,
+                            "changed": changed,
+                            "semantic_diff": semantic_diff_json,
+                            "truncated": truncated,
+                            "total_changed_nodes": total_changed_nodes,
+                        }),
+                    })
+                } else {
+                    let previous_root_hash = self.last_graph.merkle_root_hash();
+                    let current_root_hash = current.merkle_root_hash();
+                    let changed = previous_root_hash != current_root_hash;
+                    self.dispatch_hook(
+                        LifecycleEvent::OnDomReady {
+                            tab_id: TabId(1),
+                            url: self.engine.current_url().to_owned(),
+                            root_hash: current_root_hash,
+                        },
+                        TabId(1),
+                    )?;
+                    self.check_circuit_breaker(current_root_hash)?;
+                    self.last_graph = current;
+                    self.last_diff = None;
+                    Ok(McpToolResponse {
+                        success: true,
+                        payload: json!({
+                            "url": self.engine.current_url(),
+                            "root_hash": current_root_hash,
+                            "changed": changed,
+                        }),
+                    })
+                }
+            }
+            "get_semantic_diff" => {
+                let refresh = parse_optional_bool(&call.arguments, "refresh", false)?;
+                let max_diff_nodes = parse_max_diff_nodes(&call.arguments)?;
+                if refresh || self.last_diff.is_none() {
+                    let current = self.engine.extract_semantic_graph();
+                    let diff = self.last_graph.diff(&current);
+                    self.last_diff = Some(diff);
+                    if refresh {
+                        self.last_graph = current;
+                    }
+                }
+                let diff = self
+                    .last_diff
+                    .as_ref()
+                    .expect("last_diff should be populated");
+                let (semantic_diff_json, truncated, total_changed_nodes) =
+                    bounded_semantic_diff_json(diff, max_diff_nodes);
                 Ok(McpToolResponse {
                     success: true,
                     payload: json!({
                         "url": self.engine.current_url(),
                         "root_hash": diff.current_root_hash,
                         "changed": !diff.is_empty(),
+                        "semantic_diff": semantic_diff_json,
+                        "truncated": truncated,
+                        "total_changed_nodes": total_changed_nodes,
                     }),
                 })
             }
@@ -546,6 +745,13 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
         validate_resource_uri(resource_uri)?;
+        if let Some(existing) = self
+            .subscriptions
+            .iter()
+            .find(|sub| sub.resource_uri == resource_uri)
+        {
+            return Ok(existing.clone());
+        }
         if self.subscriptions.len() >= MAX_SUBSCRIPTIONS {
             return Err(AgentError::Protocol(format!(
                 "maximum active MCP resource subscriptions ({MAX_SUBSCRIPTIONS}) reached"
@@ -624,6 +830,7 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
                 )?;
                 self.check_circuit_breaker(root_hash)?;
                 self.last_graph = current;
+                self.last_diff = None;
                 Ok(CdpResponse {
                     id: command.id,
                     result: json!({ "frameId": "main", "url": self.engine.current_url() }),
@@ -668,6 +875,7 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
         )?;
         self.check_circuit_breaker(diff.current_root_hash)?;
         self.last_graph = current;
+        self.last_diff = None;
 
         let set_of_mark = if request.include_set_of_mark {
             Some(
@@ -734,8 +942,7 @@ mod tests {
             trust: TrustLevel::UserDirect,
         };
 
-        // Baseline + 2 repeats stay closed, 3rd repeat trips breaker
-        assert!(orch.handle_tool_call(probe.clone()).is_ok());
+        // Initial graph hash is seeded as baseline; 2 repeats stay closed, 3rd repeat trips breaker
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
         let tripped = orch
@@ -1563,5 +1770,295 @@ mod tests {
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
+    }
+
+    #[test]
+    fn navigate_emits_bounded_semantic_diff_and_honors_include_diff_flag() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        let resp = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "navigate".to_owned(),
+                arguments: json!({ "url": "https://example.org/docs" }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect("navigate with default AgentConfig should emit semantic_diff");
+        assert!(resp.success);
+        assert_eq!(resp.payload["url"], "https://example.org/docs");
+        assert_eq!(resp.payload["changed"], true);
+        assert_eq!(resp.payload["truncated"], false);
+        assert!(resp.payload["semantic_diff"].is_object());
+        assert_eq!(
+            resp.payload["semantic_diff"]["current_root_hash"],
+            resp.payload["root_hash"]
+        );
+        let total = resp.payload["total_changed_nodes"]
+            .as_u64()
+            .expect("total_changed_nodes should be u64");
+        assert!(total > 0);
+        let emitted = resp.payload["semantic_diff"]["added"]
+            .as_array()
+            .expect("added array")
+            .len()
+            + resp.payload["semantic_diff"]["modified"]
+                .as_array()
+                .expect("modified array")
+                .len()
+            + resp.payload["semantic_diff"]["removed"]
+                .as_array()
+                .expect("removed array")
+                .len();
+        assert_eq!(emitted as u64, total);
+
+        // Explicit include_diff: false omits semantic_diff and clears cached diff
+        let minimal = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "navigate".to_owned(),
+                arguments: json!({
+                    "url": "https://example.org/next",
+                    "include_diff": false
+                }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect("navigate with include_diff: false should succeed");
+        assert!(minimal.success);
+        assert_eq!(minimal.payload["url"], "https://example.org/next");
+        assert_eq!(minimal.payload["changed"], true);
+        assert!(minimal.payload.get("semantic_diff").is_none());
+        assert!(minimal.payload.get("truncated").is_none());
+        assert!(minimal.payload.get("total_changed_nodes").is_none());
+
+        // AgentConfig { incremental_semantic_diff: false } defaults navigate to minimal payload
+        let cfg = AgentConfig {
+            incremental_semantic_diff: false,
+            ..AgentConfig::default()
+        };
+        let mut cfg_orch = SharedStateOrchestrator::with_config(
+            MockWebEngine::new(),
+            ControlMode::AutonomousAgent,
+            cfg,
+        );
+        assert!(!cfg_orch.config().incremental_semantic_diff);
+        let cfg_resp = cfg_orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "navigate".to_owned(),
+                arguments: json!({ "url": "https://example.org/minimal" }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect("navigate with incremental_semantic_diff=false should succeed");
+        assert!(cfg_resp.payload.get("semantic_diff").is_none());
+        assert_eq!(cfg_resp.payload["changed"], true);
+    }
+
+    #[test]
+    fn navigate_and_get_semantic_diff_truncate_deterministically_and_enforce_sleep() {
+        use std::collections::BTreeMap;
+        use web_engine::{AriaRole, NodeId, SemanticNode};
+
+        let mut engine = MockWebEngine::new();
+        let mut graph = SemanticGraph::new("https://example.org/big", "Big Page");
+        for id in 1..=10_u64 {
+            graph.upsert_node(SemanticNode {
+                id: NodeId(id),
+                role: AriaRole::Paragraph,
+                text: format!("Paragraph {id}"),
+                attributes: BTreeMap::new(),
+                children: Vec::new(),
+                bounds: None,
+            });
+        }
+        engine.set_graph(graph);
+
+        let mut orch = SharedStateOrchestrator::new(engine, ControlMode::AutonomousAgent);
+
+        // Navigate to a fresh page: 10 nodes removed + MockWebEngine's new nodes added -> > 3 total changes
+        let nav = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "navigate".to_owned(),
+                arguments: json!({
+                    "url": "https://example.org/small",
+                    "include_diff": true,
+                    "max_diff_nodes": 3
+                }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect("bounded navigate should succeed");
+        assert_eq!(nav.payload["truncated"], true);
+        let total = nav.payload["total_changed_nodes"]
+            .as_u64()
+            .expect("total_changed_nodes should be u64");
+        assert!(total > 3);
+        let emitted = nav.payload["semantic_diff"]["added"]
+            .as_array()
+            .expect("added")
+            .len()
+            + nav.payload["semantic_diff"]["modified"]
+                .as_array()
+                .expect("modified")
+                .len()
+            + nav.payload["semantic_diff"]["removed"]
+                .as_array()
+                .expect("removed")
+                .len();
+        assert_eq!(emitted, 3);
+
+        // get_semantic_diff returns cached diff with caller-specified max_diff_nodes
+        let cached = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "get_semantic_diff".to_owned(),
+                arguments: json!({ "max_diff_nodes": 5000 }),
+                trust: TrustLevel::UntrustedWebContent,
+            })
+            .expect("get_semantic_diff is ReadOnly and should return cached diff");
+        assert_eq!(cached.payload["truncated"], false);
+        assert_eq!(cached.payload["total_changed_nodes"], total);
+
+        // get_semantic_diff with refresh: true computes fresh diff against last_graph (now empty)
+        let refreshed = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "get_semantic_diff".to_owned(),
+                arguments: json!({ "refresh": true }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect("get_semantic_diff refresh should succeed");
+        assert_eq!(refreshed.payload["changed"], false);
+        assert_eq!(refreshed.payload["total_changed_nodes"], 0);
+        assert_eq!(refreshed.payload["truncated"], false);
+
+        // Zero-Token Sleep blocks get_semantic_diff
+        orch.trigger_human_handoff(TabId(1), HandoffReason::CaptchaDetected, "Solve CAPTCHA");
+        assert_eq!(
+            orch.handle_tool_call(McpToolCall {
+                tool_name: "get_semantic_diff".to_owned(),
+                arguments: json!({}),
+                trust: TrustLevel::UserDirect,
+            }),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_detects_two_state_oscillation_and_reseeds_after_resume() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        // Oscillating navigation A -> B -> A -> B trips breaker on the 4th call
+        let nav_a = McpToolCall {
+            tool_name: "navigate".to_owned(),
+            arguments: json!({ "url": "https://example.org/a", "include_diff": false }),
+            trust: TrustLevel::UserDirect,
+        };
+        let nav_b = McpToolCall {
+            tool_name: "navigate".to_owned(),
+            arguments: json!({ "url": "https://example.org/b", "include_diff": false }),
+            trust: TrustLevel::UserDirect,
+        };
+
+        assert!(orch.handle_tool_call(nav_a.clone()).is_ok());
+        assert!(orch.handle_tool_call(nav_b.clone()).is_ok());
+        assert!(orch.handle_tool_call(nav_a).is_ok());
+        let tripped = orch
+            .handle_tool_call(nav_b)
+            .expect_err("repeating A -> B -> A -> B oscillation must trip breaker");
+        assert_eq!(tripped, AgentError::CircuitBreakerTripped);
+        assert_eq!(
+            orch.pending_elicitation().map(|req| req.reason),
+            Some(HandoffReason::CircuitBreakerTripped)
+        );
+
+        // After resume_from_human, breaker is re-seeded with current graph so 3 noop_probes trip it
+        orch.resume_from_human(None).expect("resume should succeed");
+        let probe = McpToolCall {
+            tool_name: "noop_probe".to_owned(),
+            arguments: json!({}),
+            trust: TrustLevel::UserDirect,
+        };
+        assert!(orch.handle_tool_call(probe.clone()).is_ok());
+        assert!(orch.handle_tool_call(probe.clone()).is_ok());
+        assert_eq!(
+            orch.handle_tool_call(probe),
+            Err(AgentError::CircuitBreakerTripped)
+        );
+    }
+
+    #[test]
+    fn subscribe_resource_deduplicates_by_uri_even_at_capacity() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        let first = orch
+            .subscribe_resource("browser://session/semantic-diff")
+            .expect("first subscription should succeed");
+        let dup = orch
+            .subscribe_resource("browser://session/semantic-diff")
+            .expect("duplicate subscription should return existing entry");
+        assert_eq!(dup, first);
+        assert_eq!(orch.subscriptions.len(), 1);
+
+        // Fill up to MAX_SUBSCRIPTIONS
+        for i in 1..MAX_SUBSCRIPTIONS {
+            orch.subscribe_resource(&format!("browser://session/topic-{i}"))
+                .expect("subscription within cap should succeed");
+        }
+        assert_eq!(orch.subscriptions.len(), MAX_SUBSCRIPTIONS);
+
+        // Re-subscribing to an existing URI at capacity still succeeds via deduplication
+        let dup_at_cap = orch
+            .subscribe_resource("browser://session/semantic-diff")
+            .expect("duplicate URI at cap should return existing subscription");
+        assert_eq!(dup_at_cap, first);
+        assert_eq!(orch.subscriptions.len(), MAX_SUBSCRIPTIONS);
+
+        // A genuinely new URI beyond cap is rejected
+        assert!(matches!(
+            orch.subscribe_resource("browser://session/new-overflow"),
+            Err(AgentError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn emergency_stop_halts_agent_pauses_subscriptions_and_blocks_calls() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        let sub = orch
+            .subscribe_resource("browser://session/semantic-diff")
+            .expect("subscription should succeed");
+        assert!(!sub.paused_for_human);
+
+        orch.emergency_stop();
+        assert!(!orch.handoff().can_emit_agent_updates());
+        assert_eq!(
+            orch.handoff().state(),
+            HandoffState::WaitingForHuman {
+                reason: HandoffReason::ManualEmergencyStop,
+                previous_mode: ControlMode::AutonomousAgent,
+                token_emissions_suspended: true,
+            }
+        );
+        assert!(orch.subscriptions.iter().all(|s| s.paused_for_human));
+        assert_eq!(
+            orch.pending_elicitation().map(|req| req.reason),
+            Some(HandoffReason::ManualEmergencyStop)
+        );
+        assert_eq!(
+            orch.subscribe_resource("browser://session/after-stop"),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+        assert_eq!(
+            orch.handle_tool_call(McpToolCall {
+                tool_name: "get_semantic_diff".to_owned(),
+                arguments: json!({}),
+                trust: TrustLevel::UserDirect,
+            }),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+
+        // Resuming restores AutonomousAgent and unpauses subscriptions
+        let resumed = orch.resume_from_human(None).expect("resume should succeed");
+        assert_eq!(resumed, ControlMode::AutonomousAgent);
+        assert!(orch.handoff().can_emit_agent_updates());
+        assert!(orch.subscriptions.iter().all(|s| !s.paused_for_human));
+        assert!(orch.pending_elicitation().is_none());
     }
 }

@@ -17,11 +17,12 @@ pub mod converters;
 pub mod html;
 pub mod normalizer;
 pub mod search;
+pub mod slicer;
 
 pub use bundle::{
-    AudioManifestEntry, CodeBlock, CodeSourceStyle, FourChannelBundle, FourChannelBundleDir,
-    FourChannelManifests, ImageManifestEntry, MediaManifestEntry, NormalizedBundle, RawChannel,
-    VideoManifestEntry,
+    AudioManifestEntry, ChannelSelection, CodeBlock, CodeSourceStyle, FourChannelBundle,
+    FourChannelBundleDir, FourChannelManifests, ImageManifestEntry, MediaManifestEntry,
+    NormalizedBundle, ProjectedNormalizedBundle, RawChannel, VideoManifestEntry,
 };
 #[cfg(feature = "ocr")]
 pub use converters::OcrsTranscriber;
@@ -33,3 +34,4 @@ pub use converters::{NoopOcrTranscriber, OcrTranscriber, UniversalNormalizer};
 pub use html::HtmlNormalizer;
 pub use normalizer::{DocumentNormalizer, NormalizationInput, NormalizerError, PlainTextNormalizer};
 pub use search::{Bm25ChunkIndex, DocumentChunk, SearchHit, slice_markdown_into_chunks};
+pub use slicer::{Bm25Slicer, SlicedChunk};

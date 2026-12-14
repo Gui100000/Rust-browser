@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use web_engine::{AriaRole, NodeId, SemanticGraph, SemanticNode};
 
-use crate::bundle::{CodeBlock, CodeSourceStyle, NormalizedBundle, RawChannel};
+use crate::bundle::{
+    ChannelSelection, CodeBlock, CodeSourceStyle, NormalizedBundle, ProjectedNormalizedBundle,
+    RawChannel,
+};
 
 /// Errors returned during document normalization.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -33,6 +36,15 @@ pub trait DocumentNormalizer: Send + Sync {
 
     /// Normalizes the input into a 4-channel [`NormalizedBundle`].
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError>;
+
+    /// Normalizes the input and returns only the channels requested by `selection`.
+    fn normalize_projected(
+        &self,
+        input: &NormalizationInput,
+        selection: ChannelSelection,
+    ) -> Result<ProjectedNormalizedBundle, NormalizerError> {
+        Ok(self.normalize(input)?.project(selection))
+    }
 }
 
 /// Pure-Rust plain-text & Markdown normalizer preserving 100% indentation in fenced code blocks.
@@ -52,32 +64,7 @@ impl DocumentNormalizer for PlainTextNormalizer {
         }
 
         let code_blocks = extract_fenced_code_blocks(&input.content);
-        let mut graph = SemanticGraph::new(&input.source_uri, &input.source_uri);
-        graph.upsert_node(SemanticNode {
-            id: NodeId(1),
-            role: AriaRole::Document,
-            text: input.content.clone(),
-            attributes: BTreeMap::new(),
-            children: (0..code_blocks.len())
-                .map(|i| NodeId((i + 2) as u64))
-                .collect(),
-            bounds: None,
-        });
-
-        for (idx, block) in code_blocks.iter().enumerate() {
-            let mut attrs = BTreeMap::new();
-            if let Some(lang) = &block.language {
-                attrs.insert("language".to_owned(), lang.clone());
-            }
-            graph.upsert_node(SemanticNode {
-                id: NodeId((idx + 2) as u64),
-                role: AriaRole::CodeBlock,
-                text: block.content.clone(),
-                attributes: attrs,
-                children: Vec::new(),
-                bounds: None,
-            });
-        }
+        let graph = build_deduplicated_semantic_graph(input, &code_blocks);
 
         Ok(NormalizedBundle {
             raw: RawChannel {
@@ -93,6 +80,96 @@ impl DocumentNormalizer for PlainTextNormalizer {
             audios: Vec::new(),
         })
     }
+
+    fn normalize_projected(
+        &self,
+        input: &NormalizationInput,
+        selection: ChannelSelection,
+    ) -> Result<ProjectedNormalizedBundle, NormalizerError> {
+        if !self.supports_mime(&input.mime_type) {
+            return Err(NormalizerError::UnsupportedMimeType(
+                input.mime_type.clone(),
+            ));
+        }
+
+        let extracted_code_blocks = if selection.code_blocks || selection.semantic_graph {
+            Some(extract_fenced_code_blocks(&input.content))
+        } else {
+            None
+        };
+
+        let semantic_graph = if selection.semantic_graph {
+            let blocks = extracted_code_blocks.as_deref().unwrap_or(&[]);
+            Some(build_deduplicated_semantic_graph(input, blocks))
+        } else {
+            None
+        };
+
+        let raw = selection.raw.then(|| RawChannel {
+            source_uri: input.source_uri.clone(),
+            mime_type: input.mime_type.clone(),
+            content: input.content.clone(),
+        });
+        let markdown = selection.markdown.then(|| input.content.clone());
+        let code_blocks = if selection.code_blocks {
+            extracted_code_blocks
+        } else {
+            None
+        };
+
+        Ok(ProjectedNormalizedBundle {
+            raw,
+            markdown,
+            semantic_graph,
+            code_blocks,
+            images: selection.media_manifests.then(Vec::new),
+            videos: selection.media_manifests.then(Vec::new),
+            audios: selection.media_manifests.then(Vec::new),
+        })
+    }
+}
+
+fn build_deduplicated_semantic_graph(
+    input: &NormalizationInput,
+    code_blocks: &[CodeBlock],
+) -> SemanticGraph {
+    let mut graph = SemanticGraph::new(&input.source_uri, &input.source_uri);
+
+    let mut doc_attrs = BTreeMap::new();
+    doc_attrs.insert("source_uri".to_owned(), input.source_uri.clone());
+    doc_attrs.insert("mime_type".to_owned(), input.mime_type.clone());
+    doc_attrs.insert("byte_start".to_owned(), "0".to_owned());
+    doc_attrs.insert("byte_len".to_owned(), input.content.len().to_string());
+
+    graph.upsert_node(SemanticNode {
+        id: NodeId(1),
+        role: AriaRole::Document,
+        text: String::new(),
+        attributes: doc_attrs,
+        children: (0..code_blocks.len())
+            .map(|i| NodeId((i + 2) as u64))
+            .collect(),
+        bounds: None,
+    });
+
+    for (idx, block) in code_blocks.iter().enumerate() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("code_block_index".to_owned(), idx.to_string());
+        attrs.insert("byte_len".to_owned(), block.content.len().to_string());
+        if let Some(lang) = &block.language {
+            attrs.insert("language".to_owned(), lang.clone());
+        }
+        graph.upsert_node(SemanticNode {
+            id: NodeId((idx + 2) as u64),
+            role: AriaRole::CodeBlock,
+            text: String::new(),
+            attributes: attrs,
+            children: Vec::new(),
+            bounds: None,
+        });
+    }
+
+    graph
 }
 
 fn extract_fenced_code_blocks(content: &str) -> Vec<CodeBlock> {
@@ -156,5 +233,149 @@ mod tests {
             "def greet(name):\n    if name:\n        return f\"hi {name}\"\n\treturn \"hi\""
         );
         assert_eq!(bundle.semantic_graph.nodes.len(), 2);
+    }
+
+    #[test]
+    fn semantic_graph_deduplicates_document_and_code_block_text() {
+        let normalizer = PlainTextNormalizer;
+        let sample = "# Heading\n\nBody paragraph text.\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n";
+        let input = NormalizationInput {
+            source_uri: "file:///docs/guide.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            content: sample.to_owned(),
+        };
+
+        let bundle1 = normalizer
+            .normalize(&input)
+            .expect("markdown should normalize");
+        let bundle2 = normalizer
+            .normalize(&input)
+            .expect("markdown should normalize deterministically");
+
+        let root = bundle1
+            .semantic_graph
+            .nodes
+            .get(&NodeId(1))
+            .expect("root Document node should exist");
+        assert_eq!(root.role, AriaRole::Document);
+        assert!(
+            root.text.is_empty(),
+            "root Document node must not duplicate full document text"
+        );
+        assert_eq!(
+            root.attributes.get("source_uri").map(String::as_str),
+            Some("file:///docs/guide.md")
+        );
+        assert_eq!(
+            root.attributes.get("byte_start").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            root.attributes.get("byte_len").map(String::as_str),
+            Some(sample.len().to_string().as_str())
+        );
+
+        let code_node = bundle1
+            .semantic_graph
+            .nodes
+            .get(&NodeId(2))
+            .expect("CodeBlock node should exist");
+        assert_eq!(code_node.role, AriaRole::CodeBlock);
+        assert!(
+            code_node.text.is_empty(),
+            "CodeBlock node must not duplicate code block content"
+        );
+        assert_eq!(
+            code_node
+                .attributes
+                .get("code_block_index")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            code_node.attributes.get("language").map(String::as_str),
+            Some("rust")
+        );
+
+        assert_eq!(
+            bundle1.semantic_graph.merkle_root_hash(),
+            bundle2.semantic_graph.merkle_root_hash(),
+            "merkle_root_hash must remain deterministic"
+        );
+    }
+
+    #[test]
+    fn projected_llm_compact_omits_raw_and_semantic_graph_and_stays_under_amplification_cap() {
+        let mut fixture = String::new();
+        for section in 0..24 {
+            fixture.push_str(&format!(
+                "# Section {section}: Pure-Rust Browser Architecture\n\n\
+                 The Pure-Rust hybrid browser normalizes technical documentation into structured \
+                 channels while minimizing serialization overhead and LLM token usage. Each section \
+                 contains detailed prose explaining layout, semantic diffing, and taint tracking.\n\n\
+                 Additional operational notes for section {section} cover deterministic Merkle hashing, \
+                 zero-copy projections, and strict memory budgets across desktop and mobile targets.\n\n"
+            ));
+            if section % 4 == 0 {
+                fixture.push_str(
+                    "```python\ndef verify_section(idx):\n    if idx >= 0:\n        return idx * 2\n\treturn 0\n```\n\n",
+                );
+            }
+        }
+        assert!(
+            fixture.len() >= 10_000,
+            "fixture should be multi-KB (got {} bytes)",
+            fixture.len()
+        );
+
+        let input = NormalizationInput {
+            source_uri: "file:///bench/multi_kb.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            content: fixture,
+        };
+        let normalizer = PlainTextNormalizer;
+        let selection = ChannelSelection::llm_compact();
+
+        let projected = normalizer
+            .normalize_projected(&input, selection)
+            .expect("projected normalization should succeed");
+        let projected_via_bundle = normalizer
+            .normalize(&input)
+            .expect("full normalization should succeed")
+            .project(selection);
+        assert_eq!(projected, projected_via_bundle);
+
+        let json = serde_json::to_string(&projected).expect("projected bundle should serialize");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("serialized JSON should parse");
+        let obj = parsed.as_object().expect("JSON root should be an object");
+
+        assert!(
+            !obj.contains_key("raw"),
+            "llm_compact JSON must omit `raw` key"
+        );
+        assert!(
+            !obj.contains_key("semantic_graph"),
+            "llm_compact JSON must omit `semantic_graph` key"
+        );
+        assert!(obj.contains_key("markdown"));
+        assert!(obj.contains_key("code_blocks"));
+
+        let ratio = json.len() as f64 / input.content.len() as f64;
+        assert!(
+            ratio <= 1.25,
+            "expected llm_compact JSON amplification <= 1.25x, got {ratio:.3}x ({} / {} bytes)",
+            json.len(),
+            input.content.len()
+        );
+
+        let blocks = projected
+            .code_blocks
+            .as_ref()
+            .expect("code_blocks should be present");
+        assert_eq!(blocks.len(), 6);
+        assert!(blocks[0].indentation_preserved);
+        assert!(blocks[0].content.contains("        return idx * 2"));
+        assert!(blocks[0].content.contains("\treturn 0"));
     }
 }

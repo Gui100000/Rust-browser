@@ -14,10 +14,19 @@ description = "Async MediaDescriber trait and metadata/alt-text description scaf
 keywords = ["media", "alt-text", "accessibility", "multimodal", "async"]
 categories = ["multimedia", "accessibility", "asynchronous"]
 
+[features]
+default = []
+# Opt-in Pure-Rust OCR via ocrs/rten.
+ocr = ["dep:ocrs"]
+# Opt-in Pure-Rust tensor/captioning seam via candle-core.
+candle = ["dep:candle-core"]
+
 [dependencies]
 browser-core = { path = "../browser-core", default-features = false }
 serde.workspace = true
 thiserror.workspace = true
+ocrs = { workspace = true, optional = true }
+candle-core = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -442,62 +442,68 @@ pub(super) fn resolve_source_language(
     }
 }
 
-/// Deterministic zero-dependency heuristic language detector for BCP-47 primary subtags.
+/// Minimum alphabetic character count required before accepting a non-`is_reliable()`
+/// statistical guess from `whatlang` on multi-language scripts (e.g. Latin, Cyrillic, Arabic).
+const MIN_STATISTICAL_ALPHA_CHARS: usize = 16;
+
+/// Minimum `whatlang` confidence accepted for inputs meeting [`MIN_STATISTICAL_ALPHA_CHARS`].
+const MIN_STATISTICAL_CONFIDENCE: f64 = 0.25;
+
+/// Pure-Rust language detector backed by `whatlang`, returning canonical BCP-47 primary subtags.
+///
+/// Maps ISO 639-3 codes from [`whatlang::Lang`] to canonical BCP-47 primary subtags
+/// (e.g. Ukrainian `"uk"` vs. Russian `"ru"`, Persian `"fa"` vs. Arabic `"ar"`), and falls
+/// back cleanly to `"und"` on empty or low-confidence short inputs without a strong script signal.
 pub(super) fn detect_language_heuristic(sample: &str) -> String {
     let trimmed = sample.trim();
     if trimmed.is_empty() {
         return "und".to_owned();
     }
 
-    // Script-based detection first (high precision).
-    let mut has_kana = false;
-    let mut has_hangul = false;
-    let mut has_cjk = false;
-    let mut has_cyrillic = false;
-    let mut has_arabic = false;
-    let mut has_greek = false;
-
-    for ch in trimmed.chars() {
-        match ch as u32 {
-            0x3040..=0x30FF => has_kana = true,
-            0xAC00..=0xD7AF => has_hangul = true,
-            0x4E00..=0x9FFF => has_cjk = true,
-            0x0400..=0x04FF => has_cyrillic = true,
-            0x0600..=0x06FF => has_arabic = true,
-            0x0370..=0x03FF => has_greek = true,
-            _ => {}
+    if let Some(info) = whatlang::detect(trimmed) {
+        if info.is_reliable() {
+            return whatlang_lang_to_bcp47(info.lang()).to_owned();
+        }
+        if let Some(script_lang) = strong_script_fallback(trimmed, info.script()) {
+            return script_lang.to_owned();
+        }
+        let alpha_count = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+        if alpha_count >= MIN_STATISTICAL_ALPHA_CHARS
+            && info.confidence() >= MIN_STATISTICAL_CONFIDENCE
+        {
+            return whatlang_lang_to_bcp47(info.lang()).to_owned();
+        }
+        if info.script() == whatlang::Script::Latin
+            && let Some(ui_lang) = short_latin_ui_fallback(trimmed)
+        {
+            return ui_lang.to_owned();
         }
     }
 
-    if has_kana {
-        return "ja".to_owned();
-    }
-    if has_hangul {
-        return "ko".to_owned();
-    }
-    if has_cjk {
-        return "zh".to_owned();
-    }
-    if has_cyrillic {
-        return "ru".to_owned();
-    }
-    if has_arabic {
-        return "ar".to_owned();
-    }
-    if has_greek {
-        return "el".to_owned();
-    }
+    "und".to_owned()
+}
 
-    let lower = trimmed.to_lowercase();
+/// Compact high-precision tie-breaker for very short Latin UI labels (e.g. `"Hello World"`,
+/// `"Benvenuto"`, `"Bonjour"`) where n-gram statistics alone are unreliable.
+fn short_latin_ui_fallback(sample: &str) -> Option<&'static str> {
+    let lower = sample.to_lowercase();
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphabetic() && c != '-')
         .filter(|w| !w.is_empty())
         .collect();
+    if words.is_empty() {
+        return None;
+    }
 
     let score =
         |markers: &[&str]| -> usize { words.iter().filter(|w| markers.contains(w)).count() };
-
     let candidates = [
+        (
+            "en",
+            score(&[
+                "hello", "welcome", "world", "submit", "settings", "continue", "search",
+            ]),
+        ),
         (
             "it",
             score(&[
@@ -505,82 +511,191 @@ pub(super) fn detect_language_heuristic(sample: &str) -> String {
                 "accedi",
                 "invia",
                 "continua",
-                "cerca",
-                "salva",
                 "impostazioni",
-                "della",
-                "nel",
-                "con",
-                "pagina",
+                "cerca",
             ]),
         ),
         (
             "fr",
-            score(&[
-                "bonjour",
-                "bienvenue",
-                "connexion",
-                "envoyer",
-                "continuer",
-                "rechercher",
-                "enregistrer",
-                "avec",
-                "pour",
-                "dans",
-            ]),
+            score(&["bonjour", "bienvenue", "connexion", "envoyer", "rechercher"]),
         ),
         (
             "es",
-            score(&[
-                "hola",
-                "bienvenido",
-                "enviar",
-                "buscar",
-                "guardar",
-                "iniciar",
-                "sesión",
-                "para",
-                "página",
-            ]),
+            score(&["hola", "bienvenido", "enviar", "buscar", "guardar"]),
         ),
         (
             "de",
-            score(&[
-                "willkommen",
-                "anmelden",
-                "absenden",
-                "suchen",
-                "speichern",
-                "und",
-                "der",
-                "die",
-                "das",
-            ]),
+            score(&["willkommen", "anmelden", "absenden", "suchen", "speichern"]),
         ),
-        (
-            "pt",
-            score(&[
-                "bem-vindo",
-                "entrar",
-                "pesquisar",
-                "salvar",
-                "página",
-                "você",
-                "não",
-            ]),
-        ),
-        (
-            "en",
-            score(&[
-                "welcome", "hello", "sign", "submit", "continue", "search", "save", "settings",
-                "the", "and", "for",
-            ]),
-        ),
+        ("pt", score(&["bem-vindo", "entrar", "pesquisar", "salvar"])),
     ];
 
     candidates
         .into_iter()
         .max_by_key(|&(_, s)| s)
         .filter(|&(_, s)| s > 0)
-        .map_or_else(|| "und".to_owned(), |(lang, _)| lang.to_owned())
+        .map(|(lang, _)| lang)
+}
+
+/// Maps a [`whatlang::Lang`] (ISO 639-3) to its canonical BCP-47 primary language subtag.
+const fn whatlang_lang_to_bcp47(lang: whatlang::Lang) -> &'static str {
+    use whatlang::Lang;
+    match lang {
+        Lang::Epo => "eo",
+        Lang::Eng => "en",
+        Lang::Rus => "ru",
+        Lang::Cmn => "zh",
+        Lang::Spa => "es",
+        Lang::Por => "pt",
+        Lang::Ita => "it",
+        Lang::Ben => "bn",
+        Lang::Fra => "fr",
+        Lang::Deu => "de",
+        Lang::Ukr => "uk",
+        Lang::Kat => "ka",
+        Lang::Ara => "ar",
+        Lang::Hin => "hi",
+        Lang::Jpn => "ja",
+        Lang::Heb => "he",
+        Lang::Yid => "yi",
+        Lang::Pol => "pl",
+        Lang::Amh => "am",
+        Lang::Jav => "jv",
+        Lang::Kor => "ko",
+        Lang::Nob => "nb",
+        Lang::Dan => "da",
+        Lang::Swe => "sv",
+        Lang::Fin => "fi",
+        Lang::Tur => "tr",
+        Lang::Nld => "nl",
+        Lang::Hun => "hu",
+        Lang::Ces => "cs",
+        Lang::Ell => "el",
+        Lang::Bul => "bg",
+        Lang::Bel => "be",
+        Lang::Mar => "mr",
+        Lang::Kan => "kn",
+        Lang::Ron => "ro",
+        Lang::Slv => "sl",
+        Lang::Hrv => "hr",
+        Lang::Srp => "sr",
+        Lang::Mkd => "mk",
+        Lang::Lit => "lt",
+        Lang::Lav => "lv",
+        Lang::Est => "et",
+        Lang::Tam => "ta",
+        Lang::Vie => "vi",
+        Lang::Urd => "ur",
+        Lang::Tha => "th",
+        Lang::Guj => "gu",
+        Lang::Uzb => "uz",
+        Lang::Pan => "pa",
+        Lang::Aze => "az",
+        Lang::Ind => "id",
+        Lang::Tel => "te",
+        Lang::Pes => "fa",
+        Lang::Mal => "ml",
+        Lang::Ori => "or",
+        Lang::Mya => "my",
+        Lang::Nep => "ne",
+        Lang::Sin => "si",
+        Lang::Khm => "km",
+        Lang::Tuk => "tk",
+        Lang::Aka => "ak",
+        Lang::Zul => "zu",
+        Lang::Sna => "sn",
+        Lang::Afr => "af",
+        Lang::Lat => "la",
+        Lang::Slk => "sk",
+        Lang::Cat => "ca",
+        Lang::Tgl => "tl",
+        Lang::Hye => "hy",
+        Lang::Cym => "cy",
+    }
+}
+
+/// Returns a canonical BCP-47 primary subtag for short inputs whose Unicode script uniquely
+/// identifies a language (e.g. Kana -> `"ja"`, Hangul -> `"ko"`, Greek -> `"el"`).
+fn strong_script_fallback(sample: &str, script: whatlang::Script) -> Option<&'static str> {
+    use whatlang::Script;
+    // Check for Kana first so short mixed Kanji+Kana Japanese labels resolve to `"ja"`.
+    if sample.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF)) {
+        return Some("ja");
+    }
+    match script {
+        Script::Hiragana | Script::Katakana => Some("ja"),
+        Script::Hangul => Some("ko"),
+        Script::Mandarin => Some("zh"),
+        Script::Greek => Some("el"),
+        Script::Georgian => Some("ka"),
+        Script::Armenian => Some("hy"),
+        Script::Thai => Some("th"),
+        Script::Khmer => Some("km"),
+        Script::Myanmar => Some("my"),
+        Script::Sinhala => Some("si"),
+        Script::Ethiopic => Some("am"),
+        Script::Tamil => Some("ta"),
+        Script::Telugu => Some("te"),
+        Script::Kannada => Some("kn"),
+        Script::Malayalam => Some("ml"),
+        Script::Oriya => Some("or"),
+        Script::Gujarati => Some("gu"),
+        Script::Gurmukhi => Some("pa"),
+        Script::Bengali => Some("bn"),
+        // Multi-language scripts (Latin, Cyrillic, Arabic, Devanagari, Hebrew) require
+        // reliable statistical classification to avoid misclassifying e.g. Ukrainian as Russian
+        // or Persian as Arabic.
+        Script::Latin | Script::Cyrillic | Script::Arabic | Script::Devanagari | Script::Hebrew => {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_ukrainian_distinct_from_russian_and_persian_distinct_from_arabic() {
+        let ukrainian = "Ласкаво просимо до нашого браузера! Це швидкий та безпечний веб-переглядач українською мовою.";
+        let russian = "Добро пожаловать в наш браузер! Это быстрый и безопасный веб-браузер на русском языке.";
+        let persian =
+            "به مرورگر ما خوش آمدید! این یک مرورگر وب سریع و امن برای خواندن صفحات فارسی است.";
+        let arabic = "مرحبا بكم في متصفحنا! هذا متصفح ويب سريع وآمن لقراءة الصفحات باللغة العربية.";
+
+        assert_eq!(detect_language_heuristic(ukrainian), "uk");
+        assert_eq!(detect_language_heuristic(russian), "ru");
+        assert_eq!(detect_language_heuristic(persian), "fa");
+        assert_eq!(detect_language_heuristic(arabic), "ar");
+    }
+
+    #[test]
+    fn detects_cjk_european_and_handles_empty_or_low_confidence_short_inputs() {
+        assert_eq!(detect_language_heuristic(""), "und");
+        assert_eq!(detect_language_heuristic("   \t\n  "), "und");
+        assert_eq!(detect_language_heuristic("12345"), "und");
+        assert_eq!(detect_language_heuristic("ok"), "und");
+
+        assert_eq!(detect_language_heuristic("ようこそ"), "ja");
+        assert_eq!(detect_language_heuristic("안녕하세요"), "ko");
+        assert_eq!(detect_language_heuristic("欢迎来到浏览器"), "zh");
+        assert_eq!(
+            detect_language_heuristic(
+                "Welcome to our browser! Please sign in to continue reading the settings page."
+            ),
+            "en"
+        );
+        assert_eq!(
+            detect_language_heuristic(
+                "Benvenuto nel nostro browser! Accedi per continuare a leggere la pagina delle impostazioni."
+            ),
+            "it"
+        );
+        assert_eq!(
+            detect_language_heuristic(
+                "Bienvenue dans notre navigateur! Veuillez vous connecter pour continuer sur cette page."
+            ),
+            "fr"
+        );
+    }
 }

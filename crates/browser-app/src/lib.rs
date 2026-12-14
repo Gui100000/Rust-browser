@@ -47,6 +47,7 @@ mod action_log;
 mod ai_inspector;
 #[cfg(feature = "desktop-profiles")]
 mod audit_file;
+mod browsing;
 mod pre_auth;
 mod subsystems;
 #[cfg(feature = "desktop-profiles")]
@@ -60,14 +61,16 @@ use std::path::Path;
 use agent_mcp::SharedStateOrchestrator;
 use browser_core::{
     ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
-    BrowserConfig, ClearBrowsingDataScope, ControlMode, CoreError, DefaultTaintFirewall,
-    DisabledTerminalBackend, ErasureReceipt, ExecutionMode, HandoffReason, HandoffResolution,
-    HandoffState, HookDecision, InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry,
-    InMemoryTabManager, LifecycleEvent, LifecycleHook, PolicyCheckingWasiSandbox, SandboxDecision,
-    SandboxExecutionPolicy, SessionId, SkillManifest, SkillRegistry, TabId, TabManager, TabState,
-    TaintDecision, TaintFirewall, TerminalApprovalToken, TerminalBackend, TerminalCommandRequest,
-    TerminalCommandResult, TrustLevel, ViewportSize, WasiExecutionRequest, WasiExecutionResult,
-    WasiResourceLimits, WasiSandbox, mint_terminal_approval_from_human, redact_sensitive_text,
+    BookmarkStore, BrowserConfig, BrowsingHistoryStore, ClearBrowsingDataScope, ControlMode,
+    CoreError, DefaultTaintFirewall, DisabledTerminalBackend, DownloadRegistry, ErasureReceipt,
+    ExecutionMode, HandoffReason, HandoffResolution, HandoffState, HookDecision, InMemoryAuditSink,
+    InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent, LifecycleHook,
+    PolicyCheckingWasiSandbox, SandboxDecision, SandboxExecutionPolicy, SessionId, SkillManifest,
+    SkillRegistry, TabId, TabManager, TabState, TaintDecision, TaintFirewall,
+    TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
+    TrustLevel, ViewportSize, WasiExecutionRequest, WasiExecutionResult, WasiResourceLimits,
+    WasiSandbox, mint_terminal_approval_from_human, redact_sensitive_text,
+    register_builtin_modern_web_guidance,
 };
 #[cfg(feature = "desktop-profiles")]
 use browser_core::{DeviceFormFactor, PolicyCheckingTerminalBackend};
@@ -169,6 +172,9 @@ pub struct BrowserApp {
     host_target: AppHostTarget,
     config: BrowserConfig,
     tabs: InMemoryTabManager,
+    bookmarks: BookmarkStore,
+    browsing_history: BrowsingHistoryStore,
+    downloads: DownloadRegistry,
     orchestrator: SharedStateOrchestrator<MockWebEngine>,
     web_engine: PureRustWebEngine,
     ui: HeadlessUiShell,
@@ -196,15 +202,43 @@ impl BrowserApp {
             ExecutionMode::Headless => ControlMode::HeadlessGrounding,
             ExecutionMode::Gui => ControlMode::HumanGui,
         };
-        let initial_url = match config.navigation.validate_url(&config.default_homepage) {
-            Ok(validated) => validated.into_inner(),
-            Err(_) => "about:blank".to_owned(),
-        };
         let mut tabs = InMemoryTabManager::new("default-session")
             .with_navigation_policy(config.navigation.clone());
-        let initial_tab_id = tabs
-            .create_tab(initial_url)
-            .expect("validated initial homepage or about:blank should open");
+        let mut startup_audit: Option<AuditRecord> = None;
+        let initial_tab_id = match config.navigation.validate_url(&config.default_homepage) {
+            Ok(validated) => match tabs.create_tab(validated.into_inner()) {
+                Ok(tab_id) => Some(tab_id),
+                Err(err) => {
+                    startup_audit = Some(AuditRecord::new(
+                        ActorIdentity::Human,
+                        TrustLevel::TrustedSystem,
+                        AuditEventKind::Navigation,
+                        AuditOutcome::Denied {
+                            reason: err.to_string(),
+                        },
+                        "startup left without initial tab because initial homepage tab creation failed",
+                    ));
+                    None
+                }
+            },
+            Err(homepage_err) => match tabs.create_tab("about:blank") {
+                Ok(tab_id) => Some(tab_id),
+                Err(fallback_err) => {
+                    startup_audit = Some(AuditRecord::new(
+                        ActorIdentity::Human,
+                        TrustLevel::TrustedSystem,
+                        AuditEventKind::Navigation,
+                        AuditOutcome::Denied {
+                            reason: format!(
+                                "initial homepage rejected ({homepage_err}); about:blank fallback disabled by policy ({fallback_err})"
+                            ),
+                        },
+                        "startup left without initial tab because homepage and about:blank fallback were rejected by navigation policy",
+                    ));
+                    None
+                }
+            },
+        };
 
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
         let hook_bus = InMemoryHookBus::with_enabled(config.agent.hooks_enabled);
@@ -217,11 +251,15 @@ impl BrowserApp {
         )
         .with_hook_bus(hook_bus)
         .with_skills_enabled(config.agent.skills_enabled);
-        orchestrator.register_tab(initial_tab_id);
-        let _ = orchestrator.set_active_tab(initial_tab_id);
+        if let Some(tab_id) = initial_tab_id {
+            orchestrator.register_tab(tab_id);
+            let _ = orchestrator.set_active_tab(tab_id);
+        }
 
-        #[cfg(feature = "desktop-profiles")]
         if config.agent.skills_enabled {
+            let _ = register_builtin_modern_web_guidance(orchestrator.skill_registry_mut());
+
+            #[cfg(feature = "desktop-profiles")]
             for dir in &config.agent.skill_directories {
                 let path = Path::new(dir);
                 if path.is_dir() {
@@ -237,6 +275,16 @@ impl BrowserApp {
         let mut ui =
             HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
         ui.sync_tabs(&tabs.list_tabs());
+
+        let audit_sink: Box<dyn AuditSink> = Box::new(InMemoryAuditSink::new());
+        if let Some(record) = startup_audit {
+            audit_sink.record(record);
+        }
+
+        let bookmarks = BookmarkStore::new().with_navigation_policy(config.navigation.clone());
+        let browsing_history =
+            BrowsingHistoryStore::new().with_navigation_policy(config.navigation.clone());
+        let downloads = DownloadRegistry::new().with_navigation_policy(config.navigation.clone());
 
         let initial_layout = ui.layout();
         let mut web_engine = PureRustWebEngine::new();
@@ -268,15 +316,18 @@ impl BrowserApp {
         #[cfg(not(feature = "desktop-profiles"))]
         let terminal_backend: Box<dyn TerminalBackend> = Box::new(DisabledTerminalBackend);
 
-        Self {
+        let mut app = Self {
             host_target,
             config,
             tabs,
+            bookmarks,
+            browsing_history,
+            downloads,
             orchestrator,
             web_engine,
             ui,
             taint_firewall,
-            audit_sink: Box::new(InMemoryAuditSink::new()),
+            audit_sink,
             wasi_sandbox,
             wasi_limits: WasiResourceLimits::default(),
             terminal_backend,
@@ -289,7 +340,9 @@ impl BrowserApp {
             translation_engine: WebPageTranslationEngine::with_default_dictionary(),
             format_converter: BidirectionalFormatConverter::new(),
             inspector_entry_seq: 0,
-        }
+        };
+        app.sync_active_tab_navigation_state();
+        app
     }
 
     /// Configures a custom compliance [`AuditSink`] (for example, [`InMemoryAuditSink`] with a
@@ -456,11 +509,13 @@ impl BrowserApp {
                     }
                     self.ui.sync_handoff(self.orchestrator.handoff().state());
                     self.ui.sync_tabs(&self.tabs.list_tabs());
+                    self.sync_active_tab_navigation_state();
                 }
                 UiCommand::SelectTab { tab_id } => {
                     if self.tabs.activate_tab(tab_id).is_ok() {
                         let _ = self.orchestrator.set_active_tab(tab_id);
                         self.ui.sync_tabs(&self.tabs.list_tabs());
+                        self.sync_active_tab_navigation_state();
                     }
                 }
                 UiCommand::ToggleTabExpanded { tab_id, expanded } => {
@@ -525,6 +580,7 @@ impl BrowserApp {
                 | UiCommand::PerformViewportAccessibilityAction { .. } => {}
             }
         }
+        self.drain_and_apply_browser_control_commands();
         outcome
     }
 
@@ -705,6 +761,7 @@ impl BrowserApp {
         self.orchestrator.register_tab(tab_id);
         let _ = self.orchestrator.set_active_tab(tab_id);
         self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
         Ok(tab_id)
     }
 
@@ -720,6 +777,7 @@ impl BrowserApp {
         self.orchestrator.register_tab(tab_id);
         let _ = self.orchestrator.set_active_tab(tab_id);
         self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
         Ok(tab_id)
     }
 
@@ -729,6 +787,7 @@ impl BrowserApp {
         self.tabs.activate_tab(id)?;
         let _ = self.orchestrator.set_active_tab(id);
         self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
         Ok(())
     }
 
@@ -749,6 +808,7 @@ impl BrowserApp {
             let _ = self.orchestrator.set_active_tab(active_id);
         }
         self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
         Ok(())
     }
 
@@ -782,6 +842,14 @@ impl BrowserApp {
             let _ = self.oauth_cookie_vault.clear();
         }
 
+        let history_entries_cleared = if scope.history {
+            let removed = self.browsing_history.clear();
+            self.sync_history_drawer();
+            removed
+        } else {
+            0
+        };
+
         if scope.open_tabs {
             for tab_id in existing_tab_ids {
                 let _ = self.orchestrator.close_tab(tab_id);
@@ -797,6 +865,7 @@ impl BrowserApp {
         }
 
         self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
 
         let mut audit = AuditRecord::new(
             ActorIdentity::Human,
@@ -804,12 +873,13 @@ impl BrowserApp {
             AuditEventKind::DataErased,
             AuditOutcome::Allowed,
             format!(
-                "cleared browsing data (history={}, cookies={}, storage={}, cache={}, open_tabs={}): tabs_closed={}, partitions_reset={}, session_rotated={}",
+                "cleared browsing data (history={}, cookies={}, storage={}, cache={}, open_tabs={}): history_entries_cleared={}, tabs_closed={}, partitions_reset={}, session_rotated={}",
                 scope.history,
                 scope.cookies,
                 scope.storage,
                 scope.cache,
                 scope.open_tabs,
+                history_entries_cleared,
                 receipt.tabs_closed,
                 receipt.partitions_reset,
                 receipt.session_rotated,

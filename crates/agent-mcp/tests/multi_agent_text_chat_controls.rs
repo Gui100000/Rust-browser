@@ -14,8 +14,8 @@ use agent_mcp::{
     McpToolCall, MultiAgentBridge, ParticipantDescriptor, ParticipantRole, SharedStateOrchestrator,
 };
 use browser_core::{
-    AuditEventKind, AuditOutcome, ControlMode, InMemoryAuditSink, StoragePartitionId, TabId,
-    TrustLevel,
+    ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, InMemoryAuditSink,
+    StoragePartitionId, TabId, TrustLevel,
 };
 use web_engine::{AsyncMockWebEngineFactory, MockWebEngine};
 
@@ -169,16 +169,19 @@ fn orchestrators_record_spam_ban_in_shared_non_pausable_audit_sink_and_enforce_m
 
     // Non-text binary data URI rejected via MCP bridge_send_message.
     let bad_media = sync_orch
-        .handle_tool_call(McpToolCall::bridge_send_message(
-            &BridgeMessageRequest::new(
+        .handle_tool_call(
+            McpToolCall::bridge_send_message(&BridgeMessageRequest::new(
                 ch.clone(),
                 "sync-peer",
                 None,
                 "img",
                 "data:image/png;base64,iVBORw0KGgo=",
                 TrustLevel::ExternalToolOutput,
-            ),
-        ))
+            ))
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "sync-peer".to_owned(),
+            }),
+        )
         .expect_err("media data URI must be rejected via MCP");
     assert!(matches!(
         bad_media,
@@ -187,16 +190,19 @@ fn orchestrators_record_spam_ban_in_shared_non_pausable_audit_sink_and_enforce_m
 
     // > 10,000 char message rejected via MCP bridge_send_message.
     let too_long = sync_orch
-        .handle_tool_call(McpToolCall::bridge_send_message(
-            &BridgeMessageRequest::new(
+        .handle_tool_call(
+            McpToolCall::bridge_send_message(&BridgeMessageRequest::new(
                 ch.clone(),
                 "sync-peer",
                 None,
                 "long",
                 "x".repeat(MAX_BRIDGE_CHAT_MESSAGE_CHARS + 1),
                 TrustLevel::ExternalToolOutput,
-            ),
-        ))
+            ))
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "sync-peer".to_owned(),
+            }),
+        )
         .expect_err("10,001-char message must be rejected via MCP");
     assert!(matches!(
         too_long,
@@ -248,16 +254,19 @@ fn orchestrators_record_spam_ban_in_shared_non_pausable_audit_sink_and_enforce_m
 
     // Subsequent MCP send and MCP re-register fail closed with ParticipantPermanentlyBanned.
     let mcp_after_ban = sync_orch
-        .handle_tool_call(McpToolCall::bridge_send_message(
-            &BridgeMessageRequest::new(
+        .handle_tool_call(
+            McpToolCall::bridge_send_message(&BridgeMessageRequest::new(
                 ch.clone(),
                 "sync-spammer",
                 None,
                 "retry",
                 "let me back in",
                 TrustLevel::ExternalToolOutput,
-            ),
-        ))
+            ))
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "sync-spammer".to_owned(),
+            }),
+        )
         .expect_err("banned agent must fail MCP send");
     assert!(matches!(
         mcp_after_ban,

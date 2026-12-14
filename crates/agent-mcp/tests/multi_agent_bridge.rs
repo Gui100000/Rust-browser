@@ -730,16 +730,19 @@ fn mcp_tool_handlers_work_on_sync_and_async_orchestrators_and_survive_zero_token
 
     let ch = BridgeChannelId::new("mcp-sync");
     let sent = sync_orch
-        .handle_tool_call(McpToolCall::bridge_send_message(
-            &BridgeMessageRequest::new(
+        .handle_tool_call(
+            McpToolCall::bridge_send_message(&BridgeMessageRequest::new(
                 ch.clone(),
                 "sync-agent",
                 Some("sync-llm".to_owned()),
                 "analyze page",
                 "Extract key specs",
                 TrustLevel::UntrustedWebContent,
-            ),
-        ))
+            ))
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "sync-agent".to_owned(),
+            }),
+        )
         .expect("send bridge message via MCP");
     assert!(sent.success);
 
@@ -748,16 +751,19 @@ fn mcp_tool_handlers_work_on_sync_and_async_orchestrators_and_survive_zero_token
     // - Local human bridge_inspect_stream and bridge_human_intervene MUST still work!
     sync_orch.emergency_stop();
     let blocked = sync_orch
-        .handle_tool_call(McpToolCall::bridge_send_message(
-            &BridgeMessageRequest::new(
+        .handle_tool_call(
+            McpToolCall::bridge_send_message(&BridgeMessageRequest::new(
                 ch.clone(),
                 "sync-llm",
                 Some("sync-agent".to_owned()),
                 "reply during sleep",
                 "should be blocked",
                 TrustLevel::UntrustedWebContent,
-            ),
-        ))
+            ))
+            .with_actor(ActorIdentity::HeadlessGrounding {
+                client_id: "sync-llm".to_owned(),
+            }),
+        )
         .expect_err("agent bridge send must respect Zero-Token Sleep");
     assert_eq!(blocked, AgentError::ZeroTokenSleepActive);
 
@@ -821,6 +827,9 @@ fn mcp_tool_handlers_work_on_sync_and_async_orchestrators_and_survive_zero_token
                 "broadcast from async orchestrator",
                 TrustLevel::ExternalToolOutput,
             ))
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "async-agent".to_owned(),
+            })
             .with_tab_id(TabId(1)),
         ),
     )

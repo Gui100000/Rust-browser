@@ -674,25 +674,51 @@ pub(crate) fn parse_terminal_command_arguments(
 
 pub(crate) fn parse_bridge_register_arguments(
     arguments: &serde_json::Value,
+    caller_trust: TrustLevel,
 ) -> Result<ParticipantDescriptor, AgentError> {
-    serde_json::from_value::<ParticipantDescriptor>(arguments.clone()).map_err(|err| {
-        AgentError::Protocol(format!(
-            "invalid bridge_register_participant arguments: {err}"
-        ))
-    })
+    let mut descriptor = serde_json::from_value::<ParticipantDescriptor>(arguments.clone())
+        .map_err(|err| {
+            AgentError::Protocol(format!(
+                "invalid bridge_register_participant arguments: {err}"
+            ))
+        })?;
+    if descriptor.role == crate::multi_agent_bridge::ParticipantRole::Human
+        && caller_trust != TrustLevel::UserDirect
+    {
+        return Err(AgentError::TaintDenied(format!(
+            "caller with trust {caller_trust:?} cannot register Human bridge participant `{}`",
+            descriptor.participant_id
+        )));
+    }
+    if descriptor.max_trust_level > caller_trust {
+        return Err(AgentError::TaintDenied(format!(
+            "caller with trust {caller_trust:?} cannot register participant `{}` with elevated max_trust_level {:?}",
+            descriptor.participant_id, descriptor.max_trust_level
+        )));
+    }
+    descriptor.max_trust_level = descriptor.max_trust_level.min(caller_trust);
+    Ok(descriptor)
 }
 
 pub(crate) fn parse_bridge_send_arguments(
     arguments: &serde_json::Value,
-    fallback_trust: TrustLevel,
+    caller_trust: TrustLevel,
 ) -> Result<BridgeMessageRequest, AgentError> {
     let has_explicit_trust = arguments.get("trust_level").is_some_and(|v| !v.is_null());
     let mut request =
         serde_json::from_value::<BridgeMessageRequest>(arguments.clone()).map_err(|err| {
             AgentError::Protocol(format!("invalid bridge_send_message arguments: {err}"))
         })?;
-    if !has_explicit_trust {
-        request.trust_level = fallback_trust;
+    if has_explicit_trust {
+        if request.trust_level > caller_trust {
+            return Err(AgentError::TaintDenied(format!(
+                "bridge_send_message requested trust_level {:?} exceeds caller trust {caller_trust:?}",
+                request.trust_level
+            )));
+        }
+        request.trust_level = request.trust_level.min(caller_trust);
+    } else {
+        request.trust_level = caller_trust;
     }
     Ok(request)
 }

@@ -777,7 +777,11 @@ pub(crate) fn execute_handoff_delete(
             }),
         });
     }
-    let id = handoff_id.expect("validated non-None when clear_all is false");
+    let Some(id) = handoff_id else {
+        return Err(AgentError::Protocol(
+            "handoff_workspace_delete requires `handoff_id` or `clear_all: true`".to_owned(),
+        ));
+    };
     let deleted = workspace.delete_packet(&id);
     Ok(McpToolResponse {
         success: true,
@@ -1524,9 +1528,12 @@ impl GovernanceServices {
     }
 
     pub(crate) fn set_audit_sink<S: AuditSink + 'static>(&mut self, sink: S) {
-        let shared: Arc<dyn AuditSink> = Arc::new(sink);
-        self.multi_agent_bridge.set_audit_sink(Arc::clone(&shared));
-        self.audit_sink = shared;
+        self.set_audit_sink_arc(Arc::new(sink));
+    }
+
+    pub(crate) fn set_audit_sink_arc(&mut self, sink: Arc<dyn AuditSink>) {
+        self.multi_agent_bridge.set_audit_sink(Arc::clone(&sink));
+        self.audit_sink = sink;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1822,13 +1829,17 @@ impl GovernanceCore {
         navigation_policy: NavigationPolicy,
         config: &AgentConfig,
     ) -> Self {
+        let mut skill_registry = InMemorySkillRegistry::new();
+        if config.skills_enabled {
+            let _ = browser_core::register_builtin_modern_web_guidance(&mut skill_registry);
+        }
         Self {
             taint_firewall: Arc::new(taint_firewall),
             navigation_policy,
             rights_evaluator: Arc::new(RightsPolicyEvaluator::default()),
             normalizer: Arc::new(PlainTextNormalizer),
             hook_bus: InMemoryHookBus::with_enabled(config.hooks_enabled),
-            skill_registry: InMemorySkillRegistry::new(),
+            skill_registry,
             skills_enabled: config.skills_enabled,
             vault_config: VaultConfig::default(),
             device_form_factor: DeviceFormFactor::Desktop,
@@ -1876,13 +1887,25 @@ impl GovernanceCore {
         }
     }
 
+    pub(crate) fn set_normalizer_arc(&mut self, normalizer: Arc<dyn DocumentNormalizer>) {
+        self.normalizer = normalizer;
+    }
+
     pub(crate) fn set_wasi_sandbox<W: WasiSandbox + 'static>(&mut self, sandbox: W) {
-        self.wasi_sandbox = Arc::new(sandbox);
+        self.set_wasi_sandbox_arc(Arc::new(sandbox));
+    }
+
+    pub(crate) fn set_wasi_sandbox_arc(&mut self, sandbox: Arc<dyn WasiSandbox>) {
+        self.wasi_sandbox = sandbox;
         self.custom_wasi_sandbox = true;
     }
 
     pub(crate) fn set_terminal_backend<T: TerminalBackend + 'static>(&mut self, backend: T) {
-        self.terminal_backend = Arc::new(backend);
+        self.set_terminal_backend_arc(Arc::new(backend));
+    }
+
+    pub(crate) fn set_terminal_backend_arc(&mut self, backend: Arc<dyn TerminalBackend>) {
+        self.terminal_backend = backend;
     }
 
     /// Resolves outbound AI [`AgentDisclosure`] metadata for a [`HandoffState`].
@@ -2413,10 +2436,11 @@ impl GovernanceCore {
             ));
         }
 
-        let record = self
-            .completed_handoffs
-            .remove(handoff_id)
-            .expect("verified completed handoff record exists");
+        let Some(record) = self.completed_handoffs.remove(handoff_id) else {
+            return Err(AgentError::Protocol(format!(
+                "unknown or already consumed handoff_id `{handoff_id}`"
+            )));
+        };
         self.completed_handoff_order.retain(|id| id != handoff_id);
 
         let (semantic_diff_json, truncated, total_changed_nodes) =
@@ -3922,11 +3946,18 @@ pub(crate) fn try_execute_privileged_mcp_tool(
                 Err(err) => return Some(Err(err)),
             };
             if call.trust != TrustLevel::UserDirect {
-                let err = services
-                    .multi_agent_bridge
-                    .human_intervene(&channel_id, action, actor.clone(), call.trust)
-                    .expect_err("non-UserDirect intervention must fail");
-                return Some(Err(AgentError::TaintDenied(err.to_string())));
+                let reason = match services.multi_agent_bridge.human_intervene(
+                    &channel_id,
+                    action,
+                    actor.clone(),
+                    call.trust,
+                ) {
+                    Err(err) => err.to_string(),
+                    Ok(_) => {
+                        "non-UserDirect caller cannot perform human bridge intervention".to_owned()
+                    }
+                };
+                return Some(Err(AgentError::TaintDenied(reason)));
             }
             let outcome = match services.multi_agent_bridge.human_intervene(
                 &channel_id,

@@ -173,6 +173,22 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         }
     }
 
+    /// Returns a shared reference to the underlying [`WebEngineBackend`].
+    #[must_use]
+    pub const fn engine(&self) -> &E {
+        &self.engine
+    }
+
+    /// Returns a mutable reference to the underlying [`WebEngineBackend`].
+    pub fn engine_mut(&mut self) -> &mut E {
+        &mut self.engine
+    }
+
+    /// Replaces the underlying [`WebEngineBackend`] in place and returns the previous instance.
+    pub fn replace_engine(&mut self, engine: E) -> E {
+        std::mem::replace(&mut self.engine, engine)
+    }
+
     /// Configures the bounded capacity of this orchestrator's [`SessionHandoffWorkspace`].
     #[must_use]
     pub fn with_session_handoff_capacity(mut self, max_packets: usize) -> Self {
@@ -217,8 +233,19 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     /// Overrides the configured [`DocumentNormalizer`] used during headless grounding.
     #[must_use]
     pub fn with_normalizer<N: DocumentNormalizer + 'static>(mut self, normalizer: N) -> Self {
-        self.core.normalizer = Arc::new(normalizer);
+        self.core.set_normalizer_arc(Arc::new(normalizer));
         self
+    }
+
+    /// Replaces the configured [`DocumentNormalizer`] at runtime with a boxed trait object.
+    pub fn set_normalizer_boxed(&mut self, normalizer: Box<dyn DocumentNormalizer>) {
+        self.core.set_normalizer_arc(Arc::from(normalizer));
+    }
+
+    /// Returns a shared reference to the configured [`DocumentNormalizer`].
+    #[must_use]
+    pub fn normalizer(&self) -> &dyn DocumentNormalizer {
+        self.core.normalizer.as_ref()
     }
 
     /// Overrides the configured non-pausable compliance [`AuditSink`].
@@ -228,6 +255,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     pub fn with_audit_sink<S: AuditSink + 'static>(mut self, sink: S) -> Self {
         self.services.set_audit_sink(sink);
         self
+    }
+
+    /// Replaces the configured non-pausable compliance [`AuditSink`] at runtime with a boxed
+    /// trait object, keeping the internal [`MultiAgentBridge`] synchronized.
+    pub fn set_audit_sink_boxed(&mut self, sink: Box<dyn AuditSink>) {
+        self.services.set_audit_sink_arc(Arc::from(sink));
     }
 
     /// Configures the [`HumanInspectionPolicy`] used by this orchestrator's [`MultiAgentBridge`].
@@ -521,7 +554,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let tab = self
             .tabs
             .get_mut(&tab_id)
-            .expect("tab existence verified above");
+            .ok_or(AgentError::Core(CoreError::TabNotFound(tab_id)))?;
         tab.gov.apply_rollback_receipt(&receipt);
 
         self.services.record_audit(
@@ -659,6 +692,14 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         self.core.set_wasi_sandbox(sandbox);
     }
 
+    /// Replaces the configured [`WasiSandbox`] implementation at runtime with a boxed trait
+    /// object. Subsequent calls to [`Self::set_device_form_factor`] or
+    /// [`Self::set_sandbox_policy`] preserve this custom sandbox instead of resetting it to
+    /// defaults.
+    pub fn set_wasi_sandbox_boxed(&mut self, sandbox: Box<dyn WasiSandbox>) {
+        self.core.set_wasi_sandbox_arc(Arc::from(sandbox));
+    }
+
     /// Returns a shared reference to the configured [`WasiSandbox`].
     #[must_use]
     pub fn wasi_sandbox(&self) -> &dyn WasiSandbox {
@@ -676,6 +717,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     /// Replaces the configured desktop [`TerminalBackend`] implementation at runtime.
     pub fn set_terminal_backend<T: TerminalBackend + 'static>(&mut self, backend: T) {
         self.core.set_terminal_backend(backend);
+    }
+
+    /// Replaces the configured desktop [`TerminalBackend`] implementation at runtime with a
+    /// boxed trait object.
+    pub fn set_terminal_backend_boxed(&mut self, backend: Box<dyn TerminalBackend>) {
+        self.core.set_terminal_backend_arc(Arc::from(backend));
     }
 
     /// Returns a shared reference to the configured [`TerminalBackend`].
@@ -1124,7 +1171,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let current_url = self.engine.current_url().to_owned();
         let new_origin = extract_origin(&current_url);
         let current = self.engine.extract_semantic_graph();
-        let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
+        let tab = self
+            .tabs
+            .get_mut(&target_tab)
+            .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
         let _ = tab
             .gov
             .commit_navigation(current_url.clone(), new_origin, current, None);
@@ -1596,7 +1646,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 let compatibility_diagnostics = self.engine.diagnostics();
 
                 let commit_outcome = {
-                    let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
+                    let tab = self
+                        .tabs
+                        .get_mut(&target_tab)
+                        .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
                     self.core.commit_navigate(
                         &self.services,
                         &prepared,
@@ -1617,7 +1670,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             "get_semantic_diff" => {
                 let prepared = GovernanceCore::prepare_get_semantic_diff(&call.arguments)?;
                 let engine_url = self.engine.current_url().to_owned();
-                let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
+                let tab = self
+                    .tabs
+                    .get_mut(&target_tab)
+                    .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
                 let extracted = if prepared.refresh || tab.gov.last_diff.is_none() {
                     if tab.gov.url_str() == engine_url {
                         Some(self.engine.extract_semantic_graph())
@@ -1652,7 +1708,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             "noop_probe" => {
                 let engine_url = self.engine.current_url();
                 let (root_hash, stability_hash) = {
-                    let tab = self.tabs.get(&target_tab).expect("resolved tab exists");
+                    let tab = self
+                        .tabs
+                        .get(&target_tab)
+                        .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
                     if tab.gov.url_str() == engine_url {
                         let current = self.engine.extract_semantic_graph();
                         (current.merkle_root_hash(), current.stability_root_hash())
@@ -1662,7 +1721,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     }
                 };
                 let cb_outcome = {
-                    let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
+                    let tab = self
+                        .tabs
+                        .get_mut(&target_tab)
+                        .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
                     self.core.record_circuit_breaker(
                         &self.services,
                         target_tab,
@@ -1713,7 +1775,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let current_graph = self.engine.extract_semantic_graph();
 
         let commit_outcome = {
-            let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
+            let tab = self
+                .tabs
+                .get_mut(&target_tab)
+                .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
             self.core.commit_cdp_navigate(
                 &self.services,
                 &prepared,
@@ -1761,7 +1826,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let current_graph = self.engine.extract_semantic_graph();
 
         let commit_outcome = {
-            let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
+            let tab = self
+                .tabs
+                .get_mut(&target_tab)
+                .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
             self.core.commit_ground_navigation(
                 &self.services,
                 &prepared,
@@ -2891,9 +2959,17 @@ mod tests {
         let skills = list_resp.payload["skills"]
             .as_array()
             .expect("skills array expected");
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0]["name"], "extract-invoice");
-        assert_eq!(skills[0]["description"], "Extract invoice totals");
+        // 3 built-in Modern Web Guidance profiles + 1 custom skill.
+        assert_eq!(skills.len(), 4);
+        let names: Vec<&str> = skills.iter().filter_map(|s| s["name"].as_str()).collect();
+        assert!(names.contains(&"modern-web-guidance-human"));
+        assert!(names.contains(&"modern-web-guidance-agent"));
+        assert!(names.contains(&"modern-web-guidance-llm"));
+        let invoice_skill = skills
+            .iter()
+            .find(|s| s["name"] == "extract-invoice")
+            .expect("custom extract-invoice skill should be listed");
+        assert_eq!(invoice_skill["description"], "Extract invoice totals");
 
         let get_resp = orch
             .handle_tool_call(McpToolCall {

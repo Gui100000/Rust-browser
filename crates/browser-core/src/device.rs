@@ -35,13 +35,19 @@ pub struct ViewportSize {
 }
 
 impl ViewportSize {
-    /// Creates a new viewport size with a minimum scale factor of `1.0`.
+    /// Creates a new viewport size with dimensions clamped to at least `1` and
+    /// `scale_factor` sanitized to `[1.0, 10.0]` (replacing non-finite values with `1.0`).
     #[must_use]
     pub fn new(width: u32, height: u32, scale_factor: f32) -> Self {
+        let sanitized_scale = if scale_factor.is_finite() {
+            scale_factor.clamp(1.0, 10.0)
+        } else {
+            1.0
+        };
         Self {
-            width,
-            height,
-            scale_factor: scale_factor.max(1.0),
+            width: width.max(1),
+            height: height.max(1),
+            scale_factor: sanitized_scale,
         }
     }
 }
@@ -137,5 +143,32 @@ mod tests {
         let desktop = DeviceProfile::from_viewport(ViewportSize::new(1440, 900, 2.0));
         assert!(desktop.capabilities.has_pointer);
         assert!(desktop.capabilities.has_hardware_keyboard);
+    }
+
+    #[test]
+    fn viewport_size_clamps_dimensions_and_sanitizes_scale_factor() {
+        let zero = ViewportSize::new(0, 0, 0.0);
+        assert_eq!(zero.width, 1);
+        assert_eq!(zero.height, 1);
+        assert!((zero.scale_factor - 1.0).abs() < f32::EPSILON);
+
+        let max_dims = ViewportSize::new(u32::MAX, u32::MAX, 100.0);
+        assert_eq!(max_dims.width, u32::MAX);
+        assert_eq!(max_dims.height, u32::MAX);
+        assert!((max_dims.scale_factor - 10.0).abs() < f32::EPSILON);
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let vp = ViewportSize::new(800, 600, non_finite);
+            assert!(vp.scale_factor.is_finite());
+            assert!((vp.scale_factor - 1.0).abs() < f32::EPSILON);
+        }
+
+        let negative = ViewportSize::new(390, 844, -2.5);
+        assert!((negative.scale_factor - 1.0).abs() < f32::EPSILON);
+
+        let normal = ViewportSize::new(1440, 900, 2.5);
+        assert_eq!(normal.width, 1440);
+        assert_eq!(normal.height, 900);
+        assert!((normal.scale_factor - 2.5).abs() < f32::EPSILON);
     }
 }

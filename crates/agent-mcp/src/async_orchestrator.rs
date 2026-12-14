@@ -20,12 +20,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use browser_core::{
-    ActionSensitivity, ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind,
-    AuditOutcome, AuditRecord, AuditSink, ByokProviderRef, CircuitBreakerStatus, ControlMode,
-    CoreError, DefaultTaintFirewall, HandoffController, HandoffReason, HandoffResolution,
-    HandoffState, InMemoryAuditSink, LlmProviderId, MerkleCircuitBreaker, NavigationPolicy,
-    RightsDecision, RightsMetadata, RightsPolicyEvaluator, StoragePartitionId, TabId,
-    TaintDecision, TaintFirewall, TrustLevel, ValidatedUrl, VaultConfig,
+    redact_sensitive_text, ActionSensitivity, ActorIdentity, AgentConfig, AntiLoopCircuitBreaker,
+    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, ByokProviderRef, CircuitBreakerStatus,
+    ControlMode, CoreError, DefaultTaintFirewall, DeviceFormFactor, DisabledTerminalBackend,
+    HandoffController, HandoffReason, HandoffResolution, HandoffState, InMemoryAuditSink,
+    LlmProviderId, MerkleCircuitBreaker, NavigationPolicy, PolicyCheckingWasiSandbox,
+    RightsDecision, RightsMetadata, RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy,
+    StoragePartitionId, TabId, TaintDecision, TaintFirewall, TerminalBackend,
+    TerminalCommandRequest, TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig,
+    WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
@@ -37,7 +40,9 @@ use crate::handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitGate};
 use crate::orchestrator::{
     audit_outcome_for_error, bounded_semantic_diff_json, build_page_text_for_normalization,
     classify_cdp_method, classify_grounding_request, classify_mcp_tool, extract_origin,
-    parse_max_diff_nodes, parse_optional_bool, validate_resource_uri, MAX_SUBSCRIPTIONS,
+    parse_max_diff_nodes, parse_optional_bool, parse_terminal_command_arguments,
+    parse_wasi_tool_arguments, redacted_terminal_command_summary, validate_resource_uri,
+    MAX_SUBSCRIPTIONS,
 };
 use crate::protocol::{
     AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface, CdpCommand,
@@ -229,6 +234,11 @@ pub struct AsyncSharedStateOrchestrator<F: WebEngineFactory> {
     normalizer: Arc<dyn DocumentNormalizer>,
     audit_sink: Arc<dyn AuditSink>,
     vault_config: VaultConfig,
+    device_form_factor: DeviceFormFactor,
+    sandbox_policy: SandboxExecutionPolicy,
+    wasi_sandbox: Arc<dyn WasiSandbox>,
+    custom_wasi_sandbox: bool,
+    terminal_backend: Arc<dyn TerminalBackend>,
     registry: RwLock<TabRegistry<F::Engine>>,
     next_subscription_id: AtomicU64,
 }
@@ -268,6 +278,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             normalizer: Arc::new(PlainTextNormalizer),
             audit_sink: Arc::new(InMemoryAuditSink::default()),
             vault_config: VaultConfig::default(),
+            device_form_factor: DeviceFormFactor::Desktop,
+            sandbox_policy: SandboxExecutionPolicy::default(),
+            wasi_sandbox: Arc::new(PolicyCheckingWasiSandbox::with_noop(
+                DeviceFormFactor::Desktop,
+                SandboxExecutionPolicy::default(),
+            )),
+            custom_wasi_sandbox: false,
+            terminal_backend: Arc::new(DisabledTerminalBackend),
             registry: RwLock::new(TabRegistry {
                 tabs: BTreeMap::new(),
                 active_tab_id: None,
@@ -324,6 +342,191 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     pub fn with_normalizer<N: DocumentNormalizer + 'static>(mut self, normalizer: N) -> Self {
         self.normalizer = Arc::new(normalizer);
         self
+    }
+
+    /// Configures the active [`DeviceFormFactor`] used to evaluate WASI and desktop terminal
+    /// sandbox boundaries (defaults to [`DeviceFormFactor::Desktop`]).
+    #[must_use]
+    pub fn with_device_form_factor(mut self, form_factor: DeviceFormFactor) -> Self {
+        self.set_device_form_factor(form_factor);
+        self
+    }
+
+    /// Updates the active [`DeviceFormFactor`] on this orchestrator.
+    pub fn set_device_form_factor(&mut self, form_factor: DeviceFormFactor) {
+        self.device_form_factor = form_factor;
+        if !self.custom_wasi_sandbox {
+            self.wasi_sandbox = Arc::new(PolicyCheckingWasiSandbox::with_noop(
+                self.device_form_factor,
+                self.sandbox_policy,
+            ));
+        }
+    }
+
+    /// Returns the configured [`DeviceFormFactor`].
+    #[must_use]
+    pub const fn device_form_factor(&self) -> DeviceFormFactor {
+        self.device_form_factor
+    }
+
+    /// Overrides the configured [`SandboxExecutionPolicy`].
+    #[must_use]
+    pub fn with_sandbox_policy(mut self, policy: SandboxExecutionPolicy) -> Self {
+        self.set_sandbox_policy(policy);
+        self
+    }
+
+    /// Replaces the configured [`SandboxExecutionPolicy`].
+    pub fn set_sandbox_policy(&mut self, policy: SandboxExecutionPolicy) {
+        self.sandbox_policy = policy;
+        if !self.custom_wasi_sandbox {
+            self.wasi_sandbox = Arc::new(PolicyCheckingWasiSandbox::with_noop(
+                self.device_form_factor,
+                self.sandbox_policy,
+            ));
+        }
+    }
+
+    /// Returns a shared reference to the configured [`SandboxExecutionPolicy`].
+    #[must_use]
+    pub const fn sandbox_policy(&self) -> &SandboxExecutionPolicy {
+        &self.sandbox_policy
+    }
+
+    /// Overrides the configured [`WasiSandbox`] implementation.
+    #[must_use]
+    pub fn with_wasi_sandbox<W: WasiSandbox + 'static>(mut self, sandbox: W) -> Self {
+        self.set_wasi_sandbox(sandbox);
+        self
+    }
+
+    /// Replaces the configured [`WasiSandbox`] implementation.
+    pub fn set_wasi_sandbox<W: WasiSandbox + 'static>(&mut self, sandbox: W) {
+        self.wasi_sandbox = Arc::new(sandbox);
+        self.custom_wasi_sandbox = true;
+    }
+
+    /// Returns a shared reference to the configured [`WasiSandbox`].
+    #[must_use]
+    pub fn wasi_sandbox(&self) -> &dyn WasiSandbox {
+        self.wasi_sandbox.as_ref()
+    }
+
+    /// Overrides the configured desktop [`TerminalBackend`] implementation (defaults to
+    /// [`DisabledTerminalBackend`]).
+    #[must_use]
+    pub fn with_terminal_backend<T: TerminalBackend + 'static>(mut self, backend: T) -> Self {
+        self.set_terminal_backend(backend);
+        self
+    }
+
+    /// Replaces the configured desktop [`TerminalBackend`] implementation.
+    pub fn set_terminal_backend<T: TerminalBackend + 'static>(&mut self, backend: T) {
+        self.terminal_backend = Arc::new(backend);
+    }
+
+    /// Returns a shared reference to the configured [`TerminalBackend`].
+    #[must_use]
+    pub fn terminal_backend(&self) -> &dyn TerminalBackend {
+        self.terminal_backend.as_ref()
+    }
+
+    /// Authorizes and executes a desktop [`TerminalCommandRequest`] for `tab_id` after an explicit
+    /// human [`HandoffResolution`] (`Approved`, `Denied`, or `Cancelled`).
+    ///
+    /// Mints the non-forgeable [`browser_core::TerminalApprovalToken`] via
+    /// [`SandboxExecutionPolicy::authorize_terminal_with_human`] **only** when `resolution` is
+    /// [`HandoffResolution::Approved`] on [`DeviceFormFactor::Desktop`] for non-untrusted requests,
+    /// resolves any pending [`HandoffState::WaitingForHuman`] state on `tab_id`, and records
+    /// redacted compliance events on the non-pausable [`AuditSink`].
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Core`] with [`CoreError::ConfigError`] if `request` fails validation.
+    /// - Returns [`AgentError::TaintDenied`] if policy, device form factor, trust provenance,
+    ///   human resolution, or the underlying [`TerminalBackend`] denies execution.
+    pub fn approve_and_run_terminal_command(
+        &self,
+        tab_id: TabId,
+        request: &TerminalCommandRequest,
+        resolution: HandoffResolution,
+        actor: ActorIdentity,
+    ) -> Result<TerminalCommandResult, AgentError> {
+        let session = self.tab_session(tab_id)?;
+        let cmd_summary = redacted_terminal_command_summary(request);
+
+        let token = match self.sandbox_policy.authorize_terminal_with_human(
+            self.device_form_factor,
+            &resolution,
+            tab_id,
+            request,
+        ) {
+            Ok(token) => token,
+            Err(err) => {
+                if matches!(session.handoff_state(), HandoffState::WaitingForHuman { .. })
+                    && matches!(
+                        resolution,
+                        HandoffResolution::Denied { .. } | HandoffResolution::Cancelled
+                    )
+                {
+                    let _ = self.resolve_handoff(tab_id, resolution, None);
+                }
+                let agent_err = match err {
+                    CoreError::TaintBlocked(reason) => AgentError::TaintDenied(reason),
+                    other => AgentError::Core(other),
+                };
+                self.record_audit(
+                    actor,
+                    request.trust,
+                    None,
+                    Some(tab_id),
+                    AuditEventKind::SensitiveAction,
+                    audit_outcome_for_error(&agent_err),
+                    format!(
+                        "desktop terminal command authorization rejected ({cmd_summary}): {agent_err}"
+                    ),
+                );
+                return Err(agent_err);
+            }
+        };
+
+        if matches!(session.handoff_state(), HandoffState::WaitingForHuman { .. }) {
+            let _ = self.resolve_handoff(tab_id, HandoffResolution::Approved, None);
+        }
+
+        match self.terminal_backend.execute_command(request, &token) {
+            Ok(result) => {
+                self.record_audit(
+                    actor,
+                    request.trust,
+                    None,
+                    Some(tab_id),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    format!(
+                        "desktop terminal command executed ({cmd_summary}): exit_code={}, truncated={}",
+                        result.exit_code, result.truncated
+                    ),
+                );
+                Ok(result)
+            }
+            Err(err) => {
+                let agent_err = match err {
+                    CoreError::TaintBlocked(reason) => AgentError::TaintDenied(reason),
+                    other => AgentError::Core(other),
+                };
+                self.record_audit(
+                    actor,
+                    request.trust,
+                    None,
+                    Some(tab_id),
+                    AuditEventKind::SensitiveAction,
+                    audit_outcome_for_error(&agent_err),
+                    format!("desktop terminal command execution failed ({cmd_summary}): {agent_err}"),
+                );
+                Err(agent_err)
+            }
+        }
     }
 
     fn read_registry(&self) -> RwLockReadGuard<'_, TabRegistry<F::Engine>> {
@@ -964,7 +1167,9 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         };
 
         let sensitivity = classify_mcp_tool(call.tool_name.as_str());
-        self.enforce_taint_policy(&session, call.trust, sensitivity, actor, correlation_id)?;
+        if call.tool_name.as_str() != "run_terminal_command" {
+            self.enforce_taint_policy(&session, call.trust, sensitivity, actor, correlation_id)?;
+        }
 
         match call.tool_name.as_str() {
             "navigate" => {
@@ -1145,6 +1350,169 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         }),
                     },
                 ))
+            }
+            "run_wasi_tool" => {
+                let (request, limits) = parse_wasi_tool_arguments(&call.arguments, call.trust)?;
+                let redacted_module_id = redact_sensitive_text(&request.module_id);
+                let decision =
+                    self.sandbox_policy
+                        .evaluate_wasi(self.device_form_factor, &request, &limits)?;
+                match decision {
+                    SandboxDecision::Allow => {
+                        let result = self
+                            .wasi_sandbox
+                            .execute_wasi(&request, &limits)
+                            .map_err(|err| match err {
+                                CoreError::TaintBlocked(reason) => AgentError::TaintDenied(reason),
+                                CoreError::WaitingForHuman => AgentError::HumanApprovalRequired(
+                                    format!(
+                                        "WASI sandbox `{redacted_module_id}` requires human approval"
+                                    ),
+                                ),
+                                other => AgentError::Core(other),
+                            })?;
+                        self.record_audit(
+                            actor.clone(),
+                            call.trust,
+                            correlation_id,
+                            Some(target_tab),
+                            AuditEventKind::SensitiveAction,
+                            AuditOutcome::Allowed,
+                            format!(
+                                "WASI module `{redacted_module_id}` executed on {:?} (exit_code={}, fuel_consumed={}, truncated={})",
+                                self.device_form_factor,
+                                result.exit_code,
+                                result.fuel_consumed,
+                                result.truncated
+                            ),
+                        );
+                        Ok((
+                            target_tab,
+                            McpToolResponse {
+                                success: true,
+                                payload: json!({
+                                    "tab_id": target_tab,
+                                    "module_id": request.module_id,
+                                    "stdout": result.stdout,
+                                    "stderr": result.stderr,
+                                    "exit_code": result.exit_code,
+                                    "fuel_consumed": result.fuel_consumed,
+                                    "truncated": result.truncated,
+                                    "trust": TrustLevel::ExternalToolOutput,
+                                }),
+                            },
+                        ))
+                    }
+                    SandboxDecision::RequireHumanApproval { reason } => {
+                        let prompt = format!(
+                            "Human approval required for WASI tool `{redacted_module_id}`: {reason}"
+                        );
+                        self.record_audit(
+                            actor.clone(),
+                            call.trust,
+                            correlation_id,
+                            Some(target_tab),
+                            AuditEventKind::SensitiveAction,
+                            AuditOutcome::HumanApprovalRequired,
+                            format!(
+                                "WASI module `{redacted_module_id}` paused for human approval: {reason}"
+                            ),
+                        );
+                        self.trigger_tab_handoff_inner(
+                            &session,
+                            HandoffReason::UserRequested,
+                            &prompt,
+                            Some(actor.clone()),
+                            correlation_id.map(str::to_owned),
+                        );
+                        Err(AgentError::HumanApprovalRequired(reason))
+                    }
+                    SandboxDecision::Deny { reason } => {
+                        self.record_audit(
+                            actor.clone(),
+                            call.trust,
+                            correlation_id,
+                            Some(target_tab),
+                            AuditEventKind::SensitiveAction,
+                            AuditOutcome::Denied {
+                                reason: reason.clone(),
+                            },
+                            format!("WASI module `{redacted_module_id}` denied: {reason}"),
+                        );
+                        Err(AgentError::TaintDenied(reason))
+                    }
+                }
+            }
+            "run_terminal_command" => {
+                let request = parse_terminal_command_arguments(&call.arguments, call.trust)?;
+                let cmd_summary = redacted_terminal_command_summary(&request);
+                let decision = self
+                    .sandbox_policy
+                    .evaluate_terminal(self.device_form_factor, &request)?;
+                match decision {
+                    SandboxDecision::Deny { mut reason } => {
+                        if matches!(
+                            self.device_form_factor,
+                            DeviceFormFactor::Tablet | DeviceFormFactor::Phone
+                        ) && !reason.contains("run_wasi_tool")
+                        {
+                            reason.push_str(" (use MCP tool `run_wasi_tool` instead)");
+                        }
+                        self.record_audit(
+                            actor.clone(),
+                            call.trust,
+                            correlation_id,
+                            Some(target_tab),
+                            AuditEventKind::SensitiveAction,
+                            AuditOutcome::Denied {
+                                reason: reason.clone(),
+                            },
+                            format!("terminal command denied ({cmd_summary}): {reason}"),
+                        );
+                        Err(AgentError::TaintDenied(reason))
+                    }
+                    SandboxDecision::RequireHumanApproval { .. } | SandboxDecision::Allow => {
+                        if let TaintDecision::Deny { reason } = self
+                            .taint_firewall
+                            .evaluate(call.trust, ActionSensitivity::PaymentOrDestructive)
+                        {
+                            self.record_audit(
+                                actor.clone(),
+                                call.trust,
+                                correlation_id,
+                                Some(target_tab),
+                                AuditEventKind::TaintDecision,
+                                AuditOutcome::Denied {
+                                    reason: reason.clone(),
+                                },
+                                format!("taint firewall denied {cmd_summary}: {reason}"),
+                            );
+                            return Err(AgentError::TaintDenied(reason));
+                        }
+                        let prompt = format!(
+                            "Human approval required to execute desktop {cmd_summary}"
+                        );
+                        self.record_audit(
+                            actor.clone(),
+                            call.trust,
+                            correlation_id,
+                            Some(target_tab),
+                            AuditEventKind::SensitiveAction,
+                            AuditOutcome::HumanApprovalRequired,
+                            format!(
+                                "desktop terminal command paused for human approval: {cmd_summary}"
+                            ),
+                        );
+                        self.trigger_tab_handoff_inner(
+                            &session,
+                            HandoffReason::UserRequested,
+                            &prompt,
+                            Some(actor.clone()),
+                            correlation_id.map(str::to_owned),
+                        );
+                        Err(AgentError::HumanApprovalRequired(prompt))
+                    }
+                }
             }
             "noop_probe" => {
                 let engine = session.engine();

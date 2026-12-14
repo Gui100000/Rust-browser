@@ -113,6 +113,31 @@ pub enum ShortcutAction {
     DismissOverlay,
 }
 
+impl ShortcutAction {
+    /// Returns the canonical `snake_case` configuration key for this shortcut action.
+    #[must_use]
+    pub const fn as_config_key(self) -> &'static str {
+        match self {
+            Self::FocusUrlBar => "focus_url_bar",
+            Self::EmergencyStop => "emergency_stop",
+            Self::ToggleTabSidebar => "toggle_tab_sidebar",
+            Self::DismissOverlay => "dismiss_overlay",
+        }
+    }
+
+    /// Parses a canonical `snake_case` configuration key into a [`ShortcutAction`].
+    #[must_use]
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        match key {
+            "focus_url_bar" => Some(Self::FocusUrlBar),
+            "emergency_stop" => Some(Self::EmergencyStop),
+            "toggle_tab_sidebar" => Some(Self::ToggleTabSidebar),
+            "dismiss_overlay" => Some(Self::DismissOverlay),
+            _ => None,
+        }
+    }
+}
+
 /// Modifier-aware keyboard shortcut binding supporting remapping and disabling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutBinding {
@@ -238,8 +263,12 @@ impl ShortcutMap {
 
     /// Resolves a key combo string to a matching enabled [`ShortcutAction`].
     ///
-    /// Also accepts `"Cmd+L"` / `"Meta+L"` as an ergonomic macOS alias for [`ShortcutAction::FocusUrlBar`]
-    /// when `FocusUrlBar` is enabled with its default `Ctrl+L` binding.
+    /// Exact bindings are checked first so explicit `Meta` / `Cmd` remappings always take
+    /// precedence. If no exact binding matches, every enabled `Ctrl`-based binding with
+    /// `meta == false` is also tested with `Meta` / `Cmd` substituted for `Ctrl` to support
+    /// ergonomic macOS and iPadOS hardware keyboard shortcuts (e.g., `"Cmd+L"`, `"Cmd+B"`,
+    /// `"Cmd+Shift+Escape"`). Disabled bindings and non-`Ctrl` bindings (such as
+    /// [`ShortcutAction::DismissOverlay`]) are never aliased.
     #[must_use]
     pub fn resolve_combo(&self, combo: &str) -> Option<ShortcutAction> {
         for (&action, binding) in &self.bindings {
@@ -248,13 +277,13 @@ impl ShortcutMap {
             }
         }
 
-        if let Some(focus_url) = self.bindings.get(&ShortcutAction::FocusUrlBar) {
-            if focus_url.enabled && focus_url.ctrl && !focus_url.meta {
-                let mut mac_alias = focus_url.clone();
+        for (&action, binding) in &self.bindings {
+            if binding.enabled && binding.ctrl && !binding.meta {
+                let mut mac_alias = binding.clone();
                 mac_alias.ctrl = false;
                 mac_alias.meta = true;
                 if mac_alias.matches_combo(combo) {
-                    return Some(ShortcutAction::FocusUrlBar);
+                    return Some(action);
                 }
             }
         }
@@ -349,5 +378,66 @@ mod tests {
 
         let escape = ShortcutBinding::new("Escape", false, false, false, false);
         assert!(escape.is_wcag_214_compliant());
+    }
+
+    #[test]
+    fn resolve_combo_generalizes_cmd_and_meta_aliasing_with_exact_precedence() {
+        let mut map = ShortcutMap::default();
+
+        // All default Ctrl-based shortcuts alias cleanly to Cmd/Meta.
+        assert_eq!(
+            map.resolve_combo("Cmd+B"),
+            Some(ShortcutAction::ToggleTabSidebar)
+        );
+        assert_eq!(
+            map.resolve_combo("Meta+B"),
+            Some(ShortcutAction::ToggleTabSidebar)
+        );
+        assert_eq!(
+            map.resolve_combo("Cmd+Shift+Escape"),
+            Some(ShortcutAction::EmergencyStop)
+        );
+        assert_eq!(
+            map.resolve_combo("Meta+Shift+Escape"),
+            Some(ShortcutAction::EmergencyStop)
+        );
+        assert_eq!(
+            map.resolve_combo("Meta+L"),
+            Some(ShortcutAction::FocusUrlBar)
+        );
+
+        // Non-Ctrl bindings (DismissOverlay = Escape) must not alias to Cmd+Escape.
+        assert_eq!(
+            map.resolve_combo("Escape"),
+            Some(ShortcutAction::DismissOverlay)
+        );
+        assert_eq!(map.resolve_combo("Cmd+Escape"), None);
+        assert_eq!(map.resolve_combo("Meta+Escape"), None);
+
+        // Disabled shortcuts must not match via exact combo or Cmd/Meta alias.
+        map.disable(ShortcutAction::ToggleTabSidebar);
+        assert_eq!(map.resolve_combo("Ctrl+B"), None);
+        assert_eq!(map.resolve_combo("Cmd+B"), None);
+        assert_eq!(map.resolve_combo("Meta+B"), None);
+
+        // Explicit Meta remapping takes precedence over a Ctrl-to-Meta alias.
+        let mut override_map = ShortcutMap::default();
+        override_map.remap(
+            ShortcutAction::EmergencyStop,
+            ShortcutBinding::new("B", false, false, false, true),
+        );
+        assert_eq!(
+            override_map.resolve_combo("Cmd+B"),
+            Some(ShortcutAction::EmergencyStop)
+        );
+        assert_eq!(
+            override_map.resolve_combo("Meta+B"),
+            Some(ShortcutAction::EmergencyStop)
+        );
+        // Ctrl+B still resolves to ToggleTabSidebar via exact match.
+        assert_eq!(
+            override_map.resolve_combo("Ctrl+B"),
+            Some(ShortcutAction::ToggleTabSidebar)
+        );
     }
 }

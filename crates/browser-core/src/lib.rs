@@ -24,7 +24,7 @@ pub use circuit_breaker::{
 };
 pub use config::{
     AccessibilityConfig, AgentAutonomyLevel, AgentConfig, BrowserConfig, ExecutionMode,
-    PrivacyConfig,
+    PrivacyConfig, ShortcutBindingConfig,
 };
 pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
 pub use error::CoreError;

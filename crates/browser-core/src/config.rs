@@ -4,6 +4,8 @@
 //! URLs, bounded circuit-breaker repeat thresholds, strict taint firewall enforcement, and
 //! Zero-Token Sleep.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::device::DeviceFormFactor;
@@ -153,6 +155,28 @@ impl Default for AgentConfig {
     }
 }
 
+/// Persisted keyboard shortcut binding configuration stored in [`BrowserConfig::shortcuts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutBindingConfig {
+    /// Primary key name (case-insensitive, e.g., `"L"`, `"B"`, or `"Escape"`).
+    pub key: String,
+    /// Whether the `Ctrl` / `Control` modifier must be held.
+    #[serde(default)]
+    pub ctrl: bool,
+    /// Whether the `Alt` / `Option` modifier must be held.
+    #[serde(default)]
+    pub alt: bool,
+    /// Whether the `Shift` modifier must be held.
+    #[serde(default)]
+    pub shift: bool,
+    /// Whether the `Meta` / `Cmd` / `Super` modifier must be held.
+    #[serde(default)]
+    pub meta: bool,
+    /// Whether this shortcut binding is currently active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 /// Root TOML-serializable browser configuration.
 ///
 /// # Examples
@@ -189,6 +213,9 @@ pub struct BrowserConfig {
     /// URL and SSRF navigation security policy applied to tabs and fetchers.
     #[serde(default)]
     pub navigation: NavigationPolicy,
+    /// Persisted keyboard shortcut overrides and disabled states keyed by action name.
+    #[serde(default)]
+    pub shortcuts: BTreeMap<String, ShortcutBindingConfig>,
 }
 
 impl Default for BrowserConfig {
@@ -201,6 +228,7 @@ impl Default for BrowserConfig {
             agent: AgentConfig::default(),
             accessibility: AccessibilityConfig::default(),
             navigation: NavigationPolicy::default(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -231,6 +259,14 @@ impl BrowserConfig {
             return Err(CoreError::ConfigError(
                 "agent.zero_token_sleep_enabled cannot be disabled via configuration".to_owned(),
             ));
+        }
+
+        for (action, binding) in &self.shortcuts {
+            if binding.key.trim().is_empty() {
+                return Err(CoreError::ConfigError(format!(
+                    "shortcuts.{action}.key must not be empty"
+                )));
+            }
         }
 
         Ok(())
@@ -447,6 +483,7 @@ mod tests {
         assert_eq!(parsed.agent.autonomy_level, AgentAutonomyLevel::Supervised);
         assert!(!parsed.accessibility.high_contrast_mode);
         assert!((parsed.accessibility.font_scale - 1.0).abs() < f32::EPSILON);
+        assert!(parsed.shortcuts.is_empty());
     }
 
     #[test]
@@ -587,5 +624,98 @@ mod tests {
             parsed.agent.skill_directories,
             vec!["/opt/browser/skills", "./local-skills"]
         );
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_custom_and_disabled_shortcuts() {
+        let mut cfg = BrowserConfig::default();
+        cfg.shortcuts.insert(
+            "toggle_tab_sidebar".to_owned(),
+            ShortcutBindingConfig {
+                key: "T".to_owned(),
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: true,
+                enabled: true,
+            },
+        );
+        cfg.shortcuts.insert(
+            "emergency_stop".to_owned(),
+            ShortcutBindingConfig {
+                key: "Escape".to_owned(),
+                ctrl: true,
+                alt: false,
+                shift: true,
+                meta: false,
+                enabled: false,
+            },
+        );
+
+        let serialized = cfg.to_toml().expect("config with shortcuts should serialize");
+        let parsed = BrowserConfig::from_toml(&serialized)
+            .expect("config with shortcuts should deserialize");
+        assert_eq!(parsed, cfg);
+        assert_eq!(parsed.shortcuts["toggle_tab_sidebar"].key, "T");
+        assert!(parsed.shortcuts["toggle_tab_sidebar"].meta);
+        assert!(!parsed.shortcuts["emergency_stop"].enabled);
+    }
+
+    #[test]
+    fn partial_shortcuts_table_deserializes_with_default_modifiers_and_enabled() {
+        let partial_toml = r#"
+            execution_mode = "gui"
+            default_homepage = "about:blank"
+
+            [privacy]
+            adblock_enabled = true
+            strict_taint_firewall = true
+            send_do_not_track = true
+
+            [agent]
+            circuit_breaker_max_repeats = 3
+            zero_token_sleep_enabled = true
+            incremental_semantic_diff = true
+
+            [shortcuts.toggle_tab_sidebar]
+            key = "S"
+            ctrl = true
+        "#;
+        let parsed = BrowserConfig::from_toml(partial_toml)
+            .expect("partial [shortcuts] table should deserialize");
+        assert_eq!(parsed.shortcuts.len(), 1);
+        let binding = &parsed.shortcuts["toggle_tab_sidebar"];
+        assert_eq!(binding.key, "S");
+        assert!(binding.ctrl);
+        assert!(!binding.alt);
+        assert!(!binding.shift);
+        assert!(!binding.meta);
+        assert!(binding.enabled);
+    }
+
+    #[test]
+    fn validate_rejects_empty_shortcut_key() {
+        for empty_key in ["", "   ", "\t\n"] {
+            let mut cfg = BrowserConfig::default();
+            cfg.shortcuts.insert(
+                "focus_url_bar".to_owned(),
+                ShortcutBindingConfig {
+                    key: empty_key.to_owned(),
+                    ctrl: true,
+                    alt: false,
+                    shift: false,
+                    meta: false,
+                    enabled: true,
+                },
+            );
+            let toml = cfg.to_toml().expect("serialize");
+            assert!(
+                matches!(
+                    BrowserConfig::from_toml(&toml),
+                    Err(CoreError::ConfigError(_))
+                ),
+                "expected empty shortcut key '{empty_key}' to be rejected"
+            );
+        }
     }
 }

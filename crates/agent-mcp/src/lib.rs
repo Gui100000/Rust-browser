@@ -70,6 +70,7 @@ pub mod stdio_transport;
 pub mod wasi_runtime;
 
 pub use async_orchestrator::{AsyncSharedStateOrchestrator, AsyncTabSession};
+pub use governance_core::TabContextInspection;
 pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
 pub use multi_agent_bridge::{
     BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest,
@@ -88,15 +89,16 @@ pub use protocol::{
     AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface,
     AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
     DEFAULT_MAX_JSONRPC_FRAME_BYTES, GroundingEndpoint, GroundingRequest, GroundingResponse,
-    HandoffTicket, InputRequestDescriptor, InputRequestMode, JSONRPC_INTERNAL_ERROR,
-    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-    JsonRpcError, JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MAX_HANDOFF_WAIT_CAP_SECS, MCP_ERR_CIRCUIT_BREAKER_TRIPPED, MCP_ERR_HUMAN_APPROVAL_REQUIRED,
-    MCP_ERR_POLICY_BLOCKED, MCP_ERR_TAINT_DENIED, MCP_ERR_ZERO_TOKEN_SLEEP, MCP_PROTOCOL_VERSION,
-    McpElicitationCapability, McpElicitationRequest, McpJsonRpcDispatcher, McpResourceSubscription,
-    McpResourcesCapability, McpServerCapabilities, McpServerInfo, McpServerInterface, McpToolCall,
-    McpToolDefinition, McpToolOutcome, McpToolResponse, McpToolsCapability, SubscriptionEvent,
-    SubscriptionEventKind, SubscriptionFilter, SyncOrchestratorAsyncAdapter, mcp_tool_catalog,
+    HandoffResolutionReceipt, HandoffTicket, InputRequestDescriptor, InputRequestMode,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonRpcError, JsonRpcId, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, MAX_HANDOFF_WAIT_CAP_SECS, MCP_ERR_CIRCUIT_BREAKER_TRIPPED,
+    MCP_ERR_HUMAN_APPROVAL_REQUIRED, MCP_ERR_POLICY_BLOCKED, MCP_ERR_TAINT_DENIED,
+    MCP_ERR_ZERO_TOKEN_SLEEP, MCP_PROTOCOL_VERSION, McpElicitationCapability,
+    McpElicitationRequest, McpJsonRpcDispatcher, McpResourceSubscription, McpResourcesCapability,
+    McpServerCapabilities, McpServerInfo, McpServerInterface, McpToolCall, McpToolDefinition,
+    McpToolOutcome, McpToolResponse, McpToolsCapability, SubscriptionEvent, SubscriptionEventKind,
+    SubscriptionFilter, SyncOrchestratorAsyncAdapter, mcp_tool_catalog,
 };
 pub use rollback::{
     ActionActor, ActionCheckpoint, ActionCheckpointId, ActionCheckpointSummary,

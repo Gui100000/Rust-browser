@@ -144,6 +144,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         self.tabs
             .entry(tab_id)
             .or_insert_with(|| TabRuntimeState::blank(max_repeats));
+        let _ = self
+            .services
+            .tab_context_registry
+            .ensure_tab_context(tab_id);
     }
 
     /// Tears down and removes a tab's isolated runtime context, waking any pending
@@ -155,6 +159,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         removed_tab.handoff_gate.notify_closed();
         self.core.active_handoff_tickets.remove(&tab_id);
         self.rollback_journal.clear_tab(tab_id);
+        let _ = self
+            .services
+            .tab_context_registry
+            .remove_tab_context(tab_id);
         if self.active_tab_id == tab_id
             && let Some(&next_id) = self.tabs.keys().next()
         {

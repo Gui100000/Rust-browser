@@ -12,9 +12,10 @@ use super::{
     GateOutcome, GovernanceCore, GovernanceServices, HandoffTriggerRequest, SansIoToolOutcome,
     audit_outcome_for_error, execute_action_log_analyze, execute_action_log_export,
     execute_action_log_query, execute_handoff_delete, execute_handoff_list, execute_handoff_load,
-    execute_handoff_save, execute_pre_auth_check, parse_bridge_inspect_arguments,
-    parse_bridge_register_arguments, parse_bridge_send_arguments, parse_terminal_command_arguments,
-    parse_wasi_tool_arguments, redacted_terminal_command_summary,
+    execute_handoff_save, execute_pre_auth_check, execute_tab_context_inspect,
+    parse_bridge_inspect_arguments, parse_bridge_register_arguments, parse_bridge_send_arguments,
+    parse_optional_auth_message_arg, parse_terminal_command_arguments, parse_wasi_tool_arguments,
+    redacted_terminal_command_summary,
 };
 
 impl GovernanceCore {
@@ -304,9 +305,29 @@ impl GovernanceCore {
                         })
                     }
                     SandboxDecision::RequireHumanApproval { reason } => {
+                        let agent_message =
+                            match parse_optional_auth_message_arg(&call.arguments, "agent_message")
+                            {
+                                Ok(msg) => msg,
+                                Err(error) => {
+                                    return SansIoToolOutcome::Reject {
+                                        error,
+                                        trigger_handoff: None,
+                                    };
+                                }
+                            };
                         let prompt = format!(
                             "Human approval required for WASI tool `{redacted_module_id}`: {reason}"
                         );
+                        let audit_summary = match agent_message.as_deref() {
+                            Some(msg) if !msg.is_empty() => format!(
+                                "WASI module `{redacted_module_id}` paused for human approval: {reason} (agent_message={})",
+                                redact_sensitive_text(msg)
+                            ),
+                            _ => format!(
+                                "WASI module `{redacted_module_id}` paused for human approval: {reason}"
+                            ),
+                        };
                         services.record_audit(
                             actor.clone(),
                             call.trust,
@@ -314,9 +335,7 @@ impl GovernanceCore {
                             Some(tab_id),
                             AuditEventKind::SensitiveAction,
                             AuditOutcome::HumanApprovalRequired,
-                            format!(
-                                "WASI module `{redacted_module_id}` paused for human approval: {reason}"
-                            ),
+                            audit_summary,
                         );
                         SansIoToolOutcome::Reject {
                             error: AgentError::HumanApprovalRequired(reason),
@@ -326,6 +345,7 @@ impl GovernanceCore {
                                 prompt,
                                 actor: Some(actor.clone()),
                                 correlation_id: correlation_id.map(str::to_owned),
+                                agent_message,
                             }),
                         }
                     }
@@ -349,6 +369,24 @@ impl GovernanceCore {
                 }
             }
             "run_terminal_command" => {
+                // Un-bypassable security invariant: terminal sandboxing and HITL promotion gates
+                // remain strictly enforced in BOTH DualIsolated and UnifiedShared tab modes.
+                let _sandbox_enforced = services
+                    .tab_context_registry
+                    .is_terminal_sandbox_required(tab_id);
+                let _hitl_enforced = services
+                    .tab_context_registry
+                    .is_hitl_terminal_promotion_required(tab_id);
+                let agent_message =
+                    match parse_optional_auth_message_arg(&call.arguments, "agent_message") {
+                        Ok(msg) => msg,
+                        Err(error) => {
+                            return SansIoToolOutcome::Reject {
+                                error,
+                                trigger_handoff: None,
+                            };
+                        }
+                    };
                 let request = match parse_terminal_command_arguments(&call.arguments, call.trust) {
                     Ok(r) => r,
                     Err(error) => {
@@ -419,6 +457,15 @@ impl GovernanceCore {
                         }
                         let prompt =
                             format!("Human approval required to execute desktop {cmd_summary}");
+                        let audit_summary = match agent_message.as_deref() {
+                            Some(msg) if !msg.is_empty() => format!(
+                                "desktop terminal command paused for human approval: {cmd_summary} (agent_message={})",
+                                redact_sensitive_text(msg)
+                            ),
+                            _ => format!(
+                                "desktop terminal command paused for human approval: {cmd_summary}"
+                            ),
+                        };
                         services.record_audit(
                             actor.clone(),
                             call.trust,
@@ -426,9 +473,7 @@ impl GovernanceCore {
                             Some(tab_id),
                             AuditEventKind::SensitiveAction,
                             AuditOutcome::HumanApprovalRequired,
-                            format!(
-                                "desktop terminal command paused for human approval: {cmd_summary}"
-                            ),
+                            audit_summary,
                         );
                         SansIoToolOutcome::Reject {
                             error: AgentError::HumanApprovalRequired(prompt.clone()),
@@ -438,6 +483,7 @@ impl GovernanceCore {
                                 prompt,
                                 actor: Some(actor.clone()),
                                 correlation_id: correlation_id.map(str::to_owned),
+                                agent_message,
                             }),
                         }
                     }
@@ -558,13 +604,41 @@ impl GovernanceCore {
             "pre_auth_check" => {
                 match execute_pre_auth_check(&services.pre_auth_store, &call.arguments, call.trust)
                 {
-                    Ok(resp) => SansIoToolOutcome::Response(resp),
+                    Ok(resp) => {
+                        if let Some(msg) = resp
+                            .payload
+                            .get("agent_message")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            services.record_audit(
+                                actor.clone(),
+                                call.trust,
+                                correlation_id,
+                                Some(tab_id),
+                                AuditEventKind::McpToolCall,
+                                AuditOutcome::Allowed,
+                                format!(
+                                    "pre_auth_check evaluated with agent_message={}",
+                                    redact_sensitive_text(msg)
+                                ),
+                            );
+                        }
+                        SansIoToolOutcome::Response(resp)
+                    }
                     Err(error) => SansIoToolOutcome::Reject {
                         error,
                         trigger_handoff: None,
                     },
                 }
             }
+            "tab_context_inspect" => match execute_tab_context_inspect(services, tab_id) {
+                Ok(resp) => SansIoToolOutcome::Response(resp),
+                Err(error) => SansIoToolOutcome::Reject {
+                    error,
+                    trigger_handoff: None,
+                },
+            },
             other => SansIoToolOutcome::Reject {
                 error: AgentError::Protocol(format!("unknown MCP tool: {other}")),
                 trigger_handoff: None,

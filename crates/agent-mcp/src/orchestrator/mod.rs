@@ -3,6 +3,7 @@
 
 mod handoff;
 mod subsystems;
+mod tab_context;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -139,6 +140,9 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let zero_token_sleep = config.zero_token_sleep_enabled;
         let core = GovernanceCore::new(taint_firewall, navigation_policy, &config);
         let services = GovernanceServices::new(config);
+        let _ = services
+            .tab_context_registry
+            .ensure_tab_context(initial_tab);
         Self {
             engine,
             services,

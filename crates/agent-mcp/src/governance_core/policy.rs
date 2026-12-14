@@ -155,6 +155,7 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "action_log_analyze"
         | "action_log_export"
         | "pre_auth_check"
+        | "tab_context_inspect"
         | "handoff_status"
         | "resume_handoff" => ActionSensitivity::ReadOnly,
         "navigate" | "go_back" | "go_forward" | "reload" | "download" => {

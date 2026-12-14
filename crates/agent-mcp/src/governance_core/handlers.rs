@@ -1,6 +1,7 @@
 use browser_core::{
     ActionLogAnalyzer, ActionLogFileFormat, ActorIdentity, AuditEventKind, AuditOutcome,
-    BrowserActionLogStore, PreAuthorizationStore, TabId, TrustLevel,
+    AuthorizationRequest, BrowserActionLogStore, CoreError, PreAuthorizationDecision,
+    PreAuthorizationStore, TabId, TrustLevel, redact_sensitive_text,
 };
 use serde_json::json;
 
@@ -8,7 +9,8 @@ use crate::protocol::{AgentError, McpToolCall, McpToolResponse};
 use crate::session_handoff::SessionHandoffWorkspace;
 
 use super::{
-    ActionLogDeleteTarget, GovernanceServices, PreAuthRevokeTarget,
+    ActionLogDeleteTarget, GovernanceServices, PreAuthRevokeTarget, execute_pre_auth_respond,
+    execute_tab_context_inspect, execute_tab_context_selective_copy, execute_tab_context_set_mode,
     parse_action_log_analyze_arguments, parse_action_log_delete_arguments,
     parse_action_log_export_arguments, parse_action_log_filter, parse_bridge_inspect_arguments,
     parse_bridge_intervene_arguments, parse_handoff_delete_arguments, parse_handoff_list_arguments,
@@ -216,17 +218,37 @@ pub(crate) fn execute_pre_auth_check(
     caller_trust: TrustLevel,
 ) -> Result<McpToolResponse, AgentError> {
     let req = parse_pre_auth_check_arguments(arguments)?;
-    let decision = store.evaluate_and_consume(
-        &req.origin,
-        &req.action_kind,
-        req.sensitivity,
-        caller_trust,
-        req.actor.as_deref(),
-        req.session_id.as_deref(),
-    )?;
+    let mut auth_req =
+        AuthorizationRequest::new(&req.origin, &req.action_kind, req.sensitivity, caller_trust);
+    if let Some(ref actor) = req.actor {
+        auth_req = auth_req.with_actor(actor);
+    }
+    if let Some(ref session_id) = req.session_id {
+        auth_req = auth_req.with_session_id(session_id);
+    }
+    if let Some(ref agent_msg) = req.agent_message {
+        auth_req = auth_req.with_agent_message(agent_msg)?;
+    }
+    let decision = store.evaluate_request(&auth_req)?;
+    let human_message = match &decision {
+        PreAuthorizationDecision::Allowed { grant_id, .. } => {
+            store.list_grants().ok().and_then(|grants| {
+                grants
+                    .into_iter()
+                    .find(|g| g.grant_id == *grant_id)
+                    .and_then(|g| g.human_message)
+            })
+        }
+        PreAuthorizationDecision::RequiresHumanApproval { .. }
+        | PreAuthorizationDecision::Denied { .. } => None,
+    };
     Ok(McpToolResponse {
         success: true,
-        payload: json!({ "decision": decision }),
+        payload: json!({
+            "decision": decision,
+            "agent_message": auth_req.agent_message,
+            "human_message": human_message,
+        }),
     })
 }
 
@@ -236,12 +258,13 @@ pub(crate) fn execute_pre_auth_grant(
     caller_trust: TrustLevel,
 ) -> Result<McpToolResponse, AgentError> {
     let req = parse_pre_auth_grant_arguments(arguments)?;
-    let grant = store.grant(
+    let grant = store.grant_with_message(
         caller_trust,
         req.scope,
         req.duration,
         req.max_risk_level,
         req.human_rationale,
+        req.human_message.as_deref(),
     )?;
     Ok(McpToolResponse {
         success: true,
@@ -382,6 +405,18 @@ pub(crate) fn try_execute_privileged_mcp_tool(
                     Ok(r) => r,
                     Err(err) => return Some(Err(err)),
                 };
+            let redacted_msg = response
+                .payload
+                .get("grant")
+                .and_then(|g| g.get("human_message"))
+                .and_then(serde_json::Value::as_str)
+                .map(redact_sensitive_text);
+            let summary = match redacted_msg {
+                Some(msg) if !msg.is_empty() => {
+                    format!("minted human pre-authorization grant via MCP (human_message={msg})")
+                }
+                _ => "minted human pre-authorization grant via MCP".to_owned(),
+            };
             services.record_audit(
                 actor.clone(),
                 call.trust,
@@ -389,9 +424,49 @@ pub(crate) fn try_execute_privileged_mcp_tool(
                 target_tab,
                 AuditEventKind::SensitiveAction,
                 AuditOutcome::Allowed,
-                "minted human pre-authorization grant via MCP".to_owned(),
+                summary,
             );
             Some(Ok(response))
+        }
+        "pre_auth_respond" => Some(execute_pre_auth_respond(
+            services,
+            target_tab,
+            &call.arguments,
+            actor,
+            call.trust,
+            correlation_id,
+        )),
+        "tab_context_set_mode" => {
+            let Some(tab_id) = target_tab else {
+                return Some(Err(AgentError::Core(CoreError::TabNotFound(TabId(0)))));
+            };
+            Some(execute_tab_context_set_mode(
+                services,
+                tab_id,
+                &call.arguments,
+                actor,
+                call.trust,
+                correlation_id,
+            ))
+        }
+        "tab_context_selective_copy" => {
+            let Some(tab_id) = target_tab else {
+                return Some(Err(AgentError::Core(CoreError::TabNotFound(TabId(0)))));
+            };
+            Some(execute_tab_context_selective_copy(
+                services,
+                tab_id,
+                &call.arguments,
+                actor,
+                call.trust,
+                correlation_id,
+            ))
+        }
+        "tab_context_inspect" if call.trust == TrustLevel::UserDirect => {
+            let Some(tab_id) = target_tab else {
+                return Some(Err(AgentError::Core(CoreError::TabNotFound(TabId(0)))));
+            };
+            Some(execute_tab_context_inspect(services, tab_id))
         }
         "pre_auth_revoke" => {
             if call.trust != TrustLevel::UserDirect {

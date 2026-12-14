@@ -4,6 +4,7 @@ mod cdp;
 mod grounding;
 mod jsonrpc;
 mod mcp;
+mod mcp_builders;
 mod sync_adapter;
 #[cfg(test)]
 mod tests;
@@ -32,10 +33,10 @@ pub use jsonrpc::{
     McpToolDefinition, McpToolsCapability,
 };
 pub use mcp::{
-    AsyncMcpServerInterface, ClientCapabilities, HandoffTicket, InputRequestDescriptor,
-    InputRequestMode, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
-    McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionEventKind,
-    SubscriptionFilter,
+    AsyncMcpServerInterface, ClientCapabilities, HandoffResolutionReceipt, HandoffTicket,
+    InputRequestDescriptor, InputRequestMode, McpElicitationRequest, McpResourceSubscription,
+    McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent,
+    SubscriptionEventKind, SubscriptionFilter,
 };
 pub use sync_adapter::SyncOrchestratorAsyncAdapter;
 pub use tool_catalog::mcp_tool_catalog;

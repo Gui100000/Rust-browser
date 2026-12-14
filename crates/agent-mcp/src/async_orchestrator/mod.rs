@@ -21,6 +21,7 @@
 
 mod handoff;
 mod subsystems;
+mod tab_context;
 #[cfg(test)]
 mod tests;
 mod tools;

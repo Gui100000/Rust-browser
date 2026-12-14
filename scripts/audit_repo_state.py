@@ -57,6 +57,12 @@ DOC_CRATE_TABLE_ROW_RE = re.compile(
     r"^\|\s*(?:\[)?`crates/([a-z0-9_-]+)`(?:\]\([^)]+\))?\s*\|",
     re.MULTILINE,
 )
+CI_MATRIX_ENTRY_RE = re.compile(
+    r"-\s+crate:\s*([A-Za-z0-9_-]+)\s*\n\s+feature:\s*([A-Za-z0-9_-]+)"
+)
+CI_MINIMAL_LOOP_RE = re.compile(r"for\s+pkg\s+in\s+([^;]+);\s*do")
+CI_BANNED_REGEX_RE = re.compile(r"banned='\^\(([^)]+)\)\s*'")
+MINIMAL_GRAPH_EXCLUDED_OPTIONAL_CRATES = frozenset({"serde_json"})
 
 # Negation / rejection cues that indicate a line is *forbidding* or *rejecting*
 # a prohibited pattern (e.g., in an ADR or governance policy) rather than
@@ -291,12 +297,168 @@ def _check_milestone_freshness(
     return []
 
 
+def _extract_ci_job_block(ci_text: str, job_id: str) -> str | None:
+    """Return the indented YAML block for a top-level job under `jobs:` in ci.yml."""
+    lines = ci_text.splitlines()
+    start_idx: int | None = None
+    target_prefix = f"  {job_id}:"
+    for idx, line in enumerate(lines):
+        if line == target_prefix or line.startswith(f"{target_prefix} "):
+            start_idx = idx
+            break
+    if start_idx is None:
+        return None
+
+    end_idx = len(lines)
+    for idx in range(start_idx + 1, len(lines)):
+        line = lines[idx]
+        if line and not line.startswith(" "):
+            end_idx = idx
+            break
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*(?:#.*)?$", line):
+            end_idx = idx
+            break
+    return "\n".join(lines[start_idx:end_idx])
+
+
+def _collect_workspace_feature_and_optional_dep_metadata(
+    repo_root: Path,
+) -> tuple[set[tuple[str, str]], set[str], set[str]]:
+    """Inspect crates/*/Cargo.toml via tomllib for opt-in features and optional third-party deps."""
+    cargo_toml_path = repo_root / "Cargo.toml"
+    root_data = tomllib.loads(cargo_toml_path.read_text(encoding="utf-8"))
+    members = root_data.get("workspace", {}).get("members", [])
+
+    member_manifests: list[tuple[str, dict[str, object]]] = []
+    workspace_crate_names: set[str] = set()
+    for member in members:
+        member_path = repo_root / member / "Cargo.toml"
+        if not member_path.is_file():
+            continue
+        pkg_data = tomllib.loads(member_path.read_text(encoding="utf-8"))
+        pkg_name = pkg_data.get("package", {}).get("name") or Path(member).name
+        workspace_crate_names.add(str(pkg_name))
+        member_manifests.append((str(pkg_name), pkg_data))
+
+    opt_in_features: set[tuple[str, str]] = set()
+    crates_with_optional_third_party: set[str] = set()
+    optional_third_party_crates: set[str] = set()
+
+    for pkg_name, pkg_data in member_manifests:
+        features = pkg_data.get("features", {})
+        if isinstance(features, dict):
+            default_feats = set(features.get("default", []) or [])
+            for feat_name in features:
+                if feat_name != "default" and feat_name not in default_feats:
+                    opt_in_features.add((pkg_name, str(feat_name)))
+
+        dep_tables: list[dict[str, object]] = []
+        base_deps = pkg_data.get("dependencies", {})
+        if isinstance(base_deps, dict):
+            dep_tables.append(base_deps)
+        targets = pkg_data.get("target", {})
+        if isinstance(targets, dict):
+            for target_cfg in targets.values():
+                if isinstance(target_cfg, dict):
+                    t_deps = target_cfg.get("dependencies", {})
+                    if isinstance(t_deps, dict):
+                        dep_tables.append(t_deps)
+
+        for dep_table in dep_tables:
+            for dep_key, dep_spec in dep_table.items():
+                if not isinstance(dep_spec, dict) or dep_spec.get("optional") is not True:
+                    continue
+                crate_name = str(dep_spec.get("package") or dep_key)
+                if crate_name in workspace_crate_names:
+                    continue
+                if crate_name in MINIMAL_GRAPH_EXCLUDED_OPTIONAL_CRATES:
+                    continue
+                crates_with_optional_third_party.add(pkg_name)
+                optional_third_party_crates.add(crate_name)
+
+    return opt_in_features, crates_with_optional_third_party, optional_third_party_crates
+
+
+def _check_ci_manifest_parity(repo_root: Path) -> list[str]:
+    """Verify .github/workflows/ci.yml covers all opt-in features and optional third-party crates."""
+    ci_path = repo_root / ".github" / "workflows" / "ci.yml"
+    if not ci_path.is_file():
+        return [f"CI workflow not found for manifest parity check: {ci_path}"]
+
+    errors: list[str] = []
+    (
+        opt_in_features,
+        crates_with_optional_third_party,
+        optional_third_party_crates,
+    ) = _collect_workspace_feature_and_optional_dep_metadata(repo_root)
+
+    ci_text = ci_path.read_text(encoding="utf-8")
+
+    # 1. single-feature-matrix parity
+    matrix_block = _extract_ci_job_block(ci_text, "single-feature-matrix")
+    if matrix_block is None:
+        errors.append(
+            "CI parity drift: `.github/workflows/ci.yml` is missing job `single-feature-matrix`"
+        )
+    else:
+        ci_matrix_pairs = {
+            (m.group(1), m.group(2)) for m in CI_MATRIX_ENTRY_RE.finditer(matrix_block)
+        }
+        missing_features = sorted(opt_in_features - ci_matrix_pairs)
+        if missing_features:
+            formatted = [f"{crate}/{feat}" for crate, feat in missing_features]
+            errors.append(
+                "CI parity drift: `.github/workflows/ci.yml` `single-feature-matrix` "
+                f"is missing opt-in workspace feature(s): {formatted}"
+            )
+
+    # 2. minimal-dependency-graph package loop & banned regex parity
+    minimal_block = _extract_ci_job_block(ci_text, "minimal-dependency-graph")
+    if minimal_block is None:
+        errors.append(
+            "CI parity drift: `.github/workflows/ci.yml` is missing job `minimal-dependency-graph`"
+        )
+    else:
+        loop_match = CI_MINIMAL_LOOP_RE.search(minimal_block)
+        if not loop_match:
+            errors.append(
+                "CI parity drift: could not parse `for pkg in ...; do` loop in "
+                "`minimal-dependency-graph` job of `.github/workflows/ci.yml`"
+            )
+        else:
+            ci_minimal_pkgs = set(loop_match.group(1).split())
+            missing_pkgs = sorted(crates_with_optional_third_party - ci_minimal_pkgs)
+            if missing_pkgs:
+                errors.append(
+                    "CI parity drift: `.github/workflows/ci.yml` `minimal-dependency-graph` "
+                    f"package loop is missing crate(s) with optional third-party deps: {missing_pkgs}"
+                )
+
+        banned_match = CI_BANNED_REGEX_RE.search(minimal_block)
+        if not banned_match:
+            errors.append(
+                "CI parity drift: could not parse `banned='^(...) '` regex in "
+                "`minimal-dependency-graph` job of `.github/workflows/ci.yml`"
+            )
+        else:
+            ci_banned_crates = set(banned_match.group(1).split("|"))
+            missing_banned = sorted(optional_third_party_crates - ci_banned_crates)
+            if missing_banned:
+                errors.append(
+                    "CI parity drift: `.github/workflows/ci.yml` `minimal-dependency-graph` "
+                    f"`banned` regex is missing optional third-party crate(s): {missing_banned}"
+                )
+
+    return errors
+
+
 def validate_repo_state(
     repo_root: Path,
     manifest_path: Path,
     *,
     max_commit_lag: int = DEFAULT_MAX_COMMIT_LAG,
     require_git_history: bool = False,
+    check_milestone_lag: bool = True,
 ) -> list[str]:
     """Validate repo-state.json against Cargo.toml, docs, disk files, git freshness, and deny.toml."""
     errors: list[str] = []
@@ -322,7 +484,7 @@ def validate_repo_state(
     milestone_phase = manifest.get("milestone_phase")
     if not isinstance(milestone_phase, str) or not milestone_phase.strip():
         errors.append("manifest.milestone_phase must be a non-empty string")
-    else:
+    elif check_milestone_lag:
         errors.extend(
             _check_milestone_freshness(
                 repo_root,
@@ -330,6 +492,11 @@ def validate_repo_state(
                 max_commit_lag=max_commit_lag,
                 require_git_history=require_git_history,
             )
+        )
+    elif not MILESTONE_PR_COMMIT_RE.search(milestone_phase):
+        errors.append(
+            "Milestone metadata drift: manifest.milestone_phase must include a "
+            "milestone PR number and commit SHA (e.g. 'PR #98 (46e585f6)')"
         )
 
     # 2. Workspace crates vs Cargo.toml, README.md, and AGENTS.md
@@ -364,6 +531,7 @@ def validate_repo_state(
 
         if actual_crates:
             errors.extend(_check_doc_crate_counts(repo_root, actual_crates))
+            errors.extend(_check_ci_manifest_parity(repo_root))
 
     # 3. Governance files exist on disk
     gov_files = manifest.get("governance_files")
@@ -520,10 +688,19 @@ def scan_spec_file(spec_path: Path) -> list[str]:
 def _setup_temp_repo_copy(repo_root: Path, dest: Path) -> None:
     """Create a lightweight copy of governance files in a temporary directory for self-tests."""
     dest.mkdir(parents=True, exist_ok=True)
-    for rel in ("Cargo.toml", "deny.toml", "README.md", "AGENTS.md", "repo-state.json"):
+    for rel in (
+        "Cargo.toml",
+        "deny.toml",
+        "README.md",
+        "AGENTS.md",
+        "repo-state.json",
+        ".github/workflows/ci.yml",
+    ):
         src = repo_root / rel
         if src.is_file():
-            shutil.copy2(src, dest / rel)
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
 
     manifest = json.loads((repo_root / "repo-state.json").read_text(encoding="utf-8"))
     for rel in manifest.get("governance_files", []):
@@ -542,12 +719,22 @@ def _setup_temp_repo_copy(repo_root: Path, dest: Path) -> None:
             shutil.copy2(member_toml, target)
 
 
-def run_self_test(repo_root: Path, manifest_path: Path) -> int:
-    """Run built-in self-tests for live validation, bans, drift, and spec scanning."""
+def run_self_test(
+    repo_root: Path,
+    manifest_path: Path,
+    *,
+    require_git_history: bool = False,
+) -> int:
+    """Run built-in self-tests for live validation, bans, drift, CI parity, and spec scanning."""
     failures: list[str] = []
 
-    # 1. Live repo-state.json validation must pass
-    live_errors = validate_repo_state(repo_root, manifest_path)
+    # 1. Live repo-state.json & CI manifest parity validation must pass
+    live_errors = validate_repo_state(
+        repo_root,
+        manifest_path,
+        require_git_history=require_git_history,
+        check_milestone_lag=require_git_history,
+    )
     if live_errors:
         failures.append(f"Live repo-state.json validation failed: {live_errors}")
 
@@ -563,7 +750,11 @@ def run_self_test(repo_root: Path, manifest_path: Path) -> int:
         bad_manifest_path = tmp / "bad-repo-state.json"
         bad_manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
 
-        drift_errors = validate_repo_state(repo_root, bad_manifest_path)
+        drift_errors = validate_repo_state(
+            repo_root,
+            bad_manifest_path,
+            require_git_history=True,
+        )
         if len(drift_errors) < 4:
             failures.append(
                 f"Expected >= 4 drift diagnostics on mutated manifest (including stale milestone), "
@@ -675,6 +866,49 @@ def run_self_test(repo_root: Path, manifest_path: Path) -> int:
                 f"Compliant spec triggered unexpected false positives: {clean_findings}"
             )
 
+        # 8. CI manifest parity drift detection (opt-in feature, minimal-graph pkg, banned crate)
+        ci_repo = tmp / "ci_parity_repo"
+        _setup_temp_repo_copy(repo_root, ci_repo)
+        ci_file = ci_repo / ".github" / "workflows" / "ci.yml"
+        original_ci = ci_file.read_text(encoding="utf-8")
+
+        # 8a. Missing opt-in feature in single-feature-matrix
+        ci_missing_feat = original_ci.replace(
+            "          - crate: web-engine\n            feature: net\n", "", 1
+        )
+        ci_file.write_text(ci_missing_feat, encoding="utf-8")
+        feat_errors = validate_repo_state(
+            ci_repo, ci_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any("single-feature-matrix" in err and "web-engine/net" in err for err in feat_errors):
+            failures.append(
+                f"Removing web-engine/net from ci.yml did not trigger expected CI parity error: {feat_errors}"
+            )
+
+        # 8b. Missing crate with optional third-party deps in minimal-dependency-graph loop
+        ci_missing_pkg = re.sub(
+            r"(for pkg in [^\n]*?)\bbrowser-ui\s+", r"\1", original_ci, count=1
+        )
+        ci_file.write_text(ci_missing_pkg, encoding="utf-8")
+        pkg_errors = validate_repo_state(
+            ci_repo, ci_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any("minimal-dependency-graph" in err and "browser-ui" in err for err in pkg_errors):
+            failures.append(
+                f"Removing browser-ui from minimal-dependency-graph loop did not trigger CI parity error: {pkg_errors}"
+            )
+
+        # 8c. Missing optional third-party crate in minimal-dependency-graph banned regex
+        ci_missing_banned = original_ci.replace("|rustls|", "|", 1)
+        ci_file.write_text(ci_missing_banned, encoding="utf-8")
+        banned_errors = validate_repo_state(
+            ci_repo, ci_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any("`banned` regex" in err and "rustls" in err for err in banned_errors):
+            failures.append(
+                f"Removing rustls from minimal-dependency-graph banned regex did not trigger CI parity error: {banned_errors}"
+            )
+
     if failures:
         print("Self-test FAILED:", file=sys.stderr)
         for item in failures:
@@ -683,9 +917,9 @@ def run_self_test(repo_root: Path, manifest_path: Path) -> int:
 
     print(
         "Self-test PASSED "
-        "(live repo-state.json validation, wasmtime/wasmtime-wasi ban enforcement, "
+        "(live repo-state.json & CI manifest parity validation, wasmtime/wasmtime-wasi ban enforcement, "
         "manifest & doc crate-count drift detection, milestone freshness detection, "
-        "stale-claim detection, policy-contradiction detection, and clean-spec verification)."
+        "CI parity drift detection, stale-claim detection, policy-contradiction detection, and clean-spec verification)."
     )
     return 0
 
@@ -743,7 +977,11 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.self_test:
-        return run_self_test(repo_root, manifest_path)
+        return run_self_test(
+            repo_root,
+            manifest_path,
+            require_git_history=args.require_git_history,
+        )
 
     errors = validate_repo_state(
         repo_root,

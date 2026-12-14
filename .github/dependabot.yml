@@ -28,3 +28,17 @@ updates:
       - "auto-merge"
     commit-message:
       prefix: "chore(ci)"
+
+  - package-ecosystem: "gradle"
+    directory: "/android"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "android"
+      - "dependencies"
+    commit-message:
+      prefix: "chore(android)"

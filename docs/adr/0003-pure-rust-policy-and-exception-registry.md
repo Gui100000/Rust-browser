@@ -57,13 +57,21 @@ Any future exception to the default Pure-Rust or permissive-license rules (for e
 1. **Feature-Gated Off by Default:** Must be isolated behind an opt-in Cargo feature that is **disabled** in default workspace builds and in `--no-default-features` mobile/portable builds.
 2. **Architecture Sign-Off via ADR:** Must be registered in the table below through a PR approved by Architecture (`JZkj9YHKRYk`).
 3. **Documented Pure-Rust Exit Criterion:** Must define a concrete, measurable replacement trigger for removing the exception when a Pure-Rust or permissive-licensed alternative matures.
-4. **Automated Verification:** Must pass `cargo deny check licenses bans sources` and `python3 scripts/audit_repo_state.py`.
+4. **Automated Verification:** Must pass `cargo deny check advisories licenses bans sources` and `python3 scripts/audit_repo_state.py`.
 
 | Exception ID | Crate(s) | Scope / Category | Feature Gate (Off by Default?) | Pure-Rust / Permissive Exit Criterion | Status |
 | --- | --- | --- | --- | --- | --- |
 | `EXC-0001` | `adblock` | Crate-scoped `MPL-2.0` (`deny.toml`) | `web-engine/adblock` (Yes — opt-in) | Replace if a comparable `MIT`/`Apache-2.0` Pure-Rust EasyList engine matures | Active (Pure Rust) |
 | `EXC-0002` | `symphonia`, `symphonia-core`, `symphonia-metadata`, `symphonia-utils-xiph` | Crate-scoped `MPL-2.0` (`deny.toml`) | Phase 6 `media-describer` audio backend (Yes — deferred) | Replace if a comparable `MIT`/`Apache-2.0` Pure-Rust audio demuxer/decoder matures | Active (Pure Rust, Deferred) |
 | _Template_ | _Future PQ TLS / Wasmtime / Servo / Legacy C FFI_ | _Must be crate-scoped & justified_ | _Mandatory opt-in Cargo feature (never default)_ | _Explicit Pure-Rust crate/version replacement trigger required before approval_ | _None Approved_ |
+
+### 4. Triaged Transitive `unmaintained` Advisory Exceptions & Upstream Upgrade Triggers
+
+`deny.toml` enforces `cargo deny check advisories licenses bans sources` with `[advisories] unmaintained = "all"` and `yanked = "deny"`. Security vulnerabilities are **never** ignored. Only verified transitive `unmaintained` advisories with concrete upstream exit criteria may be temporarily listed in `[advisories].ignore`:
+
+- **`RUSTSEC-2024-0436` (`paste 1.0.15`):** Pulled transitively by `rustls-rustcrypto 0.1.0-pre.0` under the opt-in `web-engine/net` feature. **Upgrade trigger:** Remove once `rustls-rustcrypto` drops `paste` or is superseded under the [ADR 0005](./0005-tls-crypto-provider-policy.md) Pure-Rust `X25519MLKEM768` review trigger.
+- **`RUSTSEC-2026-0370` (`zvariant 5.15.1`), `RUSTSEC-2026-0371` (`zbus_names 4.3.5`), `RUSTSEC-2026-0372` (`zvariant_derive 5.15.1`):** Pulled transitively via `zbus 5` by `accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`). **Upgrade trigger:** Remove once `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`.
+- **`egui-wgpu` / `wgpu 31.0.1+` tracking:** `wgpu` remains pinned at `30.0` in `Cargo.toml` because `egui-wgpu 0.38` requires `wgpu 30`. **Upgrade trigger:** Upgrade `wgpu` to `31.0.1+` as soon as `egui-wgpu` releases `wgpu 31` support.
 
 ## Consequences
 
@@ -78,7 +86,7 @@ Any future exception to the default Pure-Rust or permissive-license rules (for e
 
 ## Verification
 
-- `cargo deny check licenses bans sources`
+- `cargo deny check advisories licenses bans sources`
 - `python3 scripts/audit_repo_state.py`
 - `python3 scripts/audit_repo_state.py --self-test`
 - `./scripts/check_docs_sync.sh`

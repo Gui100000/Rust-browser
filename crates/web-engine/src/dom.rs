@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use html5ever::interface::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -349,10 +349,12 @@ impl DomDocument {
             rules.extend(parse_css_rules(css));
         }
 
+        let selector_index = SelectorIndex::build(&rules);
+
         // Top-down cascade so inherited properties (`white-space`, `font-family`, `visibility`)
         // propagate naturally from ancestors to descendants.
         let root = self.root;
-        self.compute_subtree_styles(root, &ComputedStyle::default(), &rules);
+        self.compute_subtree_styles(root, &ComputedStyle::default(), &rules, &selector_index);
     }
 
     fn compute_subtree_styles(
@@ -360,9 +362,11 @@ impl DomDocument {
         root_id: DomNodeId,
         root_parent_style: &ComputedStyle,
         rules: &[CssRule],
+        selector_index: &SelectorIndex,
     ) {
         let mut stack: Vec<(DomNodeId, ComputedStyle, usize)> =
             vec![(root_id, root_parent_style.clone(), 0)];
+        let mut matched: Vec<(u32, usize)> = Vec::new();
 
         while let Some((node_id, parent_style, depth)) = stack.pop() {
             let mut style = ComputedStyle {
@@ -377,12 +381,6 @@ impl DomDocument {
                 margin_px: 0.0,
             };
 
-            let children = self
-                .nodes
-                .get(node_id)
-                .map(|n| n.children.clone())
-                .unwrap_or_default();
-
             if let Some(DomNode {
                 data: DomNodeData::Element(ref el),
                 ..
@@ -391,17 +389,15 @@ impl DomDocument {
                 // Apply UA defaults based on HTML tag.
                 apply_ua_defaults(el, &mut style);
 
-                // Apply matching stylesheet rules in specificity order.
-                let mut matched: Vec<(u32, usize, &CssRule)> = Vec::new();
-                for (order, rule) in rules.iter().enumerate() {
-                    if let Some(spec) = self.selector_matches(node_id, &rule.selector) {
-                        matched.push((spec, order, rule));
-                    }
-                }
-                matched.sort_by_key(|(spec, order, _)| (*spec, *order));
-                for (_, _, rule) in matched {
-                    for (prop, val) in &rule.declarations {
-                        apply_css_declaration(prop, val, &mut style);
+                // Apply matching stylesheet rules in specificity order using indexed buckets.
+                if !rules.is_empty() {
+                    matched.clear();
+                    self.collect_matching_rules(node_id, el, selector_index, &mut matched);
+                    matched.sort_unstable_by_key(|&(spec, order)| (spec, order));
+                    for &(_, order) in &matched {
+                        for (prop, val) in &rules[order].declarations {
+                            apply_css_declaration(prop, val, &mut style);
+                        }
                     }
                 }
 
@@ -414,79 +410,131 @@ impl DomDocument {
             }
 
             if let Some(node) = self.nodes.get_mut(node_id) {
-                node.computed_style = style.clone();
-            }
-
-            if depth < MAX_DOM_DEPTH {
-                for child in children.into_iter().rev() {
-                    stack.push((child, style.clone(), depth + 1));
+                if depth < MAX_DOM_DEPTH {
+                    for &child in node.children.iter().rev() {
+                        stack.push((child, style.clone(), depth + 1));
+                    }
                 }
+                node.computed_style = style;
             }
         }
     }
 
-    /// Evaluates comma-separated CSS selectors (supporting tag, `#id`, `.class`, `[attr]`,
-    /// compound selectors, and descendant combinators). Returns specificity on match.
-    fn selector_matches(&self, node_id: DomNodeId, selector_list: &str) -> Option<u32> {
-        let mut best: Option<u32> = None;
-        for raw_sel in selector_list.split(',') {
-            let sel = raw_sel.trim();
-            if sel.is_empty() {
+    fn collect_matching_rules(
+        &self,
+        node_id: DomNodeId,
+        el: &ElementData,
+        selector_index: &SelectorIndex,
+        matched: &mut Vec<(u32, usize)>,
+    ) {
+        if let Some(id) = el.attr("id") {
+            if let Some(bucket) = selector_index.by_id.get(id) {
+                self.match_selector_bucket(node_id, el, bucket, matched);
+            }
+        }
+
+        for cls in el.classes() {
+            if let Some(bucket) = selector_index.by_class.get(cls) {
+                self.match_selector_bucket(node_id, el, bucket, matched);
+            }
+        }
+
+        if el.tag_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+            if let Some(bucket) = selector_index.by_tag.get(el.tag_name.as_str()) {
+                self.match_selector_bucket(node_id, el, bucket, matched);
+            }
+        } else {
+            let lower = el.tag_name.to_ascii_lowercase();
+            if let Some(bucket) = selector_index.by_tag.get(lower.as_str()) {
+                self.match_selector_bucket(node_id, el, bucket, matched);
+            }
+        }
+
+        if !selector_index.fallback.is_empty() {
+            self.match_selector_bucket(node_id, el, &selector_index.fallback, matched);
+        }
+    }
+
+    fn match_selector_bucket(
+        &self,
+        node_id: DomNodeId,
+        el: &ElementData,
+        bucket: &[ParsedSelector],
+        matched: &mut Vec<(u32, usize)>,
+    ) {
+        for sel in bucket {
+            if !sel.rightmost.matches_element(el) {
                 continue;
             }
-            if let Some(spec) = self.single_selector_matches(node_id, sel) {
-                best = Some(best.map_or(spec, |prev| prev.max(spec)));
+            if !sel.ancestors.is_empty() && !self.ancestors_match(node_id, &sel.ancestors) {
+                continue;
+            }
+            if let Some(existing) = matched.iter_mut().find(|(_, order)| *order == sel.rule_idx) {
+                if sel.specificity > existing.0 {
+                    existing.0 = sel.specificity;
+                }
+            } else {
+                matched.push((sel.specificity, sel.rule_idx));
             }
         }
-        best
     }
 
-    fn single_selector_matches(&self, node_id: DomNodeId, selector: &str) -> Option<u32> {
-        // Split on whitespace for descendant combinators (also handle `>` as child combinator).
-        let parts: Vec<&str> = selector
-            .split_ascii_whitespace()
-            .filter(|s| *s != ">")
-            .collect();
-        if parts.is_empty() {
-            return None;
-        }
-        let last = parts.last()?;
-        let mut total_spec = self.compound_selector_matches(node_id, last)?;
-        if parts.len() == 1 {
-            return Some(total_spec);
-        }
-
-        let mut current = self.nodes.get(node_id)?.parent;
-        for part in parts[..parts.len() - 1].iter().rev() {
+    fn ancestors_match(&self, node_id: DomNodeId, ancestors: &[ParsedCompoundSelector]) -> bool {
+        let mut current = self.nodes.get(node_id).and_then(|n| n.parent);
+        for part in ancestors.iter().rev() {
             let mut found = None;
             while let Some(anc_id) = current {
-                if let Some(spec) = self.compound_selector_matches(anc_id, part) {
-                    found = Some((anc_id, spec));
-                    break;
+                if let Some(DomNode {
+                    data: DomNodeData::Element(ref anc_el),
+                    ..
+                }) = self.nodes.get(anc_id)
+                {
+                    if part.matches_element(anc_el) {
+                        found = Some(anc_id);
+                        break;
+                    }
                 }
                 current = self.nodes.get(anc_id).and_then(|n| n.parent);
             }
-            let (matched_anc, spec) = found?;
-            total_spec += spec;
+            let Some(matched_anc) = found else {
+                return false;
+            };
             current = self.nodes.get(matched_anc).and_then(|n| n.parent);
         }
-
-        Some(total_spec)
+        true
     }
+}
 
-    fn compound_selector_matches(&self, node_id: DomNodeId, compound: &str) -> Option<u32> {
-        let DomNodeData::Element(ref el) = self.nodes.get(node_id)?.data else {
-            return None;
-        };
+#[derive(Debug, Clone)]
+struct ParsedCompoundSelector {
+    tag: Option<String>,
+    classes: Vec<String>,
+    ids: Vec<String>,
+    attrs: Vec<(String, Option<String>)>,
+    specificity: u32,
+}
 
+impl ParsedCompoundSelector {
+    fn parse(compound: &str) -> Option<Self> {
         // Strip pseudo-classes like :hover, :first-child for static matching,
         // ignoring colons inside `[...]` attribute selectors or quoted strings.
         let base = strip_pseudo_classes(compound);
         if base.is_empty() || base == "*" {
-            return Some(0);
+            return Some(Self {
+                tag: None,
+                classes: Vec::new(),
+                ids: Vec::new(),
+                attrs: Vec::new(),
+                specificity: 0,
+            });
         }
 
-        let mut spec: u32 = 0;
+        let mut tag = None;
+        let mut classes = Vec::new();
+        let mut ids = Vec::new();
+        let mut attrs = Vec::new();
+        let mut specificity: u32 = 0;
+
         let bytes = base.as_bytes();
         let mut i = 0;
 
@@ -496,12 +544,10 @@ impl DomDocument {
             while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[') {
                 i += 1;
             }
-            let tag = &base[start..i];
-            if tag != "*" {
-                if !el.tag_name.eq_ignore_ascii_case(tag) {
-                    return None;
-                }
-                spec += 1;
+            let raw_tag = &base[start..i];
+            if raw_tag != "*" {
+                tag = Some(raw_tag.to_ascii_lowercase());
+                specificity += 1;
             }
         }
 
@@ -513,11 +559,8 @@ impl DomDocument {
                     while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[') {
                         i += 1;
                     }
-                    let cls = &base[start..i];
-                    if !el.has_class(cls) {
-                        return None;
-                    }
-                    spec += 10;
+                    classes.push(base[start..i].to_owned());
+                    specificity += 10;
                 }
                 b'#' => {
                     i += 1;
@@ -525,11 +568,8 @@ impl DomDocument {
                     while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[') {
                         i += 1;
                     }
-                    let id = &base[start..i];
-                    if el.attr("id") != Some(id) {
-                        return None;
-                    }
-                    spec += 100;
+                    ids.push(base[start..i].to_owned());
+                    specificity += 100;
                 }
                 b'[' => {
                     i += 1;
@@ -559,21 +599,218 @@ impl DomDocument {
                     }
                     if let Some((attr_name, expected)) = expr.split_once('=') {
                         let attr_name = attr_name.trim().to_ascii_lowercase();
-                        let expected = unquote_attr_value(expected.trim());
-                        if el.attr(&attr_name) != Some(expected) {
-                            return None;
-                        }
-                    } else if el.attr(&expr.trim().to_ascii_lowercase()).is_none() {
-                        return None;
+                        let expected = unquote_attr_value(expected.trim()).to_owned();
+                        attrs.push((attr_name, Some(expected)));
+                    } else {
+                        attrs.push((expr.trim().to_ascii_lowercase(), None));
                     }
-                    spec += 10;
+                    specificity += 10;
                 }
                 _ => return None,
             }
         }
 
-        Some(spec)
+        Some(Self {
+            tag,
+            classes,
+            ids,
+            attrs,
+            specificity,
+        })
     }
+
+    fn matches_element(&self, el: &ElementData) -> bool {
+        if let Some(ref tag) = self.tag {
+            if !el.tag_name.eq_ignore_ascii_case(tag) {
+                return false;
+            }
+        }
+        for id in &self.ids {
+            if el.attr("id") != Some(id.as_str()) {
+                return false;
+            }
+        }
+        for cls in &self.classes {
+            if !el.has_class(cls) {
+                return false;
+            }
+        }
+        for (attr_name, expected) in &self.attrs {
+            match expected {
+                Some(exp) => {
+                    if el.attr(attr_name) != Some(exp.as_str()) {
+                        return false;
+                    }
+                }
+                None => {
+                    if el.attr(attr_name).is_none() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSelector {
+    rule_idx: usize,
+    specificity: u32,
+    rightmost: ParsedCompoundSelector,
+    ancestors: Vec<ParsedCompoundSelector>,
+}
+
+#[derive(Debug, Default)]
+struct SelectorIndex {
+    by_id: HashMap<String, Vec<ParsedSelector>>,
+    by_class: HashMap<String, Vec<ParsedSelector>>,
+    by_tag: HashMap<String, Vec<ParsedSelector>>,
+    fallback: Vec<ParsedSelector>,
+}
+
+impl SelectorIndex {
+    fn build(rules: &[CssRule]) -> Self {
+        let mut index = Self::default();
+        for (rule_idx, rule) in rules.iter().enumerate() {
+            for raw_sel in split_selector_list(&rule.selector) {
+                let sel = raw_sel.trim();
+                if sel.is_empty() {
+                    continue;
+                }
+                let parts = split_combinator_parts(sel);
+                if parts.is_empty() {
+                    continue;
+                }
+                let mut parsed_parts = Vec::with_capacity(parts.len());
+                let mut total_spec = 0u32;
+                let mut valid = true;
+                for part in parts {
+                    if let Some(parsed) = ParsedCompoundSelector::parse(part) {
+                        total_spec += parsed.specificity;
+                        parsed_parts.push(parsed);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                let Some(rightmost) = parsed_parts.pop() else {
+                    continue;
+                };
+                let parsed_selector = ParsedSelector {
+                    rule_idx,
+                    specificity: total_spec,
+                    rightmost,
+                    ancestors: parsed_parts,
+                };
+                index.insert(parsed_selector);
+            }
+        }
+        index
+    }
+
+    fn insert(&mut self, selector: ParsedSelector) {
+        if let Some(id) = selector.rightmost.ids.first() {
+            self.by_id.entry(id.clone()).or_default().push(selector);
+        } else if let Some(cls) = selector.rightmost.classes.first() {
+            self.by_class.entry(cls.clone()).or_default().push(selector);
+        } else if let Some(tag) = selector.rightmost.tag.as_ref() {
+            self.by_tag.entry(tag.clone()).or_default().push(selector);
+        } else {
+            self.fallback.push(selector);
+        }
+    }
+}
+
+fn split_selector_list(selector_list: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = selector_list.as_bytes();
+    let mut start = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'[' {
+            bracket_depth += 1;
+        } else if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if b == b',' && bracket_depth == 0 {
+            out.push(&selector_list[start..i]);
+            start = i + 1;
+        }
+    }
+    out.push(&selector_list[start..]);
+    out
+}
+
+fn split_combinator_parts(selector: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = selector.as_bytes();
+    let mut start: Option<usize> = None;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if b == b'[' {
+            bracket_depth += 1;
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if bracket_depth == 0 && b.is_ascii_whitespace() {
+            if let Some(s) = start.take() {
+                let part = &selector[s..i];
+                if part != ">" {
+                    out.push(part);
+                }
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+
+    if let Some(s) = start {
+        let part = &selector[s..];
+        if part != ">" {
+            out.push(part);
+        }
+    }
+    out
 }
 
 fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
@@ -919,11 +1156,11 @@ impl TreeSink for ArenaTreeSink {
         let mut attr_map = BTreeMap::new();
         for attr in attrs {
             attr_map.insert(
-                attr.name.local.to_ascii_lowercase().to_string(),
+                str::to_ascii_lowercase(&attr.name.local),
                 attr.value.to_string(),
             );
         }
-        let tag_name = name.local.to_ascii_lowercase().to_string();
+        let tag_name = str::to_ascii_lowercase(&name.local);
         self.alloc_node(
             DomNodeData::Element(ElementData {
                 tag_name,
@@ -1050,7 +1287,7 @@ impl TreeSink for ArenaTreeSink {
         if let DomNodeData::Element(ref mut el) = st.nodes[*target].data {
             for attr in attrs {
                 el.attributes
-                    .entry(attr.name.local.to_ascii_lowercase().to_string())
+                    .entry(str::to_ascii_lowercase(&attr.name.local))
                     .or_insert_with(|| attr.value.to_string());
             }
         }
@@ -1185,5 +1422,62 @@ mod tests {
         let doc = DomDocument::parse_html(&html);
         assert!(doc.nodes.len() > depth);
         let _ = doc.collect_text(doc.body_or_root());
+    }
+
+    #[test]
+    fn indexed_css_selectors_match_buckets_fallbacks_and_combinators() {
+        let html = r#"<html><head><style>
+            * { margin: 4px; }
+            [data-flag] { padding: 6px; }
+            p { width: 100px; }
+            .card { width: 200px; }
+            #hero { width: 300px; }
+            main > section .nested { display: flex; flex-direction: column; }
+            div, .multi { height: 50px; }
+            div { height: 25px; }
+        </style></head><body>
+            <main>
+                <section>
+                    <p id="plain">Plain paragraph</p>
+                    <p id="classed" class="card card" data-flag="1">Classed paragraph</p>
+                    <p id="hero" class="card">Hero paragraph</p>
+                    <div id="nested" class="nested">Nested flex</div>
+                    <div id="multi" class="multi">Multi specificity</div>
+                </section>
+            </main>
+        </body></html>"#;
+
+        let doc = DomDocument::parse_html(html);
+        let find_by_id = |target: &str| {
+            doc.nodes
+                .iter()
+                .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(target)))
+                .unwrap_or_else(|| panic!("missing element #{target}"))
+        };
+
+        // Universal fallback + tag bucket
+        let plain = find_by_id("plain");
+        assert_eq!(plain.computed_style.margin_px, 4.0);
+        assert_eq!(plain.computed_style.padding_px, 0.0);
+        assert_eq!(plain.computed_style.width_px, Some(100.0));
+
+        // Attribute fallback + class bucket overriding tag bucket (including duplicate class token)
+        let classed = find_by_id("classed");
+        assert_eq!(classed.computed_style.margin_px, 4.0);
+        assert_eq!(classed.computed_style.padding_px, 6.0);
+        assert_eq!(classed.computed_style.width_px, Some(200.0));
+
+        // ID bucket overriding class & tag buckets
+        let hero = find_by_id("hero");
+        assert_eq!(hero.computed_style.width_px, Some(300.0));
+
+        // Descendant / child combinator
+        let nested = find_by_id("nested");
+        assert_eq!(nested.computed_style.display, CssDisplay::Flex);
+        assert!(!nested.computed_style.flex_direction_row);
+
+        // Comma-separated selector takes highest matching specificity (.multi = 10 > div = 1)
+        let multi = find_by_id("multi");
+        assert_eq!(multi.computed_style.height_px, Some(50.0));
     }
 }

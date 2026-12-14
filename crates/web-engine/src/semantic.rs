@@ -43,36 +43,42 @@ pub enum AriaRole {
 }
 
 impl AriaRole {
+    /// Returns the exact static variant name of this role for zero-allocation hashing and display.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Document => "Document",
+            Self::Heading => "Heading",
+            Self::Paragraph => "Paragraph",
+            Self::Link => "Link",
+            Self::Button => "Button",
+            Self::TextBox => "TextBox",
+            Self::CodeBlock => "CodeBlock",
+            Self::Image => "Image",
+            Self::Navigation => "Navigation",
+            Self::Region => "Region",
+            Self::Generic => "Generic",
+            Self::List => "List",
+            Self::ListItem => "ListItem",
+            Self::Checkbox => "Checkbox",
+            Self::Radio => "Radio",
+            Self::ComboBox => "ComboBox",
+            Self::Table => "Table",
+            Self::Form => "Form",
+            Self::Main => "Main",
+            Self::Banner => "Banner",
+            Self::ContentInfo => "ContentInfo",
+            Self::Article => "Article",
+            Self::Dialog => "Dialog",
+            Self::Tab => "Tab",
+            Self::TabList => "TabList",
+        }
+    }
+
     /// Returns the static ASCII byte representation of this role for zero-allocation hashing.
     #[must_use]
     pub const fn as_hash_bytes(&self) -> &'static [u8] {
-        match self {
-            Self::Document => b"Document",
-            Self::Heading => b"Heading",
-            Self::Paragraph => b"Paragraph",
-            Self::Link => b"Link",
-            Self::Button => b"Button",
-            Self::TextBox => b"TextBox",
-            Self::CodeBlock => b"CodeBlock",
-            Self::Image => b"Image",
-            Self::Navigation => b"Navigation",
-            Self::Region => b"Region",
-            Self::Generic => b"Generic",
-            Self::List => b"List",
-            Self::ListItem => b"ListItem",
-            Self::Checkbox => b"Checkbox",
-            Self::Radio => b"Radio",
-            Self::ComboBox => b"ComboBox",
-            Self::Table => b"Table",
-            Self::Form => b"Form",
-            Self::Main => b"Main",
-            Self::Banner => b"Banner",
-            Self::ContentInfo => b"ContentInfo",
-            Self::Article => b"Article",
-            Self::Dialog => b"Dialog",
-            Self::Tab => b"Tab",
-            Self::TabList => b"TabList",
-        }
+        self.as_str().as_bytes()
     }
 
     /// Returns `true` if this role represents an interactive UI control for Set-of-Mark grounding.
@@ -393,7 +399,7 @@ impl SemanticGraph {
     pub fn node_hash(node: &SemanticNode) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         fnv_mix(&mut hash, &node.id.0.to_le_bytes());
-        fnv_mix(&mut hash, node.role.as_hash_bytes());
+        fnv_mix(&mut hash, node.role.as_str().as_bytes());
         fnv_mix(&mut hash, node.text.as_bytes());
         for (k, v) in &node.attributes {
             fnv_mix(&mut hash, k.as_bytes());
@@ -997,6 +1003,7 @@ mod tests {
 
         for (idx, role) in all_roles.into_iter().enumerate() {
             let debug_name = format!("{role:?}");
+            assert_eq!(role.as_str(), debug_name);
             assert_eq!(role.as_hash_bytes(), debug_name.as_bytes());
 
             let node = sample_node(idx as u64 + 1, role.clone(), "Role parity");

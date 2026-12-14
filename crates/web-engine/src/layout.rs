@@ -100,7 +100,7 @@ fn compute_taffy_layout(
     use taffy::prelude::*;
 
     let mut taffy: TaffyTree<DomNodeId> = TaffyTree::new();
-    let mut dom_to_taffy: BTreeMap<DomNodeId, taffy::NodeId> = BTreeMap::new();
+    let mut dom_to_taffy: Vec<Option<taffy::NodeId>> = vec![None; doc.nodes.len()];
 
     let body_id = doc.body_or_root();
 
@@ -145,7 +145,7 @@ fn compute_taffy_layout(
         let mut child_taffy_ids = Vec::new();
         if depth < MAX_DOM_DEPTH {
             for &child_id in &node.children {
-                if let Some(&tid) = dom_to_taffy.get(&child_id) {
+                if let Some(tid) = dom_to_taffy.get(child_id).copied().flatten() {
                     child_taffy_ids.push(tid);
                 }
             }
@@ -185,11 +185,13 @@ fn compute_taffy_layout(
 
         if let Ok(tid) = taffy.new_with_children(style, &child_taffy_ids) {
             let _ = taffy.set_node_context(tid, Some(dom_id));
-            dom_to_taffy.insert(dom_id, tid);
+            if let Some(slot) = dom_to_taffy.get_mut(dom_id) {
+                *slot = Some(tid);
+            }
         }
     }
 
-    let Some(&root_tid) = dom_to_taffy.get(&body_id) else {
+    let Some(root_tid) = dom_to_taffy.get(body_id).copied().flatten() else {
         return LayoutBoundsMap::new();
     };
 

@@ -4,6 +4,11 @@
 //! or in [`browser_core::ExecutionMode::Headless`] when `--headless` is passed, and prints a
 //! structured Phase 1 initialization summary.
 //!
+//! When `--mcp-stdio` is passed, initializes [`browser_app::BrowserApp`] in
+//! [`browser_core::ExecutionMode::Headless`] and serves JSON-RPC 2.0 / MCP `2026-07-28`
+//! requests over `stdin`/`stdout` backed by the live orchestrator while routing all startup
+//! and diagnostic messages strictly to `stderr`.
+//!
 //! When compiled with `--features gui-wgpu` on desktop platforms and launched in
 //! [`browser_core::ExecutionMode::Gui`], constructs a persistent main-thread
 //! [`browser_ui::WgpuEguiUiHost`], drains initial [`browser_ui::HostBridgeState`] commands,
@@ -14,40 +19,100 @@
 #![warn(missing_docs)]
 
 use std::env;
+use std::io;
+use std::process::ExitCode;
 
-use browser_app::{AppHostTarget, BrowserApp};
+use agent_mcp::JsonRpcFraming;
+use browser_app::{AppHostTarget, BrowserApp, default_mcp_stdio_config, parse_mcp_framing};
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
+
+const CLI_USAGE: &str = "\
+Usage: browser-app [OPTIONS]
+
+Options:
+  --gui                              Launch in desktop GUI mode (default)
+  --headless                         Launch in Headless Grounding mode
+  --dry-run                          Initialize BrowserApp without entering GUI or MCP stdio loop
+  --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (Headless)
+  --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
+  -h, --help                         Print this help message and exit";
 
 /// Parsed CLI options for the desktop `browser-app` binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CliOptions {
     mode: ExecutionMode,
     dry_run: bool,
+    show_help: bool,
+    mcp_stdio: bool,
+    mcp_framing: JsonRpcFraming,
 }
 
 impl CliOptions {
-    fn from_args<I, S>(args: I) -> Self
+    fn from_args<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let mut mode = ExecutionMode::Gui;
         let mut dry_run = false;
+        let mut show_help = false;
+        let mut mcp_stdio = false;
+        let mut mcp_framing = JsonRpcFraming::AutoDetect;
 
-        for arg in args {
-            match arg.as_ref() {
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            let text = arg.as_ref();
+            if let Some(value) = text.strip_prefix("--mcp-framing=") {
+                mcp_framing = parse_mcp_framing(value)?;
+                continue;
+            }
+            match text {
+                "--gui" => mode = ExecutionMode::Gui,
                 "--headless" => mode = ExecutionMode::Headless,
                 "--dry-run" => dry_run = true,
+                "--help" | "-h" => show_help = true,
+                "--mcp-stdio" => mcp_stdio = true,
+                "--mcp-framing" => {
+                    let Some(next) = iter.next() else {
+                        return Err(
+                            "missing value for --mcp-framing; expected one of: auto, ndjson, content-length"
+                                .to_owned(),
+                        );
+                    };
+                    mcp_framing = parse_mcp_framing(next.as_ref())?;
+                }
                 _ => {}
             }
         }
 
-        Self { mode, dry_run }
+        if mcp_stdio {
+            mode = ExecutionMode::Headless;
+        }
+
+        Ok(Self {
+            mode,
+            dry_run,
+            show_help,
+            mcp_stdio,
+            mcp_framing,
+        })
     }
 }
 
-fn main() {
-    let options = CliOptions::from_args(env::args().skip(1));
+fn main() -> ExitCode {
+    let options = match CliOptions::from_args(env::args().skip(1)) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("Rust-browser CLI error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if options.show_help {
+        println!("{CLI_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+
     let initial_viewport = ViewportSize::new(1440, 900, 1.0);
 
     let config = BrowserConfig {
@@ -55,15 +120,48 @@ fn main() {
         ..BrowserConfig::default()
     };
 
-    #[cfg_attr(
-        not(all(
-            feature = "gui-wgpu",
-            not(any(target_os = "android", target_os = "ios"))
-        )),
-        allow(unused_mut)
-    )]
     let mut app = BrowserApp::new(AppHostTarget::Desktop, config, initial_viewport);
     let summary = app.status_summary();
+
+    if options.mcp_stdio {
+        eprintln!(
+            "Rust-browser MCP stdio initialized | host={:?} mode={:?} framing={:?} tabs={} desktop_profiles={} handoff=\"{}\"",
+            summary.host_target,
+            summary.execution_mode,
+            options.mcp_framing,
+            summary.active_tab_count,
+            summary.desktop_profiles_enabled,
+            summary.handoff_badge,
+        );
+
+        if options.dry_run {
+            return ExitCode::SUCCESS;
+        }
+
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let transport_config = default_mcp_stdio_config(options.mcp_framing);
+        return match app.serve_mcp_stdio(stdin.lock(), stdout.lock(), transport_config) {
+            Ok(stats) => {
+                eprintln!(
+                    "Rust-browser MCP stdio shutdown | requests={} notifications={} errors={} oversized_rejected={}",
+                    stats.requests_handled,
+                    stats.notifications_handled,
+                    stats.errors_returned,
+                    stats.oversized_frames_rejected,
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                eprintln!("Rust-browser MCP stdio client disconnected (broken pipe)");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Rust-browser MCP stdio transport error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     println!(
         "Rust-browser Phase 1 initialized | host={:?} mode={:?} layout={:?} tabs={} desktop_profiles={} handoff=\"{}\"",
@@ -82,6 +180,8 @@ fn main() {
     if options.mode == ExecutionMode::Gui {
         desktop_host::run_desktop_gui(&mut app, initial_viewport, options.dry_run);
     }
+
+    ExitCode::SUCCESS
 }
 
 #[cfg(all(
@@ -271,23 +371,118 @@ mod tests {
     #[test]
     fn cli_options_default_to_gui_without_dry_run() {
         let opts = CliOptions::from_args(Vec::<&str>::new());
-        assert_eq!(opts.mode, ExecutionMode::Gui);
-        assert!(!opts.dry_run);
+        assert_eq!(
+            opts,
+            Ok(CliOptions {
+                mode: ExecutionMode::Gui,
+                dry_run: false,
+                show_help: false,
+                mcp_stdio: false,
+                mcp_framing: JsonRpcFraming::AutoDetect,
+            })
+        );
     }
 
     #[test]
-    fn cli_options_parse_headless_and_dry_run_flags() {
+    fn cli_options_parse_headless_gui_help_and_dry_run_flags() {
         let headless = CliOptions::from_args(["--headless"]);
-        assert_eq!(headless.mode, ExecutionMode::Headless);
-        assert!(!headless.dry_run);
+        assert!(headless.is_ok());
+        if let Ok(opts) = headless {
+            assert_eq!(opts.mode, ExecutionMode::Headless);
+            assert!(!opts.dry_run);
+            assert!(!opts.mcp_stdio);
+        }
+
+        let back_to_gui = CliOptions::from_args(["--headless", "--gui"]);
+        assert!(back_to_gui.is_ok());
+        if let Ok(opts) = back_to_gui {
+            assert_eq!(opts.mode, ExecutionMode::Gui);
+        }
 
         let dry_run = CliOptions::from_args(["--dry-run"]);
-        assert_eq!(dry_run.mode, ExecutionMode::Gui);
-        assert!(dry_run.dry_run);
+        assert!(dry_run.is_ok());
+        if let Ok(opts) = dry_run {
+            assert_eq!(opts.mode, ExecutionMode::Gui);
+            assert!(opts.dry_run);
+        }
+
+        let help = CliOptions::from_args(["--help"]);
+        assert!(help.is_ok());
+        if let Ok(opts) = help {
+            assert!(opts.show_help);
+        }
+
+        let short_help = CliOptions::from_args(["-h"]);
+        assert!(short_help.is_ok());
+        if let Ok(opts) = short_help {
+            assert!(opts.show_help);
+        }
 
         let combined = CliOptions::from_args(["--unknown", "--headless", "--dry-run"]);
-        assert_eq!(combined.mode, ExecutionMode::Headless);
-        assert!(combined.dry_run);
+        assert!(combined.is_ok());
+        if let Ok(opts) = combined {
+            assert_eq!(opts.mode, ExecutionMode::Headless);
+            assert!(opts.dry_run);
+        }
+    }
+
+    #[test]
+    fn cli_options_parse_mcp_stdio_and_framing_variants() {
+        let stdio_default = CliOptions::from_args(["--mcp-stdio"]);
+        assert_eq!(
+            stdio_default,
+            Ok(CliOptions {
+                mode: ExecutionMode::Headless,
+                dry_run: false,
+                show_help: false,
+                mcp_stdio: true,
+                mcp_framing: JsonRpcFraming::AutoDetect,
+            })
+        );
+
+        let stdio_overrides_gui =
+            CliOptions::from_args(["--gui", "--mcp-stdio", "--mcp-framing", "ndjson"]);
+        assert_eq!(
+            stdio_overrides_gui,
+            Ok(CliOptions {
+                mode: ExecutionMode::Headless,
+                dry_run: false,
+                show_help: false,
+                mcp_stdio: true,
+                mcp_framing: JsonRpcFraming::NewlineDelimited,
+            })
+        );
+
+        let equals_syntax =
+            CliOptions::from_args(["--mcp-stdio", "--mcp-framing=content-length", "--dry-run"]);
+        assert_eq!(
+            equals_syntax,
+            Ok(CliOptions {
+                mode: ExecutionMode::Headless,
+                dry_run: true,
+                show_help: false,
+                mcp_stdio: true,
+                mcp_framing: JsonRpcFraming::ContentLength,
+            })
+        );
+
+        let auto_syntax = CliOptions::from_args(["--mcp-stdio", "--mcp-framing", "auto"]);
+        assert!(auto_syntax.is_ok());
+        if let Ok(opts) = auto_syntax {
+            assert_eq!(opts.mcp_framing, JsonRpcFraming::AutoDetect);
+        }
+    }
+
+    #[test]
+    fn cli_options_reject_invalid_or_missing_mcp_framing() {
+        let missing = CliOptions::from_args(["--mcp-stdio", "--mcp-framing"]);
+        assert!(missing.is_err());
+
+        let invalid = CliOptions::from_args(["--mcp-stdio", "--mcp-framing", "xml"]);
+        assert!(invalid.is_err());
+
+        let invalid_eq = CliOptions::from_args(["--mcp-stdio", "--mcp-framing=msgpack"]);
+        assert!(invalid_eq.is_err());
     }
 
     #[cfg(all(

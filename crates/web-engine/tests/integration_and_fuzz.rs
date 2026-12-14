@@ -643,3 +643,85 @@ fn fuzz_compute_layout_with_scale_handles_arbitrary_dom_and_extreme_scales() {
         }
     }
 }
+
+#[test]
+fn integration_pluggable_wasm_runtime_component_model_and_limits() {
+    use web_engine::{
+        WasmBinaryKind, WasmExecutionLimits, WasmExecutionReport, WasmRuntime, WasmRuntimeKind,
+        detect_wasm_binary_kind,
+    };
+
+    // Default ValidatingWasmRuntime handles WASI Preview 2 Component Model binaries gracefully.
+    let mut engine = PureRustWebEngine::new();
+    assert_eq!(engine.wasm_runtime_kind(), WasmRuntimeKind::ValidatingStub);
+
+    let component_bytes = b"\0asm\x0d\x00\x01\x00";
+    assert_eq!(
+        detect_wasm_binary_kind(component_bytes).expect("component preamble should parse"),
+        WasmBinaryKind::ComponentModel
+    );
+    let comp_res = engine
+        .execute_wasm(component_bytes)
+        .expect("component model binary should degrade gracefully");
+    assert!(!comp_res.executed);
+    assert_eq!(comp_res.module_size_bytes, component_bytes.len());
+    assert!(engine.diagnostics().iter().any(|d| {
+        d.category == WebFeatureCategory::WebAssembly
+            && d.severity == CompatibilitySeverity::Unsupported
+            && d.feature == "WebAssembly.ComponentModel"
+    }));
+
+    // Oversized module rejection via set_wasm_limits.
+    engine.set_wasm_limits(WasmExecutionLimits::default().with_max_module_bytes(16));
+    let mut oversized = Vec::from(&b"\0asm\x01\x00\x00\x00"[..]);
+    oversized.resize(64, 0);
+    assert!(matches!(
+        engine.execute_wasm(&oversized),
+        Err(EngineError::WasmError(_))
+    ));
+
+    // Custom PureRustInterpreter injection through PureRustWebEngine::with_wasm_runtime.
+    struct StubInterpreter;
+
+    impl WasmRuntime for StubInterpreter {
+        fn runtime_kind(&self) -> WasmRuntimeKind {
+            WasmRuntimeKind::PureRustInterpreter
+        }
+
+        fn execute_module(
+            &self,
+            wasm_bytes: &[u8],
+            limits: &WasmExecutionLimits,
+        ) -> Result<WasmExecutionReport, EngineError> {
+            if wasm_bytes.len() > limits.max_module_bytes {
+                return Err(EngineError::WasmError("oversized".to_owned()));
+            }
+            let kind = detect_wasm_binary_kind(wasm_bytes)?;
+            Ok(WasmExecutionReport {
+                kind,
+                runtime_kind: self.runtime_kind(),
+                module_bytes: wasm_bytes.len(),
+                output: Some("ok:core".to_owned()),
+                diagnostics: Vec::new(),
+            })
+        }
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Box<dyn WasmRuntime>>();
+
+    let mut custom_engine = PureRustWebEngine::new()
+        .with_wasm_runtime(Box::new(StubInterpreter))
+        .with_wasm_limits(WasmExecutionLimits::default());
+    assert_eq!(
+        custom_engine.wasm_runtime_kind(),
+        WasmRuntimeKind::PureRustInterpreter
+    );
+    let custom_res = custom_engine
+        .execute_wasm(b"\0asm\x01\x00\x00\x00")
+        .expect("custom interpreter runtime should execute");
+    assert!(custom_res.executed);
+    assert_eq!(custom_res.output.as_deref(), Some("ok:core"));
+    assert!(custom_res.diagnostic.is_none());
+}
+

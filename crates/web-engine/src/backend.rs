@@ -29,6 +29,9 @@ use crate::semantic::{
     AriaRole, BoundingBox, NodeId, NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode,
     extract_semantic_graph_from_dom,
 };
+use crate::wasm::{
+    ValidatingWasmRuntime, WasmExecutionLimits, WasmRuntime, WasmRuntimeKind,
+};
 
 /// Errors produced by a [`WebEngineBackend`] implementation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -939,6 +942,8 @@ pub struct PureRustWebEngine {
     mutation_journal: InMemoryMutationJournal,
     diagnostics: Vec<CompatibilityDiagnostic>,
     js_runtime: Box<dyn JsRuntime>,
+    wasm_runtime: Box<dyn WasmRuntime>,
+    wasm_limits: WasmExecutionLimits,
     content_blocker: Box<dyn ContentBlocker>,
     adblock_enabled: bool,
     navigation_policy: EngineNavigationPolicy,
@@ -978,6 +983,8 @@ impl PureRustWebEngine {
             mutation_journal: InMemoryMutationJournal::new(),
             diagnostics: Vec::new(),
             js_runtime,
+            wasm_runtime: Box::new(ValidatingWasmRuntime),
+            wasm_limits: WasmExecutionLimits::default(),
             content_blocker: Box::new(NoopContentBlocker),
             adblock_enabled: true,
             navigation_policy: EngineNavigationPolicy::default(),
@@ -1010,6 +1017,39 @@ impl PureRustWebEngine {
     pub fn with_js_runtime(mut self, runtime: Box<dyn JsRuntime>) -> Self {
         self.js_runtime = runtime;
         self
+    }
+
+    /// Configures a custom pluggable [`WasmRuntime`] (e.g., a Pure-Rust `wasmi` interpreter or
+    /// deterministic test double).
+    #[must_use]
+    pub fn with_wasm_runtime(mut self, runtime: Box<dyn WasmRuntime>) -> Self {
+        self.wasm_runtime = runtime;
+        self
+    }
+
+    /// Configures deterministic [`WasmExecutionLimits`] enforced when executing WebAssembly modules.
+    #[must_use]
+    pub fn with_wasm_limits(mut self, limits: WasmExecutionLimits) -> Self {
+        self.wasm_limits = limits;
+        self
+    }
+
+    /// Updates the deterministic [`WasmExecutionLimits`] enforced on subsequent
+    /// [`WebEngineBackend::execute_wasm`] calls.
+    pub fn set_wasm_limits(&mut self, limits: WasmExecutionLimits) {
+        self.wasm_limits = limits;
+    }
+
+    /// Returns the currently configured [`WasmExecutionLimits`].
+    #[must_use]
+    pub const fn wasm_limits(&self) -> WasmExecutionLimits {
+        self.wasm_limits
+    }
+
+    /// Returns the [`WasmRuntimeKind`] of the active pluggable [`WasmRuntime`].
+    #[must_use]
+    pub fn wasm_runtime_kind(&self) -> WasmRuntimeKind {
+        self.wasm_runtime.runtime_kind()
     }
 
     /// Returns the active [`LayoutViewport`] metrics (logical dimensions, display DPI scale
@@ -1244,14 +1284,22 @@ impl WebEngineBackend for PureRustWebEngine {
     }
 
     fn execute_wasm(&mut self, module_bytes: &[u8]) -> Result<WasmExecutionResult, EngineError> {
-        validate_wasm_magic(module_bytes)?;
-        let diag = unsupported_wasm_diagnostic();
-        push_diagnostic_dedup(&mut self.diagnostics, diag.clone());
+        let report = self
+            .wasm_runtime
+            .execute_module(module_bytes, &self.wasm_limits)?;
+        let has_unsupported = report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == CompatibilitySeverity::Unsupported);
+        for diag in &report.diagnostics {
+            push_diagnostic_dedup(&mut self.diagnostics, diag.clone());
+        }
         Ok(WasmExecutionResult {
-            executed: false,
-            module_size_bytes: module_bytes.len(),
-            output: None,
-            diagnostic: Some(diag),
+            executed: report.runtime_kind == WasmRuntimeKind::PureRustInterpreter
+                && !has_unsupported,
+            module_size_bytes: report.module_bytes,
+            output: report.output,
+            diagnostic: report.diagnostics.into_iter().next(),
         })
     }
 
@@ -2746,6 +2794,57 @@ mod tests {
             d.category == WebFeatureCategory::WebAssembly
                 && d.severity == CompatibilitySeverity::Unsupported
         }));
+    }
+
+    #[test]
+    fn pure_rust_engine_supports_custom_wasm_runtime_and_limits() {
+        use crate::wasm::{WasmBinaryKind, WasmExecutionReport, detect_wasm_binary_kind};
+
+        struct MockInterpreterRuntime;
+
+        impl WasmRuntime for MockInterpreterRuntime {
+            fn runtime_kind(&self) -> WasmRuntimeKind {
+                WasmRuntimeKind::PureRustInterpreter
+            }
+
+            fn execute_module(
+                &self,
+                wasm_bytes: &[u8],
+                limits: &WasmExecutionLimits,
+            ) -> Result<WasmExecutionReport, EngineError> {
+                if wasm_bytes.len() > limits.max_module_bytes {
+                    return Err(EngineError::WasmError("module exceeds limit".to_owned()));
+                }
+                let kind = detect_wasm_binary_kind(wasm_bytes)?;
+                assert_eq!(kind, WasmBinaryKind::CoreModule);
+                Ok(WasmExecutionReport {
+                    kind,
+                    runtime_kind: self.runtime_kind(),
+                    module_bytes: wasm_bytes.len(),
+                    output: Some("42".to_owned()),
+                    diagnostics: Vec::new(),
+                })
+            }
+        }
+
+        let mut engine = PureRustWebEngine::new()
+            .with_wasm_runtime(Box::new(MockInterpreterRuntime));
+        assert_eq!(engine.wasm_runtime_kind(), WasmRuntimeKind::PureRustInterpreter);
+
+        let res = engine
+            .execute_wasm(b"\0asm\x01\x00\x00\x00")
+            .expect("custom interpreter runtime should execute core module");
+        assert!(res.executed);
+        assert_eq!(res.module_size_bytes, 8);
+        assert_eq!(res.output.as_deref(), Some("42"));
+        assert!(res.diagnostic.is_none());
+
+        engine.set_wasm_limits(WasmExecutionLimits::default().with_max_module_bytes(8));
+        assert_eq!(engine.wasm_limits().max_module_bytes, 8);
+        assert!(matches!(
+            engine.execute_wasm(b"\0asm\x01\x00\x00\x00\x00"),
+            Err(EngineError::WasmError(_))
+        ));
     }
 
     #[test]

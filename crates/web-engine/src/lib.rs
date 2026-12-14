@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust web engine abstraction (`WebEngineBackend`), runtime-agnostic async engine boundary
 //! (`AsyncWebEngineBackend`, `BoxFuture`, `WebEngineFactory`), `html5ever` DOM + CSS computed-style
-//! cascade, `taffy` layout engine, `boa_engine` JavaScript runtime, optional `adblock` filtering,
-//! DOM/ARIA semantic graph, recursive Merkle diffing, Set-of-Mark overlays, and structured
-//! compatibility diagnostics.
+//! cascade, `taffy` layout engine, `boa_engine` JavaScript runtime, pluggable `WasmRuntime`
+//! abstraction (designed for Pure-Rust MIT/Apache-2.0 `wasmi` interpreter execution, iOS W^X-safe,
+//! zero JIT / zero `wasmtime`), optional `adblock` filtering, DOM/ARIA semantic graph, recursive
+//! Merkle diffing, Set-of-Mark overlays, and structured compatibility diagnostics.
 
 pub mod adblock;
 pub mod backend;
@@ -13,6 +14,7 @@ pub mod js;
 pub mod layout;
 pub mod render;
 pub mod semantic;
+pub mod wasm;
 
 #[cfg(feature = "adblock")]
 pub use adblock::AdblockContentBlocker;
@@ -43,4 +45,8 @@ pub use semantic::{
     AriaLive, AriaRole, AriaStates, BoundingBox, DiffStats, NavigationLink, NodeId, NodeIdRegistry,
     SemanticDiff, SemanticGraph, SemanticNode, TokenBudgetFilter, VolatilityFilter,
     extract_semantic_graph_from_dom,
+};
+pub use wasm::{
+    ValidatingWasmRuntime, WasmBinaryKind, WasmExecutionLimits, WasmExecutionReport, WasmRuntime,
+    WasmRuntimeKind, detect_wasm_binary_kind,
 };

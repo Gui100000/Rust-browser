@@ -1,8 +1,12 @@
 use std::fmt;
 
+use browser_core::TrustLevel;
 use web_engine::dom::MAX_DOM_DEPTH;
 use web_engine::{DomDocument, DomNodeData, DomNodeId};
 
+use crate::audio::DecodedAudioInfo;
+#[cfg(feature = "media")]
+use crate::audio::{AudioDecodeLimits, SymphoniaAudioDecoder};
 use crate::normalizer::NormalizerError;
 
 use super::ebml::parse_ebml_container;
@@ -146,7 +150,8 @@ impl VideoNormalizer {
     }
 
     /// Inspects raw video container bytes (MP4, WebM, or Matroska), runs the configured
-    /// [`VideoKeyframeExtractor`], and returns a [`VideoManifest`] without panicking.
+    /// [`VideoKeyframeExtractor`], enriches non-DRM `symphonia_handoff_ready` audio tracks when
+    /// `feature = "media"` is enabled, and returns a [`VideoManifest`] without panicking.
     pub fn normalize_container_bytes(
         &self,
         source_uri: &str,
@@ -154,6 +159,39 @@ impl VideoNormalizer {
         bytes: &[u8],
     ) -> Result<VideoManifest, NormalizerError> {
         let mut manifest = inspect_video_container(source_uri, mime_hint, bytes, &self.limits);
+        #[cfg(feature = "media")]
+        if !manifest.is_drm_protected()
+            && manifest
+                .audio_tracks
+                .iter()
+                .any(|track| track.symphonia_handoff_ready)
+        {
+            let limits = AudioDecodeLimits {
+                max_input_bytes: self.limits.max_file_bytes,
+                ..AudioDecodeLimits::default()
+            };
+            if let Ok(probed_tracks) =
+                SymphoniaAudioDecoder.probe_tracks(bytes, mime_hint, source_uri, limits)
+            {
+                for (track, probed) in manifest.audio_tracks.iter_mut().zip(probed_tracks.iter()) {
+                    if !track.symphonia_handoff_ready {
+                        continue;
+                    }
+                    if track.sample_rate_hz.is_none() && probed.sample_rate > 0 {
+                        track.sample_rate_hz = Some(probed.sample_rate);
+                    }
+                    if track.channels.is_none() && probed.channels > 0 {
+                        track.channels = Some(probed.channels);
+                    }
+                    if track.duration_secs.is_none() {
+                        track.duration_secs = probed.duration_secs;
+                    }
+                    if track.codec.is_none() {
+                        track.codec = probed.codec.clone();
+                    }
+                }
+            }
+        }
         let (keyframes, diagnostics) = self
             .keyframe_extractor
             .extract_keyframes(bytes, &manifest)?;
@@ -164,6 +202,70 @@ impl VideoNormalizer {
             manifest.provenance = UNTRUSTED_VIDEO_PROVENANCE.to_owned();
         }
         Ok(manifest)
+    }
+
+    /// Extracts metadata for non-DRM audio tracks embedded in a video container for handoff into
+    /// `audio_manifest.json`.
+    ///
+    /// DRM-protected containers ([`VideoManifest::is_drm_protected`]) are always skipped without
+    /// invoking Symphonia demuxing.
+    #[must_use]
+    pub fn extract_handoff_audio_tracks(
+        &self,
+        bytes: &[u8],
+        manifest: &VideoManifest,
+    ) -> Vec<DecodedAudioInfo> {
+        if manifest.is_drm_protected() {
+            return Vec::new();
+        }
+        let handoff_tracks: Vec<_> = manifest
+            .audio_tracks
+            .iter()
+            .filter(|track| track.symphonia_handoff_ready)
+            .collect();
+        if handoff_tracks.is_empty() {
+            return Vec::new();
+        }
+
+        #[cfg(feature = "media")]
+        {
+            let limits = AudioDecodeLimits {
+                max_input_bytes: self.limits.max_file_bytes,
+                ..AudioDecodeLimits::default()
+            };
+            if let Ok(probed) = SymphoniaAudioDecoder.probe_tracks(
+                bytes,
+                Some(manifest.mime_type.as_str()),
+                &manifest.source_uri,
+                limits,
+            ) && !probed.is_empty()
+            {
+                return probed;
+            }
+        }
+
+        #[cfg(not(feature = "media"))]
+        let _ = bytes;
+
+        let provenance = if manifest.source_uri.trim().is_empty() {
+            UNTRUSTED_VIDEO_PROVENANCE.to_owned()
+        } else {
+            manifest.source_uri.clone()
+        };
+        handoff_tracks
+            .into_iter()
+            .map(|track| DecodedAudioInfo {
+                mime_type: infer_audio_track_mime(track.codec.as_deref(), &manifest.mime_type),
+                codec: track.codec.clone(),
+                sample_rate: track.sample_rate_hz.unwrap_or(0),
+                channels: track.channels.unwrap_or(0),
+                bits_per_sample: 16,
+                duration_secs: track.duration_secs.or(manifest.duration_secs),
+                title: None,
+                trust: TrustLevel::UntrustedWebContent,
+                provenance: provenance.clone(),
+            })
+            .collect()
     }
 
     /// Extracts all HTML `<video>` elements from `html` and runs the configured
@@ -569,6 +671,22 @@ fn clean_caption_line(line: &str) -> String {
         .replace("&#39;", "'");
 
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn infer_audio_track_mime(codec: Option<&str>, fallback_container_mime: &str) -> String {
+    match codec.map(str::to_ascii_lowercase).as_deref() {
+        Some("mp4a" | "a_aac" | "aac") => "audio/aac".to_owned(),
+        Some("a_opus" | "opus") => "audio/opus".to_owned(),
+        Some("a_vorbis" | "vorbis") => "audio/ogg".to_owned(),
+        Some("a_flac" | "flac") => "audio/flac".to_owned(),
+        Some("mp3" | "a_mpeg/l3") => "audio/mpeg".to_owned(),
+        _ => match fallback_container_mime {
+            "video/mp4" | "video/quicktime" | "video/x-m4v" => "audio/mp4".to_owned(),
+            "video/webm" => "audio/webm".to_owned(),
+            "video/x-matroska" => "audio/x-matroska".to_owned(),
+            _ => "audio/octet-stream".to_owned(),
+        },
+    }
 }
 
 fn detect_container_format(bytes: &[u8], mime_hint: &str) -> VideoContainerFormat {

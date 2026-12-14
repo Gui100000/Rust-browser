@@ -1,3 +1,7 @@
+use std::collections::{HashMap, HashSet};
+
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
 use crate::html::HtmlNormalizer;
 
 use super::types::{ConversionError, MediaMetadata};
@@ -25,6 +29,48 @@ pub(super) fn non_empty_provenance(provenance: &str, metadata: &MediaMetadata) -
     } else {
         INTERNAL_CONVERTER_URI.to_owned()
     }
+}
+
+/// Sanitizes untrusted HTML using `ammonia 4.2`, stripping `<script>`, event handlers, and
+/// `javascript:` / `vbscript:` / `data:` URLs while preserving `<pre><code class="language-*">`
+/// and safe GFM table/task-list markup.
+pub(super) fn sanitize_html(html: &str) -> String {
+    let mut allowed_classes: HashMap<&str, HashSet<&str>> = HashMap::new();
+    // Allow standard `language-*` classes on `<code>` via attribute filter instead of a fixed list,
+    // and permit task-list checkboxes (`<input type="checkbox" disabled checked>`).
+    let mut builder = ammonia::Builder::default();
+    builder.add_tags(["input"]);
+    builder.add_tag_attributes("input", ["type", "disabled", "checked"]);
+    builder.add_tag_attributes("code", ["class"]);
+    builder.attribute_filter(|element, attribute, value| {
+        if element == "code" && attribute == "class" {
+            let safe: Vec<&str> = value
+                .split_whitespace()
+                .filter(|tok| {
+                    tok.starts_with("language-")
+                        && tok
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
+                })
+                .collect();
+            if safe.is_empty() {
+                None
+            } else {
+                Some(safe.join(" ").into())
+            }
+        } else if element == "input" && attribute == "type" {
+            if value.eq_ignore_ascii_case("checkbox") {
+                Some("checkbox".into())
+            } else {
+                None
+            }
+        } else {
+            Some(value.into())
+        }
+    });
+    // Ensure `allowed_classes` does not override our `attribute_filter` for `code`.
+    allowed_classes.clear();
+    builder.clean(html).to_string()
 }
 
 pub(super) fn html_to_markdown(
@@ -109,278 +155,119 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-fn is_safe_markdown_href(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    !(lower.starts_with("javascript:")
-        || lower.starts_with("vbscript:")
-        || lower.starts_with("data:"))
-}
-
-fn render_inline_markdown_to_html(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // Inline code span `...`
-        if bytes[i] == b'`'
-            && let Some(end_rel) = line[i + 1..].find('`')
-        {
-            let code = &line[i + 1..i + 1 + end_rel];
-            out.push_str("<code>");
-            out.push_str(&escape_html(code));
-            out.push_str("</code>");
-            i += end_rel + 2;
-            continue;
-        }
-        // Bold **...**
-        if line[i..].starts_with("**")
-            && let Some(end_rel) = line[i + 2..].find("**")
-        {
-            let inner = &line[i + 2..i + 2 + end_rel];
-            out.push_str("<strong>");
-            out.push_str(&escape_html(inner));
-            out.push_str("</strong>");
-            i += end_rel + 4;
-            continue;
-        }
-        // Link [label](url)
-        if bytes[i] == b'['
-            && let Some(close_bracket) = line[i + 1..].find("](")
-        {
-            let label = &line[i + 1..i + 1 + close_bracket];
-            let url_start = i + 1 + close_bracket + 2;
-            if let Some(close_paren) = line[url_start..].find(')') {
-                let url = &line[url_start..url_start + close_paren];
-                if is_safe_markdown_href(url) {
-                    out.push_str("<a href=\"");
-                    out.push_str(&escape_html(url));
-                    out.push_str("\">");
-                    out.push_str(&escape_html(label));
-                    out.push_str("</a>");
-                } else {
-                    out.push_str(&escape_html(label));
-                }
-                i = url_start + close_paren + 1;
-                continue;
-            }
-        }
-        // Single UTF-8 char
-        let ch = line[i..].chars().next().unwrap_or('\0');
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-        i += ch.len_utf8();
-    }
-    out
-}
-
+/// Converts CommonMark/GFM Markdown to sanitized HTML using `pulldown-cmark 0.13` + `ammonia 4.2`.
+///
+/// Preserves 100% indentation inside fenced code blocks when `preserve_code_indentation` is `true`,
+/// and strips leading indentation inside fenced code blocks when `false`.
 pub(super) fn markdown_to_html(md: &str, preserve_code_indentation: bool) -> String {
     let normalized = normalize_line_endings(md);
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let mut out = String::from("<!DOCTYPE html><html><body>");
-    let mut i = 0usize;
+    let prepared = if preserve_code_indentation {
+        normalized
+    } else {
+        strip_fenced_code_indentation(&normalized)
+    };
 
-    while i < lines.len() {
-        let line = lines[i];
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(&prepared, options);
 
-        // Fenced code block.
-        if let Some((delim, len, lang)) = parse_opening_fence_line(line) {
-            i += 1;
-            let mut code_lines = Vec::new();
-            while i < lines.len() && !is_closing_fence_line(lines[i], delim, len) {
-                if preserve_code_indentation {
-                    code_lines.push(lines[i]);
-                } else {
-                    code_lines.push(lines[i].trim_start());
-                }
-                i += 1;
-            }
-            if i < lines.len() {
-                i += 1; // consume closing fence
-            }
-            let safe_lang: String = lang
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '+')
-                .collect();
-            if safe_lang.is_empty() {
-                out.push_str("<pre><code>");
-            } else {
-                out.push_str("<pre><code class=\"language-");
-                out.push_str(&safe_lang);
-                out.push_str("\">");
-            }
-            out.push_str(&escape_html(&code_lines.join("\n")));
-            out.push_str("</code></pre>");
-            continue;
-        }
+    let mut raw_body = String::with_capacity(prepared.len().saturating_mul(2));
+    pulldown_cmark::html::push_html(&mut raw_body, parser);
+    let clean_body = sanitize_html(&raw_body);
 
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        // ATX Heading (# .. ######).
-        if let Some((hash_count, text)) = parse_atx_heading(trimmed) {
-            out.push_str(&format!(
-                "<h{hash_count}>{}</h{hash_count}>",
-                render_inline_markdown_to_html(text)
-            ));
-            i += 1;
-            continue;
-        }
-
-        // Horizontal rule.
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            out.push_str("<hr>");
-            i += 1;
-            continue;
-        }
-
-        // Blockquote.
-        if let Some(rest) = trimmed.strip_prefix("> ") {
-            out.push_str("<blockquote><p>");
-            out.push_str(&render_inline_markdown_to_html(rest));
-            out.push_str("</p></blockquote>");
-            i += 1;
-            continue;
-        }
-
-        // Unordered list.
-        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-            out.push_str("<ul>");
-            while i < lines.len() {
-                let t = lines[i].trim();
-                if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
-                    out.push_str("<li>");
-                    out.push_str(&render_inline_markdown_to_html(item));
-                    out.push_str("</li>");
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            out.push_str("</ul>");
-            continue;
-        }
-
-        // Paragraph.
-        let mut para = Vec::new();
-        while i < lines.len() {
-            let t = lines[i].trim();
-            if !para.is_empty()
-                && (t.is_empty()
-                    || parse_opening_fence_line(lines[i]).is_some()
-                    || parse_atx_heading(t).is_some()
-                    || t.starts_with("- ")
-                    || t.starts_with("* ")
-                    || t.starts_with("> "))
-            {
-                break;
-            }
-            para.push(render_inline_markdown_to_html(t));
-            i += 1;
-        }
-        out.push_str("<p>");
-        out.push_str(&para.join(" "));
-        out.push_str("</p>");
-    }
-
+    let mut out = String::with_capacity(clean_body.len() + 48);
+    out.push_str("<!DOCTYPE html><html><body>");
+    out.push_str(&clean_body);
     out.push_str("</body></html>");
     out
 }
 
+/// Converts CommonMark/GFM Markdown to plain text using `pulldown-cmark 0.13` while preserving
+/// fenced code block indentation when `preserve_code_indentation` is `true`.
 pub(super) fn markdown_to_plain_text(md: &str, preserve_code_indentation: bool) -> String {
     let normalized = normalize_line_endings(md);
-    let mut out_lines = Vec::new();
-    let mut in_fence: Option<(char, usize)> = None;
-
-    for line in normalized.split('\n') {
-        if let Some((delim, len)) = in_fence {
-            if is_closing_fence_line(line, delim, len) {
-                in_fence = None;
-            } else if preserve_code_indentation {
-                out_lines.push(line.to_owned());
-            } else {
-                out_lines.push(line.trim_start().to_owned());
-            }
-            continue;
-        }
-        if let Some((delim, len, _lang)) = parse_opening_fence_line(line) {
-            in_fence = Some((delim, len));
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let stripped = if let Some(rest) = strip_atx_heading(trimmed) {
-            rest
-        } else if let Some(rest) = trimmed.strip_prefix("> ") {
-            rest
-        } else {
-            line
-        };
-        out_lines.push(strip_inline_markdown(stripped));
-    }
-
-    out_lines.join("\n")
-}
-
-fn parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
-    let count = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&count) && trimmed[count..].starts_with(' ') {
-        Some((count, trimmed[count + 1..].trim()))
+    let prepared = if preserve_code_indentation {
+        normalized
     } else {
-        None
-    }
-}
+        strip_fenced_code_indentation(&normalized)
+    };
 
-fn strip_atx_heading(trimmed: &str) -> Option<&str> {
-    parse_atx_heading(trimmed).map(|(_, text)| text)
-}
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(&prepared, options);
 
-fn strip_inline_markdown(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'`'
-            && let Some(end_rel) = line[i + 1..].find('`')
-        {
-            out.push_str(&line[i + 1..i + 1 + end_rel]);
-            i += end_rel + 2;
-            continue;
-        }
-        if line[i..].starts_with("**")
-            && let Some(end_rel) = line[i + 2..].find("**")
-        {
-            out.push_str(&line[i + 2..i + 2 + end_rel]);
-            i += end_rel + 4;
-            continue;
-        }
-        if bytes[i] == b'['
-            && let Some(close_bracket) = line[i + 1..].find("](")
-        {
-            let label = &line[i + 1..i + 1 + close_bracket];
-            let url_start = i + 1 + close_bracket + 2;
-            if let Some(close_paren) = line[url_start..].find(')') {
-                out.push_str(label);
-                i = url_start + close_paren + 1;
-                continue;
+    let mut out = String::with_capacity(prepared.len());
+    let mut in_code_block = false;
+    let mut in_table_cell = false;
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                in_code_block = true;
             }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                if in_table_cell {
+                    out.push('\t');
+                }
+                in_table_cell = true;
+            }
+            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
+                in_table_cell = false;
+                out.push('\n');
+            }
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::BlockQuote(_),
+            ) => {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Event::Text(text) => {
+                if in_code_block && !preserve_code_indentation {
+                    for (idx, line) in text.split('\n').enumerate() {
+                        if idx > 0 {
+                            out.push('\n');
+                        }
+                        out.push_str(line.trim_start());
+                    }
+                } else {
+                    out.push_str(&text);
+                }
+            }
+            Event::Code(code) => {
+                out.push_str(&code);
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                out.push('\n');
+            }
+            Event::Rule => {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("---\n");
+            }
+            Event::TaskListMarker(checked) => {
+                out.push_str(if checked { "[x] " } else { "[ ] " });
+            }
+            _ => {}
         }
-        let ch = line[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
+    }
+
+    if out.ends_with('\n') && !prepared.ends_with('\n') {
+        out.pop();
     }
     out
 }
 
 pub(super) fn plain_text_to_html(text: &str, preserve_code_indentation: bool) -> String {
     let normalized = normalize_line_endings(text);
-    let mut out = String::from("<!DOCTYPE html><html><body>");
+    let mut body = String::with_capacity(normalized.len() + 32);
     for block in normalized.split("\n\n") {
         if block.is_empty() {
             continue;
@@ -389,15 +276,19 @@ pub(super) fn plain_text_to_html(text: &str, preserve_code_indentation: bool) ->
             .lines()
             .any(|l| l.starts_with("  ") || l.starts_with('\t'));
         if preserve_code_indentation && has_indentation {
-            out.push_str("<pre><code>");
-            out.push_str(&escape_html(block));
-            out.push_str("</code></pre>");
+            body.push_str("<pre><code>");
+            body.push_str(&escape_html(block));
+            body.push_str("</code></pre>");
         } else {
-            out.push_str("<p>");
-            out.push_str(&escape_html(block));
-            out.push_str("</p>");
+            body.push_str("<p>");
+            body.push_str(&escape_html(block));
+            body.push_str("</p>");
         }
     }
+    let clean_body = sanitize_html(&body);
+    let mut out = String::with_capacity(clean_body.len() + 48);
+    out.push_str("<!DOCTYPE html><html><body>");
+    out.push_str(&clean_body);
     out.push_str("</body></html>");
     out
 }

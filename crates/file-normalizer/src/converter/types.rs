@@ -115,18 +115,32 @@ pub enum MediaFormat {
     FourChannelBundle,
     /// Portable Network Graphics image (`image/png`).
     Png,
+    /// JPEG raster image (`image/jpeg`).
+    Jpeg,
+    /// WebP raster image (`image/webp`).
+    Webp,
+    /// Graphics Interchange Format image (`image/gif`).
+    Gif,
     /// Binary Portable Pixmap P6 RGB image (`image/x-portable-pixmap`).
     Ppm,
     /// Raw packed 8-bit-per-channel RGBA pixel buffer (`application/octet-stream`).
     RawRgba,
-    /// Uncompressed PCM RIFF/WAVE audio container (`audio/wav`).
+    /// Uncompressed PCM or 32-bit IEEE float RIFF/WAVE audio container (`audio/wav`).
     Wav,
+    /// MPEG Layer III compressed audio (`audio/mpeg`).
+    Mp3,
+    /// Free Lossless Audio Codec (`audio/flac`).
+    Flac,
+    /// Ogg container carrying Vorbis/Opus/FLAC audio (`audio/ogg`).
+    Ogg,
+    /// Advanced Audio Coding ADTS stream (`audio/aac`).
+    Aac,
     /// RIFF/AVI container carrying lossless `MPNG` PNG frames (`video/x-msvideo`).
     AviPng,
     /// Pure-Rust `PFS1` binary PNG frame sequence (`application/vnd.rust-browser.pfs1`).
     PngFrameSequence,
     /// External codec or container format requiring a desktop converter fallback
-    /// (e.g. `"mp4"`, `"webm"`, `"mp3"`, `"pdf"`, `"docx"`).
+    /// (e.g. `"mp4"`, `"webm"`, `"pdf"`, `"docx"`).
     ExternalMedia(String),
 }
 
@@ -150,6 +164,15 @@ impl MediaFormat {
             if &bytes[8..12] == b"AVI " {
                 return Some(Self::AviPng);
             }
+            if &bytes[8..12] == b"WEBP" {
+                return Some(Self::Webp);
+            }
+        }
+        if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return Some(Self::Jpeg);
+        }
+        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            return Some(Self::Gif);
         }
         if bytes.len() >= 3 && &bytes[0..2] == b"P6" && bytes[2].is_ascii_whitespace() {
             return Some(Self::Ppm);
@@ -167,13 +190,22 @@ impl MediaFormat {
         if bytes.starts_with(b"%PDF-") {
             return Some(Self::ExternalMedia("pdf".to_owned()));
         }
+        if bytes.starts_with(b"fLaC") {
+            return Some(Self::Flac);
+        }
+        if bytes.starts_with(b"OggS") {
+            return Some(Self::Ogg);
+        }
         if bytes.starts_with(b"ID3")
             || (bytes.len() >= 2
                 && bytes[0] == 0xFF
                 && matches!(bytes[1] & 0xE0, 0xE0)
                 && matches!(bytes[1], 0xFB | 0xF3 | 0xF2 | 0xFA))
         {
-            return Some(Self::ExternalMedia("mp3".to_owned()));
+            return Some(Self::Mp3);
+        }
+        if bytes.len() >= 2 && bytes[0] == 0xFF && matches!(bytes[1], 0xF1 | 0xF9) {
+            return Some(Self::Aac);
         }
         if bytes.starts_with(b"PK\x03\x04") {
             if let Some(ext_fmt) = filename_or_ext.and_then(Self::from_extension) {
@@ -231,9 +263,16 @@ impl MediaFormat {
             "csv" => Some(Self::Csv),
             "4cb" | "bundle" => Some(Self::FourChannelBundle),
             "png" => Some(Self::Png),
+            "jpg" | "jpeg" | "jpe" => Some(Self::Jpeg),
+            "webp" => Some(Self::Webp),
+            "gif" => Some(Self::Gif),
             "ppm" => Some(Self::Ppm),
             "rgba" | "raw" => Some(Self::RawRgba),
             "wav" | "wave" => Some(Self::Wav),
+            "mp3" => Some(Self::Mp3),
+            "flac" => Some(Self::Flac),
+            "ogg" | "oga" => Some(Self::Ogg),
+            "aac" => Some(Self::Aac),
             "avi" => Some(Self::AviPng),
             "pfs" | "pfs1" => Some(Self::PngFrameSequence),
             other => sanitize_external_format_name(other)
@@ -253,9 +292,16 @@ impl MediaFormat {
             Self::Csv => "text/csv".to_owned(),
             Self::FourChannelBundle => "application/vnd.rust-browser.4cb+json".to_owned(),
             Self::Png => "image/png".to_owned(),
+            Self::Jpeg => "image/jpeg".to_owned(),
+            Self::Webp => "image/webp".to_owned(),
+            Self::Gif => "image/gif".to_owned(),
             Self::Ppm => "image/x-portable-pixmap".to_owned(),
             Self::RawRgba => "application/octet-stream".to_owned(),
             Self::Wav => "audio/wav".to_owned(),
+            Self::Mp3 => "audio/mpeg".to_owned(),
+            Self::Flac => "audio/flac".to_owned(),
+            Self::Ogg => "audio/ogg".to_owned(),
+            Self::Aac => "audio/aac".to_owned(),
             Self::AviPng => "video/x-msvideo".to_owned(),
             Self::PngFrameSequence => "application/vnd.rust-browser.pfs1".to_owned(),
             Self::ExternalMedia(ext) => match ext.to_ascii_lowercase().as_str() {
@@ -266,6 +312,10 @@ impl MediaFormat {
                 "mp3" => "audio/mpeg".to_owned(),
                 "ogg" => "audio/ogg".to_owned(),
                 "flac" => "audio/flac".to_owned(),
+                "aac" => "audio/aac".to_owned(),
+                "jpg" | "jpeg" => "image/jpeg".to_owned(),
+                "webp" => "image/webp".to_owned(),
+                "gif" => "image/gif".to_owned(),
                 "pdf" => "application/pdf".to_owned(),
                 "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                     .to_owned(),
@@ -285,9 +335,16 @@ impl MediaFormat {
             Self::Csv => "csv",
             Self::FourChannelBundle => "4cb",
             Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Webp => "webp",
+            Self::Gif => "gif",
             Self::Ppm => "ppm",
             Self::RawRgba => "rgba",
             Self::Wav => "wav",
+            Self::Mp3 => "mp3",
+            Self::Flac => "flac",
+            Self::Ogg => "ogg",
+            Self::Aac => "aac",
             Self::AviPng => "avi",
             Self::PngFrameSequence => "pfs1",
             Self::ExternalMedia(ext) => ext.as_str(),
@@ -630,10 +687,10 @@ pub enum ConversionError {
     },
 }
 
-/// Validated PCM RIFF/WAVE audio header.
+/// Validated PCM or 32-bit IEEE float RIFF/WAVE audio header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WavHeader {
-    /// Audio format code (`1` = linear PCM).
+    /// Audio format code (`1` = linear PCM, `3` = 32-bit IEEE float).
     pub audio_format: u16,
     /// Number of interleaved audio channels (`1..=8`).
     pub channels: u16,

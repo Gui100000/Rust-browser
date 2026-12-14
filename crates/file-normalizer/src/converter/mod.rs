@@ -48,17 +48,18 @@ use browser_core::TrustLevel;
 
 use self::fallback::handle_external_codec;
 use self::image::{
-    checked_pixel_bytes, decode_png_to_rgba, encode_rgba_png, ppm_to_rgba, rgba_to_ppm,
-    validate_dimensions, validate_png_header,
+    checked_pixel_bytes, decode_image_to_rgba, decode_png_to_rgba, encode_rgba_png,
+    encode_rgba_to_format, ppm_to_rgba, rgba_to_ppm, validate_dimensions, validate_png_header,
 };
 use self::structured::{csv_to_json, format_rfc4180_csv, json_to_csv, parse_rfc4180_csv};
 use self::text::{
     INTERNAL_CONVERTER_URI, html_to_markdown, markdown_to_html, markdown_to_plain_text,
-    non_empty_provenance, normalize_line_endings, plain_text_to_html, require_utf8,
+    non_empty_provenance, normalize_line_endings, plain_text_to_html, require_utf8, sanitize_html,
     strip_fenced_code_indentation,
 };
 use self::video_audio::{
     ParsedFrameContainer, decode_avi_png, decode_pfs1, encode_avi_png, encode_pfs1,
+    encode_wav_with_format,
 };
 
 pub(crate) fn decode_png_to_rgba_for_internal(
@@ -172,6 +173,15 @@ impl BidirectionalFormatConverter {
         if source.is_external() || target.is_external() {
             return false;
         }
+        if matches!(
+            (source, target),
+            (
+                MediaFormat::Mp3 | MediaFormat::Flac | MediaFormat::Ogg | MediaFormat::Aac,
+                MediaFormat::Wav | MediaFormat::Json,
+            )
+        ) {
+            return cfg!(feature = "media");
+        }
         matches!(
             (source, target),
             (
@@ -187,8 +197,18 @@ impl BidirectionalFormatConverter {
                 | (MediaFormat::Json, MediaFormat::Json | MediaFormat::Csv)
                 | (MediaFormat::Csv, MediaFormat::Csv | MediaFormat::Json)
                 | (
-                    MediaFormat::RawRgba | MediaFormat::Ppm | MediaFormat::Png,
-                    MediaFormat::RawRgba | MediaFormat::Ppm | MediaFormat::Png,
+                    MediaFormat::RawRgba
+                        | MediaFormat::Ppm
+                        | MediaFormat::Png
+                        | MediaFormat::Jpeg
+                        | MediaFormat::Webp
+                        | MediaFormat::Gif,
+                    MediaFormat::RawRgba
+                        | MediaFormat::Ppm
+                        | MediaFormat::Png
+                        | MediaFormat::Jpeg
+                        | MediaFormat::Webp
+                        | MediaFormat::Gif,
                 )
                 | (
                     MediaFormat::PngFrameSequence | MediaFormat::AviPng | MediaFormat::Png,
@@ -238,7 +258,7 @@ impl BidirectionalFormatConverter {
             }
             (MediaFormat::Html, MediaFormat::Html) => {
                 let text = require_utf8(&request.payload)?;
-                text.as_bytes().to_vec()
+                sanitize_html(text).into_bytes()
             }
             (MediaFormat::Markdown, MediaFormat::Html) => {
                 let md = require_utf8(&request.payload)?;
@@ -374,63 +394,76 @@ impl BidirectionalFormatConverter {
             (MediaFormat::Csv, MediaFormat::Csv) => {
                 let csv = require_utf8(&request.payload)?;
                 let rows = parse_rfc4180_csv(csv, self.limits)?;
-                format_rfc4180_csv(&rows).into_bytes()
+                format_rfc4180_csv(&rows, self.limits)?.into_bytes()
             }
 
-            // --- Images: RawRgba <-> Ppm <-> Png ---
+            // --- Images: RawRgba <-> Ppm <-> Png <-> Jpeg <-> Webp <-> Gif ---
             (MediaFormat::RawRgba, MediaFormat::RawRgba) => {
                 let (w, h) = self.require_rgba_dimensions(&request.metadata, &request.payload)?;
                 out_meta.width = Some(w);
                 out_meta.height = Some(h);
                 request.payload.clone()
             }
-            (MediaFormat::RawRgba, MediaFormat::Ppm) => {
+            (
+                MediaFormat::RawRgba,
+                dst @ (MediaFormat::Ppm
+                | MediaFormat::Png
+                | MediaFormat::Jpeg
+                | MediaFormat::Webp
+                | MediaFormat::Gif),
+            ) => {
                 let (w, h) = self.require_rgba_dimensions(&request.metadata, &request.payload)?;
                 out_meta.width = Some(w);
                 out_meta.height = Some(h);
-                rgba_to_ppm(w, h, &request.payload, self.limits)?
-            }
-            (MediaFormat::Ppm, MediaFormat::RawRgba) => {
-                let (w, h, rgba) = ppm_to_rgba(&request.payload, self.limits)?;
-                out_meta.width = Some(w);
-                out_meta.height = Some(h);
-                rgba
-            }
-            (MediaFormat::Ppm, MediaFormat::Ppm) => {
-                let (w, h, rgba) = ppm_to_rgba(&request.payload, self.limits)?;
-                out_meta.width = Some(w);
-                out_meta.height = Some(h);
-                rgba_to_ppm(w, h, &rgba, self.limits)?
-            }
-            (MediaFormat::RawRgba, MediaFormat::Png) => {
-                let (w, h) = self.require_rgba_dimensions(&request.metadata, &request.payload)?;
-                out_meta.width = Some(w);
-                out_meta.height = Some(h);
-                encode_rgba_png(w, h, &request.payload, self.limits)?
-            }
-            (MediaFormat::Ppm, MediaFormat::Png) => {
-                let (w, h, rgba) = ppm_to_rgba(&request.payload, self.limits)?;
-                out_meta.width = Some(w);
-                out_meta.height = Some(h);
-                encode_rgba_png(w, h, &rgba, self.limits)?
-            }
-            (MediaFormat::Png, MediaFormat::RawRgba) => {
-                let (w, h, rgba) = decode_png_to_rgba(&request.payload, self.limits)?;
-                out_meta.width = Some(w);
-                out_meta.height = Some(h);
-                rgba
-            }
-            (MediaFormat::Png, MediaFormat::Ppm) => {
-                let (w, h, rgba) = decode_png_to_rgba(&request.payload, self.limits)?;
-                out_meta.width = Some(w);
-                out_meta.height = Some(h);
-                rgba_to_ppm(w, h, &rgba, self.limits)?
+                encode_rgba_to_format(w, h, &request.payload, dst, self.limits)?
             }
             (MediaFormat::Png, MediaFormat::Png) => {
                 let (w, h) = validate_png_header(&request.payload, self.limits)?;
                 out_meta.width = Some(w);
                 out_meta.height = Some(h);
                 request.payload.clone()
+            }
+            (
+                src @ (MediaFormat::Ppm
+                | MediaFormat::Png
+                | MediaFormat::Jpeg
+                | MediaFormat::Webp
+                | MediaFormat::Gif),
+                MediaFormat::RawRgba,
+            ) => {
+                let (w, h, rgba) = if *src == MediaFormat::Ppm {
+                    ppm_to_rgba(&request.payload, self.limits)?
+                } else {
+                    decode_image_to_rgba(&request.payload, src, self.limits)?
+                };
+                out_meta.width = Some(w);
+                out_meta.height = Some(h);
+                rgba
+            }
+            (
+                src @ (MediaFormat::Ppm
+                | MediaFormat::Png
+                | MediaFormat::Jpeg
+                | MediaFormat::Webp
+                | MediaFormat::Gif),
+                dst @ (MediaFormat::Ppm
+                | MediaFormat::Png
+                | MediaFormat::Jpeg
+                | MediaFormat::Webp
+                | MediaFormat::Gif),
+            ) => {
+                let (w, h, rgba) = if *src == MediaFormat::Ppm {
+                    ppm_to_rgba(&request.payload, self.limits)?
+                } else {
+                    decode_image_to_rgba(&request.payload, src, self.limits)?
+                };
+                out_meta.width = Some(w);
+                out_meta.height = Some(h);
+                if *dst == MediaFormat::Ppm {
+                    rgba_to_ppm(w, h, &rgba, self.limits)?
+                } else {
+                    encode_rgba_to_format(w, h, &rgba, dst, self.limits)?
+                }
             }
 
             // --- Video Frame Containers: PFS1 <-> AviPng <-> Png ---
@@ -551,16 +584,17 @@ impl BidirectionalFormatConverter {
                 encode_avi_png(w, h, fps, &[frame], self.limits)?
             }
 
-            // --- Audio: Wav PCM validation & metadata ---
+            // --- Audio: Wav PCM/float validation & compressed audio decoding via Symphonia ---
             (MediaFormat::Wav, MediaFormat::Wav) => {
                 let parsed = decode_wav_pcm(&request.payload, self.limits)?;
                 out_meta.sample_rate = Some(parsed.header.sample_rate);
                 out_meta.channels = Some(parsed.header.channels);
                 out_meta.bits_per_sample = Some(parsed.header.bits_per_sample);
-                encode_wav_pcm(
+                encode_wav_with_format(
                     parsed.header.sample_rate,
                     parsed.header.channels,
                     parsed.header.bits_per_sample,
+                    parsed.header.audio_format,
                     &parsed.pcm_data,
                     self.limits,
                 )?
@@ -572,6 +606,48 @@ impl BidirectionalFormatConverter {
                 out_meta.bits_per_sample = Some(parsed.header.bits_per_sample);
                 serde_json::to_vec(&parsed.header)
                     .map_err(|e| ConversionError::MalformedInput(e.to_string()))?
+            }
+            (
+                src @ (MediaFormat::Mp3 | MediaFormat::Flac | MediaFormat::Ogg | MediaFormat::Aac),
+                dst @ (MediaFormat::Wav | MediaFormat::Json),
+            ) => {
+                #[cfg(feature = "media")]
+                {
+                    use crate::audio::{AudioDecodeLimits, AudioDecoder, SymphoniaAudioDecoder};
+
+                    let decode_limits = AudioDecodeLimits {
+                        max_input_bytes: self.limits.max_input_bytes,
+                        max_decoded_pcm_bytes: self.limits.max_output_bytes,
+                    };
+                    let decoded = SymphoniaAudioDecoder
+                        .decode_audio(
+                            &request.payload,
+                            Some(src.extension()),
+                            &request.provenance,
+                            decode_limits,
+                        )
+                        .map_err(|e| ConversionError::MalformedInput(e.to_string()))?;
+                    out_trust = out_trust.min(decoded.info.trust);
+                    out_meta.sample_rate = Some(decoded.info.sample_rate);
+                    out_meta.channels = Some(decoded.info.channels);
+                    out_meta.bits_per_sample = Some(decoded.info.bits_per_sample);
+                    match dst {
+                        MediaFormat::Wav => encode_wav_pcm(
+                            decoded.info.sample_rate,
+                            decoded.info.channels,
+                            decoded.info.bits_per_sample,
+                            &decoded.pcm_data,
+                            self.limits,
+                        )?,
+                        MediaFormat::Json => serde_json::to_vec(&decoded.info)
+                            .map_err(|e| ConversionError::MalformedInput(e.to_string()))?,
+                        _ => unreachable!(),
+                    }
+                }
+                #[cfg(not(feature = "media"))]
+                {
+                    return handle_external_codec(request, src, dst);
+                }
             }
 
             // --- Unsupported in-process pair ---

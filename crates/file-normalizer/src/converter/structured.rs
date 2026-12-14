@@ -1,10 +1,43 @@
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 
 use super::types::{ConversionError, ConversionLimits};
 
 // ---------------------------------------------------------------------------
-// Tabular Conversions: Json <-> Csv (RFC 4180)
+// Tabular Conversions: Json <-> Csv (RFC 4180 via `csv 1.4`)
 // ---------------------------------------------------------------------------
+
+struct BoundedWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    exceeded: Option<usize>,
+}
+
+impl BoundedWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            exceeded: None,
+        }
+    }
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let new_len = self.buf.len().saturating_add(data.len());
+        if new_len > self.max_bytes {
+            self.exceeded = Some(new_len);
+            return Err(io::Error::other("CSV output exceeds max_output_bytes"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 pub(super) fn json_to_csv(
     payload: &[u8],
@@ -67,7 +100,7 @@ pub(super) fn json_to_csv(
         rows.push(row);
     }
 
-    Ok(format_rfc4180_csv(&rows))
+    format_rfc4180_csv(&rows, limits)
 }
 
 pub(super) fn csv_to_json(csv: &str, limits: ConversionLimits) -> Result<Vec<u8>, ConversionError> {
@@ -103,32 +136,59 @@ pub(super) fn csv_to_json(csv: &str, limits: ConversionLimits) -> Result<Vec<u8>
     serde_json::to_vec(&objects).map_err(|e| ConversionError::MalformedInput(e.to_string()))
 }
 
-pub(super) fn format_rfc4180_csv(rows: &[Vec<String>]) -> String {
-    let mut out = String::new();
-    for (row_idx, row) in rows.iter().enumerate() {
-        if row_idx > 0 {
-            out.push_str("\r\n");
-        }
-        for (col_idx, field) in row.iter().enumerate() {
-            if col_idx > 0 {
-                out.push(',');
+pub(super) fn format_rfc4180_csv(
+    rows: &[Vec<String>],
+    limits: ConversionLimits,
+) -> Result<String, ConversionError> {
+    let mut writer = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(BoundedWriter::new(limits.max_output_bytes));
+
+    for row in rows {
+        if let Err(err) = writer.write_record(row) {
+            if let Ok(inner) = writer.into_inner()
+                && let Some(actual) = inner.exceeded
+            {
+                return Err(ConversionError::OutputTooLarge {
+                    actual,
+                    max: limits.max_output_bytes,
+                });
             }
-            if field.contains([',', '"', '\r', '\n']) {
-                out.push('"');
-                for ch in field.chars() {
-                    if ch == '"' {
-                        out.push_str("\"\"");
-                    } else {
-                        out.push(ch);
-                    }
-                }
-                out.push('"');
-            } else {
-                out.push_str(field);
-            }
+            return Err(ConversionError::MalformedInput(format!(
+                "CSV write error: {err}"
+            )));
         }
     }
-    out
+
+    if let Err(err) = writer.flush() {
+        if let Ok(inner) = writer.into_inner()
+            && let Some(actual) = inner.exceeded
+        {
+            return Err(ConversionError::OutputTooLarge {
+                actual,
+                max: limits.max_output_bytes,
+            });
+        }
+        return Err(ConversionError::MalformedInput(format!(
+            "CSV flush error: {err}"
+        )));
+    }
+
+    let inner = writer
+        .into_inner()
+        .map_err(|e| ConversionError::MalformedInput(format!("CSV finalize error: {e}")))?;
+    if let Some(actual) = inner.exceeded {
+        return Err(ConversionError::OutputTooLarge {
+            actual,
+            max: limits.max_output_bytes,
+        });
+    }
+    let mut s =
+        String::from_utf8(inner.buf).map_err(|e| ConversionError::InvalidUtf8(e.to_string()))?;
+    if s.ends_with("\r\n") {
+        s.truncate(s.len() - 2);
+    }
+    Ok(s)
 }
 
 pub(super) fn parse_rfc4180_csv(
@@ -139,11 +199,41 @@ pub(super) fn parse_rfc4180_csv(
         return Ok(Vec::new());
     }
 
+    // Reject malformed RFC 4180 quoting (unclosed quotes, unescaped quotes inside unquoted fields,
+    // or trailing characters after a closing quote) before handing off to `csv::Reader`.
+    validate_rfc4180_quotes(input)?;
+
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(input.as_bytes());
+
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut current_field = String::new();
+    for result in reader.records() {
+        let record =
+            result.map_err(|e| ConversionError::MalformedInput(format!("CSV parse error: {e}")))?;
+        if record.len() > limits.max_csv_columns {
+            return Err(ConversionError::MalformedInput(format!(
+                "CSV column count {} exceeds limit {}",
+                record.len(),
+                limits.max_csv_columns
+            )));
+        }
+        if rows.len() >= limits.max_csv_rows {
+            return Err(ConversionError::MalformedInput(format!(
+                "CSV row count exceeds limit {}",
+                limits.max_csv_rows
+            )));
+        }
+        rows.push(record.iter().map(str::to_owned).collect());
+    }
+
+    Ok(rows)
+}
+
+fn validate_rfc4180_quotes(input: &str) -> Result<(), ConversionError> {
     let mut in_quotes = false;
-    let mut field_was_quoted = false;
+    let mut at_field_start = true;
     let mut just_closed_quote = false;
     let mut chars = input.chars().peekable();
 
@@ -152,38 +242,18 @@ pub(super) fn parse_rfc4180_csv(
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    current_field.push('"');
                 } else {
                     in_quotes = false;
                     just_closed_quote = true;
                 }
-            } else {
-                current_field.push(ch);
             }
             continue;
         }
-
         if just_closed_quote {
             match ch {
-                ',' => {
+                ',' | '\r' | '\n' => {
                     just_closed_quote = false;
-                    field_was_quoted = false;
-                    push_csv_field(&mut current_row, &mut current_field, limits)?;
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    just_closed_quote = false;
-                    field_was_quoted = false;
-                    push_csv_field(&mut current_row, &mut current_field, limits)?;
-                    push_csv_row(&mut rows, &mut current_row, limits)?;
-                }
-                '\n' => {
-                    just_closed_quote = false;
-                    field_was_quoted = false;
-                    push_csv_field(&mut current_row, &mut current_field, limits)?;
-                    push_csv_row(&mut rows, &mut current_row, limits)?;
+                    at_field_start = true;
                 }
                 _ => {
                     return Err(ConversionError::MalformedInput(
@@ -193,36 +263,23 @@ pub(super) fn parse_rfc4180_csv(
             }
             continue;
         }
-
         match ch {
             '"' => {
-                if current_field.is_empty() && !field_was_quoted {
+                if at_field_start {
                     in_quotes = true;
-                    field_was_quoted = true;
+                    at_field_start = false;
                 } else {
                     return Err(ConversionError::MalformedInput(
                         "unescaped quote inside unquoted CSV field".to_owned(),
                     ));
                 }
             }
-            ',' => {
-                field_was_quoted = false;
-                push_csv_field(&mut current_row, &mut current_field, limits)?;
+            ',' | '\r' | '\n' => {
+                at_field_start = true;
             }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                field_was_quoted = false;
-                push_csv_field(&mut current_row, &mut current_field, limits)?;
-                push_csv_row(&mut rows, &mut current_row, limits)?;
+            _ => {
+                at_field_start = false;
             }
-            '\n' => {
-                field_was_quoted = false;
-                push_csv_field(&mut current_row, &mut current_field, limits)?;
-                push_csv_row(&mut rows, &mut current_row, limits)?;
-            }
-            other => current_field.push(other),
         }
     }
 
@@ -231,41 +288,5 @@ pub(super) fn parse_rfc4180_csv(
             "unterminated quoted field in CSV".to_owned(),
         ));
     }
-
-    if !current_row.is_empty() || !current_field.is_empty() || field_was_quoted {
-        push_csv_field(&mut current_row, &mut current_field, limits)?;
-        push_csv_row(&mut rows, &mut current_row, limits)?;
-    }
-
-    Ok(rows)
-}
-
-fn push_csv_field(
-    row: &mut Vec<String>,
-    field: &mut String,
-    limits: ConversionLimits,
-) -> Result<(), ConversionError> {
-    if row.len() >= limits.max_csv_columns {
-        return Err(ConversionError::MalformedInput(format!(
-            "CSV column count exceeds limit {}",
-            limits.max_csv_columns
-        )));
-    }
-    row.push(std::mem::take(field));
-    Ok(())
-}
-
-fn push_csv_row(
-    rows: &mut Vec<Vec<String>>,
-    row: &mut Vec<String>,
-    limits: ConversionLimits,
-) -> Result<(), ConversionError> {
-    if rows.len() >= limits.max_csv_rows {
-        return Err(ConversionError::MalformedInput(format!(
-            "CSV row count exceeds limit {}",
-            limits.max_csv_rows
-        )));
-    }
-    rows.push(std::mem::take(row));
     Ok(())
 }

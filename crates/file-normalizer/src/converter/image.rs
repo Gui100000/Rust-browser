@@ -1,12 +1,12 @@
-use miniz_oxide::inflate::TINFLStatus;
+use std::io::Cursor;
+
+use image::error::{ImageError, LimitErrorKind};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage};
 
 use super::read_u32_be;
-use super::types::{ConversionError, ConversionLimits, PNG_SIGNATURE};
+use super::types::{ConversionError, ConversionLimits, MediaFormat, PNG_SIGNATURE};
 
-/// Fast RFC 1950 zlib DEFLATE compression level (`1..=3` balances speed and high ratio).
-const PNG_DEFLATE_LEVEL: u8 = 2;
-
-/// Precomputed 256-entry IEEE 802.3 CRC-32 lookup table (polynomial `0xEDB88320`).
+/// Precomputed 256-entry IEEE 802.3 CRC-32 lookup table (polynomial `0xEDB88320`) for fast IHDR validation.
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0usize;
@@ -28,7 +28,7 @@ const CRC32_TABLE: [u32; 256] = {
 };
 
 // ---------------------------------------------------------------------------
-// Image Conversions: RawRgba <-> Ppm (P6) <-> Png
+// Image Conversions: RawRgba <-> Ppm <-> Png <-> Jpeg <-> Webp <-> Gif
 // ---------------------------------------------------------------------------
 
 pub(super) fn validate_dimensions(
@@ -70,6 +70,150 @@ pub(super) fn checked_pixel_bytes(
         })
 }
 
+fn build_image_limits(limits: ConversionLimits) -> Limits {
+    let mut img_limits = Limits::default();
+    img_limits.max_image_width = Some(limits.max_dimension);
+    img_limits.max_image_height = Some(limits.max_dimension);
+    // Cap pixel allocation to max_output_bytes (with a small floor for intermediate codec tables).
+    let alloc_cap = (limits.max_output_bytes as u64).max(4 * 1024 * 1024);
+    img_limits.max_alloc = Some(alloc_cap);
+    img_limits
+}
+
+fn map_image_error(err: ImageError, limits: ConversionLimits) -> ConversionError {
+    match err {
+        ImageError::Limits(limit_err) => match limit_err.kind() {
+            LimitErrorKind::DimensionError => ConversionError::InvalidDimensions {
+                width: limits.max_dimension.saturating_add(1),
+                height: limits.max_dimension.saturating_add(1),
+                reason: format!(
+                    "image exceeds maximum allowed dimension {}",
+                    limits.max_dimension
+                ),
+            },
+            LimitErrorKind::InsufficientMemory => ConversionError::OutputTooLarge {
+                actual: limits.max_output_bytes.saturating_add(1),
+                max: limits.max_output_bytes,
+            },
+            _ => ConversionError::MalformedInput(format!("image limit exceeded: {limit_err}")),
+        },
+        other => ConversionError::MalformedInput(format!("image codec error: {other}")),
+    }
+}
+
+fn media_to_image_format(format: &MediaFormat) -> Result<ImageFormat, ConversionError> {
+    match format {
+        MediaFormat::Png => Ok(ImageFormat::Png),
+        MediaFormat::Jpeg => Ok(ImageFormat::Jpeg),
+        MediaFormat::Webp => Ok(ImageFormat::WebP),
+        MediaFormat::Gif => Ok(ImageFormat::Gif),
+        MediaFormat::Ppm => Ok(ImageFormat::Pnm),
+        other => Err(ConversionError::UnsupportedConversion {
+            source_format: other.clone(),
+            target_format: MediaFormat::RawRgba,
+            reason: "format is not a supported Pure-Rust raster image codec".to_owned(),
+        }),
+    }
+}
+
+pub(super) fn decode_image_to_rgba(
+    bytes: &[u8],
+    format: &MediaFormat,
+    limits: ConversionLimits,
+) -> Result<(u32, u32, Vec<u8>), ConversionError> {
+    let limits = limits.sanitized();
+    if bytes.len() > limits.max_input_bytes {
+        return Err(ConversionError::InputTooLarge {
+            actual: bytes.len(),
+            max: limits.max_input_bytes,
+        });
+    }
+    if *format == MediaFormat::Png {
+        validate_png_header(bytes, limits)?;
+        check_png_idat_decompression_bomb(bytes, limits)?;
+    }
+
+    let img_fmt = media_to_image_format(format)?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), img_fmt);
+    reader.limits(build_image_limits(limits));
+
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| map_image_error(e, limits))?;
+    validate_dimensions(width, height, limits.max_dimension)?;
+
+    let rgba_len = checked_pixel_bytes(width, height, 4, limits.max_dimension)?;
+    if rgba_len > limits.max_output_bytes {
+        return Err(ConversionError::OutputTooLarge {
+            actual: rgba_len,
+            max: limits.max_output_bytes,
+        });
+    }
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), img_fmt);
+    reader.limits(build_image_limits(limits));
+    let dynamic = reader.decode().map_err(|e| map_image_error(e, limits))?;
+    let rgba = dynamic.to_rgba8();
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+pub(super) fn encode_rgba_to_format(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    target: &MediaFormat,
+    limits: ConversionLimits,
+) -> Result<Vec<u8>, ConversionError> {
+    let limits = limits.sanitized();
+    let expected_rgba = checked_pixel_bytes(width, height, 4, limits.max_dimension)?;
+    if rgba.len() != expected_rgba {
+        return Err(ConversionError::MalformedInput(format!(
+            "RGBA pixel buffer length {} does not match {}x{}x4 ({expected_rgba} bytes)",
+            rgba.len(),
+            width,
+            height
+        )));
+    }
+
+    if *target == MediaFormat::Ppm {
+        return rgba_to_ppm(width, height, rgba, limits);
+    }
+
+    let img_fmt = media_to_image_format(target)?;
+    let rgba_img = RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or_else(|| {
+        ConversionError::MalformedInput("failed to construct RGBA image buffer".to_owned())
+    })?;
+
+    let mut out = Cursor::new(Vec::new());
+    match img_fmt {
+        ImageFormat::Jpeg => {
+            // JPEG has no alpha channel; convert RGBA -> RGB cleanly.
+            let rgb: RgbImage = DynamicImage::ImageRgba8(rgba_img).to_rgb8();
+            rgb.write_to(&mut out, ImageFormat::Jpeg)
+                .map_err(|e| map_image_error(e, limits))?;
+        }
+        ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut out, img_fmt)
+                .map_err(|e| map_image_error(e, limits))?;
+        }
+        other => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut out, other)
+                .map_err(|e| map_image_error(e, limits))?;
+        }
+    }
+
+    let bytes = out.into_inner();
+    if bytes.len() > limits.max_output_bytes {
+        return Err(ConversionError::OutputTooLarge {
+            actual: bytes.len(),
+            max: limits.max_output_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
 pub(super) fn rgba_to_ppm(
     width: u32,
     height: u32,
@@ -100,69 +244,20 @@ pub(super) fn ppm_to_rgba(
     bytes: &[u8],
     limits: ConversionLimits,
 ) -> Result<(u32, u32, Vec<u8>), ConversionError> {
-    let mut pos = 0usize;
-    let magic = next_ppm_token(bytes, &mut pos)?;
-    if magic != b"P6" {
-        return Err(ConversionError::MalformedInput(
-            "PPM header must start with binary P6 magic".to_owned(),
-        ));
+    // Validate P6/PNM dimensions before decoding so exact width/height appear in InvalidDimensions.
+    if bytes.len() >= 3 && &bytes[0..2] == b"P6" && bytes[2].is_ascii_whitespace() {
+        let mut pos = 2usize;
+        if let (Ok(w_tok), Ok(h_tok)) = (
+            next_ppm_token(bytes, &mut pos),
+            next_ppm_token(bytes, &mut pos),
+        ) && let (Ok(w), Ok(h)) = (
+            std::str::from_utf8(w_tok).unwrap_or("").parse::<u32>(),
+            std::str::from_utf8(h_tok).unwrap_or("").parse::<u32>(),
+        ) {
+            validate_dimensions(w, h, limits.max_dimension)?;
+        }
     }
-    let w_tok = next_ppm_token(bytes, &mut pos)?;
-    let h_tok = next_ppm_token(bytes, &mut pos)?;
-    let maxval_tok = next_ppm_token(bytes, &mut pos)?;
-
-    let width: u32 = std::str::from_utf8(w_tok)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| ConversionError::MalformedInput("invalid PPM width".to_owned()))?;
-    let height: u32 = std::str::from_utf8(h_tok)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| ConversionError::MalformedInput("invalid PPM height".to_owned()))?;
-    let maxval: u32 = std::str::from_utf8(maxval_tok)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| ConversionError::MalformedInput("invalid PPM maxval".to_owned()))?;
-
-    if maxval != 255 {
-        return Err(ConversionError::MalformedInput(format!(
-            "unsupported PPM maxval {maxval}; only 8-bit maxval 255 is supported"
-        )));
-    }
-    validate_dimensions(width, height, limits.max_dimension)?;
-
-    // Exactly one single whitespace byte separates maxval from raw RGB raster bytes.
-    if pos >= bytes.len() || !bytes[pos].is_ascii_whitespace() {
-        return Err(ConversionError::MalformedInput(
-            "missing whitespace delimiter after PPM maxval".to_owned(),
-        ));
-    }
-    pos += 1;
-
-    let expected_rgb = checked_pixel_bytes(width, height, 3, limits.max_dimension)?;
-    let rgb = &bytes[pos..];
-    if rgb.len() != expected_rgb {
-        return Err(ConversionError::MalformedInput(format!(
-            "PPM pixel data length {} does not match {}x{}x3 ({expected_rgb} bytes)",
-            rgb.len(),
-            width,
-            height
-        )));
-    }
-
-    let rgba_len = checked_pixel_bytes(width, height, 4, limits.max_dimension)?;
-    if rgba_len > limits.max_output_bytes {
-        return Err(ConversionError::OutputTooLarge {
-            actual: rgba_len,
-            max: limits.max_output_bytes,
-        });
-    }
-
-    let mut rgba = Vec::with_capacity(rgba_len);
-    for px in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-    }
-    Ok((width, height, rgba))
+    decode_image_to_rgba(bytes, &MediaFormat::Ppm, limits)
 }
 
 fn next_ppm_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], ConversionError> {
@@ -190,8 +285,6 @@ fn next_ppm_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Conv
     Ok(&bytes[start..*pos])
 }
 
-// --- Pure-Rust PNG Encoder & Validated Decoder ---
-
 fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in chunk_type.iter().chain(data.iter()) {
@@ -201,72 +294,13 @@ fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     !crc
 }
 
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let crc = png_crc32(chunk_type, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
 pub(super) fn encode_rgba_png(
     width: u32,
     height: u32,
     rgba: &[u8],
     limits: ConversionLimits,
 ) -> Result<Vec<u8>, ConversionError> {
-    let expected_rgba = checked_pixel_bytes(width, height, 4, limits.max_dimension)?;
-    if rgba.len() != expected_rgba {
-        return Err(ConversionError::MalformedInput(format!(
-            "RGBA pixel buffer length {} does not match {}x{}x4 ({expected_rgba} bytes)",
-            rgba.len(),
-            width,
-            height
-        )));
-    }
-    let row_bytes = (width as usize)
-        .checked_mul(4)
-        .ok_or_else(|| ConversionError::MalformedInput("PNG row width overflow".to_owned()))?;
-    let total_scanlines = (height as usize)
-        .checked_mul(row_bytes.saturating_add(1))
-        .ok_or_else(|| ConversionError::MalformedInput("PNG scanline size overflow".to_owned()))?;
-
-    let mut scanlines = Vec::with_capacity(total_scanlines);
-    let first_pixel_len = row_bytes.min(4);
-    for y in 0..(height as usize) {
-        let start = y * row_bytes;
-        let row = &rgba[start..start + row_bytes];
-        // Filter type 1 (Sub): each byte stores `raw[x] - raw[x - 4] (mod 256)`.
-        scanlines.push(1u8);
-        scanlines.extend_from_slice(&row[..first_pixel_len]);
-        for i in first_pixel_len..row_bytes {
-            scanlines.push(row[i].wrapping_sub(row[i - 4]));
-        }
-    }
-
-    let idat_payload = miniz_oxide::deflate::compress_to_vec_zlib(&scanlines, PNG_DEFLATE_LEVEL);
-    let total_png_bytes = (8 + 25 + 12 + 12usize)
-        .checked_add(idat_payload.len())
-        .ok_or_else(|| ConversionError::MalformedInput("PNG output size overflow".to_owned()))?;
-    if total_png_bytes > limits.max_output_bytes {
-        return Err(ConversionError::OutputTooLarge {
-            actual: total_png_bytes,
-            max: limits.max_output_bytes,
-        });
-    }
-
-    let mut png = Vec::with_capacity(total_png_bytes);
-    png.extend_from_slice(&PNG_SIGNATURE);
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth 8
-    ihdr[9] = 6; // color type 6 (RGBA)
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &idat_payload);
-    write_png_chunk(&mut png, b"IEND", &[]);
-    Ok(png)
+    encode_rgba_to_format(width, height, rgba, &MediaFormat::Png, limits)
 }
 
 pub(super) fn validate_png_header(
@@ -297,187 +331,91 @@ pub(super) fn validate_png_header(
     Ok((width, height))
 }
 
+/// Rejects non-interlaced PNGs whose concatenated IDAT zlib stream inflates past the exact
+/// scanline byte budget implied by IHDR (blocking trailing decompression bombs).
+fn check_png_idat_decompression_bomb(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<(), ConversionError> {
+    if bytes.len() < 33 {
+        return Ok(());
+    }
+    let ihdr = &bytes[16..29];
+    let width = u64::from(read_u32_be(ihdr, 0)?);
+    let height = u64::from(read_u32_be(ihdr, 4)?);
+    let bit_depth = u64::from(ihdr[8]);
+    let color_type = ihdr[9];
+    let interlace = ihdr[12];
+    if interlace != 0 {
+        return Ok(());
+    }
+    let channels: u64 = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Ok(()),
+    };
+    let bits_per_row = width
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(bit_depth));
+    let Some(bits_per_row) = bits_per_row else {
+        return Ok(());
+    };
+    let bytes_per_row = bits_per_row.div_ceil(8).saturating_add(1);
+    let Some(expected_scanlines) = bytes_per_row
+        .checked_mul(height)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return Ok(());
+    };
+    let inflate_cap = expected_scanlines.min(limits.max_output_bytes);
+
+    let mut idat = Vec::new();
+    let mut offset = 8usize;
+    while offset.saturating_add(12) <= bytes.len() {
+        let chunk_len = read_u32_be(bytes, offset)? as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let data_start = offset + 8;
+        let Some(data_end) = data_start.checked_add(chunk_len) else {
+            break;
+        };
+        let Some(next_offset) = data_end.checked_add(4) else {
+            break;
+        };
+        if next_offset > bytes.len() {
+            break;
+        }
+        if chunk_type == b"IDAT" {
+            if idat.len().saturating_add(chunk_len) > limits.max_input_bytes {
+                return Err(ConversionError::InputTooLarge {
+                    actual: idat.len().saturating_add(chunk_len),
+                    max: limits.max_input_bytes,
+                });
+            }
+            idat.extend_from_slice(&bytes[data_start..data_end]);
+        } else if chunk_type == b"IEND" {
+            break;
+        }
+        offset = next_offset;
+    }
+
+    if !idat.is_empty()
+        && let Err(err) =
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, inflate_cap)
+        && err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput
+    {
+        return Err(ConversionError::OutputTooLarge {
+            actual: inflate_cap.saturating_add(1),
+            max: inflate_cap,
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn decode_png_to_rgba(
     bytes: &[u8],
     limits: ConversionLimits,
 ) -> Result<(u32, u32, Vec<u8>), ConversionError> {
-    let (width, height) = validate_png_header(bytes, limits)?;
-    let bit_depth = bytes[24];
-    let color_type = bytes[25];
-    let compression = bytes[26];
-    let filter = bytes[27];
-    let interlace = bytes[28];
-
-    if bit_depth != 8
-        || !matches!(color_type, 2 | 6)
-        || compression != 0
-        || filter != 0
-        || interlace != 0
-    {
-        return Err(ConversionError::MalformedInput(
-            "PNG decoder supports 8-bit non-interlaced RGB/RGBA images only".to_owned(),
-        ));
-    }
-    let bpp = if color_type == 6 { 4usize } else { 3usize };
-    let row_bytes = (width as usize)
-        .checked_mul(bpp)
-        .ok_or_else(|| ConversionError::MalformedInput("PNG row bytes overflow".to_owned()))?;
-    let expected_scanlines = (height as usize)
-        .checked_mul(row_bytes.saturating_add(1))
-        .ok_or_else(|| ConversionError::MalformedInput("PNG scanlines overflow".to_owned()))?;
-    let rgba_len = checked_pixel_bytes(width, height, 4, limits.max_dimension)?;
-    if rgba_len > limits.max_output_bytes || expected_scanlines > limits.max_output_bytes {
-        return Err(ConversionError::OutputTooLarge {
-            actual: rgba_len.max(expected_scanlines),
-            max: limits.max_output_bytes,
-        });
-    }
-
-    let mut pos = 8usize;
-    let mut idat = Vec::new();
-    let mut saw_iend = false;
-
-    while pos < bytes.len() {
-        if pos.saturating_add(12) > bytes.len() {
-            return Err(ConversionError::MalformedInput(
-                "truncated PNG chunk".to_owned(),
-            ));
-        }
-        let len = read_u32_be(bytes, pos)? as usize;
-        let chunk_type: [u8; 4] = bytes
-            .get(pos + 4..pos + 8)
-            .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| ConversionError::MalformedInput("truncated PNG chunk".to_owned()))?;
-        let data_start = pos + 8;
-        let data_end = data_start.checked_add(len).ok_or_else(|| {
-            ConversionError::MalformedInput("PNG chunk length overflow".to_owned())
-        })?;
-        let crc_end = data_end
-            .checked_add(4)
-            .ok_or_else(|| ConversionError::MalformedInput("PNG chunk CRC overflow".to_owned()))?;
-        if crc_end > bytes.len() {
-            return Err(ConversionError::MalformedInput(
-                "PNG chunk extends past EOF".to_owned(),
-            ));
-        }
-        let data = &bytes[data_start..data_end];
-        let crc = read_u32_be(bytes, data_end)?;
-        if png_crc32(&chunk_type, data) != crc {
-            return Err(ConversionError::MalformedInput(
-                "PNG chunk CRC-32 mismatch".to_owned(),
-            ));
-        }
-        if &chunk_type == b"IDAT" {
-            if idat.len().saturating_add(data.len()) > limits.max_input_bytes {
-                return Err(ConversionError::InputTooLarge {
-                    actual: idat.len().saturating_add(data.len()),
-                    max: limits.max_input_bytes,
-                });
-            }
-            idat.extend_from_slice(data);
-        } else if &chunk_type == b"IEND" {
-            saw_iend = true;
-            break;
-        }
-        pos = crc_end;
-    }
-
-    if !saw_iend || idat.is_empty() {
-        return Err(ConversionError::MalformedInput(
-            "PNG missing IDAT or IEND chunk".to_owned(),
-        ));
-    }
-
-    let raw_scanlines = decode_zlib_stream(&idat, expected_scanlines)?;
-    if raw_scanlines.len() != expected_scanlines {
-        return Err(ConversionError::MalformedInput(format!(
-            "PNG decompressed scanline size {} does not match expected {expected_scanlines}",
-            raw_scanlines.len()
-        )));
-    }
-
-    let mut rgba = Vec::with_capacity(rgba_len);
-    let mut prev_row = vec![0u8; row_bytes];
-    let mut curr_row = vec![0u8; row_bytes];
-
-    for y in 0..(height as usize) {
-        let base = y * (row_bytes + 1);
-        let filter_type = raw_scanlines[base];
-        let src = &raw_scanlines[base + 1..base + 1 + row_bytes];
-        for i in 0..row_bytes {
-            let a = if i >= bpp { curr_row[i - bpp] } else { 0 };
-            let b = prev_row[i];
-            let c = if i >= bpp { prev_row[i - bpp] } else { 0 };
-            curr_row[i] = match filter_type {
-                0 => src[i],
-                1 => src[i].wrapping_add(a),
-                2 => src[i].wrapping_add(b),
-                3 => src[i].wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
-                4 => src[i].wrapping_add(paeth_predictor(a, b, c)),
-                other => {
-                    return Err(ConversionError::MalformedInput(format!(
-                        "unsupported PNG scanline filter {other}"
-                    )));
-                }
-            };
-        }
-        if bpp == 4 {
-            rgba.extend_from_slice(&curr_row);
-        } else {
-            for px in curr_row.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-        }
-        prev_row.copy_from_slice(&curr_row);
-    }
-
-    Ok((width, height, rgba))
-}
-
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let a_i = i32::from(a);
-    let b_i = i32::from(b);
-    let c_i = i32::from(c);
-    let p = a_i + b_i - c_i;
-    let pa = (p - a_i).abs();
-    let pb = (p - b_i).abs();
-    let pc = (p - c_i).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
-}
-
-fn decode_zlib_stream(zlib: &[u8], max_out: usize) -> Result<Vec<u8>, ConversionError> {
-    if zlib.len() < 6 {
-        return Err(ConversionError::MalformedInput(
-            "zlib stream too short".to_owned(),
-        ));
-    }
-    let cmf = zlib[0];
-    let flg = zlib[1];
-    if (cmf & 0x0F) != 8 || !((u16::from(cmf) * 256 + u16::from(flg)).is_multiple_of(31)) {
-        return Err(ConversionError::MalformedInput(
-            "invalid zlib header".to_owned(),
-        ));
-    }
-    if (flg & 0x20) != 0 {
-        return Err(ConversionError::MalformedInput(
-            "zlib preset dictionary is not supported".to_owned(),
-        ));
-    }
-
-    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(zlib, max_out).map_err(|err| {
-        if err.status == TINFLStatus::HasMoreOutput {
-            ConversionError::OutputTooLarge {
-                actual: max_out.saturating_add(1),
-                max: max_out,
-            }
-        } else {
-            ConversionError::MalformedInput(format!("zlib decompression failed: {err}"))
-        }
-    })
+    decode_image_to_rgba(bytes, &MediaFormat::Png, limits)
 }

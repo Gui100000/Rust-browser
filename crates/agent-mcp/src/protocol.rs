@@ -13,6 +13,7 @@ use web_engine::{
 
 use crate::handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitGate};
 use crate::orchestrator::SharedStateOrchestrator;
+use crate::rollback::RollbackError;
 
 const fn default_untrusted_trust_level() -> TrustLevel {
     TrustLevel::UntrustedWebContent
@@ -60,6 +61,10 @@ pub enum AgentError {
     /// A registered [`browser_core::LifecycleHook`] blocked the action.
     #[error("lifecycle hook blocked action: {0}")]
     HookBlocked(String),
+
+    /// Action checkpoint rollback or restore error.
+    #[error("rollback error: {0}")]
+    Rollback(#[from] RollbackError),
 
     /// Malformed protocol request, unsupported method, or invalid subscription URI.
     #[error("protocol error: {0}")]
@@ -421,6 +426,61 @@ impl McpToolCall {
             arguments: serde_json::json!({
                 "program": program.into(),
                 "args": args,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `list_action_checkpoints` read-only inspection call.
+    #[must_use]
+    pub fn list_action_checkpoints(trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "list_action_checkpoints".to_owned(),
+            arguments: serde_json::json!({}),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `rollback_agent_steps` call requesting a human-authorized rollback of
+    /// `steps` mutating actions with a mandatory `human_reason`.
+    #[must_use]
+    pub fn rollback_agent_steps(
+        steps: usize,
+        human_reason: impl Into<String>,
+        trust: TrustLevel,
+    ) -> Self {
+        Self {
+            tool_name: "rollback_agent_steps".to_owned(),
+            arguments: serde_json::json!({
+                "steps": steps,
+                "human_reason": human_reason.into(),
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `rollback_agent_steps` call targeting a specific checkpoint ID with a
+    /// mandatory `human_reason`.
+    #[must_use]
+    pub fn restore_to_checkpoint(
+        checkpoint_id: u64,
+        human_reason: impl Into<String>,
+        trust: TrustLevel,
+    ) -> Self {
+        Self {
+            tool_name: "rollback_agent_steps".to_owned(),
+            arguments: serde_json::json!({
+                "checkpoint_id": checkpoint_id,
+                "human_reason": human_reason.into(),
             }),
             trust,
             tab_id: None,

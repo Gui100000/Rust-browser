@@ -5,10 +5,11 @@ fn browser_app_bin() -> &'static str {
 }
 
 #[test]
-fn cli_default_starts_in_gui_mode_and_prints_status_summary() {
+fn cli_dry_run_initializes_in_gui_mode_and_prints_clean_status_summary() {
     let output = Command::new(browser_app_bin())
+        .arg("--dry-run")
         .output()
-        .expect("browser-app binary should execute");
+        .expect("browser-app --dry-run should execute");
     assert!(
         output.status.success(),
         "expected exit code 0, stderr: {}",
@@ -20,13 +21,34 @@ fn cli_default_starts_in_gui_mode_and_prints_status_summary() {
         "desktop_profiles={}",
         browser_migrator::DESKTOP_PROFILES_ENABLED
     );
-    assert!(stdout.contains("Rust-browser Phase 1 initialized"));
+    assert!(stdout.contains("Rust-browser initialized"));
+    assert!(!stdout.contains("Phase 1"));
     assert!(stdout.contains("host=Desktop"));
-    assert!(stdout.contains("mode=Gui"));
-    assert!(stdout.contains("layout=DesktopMultiPane"));
+    assert!(stdout.contains("mode=GUI"));
+    assert!(stdout.contains("layout=\"Desktop Multi-Pane\""));
     assert!(stdout.contains("tabs=1"));
     assert!(stdout.contains(&expected_profiles));
     assert!(stdout.contains("handoff=\"Human Mode\""));
+}
+
+#[test]
+fn cli_gui_without_feature_or_display_server_exits_with_failure_and_guidance() {
+    let output = Command::new(browser_app_bin())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("browser-app default GUI mode should execute");
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit code when GUI cannot launch, stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--headless"),
+        "expected --headless guidance on stderr, got: {stderr}"
+    );
 }
 
 #[test]
@@ -42,28 +64,29 @@ fn cli_headless_flag_starts_in_headless_grounding_mode() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Rust-browser initialized"));
     assert!(stdout.contains("host=Desktop"));
     assert!(stdout.contains("mode=Headless"));
     assert!(stdout.contains("handoff=\"Headless Grounding\""));
 }
 
 #[test]
-fn cli_unknown_arguments_fall_back_to_gui_unless_headless_present() {
+fn cli_unknown_arguments_fail_with_actionable_stderr_hint() {
     let gui_output = Command::new(browser_app_bin())
         .args(["--unknown-flag", "positional-arg"])
         .output()
         .expect("browser-app with unknown args should execute");
-    assert!(gui_output.status.success());
-    let gui_stdout = String::from_utf8_lossy(&gui_output.stdout);
-    assert!(gui_stdout.contains("mode=Gui"));
-    assert!(gui_stdout.contains("handoff=\"Human Mode\""));
+    assert!(!gui_output.status.success());
+    let gui_stderr = String::from_utf8_lossy(&gui_output.stderr);
+    assert!(gui_stderr.contains("--unknown-flag"));
+    assert!(gui_stderr.contains("--help"));
 
     let headless_output = Command::new(browser_app_bin())
-        .args(["--unknown-flag", "--headless", "--extra"])
+        .args(["--headless", "--extra"])
         .output()
-        .expect("browser-app with mixed args should execute");
-    assert!(headless_output.status.success());
-    let headless_stdout = String::from_utf8_lossy(&headless_output.stdout);
-    assert!(headless_stdout.contains("mode=Headless"));
-    assert!(headless_stdout.contains("handoff=\"Headless Grounding\""));
+        .expect("browser-app with mixed unknown args should execute");
+    assert!(!headless_output.status.success());
+    let headless_stderr = String::from_utf8_lossy(&headless_output.stderr);
+    assert!(headless_stderr.contains("--extra"));
+    assert!(headless_stderr.contains("--help"));
 }

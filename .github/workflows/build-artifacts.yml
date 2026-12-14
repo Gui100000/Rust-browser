@@ -124,7 +124,7 @@ jobs:
               timeout=30,
               check=False,
           )
-          if dry_res.returncode != 0 or "Rust-browser Phase 1 initialized" not in dry_res.stdout:
+          if dry_res.returncode != 0 or "Rust-browser initialized" not in dry_res.stdout:
               raise SystemExit(
                   f"--dry-run smoke test failed (rc={dry_res.returncode})\n"
                   f"stdout:\n{dry_res.stdout}\nstderr:\n{dry_res.stderr}"

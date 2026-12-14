@@ -2,7 +2,7 @@
 //!
 //! Initializes [`browser_app::BrowserApp`] in [`browser_core::ExecutionMode::Gui`] by default,
 //! or in [`browser_core::ExecutionMode::Headless`] when `--headless` is passed, and prints a
-//! structured Phase 1 initialization summary.
+//! structured initialization summary.
 //!
 //! When `--mcp-stdio` is passed, initializes [`browser_app::BrowserApp`] in
 //! [`browser_core::ExecutionMode::Headless`] and serves JSON-RPC 2.0 / MCP `2026-07-28`
@@ -12,8 +12,7 @@
 //! When compiled with `--features gui-wgpu` on desktop platforms and launched in
 //! [`browser_core::ExecutionMode::Gui`], constructs a persistent main-thread
 //! [`browser_ui::WgpuEguiUiHost`], drains initial [`browser_ui::HostBridgeState`] commands,
-//! and runs the single-use `winit` desktop event loop (unless `--dry-run` is passed or no
-//! desktop display server is available).
+//! and runs the single-use `winit` desktop event loop (unless `--dry-run` is passed).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -25,17 +24,41 @@ use std::process::ExitCode;
 use agent_mcp::JsonRpcFraming;
 use browser_app::{AppHostTarget, BrowserApp, default_mcp_stdio_config, parse_mcp_framing};
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
+use browser_ui::LayoutMode;
 
 const CLI_USAGE: &str = "\
 Usage: browser-app [OPTIONS]
 
 Options:
-  --gui                              Launch in desktop GUI mode (default)
+  --gui                              Launch in desktop GUI mode (default; requires --features gui-wgpu)
   --headless                         Launch in Headless Grounding mode
   --dry-run                          Initialize BrowserApp without entering GUI or MCP stdio loop
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (Headless)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
   -h, --help                         Print this help message and exit";
+
+const fn format_host_target(target: AppHostTarget) -> &'static str {
+    match target {
+        AppHostTarget::Desktop => "Desktop",
+        AppHostTarget::Android => "Android",
+        AppHostTarget::Ios => "iOS",
+    }
+}
+
+const fn format_execution_mode(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::Gui => "GUI",
+        ExecutionMode::Headless => "Headless",
+    }
+}
+
+const fn format_layout_mode(mode: LayoutMode) -> &'static str {
+    match mode {
+        LayoutMode::DesktopMultiPane => "Desktop Multi-Pane",
+        LayoutMode::TabletSplitView => "Tablet Split-View",
+        LayoutMode::PhoneCompactSinglePane => "Phone Compact Single-Pane",
+    }
+}
 
 /// Parsed CLI options for the desktop `browser-app` binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +104,11 @@ impl CliOptions {
                     };
                     mcp_framing = parse_mcp_framing(next.as_ref())?;
                 }
-                _ => {}
+                unexpected => {
+                    return Err(format!(
+                        "unexpected argument '{unexpected}'; run with --help to see supported options"
+                    ));
+                }
             }
         }
 
@@ -125,9 +152,9 @@ fn main() -> ExitCode {
 
     if options.mcp_stdio {
         eprintln!(
-            "Rust-browser MCP stdio initialized | host={:?} mode={:?} framing={:?} tabs={} desktop_profiles={} handoff=\"{}\"",
-            summary.host_target,
-            summary.execution_mode,
+            "Rust-browser MCP stdio initialized | host={} mode={} framing={:?} tabs={} desktop_profiles={} handoff=\"{}\"",
+            format_host_target(summary.host_target),
+            format_execution_mode(summary.execution_mode),
             options.mcp_framing,
             summary.active_tab_count,
             summary.desktop_profiles_enabled,
@@ -164,21 +191,38 @@ fn main() -> ExitCode {
     }
 
     println!(
-        "Rust-browser Phase 1 initialized | host={:?} mode={:?} layout={:?} tabs={} desktop_profiles={} handoff=\"{}\"",
-        summary.host_target,
-        summary.execution_mode,
-        summary.layout_mode,
+        "Rust-browser initialized | host={} mode={} layout=\"{}\" tabs={} desktop_profiles={} handoff=\"{}\"",
+        format_host_target(summary.host_target),
+        format_execution_mode(summary.execution_mode),
+        format_layout_mode(summary.layout_mode),
         summary.active_tab_count,
         summary.desktop_profiles_enabled,
         summary.handoff_badge,
     );
+
+    #[cfg(not(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    )))]
+    if options.mode == ExecutionMode::Gui && !options.dry_run {
+        eprintln!(
+            "Rust-browser desktop GUI mode is unavailable because `gui-wgpu` is not enabled in this build.\n\
+             Rebuild with GUI support: cargo run -p browser-app --features gui-wgpu -- --gui\n\
+             Or run in headless mode:  cargo run -p browser-app -- --headless"
+        );
+        return ExitCode::FAILURE;
+    }
 
     #[cfg(all(
         feature = "gui-wgpu",
         not(any(target_os = "android", target_os = "ios"))
     ))]
     if options.mode == ExecutionMode::Gui {
-        browser_app::desktop_host::run_desktop_gui(&mut app, initial_viewport, options.dry_run);
+        return browser_app::desktop_host::run_desktop_gui(
+            &mut app,
+            initial_viewport,
+            options.dry_run,
+        );
     }
 
     ExitCode::SUCCESS
@@ -237,13 +281,41 @@ mod tests {
         if let Ok(opts) = short_help {
             assert!(opts.show_help);
         }
+    }
 
-        let combined = CliOptions::from_args(["--unknown", "--headless", "--dry-run"]);
-        assert!(combined.is_ok());
-        if let Ok(opts) = combined {
-            assert_eq!(opts.mode, ExecutionMode::Headless);
-            assert!(opts.dry_run);
-        }
+    #[test]
+    fn cli_options_reject_unknown_arguments_with_help_hint() {
+        let err = CliOptions::from_args(["--unknown", "--headless", "--dry-run"])
+            .expect_err("unknown flags must return Err");
+        assert!(err.contains("--unknown"));
+        assert!(err.contains("--help"));
+
+        let positional_err =
+            CliOptions::from_args(["unexpected-arg"]).expect_err("positional args must return Err");
+        assert!(positional_err.contains("unexpected-arg"));
+        assert!(positional_err.contains("--help"));
+    }
+
+    #[test]
+    fn status_formatters_emit_clean_human_readable_labels() {
+        assert_eq!(format_host_target(AppHostTarget::Desktop), "Desktop");
+        assert_eq!(format_host_target(AppHostTarget::Android), "Android");
+        assert_eq!(format_host_target(AppHostTarget::Ios), "iOS");
+        assert_eq!(format_execution_mode(ExecutionMode::Gui), "GUI");
+        assert_eq!(format_execution_mode(ExecutionMode::Headless), "Headless");
+        assert_eq!(
+            format_layout_mode(LayoutMode::DesktopMultiPane),
+            "Desktop Multi-Pane"
+        );
+        assert_eq!(
+            format_layout_mode(LayoutMode::TabletSplitView),
+            "Tablet Split-View"
+        );
+        assert_eq!(
+            format_layout_mode(LayoutMode::PhoneCompactSinglePane),
+            "Phone Compact Single-Pane"
+        );
+        assert!(CLI_USAGE.contains("--features gui-wgpu"));
     }
 
     #[test]

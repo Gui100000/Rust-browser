@@ -278,7 +278,25 @@ fn cli_dry_run_initializes_gui_host_without_requiring_display_server() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Rust-browser Phase 1 initialized"));
+    assert!(stdout.contains("Rust-browser initialized"));
+    assert!(!stdout.contains("Phase 1"));
     assert!(stdout.contains("host=Desktop"));
-    assert!(stdout.contains("mode=Gui"));
+    assert!(stdout.contains("mode=GUI"));
+}
+
+#[test]
+fn cli_gui_without_display_server_exits_with_failure_and_guidance() {
+    let output = Command::new(env!("CARGO_BIN_EXE_browser-app"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .arg("--gui")
+        .output()
+        .expect("browser-app --gui without display server should execute");
+    assert!(!output.status.success());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("DISPLAY") || stderr.contains("--headless"),
+        "expected display server guidance on stderr, got: {stderr}"
+    );
 }

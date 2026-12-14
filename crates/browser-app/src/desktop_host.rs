@@ -629,23 +629,39 @@ fn has_desktop_display_server() -> bool {
 /// Initializes the persistent main-thread [`WgpuEguiUiHost`], drains initial host bridge
 /// commands, and launches the desktop `winit` event loop when not in dry-run mode and a
 /// display server is available.
-pub fn run_desktop_gui(app: &mut BrowserApp, initial_viewport: ViewportSize, dry_run: bool) {
+pub fn run_desktop_gui(
+    app: &mut BrowserApp,
+    initial_viewport: ViewportSize,
+    dry_run: bool,
+) -> std::process::ExitCode {
     let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
         initial_viewport,
         ..WgpuHostConfig::default()
     });
     let _applied = drain_bridge_commands(app, &mut host);
 
-    if dry_run || !has_desktop_display_server() {
-        return;
+    if dry_run {
+        return std::process::ExitCode::SUCCESS;
+    }
+
+    if !has_desktop_display_server() {
+        eprintln!(
+            "Rust-browser desktop GUI could not open a window: no desktop display server was detected (DISPLAY and WAYLAND_DISPLAY are unset).\n\
+             Start inside a graphical session, pass --headless for Headless Grounding mode, or pass --dry-run to validate startup."
+        );
+        return std::process::ExitCode::FAILURE;
     }
 
     let mut live_shell = app.ui().clone();
     sync_shell_from_app(app, &mut live_shell);
-    if let Err(err) = host.run_desktop_event_loop(&mut live_shell, |shell, actions| {
+    match host.run_desktop_event_loop(&mut live_shell, |shell, actions| {
         process_desktop_frame(app, shell, actions);
     }) {
-        eprintln!("Rust-browser desktop GUI host exited without window: {err}");
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Rust-browser desktop GUI host exited without window: {err}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 

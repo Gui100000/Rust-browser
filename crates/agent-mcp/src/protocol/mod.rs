@@ -2,10 +2,12 @@
 
 mod cdp;
 mod grounding;
+mod jsonrpc;
 mod mcp;
 mod sync_adapter;
 #[cfg(test)]
 mod tests;
+mod tool_catalog;
 
 use browser_core::{CoreError, TrustLevel};
 use thiserror::Error;
@@ -20,6 +22,15 @@ pub use grounding::{
     AsyncGroundingEndpoint, AttributedGroundingRequest, GroundingEndpoint, GroundingRequest,
     GroundingResponse,
 };
+pub use jsonrpc::{
+    DEFAULT_MAX_JSONRPC_FRAME_BYTES, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
+    JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonRpcError,
+    JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    MCP_ERR_CIRCUIT_BREAKER_TRIPPED, MCP_ERR_HUMAN_APPROVAL_REQUIRED, MCP_ERR_POLICY_BLOCKED,
+    MCP_ERR_TAINT_DENIED, MCP_ERR_ZERO_TOKEN_SLEEP, MCP_PROTOCOL_VERSION, McpElicitationCapability,
+    McpJsonRpcDispatcher, McpResourcesCapability, McpServerCapabilities, McpServerInfo,
+    McpToolDefinition, McpToolsCapability,
+};
 pub use mcp::{
     AsyncMcpServerInterface, ClientCapabilities, HandoffTicket, InputRequestDescriptor,
     InputRequestMode, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
@@ -27,6 +38,7 @@ pub use mcp::{
     SubscriptionFilter,
 };
 pub use sync_adapter::SyncOrchestratorAsyncAdapter;
+pub use tool_catalog::mcp_tool_catalog;
 
 pub(super) const fn default_untrusted_trust_level() -> TrustLevel {
     TrustLevel::UntrustedWebContent

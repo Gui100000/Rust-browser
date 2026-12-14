@@ -17,6 +17,7 @@ Pure-Rust two-layer 4-channel document normalization (see [ADR 0002](../../docs/
 
 ## Allowed Internal Workspace Dependencies
 
+- [`browser-core`](../browser-core/README.md) (for `TrustLevel`, `TaintedValue`, and `NavigationPolicy` URI validation)
 - [`web-engine`](../web-engine/README.md)
 
 ## Cargo Features

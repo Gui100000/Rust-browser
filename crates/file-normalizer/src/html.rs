@@ -5,6 +5,7 @@
 //! (GitHub code views, Monaco, CodeMirror, Google Colab / Jupyter) so code blocks never lose
 //! leading/trailing spaces, tabs, or line breaks.
 
+use browser_core::TrustLevel;
 use web_engine::dom::MAX_DOM_DEPTH;
 use web_engine::{
     DomDocument, DomNodeData, DomNodeId, ElementData, compute_layout,
@@ -18,7 +19,7 @@ use crate::bundle::{
 use crate::normalizer::{
     DocumentNormalizer, FenceDelimiter, NormalizationInput, NormalizerError,
     compute_backtick_fence, format_inline_code_span, is_closing_fence, parse_opening_fence,
-    sanitize_fence_lang,
+    sanitize_fence_lang, validate_source_uri,
 };
 
 /// Pure-Rust HTML document normalizer producing a 4-channel bundle and preserving 100%
@@ -55,7 +56,17 @@ impl HtmlNormalizer {
         &self,
         input: &NormalizationInput,
     ) -> Result<FourChannelBundle, NormalizerError> {
-        let (bundle, manifests) = self.normalize_internal(input, true)?;
+        let validated_uri = validate_source_uri(&input.source_uri)?;
+        self.normalize_four_channel_with_provenance(validated_uri, &input.mime_type, &input.content)
+    }
+
+    pub(crate) fn normalize_four_channel_with_provenance(
+        &self,
+        provenance: String,
+        mime_type: &str,
+        content: &str,
+    ) -> Result<FourChannelBundle, NormalizerError> {
+        let (bundle, manifests) = self.normalize_internal(provenance, mime_type, content, true)?;
         Ok(FourChannelBundle {
             bundle,
             manifests: manifests.unwrap_or_default(),
@@ -68,28 +79,29 @@ impl HtmlNormalizer {
         &self,
         input: &NormalizationInput,
     ) -> Result<Vec<crate::video::VideoManifest>, NormalizerError> {
+        let validated_uri = validate_source_uri(&input.source_uri)?;
         if !self.supports_mime(&input.mime_type) {
             return Err(NormalizerError::UnsupportedMimeType(
                 input.mime_type.clone(),
             ));
         }
-        crate::video::VideoNormalizer::new().normalize_html(&input.source_uri, &input.content)
+        crate::video::VideoNormalizer::new().normalize_html(&validated_uri, &input.content)
     }
 
     fn normalize_internal(
         &self,
-        input: &NormalizationInput,
+        provenance: String,
+        mime_type: &str,
+        content: &str,
         include_manifests: bool,
     ) -> Result<(NormalizedBundle, Option<FourChannelManifests>), NormalizerError> {
-        if !self.supports_mime(&input.mime_type) {
-            return Err(NormalizerError::UnsupportedMimeType(
-                input.mime_type.clone(),
-            ));
+        if !self.supports_mime(mime_type) {
+            return Err(NormalizerError::UnsupportedMimeType(mime_type.to_owned()));
         }
 
-        let doc = DomDocument::parse_html(&input.content);
+        let doc = DomDocument::parse_html(content);
         let bounds = compute_layout(&doc, 1280, 720);
-        let semantic_graph = extract_semantic_graph_from_dom(&input.source_uri, &doc, &bounds);
+        let semantic_graph = extract_semantic_graph_from_dom(&provenance, &doc, &bounds);
 
         let mut ctx = ExtractContext {
             manifests: include_manifests.then(FourChannelManifests::default),
@@ -101,10 +113,12 @@ impl HtmlNormalizer {
         normalize_markdown_spacing_in_place(&mut ctx.markdown);
 
         let bundle = NormalizedBundle {
+            trust: TrustLevel::UntrustedWebContent,
+            provenance: provenance.clone(),
             raw: RawChannel {
-                source_uri: input.source_uri.clone(),
-                mime_type: input.mime_type.clone(),
-                content: input.content.clone(),
+                source_uri: provenance,
+                mime_type: mime_type.to_owned(),
+                content: content.to_owned(),
             },
             markdown: ctx.markdown,
             semantic_graph,
@@ -130,7 +144,9 @@ impl DocumentNormalizer for HtmlNormalizer {
     }
 
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
-        let (bundle, _) = self.normalize_internal(input, false)?;
+        let validated_uri = validate_source_uri(&input.source_uri)?;
+        let (bundle, _) =
+            self.normalize_internal(validated_uri, &input.mime_type, &input.content, false)?;
         Ok(bundle)
     }
 }
@@ -1220,5 +1236,35 @@ mod tests {
         let mut only_blanks = String::from("   \n\n\t\n");
         normalize_markdown_spacing_in_place(&mut only_blanks);
         assert!(only_blanks.is_empty());
+    }
+
+    #[test]
+    fn html_normalizer_rejects_disallowed_schemes_and_tags_taint_provenance() {
+        for bad_uri in [
+            "file:///etc/hosts",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "",
+        ] {
+            let input = NormalizationInput {
+                source_uri: bad_uri.to_owned(),
+                mime_type: "text/html".to_owned(),
+                content: "<html><body><h1>Test</h1></body></html>".to_owned(),
+            };
+            assert!(matches!(
+                HtmlNormalizer.normalize(&input),
+                Err(NormalizerError::InvalidSourceUri(_))
+            ));
+            assert!(matches!(
+                HtmlNormalizer.normalize_four_channel(&input),
+                Err(NormalizerError::InvalidSourceUri(_))
+            ));
+        }
+
+        let bundle = HtmlNormalizer
+            .normalize(&html_input("<html><body><h1>Safe</h1></body></html>"))
+            .expect("valid https HTML should normalize");
+        assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(bundle.provenance, "https://example.org/doc");
     }
 }

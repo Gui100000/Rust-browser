@@ -6,7 +6,7 @@ Designed as a zero-heavy-dependency boundary so Phase 6 local Pure-Rust multimod
 
 ## Allowed Internal Workspace Dependencies
 
-- `none` (leaf crate in the workspace DAG — see [`docs/architecture.md`](../../docs/architecture.md))
+- [`browser-core`](../browser-core/README.md) (for `TrustLevel`, `TaintedValue`, and `NavigationPolicy` URI validation)
 
 ## Key Public Modules, Traits & Types
 

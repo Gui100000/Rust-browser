@@ -9,6 +9,7 @@ use crate::bundle::{FourChannelBundle, NormalizedBundle};
 use crate::html::HtmlNormalizer;
 use crate::normalizer::{
     DocumentNormalizer, NormalizationInput, NormalizerError, PlainTextNormalizer,
+    validate_source_uri,
 };
 
 /// Modular OCR transcription trait for populating `ImageManifestEntry::ocr_text`.
@@ -90,17 +91,27 @@ impl YolowDocNormalizer {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<NormalizedBundle, NormalizerError> {
+        let validated_uri = validate_source_uri(source_uri)?;
+        self.normalize_bytes_with_provenance(validated_uri, filename_hint, mime_type, bytes)
+    }
+
+    pub(crate) fn normalize_bytes_with_provenance(
+        &self,
+        provenance: String,
+        filename_hint: Option<&str>,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<NormalizedBundle, NormalizerError> {
         let format = yolowdoc::Format::detect(bytes, filename_hint, Some(mime_type))
             .ok_or_else(|| NormalizerError::UnsupportedMimeType(mime_type.to_owned()))?;
         let doc = yolowdoc::convert(bytes, format, &yolowdoc::Options::default())
             .map_err(|e| NormalizerError::ConversionFailed(format!("yolowdoc error: {e}")))?;
 
-        let md_input = NormalizationInput {
-            source_uri: source_uri.to_owned(),
-            mime_type: "text/markdown".to_owned(),
-            content: doc.markdown,
-        };
-        let mut bundle = PlainTextNormalizer.normalize(&md_input)?;
+        let mut bundle = PlainTextNormalizer.normalize_with_provenance(
+            provenance,
+            "text/markdown",
+            &doc.markdown,
+        )?;
         bundle.raw.mime_type = mime_type.to_owned();
         Ok(bundle)
     }
@@ -119,15 +130,23 @@ impl YolowPdfNormalizer {
         source_uri: &str,
         bytes: &[u8],
     ) -> Result<NormalizedBundle, NormalizerError> {
+        let validated_uri = validate_source_uri(source_uri)?;
+        self.normalize_bytes_with_provenance(validated_uri, bytes)
+    }
+
+    pub(crate) fn normalize_bytes_with_provenance(
+        &self,
+        provenance: String,
+        bytes: &[u8],
+    ) -> Result<NormalizedBundle, NormalizerError> {
         let doc = yolowpdf::extract(bytes)
             .map_err(|e| NormalizerError::ConversionFailed(format!("yolowpdf error: {e}")))?;
 
-        let md_input = NormalizationInput {
-            source_uri: source_uri.to_owned(),
-            mime_type: "text/markdown".to_owned(),
-            content: doc.markdown,
-        };
-        let mut bundle = PlainTextNormalizer.normalize(&md_input)?;
+        let mut bundle = PlainTextNormalizer.normalize_with_provenance(
+            provenance,
+            "text/markdown",
+            &doc.markdown,
+        )?;
         bundle.raw.mime_type = "application/pdf".to_owned();
         Ok(bundle)
     }
@@ -294,19 +313,30 @@ impl UniversalNormalizer {
             )));
         }
 
-        let uri = format!("file://{}", canonical_path.display());
+        let provenance = format!("file://{}", canonical_path.display());
         let filename = path
             .file_name()
             .or_else(|| canonical_path.file_name())
             .and_then(|s| s.to_str());
         let mime = infer_mime_from_path(path);
-        self.normalize_bytes(&uri, filename, &mime, &bytes)
+        self.normalize_bytes_with_provenance(provenance, filename, &mime, &bytes)
     }
 
     /// Normalizes arbitrary raw bytes with a MIME type into a [`FourChannelBundle`].
     pub fn normalize_bytes(
         &self,
         source_uri: &str,
+        filename_hint: Option<&str>,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<FourChannelBundle, NormalizerError> {
+        let validated_uri = validate_source_uri(source_uri)?;
+        self.normalize_bytes_with_provenance(validated_uri, filename_hint, mime_type, bytes)
+    }
+
+    fn normalize_bytes_with_provenance(
+        &self,
+        provenance: String,
         filename_hint: Option<&str>,
         mime_type: &str,
         bytes: &[u8],
@@ -326,37 +356,37 @@ impl UniversalNormalizer {
             .to_ascii_lowercase();
 
         if HtmlNormalizer.supports_mime(&clean_mime) {
-            let content = String::from_utf8_lossy(bytes).into_owned();
-            return HtmlNormalizer.normalize_four_channel(&NormalizationInput {
-                source_uri: source_uri.to_owned(),
-                mime_type: clean_mime,
-                content,
-            });
+            let content = String::from_utf8_lossy(bytes);
+            return HtmlNormalizer.normalize_four_channel_with_provenance(
+                provenance,
+                &clean_mime,
+                &content,
+            );
         }
 
         if PlainTextNormalizer.supports_mime(&clean_mime) {
-            let content = String::from_utf8_lossy(bytes).into_owned();
-            let bundle = PlainTextNormalizer.normalize(&NormalizationInput {
-                source_uri: source_uri.to_owned(),
-                mime_type: clean_mime,
-                content,
-            })?;
+            let content = String::from_utf8_lossy(bytes);
+            let bundle =
+                PlainTextNormalizer.normalize_with_provenance(provenance, &clean_mime, &content)?;
             let manifests = bundle.default_manifests();
             return Ok(FourChannelBundle { bundle, manifests });
         }
 
         #[cfg(feature = "pdf")]
         if clean_mime == "application/pdf" {
-            let bundle = YolowPdfNormalizer.normalize_bytes(source_uri, bytes)?;
+            let bundle = YolowPdfNormalizer.normalize_bytes_with_provenance(provenance, bytes)?;
             let manifests = bundle.default_manifests();
             return Ok(FourChannelBundle { bundle, manifests });
         }
 
         #[cfg(feature = "documents")]
         {
-            if let Ok(bundle) =
-                YolowDocNormalizer.normalize_bytes(source_uri, filename_hint, &clean_mime, bytes)
-            {
+            if let Ok(bundle) = YolowDocNormalizer.normalize_bytes_with_provenance(
+                provenance,
+                filename_hint,
+                &clean_mime,
+                bytes,
+            ) {
                 let manifests = bundle.default_manifests();
                 return Ok(FourChannelBundle { bundle, manifests });
             }
@@ -385,6 +415,7 @@ impl DocumentNormalizer for UniversalNormalizer {
     }
 
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
+        let _ = validate_source_uri(&input.source_uri)?;
         if input.content.len() > self.max_bytes {
             return Err(NormalizerError::ConversionFailed(format!(
                 "payload size {} bytes exceeds maximum allowed size of {} bytes",
@@ -459,6 +490,8 @@ fn infer_mime_from_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use browser_core::TrustLevel;
+
     use super::*;
 
     #[cfg(feature = "documents")]
@@ -466,8 +499,15 @@ mod tests {
     fn yolowdoc_normalizes_csv_into_markdown_table() {
         let csv = b"name,status\nRust,pure\n";
         let fc = UniversalNormalizer::default()
-            .normalize_bytes("file:///stats.csv", Some("stats.csv"), "text/csv", csv)
+            .normalize_bytes(
+                "https://example.org/stats.csv",
+                Some("stats.csv"),
+                "text/csv",
+                csv,
+            )
             .expect("csv should normalize via yolowdoc");
+        assert_eq!(fc.bundle.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(fc.bundle.provenance, "https://example.org/stats.csv");
         assert!(
             fc.bundle.markdown.contains("| name | status |"),
             "unexpected markdown: {}",
@@ -491,6 +531,12 @@ mod tests {
         let fc = UniversalNormalizer::default()
             .normalize_file(&path)
             .expect("local html file should normalize");
+        assert_eq!(fc.bundle.trust, TrustLevel::UntrustedWebContent);
+        assert!(
+            fc.bundle.provenance.starts_with("file://") && !fc.bundle.provenance.is_empty(),
+            "local file provenance must be non-empty: {}",
+            fc.bundle.provenance
+        );
         assert!(fc.bundle.markdown.contains("# Local File"));
         assert_eq!(fc.bundle.code_blocks.len(), 1);
         assert_eq!(fc.bundle.code_blocks[0].content, "  indented()");
@@ -591,7 +637,7 @@ mod tests {
 
         // Plain text dispatch (exact MIME and parameterized MIME).
         let plain_input = NormalizationInput {
-            source_uri: "file:///notes.txt".to_owned(),
+            source_uri: "https://example.org/notes.txt".to_owned(),
             mime_type: "text/plain".to_owned(),
             content: "Hello plain text".to_owned(),
         };
@@ -600,9 +646,11 @@ mod tests {
             .expect("plain text should dispatch directly");
         assert_eq!(plain_bundle.markdown, "Hello plain text");
         assert_eq!(plain_bundle.raw.mime_type, "text/plain");
+        assert_eq!(plain_bundle.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(plain_bundle.provenance, "https://example.org/notes.txt");
 
         let plain_param_input = NormalizationInput {
-            source_uri: "file:///notes_utf8.txt".to_owned(),
+            source_uri: "https://example.org/notes_utf8.txt".to_owned(),
             mime_type: "TEXT/PLAIN; charset=utf-8".to_owned(),
             content: "Hello utf8 text".to_owned(),
         };
@@ -611,10 +659,11 @@ mod tests {
             .expect("parameterized plain text should normalize");
         assert_eq!(plain_param_bundle.markdown, "Hello utf8 text");
         assert_eq!(plain_param_bundle.raw.mime_type, "text/plain");
+        assert_eq!(plain_param_bundle.trust, TrustLevel::UntrustedWebContent);
 
         // Markdown dispatch with preserved code indentation.
         let md_input = NormalizationInput {
-            source_uri: "file:///readme.md".to_owned(),
+            source_uri: "https://example.org/readme.md".to_owned(),
             mime_type: "text/markdown".to_owned(),
             content: "# Title\n\n```rust\nfn main() {\n    println!(\"ok\");\n}\n```\n".to_owned(),
         };
@@ -626,6 +675,8 @@ mod tests {
             md_bundle.code_blocks[0].content,
             "fn main() {\n    println!(\"ok\");\n}"
         );
+        assert_eq!(md_bundle.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(md_bundle.provenance, "https://example.org/readme.md");
 
         // Enforce max_bytes limit on direct normalize() path as well.
         let bounded = UniversalNormalizer::default().with_max_bytes(8);
@@ -633,5 +684,22 @@ mod tests {
             .normalize(&plain_input)
             .expect_err("oversized NormalizationInput should be rejected");
         assert!(matches!(err, NormalizerError::ConversionFailed(_)));
+
+        // Disallowed URI schemes must be rejected on both normalize() and normalize_bytes().
+        for bad_uri in ["file:///etc/hosts", "javascript:alert(1)", "data:text/plain,hi", ""] {
+            let bad_input = NormalizationInput {
+                source_uri: bad_uri.to_owned(),
+                mime_type: "text/plain".to_owned(),
+                content: "hi".to_owned(),
+            };
+            assert!(matches!(
+                normalizer.normalize(&bad_input),
+                Err(NormalizerError::InvalidSourceUri(_))
+            ));
+            assert!(matches!(
+                normalizer.normalize_bytes(bad_uri, None, "text/plain", b"hi"),
+                Err(NormalizerError::InvalidSourceUri(_))
+            ));
+        }
     }
 }

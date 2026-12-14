@@ -50,26 +50,26 @@ The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **
         ▼                          ▼          ▼                             ▼
 ┌──────────────┐  ┌──────────────────┐  ┌───────────┐              ┌─────────────────┐
 │  browser-ui  │  │ browser-migrator │  │ agent-mcp │              │ media-describer │
-└──────┬───────┘  └────────┬─────────┘  └─┬───┬───┬─┘              │  (0 internal)   │
-       │                   │              │   │   │                └─────────────────┘
-       │                   │    ┌─────────┘   │   └──────────────┐
-       │                   │    │             ▼                  │
-       │                   │    │      ┌─────────────────┐       │
-       │                   │    │      │ file-normalizer │       │
-       │                   │    │      └────────┬────────┘       │
-       ▼                   ▼    ▼               ▼                ▼
-     ┌────────────────────────────┐      ┌────────────────────────────┐
-     │        browser-core        │      │         web-engine         │
-     │        (0 internal)        │      │        (0 internal)        │
-     └────────────────────────────┘      └────────────────────────────┘
+└──────┬───────┘  └────────┬─────────┘  └─┬───┬───┬─┘              └────────┬────────┘
+       │                   │              │   │   │                         │
+       │                   │    ┌─────────┘   │   └──────────────┐          │
+       │                   │    │             ▼                  │          │
+       │                   │    │      ┌─────────────────┐       │          │
+       │                   │    │      │ file-normalizer │       │          │
+       │                   │    │      └───┬─────────┬───┘       │          │
+       ▼                   ▼    ▼          ▼         ▼           ▼          │
+     ┌────────────────────────────────────────┐  ┌────────────────────────────┐
+     │              browser-core              │◄─┘        web-engine          │
+     │              (0 internal)              │  │        (0 internal)        │
+     └────────────────────────────────────────┘  └────────────────────────────┘
 ```
 
 | Crate | Internal Workspace Deps | Responsibility | Key Boundaries |
 | --- | --- | --- | --- |
 | `crates/browser-core` | `none` | Core domain types, TOML config, in-memory tab/session manager, triple-mode Handoff state machine (with Zero-Token Sleep), 3-action anti-loop circuit breaker, taint firewall, and `DeviceFormFactor` (`Desktop`, `Tablet`, `Phone`). | Free of GUI (`iced`/`egui`), concrete web engines (`blitz`/`boa_engine`), and desktop-only process/filesystem assumptions. |
 | `crates/web-engine` | `none` | `WebEngineBackend` trait, `PureRustWebEngine` (`html5ever` DOM/CSS cascade, `taffy` layout, `boa_engine` JS runtime, optional `adblock`), `MockWebEngine`, DOM/ARIA semantic graph, deterministic Merkle hashing & incremental `SemanticDiff`, Set-of-Mark overlays, and compatibility diagnostics. | Zero internal workspace dependencies; optional `js`, `layout`, and `adblock` (`MPL-2.0` isolated) Cargo features; compiles cleanly with `--no-default-features`. |
-| `crates/media-describer` | `none` | Object-safe async `MediaDescriber` trait and `MetadataFallbackDescriber` scaffolding (`Image`, `Video`, `Audio`). | Zero internal workspace dependencies and zero heavy ML dependencies; ready for `candle`/`symphonia` in Phase 6. |
-| `crates/file-normalizer` | `web-engine` | Two-layer 4-channel document normalization ([ADR 0002](./docs/adr/0002-four-channel-bundle-contract.md)): on-disk 4-channel layout (`content.md`, `images_manifest.json` + `images/`, `video_manifest.json` + `video/`, `audio_manifest.json` + `audio/`) and in-memory `NormalizedBundle` enrichment (`raw`, `semantic_graph`, `code_blocks`) with `ChannelSelection` / `ProjectedNormalizedBundle` projection; `PlainTextNormalizer` (`text/plain`, `text/markdown`, `CodeSourceStyle::FencedMarkdown`), `HtmlNormalizer` (`text/html`, `application/xhtml+xml`, `PreTag`, `CodeTag`, `CssWhiteSpacePre`, `MonospaceEditor`), optional Pure-Rust converters (`yolowdoc`, `yolowpdf`, `ocrs`), and `Bm25ChunkIndex` (`tantivy`). | Preserves 100% code indentation across fenced Markdown, `<pre>`, `<code>`, CSS `white-space`, and monospace web editors; optional converters/search gated behind Cargo features (`documents`, `pdf`, `ocr`, `search`). |
+| `crates/media-describer` | `browser-core` | Object-safe async `MediaDescriber` trait and `MetadataFallbackDescriber` scaffolding (`Image`, `Video`, `Audio`) with mandatory taint provenance and explicit URI scheme validation. | Minimal dependency graph (`browser-core` only) and zero heavy ML dependencies; ready for `candle`/`symphonia` in Phase 6. |
+| `crates/file-normalizer` | `browser-core`, `web-engine` | Two-layer 4-channel document normalization ([ADR 0002](./docs/adr/0002-four-channel-bundle-contract.md)) with mandatory taint provenance and explicit URI scheme validation: on-disk 4-channel layout (`content.md`, `images_manifest.json` + `images/`, `video_manifest.json` + `video/`, `audio_manifest.json` + `audio/`) and in-memory `NormalizedBundle` enrichment (`raw`, `semantic_graph`, `code_blocks`) with `ChannelSelection` / `ProjectedNormalizedBundle` projection; `PlainTextNormalizer` (`text/plain`, `text/markdown`, `CodeSourceStyle::FencedMarkdown`), `HtmlNormalizer` (`text/html`, `application/xhtml+xml`, `PreTag`, `CodeTag`, `CssWhiteSpacePre`, `MonospaceEditor`), optional Pure-Rust converters (`yolowdoc`, `yolowpdf`, `ocrs`), and `Bm25ChunkIndex` (`tantivy`). | Preserves 100% code indentation across fenced Markdown, `<pre>`, `<code>`, CSS `white-space`, and monospace web editors; optional converters/search gated behind Cargo features (`documents`, `pdf`, `ocr`, `search`). |
 | `crates/browser-migrator` | `browser-core` | Bidirectional migration interfaces with explicit platform-gated Cargo features: portable JSON bundles via `JsonPortableMigrator` (all targets; TOML bundle serialization planned for Phase 5) and `desktop-profiles` local scraping scaffolding (desktop only). | Compiles cleanly with `--no-default-features` for Android/iOS without desktop FS or keyring assumptions; zero `toml` dependency in Phase 1. |
 | `crates/browser-ui` | `browser-core` | Responsive PC/Tablet/Phone layout breakpoints, unified touch/pointer/keyboard input abstraction, Handoff switch view model, granular settings model, and `HeadlessUiShell`. | Decoupled from concrete GUI toolkits (`iced`/`egui` planned for Phase 4). |
 | `crates/agent-mcp` | `browser-core`, `file-normalizer`, `web-engine` | Shared-state orchestration (`SharedStateOrchestrator`) for MCP (`rmcp`-ready traits), CDP bridge, and headless LLM web grounding endpoints. | Enforces Zero-Token Sleep (`WaitingForHuman`) and 3-action anti-loop circuit breaker; concrete `rmcp` transport wiring planned for Phase 3. |

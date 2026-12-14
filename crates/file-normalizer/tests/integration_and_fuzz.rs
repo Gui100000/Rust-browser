@@ -1,6 +1,7 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use browser_core::TrustLevel;
 #[cfg(feature = "ocr")]
 use file_normalizer::OcrsTranscriber;
 #[cfg(feature = "documents")]
@@ -160,11 +161,13 @@ fn integration_plain_text_and_universal_normalizer_error_handling() {
     let md = "# Notes\n\n```rust\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```\n";
     let bundle = PlainTextNormalizer
         .normalize(&NormalizationInput {
-            source_uri: "file:///notes.md".to_owned(),
+            source_uri: "https://example.org/notes.md".to_owned(),
             mime_type: "text/markdown".to_owned(),
             content: md.to_owned(),
         })
         .expect("markdown should normalize");
+    assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(bundle.provenance, "https://example.org/notes.md");
     assert_eq!(bundle.code_blocks.len(), 1);
     assert_eq!(bundle.code_blocks[0].content, "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}");
 
@@ -187,21 +190,34 @@ fn integration_plain_text_and_universal_normalizer_error_handling() {
 fn feature_documents_yolowdoc_normalizes_csv_and_rejects_corrupt_bytes() {
     let csv = b"crate,tier\nbrowser-core,phase1\nweb-engine,phase2\n";
     let bundle = YolowDocNormalizer
-        .normalize_bytes("file:///crates.csv", Some("crates.csv"), "text/csv", csv)
+        .normalize_bytes(
+            "https://example.org/crates.csv",
+            Some("crates.csv"),
+            "text/csv",
+            csv,
+        )
         .expect("CSV should convert via yolowdoc");
+    assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(bundle.provenance, "https://example.org/crates.csv");
     assert!(bundle.markdown.contains("browser-core"));
     assert!(bundle.markdown.contains("web-engine"));
     assert_eq!(bundle.raw.mime_type, "text/csv");
 
     let universal = UniversalNormalizer::new();
     let fc = universal
-        .normalize_bytes("file:///crates.csv", Some("crates.csv"), "text/csv", csv)
+        .normalize_bytes(
+            "https://example.org/crates.csv",
+            Some("crates.csv"),
+            "text/csv",
+            csv,
+        )
         .expect("UniversalNormalizer should dispatch CSV to yolowdoc");
+    assert_eq!(fc.bundle.trust, TrustLevel::UntrustedWebContent);
     assert!(fc.bundle.markdown.contains("phase2"));
 
     // Corrupt DOCX zip bytes must return a clean error without panicking.
     let corrupt = YolowDocNormalizer.normalize_bytes(
-        "file:///corrupt.docx",
+        "https://example.org/corrupt.docx",
         Some("corrupt.docx"),
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         b"not-a-valid-docx-archive",
@@ -229,9 +245,9 @@ xref\n0 6\n\
 trailer << /Size 6 /Root 1 0 R >>\nstartxref\n405\n%%EOF\n";
 
     // Whether yolowpdf extracts text or rejects synthetic xref offsets, it must never panic.
-    let _ = YolowPdfNormalizer.normalize_bytes("file:///minimal.pdf", minimal_pdf);
+    let _ = YolowPdfNormalizer.normalize_bytes("https://example.org/minimal.pdf", minimal_pdf);
     let _ = UniversalNormalizer::new().normalize_bytes(
-        "file:///minimal.pdf",
+        "https://example.org/minimal.pdf",
         Some("minimal.pdf"),
         "application/pdf",
         minimal_pdf,
@@ -240,7 +256,7 @@ trailer << /Size 6 /Root 1 0 R >>\nstartxref\n405\n%%EOF\n";
     // Malformed/truncated PDF payloads must return NormalizerError::ConversionFailed cleanly.
     for bad in [b"".as_slice(), b"%PDF-1.7\ngarbage", b"not a pdf at all"] {
         let err = YolowPdfNormalizer
-            .normalize_bytes("file:///bad.pdf", bad)
+            .normalize_bytes("https://example.org/bad.pdf", bad)
             .expect_err("malformed PDF must fail cleanly");
         assert!(matches!(err, NormalizerError::ConversionFailed(_)));
     }
@@ -333,13 +349,13 @@ fn fuzz_html_and_universal_normalizers_no_panics() {
 fn debug_formatting_is_bounded_and_implemented_for_core_types() {
     let secret_payload = "SENSITIVE_RAW_PAYLOAD_".repeat(512);
     let input = NormalizationInput {
-        source_uri: "file:///large.txt".to_owned(),
+        source_uri: "https://example.org/large.txt".to_owned(),
         mime_type: "text/plain".to_owned(),
         content: secret_payload.clone(),
     };
 
     let input_dbg = format!("{input:?}");
-    assert!(input_dbg.contains("file:///large.txt"));
+    assert!(input_dbg.contains("https://example.org/large.txt"));
     assert!(input_dbg.contains(&secret_payload.len().to_string()));
     assert!(
         !input_dbg.contains("SENSITIVE_RAW_PAYLOAD_"),
@@ -349,8 +365,10 @@ fn debug_formatting_is_bounded_and_implemented_for_core_types() {
     let bundle = PlainTextNormalizer
         .normalize(&input)
         .expect("plain text should normalize");
+    assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(bundle.provenance, "https://example.org/large.txt");
     let raw_dbg = format!("{:?}", bundle.raw);
-    assert!(raw_dbg.contains("file:///large.txt"));
+    assert!(raw_dbg.contains("https://example.org/large.txt"));
     assert!(raw_dbg.contains(&secret_payload.len().to_string()));
     assert!(
         !raw_dbg.contains("SENSITIVE_RAW_PAYLOAD_"),

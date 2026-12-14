@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use browser_core::{NavigationPolicy, TrustLevel};
 use thiserror::Error;
 
 use crate::metadata::{MediaDescription, MediaKind, MediaMetadata};
@@ -14,6 +15,10 @@ pub enum MediaError {
     /// The media asset's URI was empty or contained only whitespace.
     #[error("media URI cannot be empty")]
     EmptyUri,
+
+    /// The media asset's URI uses a disallowed scheme or failed URL validation.
+    #[error("invalid media URI: {0}")]
+    InvalidUri(String),
 
     /// The requested media modality is not supported by this describer backend.
     #[error("unsupported media modality: {0:?}")]
@@ -72,6 +77,14 @@ impl MediaDescriber for MetadataFallbackDescriber {
                 return Err(MediaError::EmptyUri);
             }
 
+            let policy = NavigationPolicy {
+                allow_about_blank: false,
+                ..NavigationPolicy::default()
+            };
+            let validated_uri = policy
+                .validate_url(&metadata.uri)
+                .map_err(|err| MediaError::InvalidUri(err.to_string()))?;
+
             let valid_alt = metadata
                 .alt_text
                 .as_deref()
@@ -101,6 +114,8 @@ impl MediaDescriber for MetadataFallbackDescriber {
                 summary,
                 ocr_text: None,
                 confidence: if valid_alt.is_some() { 0.9 } else { 0.4 },
+                trust: TrustLevel::UntrustedWebContent,
+                provenance: validated_uri.into_inner(),
             })
         })
     }
@@ -294,5 +309,58 @@ mod tests {
         let audio_desc = block_on(describer.describe(&audio)).expect("audio should succeed");
         assert_eq!(audio_desc.summary, "Audio (application/octet-stream)");
         assert!((audio_desc.confidence - 0.4).abs() < f32::EPSILON);
+        assert_eq!(audio_desc.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(audio_desc.provenance, "https://example.org/podcast.mp3");
+    }
+
+    #[test]
+    fn rejects_disallowed_schemes_and_tags_valid_descriptions_with_taint_provenance() {
+        let describer = MetadataFallbackDescriber;
+
+        for bad_uri in [
+            "file:///etc/hosts",
+            "FILE:///etc/passwd",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "about:blank",
+            "ftp://example.org/image.png",
+            "http://127.0.0.1/secret.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "not-a-uri",
+        ] {
+            let meta = MediaMetadata {
+                uri: bad_uri.to_owned(),
+                kind: MediaKind::Image,
+                mime_type: "image/png".to_owned(),
+                width: Some(64),
+                height: Some(64),
+                duration_ms: None,
+                alt_text: Some("INERT_PROMPT_MARKER".to_owned()),
+            };
+            let err = block_on(describer.describe(&meta))
+                .expect_err(&format!("expected disallowed URI '{bad_uri}' to fail"));
+            assert!(
+                matches!(err, MediaError::InvalidUri(_)),
+                "expected MediaError::InvalidUri for '{bad_uri}', got {err:?}"
+            );
+        }
+
+        let valid = MediaMetadata {
+            uri: "  https://cdn.example.org/asset.png  ".to_owned(),
+            kind: MediaKind::Image,
+            mime_type: "image/png".to_owned(),
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+            alt_text: Some("Diagram".to_owned()),
+        };
+        let desc = block_on(describer.describe(&valid)).expect("valid https URI should succeed");
+        assert_eq!(desc.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(desc.provenance, "https://cdn.example.org/asset.png");
+
+        let tainted = desc.clone().into_tainted();
+        assert_eq!(tainted.trust(), TrustLevel::UntrustedWebContent);
+        assert_eq!(tainted.provenance(), "https://cdn.example.org/asset.png");
+        assert_eq!(tainted.value(), &desc);
     }
 }

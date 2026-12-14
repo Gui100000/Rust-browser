@@ -99,13 +99,17 @@ for crate_name in sorted(documented_deps):
 # ---------------------------------------------------------------------------
 # 2. Verify browser-app CLI flags in README.md match crates/browser-app/src/main.rs
 # ---------------------------------------------------------------------------
-# Extract string literal flags like "--headless" parsed in main.rs
-parsed_flags = set(re.findall(r'"(--[a-z0-9][a-z0-9-]*)"', main_rs))
+# Extract string literal flags like "--headless" parsed in production main.rs (excluding #[cfg(test)])
+main_rs_prod = main_rs.split("#[cfg(test)]", 1)[0]
+parsed_flags = set(re.findall(r'"(--[a-z0-9][a-z0-9-]*)"', main_rs_prod))
 
-# Extract flags passed to `cargo run -p browser-app -- ...` in README.md
+# Extract flags passed to `cargo run -p browser-app [--features ...] -- ...` in README.md
 documented_flags = set()
 for line in readme.splitlines():
-    cmd_match = re.search(r"cargo\s+run\s+-p\s+browser-app\s+--\s+(.+)", line)
+    cmd_match = re.search(
+        r"cargo\s+run\s+-p\s+browser-app(?:\s+--features\s+\S+)?\s+--\s+(.+)",
+        line,
+    )
     if cmd_match:
         tail = cmd_match.group(1)
         for flag in re.findall(r"(--[a-z0-9][a-z0-9-]*)", tail):

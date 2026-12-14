@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #126 (`9d89df89`); concrete desktop CLI `main.rs` event-loop runner, live `rmcp`/CDP/HTTPS network transports, desktop profile scrapers, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #137 (`90443002`); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, live `rmcp`/CDP/HTTPS network transports, desktop profile scrapers, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -35,9 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added Pure-Rust `WasiSandbox` and desktop-gated `TerminalBackend` / `DesktopOsTerminalRunner` with HITL approval boundaries wired across `browser-core`, `browser-app`, and `agent-mcp`.
   - Added segmented browser action logs, analyzer, and JSON/NDJSON export/import in `browser-core`.
   - Added granular pre-authorization policies, risk/trust scoring, and agent OAuth/cookie vault storage in `browser-core`.
-  - Added built-in Modern Web Guidance `SKILL.md` profiles in `browser-core`.
+  - Added built-in Modern Web Guidance `SKILL.md` profiles in `browser-core` and refreshed all 3 profiles (`modern-web-guidance-human`, `modern-web-guidance-agent`, `modern-web-guidance-llm`) to reflect the full browser toolset through PR #135 (PR #137).
   - Wired `BrowserApp` end-to-end across pre-auth/OAuth vault, AI inspector/rollback, segmented action logs, site describer, web page translation, format converter, granular capture, core browsing controls/drawers, built-in Modern Web Guidance skills, and non-panicking startup (PR #106, #113).
-  - Consolidated `BrowserApp` engine and subsystems into `SharedStateOrchestrator<PureRustWebEngine>` (PR #119) and embedded/wired `HostBridgeState` in `BrowserApp` for main-thread ADR 0004 host integration (PR #123).
+  - Consolidated `BrowserApp` engine and subsystems into `SharedStateOrchestrator<PureRustWebEngine>` (PR #119), embedded/wired `HostBridgeState` in `BrowserApp` for main-thread ADR 0004 host integration (PR #123), and wired the opt-in `gui-wgpu` feature and persistent `WgpuEguiUiHost` desktop event loop (`egui 0.38` + `wgpu 30` + `winit 0.30` + `AccessKit 0.25`, `--dry-run` flag, display-server guard) in `browser-app/src/main.rs` (PR #135).
 - **UI, Accessibility, Mobile FFI & Migration Foundations (`browser-ui`, `browser-app-ffi`, `browser-migrator`):**
   - Added responsive Desktop/Tablet/Phone layout breakpoints (`DeviceFormFactor`), unified input routing, opt-in AccessKit `0.25.2` chrome+viewport bridge (`AccessKitBridge`), WCAG 2.2 preferences (`prefers_reduced_motion`, `font_scale`, BCP 47 `lang`), HiDPI `scale_factor` propagation, and main-thread `UiHost` boundary (ADR 0004).
   - Added human browser UX/UI controls (`browsing.rs`), granular pre-auth prompts (`safety_prompt.rs`), live AI inspector/rollback (`ai_inspector.rs`), segmented action log viewer (`action_log_ui.rs`), and Landscape/Portrait responsive ergonomics in `browser-ui` (PR #99).
@@ -56,15 +56,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Migrated the workspace to **Rust 2024** edition, pinned toolchain `1.100.1` (`rust-toolchain.toml`), enforced workspace safety lints, and added CI `rustfmt` verification.
 - Updated `.github/ISSUE_TEMPLATE/*.yml`, `.github/labeler.yml`, and `docs/github-automation.md` for full 9-crate workspace parity (including `browser-app-ffi`).
 - Refactored 4 oversized monolithic modules (`web-engine/src/backend.rs`, `web-engine/src/semantic.rs`, `file-normalizer/src/video.rs`, `browser-ui/src/accessibility.rs`) into 22 focused private submodules (`<1,000` lines each) preserving public APIs (PR #111).
-- Modularized `browser-migrator` (`desktop/`, `sqlite_reader/`, `portable/` submodules; PR #122), `file-normalizer::converter` (`converter/` submodules with production zero-panic audit; PR #124), and 5 monolithic `browser-core` modules (`action_log/`, `authorization/`, `browsing/`, `rights/`, `sandbox/` submodules; PR #126) while preserving public APIs.
+- Modularized `browser-migrator` (`desktop/`, `sqlite_reader/`, `portable/` submodules; PR #122), `file-normalizer::converter` (`converter/` submodules with production zero-panic audit; PR #124), 5 monolithic `browser-core` modules (`action_log/`, `authorization/`, `browsing/`, `rights/`, `sandbox/` submodules; PR #126), `browser-app` (`lib.rs` split into focused private submodules; PR #127), `agent-mcp` (`async_orchestrator/`, `governance_core/`, `multi_agent_bridge/`, `orchestrator/`, `protocol/`; PR #128), `browser-ui` (`host/`, `layout/`, `shell/`; PR #130), `web-engine` (`capture/`, `dom/`, `recorder/`, `translation/`, `wasm/`; PR #131), and `media-describer` (`site_description/`; PR #134) — achieving `<1,000` production lines per module and zero production `.unwrap()`/`.expect()`/`panic!()` across 8 of 9 crates while preserving public APIs.
 
 ### Fixed
 
 - Accurately classified dismissed overlay target in `browser_app_dismiss_overlay` in `browser-app-ffi` (PR #115).
+- Resolved `Cargo Deny` CI license and cross-target `cc` ban for opt-in `gui-wgpu`: removed `egui`'s `default_fonts` feature (eliminating non-allowlisted font licenses), scoped the unreachable `android-activity` `cc` wrapper in `deny.toml`, and refreshed `THIRD_PARTY_LICENSES.md` to 535 crates (PR #132).
+- Fixed broken relative links in `docs/adr/0004-gui-gpu-stack-alignment.md` following PR #130 `browser-ui` modularization (`shell/mod.rs`, `host/mod.rs`) and excluded `#[cfg(test)]` literals from CLI flag extraction in `scripts/check_docs_sync.sh`.
 
 ### Security
 
 - Implemented fail-closed `DefaultTaintFirewall` with immutable `TaintedValue<T>`, non-pausable `AuditSink` / desktop-gated JSONL `FileAuditSink`, `ActorIdentity`, `AgentDisclosure`, scoped `clear_browsing_data` / `rotate_session`, RFC 9309 `robots.txt` & W3C TDM `RightsPolicyEvaluator`, BYOK `ApiKeyVault` / `TaintGuardedVault`, and Pure-Rust TLS provider policy (`TlsProviderProfile`, ADR 0005).
 - Hardened `sanitize_download_filename` in `browser-core` against Unicode bidirectional (bidi) override, zero-width spoofing, and dotfile/traversal attacks (PR #110), and added query secret redaction to `BrowsingHistoryStore` (PR #102).
-- Removed all production `.expect()` panics in `agent-mcp` (PR #112), audited and removed production panic sites in `file-normalizer` (PR #124), and hardened `BrowserApp` startup to be non-panicking on invalid/unusual initial configuration (PR #113).
+- Removed all production `.expect()` panics in `agent-mcp` (PR #112), audited and removed production panic sites in `file-normalizer` (PR #124), hardened `BrowserApp` startup to be non-panicking on invalid/unusual initial configuration (PR #113), and verified zero production `.unwrap()`/`.expect()`/`panic!()` across 8 of 9 workspace crates (`browser-core`, `web-engine`, `file-normalizer`, `agent-mcp`, `browser-migrator`, `media-describer`, `browser-ui`, `browser-app`) through PR #134.
 - Enforced automated `cargo-deny`, `cargo-audit`, compliance doc sync (`scripts/check_docs_sync.sh`), and `THIRD_PARTY_LICENSES.md` freshness checks in CI.

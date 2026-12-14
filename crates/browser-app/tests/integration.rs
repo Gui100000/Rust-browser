@@ -953,20 +953,34 @@ fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
         }
     }
 
-    // 1. Cross-device WASI execution succeeds on Desktop, Android, and iOS.
+    // 1. Cross-device WASI execution runs on Desktop, Android, and iOS when `wasmi` is enabled
+    //    and fails closed via UnavailableWasiSandbox otherwise.
+    let add_42_wasm = vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00, 0x0a,
+        0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
+    ];
     for (target, viewport) in [
         (AppHostTarget::Desktop, ViewportSize::new(1440, 900, 1.0)),
         (AppHostTarget::Android, ViewportSize::new(840, 1180, 2.0)),
         (AppHostTarget::Ios, ViewportSize::new(390, 844, 3.0)),
     ] {
         let mut app = BrowserApp::new(target, BrowserConfig::default(), viewport);
-        let res = app
-            .run_wasi_tool(WasiExecutionRequest::new(
-                "table-extractor",
-                TrustLevel::ExternalToolOutput,
-            ))
-            .expect("WASI must run across all host targets and form factors");
-        assert_eq!(res.exit_code, 0);
+        let mut req = WasiExecutionRequest::new("table-extractor", TrustLevel::ExternalToolOutput);
+        req.module_bytes = add_42_wasm.clone();
+        let result = app.run_wasi_tool(req);
+        #[cfg(feature = "wasmi")]
+        {
+            let res = result.expect("WASI must run across all host targets with `wasmi`");
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.stdout, "42");
+            assert!(res.fuel_consumed > 0);
+        }
+        #[cfg(not(feature = "wasmi"))]
+        {
+            let err = result.expect_err("WASI must fail closed without `wasmi`");
+            assert!(matches!(err, CoreError::ConfigError(ref msg) if msg.contains("wasmi")));
+        }
         assert_eq!(
             app.tls_provider_profile(),
             TlsProviderProfile::PureRustOfflineDefault

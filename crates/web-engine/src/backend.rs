@@ -430,6 +430,9 @@ impl PureRustWebEngine {
 
     /// Updates the logical viewport dimensions and recomputes layout bounding boxes.
     pub fn set_viewport(&mut self, width: u32, height: u32) {
+        if self.viewport_width == width && self.viewport_height == height {
+            return;
+        }
         self.viewport_width = width;
         self.viewport_height = height;
         let bounds = compute_layout(&self.dom, width, height);
@@ -551,6 +554,9 @@ impl WebEngineBackend for PureRustWebEngine {
     }
 
     fn capture_set_of_mark(&self, viewport_width: u32, viewport_height: u32) -> SetOfMarkOverlay {
+        if viewport_width == self.viewport_width && viewport_height == self.viewport_height {
+            return build_set_of_mark_overlay(&self.graph, viewport_width, viewport_height);
+        }
         let bounds = compute_layout(&self.dom, viewport_width, viewport_height);
         let graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
         build_set_of_mark_overlay(&graph, viewport_width, viewport_height)
@@ -957,5 +963,54 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn capture_set_of_mark_reuses_cached_layout_and_recomputes_on_viewport_mismatch() {
+        let mut engine = PureRustWebEngine::new();
+        let html = r#"<!doctype html>
+        <html>
+          <head><title>Viewport Cache</title></head>
+          <body>
+            <button>Primary Action Button With Very Long Label For Width Clamping</button>
+            <div style="height: 400px;">Spacer</div>
+            <a href="/footer">Footer Link</a>
+          </body>
+        </html>"#;
+
+        engine.load_html("https://example.org/viewport", html);
+
+        // Cache hit: matching viewport (1280x720) reuses cached `self.graph` directly.
+        let cached_som = engine.capture_set_of_mark(1280, 720);
+        assert_eq!(cached_som.viewport_width, 1280);
+        assert_eq!(cached_som.viewport_height, 720);
+        assert_eq!(cached_som.items.len(), 2);
+        let expected_from_graph = build_set_of_mark_overlay(&engine.graph, 1280, 720);
+        assert_eq!(cached_som, expected_from_graph);
+        let wide_button_width = cached_som.items[0].bounds.width;
+        assert!(wide_button_width > 200.0);
+
+        // Cache miss: requesting a smaller viewport recomputes layout for 200x150
+        // without mutating the engine's cached viewport or graph.
+        let resized_som = engine.capture_set_of_mark(200, 150);
+        assert_eq!(resized_som.viewport_width, 200);
+        assert_eq!(resized_som.viewport_height, 150);
+        assert_eq!(resized_som.items.len(), 1);
+        assert!(resized_som.items[0].bounds.width <= 200.0);
+        assert!(resized_som.items[0].bounds.width < wide_button_width);
+
+        // Cached viewport remains unchanged after an ad-hoc resized capture.
+        assert_eq!(engine.viewport_width, 1280);
+        assert_eq!(engine.viewport_height, 720);
+        assert_eq!(engine.capture_set_of_mark(1280, 720), cached_som);
+
+        // Updating viewport via `set_viewport` refreshes the cache for 200x150.
+        engine.set_viewport(200, 150);
+        let after_resize_som = engine.capture_set_of_mark(200, 150);
+        assert_eq!(after_resize_som, resized_som);
+        assert_eq!(
+            after_resize_som,
+            build_set_of_mark_overlay(&engine.graph, 200, 150)
+        );
     }
 }

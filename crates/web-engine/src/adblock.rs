@@ -65,7 +65,7 @@ impl ContentBlocker for NoopContentBlocker {
 /// Pure-Rust EasyList/EasyPrivacy blocker backed by `adblock` (`MPL-2.0`, optional feature).
 #[cfg(feature = "adblock")]
 pub struct AdblockContentBlocker {
-    engine: std::sync::Mutex<adblock::Engine>,
+    engine: adblock::Engine,
 }
 
 #[cfg(feature = "adblock")]
@@ -73,9 +73,8 @@ impl AdblockContentBlocker {
     /// Builds an [`AdblockContentBlocker`] from raw EasyList/ABP filter list text.
     #[must_use]
     pub fn from_filter_list(rules: &str) -> Self {
-        let engine = adblock::Engine::new_with_list_text(rules);
         Self {
-            engine: std::sync::Mutex::new(engine),
+            engine: adblock::Engine::new_with_list_text(rules),
         }
     }
 }
@@ -93,10 +92,7 @@ impl ContentBlocker for AdblockContentBlocker {
         else {
             return BlockDecision::block("fail-closed: invalid request URL");
         };
-        let Ok(engine) = self.engine.lock() else {
-            return BlockDecision::block("fail-closed: content blocker lock poisoned");
-        };
-        let result = engine.check_network_request(&request);
+        let result = self.engine.check_network_request(&request);
         BlockDecision {
             blocked: result.should_block(),
             matched_filter: result.filter.map(|f| format!("{f:?}")),
@@ -107,6 +103,8 @@ impl ContentBlocker for AdblockContentBlocker {
 
 #[cfg(all(test, feature = "adblock"))]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -141,6 +139,46 @@ mod tests {
                 "expected malformed URL '{malformed}' to fail closed as blocked"
             );
             assert!(decision.matched_filter.is_some());
+        }
+    }
+
+    #[test]
+    fn adblock_engine_supports_lock_free_concurrent_checks() {
+        let blocker = Arc::new(AdblockContentBlocker::from_filter_list(
+            "||ads.example.com^\n||tracker.test/pixel.js\n",
+        ));
+
+        let mut handles = Vec::new();
+        for thread_idx in 0..8 {
+            let blocker = Arc::clone(&blocker);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..32 {
+                    let blocked = blocker.check_request(
+                        &format!("https://ads.example.com/ad-{thread_idx}-{iter}.js"),
+                        "https://news.example.org/article",
+                        "script",
+                    );
+                    assert!(blocked.blocked);
+
+                    let allowed = blocker.check_request(
+                        &format!("https://news.example.org/app-{thread_idx}-{iter}.js"),
+                        "https://news.example.org/article",
+                        "script",
+                    );
+                    assert!(!allowed.blocked);
+
+                    let malformed = blocker.check_request(
+                        "://invalid",
+                        "https://news.example.org/article",
+                        "script",
+                    );
+                    assert!(malformed.blocked);
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("adblock worker thread should not panic");
         }
     }
 }

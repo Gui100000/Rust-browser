@@ -26,6 +26,7 @@ use crate::input::{InputEvent, InputOutcome, ShellActionCommand};
 use crate::layout::{ResponsiveLayout, SafeAreaInsets};
 use crate::safety_prompt::SafetyPromptModel;
 use crate::settings::GranularSettingsModel;
+use crate::tab_context_ui::TabContextPanelModel;
 
 /// Minimum logical pixel travel distance required to recognize a directional touch swipe gesture.
 const SWIPE_GESTURE_THRESHOLD_PX: f32 = 48.0;
@@ -185,6 +186,8 @@ pub struct HeadlessUiShell {
     downloads: DownloadsDrawerModel,
     ai_inspector: AiInspectorModel,
     action_log_viewer: ActionLogViewerModel,
+    tab_context_panel: TabContextPanelModel,
+    tab_context_panel_open: bool,
     pending_shell_commands: Vec<ShellActionCommand>,
     handoff_switch: HandoffSwitchState,
     settings: GranularSettingsModel,
@@ -218,6 +221,8 @@ impl fmt::Debug for HeadlessUiShell {
             .field("downloads", &self.downloads)
             .field("ai_inspector", &self.ai_inspector)
             .field("action_log_viewer", &self.action_log_viewer)
+            .field("tab_context_panel", &self.tab_context_panel)
+            .field("tab_context_panel_open", &self.tab_context_panel_open)
             .field("pending_shell_commands", &self.pending_shell_commands)
             .field("handoff_switch", &self.handoff_switch)
             .field("settings", &self.settings)
@@ -253,6 +258,8 @@ impl Clone for HeadlessUiShell {
             downloads: self.downloads.clone(),
             ai_inspector: self.ai_inspector.clone(),
             action_log_viewer: self.action_log_viewer.clone(),
+            tab_context_panel: self.tab_context_panel.clone(),
+            tab_context_panel_open: self.tab_context_panel_open,
             pending_shell_commands: self.pending_shell_commands.clone(),
             handoff_switch: self.handoff_switch.clone(),
             settings: self.settings.clone(),
@@ -321,6 +328,7 @@ impl UiShell for HeadlessUiShell {
         self.downloads.lang.clone_from(&lang);
         self.ai_inspector.lang.clone_from(&lang);
         self.action_log_viewer.lang.clone_from(&lang);
+        self.tab_context_panel.lang.clone_from(&lang);
         self.handoff_switch.set_lang(&lang);
         if let Some(prompt) = self.active_safety_prompt.as_mut() {
             prompt.set_lang(&lang);

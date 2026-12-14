@@ -18,6 +18,8 @@ pub mod accessibility;
 pub mod chrome;
 /// Collapsible right-hand drawers (Settings, Bookmarks, History, Downloads, AI Inspector, Action Log).
 pub mod drawers;
+/// Right-hand collapsible Dual/Secondary Per-Tab Context controls drawer.
+pub(crate) mod tab_context;
 /// Zero-copy `wgpu 30` GPU texture registration and CPU RGBA8 upload fallback for the web viewport.
 pub mod viewport;
 

@@ -1,5 +1,5 @@
 use browser_core::action_log::BrowserActionLogEntry;
-use browser_core::{DeviceFormFactor, TabId};
+use browser_core::{CoreError, DeviceFormFactor, SecondaryTabContext, TabId};
 
 use crate::accessibility::{ChromeFocusTarget, FocusVisibleMode, StatusAnnouncement};
 use crate::action_log_ui::{ActionLogCommand, ActionLogViewerModel};
@@ -10,7 +10,8 @@ use crate::browsing::{
 };
 use crate::input::ShellActionCommand;
 use crate::layout::Rect;
-use crate::safety_prompt::PreAuthDecisionCommand;
+use crate::safety_prompt::{PreAuthDecisionCommand, PreAuthDecisionWithMessage};
+use crate::tab_context_ui::{TabContextCommand, TabContextPanelModel};
 
 use super::HeadlessUiShell;
 
@@ -168,6 +169,7 @@ impl HeadlessUiShell {
     /// Opens a browsing drawer or inspector panel, moving keyboard focus to its landmark and
     /// emitting a polite live-region announcement.
     pub fn open_drawer(&mut self, drawer: BrowserDrawerKind) {
+        self.tab_context_panel_open = false;
         self.active_drawer = Some(drawer);
         if !self.layout.show_tab_sidebar {
             self.tab_drawer_open = false;
@@ -332,6 +334,148 @@ impl HeadlessUiShell {
         self.pending_shell_commands
             .push(ShellActionCommand::PreAuthDecision(decision));
         Some(decision)
+    }
+
+    /// Validates and sets the editable **Human -> Agent** message draft on the active
+    /// [`crate::SafetyPromptModel`], returning the remaining character budget out of
+    /// [`browser_core::MAX_AUTH_MESSAGE_CHARS`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if no safety prompt is open or if `message` exceeds
+    /// [`browser_core::MAX_AUTH_MESSAGE_CHARS`] characters after sanitization.
+    pub fn set_safety_prompt_human_message(
+        &mut self,
+        message: impl AsRef<str>,
+    ) -> Result<usize, CoreError> {
+        let Some(prompt) = self.active_safety_prompt.as_mut() else {
+            return Err(CoreError::ConfigError(
+                "no active safety prompt is open".to_owned(),
+            ));
+        };
+        let remaining = prompt.set_human_message_draft(message)?;
+        self.publish_accessibility_snapshot();
+        Ok(remaining)
+    }
+
+    /// Resolves an active pre-authorization safety prompt with `decision` and an optional
+    /// **Human -> Agent** message (validated/sanitized via
+    /// [`browser_core::sanitize_optional_auth_message`] up to 1,000 chars).
+    ///
+    /// When `human_message` is `None`, falls back to the active prompt's `human_message_draft`
+    /// if non-empty. Fails closed without dismissing the prompt if the message exceeds 1,000 chars.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if the message exceeds
+    /// [`browser_core::MAX_AUTH_MESSAGE_CHARS`] characters after sanitization.
+    pub fn resolve_pre_auth_prompt_with_message(
+        &mut self,
+        decision: PreAuthDecisionCommand,
+        human_message: Option<&str>,
+    ) -> Result<Option<PreAuthDecisionWithMessage>, CoreError> {
+        let Some(prompt) = self.active_safety_prompt.as_ref() else {
+            return Ok(None);
+        };
+        let payload = match human_message {
+            Some(msg) => PreAuthDecisionWithMessage::new(decision, Some(msg))?,
+            None => prompt.build_pre_auth_decision_with_message(decision)?,
+        };
+        self.dismiss_safety_prompt();
+        self.pending_shell_commands
+            .push(ShellActionCommand::PreAuthDecisionWithMessage(
+                payload.clone(),
+            ));
+        Ok(Some(payload))
+    }
+
+    /// Returns the per-tab Dual/Secondary Context control panel model.
+    #[must_use]
+    pub const fn tab_context_panel(&self) -> &TabContextPanelModel {
+        &self.tab_context_panel
+    }
+
+    /// Returns mutable access to the per-tab Dual/Secondary Context control panel model.
+    pub fn tab_context_panel_mut(&mut self) -> &mut TabContextPanelModel {
+        &mut self.tab_context_panel
+    }
+
+    /// Synchronizes a [`SecondaryTabContext`] snapshot into [`Self::tab_context_panel`] and
+    /// publishes an updated accessibility snapshot.
+    pub fn sync_tab_context(&mut self, context: SecondaryTabContext) {
+        self.tab_context_panel.sync_context(context);
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Queues a [`TabContextCommand`] onto the additive shell command queue.
+    pub fn push_tab_context_command(&mut self, command: TabContextCommand) {
+        self.pending_shell_commands
+            .push(ShellActionCommand::TabContext(command));
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Returns whether the Dual/Secondary Tab Context control panel is currently open.
+    #[must_use]
+    pub const fn is_tab_context_panel_open(&self) -> bool {
+        self.tab_context_panel_open
+    }
+
+    /// Opens the Dual/Secondary Tab Context control panel, closing any conflicting utility drawer,
+    /// moving focus to [`ChromeFocusTarget::TabContextPanel`], and announcing the active isolation
+    /// mode and un-bypassable terminal sandbox invariant.
+    pub fn open_tab_context_panel(&mut self) {
+        if self.active_drawer.is_some() {
+            self.active_drawer = None;
+        }
+        if !self.layout.show_tab_sidebar {
+            self.tab_drawer_open = false;
+        }
+        self.tab_context_panel_open = true;
+        self.focus_state
+            .enter_overlay(ChromeFocusTarget::TabContextPanel);
+        self.url_bar.is_focused = false;
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement = StatusAnnouncement::polite(
+            format!(
+                "Opened Dual Tab Context Controls: {} | {}",
+                self.tab_context_panel.active_mode_badge(),
+                self.tab_context_panel.sandbox_invariant_badge()
+            ),
+            self.announcement_sequence,
+        )
+        .with_lang(lang);
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Closes the Dual/Secondary Tab Context control panel and restores keyboard focus.
+    pub fn close_tab_context_panel(&mut self) {
+        if !self.tab_context_panel_open {
+            return;
+        }
+        self.tab_context_panel_open = false;
+        if self.focus_state.overlay_active && self.active_safety_prompt.is_none() {
+            self.focus_state.dismiss_overlay();
+        } else if self.focus_state.active_target == ChromeFocusTarget::TabContextPanel {
+            self.focus_state
+                .move_to(self.layout.focus_landmarks()[0], FocusVisibleMode::Keyboard);
+        }
+        self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement = StatusAnnouncement::polite(
+            "Closed Dual Tab Context Controls",
+            self.announcement_sequence,
+        )
+        .with_lang(lang);
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Toggles the Dual/Secondary Tab Context control panel open or closed.
+    pub fn toggle_tab_context_panel(&mut self) {
+        if self.tab_context_panel_open {
+            self.close_tab_context_panel();
+        } else {
+            self.open_tab_context_panel();
+        }
     }
 
     /// Returns all pending additive [`ShellActionCommand`] entries without draining them.

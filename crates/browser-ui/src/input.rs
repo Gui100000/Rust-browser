@@ -9,7 +9,10 @@ use crate::accessibility::ChromeFocusTarget;
 use crate::action_log_ui::ActionLogCommand;
 use crate::ai_inspector::AiInspectorCommand;
 use crate::browsing::BrowserControlCommand;
-use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
+use crate::safety_prompt::{
+    PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptActionKind,
+};
+use crate::tab_context_ui::TabContextCommand;
 
 /// Mouse or stylus button identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +145,12 @@ pub enum InputEvent {
     ActivateFocused,
     /// Dismisses an active modal overlay safely (`Escape`, WCAG 2.2 SC 2.1.2).
     DismissOverlay,
+    /// Updates the editable **Human -> Agent** message draft on an active safety prompt
+    /// (validated up to [`browser_core::MAX_AUTH_MESSAGE_CHARS`] chars).
+    SetSafetyPromptHumanMessage {
+        /// Raw text typed or pasted by the human operator.
+        message: String,
+    },
 }
 
 /// Logical shortcut action that can be remapped or disabled (WCAG 2.2 SC 2.1.4).
@@ -178,6 +187,8 @@ pub enum ShortcutAction {
     ToggleAiInspector,
     /// Toggles the segmented Action Log viewer panel.
     ToggleActionLog,
+    /// Toggles the per-tab Dual/Secondary Context control panel.
+    ToggleTabContextPanel,
 }
 
 impl ShortcutAction {
@@ -200,6 +211,7 @@ impl ShortcutAction {
             Self::ToggleDownloadsDrawer => "toggle_downloads_drawer",
             Self::ToggleAiInspector => "toggle_ai_inspector",
             Self::ToggleActionLog => "toggle_action_log",
+            Self::ToggleTabContextPanel => "toggle_tab_context_panel",
         }
     }
 
@@ -222,6 +234,7 @@ impl ShortcutAction {
             "toggle_downloads_drawer" => Some(Self::ToggleDownloadsDrawer),
             "toggle_ai_inspector" => Some(Self::ToggleAiInspector),
             "toggle_action_log" => Some(Self::ToggleActionLog),
+            "toggle_tab_context_panel" => Some(Self::ToggleTabContextPanel),
             _ => None,
         }
     }
@@ -377,6 +390,10 @@ impl Default for ShortcutMap {
             ShortcutAction::ToggleActionLog,
             ShortcutBinding::new("L", true, false, true, false),
         );
+        bindings.insert(
+            ShortcutAction::ToggleTabContextPanel,
+            ShortcutBinding::new("C", true, false, true, false),
+        );
         Self { bindings }
     }
 }
@@ -478,6 +495,11 @@ pub enum ShellActionCommand {
     BrowserControl(BrowserControlCommand),
     /// Granular human pre-authorization decision.
     PreAuthDecision(PreAuthDecisionCommand),
+    /// Granular human pre-authorization decision paired with an optional sanitized
+    /// **Human -> Agent** message (up to 1,000 chars).
+    PreAuthDecisionWithMessage(PreAuthDecisionWithMessage),
+    /// Per-tab Dual/Secondary Browser Context command (settings, selective copy, or mode toggle).
+    TabContext(TabContextCommand),
     /// Live AI Inspector or step-by-step rollback command.
     AiInspector(AiInspectorCommand),
     /// Segmented Action Log deletion, export, or import command.
@@ -497,6 +519,15 @@ pub enum InputOutcome {
     },
     /// Event triggered a high-level [`UiCommand`] for the host application to execute.
     Command(UiCommand),
+    /// Event updated the optional **Human -> Agent** message draft on an active safety prompt.
+    SafetyPromptMessageUpdated {
+        /// Sanitized character count of the current draft.
+        char_count: usize,
+        /// Remaining character budget out of [`browser_core::MAX_AUTH_MESSAGE_CHARS`].
+        remaining_chars: usize,
+        /// Whether the draft is within the 1,000-character limit and valid for submission.
+        valid: bool,
+    },
 }
 
 #[cfg(test)]

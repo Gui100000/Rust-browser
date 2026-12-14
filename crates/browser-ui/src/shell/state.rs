@@ -14,6 +14,7 @@ use crate::handoff_ui::HandoffSwitchState;
 use crate::layout::{ResponsiveLayout, SafeAreaInsets};
 use crate::safety_prompt::SafetyPromptModel;
 use crate::settings::GranularSettingsModel;
+use crate::tab_context_ui::TabContextPanelModel;
 
 use super::{CompatibilityNotice, HeadlessUiShell};
 
@@ -65,6 +66,8 @@ impl HeadlessUiShell {
         ai_inspector.lang.clone_from(&lang);
         let mut action_log_viewer = ActionLogViewerModel::default();
         action_log_viewer.lang.clone_from(&lang);
+        let mut tab_context_panel = TabContextPanelModel::default();
+        tab_context_panel.lang.clone_from(&lang);
 
         Self {
             viewport,
@@ -80,6 +83,8 @@ impl HeadlessUiShell {
             downloads,
             ai_inspector,
             action_log_viewer,
+            tab_context_panel,
+            tab_context_panel_open: false,
             pending_shell_commands: Vec::new(),
             handoff_switch,
             settings,
@@ -191,6 +196,10 @@ impl HeadlessUiShell {
             viewport_subtree: self.viewport_subtree.clone(),
             navigation_state: self.navigation_state,
             active_drawer: self.active_drawer,
+            tab_context: Some(
+                self.tab_context_panel
+                    .accessibility_summary(self.tab_context_panel_open),
+            ),
         }
     }
 
@@ -287,6 +296,8 @@ impl HeadlessUiShell {
         self.url_bar.lang = lang;
         self.url_bar.sync_from_active_tab(active_tab);
         self.navigation_state.is_loading = self.url_bar.is_loading;
+        self.tab_context_panel
+            .set_active_tab(active_tab.map(|tab| tab.id));
 
         if let ChromeFocusTarget::TabItem(focused_id) = self.focus_state.active_target {
             if let Some(node) = self.tab_tree.node(focused_id) {
@@ -335,6 +346,11 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn active_safety_prompt(&self) -> Option<&SafetyPromptModel> {
         self.active_safety_prompt.as_ref()
+    }
+
+    /// Returns mutable access to the active blocking [`SafetyPromptModel`], if one is open.
+    pub fn active_safety_prompt_mut(&mut self) -> Option<&mut SafetyPromptModel> {
+        self.active_safety_prompt.as_mut()
     }
 
     /// Returns the active non-blocking [`CompatibilityNotice`] entries for the current page.

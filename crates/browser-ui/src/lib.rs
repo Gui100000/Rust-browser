@@ -81,6 +81,8 @@ pub mod safety_prompt;
 pub mod settings;
 /// Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
 pub mod shell;
+/// Per-tab Dual/Secondary Browser Context controls, selective copy UI, and sandbox invariant badges.
+pub mod tab_context_ui;
 /// Main-thread `wgpu 30` + `egui 0.38` + `winit 0.30` + `AccessKit 0.25` desktop [`UiHost`].
 #[cfg(feature = "gui-wgpu")]
 pub mod wgpu_host;
@@ -118,11 +120,17 @@ pub use layout::{
     ViewportOrientation,
 };
 pub use safety_prompt::{
-    PreAuthDecisionCommand, PreAuthRiskDetails, SafetyPromptAction, SafetyPromptActionKind,
-    SafetyPromptLayout, SafetyPromptModel, SafetyPromptSource,
+    PreAuthDecisionCommand, PreAuthDecisionWithMessage, PreAuthRiskDetails, SafetyPromptAction,
+    SafetyPromptActionKind, SafetyPromptLayout, SafetyPromptModel, SafetyPromptSource,
 };
 pub use settings::{AgentAutonomyLevel, GranularSettingsModel};
 pub use shell::{CompatibilityNotice, HeadlessUiShell, UiShell};
+pub use tab_context_ui::{
+    DUAL_ISOLATED_BADGE_LABEL, HITL_TERMINAL_GATE_INVARIANT_LABEL,
+    SANDBOX_AND_HITL_INVARIANT_BADGE, TERMINAL_SANDBOX_INVARIANT_LABEL,
+    TabContextAccessibilitySummary, TabContextCommand, TabContextPanelLayout, TabContextPanelModel,
+    UNIFIED_SHARED_BADGE_LABEL,
+};
 #[cfg(feature = "gui-wgpu")]
 pub use wgpu_host::{
     AccessKitForwardingSink, ChromeDrawerInputState, ChromeRenderAction, ChromeRenderResult,

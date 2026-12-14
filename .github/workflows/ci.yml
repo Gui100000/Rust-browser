@@ -231,10 +231,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Run cargo-deny
+      - name: Run cargo-deny (Desktop targets, --all-features)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans sources
+
+      - name: Run cargo-deny (Mobile targets, --no-default-features)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check --config deny-mobile.toml licenses bans sources
 
   cargo-audit:
     name: Cargo Audit (Security Advisories)

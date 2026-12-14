@@ -1,0 +1,79 @@
+# cargo-deny mobile target configuration for Gui100000/Rust-browser (Pure Rust AI Hybrid Browser)
+# Enforces the exact same 100% Pure-Rust bans and permissive licensing policy as deny.toml
+# across all 5 mobile targets using --no-default-features (where desktop-only crates like
+# winit/egui-winit/accesskit_winit are excluded).
+# Verify locally with: cargo deny check --config deny-mobile.toml licenses bans sources
+
+[graph]
+all-features = false
+no-default-features = true
+targets = [
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "x86_64-apple-ios",
+]
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = []
+
+[licenses]
+# Strictly allow permissive licenses. Any license not listed here (including
+# GPL, AGPL, LGPL, and other copyleft licenses) is automatically rejected.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unlicense",
+]
+confidence-threshold = 0.8
+
+# Isolated MPL-2.0 exceptions strictly scoped to future adblock/audio components.
+# Do NOT add MPL-2.0 to the global `allow` list.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "adblock" },
+    { allow = ["MPL-2.0"], crate = "symphonia" },
+    { allow = ["MPL-2.0"], crate = "symphonia-core" },
+    { allow = ["MPL-2.0"], crate = "symphonia-metadata" },
+    { allow = ["MPL-2.0"], crate = "symphonia-utils-xiph" },
+]
+
+[bans]
+# Encourage clean dependency trees and pure-Rust `default-features = false` hygiene.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+# Deny known C/C++ build toolchains, FFI traps, and non-Pure-Rust system-library bindings.
+deny = [
+    { crate = "openssl-sys", reason = "Use Pure-Rust rustls with default-features = false instead of OpenSSL C FFI." },
+    { crate = "native-tls", reason = "Use Pure-Rust rustls instead of platform native-tls/OpenSSL bindings." },
+    { crate = "zstd-sys", reason = "Avoid C zstd FFI bindings; use Pure-Rust compression crates." },
+    { crate = "deno_core", reason = "Pulls in C++ V8 runtime; use Pure-Rust boa_engine instead." },
+    { crate = "v8", reason = "C++ V8 runtime violates 100% Pure-Rust requirement; use boa_engine." },
+    { crate = "tesseract-sys", reason = "C++ Tesseract FFI violates Pure-Rust requirement; use ocrs." },
+    { crate = "cc", reason = "C/C++ build-script compiler toolchain violates 100% Pure-Rust requirement; use Pure-Rust crates with default-features = false." },
+    { crate = "cmake", reason = "CMake C/C++ build-system toolchain violates 100% Pure-Rust requirement; use Pure-Rust crates natively compilable with Cargo." },
+    { crate = "bindgen", reason = "C/C++ header FFI binding generator violates 100% Pure-Rust requirement; avoid native C/C++ libraries." },
+    { crate = "aws-lc-sys", reason = "C/assembly AWS-LC crypto FFI violates 100% Pure-Rust requirement; use Pure-Rust crypto backends with rustls." },
+    { crate = "ring", reason = "C/assembly crypto implementation violates 100% Pure-Rust requirement; use Pure-Rust RustCrypto crates instead." },
+    { crate = "libsqlite3-sys", reason = "C SQLite system-library FFI violates 100% Pure-Rust requirement; use Pure-Rust storage or parsing crates instead." },
+    { crate = "yeslogic-fontconfig-sys", reason = "C Fontconfig system-library FFI violates 100% Pure-Rust requirement; use Pure-Rust font discovery crates instead." },
+    { crate = "wasmtime", reason = "Conflicts with iOS W^X no-JIT sandboxing, pulls dep:cc C build toolchain by default, and uses Apache-2.0 WITH LLVM-exception; standardize on Pure-Rust MIT/Apache-2.0 wasmi interpreter instead." },
+    { crate = "wasmtime-wasi", reason = "Pulls wasmtime JIT/dep:cc and uses Apache-2.0 WITH LLVM-exception; standardize on Pure-Rust MIT/Apache-2.0 wasmi interpreter and emit structured CompatibilityDiagnostic for WASI Preview 2." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

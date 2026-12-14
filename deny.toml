@@ -1,6 +1,10 @@
 # cargo-deny configuration for Gui100000/Rust-browser (Pure Rust AI Hybrid Browser)
-# Enforces 100% Pure-Rust dependency hygiene and permissive licensing.
-# Verify locally with: cargo deny check licenses bans
+# Enforces 100% Pure-Rust dependency hygiene and permissive licensing across desktop targets.
+# Mobile targets (--no-default-features) are audited separately via deny-mobile.toml to avoid
+# krates cross-target union false positives (desktop-only winit -> android-activity -> cc).
+# Verify locally with:
+#   cargo deny check licenses bans sources
+#   cargo deny check --config deny-mobile.toml licenses bans sources
 
 [graph]
 all-features = true
@@ -12,11 +16,6 @@ targets = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
-    "aarch64-linux-android",
-    "armv7-linux-androideabi",
-    "aarch64-apple-ios",
-    "aarch64-apple-ios-sim",
-    "x86_64-apple-ios",
 ]
 
 [advisories]

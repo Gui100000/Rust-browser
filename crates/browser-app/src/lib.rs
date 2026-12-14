@@ -45,6 +45,8 @@
 
 #[cfg(feature = "desktop-profiles")]
 mod audit_file;
+#[cfg(feature = "desktop-profiles")]
+mod terminal_runner;
 pub mod tls_policy;
 
 use std::collections::{BTreeMap, HashSet};
@@ -82,6 +84,8 @@ use file_normalizer::{
 };
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop-profiles")]
+pub use terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
 pub use tls_policy::TlsProviderProfile;
 use web_engine::{
     AriaLive, AriaRole, LayoutViewport, MockWebEngine, PureRustWebEngine, SemanticGraph,
@@ -300,6 +304,34 @@ impl BrowserApp {
     pub fn with_terminal_backend(mut self, terminal_backend: Box<dyn TerminalBackend>) -> Self {
         self.terminal_backend = terminal_backend;
         self
+    }
+
+    /// Attaches a concrete [`DesktopOsTerminalRunner`] configured with `runner_config` as the
+    /// active [`TerminalBackend`] for a [`AppHostTarget::Desktop`] application.
+    ///
+    /// Existing headless/mock tests continue to use the zero-I/O desktop backend unless callers
+    /// explicitly opt into real OS process execution via this helper. Non-desktop host targets
+    /// ([`AppHostTarget::Android`] and [`AppHostTarget::Ios`]) fail closed with
+    /// [`CoreError::TaintBlocked`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::TaintBlocked`] if `self.host_target` is not
+    /// [`AppHostTarget::Desktop`], or [`CoreError::ConfigError`] if `runner_config` fails
+    /// validation.
+    #[cfg(feature = "desktop-profiles")]
+    pub fn with_desktop_os_terminal_runner(
+        mut self,
+        runner_config: DesktopTerminalRunnerConfig,
+    ) -> Result<Self, CoreError> {
+        if self.host_target != AppHostTarget::Desktop {
+            return Err(CoreError::TaintBlocked(
+                "DesktopOsTerminalRunner is only available on AppHostTarget::Desktop; use WasiSandbox instead"
+                    .to_owned(),
+            ));
+        }
+        let runner = DesktopOsTerminalRunner::new(runner_config)?;
+        self.terminal_backend = Box::new(runner);
+        Ok(self)
     }
 
     /// Overrides the reported [`TlsProviderProfile`] for policy inspection and testing
@@ -3526,5 +3558,69 @@ mod tests {
         assert!(diag.contains("ring"));
         assert!(diag.contains("openssl-sys"));
         assert!(diag.contains("native-tls"));
+    }
+
+    #[cfg(feature = "desktop-profiles")]
+    #[test]
+    fn browser_app_desktop_os_terminal_runner_enforces_hitl_and_host_target() {
+        let work_dir = std::env::temp_dir();
+
+        // Android and iOS targets must fail closed when attaching DesktopOsTerminalRunner.
+        for (target, viewport) in [
+            (AppHostTarget::Android, ViewportSize::new(840, 1180, 2.0)),
+            (AppHostTarget::Ios, ViewportSize::new(390, 844, 3.0)),
+        ] {
+            let app = BrowserApp::new(target, BrowserConfig::default(), viewport);
+            let err = app
+                .with_desktop_os_terminal_runner(DesktopTerminalRunnerConfig::with_working_dir(
+                    &work_dir,
+                ))
+                .err()
+                .expect("mobile host target must reject DesktopOsTerminalRunner");
+            assert!(
+                matches!(err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let mut runner_cfg = DesktopTerminalRunnerConfig::with_working_dir(&work_dir);
+            runner_cfg.allowed_programs = Some(vec!["/bin/echo".to_owned()]);
+            let mut app = BrowserApp::new(
+                AppHostTarget::Desktop,
+                BrowserConfig {
+                    execution_mode: ExecutionMode::Headless,
+                    ..BrowserConfig::default()
+                },
+                ViewportSize::new(1440, 900, 1.0),
+            )
+            .with_desktop_os_terminal_runner(runner_cfg)
+            .expect("desktop target should attach DesktopOsTerminalRunner");
+
+            let tab_id = app.tabs().active_tab().expect("initial tab").id;
+            let req = TerminalCommandRequest::new(
+                "/bin/echo",
+                vec!["desktop-runner-ok".to_owned()],
+                TrustLevel::ExternalToolOutput,
+            );
+
+            // Missing HITL approval enters WaitingForHuman without spawning a process.
+            let missing = app
+                .run_terminal_command(req.clone(), None)
+                .expect_err("missing HITL approval must return WaitingForHuman");
+            assert_eq!(missing, CoreError::WaitingForHuman);
+
+            // Explicit human approval mints a token and runs the OS process directly.
+            let token = app
+                .resolve_terminal_approval(HandoffResolution::Approved, tab_id, &req)
+                .expect("human approval should mint token");
+            let result = app
+                .run_terminal_command(req, Some(token))
+                .expect("approved desktop OS command should succeed");
+            assert_eq!(result.exit_code, 0);
+            assert_eq!(result.stdout.trim(), "desktop-runner-ok");
+            assert!(!result.truncated);
+        }
     }
 }

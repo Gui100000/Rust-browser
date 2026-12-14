@@ -13,6 +13,7 @@ pub mod diagnostics;
 pub mod dom;
 pub mod js;
 pub mod layout;
+pub mod net;
 pub mod recorder;
 pub mod render;
 pub mod semantic;
@@ -50,6 +51,16 @@ pub use dom::{
 pub use js::BoaJsRuntime;
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
 pub use layout::{LayoutBoundsMap, LayoutViewport, compute_layout, compute_layout_with_scale};
+pub use net::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_COUNT,
+    DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_READ_TIMEOUT,
+    DEFAULT_USER_AGENT, DEFAULT_WRITE_TIMEOUT, DisabledHttpFetcher, FetchedPageMetadata,
+    HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest, HttpResponse,
+    HttpResponseMetadata, InMemoryHttpFetcher, PureRustHttpFetcher, origin_robots_txt_url,
+    redact_url_for_error,
+};
+#[cfg(feature = "net")]
+pub use net::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
 pub use recorder::{
     CaptureOutcome, DEFAULT_MAX_RECORDING_BYTES, DEFAULT_MAX_RECORDING_DURATION_MS,
     DEFAULT_MAX_RECORDING_FRAMES, DEFAULT_RECORDING_FPS, HARD_MAX_RECORDING_BYTES,

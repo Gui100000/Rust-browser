@@ -40,14 +40,16 @@ allow = [
 ]
 confidence-threshold = 0.8
 
-# Isolated MPL-2.0 exceptions strictly scoped to future adblock/audio components.
-# Do NOT add MPL-2.0 to the global `allow` list.
+# Isolated license exceptions:
+# - MPL-2.0 strictly scoped to optional adblock/audio components (do NOT add MPL-2.0 globally).
+# - CDLA-Permissive-2.0 strictly scoped to webpki-roots (Mozilla CA root certificate data).
 exceptions = [
     { allow = ["MPL-2.0"], crate = "adblock" },
     { allow = ["MPL-2.0"], crate = "symphonia" },
     { allow = ["MPL-2.0"], crate = "symphonia-core" },
     { allow = ["MPL-2.0"], crate = "symphonia-metadata" },
     { allow = ["MPL-2.0"], crate = "symphonia-utils-xiph" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
 
 [bans]

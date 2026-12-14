@@ -19,6 +19,8 @@ default = ["js", "layout", "wasmi"]
 js = ["dep:boa_engine", "dep:serde_json"]
 layout = ["dep:taffy"]
 wasmi = ["dep:wasmi"]
+# Opt-in 100% Pure-Rust HTTPS/TLS transport (ADR 0005: rustls without ring/aws-lc-rs).
+net = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots"]
 # MPL-2.0 adblock-rust is strictly isolated behind this optional feature flag.
 adblock = ["dep:adblock"]
 
@@ -32,6 +34,9 @@ boa_engine = { workspace = true, optional = true }
 taffy = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
 adblock = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-rustcrypto = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 
 [lints]
 workspace = true

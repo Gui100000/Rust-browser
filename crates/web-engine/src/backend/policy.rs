@@ -46,7 +46,7 @@ impl Default for EngineNavigationPolicy {
     }
 }
 
-pub(super) enum ValidatedTarget {
+pub(crate) enum ValidatedTarget {
     AboutBlank,
     Network(String),
     LocalFile {
@@ -89,7 +89,7 @@ impl EngineNavigationPolicy {
         }
     }
 
-    pub(super) fn validate_url(&self, raw: &str) -> Result<ValidatedTarget, EngineError> {
+    pub(crate) fn validate_url(&self, raw: &str) -> Result<ValidatedTarget, EngineError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(Self::blocked("URL cannot be empty"));
@@ -380,7 +380,7 @@ pub(super) fn format_canonical_file_url(
     Ok(format!("file:///{normalized}"))
 }
 
-fn is_forbidden_hostname(normalized: &str) -> bool {
+pub(crate) fn is_forbidden_hostname(normalized: &str) -> bool {
     normalized == "localhost"
         || normalized.ends_with(".localhost")
         || normalized == "local"
@@ -391,7 +391,7 @@ fn is_forbidden_hostname(normalized: &str) -> bool {
         || normalized == "ip6-loopback"
 }
 
-fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+pub(crate) fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     let is_this_network = octets[0] == 0;
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
@@ -408,7 +408,7 @@ fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
         || is_reserved
 }
 
-fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+pub(crate) fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     let segments = ip.segments();
     let first_segment = segments[0];
     let is_unique_local = (first_segment & 0xfe00) == 0xfc00;

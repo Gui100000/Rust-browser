@@ -1,3 +1,9 @@
+//! Cross-device form-factor, viewport, and ergonomic capability abstractions.
+//!
+//! Classifies logical CSS viewport widths into [`DeviceFormFactor::Phone`] (`< 600px`),
+//! [`DeviceFormFactor::Tablet`] (`600..1024px`), and [`DeviceFormFactor::Desktop`] (`>= 1024px`)
+//! without depending on platform-specific GUI toolkits.
+
 use serde::{Deserialize, Serialize};
 
 /// Target device form-factor abstraction supporting PC, Tablet, and Phone.
@@ -29,8 +35,11 @@ impl DeviceFormFactor {
 /// Logical viewport dimensions and display scale factor.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ViewportSize {
+    /// Logical viewport width in CSS pixels (clamped to at least `1` by [`ViewportSize::new`]).
     pub width: u32,
+    /// Logical viewport height in CSS pixels (clamped to at least `1` by [`ViewportSize::new`]).
     pub height: u32,
+    /// Display pixel density scale factor (sanitized to `1.0..=10.0` by [`ViewportSize::new`]).
     pub scale_factor: f32,
 }
 
@@ -55,17 +64,24 @@ impl ViewportSize {
 /// Input and ergonomic capabilities for a device profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCapabilities {
+    /// Whether the device supports direct touch input.
     pub has_touch: bool,
+    /// Whether the device has a precision pointer such as a mouse or trackpad.
     pub has_pointer: bool,
+    /// Whether a physical hardware keyboard is available by default.
     pub has_hardware_keyboard: bool,
+    /// Whether the platform supports multiple simultaneous browser windows.
     pub supports_multi_window: bool,
 }
 
 /// Combined device profile used across `browser-core`, `browser-ui`, and `browser-app`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DeviceProfile {
+    /// Classified target form factor (`Desktop`, `Tablet`, or `Phone`).
     pub form_factor: DeviceFormFactor,
+    /// Logical viewport dimensions and display scale factor.
     pub viewport: ViewportSize,
+    /// Input and windowing capabilities associated with the device.
     pub capabilities: DeviceCapabilities,
 }
 

@@ -1,3 +1,8 @@
+//! Fail-closed taint tracking and anti-prompt-injection firewall abstractions.
+//!
+//! Attaches immutable [`TrustLevel`] provenance to values via [`TaintedValue`] and gates
+//! sensitive browser actions through [`TaintFirewall`] / [`DefaultTaintFirewall`].
+
 use serde::{Deserialize, Serialize};
 
 /// Trust classification for data flowing through the AI hybrid browser.
@@ -18,11 +23,17 @@ pub enum TrustLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionSensitivity {
+    /// Non-mutating read, inspection, or summarization action.
     ReadOnly,
+    /// Navigating a tab or following a URL.
     Navigation,
+    /// Submitting an HTML form or mutating remote state.
     FormSubmission,
+    /// Uploading a file from the local device.
     LocalFileUpload,
+    /// Accessing stored credentials, tokens, or authentication secrets.
     CredentialAccess,
+    /// Submitting a financial payment or performing an irreversible destructive action.
     PaymentOrDestructive,
 }
 
@@ -87,17 +98,70 @@ impl<T> TaintedValue<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaintDecision {
+    /// Action is permitted to proceed automatically.
     Allow,
-    RequireHumanApproval { reason: String },
-    Deny { reason: String },
+    /// Action must pause for explicit human-in-the-loop confirmation.
+    RequireHumanApproval {
+        /// Explanation for why human approval is required.
+        reason: String,
+    },
+    /// Action is unconditionally rejected by policy.
+    Deny {
+        /// Explanation for why the action was denied.
+        reason: String,
+    },
 }
 
 /// Interface for enforcing prompt-injection and data-exfiltration boundaries.
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::{
+///     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue,
+///     TrustLevel,
+/// };
+///
+/// let firewall = DefaultTaintFirewall::default();
+/// let tainted = TaintedValue::new("submit order", TrustLevel::UntrustedWebContent, "dom:btn#pay");
+///
+/// assert!(matches!(
+///     firewall.evaluate(tainted.trust(), ActionSensitivity::PaymentOrDestructive),
+///     TaintDecision::Deny { .. }
+/// ));
+/// assert_eq!(
+///     firewall.evaluate(TrustLevel::UserDirect, ActionSensitivity::PaymentOrDestructive),
+///     TaintDecision::Allow
+/// );
+/// ```
 pub trait TaintFirewall: Send + Sync {
+    /// Evaluates whether data at `trust` may trigger an action of `sensitivity`.
     fn evaluate(&self, trust: TrustLevel, sensitivity: ActionSensitivity) -> TaintDecision;
 }
 
 /// Default pure-Rust taint firewall protecting credentials, uploads, navigation, and destructive actions.
+///
+/// Fails closed for [`TrustLevel::UntrustedWebContent`] and [`TrustLevel::ExternalToolOutput`]
+/// on mutating or sensitive actions, even when `strict` is `false`.
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::{
+///     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TrustLevel,
+/// };
+///
+/// let firewall = DefaultTaintFirewall::default();
+/// assert!(firewall.is_strict());
+/// assert!(matches!(
+///     firewall.evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::FormSubmission),
+///     TaintDecision::RequireHumanApproval { .. }
+/// ));
+/// assert_eq!(
+///     firewall.evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::ReadOnly),
+///     TaintDecision::Allow
+/// );
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct DefaultTaintFirewall {
     strict: bool,

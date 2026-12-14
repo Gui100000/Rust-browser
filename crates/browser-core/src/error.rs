@@ -1,3 +1,5 @@
+//! Structured error types returned by core browser domain operations.
+
 use thiserror::Error;
 
 use crate::tab::TabId;

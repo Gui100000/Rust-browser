@@ -4,6 +4,9 @@
 //! concrete web engines (`blitz`, `boa_engine`), and desktop-only filesystem or
 //! process assumptions so it can run identically on Desktop, Tablet, and Phone targets.
 
+#![deny(rustdoc::broken_intra_doc_links)]
+#![warn(missing_docs)]
+
 pub mod circuit_breaker;
 pub mod config;
 pub mod device;

@@ -353,6 +353,24 @@ pub trait SkillRegistry: Send + Sync {
 ///
 /// Enforces [`DefaultTaintFirewall`] so `UntrustedWebContent` can never register or
 /// override `TrustedSystem` or `UserDirect` skill definitions.
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::{CoreError, InMemorySkillRegistry, SkillRegistry, TrustLevel};
+///
+/// let mut registry = InMemorySkillRegistry::new();
+/// let doc = "---\nname: checkout-guard\ndescription: Confirm totals before paying\n---\nVerify cart.";
+///
+/// let manifest = registry
+///     .register_markdown(doc, TrustLevel::TrustedSystem)
+///     .expect("trusted skill registers");
+/// assert_eq!(manifest.name, "checkout-guard");
+/// assert_eq!(registry.len(), 1);
+///
+/// let untrusted = registry.register_markdown(doc, TrustLevel::UntrustedWebContent);
+/// assert!(matches!(untrusted, Err(CoreError::TaintBlocked(_))));
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct InMemorySkillRegistry {
     skills: BTreeMap<String, SkillManifest>,

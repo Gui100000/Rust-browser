@@ -48,6 +48,29 @@ pub trait UrlPolicy: Send + Sync {
 }
 
 /// TOML-serializable URL and SSRF navigation security policy.
+///
+/// # Examples
+///
+/// ```
+/// use std::net::{IpAddr, Ipv4Addr};
+///
+/// use browser_core::{CoreError, NavigationPolicy};
+///
+/// let policy = NavigationPolicy::default();
+/// let ok = policy
+///     .validate_url("https://example.org/docs")
+///     .expect("public HTTPS URL is allowed");
+/// assert_eq!(ok.as_str(), "https://example.org/docs");
+///
+/// let blocked = policy.validate_url("http://169.254.169.254/latest/meta-data/");
+/// assert!(matches!(blocked, Err(CoreError::NavigationBlocked(_))));
+///
+/// let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// assert!(matches!(
+///     policy.validate_resolved_ip(&loopback),
+///     Err(CoreError::NavigationBlocked(_))
+/// ));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavigationPolicy {
     /// Allowed external URL schemes (e.g., `["https", "http"]`).

@@ -82,9 +82,10 @@ pub use input::{
     ArrowDirection, InputEvent, InputOutcome, PointerButton, ShortcutAction, ShortcutBinding,
     ShortcutMap, SwipeDirection, UiCommand,
 };
-pub use layout::{ChromePlacement, LayoutMode, ResponsiveLayout, SafeAreaInsets};
+pub use layout::{ChromePlacement, LayoutMode, Rect, ResponsiveLayout, SafeAreaInsets};
 pub use safety_prompt::{
-    SafetyPromptAction, SafetyPromptActionKind, SafetyPromptModel, SafetyPromptSource,
+    SafetyPromptAction, SafetyPromptActionKind, SafetyPromptLayout, SafetyPromptModel,
+    SafetyPromptSource,
 };
 pub use settings::{AgentAutonomyLevel, GranularSettingsModel};
 pub use shell::{CompatibilityNotice, HeadlessUiShell, UiShell};

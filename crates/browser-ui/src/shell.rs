@@ -1,16 +1,22 @@
 //! Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
 
-use browser_core::{BrowserConfig, HandoffState, TabSummary, ViewportSize};
+use browser_core::{BrowserConfig, DeviceFormFactor, HandoffState, TabSummary, ViewportSize};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{
     ChromeFocusTarget, FocusState, FocusVisibleMode, StatusAnnouncement, TabTreeModel, UrlBarModel,
 };
 use crate::handoff_ui::HandoffSwitchState;
-use crate::input::{ArrowDirection, InputEvent, InputOutcome, ShortcutAction, UiCommand};
-use crate::layout::{ResponsiveLayout, SafeAreaInsets};
+use crate::input::{
+    ArrowDirection, InputEvent, InputOutcome, PointerButton, ShortcutAction, SwipeDirection,
+    UiCommand,
+};
+use crate::layout::{Rect, ResponsiveLayout, SafeAreaInsets};
 use crate::safety_prompt::SafetyPromptModel;
 use crate::settings::GranularSettingsModel;
+
+/// Minimum logical pixel travel distance required to recognize a directional touch swipe gesture.
+const SWIPE_GESTURE_THRESHOLD_PX: f32 = 48.0;
 
 /// Engine-agnostic, non-blocking compatibility notice surfaced in the UI shell
 /// (for example, unsupported proprietary DRM/EME playback disclosures).
@@ -131,6 +137,8 @@ pub trait UiShell: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct HeadlessUiShell {
     layout: ResponsiveLayout,
+    form_factor_override: Option<DeviceFormFactor>,
+    tab_drawer_open: bool,
     handoff_switch: HandoffSwitchState,
     settings: GranularSettingsModel,
     emergency_stop_triggered: bool,
@@ -157,7 +165,12 @@ impl HeadlessUiShell {
         initial_handoff: HandoffState,
         config: &BrowserConfig,
     ) -> Self {
-        let layout = ResponsiveLayout::from_viewport(viewport, SafeAreaInsets::default());
+        let form_factor_override = config.form_factor_override;
+        let layout = ResponsiveLayout::from_viewport_with_override(
+            viewport,
+            SafeAreaInsets::default(),
+            form_factor_override,
+        );
         let initial_focus = layout.focus_landmarks()[0];
         let url_bar = UrlBarModel {
             is_focused: initial_focus == ChromeFocusTarget::UrlBar,
@@ -166,6 +179,8 @@ impl HeadlessUiShell {
 
         Self {
             layout,
+            form_factor_override,
+            tab_drawer_open: false,
             handoff_switch: HandoffSwitchState::from_handoff_state_with_sequence(
                 initial_handoff,
                 1,
@@ -179,6 +194,101 @@ impl HeadlessUiShell {
             active_safety_prompt: None,
             compatibility_notices: Vec::new(),
         }
+    }
+
+    /// Returns the explicit [`DeviceFormFactor`] override configured for this shell, if any.
+    #[must_use]
+    pub const fn form_factor_override(&self) -> Option<DeviceFormFactor> {
+        self.form_factor_override
+    }
+
+    /// Returns whether the phone slide-over tab drawer is currently open.
+    #[must_use]
+    pub const fn is_tab_drawer_open(&self) -> bool {
+        self.tab_drawer_open
+    }
+
+    /// Opens or closes the phone slide-over tab drawer.
+    ///
+    /// Ignored when the persistent tab sidebar is already shown (`layout.show_tab_sidebar == true`).
+    /// Closing the drawer reconciles focus off hidden tab targets onto the first visible landmark.
+    pub fn set_tab_drawer_open(&mut self, open: bool) {
+        if self.layout.show_tab_sidebar {
+            self.tab_drawer_open = false;
+            return;
+        }
+        self.tab_drawer_open = open;
+        if !open {
+            self.reconcile_hidden_tab_focus();
+        }
+    }
+
+    /// Computes the deterministic hit-test [`Rect`] for the `visible_index`-th visible tab row
+    /// inside [`ResponsiveLayout::tab_sidebar_rect`].
+    ///
+    /// Returns `None` when the tab surface is empty, the index is out of bounds, or the row
+    /// starts past the bottom of `tab_sidebar_rect`.
+    #[must_use]
+    pub fn tab_row_rect(&self, visible_index: usize) -> Option<Rect> {
+        let sidebar = self.layout.tab_sidebar_rect;
+        if sidebar.is_empty() || visible_index >= self.tab_tree.visible_nodes().len() {
+            return None;
+        }
+        let row_h = self.layout.min_touch_target_px.max(1);
+        let offset_y = u32::try_from(visible_index)
+            .ok()?
+            .checked_mul(row_h)?;
+        let y = sidebar.y.checked_add(offset_y)?;
+        if y >= sidebar.bottom() {
+            return None;
+        }
+        let height = row_h.min(sidebar.bottom().saturating_sub(y));
+        Some(Rect::new(sidebar.x, y, sidebar.width, height))
+    }
+
+    /// Computes the deterministic expand/collapse chevron [`Rect`] for the `visible_index`-th
+    /// visible tab row when that tab has children.
+    #[must_use]
+    pub fn tab_expand_toggle_rect(&self, visible_index: usize) -> Option<Rect> {
+        let visible = self.tab_tree.visible_nodes();
+        let node = visible.get(visible_index)?;
+        if !node.has_children {
+            return None;
+        }
+        let row = self.tab_row_rect(visible_index)?;
+        let min_target = self.layout.min_touch_target_px.max(1);
+        let toggle_w = min_target.min(row.width);
+        let max_indent = row.width.saturating_sub(toggle_w);
+        let indent = u32::try_from(node.depth)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(16)
+            .min(max_indent);
+        Some(Rect::new(
+            row.x.saturating_add(indent),
+            row.y,
+            toggle_w,
+            row.height,
+        ))
+    }
+
+    fn reconcile_hidden_tab_focus(&mut self) {
+        if !self.layout.show_tab_sidebar && !self.tab_drawer_open {
+            let fallback = self.layout.focus_landmarks()[0];
+            if matches!(
+                self.focus_state.active_target,
+                ChromeFocusTarget::TabTree | ChromeFocusTarget::TabItem(_)
+            ) {
+                self.focus_state
+                    .move_to(fallback, self.focus_state.focus_visible);
+            }
+            if matches!(
+                self.focus_state.previous_target,
+                Some(ChromeFocusTarget::TabTree | ChromeFocusTarget::TabItem(_))
+            ) {
+                self.focus_state.previous_target = Some(fallback);
+            }
+        }
+        self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
     }
 
     /// Returns whether the emergency stop hotkey has been triggered since last reset.
@@ -328,13 +438,211 @@ impl HeadlessUiShell {
             InputEvent::ArrowMove { direction } => self.handle_arrow_move(direction),
             InputEvent::ActivateFocused => self.handle_activate_focused(),
             InputEvent::DismissOverlay => self.handle_dismiss_overlay(),
-            InputEvent::PointerClick { .. }
-            | InputEvent::TouchTap { .. }
-            | InputEvent::TouchSwipe { .. } => {
+            InputEvent::PointerClick { x, y, button } => {
                 self.focus_state.focus_visible = FocusVisibleMode::Pointer;
-                InputOutcome::Unhandled
+                if button == PointerButton::Primary {
+                    self.handle_point_activation(x, y)
+                } else {
+                    InputOutcome::Unhandled
+                }
+            }
+            InputEvent::TouchTap { x, y, .. } => {
+                self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                self.handle_point_activation(x, y)
+            }
+            InputEvent::TouchSwipe {
+                direction,
+                distance_px,
+            } => {
+                self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                self.handle_touch_swipe(direction, distance_px)
             }
         }
+    }
+
+    fn handle_point_activation(&mut self, x: f32, y: f32) -> InputOutcome {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return InputOutcome::Unhandled;
+        }
+
+        // Z-layer 1 (topmost): Active modal safety prompt captures all taps/clicks.
+        if let Some(prompt) = self.active_safety_prompt.as_ref() {
+            let geom = prompt.compute_layout(&self.layout);
+            if let Some(action_idx) = geom
+                .action_rects
+                .iter()
+                .position(|rect| rect.contains(x, y))
+            {
+                if let Some(action) = prompt.actions.get(action_idx).map(|a| a.kind) {
+                    self.dismiss_safety_prompt();
+                    self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                    return InputOutcome::Command(UiCommand::ResolveSafetyPrompt { action });
+                }
+            }
+            if !geom.dialog_rect.contains(x, y) {
+                self.dismiss_safety_prompt();
+                self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                return InputOutcome::Command(UiCommand::DismissSafetyPrompt);
+            }
+            return InputOutcome::Unhandled;
+        }
+
+        // Z-layer 2: Open phone slide-over tab drawer overlays web content.
+        if !self.layout.show_tab_sidebar && self.tab_drawer_open {
+            if self.layout.tab_sidebar_rect.contains(x, y) {
+                return self.handle_tab_sidebar_hit(x, y);
+            }
+            if !self.layout.chrome_bar_rect.contains(x, y) {
+                self.set_tab_drawer_open(false);
+                self.focus_state
+                    .move_to(ChromeFocusTarget::WebViewport, FocusVisibleMode::Pointer);
+                self.url_bar.is_focused = false;
+                return InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::WebViewport,
+                };
+            }
+        }
+
+        // Z-layer 3: Primary navigation chrome bar controls.
+        if self.layout.address_bar_rect.contains(x, y) {
+            self.focus_state
+                .move_to(ChromeFocusTarget::UrlBar, FocusVisibleMode::Pointer);
+            self.url_bar.is_focused = true;
+            return InputOutcome::Command(UiCommand::FocusUrlBar);
+        }
+        if self.layout.emergency_stop_rect.contains(x, y) {
+            self.emergency_stop_triggered = true;
+            self.focus_state.move_to(
+                ChromeFocusTarget::EmergencyStopButton,
+                FocusVisibleMode::Pointer,
+            );
+            self.url_bar.is_focused = false;
+            return InputOutcome::Command(UiCommand::EmergencyStop);
+        }
+        if self.layout.handoff_switch_rect.contains(x, y) {
+            self.focus_state
+                .move_to(ChromeFocusTarget::HandoffSwitch, FocusVisibleMode::Pointer);
+            self.url_bar.is_focused = false;
+            return InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::HandoffSwitch,
+            };
+        }
+        if self.layout.settings_button_rect.contains(x, y) {
+            self.focus_state
+                .move_to(ChromeFocusTarget::SettingsPanel, FocusVisibleMode::Pointer);
+            self.url_bar.is_focused = false;
+            return InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::SettingsPanel,
+            };
+        }
+        if self.layout.tab_drawer_toggle_rect.contains(x, y) {
+            if self.layout.show_tab_sidebar {
+                self.focus_state
+                    .move_to(ChromeFocusTarget::TabTree, FocusVisibleMode::Pointer);
+                self.url_bar.is_focused = false;
+                return InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::TabTree,
+                };
+            }
+            let next_open = !self.tab_drawer_open;
+            self.set_tab_drawer_open(next_open);
+            if next_open {
+                self.focus_state
+                    .move_to(ChromeFocusTarget::TabTree, FocusVisibleMode::Pointer);
+                self.url_bar.is_focused = false;
+                return InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::TabTree,
+                };
+            }
+            self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+            return InputOutcome::FocusChanged {
+                target: self.focus_state.active_target,
+            };
+        }
+
+        // Z-layer 4: Docked desktop/tablet vertical tab sidebar.
+        if self.layout.show_tab_sidebar && self.layout.tab_sidebar_rect.contains(x, y) {
+            return self.handle_tab_sidebar_hit(x, y);
+        }
+
+        InputOutcome::Unhandled
+    }
+
+    fn handle_tab_sidebar_hit(&mut self, x: f32, y: f32) -> InputOutcome {
+        let visible_len = self.tab_tree.visible_nodes().len();
+        for idx in 0..visible_len {
+            let Some(row_rect) = self.tab_row_rect(idx) else {
+                break;
+            };
+            if row_rect.contains(x, y) {
+                let (tab_id, has_children, expanded) = {
+                    let visible = self.tab_tree.visible_nodes();
+                    let node = visible[idx];
+                    (node.tab_id, node.has_children, node.expanded)
+                };
+                self.focus_state
+                    .move_to(ChromeFocusTarget::TabItem(tab_id), FocusVisibleMode::Pointer);
+                self.url_bar.is_focused = false;
+
+                if has_children
+                    && self
+                        .tab_expand_toggle_rect(idx)
+                        .is_some_and(|toggle| toggle.contains(x, y))
+                {
+                    return InputOutcome::Command(UiCommand::ToggleTabExpanded {
+                        tab_id,
+                        expanded: !expanded,
+                    });
+                }
+                return InputOutcome::Command(UiCommand::SelectTab { tab_id });
+            }
+        }
+
+        self.focus_state
+            .move_to(ChromeFocusTarget::TabTree, FocusVisibleMode::Pointer);
+        self.url_bar.is_focused = false;
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::TabTree,
+        }
+    }
+
+    fn handle_touch_swipe(&mut self, direction: SwipeDirection, distance_px: f32) -> InputOutcome {
+        if !distance_px.is_finite() || distance_px < SWIPE_GESTURE_THRESHOLD_PX {
+            return InputOutcome::Unhandled;
+        }
+
+        if self.active_safety_prompt.is_some() {
+            if direction == SwipeDirection::Down {
+                self.dismiss_safety_prompt();
+                self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                return InputOutcome::Command(UiCommand::DismissSafetyPrompt);
+            }
+            return InputOutcome::Unhandled;
+        }
+
+        if !self.layout.show_tab_sidebar {
+            match direction {
+                SwipeDirection::Right if !self.tab_drawer_open => {
+                    self.set_tab_drawer_open(true);
+                    self.focus_state
+                        .move_to(ChromeFocusTarget::TabTree, FocusVisibleMode::Pointer);
+                    self.url_bar.is_focused = false;
+                    return InputOutcome::FocusChanged {
+                        target: ChromeFocusTarget::TabTree,
+                    };
+                }
+                SwipeDirection::Left if self.tab_drawer_open => {
+                    self.set_tab_drawer_open(false);
+                    self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                    return InputOutcome::FocusChanged {
+                        target: self.focus_state.active_target,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        InputOutcome::Unhandled
     }
 
     fn handle_shortcut(&mut self, combo: &str) -> InputOutcome {
@@ -354,7 +662,7 @@ impl HeadlessUiShell {
             }
             Some(ShortcutAction::DismissOverlay) => self.handle_dismiss_overlay(),
             Some(ShortcutAction::ToggleTabSidebar) => {
-                if self.active_safety_prompt.is_some() {
+                if self.active_safety_prompt.is_some() || !self.layout.show_tab_sidebar {
                     return InputOutcome::Unhandled;
                 }
                 self.focus_state
@@ -531,7 +839,15 @@ impl HeadlessUiShell {
 
 impl UiShell for HeadlessUiShell {
     fn update_viewport(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
-        self.layout = ResponsiveLayout::from_viewport(viewport, safe_area);
+        self.layout = ResponsiveLayout::from_viewport_with_override(
+            viewport,
+            safe_area,
+            self.form_factor_override,
+        );
+        if self.layout.show_tab_sidebar {
+            self.tab_drawer_open = false;
+        }
+        self.reconcile_hidden_tab_focus();
     }
 
     fn layout(&self) -> ResponsiveLayout {
@@ -721,12 +1037,12 @@ mod tests {
         let mut shell = desktop_shell();
         shell.sync_tabs(&tabs.list_tabs());
 
-        // Unsupported pointer event returns Unhandled
+        // Unsupported secondary pointer click returns Unhandled while updating focus_visible
         assert_eq!(
             shell.handle_input_command(InputEvent::PointerClick {
                 x: 10.0,
                 y: 20.0,
-                button: PointerButton::Primary,
+                button: PointerButton::Secondary,
             }),
             InputOutcome::Unhandled
         );
@@ -1026,5 +1342,271 @@ mod tests {
         // Repeated empty sync stays quiet.
         shell.sync_compatibility_notices(Vec::new());
         assert_eq!(shell.announcement_sequence(), seq_after_first + 1);
+    }
+
+    #[test]
+    fn form_factor_override_persists_across_viewport_resizes() {
+        let cfg = BrowserConfig {
+            form_factor_override: Some(DeviceFormFactor::Phone),
+            ..BrowserConfig::default()
+        };
+        let mut shell = HeadlessUiShell::from_config(
+            ViewportSize::new(1440, 900, 1.0),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+            &cfg,
+        );
+        assert_eq!(shell.form_factor_override(), Some(DeviceFormFactor::Phone));
+        assert_eq!(shell.layout().mode, crate::layout::LayoutMode::PhoneCompactSinglePane);
+        assert!(!shell.layout().show_tab_sidebar);
+        assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::WebViewport);
+        assert!(!shell.url_bar().is_focused);
+
+        shell.update_viewport(ViewportSize::new(1920, 1080, 1.0), SafeAreaInsets::default());
+        assert_eq!(shell.layout().mode, crate::layout::LayoutMode::PhoneCompactSinglePane);
+        assert!(!shell.layout().show_tab_sidebar);
+    }
+
+    #[test]
+    fn update_viewport_reconciles_active_and_overlay_previous_tab_focus_when_sidebar_hides() {
+        let mut tabs = InMemoryTabManager::new("session-reconcile");
+        let root = tabs.create_tab("https://rust-lang.org").expect("root tab");
+
+        let mut shell = desktop_shell();
+        shell.sync_tabs(&tabs.list_tabs());
+
+        // Focus TabItem(root) on desktop.
+        shell.handle_input_command(InputEvent::FocusNext);
+        shell.handle_input_command(InputEvent::ArrowMove {
+            direction: ArrowDirection::Down,
+        });
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::TabItem(root)
+        );
+
+        // Resizing to phone hides sidebar and moves active focus to WebViewport.
+        shell.update_viewport(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::WebViewport
+        );
+        assert!(!shell.url_bar().is_focused);
+
+        // ToggleTabSidebar shortcut is guarded when sidebar is hidden on phone.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Ctrl+B".to_owned()
+            }),
+            InputOutcome::Unhandled
+        );
+
+        // Now resize back to desktop, focus TabTree, open a safety prompt, then resize to phone.
+        shell.update_viewport(ViewportSize::new(1440, 900, 1.0), SafeAreaInsets::default());
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Ctrl+B".to_owned()
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabTree
+            }
+        );
+        let prompt = SafetyPromptModel::from_handoff_reason(HandoffReason::UserRequested);
+        shell.open_safety_prompt(prompt);
+        assert_eq!(
+            shell.focus_state().previous_target,
+            Some(ChromeFocusTarget::TabTree)
+        );
+
+        shell.update_viewport(ViewportSize::new(390, 844, 3.0), SafeAreaInsets::default());
+        assert_eq!(
+            shell.focus_state().previous_target,
+            Some(ChromeFocusTarget::WebViewport)
+        );
+
+        // Dismissing the prompt must restore WebViewport, never hidden TabTree.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::DismissOverlay),
+            InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+        );
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::WebViewport
+        );
+    }
+
+    #[test]
+    fn z_ordered_touch_and_pointer_routing_handles_safety_prompt_drawer_and_chrome() {
+        let mut tabs = InMemoryTabManager::new("session-touch");
+        let root = tabs.create_tab("https://rust-lang.org").expect("root tab");
+        let child = tabs
+            .create_child_tab(root, "https://docs.rs")
+            .expect("child tab");
+
+        let mut shell = HeadlessUiShell::new(
+            ViewportSize::new(390, 844, 3.0),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+        );
+        shell.update_viewport(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        shell.sync_tabs(&tabs.list_tabs());
+
+        // Short swipe below 48px threshold is ignored.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchSwipe {
+                direction: SwipeDirection::Right,
+                distance_px: 47.5,
+            }),
+            InputOutcome::Unhandled
+        );
+        assert!(!shell.is_tab_drawer_open());
+
+        // Swipe right >= 48px opens phone tab drawer.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchSwipe {
+                direction: SwipeDirection::Right,
+                distance_px: 64.0,
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabTree
+            }
+        );
+        assert!(shell.is_tab_drawer_open());
+
+        // Tapping root's expand toggle chevron emits ToggleTabExpanded.
+        let toggle_rect = shell.tab_expand_toggle_rect(0).expect("root expand toggle");
+        let (tx, ty) = toggle_rect.center();
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchTap {
+                x: tx,
+                y: ty,
+                finger_id: 1,
+            }),
+            InputOutcome::Command(UiCommand::ToggleTabExpanded {
+                tab_id: root,
+                expanded: false,
+            })
+        );
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::TabItem(root)
+        );
+        assert_eq!(shell.focus_state().focus_visible, FocusVisibleMode::Pointer);
+
+        // Tapping child's row emits SelectTab.
+        let child_row = shell.tab_row_rect(1).expect("child row");
+        let (cx, cy) = child_row.center();
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchTap {
+                x: cx,
+                y: cy,
+                finger_id: 1,
+            }),
+            InputOutcome::Command(UiCommand::SelectTab { tab_id: child })
+        );
+
+        // Swipe left >= 48px closes the phone tab drawer and restores focus to WebViewport.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchSwipe {
+                direction: SwipeDirection::Left,
+                distance_px: 80.0,
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::WebViewport
+            }
+        );
+        assert!(!shell.is_tab_drawer_open());
+
+        // Tap bottom address bar -> FocusUrlBar.
+        let (ux, uy) = shell.layout().address_bar_rect.center();
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchTap {
+                x: ux,
+                y: uy,
+                finger_id: 2,
+            }),
+            InputOutcome::Command(UiCommand::FocusUrlBar)
+        );
+        assert!(shell.url_bar().is_focused);
+
+        // Tap emergency stop button -> EmergencyStop.
+        let (sx, sy) = shell.layout().emergency_stop_rect.center();
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchTap {
+                x: sx,
+                y: sy,
+                finger_id: 3,
+            }),
+            InputOutcome::Command(UiCommand::EmergencyStop)
+        );
+        assert!(shell.emergency_stop_triggered());
+        shell.reset_emergency_stop();
+
+        // Open safety prompt: active prompt captures taps before background chrome.
+        let decision = TaintDecision::RequireHumanApproval {
+            reason: "untrusted checkout submit".to_owned(),
+        };
+        let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout")
+            .expect("prompt");
+        let prompt_geom = prompt.compute_layout(&shell.layout());
+        shell.open_safety_prompt(prompt);
+
+        // Tapping Deny (action 0) resolves prompt and clears it.
+        let (dx, dy) = prompt_geom.action_rects[0].center();
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchTap {
+                x: dx,
+                y: dy,
+                finger_id: 4,
+            }),
+            InputOutcome::Command(UiCommand::ResolveSafetyPrompt {
+                action: SafetyPromptActionKind::Deny,
+            })
+        );
+        assert!(shell.active_safety_prompt().is_none());
+
+        // Re-open safety prompt and verify backdrop tap (even over bottom bar) dismisses safely.
+        let prompt2 = SafetyPromptModel::from_handoff_reason(HandoffReason::PaymentConfirmation);
+        shell.open_safety_prompt(prompt2);
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchTap {
+                x: sx,
+                y: sy,
+                finger_id: 5,
+            }),
+            InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+        );
+        assert!(shell.active_safety_prompt().is_none());
+        assert!(!shell.emergency_stop_triggered());
+
+        // Re-open safety prompt and verify downward swipe >= 48px dismisses safely.
+        let prompt3 = SafetyPromptModel::from_handoff_reason(HandoffReason::CaptchaDetected);
+        shell.open_safety_prompt(prompt3);
+        assert_eq!(
+            shell.handle_input_command(InputEvent::TouchSwipe {
+                direction: SwipeDirection::Down,
+                distance_px: 52.0,
+            }),
+            InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+        );
+        assert!(shell.active_safety_prompt().is_none());
     }
 }

@@ -15,8 +15,27 @@ const DESKTOP_FOCUS_LANDMARKS: [ChromeFocusTarget; 6] = [
     ChromeFocusTarget::WebViewport,
 ];
 
-/// Compact phone bottom-chrome focus order placing primary content before bottom chrome.
-const PHONE_FOCUS_LANDMARKS: [ChromeFocusTarget; 6] = [
+/// Desktop/tablet focus order when the vertical tab sidebar is hidden.
+const DESKTOP_WITHOUT_SIDEBAR_FOCUS_LANDMARKS: [ChromeFocusTarget; 5] = [
+    ChromeFocusTarget::UrlBar,
+    ChromeFocusTarget::HandoffSwitch,
+    ChromeFocusTarget::EmergencyStopButton,
+    ChromeFocusTarget::SettingsPanel,
+    ChromeFocusTarget::WebViewport,
+];
+
+/// Compact phone bottom-chrome focus order placing primary content before bottom chrome
+/// and excluding [`ChromeFocusTarget::TabTree`] while the tab sidebar is hidden.
+const PHONE_FOCUS_LANDMARKS: [ChromeFocusTarget; 5] = [
+    ChromeFocusTarget::WebViewport,
+    ChromeFocusTarget::UrlBar,
+    ChromeFocusTarget::HandoffSwitch,
+    ChromeFocusTarget::EmergencyStopButton,
+    ChromeFocusTarget::SettingsPanel,
+];
+
+/// Compact phone focus order when a persistent tab sidebar is explicitly enabled.
+const PHONE_WITH_SIDEBAR_FOCUS_LANDMARKS: [ChromeFocusTarget; 6] = [
     ChromeFocusTarget::WebViewport,
     ChromeFocusTarget::UrlBar,
     ChromeFocusTarget::TabTree,
@@ -25,8 +44,113 @@ const PHONE_FOCUS_LANDMARKS: [ChromeFocusTarget; 6] = [
     ChromeFocusTarget::SettingsPanel,
 ];
 
-const fn default_focus_landmarks() -> [ChromeFocusTarget; 6] {
-    DESKTOP_FOCUS_LANDMARKS
+fn default_viewport() -> ViewportSize {
+    ViewportSize::new(1440, 900, 1.0)
+}
+
+/// Axis-aligned rectangle in logical CSS pixels used for deterministic chrome and modal hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Rect {
+    /// Horizontal origin in logical pixels from the left viewport edge.
+    pub x: u32,
+    /// Vertical origin in logical pixels from the top viewport edge.
+    pub y: u32,
+    /// Horizontal extent in logical pixels.
+    pub width: u32,
+    /// Vertical extent in logical pixels.
+    pub height: u32,
+}
+
+impl Rect {
+    /// Creates a new [`Rect`] from origin `(x, y)` and dimensions `(width, height)`.
+    #[must_use]
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Returns the saturating right edge (`x + width`).
+    #[must_use]
+    pub const fn right(&self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    /// Returns the saturating bottom edge (`y + height`).
+    #[must_use]
+    pub const fn bottom(&self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    /// Returns `true` when either dimension is zero.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Returns the center point `(x, y)` in logical pixels as `f32`.
+    #[must_use]
+    pub fn center(&self) -> (f32, f32) {
+        (
+            (f64::from(self.x) + f64::from(self.width) / 2.0) as f32,
+            (f64::from(self.y) + f64::from(self.height) / 2.0) as f32,
+        )
+    }
+
+    /// Performs safe, non-panicking half-open hit-testing (`[x, x + width) × [y, y + height)`).
+    ///
+    /// Rejects empty rectangles as well as `NaN`, infinite, and negative coordinates.
+    #[must_use]
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        if self.is_empty() || !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return false;
+        }
+        let px = f64::from(x);
+        let py = f64::from(y);
+        let min_x = f64::from(self.x);
+        let min_y = f64::from(self.y);
+        let max_x = f64::from(self.x) + f64::from(self.width);
+        let max_y = f64::from(self.y) + f64::from(self.height);
+        px >= min_x && px < max_x && py >= min_y && py < max_y
+    }
+
+    /// Returns `true` if `self` and `other` have a non-empty area overlap.
+    #[must_use]
+    pub const fn intersects(&self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        let self_r = (self.x as u64) + (self.width as u64);
+        let self_b = (self.y as u64) + (self.height as u64);
+        let other_r = (other.x as u64) + (other.width as u64);
+        let other_b = (other.y as u64) + (other.height as u64);
+        (self.x as u64) < other_r
+            && (other.x as u64) < self_r
+            && (self.y as u64) < other_b
+            && (other.y as u64) < self_b
+    }
+
+    /// Returns `true` if `inner` lies completely within `self` (an empty `inner` is always contained).
+    #[must_use]
+    pub const fn contains_rect(&self, inner: &Self) -> bool {
+        if inner.is_empty() {
+            return true;
+        }
+        if self.is_empty() {
+            return false;
+        }
+        let self_r = (self.x as u64) + (self.width as u64);
+        let self_b = (self.y as u64) + (self.height as u64);
+        let inner_r = (inner.x as u64) + (inner.width as u64);
+        let inner_b = (inner.y as u64) + (inner.height as u64);
+        (inner.x as u64) >= (self.x as u64)
+            && (inner.y as u64) >= (self.y as u64)
+            && inner_r <= self_r
+            && inner_b <= self_b
+    }
 }
 
 /// Responsive layout mode adapted to PC, Tablet, and Phone viewports.
@@ -64,10 +188,13 @@ pub struct SafeAreaInsets {
     pub right: u32,
 }
 
-/// Computed responsive layout configuration for a given viewport.
+/// Computed responsive layout configuration and deterministic chrome geometry for a given viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ResponsiveLayout {
-    /// Detected device form factor (`Desktop`, `Tablet`, or `Phone`).
+    /// Logical viewport dimensions from which this layout was derived.
+    #[serde(default = "default_viewport")]
+    pub viewport: ViewportSize,
+    /// Detected or overridden device form factor (`Desktop`, `Tablet`, or `Phone`).
     pub form_factor: DeviceFormFactor,
     /// Active responsive layout mode derived from [`Self::form_factor`].
     pub mode: LayoutMode,
@@ -79,9 +206,33 @@ pub struct ResponsiveLayout {
     pub min_touch_target_px: u32,
     /// Safe-area insets clamped to fit strictly within the viewport dimensions.
     pub safe_area: SafeAreaInsets,
-    /// Deterministic sequential keyboard focus order across browser chrome landmarks.
-    #[serde(default = "default_focus_landmarks")]
-    pub focus_landmarks: [ChromeFocusTarget; 6],
+    /// Safe-area content rectangle inside the clamped [`Self::safe_area`] insets.
+    #[serde(default)]
+    pub safe_area_rect: Rect,
+    /// Primary navigation chrome bar rectangle (top on desktop/tablet, bottom on phone).
+    #[serde(default)]
+    pub chrome_bar_rect: Rect,
+    /// Interactive address / URL bar rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub address_bar_rect: Rect,
+    /// Interactive Human <-> AI handoff switch rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub handoff_switch_rect: Rect,
+    /// Interactive Emergency Stop button rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub emergency_stop_rect: Rect,
+    /// Interactive Settings button rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub settings_button_rect: Rect,
+    /// Interactive tab sidebar / phone tab drawer toggle button rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub tab_drawer_toggle_rect: Rect,
+    /// Docked vertical tab sidebar rectangle (desktop/tablet) or slide-over tab drawer bounds (phone).
+    #[serde(default)]
+    pub tab_sidebar_rect: Rect,
+    /// Primary web content viewport rectangle.
+    #[serde(default)]
+    pub web_viewport_rect: Rect,
 }
 
 impl ResponsiveLayout {
@@ -122,46 +273,258 @@ impl ResponsiveLayout {
         }
     }
 
+    /// Computes horizontal control rectangles inside `chrome_bar_rect` in order:
+    /// `[tab_drawer_toggle, address_bar, handoff_switch, emergency_stop, settings_button]`.
+    fn compute_chrome_controls(
+        chrome_bar: Rect,
+        form_factor: DeviceFormFactor,
+        min_target: u32,
+    ) -> [Rect; 5] {
+        if chrome_bar.is_empty() {
+            return [Rect::default(); 5];
+        }
+
+        let control_h = min_target.min(chrome_bar.height);
+        let control_y = chrome_bar
+            .y
+            .saturating_add(chrome_bar.height.saturating_sub(control_h) / 2);
+
+        let (pref_toggle, pref_handoff, pref_stop, pref_settings) = match form_factor {
+            DeviceFormFactor::Desktop => (40_u32.max(min_target), 96_u32.max(min_target), 88_u32.max(min_target), 40_u32.max(min_target)),
+            DeviceFormFactor::Tablet => (44_u32.max(min_target), 88_u32.max(min_target), 80_u32.max(min_target), 44_u32.max(min_target)),
+            DeviceFormFactor::Phone => (min_target, 64_u32.max(min_target), 60_u32.max(min_target), min_target),
+        };
+
+        let avail_w = chrome_bar.width;
+        let pref_fixed = pref_toggle
+            .saturating_add(pref_handoff)
+            .saturating_add(pref_stop)
+            .saturating_add(pref_settings);
+        let pref_needed = pref_fixed
+            .saturating_add(min_target)
+            .saturating_add(4 * 4) // 4 gaps of 4px
+            .saturating_add(8); // 4px horizontal padding on each side
+
+        let (pad_x, gap, widths) = if avail_w >= pref_needed {
+            let addr_w = avail_w
+                .saturating_sub(8)
+                .saturating_sub(16)
+                .saturating_sub(pref_fixed);
+            (
+                4_u32,
+                4_u32,
+                [pref_toggle, addr_w, pref_handoff, pref_stop, pref_settings],
+            )
+        } else {
+            let min_five = min_target.saturating_mul(5);
+            if avail_w >= min_five.saturating_add(8) {
+                // Compact mode with 2px gaps and guaranteed min_target widths.
+                let addr_w = avail_w
+                    .saturating_sub(8)
+                    .saturating_sub(min_target.saturating_mul(4));
+                (
+                    0_u32,
+                    2_u32,
+                    [min_target, addr_w, min_target, min_target, min_target],
+                )
+            } else if avail_w >= min_five {
+                let addr_w = avail_w.saturating_sub(min_target.saturating_mul(4));
+                (
+                    0_u32,
+                    0_u32,
+                    [min_target, addr_w, min_target, min_target, min_target],
+                )
+            } else {
+                // Ultra-narrow viewport fallback: divide evenly without overlap or overflow.
+                let slot = avail_w / 5;
+                let rem = avail_w % 5;
+                (0_u32, 0_u32, [slot, slot.saturating_add(rem), slot, slot, slot])
+            }
+        };
+
+        let mut rects = [Rect::default(); 5];
+        let mut cursor_x = chrome_bar.x.saturating_add(pad_x);
+        for (idx, &w) in widths.iter().enumerate() {
+            rects[idx] = Rect::new(cursor_x, control_y, w, control_h);
+            cursor_x = cursor_x.saturating_add(w).saturating_add(gap);
+        }
+        rects
+    }
+
     /// Computes the responsive layout from a [`ViewportSize`] and [`SafeAreaInsets`].
     #[must_use]
     pub fn from_viewport(viewport: ViewportSize, safe_area: SafeAreaInsets) -> Self {
-        let profile = DeviceProfile::from_viewport(viewport);
+        Self::from_viewport_with_override(viewport, safe_area, None)
+    }
+
+    /// Computes the responsive layout from a [`ViewportSize`], [`SafeAreaInsets`], and an
+    /// optional explicit [`DeviceFormFactor`] override.
+    ///
+    /// When `form_factor_override` is `None`, the form factor is inferred via
+    /// [`DeviceProfile::from_viewport`].
+    #[must_use]
+    pub fn from_viewport_with_override(
+        viewport: ViewportSize,
+        safe_area: SafeAreaInsets,
+        form_factor_override: Option<DeviceFormFactor>,
+    ) -> Self {
+        let form_factor = form_factor_override
+            .unwrap_or_else(|| DeviceProfile::from_viewport(viewport).form_factor);
         let safe_area = Self::clamp_safe_area(viewport, safe_area);
-        match profile.form_factor {
-            DeviceFormFactor::Desktop => Self {
-                form_factor: DeviceFormFactor::Desktop,
-                mode: LayoutMode::DesktopMultiPane,
-                chrome_placement: ChromePlacement::TopAddressBar,
-                show_tab_sidebar: true,
-                min_touch_target_px: 32,
-                safe_area,
-                focus_landmarks: DESKTOP_FOCUS_LANDMARKS,
-            },
-            DeviceFormFactor::Tablet => Self {
-                form_factor: DeviceFormFactor::Tablet,
-                mode: LayoutMode::TabletSplitView,
-                chrome_placement: ChromePlacement::TopAddressBar,
-                show_tab_sidebar: true,
-                min_touch_target_px: 44,
-                safe_area,
-                focus_landmarks: DESKTOP_FOCUS_LANDMARKS,
-            },
-            DeviceFormFactor::Phone => Self {
-                form_factor: DeviceFormFactor::Phone,
-                mode: LayoutMode::PhoneCompactSinglePane,
-                chrome_placement: ChromePlacement::BottomReachableBar,
-                show_tab_sidebar: false,
-                min_touch_target_px: 48,
-                safe_area,
-                focus_landmarks: PHONE_FOCUS_LANDMARKS,
-            },
+
+        let (mode, chrome_placement, show_tab_sidebar, min_touch_target_px) = match form_factor {
+            DeviceFormFactor::Desktop => (
+                LayoutMode::DesktopMultiPane,
+                ChromePlacement::TopAddressBar,
+                true,
+                32_u32,
+            ),
+            DeviceFormFactor::Tablet => (
+                LayoutMode::TabletSplitView,
+                ChromePlacement::TopAddressBar,
+                true,
+                44_u32,
+            ),
+            DeviceFormFactor::Phone => (
+                LayoutMode::PhoneCompactSinglePane,
+                ChromePlacement::BottomReachableBar,
+                false,
+                48_u32,
+            ),
+        };
+
+        let safe_area_rect = if viewport.width == 0 || viewport.height == 0 {
+            Rect::default()
+        } else {
+            Rect::new(
+                safe_area.left,
+                safe_area.top,
+                viewport
+                    .width
+                    .saturating_sub(safe_area.left)
+                    .saturating_sub(safe_area.right),
+                viewport
+                    .height
+                    .saturating_sub(safe_area.top)
+                    .saturating_sub(safe_area.bottom),
+            )
+        };
+
+        let bar_h = if safe_area_rect.is_empty() {
+            0
+        } else {
+            let desired_bar_h = min_touch_target_px.saturating_add(8);
+            desired_bar_h.min(safe_area_rect.height)
+        };
+
+        let (chrome_bar_rect, tab_sidebar_rect, web_viewport_rect) = if safe_area_rect.is_empty() {
+            (Rect::default(), Rect::default(), Rect::default())
+        } else {
+            match chrome_placement {
+                ChromePlacement::TopAddressBar => {
+                    let chrome_bar = Rect::new(
+                        safe_area_rect.x,
+                        safe_area_rect.y,
+                        safe_area_rect.width,
+                        bar_h,
+                    );
+                    let content_y = safe_area_rect.y.saturating_add(bar_h);
+                    let content_h = safe_area_rect.height.saturating_sub(bar_h);
+
+                    let preferred_sidebar = match form_factor {
+                        DeviceFormFactor::Desktop => 260_u32,
+                        DeviceFormFactor::Tablet | DeviceFormFactor::Phone => 240_u32,
+                    };
+                    let max_sidebar = safe_area_rect.width / 3;
+                    let sidebar_w = if show_tab_sidebar {
+                        preferred_sidebar.min(max_sidebar)
+                    } else {
+                        0
+                    };
+
+                    let tab_sidebar = Rect::new(safe_area_rect.x, content_y, sidebar_w, content_h);
+                    let web_viewport = Rect::new(
+                        safe_area_rect.x.saturating_add(sidebar_w),
+                        content_y,
+                        safe_area_rect.width.saturating_sub(sidebar_w),
+                        content_h,
+                    );
+                    (chrome_bar, tab_sidebar, web_viewport)
+                }
+                ChromePlacement::BottomReachableBar => {
+                    let web_h = safe_area_rect.height.saturating_sub(bar_h);
+                    let chrome_y = safe_area_rect.y.saturating_add(web_h);
+                    let chrome_bar = Rect::new(
+                        safe_area_rect.x,
+                        chrome_y,
+                        safe_area_rect.width,
+                        bar_h,
+                    );
+                    let web_viewport = Rect::new(
+                        safe_area_rect.x,
+                        safe_area_rect.y,
+                        safe_area_rect.width,
+                        web_h,
+                    );
+                    // Phone slide-over tab drawer overlays the left side of the web viewport
+                    // above the bottom chrome bar when opened.
+                    let drawer_w = ((u64::from(safe_area_rect.width) * 4) / 5)
+                        .min(320)
+                        .min(u64::from(safe_area_rect.width)) as u32;
+                    let tab_drawer = Rect::new(
+                        safe_area_rect.x,
+                        safe_area_rect.y,
+                        drawer_w,
+                        web_h,
+                    );
+                    (chrome_bar, tab_drawer, web_viewport)
+                }
+            }
+        };
+
+        let [
+            tab_drawer_toggle_rect,
+            address_bar_rect,
+            handoff_switch_rect,
+            emergency_stop_rect,
+            settings_button_rect,
+        ] = Self::compute_chrome_controls(chrome_bar_rect, form_factor, min_touch_target_px);
+
+        Self {
+            viewport,
+            form_factor,
+            mode,
+            chrome_placement,
+            show_tab_sidebar,
+            min_touch_target_px,
+            safe_area,
+            safe_area_rect,
+            chrome_bar_rect,
+            address_bar_rect,
+            handoff_switch_rect,
+            emergency_stop_rect,
+            settings_button_rect,
+            tab_drawer_toggle_rect,
+            tab_sidebar_rect,
+            web_viewport_rect,
         }
     }
 
     /// Returns the deterministic sequential focus order for this layout (WCAG 2.2 SC 2.4.3).
+    ///
+    /// Excludes [`ChromeFocusTarget::TabTree`] when [`Self::show_tab_sidebar`] is `false`.
     #[must_use]
     pub const fn focus_landmarks(&self) -> &[ChromeFocusTarget] {
-        &self.focus_landmarks
+        match (self.form_factor, self.show_tab_sidebar) {
+            (DeviceFormFactor::Phone, false) => &PHONE_FOCUS_LANDMARKS,
+            (DeviceFormFactor::Phone, true) => &PHONE_WITH_SIDEBAR_FOCUS_LANDMARKS,
+            (DeviceFormFactor::Desktop | DeviceFormFactor::Tablet, false) => {
+                &DESKTOP_WITHOUT_SIDEBAR_FOCUS_LANDMARKS
+            }
+            (DeviceFormFactor::Desktop | DeviceFormFactor::Tablet, true) => {
+                &DESKTOP_FOCUS_LANDMARKS
+            }
+        }
     }
 }
 
@@ -185,7 +548,12 @@ mod tests {
         assert!(!phone.show_tab_sidebar);
         assert!(phone.min_touch_target_px >= 48);
         assert_eq!(phone.focus_landmarks()[0], ChromeFocusTarget::WebViewport);
-        assert!(phone.focus_landmarks().contains(&ChromeFocusTarget::TabTree));
+        assert!(
+            !phone
+                .focus_landmarks()
+                .contains(&ChromeFocusTarget::TabTree),
+            "TabTree must be excluded from phone focus cycle while show_tab_sidebar is false"
+        );
         assert!(phone.focus_landmarks().contains(&ChromeFocusTarget::UrlBar));
 
         let tablet = ResponsiveLayout::from_viewport(
@@ -209,10 +577,10 @@ mod tests {
 
     #[test]
     fn all_layouts_satisfy_wcag_target_size_minimum_and_unique_landmarks() {
-        for viewport in [
-            ViewportSize::new(1440, 900, 1.0),
-            ViewportSize::new(820, 1180, 2.0),
-            ViewportSize::new(390, 844, 3.0),
+        for (viewport, expected_len) in [
+            (ViewportSize::new(1440, 900, 1.0), 6),
+            (ViewportSize::new(820, 1180, 2.0), 6),
+            (ViewportSize::new(390, 844, 3.0), 5),
         ] {
             let layout = ResponsiveLayout::from_viewport(viewport, SafeAreaInsets::default());
             assert!(
@@ -220,7 +588,7 @@ mod tests {
                 "WCAG 2.2 SC 2.5.8 requires at least 24px minimum target size"
             );
             let landmarks = layout.focus_landmarks();
-            assert_eq!(landmarks.len(), 6);
+            assert_eq!(landmarks.len(), expected_len);
             for (idx, target) in landmarks.iter().enumerate() {
                 assert!(
                     !landmarks[idx + 1..].contains(target),
@@ -228,6 +596,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rect_contains_rejects_non_finite_negative_and_out_of_bounds_coordinates() {
+        let rect = Rect::new(10, 20, 100, 50);
+        assert!(rect.contains(10.0, 20.0));
+        assert!(rect.contains(109.99, 69.99));
+        assert!(!rect.contains(110.0, 20.0));
+        assert!(!rect.contains(10.0, 70.0));
+        assert!(!rect.contains(9.99, 20.0));
+        assert!(!rect.contains(-1.0, 25.0));
+        assert!(!rect.contains(15.0, -0.01));
+        assert!(!rect.contains(f32::NAN, 25.0));
+        assert!(!rect.contains(15.0, f32::NAN));
+        assert!(!rect.contains(f32::INFINITY, 25.0));
+        assert!(!rect.contains(15.0, f32::NEG_INFINITY));
+
+        let empty = Rect::new(10, 20, 0, 50);
+        assert!(!empty.contains(10.0, 20.0));
+
+        // Large u32 coordinates must never overflow or panic.
+        let extreme = Rect::new(u32::MAX - 10, u32::MAX - 10, 100, 100);
+        assert!(!extreme.contains(0.0, 0.0));
+        assert!(!extreme.contains(f32::MAX, f32::MAX));
+    }
+
+    #[test]
+    fn computes_non_overlapping_safe_area_chrome_geometry_across_profiles() {
+        let cases = [
+            (
+                ViewportSize::new(390, 844, 3.0),
+                SafeAreaInsets {
+                    top: 47,
+                    bottom: 34,
+                    left: 0,
+                    right: 0,
+                },
+                48_u32,
+            ),
+            (
+                ViewportSize::new(820, 1180, 2.0),
+                SafeAreaInsets {
+                    top: 24,
+                    bottom: 20,
+                    left: 0,
+                    right: 0,
+                },
+                44_u32,
+            ),
+            (
+                ViewportSize::new(1440, 900, 1.0),
+                SafeAreaInsets::default(),
+                32_u32,
+            ),
+        ];
+
+        for (viewport, safe_area, expected_min_target) in cases {
+            let layout = ResponsiveLayout::from_viewport(viewport, safe_area);
+            assert_eq!(layout.viewport, viewport);
+            assert_eq!(layout.min_touch_target_px, expected_min_target);
+            assert!(!layout.safe_area_rect.is_empty());
+
+            // Chrome bar and web viewport are strictly inside safe_area_rect and non-overlapping.
+            assert!(layout.safe_area_rect.contains_rect(&layout.chrome_bar_rect));
+            assert!(layout.safe_area_rect.contains_rect(&layout.web_viewport_rect));
+            assert!(layout.safe_area_rect.contains_rect(&layout.tab_sidebar_rect));
+            assert!(!layout.chrome_bar_rect.intersects(&layout.web_viewport_rect));
+            assert!(!layout.chrome_bar_rect.intersects(&layout.tab_sidebar_rect));
+
+            if layout.show_tab_sidebar {
+                assert!(!layout.tab_sidebar_rect.intersects(&layout.web_viewport_rect));
+                assert_eq!(layout.chrome_bar_rect.y, layout.safe_area_rect.y);
+            } else {
+                assert_eq!(layout.chrome_bar_rect.bottom(), layout.safe_area_rect.bottom());
+            }
+
+            // All 5 interactive chrome bar controls are strictly inside chrome_bar_rect,
+            // mutually non-overlapping, and satisfy min_touch_target_px.
+            let controls = [
+                layout.tab_drawer_toggle_rect,
+                layout.address_bar_rect,
+                layout.handoff_switch_rect,
+                layout.emergency_stop_rect,
+                layout.settings_button_rect,
+            ];
+            for (i, ctrl) in controls.iter().enumerate() {
+                assert!(layout.chrome_bar_rect.contains_rect(ctrl));
+                assert!(ctrl.width >= expected_min_target);
+                assert!(ctrl.height >= expected_min_target);
+                for other in &controls[i + 1..] {
+                    assert!(!ctrl.intersects(other));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_viewport_with_override_applies_explicit_form_factor() {
+        let desktop_vp = ViewportSize::new(1440, 900, 1.0);
+        let forced_phone = ResponsiveLayout::from_viewport_with_override(
+            desktop_vp,
+            SafeAreaInsets::default(),
+            Some(DeviceFormFactor::Phone),
+        );
+        assert_eq!(forced_phone.form_factor, DeviceFormFactor::Phone);
+        assert_eq!(forced_phone.mode, LayoutMode::PhoneCompactSinglePane);
+        assert_eq!(
+            forced_phone.chrome_placement,
+            ChromePlacement::BottomReachableBar
+        );
+        assert!(!forced_phone.show_tab_sidebar);
+        assert_eq!(forced_phone.min_touch_target_px, 48);
+        assert!(!forced_phone
+            .focus_landmarks()
+            .contains(&ChromeFocusTarget::TabTree));
+
+        let phone_vp = ViewportSize::new(390, 844, 3.0);
+        let forced_desktop = ResponsiveLayout::from_viewport_with_override(
+            phone_vp,
+            SafeAreaInsets::default(),
+            Some(DeviceFormFactor::Desktop),
+        );
+        assert_eq!(forced_desktop.form_factor, DeviceFormFactor::Desktop);
+        assert_eq!(forced_desktop.mode, LayoutMode::DesktopMultiPane);
+        assert!(forced_desktop.show_tab_sidebar);
+        assert_eq!(forced_desktop.min_touch_target_px, 32);
     }
 
     #[test]

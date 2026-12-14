@@ -52,6 +52,8 @@ mod bootstrap;
 mod browsing;
 mod handoff_ui;
 mod mcp_stdio;
+mod media_editor;
+mod metadata_inspector;
 mod navigation;
 mod pre_auth;
 mod privacy_migration;
@@ -63,6 +65,9 @@ mod terminal_runner;
 #[cfg(test)]
 mod tests;
 pub mod tls_policy;
+mod ui_controls;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use agent_mcp::SharedStateOrchestrator;
 use browser_core::authorization::ZeroizingOAuthCookieVault;
@@ -73,11 +78,12 @@ use browser_core::{
 use browser_migrator::JsonPortableMigrator;
 use browser_ui::{HeadlessUiShell, HostBridgeState, LayoutMode};
 use file_normalizer::converter::BidirectionalFormatConverter;
+use file_normalizer::{FileMetadataInspector, MediaEditResult, PostCaptureMediaEditor};
 use media_describer::MetadataFallbackDescriber;
 use pre_auth::PendingPreAuthRequest;
 use serde::{Deserialize, Serialize};
 use web_engine::PureRustWebEngine;
-use web_engine::translation::WebPageTranslationEngine;
+use web_engine::translation::{AgentTranslationOverride, WebPageTranslationEngine};
 
 pub use accessibility_bridge::{
     map_aria_role_to_viewport_role, project_semantic_graph_to_viewport_subtree,
@@ -88,11 +94,16 @@ pub use ai_inspector::AiInspectorExecutionOutcome;
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
 pub use mcp_stdio::{default_mcp_stdio_config, parse_mcp_framing};
+pub use media_editor::{MAX_STORED_MEDIA_CAPTURES, MediaEditorCommandOutcome};
+pub use metadata_inspector::{
+    MAX_INSPECTABLE_FILES, MetadataInspectorCommandOutcome, project_metadata_report_to_ui_summary,
+};
 pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome, PreAuthWithMessageResolutionOutcome};
 pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_capture};
 #[cfg(feature = "desktop-profiles")]
 pub use terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
 pub use tls_policy::TlsProviderProfile;
+pub use ui_controls::{ChatModerationOutcome, TranslationOverrideOutcome};
 pub use web_engine::{
     MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
 };
@@ -150,5 +161,13 @@ pub struct BrowserApp {
     pending_pre_auth: Option<PendingPreAuthRequest>,
     translation_engine: WebPageTranslationEngine,
     format_converter: BidirectionalFormatConverter,
+    post_capture_media_editor: PostCaptureMediaEditor,
+    file_metadata_inspector: FileMetadataInspector,
+    stored_media_captures: BTreeMap<String, media_editor::StoredMediaCapture>,
+    last_media_edit_result: Option<MediaEditResult>,
+    inspectable_files: BTreeMap<String, metadata_inspector::InspectableFileRecord>,
+    active_agent_translation_override: AgentTranslationOverride,
+    manually_banned_chat_participants: BTreeMap<String, String>,
+    silenced_chat_participants: BTreeSet<String>,
     inspector_entry_seq: u64,
 }

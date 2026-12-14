@@ -108,20 +108,30 @@ impl BrowserApp {
     /// accepted messages into the Live AI Inspector and redacted action log.
     ///
     /// # Errors
-    /// Returns [`AgentError::Bridge`] if text-only validation, length cap, rate limit, permanent
-    /// ban, taint monotonicity, capability isolation, pause state, or circuit-breaker checks
-    /// reject the message.
+    /// Returns [`AgentError::TaintDenied`] if the sender is silenced or manually banned by a human
+    /// operator, or [`AgentError::Bridge`] if text-only validation, length cap, rate limit,
+    /// permanent ban, taint monotonicity, capability isolation, pause state, or circuit-breaker
+    /// checks reject the message.
     pub fn multi_agent_send_text_message_at(
         &mut self,
         request: BridgeMessageRequest,
         now_ms: u64,
     ) -> Result<BridgeMessage, AgentError> {
-        let message = self
+        self.enforce_chat_moderation_before_send(&request.sender_id)?;
+        let result = self
             .orchestrator
             .multi_agent_bridge()
-            .send_message_at(request, now_ms)?;
-        self.record_bridge_message_ui_and_log(&message);
-        Ok(message)
+            .send_message_at(request, now_ms);
+        match result {
+            Ok(message) => {
+                self.record_bridge_message_ui_and_log(&message);
+                Ok(message)
+            }
+            Err(err) => {
+                self.sync_multi_agent_moderation_ui();
+                Err(AgentError::Bridge(err))
+            }
+        }
     }
 
     fn next_inspector_entry_id(&mut self) -> u64 {
@@ -189,12 +199,18 @@ impl BrowserApp {
         &mut self,
         request: BridgeMessageRequest,
     ) -> Result<BridgeMessage, AgentError> {
-        let message = self
-            .orchestrator
-            .multi_agent_bridge()
-            .send_message(request)?;
-        self.record_bridge_message_ui_and_log(&message);
-        Ok(message)
+        self.enforce_chat_moderation_before_send(&request.sender_id)?;
+        let result = self.orchestrator.multi_agent_bridge().send_message(request);
+        match result {
+            Ok(message) => {
+                self.record_bridge_message_ui_and_log(&message);
+                Ok(message)
+            }
+            Err(err) => {
+                self.sync_multi_agent_moderation_ui();
+                Err(AgentError::Bridge(err))
+            }
+        }
     }
 
     fn record_bridge_message_ui_and_log(&mut self, message: &BridgeMessage) {

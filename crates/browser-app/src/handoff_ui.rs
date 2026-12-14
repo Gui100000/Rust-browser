@@ -215,9 +215,12 @@ impl BrowserApp {
     }
 
     /// Drains and applies queued [`ShellActionCommand::BrowserControl`],
-    /// [`ShellActionCommand::TabContext`], and [`ShellActionCommand::PreAuthDecisionWithMessage`]
-    /// commands emitted by [`HeadlessUiShell`], while preserving all other queued commands
-    /// (`PreAuthDecision`, `AiInspector`, `ActionLog`) in FIFO order.
+    /// [`ShellActionCommand::TabContext`], [`ShellActionCommand::PreAuthDecisionWithMessage`],
+    /// [`ShellActionCommand::TranslationOverride`], [`ShellActionCommand::MultiAgentChatModeration`],
+    /// [`ShellActionCommand::PostCaptureMediaEdit`], and
+    /// [`ShellActionCommand::FileMetadataInspect`] commands emitted by [`HeadlessUiShell`],
+    /// while preserving all other queued commands (`PreAuthDecision`, `AiInspector`, `ActionLog`)
+    /// in FIFO order.
     pub fn drain_and_apply_shell_commands(&mut self) {
         self.drain_and_apply_browser_control_commands();
         let queued = self.ui.drain_shell_commands();
@@ -242,6 +245,23 @@ impl BrowserApp {
                         TrustLevel::UserDirect,
                         &rationale,
                     );
+                }
+                ShellActionCommand::TranslationOverride(translation_cmd) => {
+                    let _ = self.handle_translation_override_command(
+                        translation_cmd,
+                        TrustLevel::UserDirect,
+                    );
+                }
+                ShellActionCommand::MultiAgentChatModeration(moderation_cmd) => {
+                    let _ =
+                        self.handle_chat_moderation_command(moderation_cmd, TrustLevel::UserDirect);
+                }
+                ShellActionCommand::PostCaptureMediaEdit(media_cmd) => {
+                    let _ = self.handle_media_editor_command(media_cmd, TrustLevel::UserDirect);
+                }
+                ShellActionCommand::FileMetadataInspect(metadata_cmd) => {
+                    let _ = self
+                        .handle_metadata_inspector_command(metadata_cmd, TrustLevel::UserDirect);
                 }
                 other => {
                     self.ui.push_shell_command(other);

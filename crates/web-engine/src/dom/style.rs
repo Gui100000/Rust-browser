@@ -77,6 +77,10 @@ impl CssDisplay {
 }
 
 /// Computed CSS properties for a DOM element.
+///
+/// Populated during stylesheet cascade via [`super::DomDocument::parse_html`] (using default
+/// desktop [`super::MediaQueryContext`]) or explicitly via
+/// [`super::DomDocument::parse_html_with_media`] / [`super::DomDocument::compute_styles_with_media`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputedStyle {
     /// Computed `display` box mode.

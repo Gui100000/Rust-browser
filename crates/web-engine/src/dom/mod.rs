@@ -4,6 +4,7 @@
 //! `MPL-2.0` CSS parser dependencies.
 
 mod css;
+mod media;
 mod parser;
 mod style;
 
@@ -15,7 +16,12 @@ use std::collections::BTreeMap;
 use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
 
-pub use self::css::{parse_css_declarations, parse_css_rules};
+pub use self::css::{parse_css_declarations, parse_css_rules, parse_stylesheet_for_media};
+pub use self::media::{
+    DEFAULT_ROOT_FONT_SIZE_PX, MAX_MEDIA_CSS_BYTES, MAX_MEDIA_NESTING_DEPTH,
+    MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation, MediaQueryContext,
+    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, evaluate_media_query_list,
+};
 pub use self::style::{ComputedStyle, CssDisplay, CssRule, CssWhiteSpace};
 
 use self::css::{
@@ -110,15 +116,23 @@ pub struct DomDocument {
 }
 
 impl DomDocument {
-    /// Parses an HTML document string using `html5ever` and computes CSS styles.
+    /// Parses an HTML document string using `html5ever` and computes CSS styles using the
+    /// default desktop [`MediaQueryContext`].
     #[must_use]
     pub fn parse_html(html: &str) -> Self {
+        Self::parse_html_with_media(html, &MediaQueryContext::default())
+    }
+
+    /// Parses an HTML document string using `html5ever` and computes CSS styles with `@media`
+    /// rules evaluated against `media`.
+    #[must_use]
+    pub fn parse_html_with_media(html: &str, media: &MediaQueryContext) -> Self {
         let sink = ArenaTreeSink::new();
         let mut doc = parse_document(sink, Default::default())
             .from_utf8()
             .one(html.as_bytes());
         doc.collect_styles_and_scripts();
-        doc.compute_styles();
+        doc.compute_styles_with_media(media);
         doc
     }
 
@@ -235,10 +249,15 @@ impl DomDocument {
         self.scripts = scripts;
     }
 
-    fn compute_styles(&mut self) {
+    /// Recomputes CSS styles across the entire document with `@media` rules evaluated against
+    /// `media`.
+    ///
+    /// Matching `@media` rules participate in the cascade in source order, while non-matching
+    /// `@media` blocks are skipped.
+    pub fn compute_styles_with_media(&mut self, media: &MediaQueryContext) {
         let mut rules = Vec::new();
         for css in &self.stylesheets {
-            rules.extend(parse_css_rules(css));
+            rules.extend(parse_stylesheet_for_media(css, media));
         }
 
         let selector_index = SelectorIndex::build(&rules);

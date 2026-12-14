@@ -66,4 +66,46 @@ impl GranularSettingsModel {
     pub fn disable_shortcut(&mut self, action: ShortcutAction) {
         self.shortcuts.disable(action);
     }
+
+    /// Returns `font_scale` clamped to `[0.5, 3.0]`, replacing non-finite values with `1.0`.
+    #[must_use]
+    pub fn sanitized_font_scale(&self) -> f32 {
+        if self.font_scale.is_finite() {
+            self.font_scale.clamp(0.5, 3.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_font_scale_handles_non_finite_and_out_of_bounds_values() {
+        let mut settings = GranularSettingsModel::default();
+
+        for (raw, expected) in [
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+            (0.1, 0.5),
+            (0.5, 0.5),
+            (1.5, 1.5),
+            (3.0, 3.0),
+            (99.0, 3.0),
+        ] {
+            settings.font_scale = raw;
+            let sanitized = settings.sanitized_font_scale();
+            assert!(
+                sanitized.is_finite(),
+                "sanitized_font_scale must be finite for input {raw}"
+            );
+            assert!(
+                (sanitized - expected).abs() < f32::EPSILON,
+                "expected {expected} for font_scale={raw}, got {sanitized}"
+            );
+        }
+    }
 }

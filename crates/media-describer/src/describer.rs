@@ -40,24 +40,35 @@ impl MediaDescriber for MetadataFallbackDescriber {
                 return Err(MediaError::EmptyUri);
             }
 
-            let summary = match &metadata.alt_text {
-                Some(alt) if !alt.trim().is_empty() => alt.trim().to_owned(),
-                _ => match (metadata.kind, metadata.width, metadata.height) {
-                    (MediaKind::Image, Some(w), Some(h)) => {
-                        format!("Image ({w}x{h}, {})", metadata.mime_type)
+            let valid_alt = metadata
+                .alt_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mime = match metadata.mime_type.trim() {
+                "" => "application/octet-stream",
+                non_empty => non_empty,
+            };
+
+            let summary = match valid_alt {
+                Some(alt) => alt.to_owned(),
+                None => match (metadata.kind, metadata.width, metadata.height) {
+                    (MediaKind::Image, Some(w), Some(h)) if w > 0 && h > 0 => {
+                        format!("Image ({w}x{h}, {mime})")
                     }
-                    (MediaKind::Video, Some(w), Some(h)) => {
-                        format!("Video ({w}x{h}, {})", metadata.mime_type)
+                    (MediaKind::Video, Some(w), Some(h)) if w > 0 && h > 0 => {
+                        format!("Video ({w}x{h}, {mime})")
                     }
-                    (MediaKind::Audio, _, _) => format!("Audio ({})", metadata.mime_type),
-                    (kind, _, _) => format!("{kind:?} ({})", metadata.mime_type),
+                    (MediaKind::Audio, _, _) => format!("Audio ({mime})"),
+                    (kind, _, _) => format!("{kind:?} ({mime})"),
                 },
             };
 
             Ok(MediaDescription {
                 summary,
                 ocr_text: None,
-                confidence: if metadata.alt_text.is_some() { 0.9 } else { 0.4 },
+                confidence: if valid_alt.is_some() { 0.9 } else { 0.4 },
             })
         })
     }
@@ -94,6 +105,7 @@ mod tests {
 
         let desc = block_on_ready(describer.describe(&with_alt)).expect("should describe image");
         assert_eq!(desc.summary, "Rust Browser Logo");
+        assert!((desc.confidence - 0.9).abs() < f32::EPSILON);
 
         let without_alt = MediaMetadata {
             alt_text: None,
@@ -102,5 +114,102 @@ mod tests {
         let fallback =
             block_on_ready(describer.describe(&without_alt)).expect("fallback should succeed");
         assert_eq!(fallback.summary, "Image (256x256, image/png)");
+        assert!((fallback.confidence - 0.4).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn rejects_empty_and_whitespace_only_uri() {
+        let describer = MetadataFallbackDescriber;
+        for uri in ["", "   \t\n "] {
+            let meta = MediaMetadata {
+                uri: uri.to_owned(),
+                kind: MediaKind::Image,
+                mime_type: "image/png".to_owned(),
+                width: Some(100),
+                height: Some(100),
+                duration_ms: None,
+                alt_text: None,
+            };
+            assert_eq!(
+                block_on_ready(describer.describe(&meta)),
+                Err(MediaError::EmptyUri)
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_alt_text_uses_fallback_summary_and_low_confidence() {
+        let describer = MetadataFallbackDescriber;
+        let meta = MediaMetadata {
+            uri: "https://example.org/banner.webp".to_owned(),
+            kind: MediaKind::Image,
+            mime_type: "image/webp".to_owned(),
+            width: Some(800),
+            height: Some(200),
+            duration_ms: None,
+            alt_text: Some("   \t\n  ".to_owned()),
+        };
+
+        let desc = block_on_ready(describer.describe(&meta)).expect("should fall back");
+        assert_eq!(desc.summary, "Image (800x200, image/webp)");
+        assert!((desc.confidence - 0.4).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn empty_mime_type_and_zero_dimensions_are_sanitized() {
+        let describer = MetadataFallbackDescriber;
+        for (width, height) in [(Some(0), Some(256)), (Some(256), Some(0)), (Some(0), Some(0))] {
+            let meta = MediaMetadata {
+                uri: "https://example.org/blob".to_owned(),
+                kind: MediaKind::Image,
+                mime_type: "   ".to_owned(),
+                width,
+                height,
+                duration_ms: None,
+                alt_text: None,
+            };
+            let desc = block_on_ready(describer.describe(&meta)).expect("should succeed");
+            assert_eq!(desc.summary, "Image (application/octet-stream)");
+            assert!((desc.confidence - 0.4).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn describes_video_and_audio_modalities() {
+        let describer = MetadataFallbackDescriber;
+
+        let video = MediaMetadata {
+            uri: "https://example.org/clip.mp4".to_owned(),
+            kind: MediaKind::Video,
+            mime_type: "video/mp4".to_owned(),
+            width: Some(1920),
+            height: Some(1080),
+            duration_ms: Some(12_000),
+            alt_text: None,
+        };
+        let video_desc = block_on_ready(describer.describe(&video)).expect("video should succeed");
+        assert_eq!(video_desc.summary, "Video (1920x1080, video/mp4)");
+        assert!((video_desc.confidence - 0.4).abs() < f32::EPSILON);
+
+        let zero_dim_video = MediaMetadata {
+            width: Some(0),
+            ..video
+        };
+        let zero_video_desc =
+            block_on_ready(describer.describe(&zero_dim_video)).expect("video fallback");
+        assert_eq!(zero_video_desc.summary, "Video (video/mp4)");
+
+        let audio = MediaMetadata {
+            uri: "https://example.org/podcast.mp3".to_owned(),
+            kind: MediaKind::Audio,
+            mime_type: String::new(),
+            width: None,
+            height: None,
+            duration_ms: Some(60_000),
+            alt_text: None,
+        };
+        let audio_desc = block_on_ready(describer.describe(&audio)).expect("audio should succeed");
+        assert_eq!(audio_desc.summary, "Audio (application/octet-stream)");
+        assert!((audio_desc.confidence - 0.4).abs() < f32::EPSILON);
     }
 }

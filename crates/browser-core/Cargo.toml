@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Core Pure-Rust domain types, triple-mode handoff state machine, circuit breaker, taint firewall, and cross-device abstractions."
 
 [dependencies]

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Unified Headless + GUI entrypoint structured as an embeddable library for Desktop, Android, and iOS host shells."
 
 [features]

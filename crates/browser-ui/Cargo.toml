@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Responsive, touch-and-desktop-ready UI architecture boundaries for PC, Tablet, and Phone."
 
 [dependencies]

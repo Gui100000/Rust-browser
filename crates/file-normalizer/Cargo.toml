@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "4-channel document normalization bundle types (raw, markdown, semantic_graph, code_blocks) with 100% code indentation preservation."
 
 [features]

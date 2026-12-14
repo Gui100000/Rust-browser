@@ -5,17 +5,20 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use browser_core::{
-    ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
-    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, ByokProviderRef, CircuitBreakerStatus,
-    ControlMode, CoreError, DEFAULT_TERMINAL_OUTPUT_CAP_BYTES, DEFAULT_TERMINAL_TIMEOUT_MS,
-    DefaultTaintFirewall, DeviceFormFactor, DisabledTerminalBackend, HandoffController,
-    HandoffReason, HandoffResolution, HandoffState, HookDecision, InMemoryAuditSink,
-    InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook, LlmProviderId,
-    MerkleCircuitBreaker, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision,
-    RightsMetadata, RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy, SkillManifest,
-    SkillRegistry, TabId, TaintDecision, TaintFirewall, TerminalBackend, TerminalCommandRequest,
-    TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig, WasiExecutionRequest,
-    WasiResourceLimits, WasiSandbox, redact_sensitive_text,
+    ActionActorSegment, ActionLogAnalyzer, ActionLogAnalyzerConfig, ActionLogFileFormat,
+    ActionLogFilter, ActionOutcome, ActionRiskLevel, ActionSensitivity, ActionSeverity,
+    ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker, AuditEventKind,
+    AuditOutcome, AuditRecord, AuditSink, BrowserActionLogEntry, BrowserActionLogStore,
+    ByokProviderRef, CircuitBreakerStatus, ControlMode, CoreError,
+    DEFAULT_TERMINAL_OUTPUT_CAP_BYTES, DEFAULT_TERMINAL_TIMEOUT_MS, DefaultTaintFirewall,
+    DeviceFormFactor, DisabledTerminalBackend, GrantDuration, HandoffController, HandoffReason,
+    HandoffResolution, HandoffState, HookDecision, InMemoryAuditSink, InMemoryHookBus,
+    InMemorySkillRegistry, LifecycleEvent, LifecycleHook, LlmProviderId, MerkleCircuitBreaker,
+    NavigationPolicy, PolicyCheckingWasiSandbox, PreAuthorizationScope, PreAuthorizationStore,
+    RightsDecision, RightsMetadata, RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy,
+    SkillManifest, SkillRegistry, TabId, TaintDecision, TaintFirewall, TerminalBackend,
+    TerminalCommandRequest, TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig,
+    WasiExecutionRequest, WasiResourceLimits, WasiSandbox, redact_sensitive_text,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
@@ -36,6 +39,9 @@ use crate::protocol::{
 use crate::rollback::{
     ActionActor, ActionCheckpoint, ActionCheckpointId, ActionRollbackJournal, ActionSnapshot,
     RollbackError, RollbackNotice, RollbackReceipt,
+};
+use crate::session_handoff::{
+    HandoffPacket, SessionHandoffError, SessionHandoffId, SessionHandoffWorkspace,
 };
 
 /// Maximum number of concurrent active MCP resource subscriptions per orchestrator.
@@ -92,12 +98,832 @@ pub(crate) fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
                 message: err.to_string(),
             },
         },
+        AgentError::SessionHandoff(err) => match err {
+            SessionHandoffError::TaintEscalationDenied { .. } => AuditOutcome::Denied {
+                reason: err.to_string(),
+            },
+            SessionHandoffError::InvalidHandoffId(_)
+            | SessionHandoffError::EmptyField(_)
+            | SessionHandoffError::LimitExceeded { .. }
+            | SessionHandoffError::UnsupportedSchemaVersion { .. }
+            | SessionHandoffError::PacketNotFound(_) => AuditOutcome::Error {
+                message: err.to_string(),
+            },
+        },
         AgentError::Core(_)
         | AgentError::Engine(_)
         | AgentError::Rollback(_)
         | AgentError::Protocol(_) => AuditOutcome::Error {
             message: err.to_string(),
         },
+    }
+}
+
+pub(crate) const fn action_log_segment_for_actor(
+    actor: &ActorIdentity,
+    mode: ControlMode,
+) -> ActionActorSegment {
+    match actor {
+        ActorIdentity::Human => ActionActorSegment::Human,
+        ActorIdentity::AutonomousAgent { .. } => ActionActorSegment::AiAgent,
+        ActorIdentity::HeadlessGrounding { .. } => ActionActorSegment::NonAgenticLlm,
+        ActorIdentity::AnonymousUntrusted => match mode {
+            ControlMode::HumanGui => ActionActorSegment::Human,
+            ControlMode::HeadlessGrounding => ActionActorSegment::NonAgenticLlm,
+            ControlMode::AutonomousAgent | ControlMode::Collaborative => {
+                ActionActorSegment::AiAgent
+            }
+        },
+    }
+}
+
+pub(crate) fn action_log_actor_id(actor: &ActorIdentity) -> String {
+    match actor {
+        ActorIdentity::Human => "human".to_owned(),
+        ActorIdentity::AutonomousAgent { agent_id } => agent_id.clone(),
+        ActorIdentity::HeadlessGrounding { client_id } => client_id.clone(),
+        ActorIdentity::AnonymousUntrusted => "anonymous_untrusted".to_owned(),
+    }
+}
+
+pub(crate) fn action_log_classification_for_error(
+    err: &AgentError,
+) -> (ActionSeverity, ActionOutcome, &'static str) {
+    match err {
+        AgentError::HumanApprovalRequired(_) => (
+            ActionSeverity::Warning,
+            ActionOutcome::WaitingForHuman,
+            "HUMAN_APPROVAL_REQUIRED",
+        ),
+        AgentError::CircuitBreakerTripped => (
+            ActionSeverity::Warning,
+            ActionOutcome::WaitingForHuman,
+            "CIRCUIT_BREAKER_TRIPPED",
+        ),
+        AgentError::TaintDenied(_) => (
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+            "TAINT_DENIED",
+        ),
+        AgentError::NavigationBlocked(_) => (
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+            "NAVIGATION_BLOCKED",
+        ),
+        AgentError::HookBlocked(_) => (
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+            "HOOK_BLOCKED",
+        ),
+        AgentError::RightsOptOutBlocked { .. } => (
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+            "RIGHTS_OPT_OUT_BLOCKED",
+        ),
+        AgentError::ZeroTokenSleepActive => (
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+            "ZERO_TOKEN_SLEEP",
+        ),
+        AgentError::SessionHandoff(SessionHandoffError::TaintEscalationDenied { .. }) => (
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+            "HANDOFF_TAINT_ESCALATION",
+        ),
+        AgentError::SessionHandoff(_) => (
+            ActionSeverity::Error,
+            ActionOutcome::Failed,
+            "SESSION_HANDOFF_ERROR",
+        ),
+        AgentError::Bridge(bridge_err) => match bridge_err {
+            BridgeError::TaintEscalationDenied { .. }
+            | BridgeError::NonAgenticPrivilegeDenied { .. }
+            | BridgeError::HumanAuthorizationRequired(_)
+            | BridgeError::ChannelPaused { .. }
+            | BridgeError::ParticipantTerminated(_) => (
+                ActionSeverity::Blocked,
+                ActionOutcome::DeniedByPolicy,
+                "BRIDGE_POLICY_DENIED",
+            ),
+            BridgeError::CircuitBreakerTripped { .. } => (
+                ActionSeverity::Warning,
+                ActionOutcome::WaitingForHuman,
+                "BRIDGE_CIRCUIT_BREAKER",
+            ),
+            BridgeError::InvalidParticipant(_)
+            | BridgeError::ParticipantNotFound(_)
+            | BridgeError::InvalidChannelId(_)
+            | BridgeError::PayloadTooLarge { .. }
+            | BridgeError::QueueFull { .. }
+            | BridgeError::MessageNotFound { .. } => {
+                (ActionSeverity::Error, ActionOutcome::Failed, "BRIDGE_ERROR")
+            }
+        },
+        AgentError::Rollback(_) => (
+            ActionSeverity::Error,
+            ActionOutcome::Failed,
+            "ROLLBACK_ERROR",
+        ),
+        AgentError::Core(_) => (ActionSeverity::Error, ActionOutcome::Failed, "CORE_ERROR"),
+        AgentError::Engine(_) => (ActionSeverity::Error, ActionOutcome::Failed, "ENGINE_ERROR"),
+        AgentError::Protocol(_) => (
+            ActionSeverity::Error,
+            ActionOutcome::Failed,
+            "PROTOCOL_ERROR",
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_mcp_action_log(
+    store: &BrowserActionLogStore,
+    actor: &ActorIdentity,
+    mode: ControlMode,
+    trust: TrustLevel,
+    tab_id: Option<TabId>,
+    tool_name: &str,
+    target: Option<&str>,
+    summary: String,
+    correlation_id: Option<&str>,
+    error: Option<&AgentError>,
+) {
+    let segment = action_log_segment_for_actor(actor, mode);
+    let (severity, outcome, error_code) = match error {
+        None => (ActionSeverity::Info, ActionOutcome::Succeeded, None),
+        Some(err) => {
+            let (sev, out, code) = action_log_classification_for_error(err);
+            (sev, out, Some(code))
+        }
+    };
+    let mut entry = BrowserActionLogEntry::new(segment, tool_name, summary, severity, outcome)
+        .with_actor_id(action_log_actor_id(actor))
+        .with_trust_level(trust)
+        .with_tag("mcp");
+    if let Some(tid) = tab_id {
+        entry = entry.with_tab_id(tid.0);
+    }
+    if let Some(t) = target {
+        entry = entry.with_target(t);
+    }
+    if let Some(code) = error_code {
+        entry = entry.with_error_code(code);
+    }
+    if let Some(corr) = correlation_id {
+        entry = entry.with_tag(format!("correlation:{corr}"));
+    }
+    let _ = store.record(entry);
+}
+
+pub(crate) enum ActionLogDeleteTarget {
+    Ids(Vec<u64>),
+    Filter(Box<ActionLogFilter>),
+    ClearAll,
+}
+
+pub(crate) struct PreAuthCheckRequest {
+    pub origin: String,
+    pub action_kind: String,
+    pub sensitivity: ActionSensitivity,
+    pub actor: Option<String>,
+    pub session_id: Option<String>,
+}
+
+pub(crate) struct PreAuthGrantRequest {
+    pub scope: PreAuthorizationScope,
+    pub duration: GrantDuration,
+    pub max_risk_level: ActionRiskLevel,
+    pub human_rationale: String,
+}
+
+pub(crate) enum PreAuthRevokeTarget {
+    GrantId(String),
+    SessionId(String),
+}
+
+pub(crate) fn parse_handoff_save_arguments(
+    arguments: &serde_json::Value,
+) -> Result<(HandoffPacket, bool), AgentError> {
+    let include_markdown = parse_optional_bool(arguments, "include_markdown", true)?;
+    let packet_val = arguments.get("packet").unwrap_or(arguments);
+    let packet = serde_json::from_value::<HandoffPacket>(packet_val.clone()).map_err(|err| {
+        AgentError::Protocol(format!("invalid handoff_workspace_save arguments: {err}"))
+    })?;
+    Ok((packet, include_markdown))
+}
+
+pub(crate) fn parse_handoff_load_arguments(
+    arguments: &serde_json::Value,
+) -> Result<(Option<SessionHandoffId>, bool), AgentError> {
+    let include_markdown = parse_optional_bool(arguments, "include_markdown", true)?;
+    let handoff_id = match arguments.get("handoff_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(SessionHandoffId::new(
+            value
+                .as_str()
+                .ok_or_else(|| AgentError::Protocol("`handoff_id` must be a string".to_owned()))?
+                .to_owned(),
+        )),
+    };
+    Ok((handoff_id, include_markdown))
+}
+
+pub(crate) fn parse_handoff_list_arguments(
+    arguments: &serde_json::Value,
+) -> Result<Option<usize>, AgentError> {
+    match arguments.get("limit") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                AgentError::Protocol("`limit` must be a non-negative integer".to_owned())
+            })?;
+            Ok(Some(usize::try_from(raw).unwrap_or(usize::MAX)))
+        }
+    }
+}
+
+pub(crate) fn parse_handoff_delete_arguments(
+    arguments: &serde_json::Value,
+) -> Result<(Option<SessionHandoffId>, bool), AgentError> {
+    let clear_all = parse_optional_bool(arguments, "clear_all", false)?;
+    let handoff_id = match arguments.get("handoff_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(SessionHandoffId::new(
+            value
+                .as_str()
+                .ok_or_else(|| AgentError::Protocol("`handoff_id` must be a string".to_owned()))?
+                .to_owned(),
+        )),
+    };
+    if !clear_all && handoff_id.is_none() {
+        return Err(AgentError::Protocol(
+            "handoff_workspace_delete requires `handoff_id` or `clear_all: true`".to_owned(),
+        ));
+    }
+    Ok((handoff_id, clear_all))
+}
+
+pub(crate) fn parse_action_log_filter(
+    arguments: &serde_json::Value,
+) -> Result<ActionLogFilter, AgentError> {
+    let filter_val = arguments.get("filter").unwrap_or(arguments);
+    if filter_val.is_null() {
+        return Ok(ActionLogFilter::all());
+    }
+    let Some(obj) = filter_val.as_object() else {
+        return Err(AgentError::Protocol(
+            "action log `filter` must be a JSON object".to_owned(),
+        ));
+    };
+    if obj.is_empty() {
+        return Ok(ActionLogFilter::all());
+    }
+    if let Ok(full) = serde_json::from_value::<ActionLogFilter>(filter_val.clone()) {
+        return Ok(full);
+    }
+
+    let mut filter = ActionLogFilter::all();
+    if let Some(val) = obj.get("segments")
+        && !val.is_null()
+    {
+        filter.segments = serde_json::from_value(val.clone())
+            .map_err(|err| AgentError::Protocol(format!("invalid `segments`: {err}")))?;
+    }
+    if let Some(val) = obj.get("severities")
+        && !val.is_null()
+    {
+        filter.severities = serde_json::from_value(val.clone())
+            .map_err(|err| AgentError::Protocol(format!("invalid `severities`: {err}")))?;
+    }
+    if let Some(val) = obj.get("outcomes")
+        && !val.is_null()
+    {
+        filter.outcomes = serde_json::from_value(val.clone())
+            .map_err(|err| AgentError::Protocol(format!("invalid `outcomes`: {err}")))?;
+    }
+    if let Some(val) = obj.get("actor_id")
+        && !val.is_null()
+    {
+        filter.actor_id = Some(
+            val.as_str()
+                .ok_or_else(|| AgentError::Protocol("`actor_id` must be a string".to_owned()))?
+                .to_owned(),
+        );
+    }
+    if let Some(val) = obj.get("session_id")
+        && !val.is_null()
+    {
+        filter.session_id = Some(
+            val.as_str()
+                .ok_or_else(|| AgentError::Protocol("`session_id` must be a string".to_owned()))?
+                .to_owned(),
+        );
+    }
+    if let Some(val) = obj.get("tab_id")
+        && !val.is_null()
+    {
+        filter.tab_id = Some(
+            val.as_u64()
+                .ok_or_else(|| AgentError::Protocol("`tab_id` must be an integer".to_owned()))?,
+        );
+    }
+    if let Some(val) = obj.get("start_timestamp_ms")
+        && !val.is_null()
+    {
+        filter.start_timestamp_ms = Some(val.as_u64().ok_or_else(|| {
+            AgentError::Protocol("`start_timestamp_ms` must be an integer".to_owned())
+        })?);
+    }
+    if let Some(val) = obj.get("end_timestamp_ms")
+        && !val.is_null()
+    {
+        filter.end_timestamp_ms = Some(val.as_u64().ok_or_else(|| {
+            AgentError::Protocol("`end_timestamp_ms` must be an integer".to_owned())
+        })?);
+    }
+    if let Some(val) = obj.get("text_contains")
+        && !val.is_null()
+    {
+        filter.text_contains = Some(
+            val.as_str()
+                .ok_or_else(|| AgentError::Protocol("`text_contains` must be a string".to_owned()))?
+                .to_owned(),
+        );
+    }
+    if let Some(val) = obj.get("required_tags")
+        && !val.is_null()
+    {
+        filter.required_tags = parse_optional_string_vec(filter_val, "required_tags")?;
+    }
+    if let Some(val) = obj.get("offset")
+        && !val.is_null()
+    {
+        let raw = val
+            .as_u64()
+            .ok_or_else(|| AgentError::Protocol("`offset` must be an integer".to_owned()))?;
+        filter.offset = usize::try_from(raw).unwrap_or(usize::MAX);
+    }
+    if let Some(val) = obj.get("limit")
+        && !val.is_null()
+    {
+        let raw = val
+            .as_u64()
+            .ok_or_else(|| AgentError::Protocol("`limit` must be an integer".to_owned()))?;
+        filter.limit = Some(usize::try_from(raw).unwrap_or(usize::MAX));
+    }
+    Ok(filter)
+}
+
+pub(crate) fn parse_action_log_analyze_arguments(
+    arguments: &serde_json::Value,
+) -> Result<(ActionLogFilter, ActionLogAnalyzerConfig), AgentError> {
+    let filter = parse_action_log_filter(arguments)?;
+    let config = match arguments.get("config") {
+        None | Some(serde_json::Value::Null) => ActionLogAnalyzerConfig::default(),
+        Some(val) => serde_json::from_value::<ActionLogAnalyzerConfig>(val.clone())
+            .map_err(|err| AgentError::Protocol(format!("invalid analyzer `config`: {err}")))?,
+    };
+    Ok((filter, config))
+}
+
+pub(crate) fn parse_action_log_export_arguments(
+    arguments: &serde_json::Value,
+) -> Result<(ActionLogFileFormat, ActionLogFilter), AgentError> {
+    let format = match arguments.get("format") {
+        None | Some(serde_json::Value::Null) => ActionLogFileFormat::Json,
+        Some(val) => serde_json::from_value::<ActionLogFileFormat>(val.clone()).map_err(|err| {
+            AgentError::Protocol(format!("invalid action_log_export `format`: {err}"))
+        })?,
+    };
+    let filter = parse_action_log_filter(arguments)?;
+    Ok((format, filter))
+}
+
+pub(crate) fn parse_action_log_delete_arguments(
+    arguments: &serde_json::Value,
+) -> Result<ActionLogDeleteTarget, AgentError> {
+    if parse_optional_bool(arguments, "clear_all", false)? {
+        return Ok(ActionLogDeleteTarget::ClearAll);
+    }
+    if let Some(ids_val) = arguments.get("entry_ids")
+        && !ids_val.is_null()
+    {
+        let ids: Vec<u64> = serde_json::from_value(ids_val.clone())
+            .map_err(|err| AgentError::Protocol(format!("invalid `entry_ids` array: {err}")))?;
+        return Ok(ActionLogDeleteTarget::Ids(ids));
+    }
+    if arguments.get("filter").is_some_and(|v| !v.is_null()) {
+        let filter = parse_action_log_filter(arguments)?;
+        return Ok(ActionLogDeleteTarget::Filter(Box::new(filter)));
+    }
+    Err(AgentError::Protocol(
+        "action_log_delete requires `entry_ids`, `filter`, or `clear_all: true`".to_owned(),
+    ))
+}
+
+pub(crate) fn parse_pre_auth_check_arguments(
+    arguments: &serde_json::Value,
+) -> Result<PreAuthCheckRequest, AgentError> {
+    let origin = arguments
+        .get("origin")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            AgentError::Protocol("pre_auth_check requires string argument `origin`".to_owned())
+        })?
+        .to_owned();
+    let action_kind = arguments
+        .get("action_kind")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            AgentError::Protocol("pre_auth_check requires string argument `action_kind`".to_owned())
+        })?
+        .to_owned();
+    let sensitivity = match arguments.get("sensitivity") {
+        Some(val) if !val.is_null() => serde_json::from_value::<ActionSensitivity>(val.clone())
+            .map_err(|err| {
+                AgentError::Protocol(format!("invalid pre_auth_check `sensitivity`: {err}"))
+            })?,
+        _ => {
+            return Err(AgentError::Protocol(
+                "pre_auth_check requires `sensitivity`".to_owned(),
+            ));
+        }
+    };
+    let actor = match arguments.get("actor") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => Some(
+            val.as_str()
+                .ok_or_else(|| AgentError::Protocol("`actor` must be a string".to_owned()))?
+                .to_owned(),
+        ),
+    };
+    let session_id = match arguments.get("session_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => Some(
+            val.as_str()
+                .ok_or_else(|| AgentError::Protocol("`session_id` must be a string".to_owned()))?
+                .to_owned(),
+        ),
+    };
+    Ok(PreAuthCheckRequest {
+        origin,
+        action_kind,
+        sensitivity,
+        actor,
+        session_id,
+    })
+}
+
+pub(crate) fn parse_pre_auth_grant_arguments(
+    arguments: &serde_json::Value,
+) -> Result<PreAuthGrantRequest, AgentError> {
+    let scope = if let Some(scope_val) = arguments.get("scope")
+        && !scope_val.is_null()
+    {
+        serde_json::from_value::<PreAuthorizationScope>(scope_val.clone())
+            .map_err(|err| AgentError::Protocol(format!("invalid pre_auth_grant `scope`: {err}")))?
+    } else {
+        let origin = arguments
+            .get("origin")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                AgentError::Protocol(
+                    "pre_auth_grant requires string argument `origin` (or `scope`)".to_owned(),
+                )
+            })?;
+        let action_kind = arguments
+            .get("action_kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                AgentError::Protocol(
+                    "pre_auth_grant requires string argument `action_kind` (or `scope`)".to_owned(),
+                )
+            })?;
+        let actor = match arguments.get("actor") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(val) => Some(
+                val.as_str()
+                    .ok_or_else(|| AgentError::Protocol("`actor` must be a string".to_owned()))?
+                    .to_owned(),
+            ),
+        };
+        PreAuthorizationScope::new(origin, action_kind, actor)?
+    };
+    let duration = match arguments.get("duration") {
+        Some(val) if !val.is_null() => serde_json::from_value::<GrantDuration>(val.clone())
+            .map_err(|err| {
+                AgentError::Protocol(format!("invalid pre_auth_grant `duration`: {err}"))
+            })?,
+        _ => {
+            return Err(AgentError::Protocol(
+                "pre_auth_grant requires `duration`".to_owned(),
+            ));
+        }
+    };
+    let max_risk_level = match arguments.get("max_risk_level") {
+        Some(val) if !val.is_null() => serde_json::from_value::<ActionRiskLevel>(val.clone())
+            .map_err(|err| {
+                AgentError::Protocol(format!("invalid pre_auth_grant `max_risk_level`: {err}"))
+            })?,
+        _ => {
+            return Err(AgentError::Protocol(
+                "pre_auth_grant requires `max_risk_level`".to_owned(),
+            ));
+        }
+    };
+    let human_rationale = arguments
+        .get("human_rationale")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            AgentError::Protocol(
+                "pre_auth_grant requires string argument `human_rationale`".to_owned(),
+            )
+        })?
+        .to_owned();
+    Ok(PreAuthGrantRequest {
+        scope,
+        duration,
+        max_risk_level,
+        human_rationale,
+    })
+}
+
+pub(crate) fn parse_pre_auth_revoke_arguments(
+    arguments: &serde_json::Value,
+) -> Result<PreAuthRevokeTarget, AgentError> {
+    if let Some(grant_id) = arguments
+        .get("grant_id")
+        .and_then(serde_json::Value::as_str)
+    {
+        return Ok(PreAuthRevokeTarget::GrantId(grant_id.to_owned()));
+    }
+    if let Some(session_id) = arguments
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+    {
+        return Ok(PreAuthRevokeTarget::SessionId(session_id.to_owned()));
+    }
+    Err(AgentError::Protocol(
+        "pre_auth_revoke requires string argument `grant_id` or `session_id`".to_owned(),
+    ))
+}
+
+pub(crate) fn execute_handoff_save(
+    workspace: &SessionHandoffWorkspace,
+    arguments: &serde_json::Value,
+    caller_trust: TrustLevel,
+) -> Result<McpToolResponse, AgentError> {
+    let (packet, include_markdown) = parse_handoff_save_arguments(arguments)?;
+    let saved = workspace.save_packet_with_trust(packet, caller_trust)?;
+    let markdown = if include_markdown {
+        Some(workspace.render_handoff_markdown(&saved))
+    } else {
+        None
+    };
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({
+            "packet": saved,
+            "effective_trust": saved.taint_watermark,
+            "markdown": markdown,
+        }),
+    })
+}
+
+pub(crate) fn execute_handoff_load(
+    workspace: &SessionHandoffWorkspace,
+    arguments: &serde_json::Value,
+    caller_trust: TrustLevel,
+) -> Result<McpToolResponse, AgentError> {
+    let (handoff_id, include_markdown) = parse_handoff_load_arguments(arguments)?;
+    let loaded = match handoff_id {
+        Some(ref id) => workspace.load_by_id(id),
+        None => workspace.load_latest(),
+    };
+    match loaded {
+        Some(packet) => {
+            let effective_trust = packet.effective_load_trust(caller_trust);
+            let markdown = if include_markdown {
+                Some(workspace.render_handoff_markdown(&packet))
+            } else {
+                None
+            };
+            Ok(McpToolResponse {
+                success: true,
+                payload: json!({
+                    "found": true,
+                    "packet": packet,
+                    "effective_trust": effective_trust,
+                    "markdown": markdown,
+                }),
+            })
+        }
+        None => Ok(McpToolResponse {
+            success: true,
+            payload: json!({
+                "found": false,
+                "packet": null,
+                "effective_trust": null,
+                "markdown": null,
+            }),
+        }),
+    }
+}
+
+pub(crate) fn execute_handoff_list(
+    workspace: &SessionHandoffWorkspace,
+    arguments: &serde_json::Value,
+) -> Result<McpToolResponse, AgentError> {
+    let limit = parse_handoff_list_arguments(arguments)?;
+    let mut packets = workspace.list_packets();
+    let total_count = packets.len();
+    if let Some(max) = limit {
+        packets.truncate(max);
+    }
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({
+            "total_count": total_count,
+            "count": packets.len(),
+            "packets": packets,
+        }),
+    })
+}
+
+pub(crate) fn execute_handoff_delete(
+    workspace: &SessionHandoffWorkspace,
+    arguments: &serde_json::Value,
+    caller_trust: TrustLevel,
+) -> Result<McpToolResponse, AgentError> {
+    if caller_trust == TrustLevel::UntrustedWebContent {
+        return Err(AgentError::TaintDenied(
+            "untrusted web content cannot delete session handoff packets".to_owned(),
+        ));
+    }
+    let (handoff_id, clear_all) = parse_handoff_delete_arguments(arguments)?;
+    if clear_all {
+        let removed = workspace.clear();
+        return Ok(McpToolResponse {
+            success: true,
+            payload: json!({
+                "deleted": removed > 0,
+                "deleted_count": removed,
+                "remaining_count": workspace.len(),
+            }),
+        });
+    }
+    let id = handoff_id.expect("validated non-None when clear_all is false");
+    let deleted = workspace.delete_packet(&id);
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({
+            "deleted": deleted,
+            "deleted_count": usize::from(deleted),
+            "handoff_id": id,
+            "remaining_count": workspace.len(),
+        }),
+    })
+}
+
+pub(crate) fn execute_action_log_query(
+    store: &BrowserActionLogStore,
+    arguments: &serde_json::Value,
+) -> Result<McpToolResponse, AgentError> {
+    let filter = parse_action_log_filter(arguments)?;
+    let total_matching = store.count(&filter);
+    let entries = store.query(&filter);
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({
+            "total_matching": total_matching,
+            "count": entries.len(),
+            "entries": entries,
+        }),
+    })
+}
+
+pub(crate) fn execute_action_log_analyze(
+    store: &BrowserActionLogStore,
+    arguments: &serde_json::Value,
+) -> Result<McpToolResponse, AgentError> {
+    let (filter, config) = parse_action_log_analyze_arguments(arguments)?;
+    let report = ActionLogAnalyzer::with_config(config).analyze_store(store, &filter);
+    let human_summary = report.to_human_summary();
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({
+            "report": report,
+            "human_summary": human_summary,
+        }),
+    })
+}
+
+pub(crate) fn execute_action_log_export(
+    store: &BrowserActionLogStore,
+    arguments: &serde_json::Value,
+) -> Result<McpToolResponse, AgentError> {
+    let (format, filter) = parse_action_log_export_arguments(arguments)?;
+    let payload = match format {
+        ActionLogFileFormat::Json => store
+            .export_json(&filter)
+            .map_err(|err| AgentError::Protocol(format!("action log export failed: {err}")))?,
+        ActionLogFileFormat::Ndjson => store
+            .export_ndjson(&filter)
+            .map_err(|err| AgentError::Protocol(format!("action log export failed: {err}")))?,
+    };
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({
+            "format": format,
+            "payload": payload,
+        }),
+    })
+}
+
+pub(crate) fn execute_action_log_delete(
+    store: &BrowserActionLogStore,
+    arguments: &serde_json::Value,
+) -> Result<McpToolResponse, AgentError> {
+    let target = parse_action_log_delete_arguments(arguments)?;
+    let deleted_count = match target {
+        ActionLogDeleteTarget::Ids(ids) => store.delete_by_ids(&ids),
+        ActionLogDeleteTarget::Filter(filter) => store.delete_by_filter(&filter),
+        ActionLogDeleteTarget::ClearAll => store.clear_all(),
+    };
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({
+            "deleted_count": deleted_count,
+            "remaining_count": store.len(),
+        }),
+    })
+}
+
+pub(crate) fn execute_pre_auth_check(
+    store: &PreAuthorizationStore,
+    arguments: &serde_json::Value,
+    caller_trust: TrustLevel,
+) -> Result<McpToolResponse, AgentError> {
+    let req = parse_pre_auth_check_arguments(arguments)?;
+    let decision = store.evaluate_and_consume(
+        &req.origin,
+        &req.action_kind,
+        req.sensitivity,
+        caller_trust,
+        req.actor.as_deref(),
+        req.session_id.as_deref(),
+    )?;
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({ "decision": decision }),
+    })
+}
+
+pub(crate) fn execute_pre_auth_grant(
+    store: &PreAuthorizationStore,
+    arguments: &serde_json::Value,
+    caller_trust: TrustLevel,
+) -> Result<McpToolResponse, AgentError> {
+    let req = parse_pre_auth_grant_arguments(arguments)?;
+    let grant = store.grant(
+        caller_trust,
+        req.scope,
+        req.duration,
+        req.max_risk_level,
+        req.human_rationale,
+    )?;
+    Ok(McpToolResponse {
+        success: true,
+        payload: json!({ "grant": grant }),
+    })
+}
+
+pub(crate) fn execute_pre_auth_revoke(
+    store: &PreAuthorizationStore,
+    arguments: &serde_json::Value,
+) -> Result<McpToolResponse, AgentError> {
+    match parse_pre_auth_revoke_arguments(arguments)? {
+        PreAuthRevokeTarget::GrantId(grant_id) => {
+            let revoked = store.revoke(&grant_id)?;
+            Ok(McpToolResponse {
+                success: true,
+                payload: json!({
+                    "revoked": revoked,
+                    "revoked_count": usize::from(revoked),
+                    "grant_id": grant_id,
+                }),
+            })
+        }
+        PreAuthRevokeTarget::SessionId(session_id) => {
+            let revoked_count = store.revoke_session(&session_id)?;
+            Ok(McpToolResponse {
+                success: true,
+                payload: json!({
+                    "revoked": revoked_count > 0,
+                    "revoked_count": revoked_count,
+                    "session_id": session_id,
+                }),
+            })
+        }
     }
 }
 
@@ -538,7 +1364,15 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "run_wasi_tool"
         | "bridge_register_participant"
         | "bridge_send_message"
-        | "bridge_inspect_stream" => ActionSensitivity::ReadOnly,
+        | "bridge_inspect_stream"
+        | "handoff_workspace_save"
+        | "handoff_workspace_load"
+        | "handoff_workspace_list"
+        | "handoff_workspace_delete"
+        | "action_log_query"
+        | "action_log_analyze"
+        | "action_log_export"
+        | "pre_auth_check" => ActionSensitivity::ReadOnly,
         "navigate" | "go_back" | "go_forward" | "reload" | "download" => {
             ActionSensitivity::Navigation
         }
@@ -734,6 +1568,9 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     next_handoff_id: u64,
     subscription_events: VecDeque<SubscriptionEvent>,
     rollback_journal: ActionRollbackJournal,
+    session_handoff_workspace: SessionHandoffWorkspace,
+    action_log: BrowserActionLogStore,
+    pre_auth_store: PreAuthorizationStore,
 }
 
 impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
@@ -854,7 +1691,43 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             next_handoff_id: 1,
             subscription_events: VecDeque::new(),
             rollback_journal: ActionRollbackJournal::new(),
+            session_handoff_workspace: SessionHandoffWorkspace::new(),
+            action_log: BrowserActionLogStore::new(),
+            pre_auth_store: PreAuthorizationStore::new(),
         }
+    }
+
+    /// Configures the bounded capacity of this orchestrator's [`SessionHandoffWorkspace`].
+    #[must_use]
+    pub fn with_session_handoff_capacity(mut self, max_packets: usize) -> Self {
+        self.session_handoff_workspace = SessionHandoffWorkspace::with_capacity(max_packets);
+        self
+    }
+
+    /// Configures the bounded ring-buffer capacity of this orchestrator's
+    /// [`BrowserActionLogStore`].
+    #[must_use]
+    pub fn with_action_log_capacity(mut self, max_entries: usize) -> Self {
+        self.action_log = BrowserActionLogStore::with_capacity(max_entries);
+        self
+    }
+
+    /// Returns a shared reference to the browser-hosted [`SessionHandoffWorkspace`].
+    #[must_use]
+    pub const fn session_handoff_workspace(&self) -> &SessionHandoffWorkspace {
+        &self.session_handoff_workspace
+    }
+
+    /// Returns a shared reference to the segmented [`BrowserActionLogStore`].
+    #[must_use]
+    pub const fn action_log_store(&self) -> &BrowserActionLogStore {
+        &self.action_log
+    }
+
+    /// Returns a shared reference to the human [`PreAuthorizationStore`].
+    #[must_use]
+    pub const fn pre_authorization_store(&self) -> &PreAuthorizationStore {
+        &self.pre_auth_store
     }
 
     /// Configures the bounded per-tab ring capacity of the [`ActionRollbackJournal`].
@@ -2750,6 +3623,103 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             });
         }
 
+        if call.tool_name.as_str() == "action_log_delete" {
+            if call.trust != TrustLevel::UserDirect {
+                let deny_reason =
+                    "only UserDirect human callers may delete browser action log entries"
+                        .to_owned();
+                self.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    call.tab_id.or(Some(self.active_tab_id)),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: deny_reason.clone(),
+                    },
+                    format!("denied MCP action_log_delete: trust {:?}", call.trust),
+                );
+                return Err(AgentError::TaintDenied(deny_reason));
+            }
+            return execute_action_log_delete(&self.action_log, &call.arguments);
+        }
+
+        if call.tool_name.as_str() == "pre_auth_grant" {
+            if call.trust != TrustLevel::UserDirect {
+                let deny_reason =
+                    "only UserDirect human callers may mint pre-authorization grants".to_owned();
+                self.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    call.tab_id.or(Some(self.active_tab_id)),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: deny_reason.clone(),
+                    },
+                    format!("denied MCP pre_auth_grant: trust {:?}", call.trust),
+                );
+                return Err(AgentError::TaintDenied(deny_reason));
+            }
+            let response =
+                execute_pre_auth_grant(&self.pre_auth_store, &call.arguments, call.trust)?;
+            self.record_audit(
+                actor.clone(),
+                call.trust,
+                correlation_id,
+                call.tab_id.or(Some(self.active_tab_id)),
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Allowed,
+                "minted human pre-authorization grant via MCP".to_owned(),
+            );
+            return Ok(response);
+        }
+
+        if call.tool_name.as_str() == "pre_auth_revoke" {
+            if call.trust != TrustLevel::UserDirect {
+                let deny_reason =
+                    "only UserDirect human callers may revoke pre-authorization grants".to_owned();
+                self.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    call.tab_id.or(Some(self.active_tab_id)),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: deny_reason.clone(),
+                    },
+                    format!("denied MCP pre_auth_revoke: trust {:?}", call.trust),
+                );
+                return Err(AgentError::TaintDenied(deny_reason));
+            }
+            let response = execute_pre_auth_revoke(&self.pre_auth_store, &call.arguments)?;
+            self.record_audit(
+                actor.clone(),
+                call.trust,
+                correlation_id,
+                call.tab_id.or(Some(self.active_tab_id)),
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Allowed,
+                "revoked human pre-authorization grant via MCP".to_owned(),
+            );
+            return Ok(response);
+        }
+
+        if call.trust == TrustLevel::UserDirect {
+            match call.tool_name.as_str() {
+                "action_log_query" => {
+                    return execute_action_log_query(&self.action_log, &call.arguments);
+                }
+                "action_log_analyze" => {
+                    return execute_action_log_analyze(&self.action_log, &call.arguments);
+                }
+                "action_log_export" => {
+                    return execute_action_log_export(&self.action_log, &call.arguments);
+                }
+                _ => {}
+            }
+        }
+
         if !self.handoff.can_emit_agent_updates() {
             return Err(AgentError::ZeroTokenSleepActive);
         }
@@ -3347,6 +4317,24 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     payload: json!({ "snapshot": snapshot }),
                 })
             }
+            "handoff_workspace_save" => {
+                execute_handoff_save(&self.session_handoff_workspace, &call.arguments, call.trust)
+            }
+            "handoff_workspace_load" => {
+                execute_handoff_load(&self.session_handoff_workspace, &call.arguments, call.trust)
+            }
+            "handoff_workspace_list" => {
+                execute_handoff_list(&self.session_handoff_workspace, &call.arguments)
+            }
+            "handoff_workspace_delete" => {
+                execute_handoff_delete(&self.session_handoff_workspace, &call.arguments, call.trust)
+            }
+            "action_log_query" => execute_action_log_query(&self.action_log, &call.arguments),
+            "action_log_analyze" => execute_action_log_analyze(&self.action_log, &call.arguments),
+            "action_log_export" => execute_action_log_export(&self.action_log, &call.arguments),
+            "pre_auth_check" => {
+                execute_pre_auth_check(&self.pre_auth_store, &call.arguments, call.trust)
+            }
             "noop_probe" => {
                 let engine_url = self.engine.current_url();
                 let (root_hash, stability_hash) = {
@@ -3674,15 +4662,28 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             Ok(_) => AuditOutcome::Allowed,
             Err(err) => audit_outcome_for_error(err),
         };
-        let summary = match url_hint {
+        let summary = match url_hint.as_deref() {
             Some(url) => format!("mcp tool `{tool_name}` ({url})"),
             None => format!("mcp tool `{tool_name}`"),
         };
+        let audit_tab = requested_tab.or(Some(self.active_tab_id));
+        record_mcp_action_log(
+            &self.action_log,
+            &actor,
+            self.current_control_mode(),
+            trust,
+            audit_tab,
+            &tool_name,
+            url_hint.as_deref(),
+            summary.clone(),
+            correlation_id.as_deref(),
+            result.as_ref().err(),
+        );
         self.record_audit(
             actor,
             trust,
             correlation_id.as_deref(),
-            requested_tab.or(Some(self.active_tab_id)),
+            audit_tab,
             AuditEventKind::McpToolCall,
             outcome,
             summary,

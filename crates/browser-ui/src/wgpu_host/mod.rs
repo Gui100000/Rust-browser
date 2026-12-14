@@ -917,7 +917,8 @@ where
             }
             winit::event::WindowEvent::RedrawRequested => {
                 if let Ok(frame_result) = self.host.render_desktop_gpu_frame(self.shell)
-                    && !frame_result.actions.is_empty()
+                    && (!frame_result.actions.is_empty()
+                        || !self.shell.pending_shell_commands().is_empty())
                 {
                     (self.on_frame_actions)(self.shell, &frame_result.actions);
                 }

@@ -2,7 +2,7 @@ use browser_core::{BrowserConfig, ExecutionMode, HandoffState, TabSummary, Viewp
 
 use crate::accessibility::{
     AccessibilityBridge, AccessibilitySnapshot, ChromeFocusTarget, FocusState, FocusVisibleMode,
-    NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel,
+    LivePoliteness, NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel,
     ViewportAccessibilitySubtree,
 };
 use crate::action_log_ui::ActionLogViewerModel;
@@ -379,6 +379,28 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn announcement_sequence(&self) -> u64 {
         self.announcement_sequence
+    }
+
+    /// Returns the latest live-region [`StatusAnnouncement`] emitted by the shell.
+    #[must_use]
+    pub const fn latest_announcement(&self) -> &StatusAnnouncement {
+        &self.latest_announcement
+    }
+
+    /// Publishes a live-region [`StatusAnnouncement`] (for example, a redacted desktop status
+    /// or error message) and notifies any attached [`AccessibilityBridge`].
+    pub fn announce_status(&mut self, message: impl Into<String>, politeness: LivePoliteness) {
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement = match politeness {
+            LivePoliteness::Assertive => {
+                StatusAnnouncement::assertive(message, self.announcement_sequence).with_lang(lang)
+            }
+            LivePoliteness::Polite => {
+                StatusAnnouncement::polite(message, self.announcement_sequence).with_lang(lang)
+            }
+        };
+        self.publish_accessibility_snapshot();
     }
 
     /// Synchronizes non-blocking [`CompatibilityNotice`] entries without stealing keyboard focus.

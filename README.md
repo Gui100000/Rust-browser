@@ -23,7 +23,6 @@ cargo test --workspace
 
 # 2. Run the unified CLI entrypoint (add `--features gui-wgpu` for the persistent desktop event loop)
 cargo run -p browser-app -- --help
-cargo run -p browser-app -- --gui
 cargo run -p browser-app --features gui-wgpu -- --gui
 cargo run -p browser-app --features gui-wgpu -- --dry-run
 cargo run -p browser-app -- --headless

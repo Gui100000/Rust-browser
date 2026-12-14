@@ -611,3 +611,49 @@ fn desktop_chrome_renders_media_editor_and_metadata_inspector_drawers_and_access
         );
     }
 }
+
+#[test]
+fn desktop_chrome_renders_assertive_status_announcement_and_supports_extended_actions() {
+    use crate::accessibility::LivePoliteness;
+    use crate::wgpu_host::{ChromeDrawerInputState, render_desktop_chrome};
+
+    let mut shell = sample_desktop_shell();
+    shell.announce_status(
+        "Navigation error: blocked loopback URL",
+        LivePoliteness::Assertive,
+    );
+    assert_eq!(
+        shell.latest_announcement().politeness,
+        LivePoliteness::Assertive
+    );
+
+    let ctx = egui::Context::default();
+    let mut drawer_state = ChromeDrawerInputState {
+        settings_open: true,
+        ..ChromeDrawerInputState::default()
+    };
+    let mut result = None;
+    let mut output = ctx.run_ui(desktop_raw_input(1280.0, 800.0), |ui| {
+        result = Some(render_desktop_chrome(
+            ui,
+            &mut shell,
+            SurfaceAttachmentState::Detached,
+            None,
+            &mut drawer_state,
+        ));
+    });
+    output.textures_delta.clear();
+    let frame = result.expect("chrome frame with settings and assertive announcement should render");
+    assert!(frame.right_drawer_visible);
+
+    // Verify extended ChromeRenderAction variants are constructible and comparable.
+    let actions = [
+        ChromeRenderAction::UpdateSettings(Box::default()),
+        ChromeRenderAction::RemoveBookmark(7),
+        ChromeRenderAction::RemoveHistoryEntry(9),
+        ChromeRenderAction::ClearHistory,
+        ChromeRenderAction::RemoveDownload(11),
+    ];
+    assert_eq!(actions.len(), 5);
+    assert_eq!(actions[3], ChromeRenderAction::ClearHistory);
+}

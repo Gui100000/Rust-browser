@@ -7,10 +7,12 @@
 
 use browser_core::{ControlMode, TabId};
 
+use crate::accessibility::LivePoliteness;
 use crate::browsing::BrowserDrawerKind;
 use crate::host::SurfaceAttachmentState;
 use crate::input::{InputEvent, InputOutcome, UiCommand};
 use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
+use crate::settings::GranularSettingsModel;
 use crate::shell::{HeadlessUiShell, UiShell};
 use crate::wgpu_host::drawers::{
     ChromeDrawerInputState, render_settings_drawer, render_utility_drawer,
@@ -45,7 +47,7 @@ const MIN_TARGET_PX: f32 = 24.0;
 
 /// User-triggered desktop chrome action emitted during an `egui` frame for consumption by the
 /// application coordinator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ChromeRenderAction {
     /// Operator selected a different tab in the vertical Tab Tree sidebar.
     SelectTab(TabId),
@@ -62,6 +64,16 @@ pub enum ChromeRenderAction {
     },
     /// Operator dismissed an active [`crate::SafetyPromptModel`] via Escape.
     DismissSafetyPrompt,
+    /// Operator updated one or more browser settings in the Settings drawer.
+    UpdateSettings(Box<GranularSettingsModel>),
+    /// Operator removed a bookmark by numeric ID from the Bookmarks drawer.
+    RemoveBookmark(u64),
+    /// Operator removed a browsing history entry by numeric ID from the History drawer.
+    RemoveHistoryEntry(u64),
+    /// Operator cleared all browsing history entries from the History drawer.
+    ClearHistory,
+    /// Operator removed a tracked download by numeric ID from the Downloads drawer.
+    RemoveDownload(u64),
 }
 
 /// Summary returned after rendering one desktop chrome frame in `egui 0.38`.
@@ -202,15 +214,15 @@ pub fn render_desktop_chrome(
             )
             .show(ui, |ui| {
                 if drawer_state.settings_open {
-                    render_settings_drawer(ui, shell, drawer_state);
+                    render_settings_drawer(ui, shell, drawer_state, &mut result);
                 } else if drawer_state.media_editor_open {
-                    render_media_editor_drawer(ui, shell, drawer_state);
+                    render_media_editor_drawer(ui, shell, drawer_state, &mut result);
                 } else if drawer_state.metadata_inspector_open {
-                    render_metadata_inspector_drawer(ui, shell, drawer_state);
+                    render_metadata_inspector_drawer(ui, shell, drawer_state, &mut result);
                 } else if tab_context_open {
-                    render_tab_context_drawer(ui, shell);
+                    render_tab_context_drawer(ui, shell, &mut result);
                 } else if let Some(drawer) = active_drawer {
-                    render_utility_drawer(ui, shell, drawer, drawer_state);
+                    render_utility_drawer(ui, shell, drawer, drawer_state, &mut result);
                 }
             });
     }
@@ -723,6 +735,14 @@ fn render_status_bar(
             "AI Translation: {}",
             shell.translation_override().active_mode_badge()
         ));
+
+        let announcement = shell.latest_announcement();
+        if !announcement.message.is_empty()
+            && announcement.politeness == LivePoliteness::Assertive
+        {
+            ui.separator();
+            ui.colored_label(COLOR_EMERGENCY_CRIMSON, &announcement.message);
+        }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let a11y_label = if shell.is_accessibility_attached() {

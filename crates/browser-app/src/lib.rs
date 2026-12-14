@@ -50,6 +50,8 @@ mod ai_inspector;
 mod audit_file;
 mod bootstrap;
 mod browsing;
+#[cfg(feature = "gui-wgpu")]
+pub mod desktop_dispatch;
 mod handoff_ui;
 mod mcp_stdio;
 mod media_and_metadata;

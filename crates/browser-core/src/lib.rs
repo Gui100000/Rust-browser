@@ -18,7 +18,10 @@ pub mod tab;
 pub mod taint;
 pub mod url_policy;
 
-pub use circuit_breaker::{AntiLoopCircuitBreaker, CircuitBreakerStatus, MerkleCircuitBreaker};
+pub use circuit_breaker::{
+    ActionClass, ActionSignature, AntiLoopCircuitBreaker, CircuitBreakerStatus,
+    CompositeProgressFingerprint, MerkleCircuitBreaker, MutationOrigin,
+};
 pub use config::{
     AccessibilityConfig, AgentAutonomyLevel, AgentConfig, BrowserConfig, ExecutionMode,
     PrivacyConfig,

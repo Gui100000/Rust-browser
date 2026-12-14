@@ -48,7 +48,7 @@ const ALLOWED_RESOURCE_SCHEME: &str = "browser://";
 
 const DEFAULT_AGENT_DISCLOSURE_NAME: &str = "RustBrowserAgent";
 
-fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
+pub(crate) fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
     match err {
         AgentError::HumanApprovalRequired(_) | AgentError::CircuitBreakerTripped => {
             AuditOutcome::HumanApprovalRequired
@@ -70,7 +70,7 @@ fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
     }
 }
 
-fn parse_optional_bool(
+pub(crate) fn parse_optional_bool(
     arguments: &serde_json::Value,
     key: &str,
     default: bool,
@@ -83,7 +83,7 @@ fn parse_optional_bool(
     }
 }
 
-fn parse_max_diff_nodes(arguments: &serde_json::Value) -> Result<usize, AgentError> {
+pub(crate) fn parse_max_diff_nodes(arguments: &serde_json::Value) -> Result<usize, AgentError> {
     match arguments.get("max_diff_nodes") {
         None | Some(serde_json::Value::Null) => Ok(DEFAULT_MAX_DIFF_NODES),
         Some(value) => {
@@ -98,7 +98,7 @@ fn parse_max_diff_nodes(arguments: &serde_json::Value) -> Result<usize, AgentErr
     }
 }
 
-fn bounded_semantic_diff_json(
+pub(crate) fn bounded_semantic_diff_json(
     diff: &SemanticDiff,
     max_diff_nodes: usize,
 ) -> (serde_json::Value, bool, usize) {
@@ -122,7 +122,7 @@ fn bounded_semantic_diff_json(
     (diff_json, truncated, total_changed_nodes)
 }
 
-fn validate_resource_uri(resource_uri: &str) -> Result<(), AgentError> {
+pub(crate) fn validate_resource_uri(resource_uri: &str) -> Result<(), AgentError> {
     if resource_uri.is_empty() {
         return Err(AgentError::Protocol(
             "resource URI must not be empty".to_owned(),
@@ -218,7 +218,7 @@ struct CompletedHandoffRecord {
 
 /// Classifies an MCP tool name into its [`ActionSensitivity`] tier, failing closed to
 /// [`ActionSensitivity::PaymentOrDestructive`] for unrecognized tools.
-fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
+pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
     match tool_name {
         "noop_probe"
         | "read_dom"
@@ -252,7 +252,7 @@ fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
 
 /// Classifies a CDP method name into its [`ActionSensitivity`] tier, failing closed to
 /// [`ActionSensitivity::PaymentOrDestructive`] for unrecognized methods.
-fn classify_cdp_method(method: &str) -> ActionSensitivity {
+pub(crate) fn classify_cdp_method(method: &str) -> ActionSensitivity {
     match method {
         "DOM.getDocument"
         | "DOM.querySelector"
@@ -279,13 +279,13 @@ fn classify_cdp_method(method: &str) -> ActionSensitivity {
 }
 
 /// Classifies a [`GroundingRequest`] into its [`ActionSensitivity`] tier.
-const fn classify_grounding_request(_request: &GroundingRequest) -> ActionSensitivity {
+pub(crate) const fn classify_grounding_request(_request: &GroundingRequest) -> ActionSensitivity {
     ActionSensitivity::Navigation
 }
 
 /// Extracts a canonical `(scheme, host, port)` origin key from a URL so cross-origin
 /// navigations reset incremental [`SemanticDiff`] baselines.
-fn extract_origin(url: &str) -> String {
+pub(crate) fn extract_origin(url: &str) -> String {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -336,7 +336,7 @@ fn extract_origin(url: &str) -> String {
 }
 
 /// Builds plain-text/Markdown content from a [`SemanticGraph`] for [`DocumentNormalizer`].
-fn build_page_text_for_normalization(graph: &SemanticGraph) -> Option<String> {
+pub(crate) fn build_page_text_for_normalization(graph: &SemanticGraph) -> Option<String> {
     let mut parts = Vec::new();
     let title = graph.title.trim();
     if !title.is_empty() {

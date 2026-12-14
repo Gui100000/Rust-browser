@@ -1,6 +1,7 @@
 use crate::portable::MigrationError;
 
 use super::types::{SqliteValue, TextEncoding};
+use super::{MAX_RECORD_COLUMNS, MAX_TABLE_DECODED_BYTES};
 
 /// Decodes a SQLite big-endian variable-length integer (1..=9 bytes).
 ///
@@ -29,9 +30,22 @@ pub fn decode_varint(bytes: &[u8]) -> Result<(i64, usize), MigrationError> {
     ))
 }
 
+fn charge_decoded_bytes(decoded_bytes: &mut usize, add_bytes: usize) -> Result<(), MigrationError> {
+    let next = decoded_bytes.saturating_add(add_bytes);
+    if next > MAX_TABLE_DECODED_BYTES {
+        return Err(MigrationError::PayloadTooLarge {
+            actual_bytes: next,
+            max_bytes: MAX_TABLE_DECODED_BYTES,
+        });
+    }
+    *decoded_bytes = next;
+    Ok(())
+}
+
 pub(super) fn parse_record_payload(
     payload: &[u8],
     encoding: TextEncoding,
+    decoded_bytes: &mut usize,
 ) -> Result<Vec<SqliteValue>, MigrationError> {
     let (header_size_i64, header_len_bytes) = decode_varint(payload)?;
     let header_size = usize::try_from(header_size_i64).map_err(|_| {
@@ -46,21 +60,23 @@ pub(super) fn parse_record_payload(
         )));
     }
 
-    let mut serial_types = Vec::new();
+    let mut values = Vec::new();
     let mut h_cursor = header_len_bytes;
+    let mut b_cursor = header_size;
+
     while h_cursor < header_size {
+        if values.len() >= MAX_RECORD_COLUMNS {
+            return Err(MigrationError::Validation(format!(
+                "SQLite record exceeds maximum supported column count of {MAX_RECORD_COLUMNS}"
+            )));
+        }
+
         let (st_i64, consumed) = decode_varint(&payload[h_cursor..header_size])?;
         let st = u64::try_from(st_i64).map_err(|_| {
             MigrationError::Validation(format!("negative SQLite serial type: {st_i64}"))
         })?;
-        serial_types.push(st);
         h_cursor += consumed;
-    }
 
-    let mut values = Vec::with_capacity(serial_types.len());
-    let mut b_cursor = header_size;
-
-    for st in serial_types {
         let value = match st {
             0 => SqliteValue::Null,
             1 => {
@@ -115,7 +131,12 @@ pub(super) fn parse_record_payload(
                     MigrationError::Validation("SQLite BLOB serial type length overflow".to_owned())
                 })?;
                 let slice = take_slice(payload, &mut b_cursor, len)?;
-                SqliteValue::Blob(slice.to_vec())
+                charge_decoded_bytes(
+                    decoded_bytes,
+                    std::mem::size_of::<SqliteValue>().saturating_add(len),
+                )?;
+                values.push(SqliteValue::Blob(slice.to_vec()));
+                continue;
             }
             n => {
                 let len = usize::try_from((n - 13) / 2).map_err(|_| {
@@ -123,9 +144,16 @@ pub(super) fn parse_record_payload(
                 })?;
                 let slice = take_slice(payload, &mut b_cursor, len)?;
                 let text = decode_text(slice, encoding)?;
-                SqliteValue::Text(text)
+                charge_decoded_bytes(
+                    decoded_bytes,
+                    std::mem::size_of::<SqliteValue>().saturating_add(text.len()),
+                )?;
+                values.push(SqliteValue::Text(text));
+                continue;
             }
         };
+
+        charge_decoded_bytes(decoded_bytes, std::mem::size_of::<SqliteValue>())?;
         values.push(value);
     }
 

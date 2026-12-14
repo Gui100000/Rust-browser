@@ -2,7 +2,7 @@
 
 **Rust-browser** is designed for hostile web environments where autonomous AI agents share live authenticated sessions with human operators. Security invariants are enforced at the type level in `browser-core`, at the orchestration layer in `agent-mcp`, and at the supply-chain layer in `deny.toml`.
 
-> **Implementation Status:** Core security primitives (`DefaultTaintFirewall`, `MerkleCircuitBreaker`, `HandoffController` Zero-Token Sleep, and `SharedStateOrchestrator` subscription validation) are **Implemented & Verified on `main`**. Concrete network SSRF guards, live per-tab async sandboxing, and OS keyring `zeroize` handling are **Planned (Phases 3–5)**.
+> **Implementation Status:** Core security primitives (`DefaultTaintFirewall`, `MerkleCircuitBreaker`, `HandoffController` Zero-Token Sleep, `SharedStateOrchestrator` & `AsyncSharedStateOrchestrator` per-tab isolation, zero-polling `HandoffWaitGate`, non-pausable `AuditSink`/`FileAuditSink` & `AgentDisclosure`, scoped `clear_browsing_data`/`rotate_session`, `RightsPolicyEvaluator`, BYOK `ApiKeyVault`/`TaintGuardedVault`, `WasiSandbox` & desktop-gated `TerminalBackend` HITL boundaries, `ValidatingWasmRuntime`, Argon2id/XChaCha20Poly1305 encrypted migration exports, panic-safe `browser-app-ffi`, and Pure-Rust `TlsProviderProfile` policy per [ADR 0005](./adr/0005-tls-crypto-provider-policy.md)) are **Implemented & Verified on `main` (through PR #79)**. Concrete outbound HTTPS/SSRF network transport and OS keyring decryption are **Planned (Phases 3–5)**.
 >
 > **Vulnerability Reporting & Compliance Policies:** To report a security vulnerability privately and review response SLAs, see [`SECURITY.md`](../SECURITY.md). For GDPR/CCPA and AI payload disclosures, see [`PRIVACY.md`](../PRIVACY.md). For WCAG 2.2 readiness and third-party license notices, see [`ACCESSIBILITY.md`](../ACCESSIBILITY.md) and [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).
 
@@ -77,33 +77,64 @@ To prevent resource exhaustion and malformed URI injection on MCP resource subsc
 
 ---
 
-## 5. Multi-Tab Isolation & Sandbox Architecture
+## 5. Multi-Tab Async Isolation, Worker-Thread JS & FFI Safety
 
-- **Implemented (Phase 1–2):**
-  - `browser-core::tab::InMemoryTabManager` tracks isolated per-tab metadata (`TabId`, `SessionId`, `TabState::{Loading, Ready, Suspended, WaitingForHuman, Error}`).
-  - Each `PureRustWebEngine` instance owns its own `DomDocument` and `BoaJsRuntime` context (`crates/web-engine/src/js.rs`), keeping JavaScript execution state self-contained.
-- **Planned (Phase 3–4):**
-  - Per-tab isolated async execution (`tokio` tasks), partitioned cookie jars, and SSRF/private-IP egress protection for agent-initiated network fetches.
-  - Password migration in `browser-migrator` (Phase 5) will require explicit user authorization for OS keyring access and immediate memory scrubbing via `zeroize`.
+All 6 core/engine/UI/migration/orchestration/app crates (`browser-core`, `web-engine`, `browser-migrator`, `browser-ui`, `agent-mcp`, `browser-app`) enforce `#![forbid(unsafe_code)]` at the crate root.
+
+- **Implemented (through PR #79):**
+  - **Per-Tab Async Isolation (`crates/agent-mcp/src/async_orchestrator.rs`, `crates/web-engine/src/backend.rs`):** `AsyncSharedStateOrchestrator` pairs a `WebEngineFactory` with isolated per-tab `AsyncTabSession` entries, giving each `TabId` its own `AsyncWebEngineBackend`, `StoragePartitionId`, `HandoffController`, `HandoffWaitGate`, `MerkleCircuitBreaker`, semantic graph baseline, and bounded subscriptions.
+  - **Zero-Polling Handoff Suspension (`crates/agent-mcp/src/handoff_gate.rs`):** `HandoffWaitGate` suspends per-tab Zero-Token Sleep waiters using only `std::sync::Mutex` and `std::task::Waker` (cancellation-safe, zero polling, `#![forbid(unsafe_code)]`).
+  - **Dedicated Worker-Thread JS & Realm Reset (`crates/web-engine/src/js.rs`):** Persistent `BoaJsRuntime` executes on a dedicated worker thread with per-page realm reset and `JsExecutionLimits`, isolating script state across navigations and tabs.
+  - **Scoped Session Erasure (`crates/browser-core/src/tab.rs`, `crates/browser-app/src/lib.rs`):** `BrowserApp::clear_browsing_data(ClearBrowsingDataScope)` and `rotate_session()` deterministically clear scoped session/tab/history state and rotate `SessionId` values while recording an audit entry.
+  - **Panic-Safe C-ABI FFI Boundary (`crates/browser-app-ffi/src/lib.rs`):** Minimal `unsafe` code is confined strictly to `extern "C"` entrypoints that validate all pointers and enum discriminants, catch Rust panics via `std::panic::catch_unwind`, and return explicit `FfiStatus` codes.
+- **Planned (Phases 3–5):**
+  - Live outbound HTTP/TLS transport with runtime SSRF/private-IP egress blocking and partitioned persistent cookie jars.
+  - Optional OS keyring decryption in `browser-migrator` with explicit user consent and immediate RAM scrubbing via `zeroize`.
 
 ---
 
-## 6. External LLM Data-Sharing Boundaries
+## 6. Non-Pausable Audit Sink, Actor Disclosure & Rights Opt-Out
 
-Phases 1–2 run strictly locally with zero built-in telemetry and no active outbound network transport. When an operator connects `agent-mcp` (`McpServerInterface`, `CdpBridge`, or `GroundingEndpoint`) to an external LLM client or hosted AI provider in Phase 3+:
+- **Non-Pausable Audit Trail (`crates/browser-core/src/audit.rs`, `crates/browser-app/src/audit_file.rs`):** `AuditSink` (`InMemoryAuditSink` ring buffer and desktop-gated append-only JSONL `FileAuditSink`) records autonomous actions, taint decisions, emergency stops, session erasures, and handoff resolutions even while Zero-Token Sleep pauses agent emissions. Every `AuditRecord` passes through `redact_sensitive_text` before storage, `Debug` formatting, or JSONL export so tokens, passwords, cookies, and URL credentials are never leaked.
+- **Actor Attribution & Disclosure (`crates/browser-core/src/audit.rs`, `crates/agent-mcp/`):** `ActorIdentity` and `AgentDisclosure` explicitly attribute human vs. agent actions across MCP, CDP, and grounding paths.
+- **Web Rights, `robots.txt` & TDM Opt-Out (`crates/browser-core/src/rights.rs`, `crates/agent-mcp/`):** `RightsPolicyEvaluator` parses RFC 9309 `robots.txt`, W3C `/.well-known/tdmrep.json`, `X-Robots-Tag`, `TDM-Reservation`, and HTML `<meta>` directives in `#![forbid(unsafe_code)]` Pure Rust and fails closed on opted-out origins across MCP, CDP, and grounding.
 
-- **Outbound Payloads:** DOM/ARIA semantic graphs, incremental `SemanticDiff` updates, 4-channel normalized bundles, Set-of-Mark overlays, and tool responses may leave the local device and be processed by the configured external LLM provider.
-- **Mandatory Local Safeguards:** `DefaultTaintFirewall` fails closed on `CredentialAccess` and `PaymentOrDestructive` actions originating from untrusted web content, and `HandoffController` **Zero-Token Sleep** (`WaitingForHuman`) unconditionally blocks all agent emissions while the human interacts with sensitive prompts (CAPTCHAs, 2FA, logins, payments).
+---
+
+## 7. BYOK Credential Vault, WASI Sandbox & Terminal HITL Boundaries
+
+- **BYOK API Key Vault (`crates/browser-core/src/vault.rs`, `crates/agent-mcp/`):**
+  - Configuration metadata (`VaultConfig`, `ByokProviderRef`, `VaultKeyHandle`) stores only opaque handles and validated HTTPS endpoints—never raw keys.
+  - `SecretApiKey` wraps secret bytes with zero-on-drop memory wiping in safe `#![forbid(unsafe_code)]` Pure Rust, redacted `Debug`, and intentionally omits `Serialize`, `Deserialize`, `Clone`, and `Display`.
+  - `TaintGuardedVault` wraps `ApiKeyVault` (`ZeroizingMemoryVault`) and evaluates `ActionSensitivity::CredentialAccess` through `TaintFirewall`, failing closed (`Deny`) for `UntrustedWebContent` and requiring human approval for `ExternalToolOutput`.
+- **WASI Sandbox & Pluggable Wasm Runtime (`crates/browser-core/src/sandbox.rs`, `crates/web-engine/src/wasm.rs`):**
+  - `WasiSandbox` / `PolicyCheckingWasiSandbox` enforce deterministic fuel, memory, timeout, and virtual-directory bounds uniformly across Desktop, Tablet, and Phone targets.
+  - `WasmRuntime` / `ValidatingWasmRuntime` (`#![forbid(unsafe_code)]`) validate WebAssembly binary headers and enforce `WasmExecutionLimits` with zero JIT (iOS W^X-safe) and zero `dep:cc`.
+- **Desktop-Gated Terminal HITL Boundary (`crates/browser-core/src/sandbox.rs`, `crates/browser-app/`):**
+  - Terminal execution is disabled by default (`DisabledTerminalBackend`) and completely excluded on mobile/tablet form factors.
+  - `PolicyCheckingTerminalBackend` fails closed unless a non-forged `TerminalApprovalToken` is minted via `mint_terminal_approval_from_human(...)` after explicit human approval.
+- **Encrypted Portable Migration (`crates/browser-migrator/src/portable.rs`):**
+  - `EncryptedPortableBundle` encrypts portable migration exports using Argon2id key derivation and XChaCha20Poly1305 authenticated encryption in `#![forbid(unsafe_code)]` Pure Rust, while validating imported URLs and redacting raw URLs/titles from error messages.
+
+---
+
+## 8. External LLM Data-Sharing Boundaries
+
+The current runtime operates locally with zero built-in telemetry and no active outbound network transport. When an operator connects `agent-mcp` (`McpServerInterface`, `CdpBridge`, or `GroundingEndpoint`) to an external LLM client or hosted AI provider in Phase 3+:
+
+- **Outbound Payloads:** DOM/ARIA semantic graphs, incremental `SemanticDiff` updates, 4-channel normalized bundles, Set-of-Mark overlays, CPU-rasterized PNG screenshots, and tool responses may leave the local device and be processed by the configured external LLM provider.
+- **Mandatory Local Safeguards:** `DefaultTaintFirewall` fails closed on `CredentialAccess` and `PaymentOrDestructive` actions originating from untrusted web content, `TaintGuardedVault` prevents untrusted exfiltration of BYOK API keys, `RightsPolicyEvaluator` enforces site opt-outs, and `HandoffController` **Zero-Token Sleep** (`WaitingForHuman`) unconditionally blocks all agent emissions while the human interacts with sensitive prompts (CAPTCHAs, 2FA, logins, payments).
 - **Privacy Disclosures:** See [`PRIVACY.md`](../PRIVACY.md) for full GDPR/CCPA controller responsibilities and `PrivacyConfig` default behavior (`adblock_enabled = false`, `send_do_not_track = false`, `strict_taint_firewall = true`).
 
 ---
 
-## 7. Pure-Rust Supply-Chain Governance (`deny.toml`)
+## 9. Pure-Rust TLS Policy & Supply-Chain Governance (`deny.toml`, ADR 0005)
 
-Supply-chain and memory-safety rules are enforced automatically in CI via [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`cargo-deny`, `cargo-audit`, and license freshness checks) and configured in [`deny.toml`](../deny.toml):
+Supply-chain, cryptographic, and memory-safety rules are enforced automatically in CI via [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`cargo-deny`, `cargo-audit`, and license freshness checks), configured in [`deny.toml`](../deny.toml), and governed by [ADR 0003](./adr/0003-pure-rust-policy-and-exception-registry.md) and [ADR 0005](./adr/0005-tls-crypto-provider-policy.md):
 
+- **Pure-Rust TLS Provider Policy (`crates/browser-app/src/tls_policy.rs`, [ADR 0005](./adr/0005-tls-crypto-provider-policy.md)):** `BrowserApp` defaults to `TlsProviderProfile::PureRustOfflineDefault` (`is_pure_rust() == true`, `is_production_release_allowed() == true`). Experimental unaudited Pure-Rust TLS (`PureRustRustCryptoExperimental`) and external C/assembly providers (`AuditedPostQuantumExternal`) are forbidden in production releases by default. Future outbound HTTPS transport must use `rustls` with `default-features = false` (the decoupled `rustls-no-provider` / `custom-provider` seam).
 - **Zero C/C++ `-sys` FFI & OS FFI Scope:** `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, and `yeslogic-fontconfig-sys` are explicitly banned in `[bans]`. Thin standard platform ABI and WebAssembly binding crates (`libc`, `winapi`, `js-sys`) remain present transitively in `Cargo.lock` solely for OS syscall and `wasm32` target bindings without compiling or linking external C/C++ libraries.
 - **Permissive Licenses Only:** Only `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense` are globally allowed. Copyleft (`GPL`, `AGPL`, `LGPL`) is rejected. Complete third-party crate attribution is maintained automatically in [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).
-- **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `[licenses.exceptions]` to `adblock` (optional `web-engine/adblock` feature) and future `symphonia*` audio decoding crates.
+- **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `[licenses.exceptions]` to `adblock` (optional `web-engine/adblock` feature) and `symphonia*` audio decoding crates.
 - **Strict Source Pinning:** `[sources]` denies unknown registries and arbitrary git dependencies; only `crates.io-index` is permitted. Wildcard version requirements are denied.
 - **Advisory Scanning:** `cargo-audit` scans `Cargo.lock` against the RustSec advisory database on every PR and push to `main`.

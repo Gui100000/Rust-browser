@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "milestone_phase": "Phases 1-2 implemented on main; Phases 3-4 core security, hooks/skills, video demuxing, and isolation underway",
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #79 (823f5aa7); concrete transports, GPU/GUI chrome, desktop scrapers, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",
@@ -18,7 +18,9 @@
     "README.md",
     "docs/adr/0001-pure-rust-workspace-boundaries.md",
     "docs/adr/0002-four-channel-bundle-contract.md",
-    "docs/adr/0003-pure-rust-policy-and-exception-registry.md"
+    "docs/adr/0003-pure-rust-policy-and-exception-registry.md",
+    "docs/adr/0004-gui-gpu-stack-alignment.md",
+    "docs/adr/0005-tls-crypto-provider-policy.md"
   ],
   "pure_rust_policy": {
     "zero_sys_crates_default": true,

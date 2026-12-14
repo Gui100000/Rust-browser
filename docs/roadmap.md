@@ -2,7 +2,7 @@
 
 This document is the authoritative English roadmap for **Rust-browser** (`Gui100000/Rust-browser`), defining explicit entry and exit gates for Phases 1 through 6.
 
-> **Current Status:** **Phase 1** and **Phase 2** are **Implemented & Merged on `main`**. **Phases 3–6** are **Upcoming (Planned)**.
+> **Current Status:** **Phase 1** and **Phase 2** are **Implemented & Merged on `main`**. Core foundational milestones for **Phases 3–5** are **Implemented & Merged on `main` through PR #79 (`823f5aa7`)**, while concrete transports, GPU/GUI chrome, desktop profile scrapers, and **Phase 6** local ML remain **Planned**.
 
 ---
 
@@ -10,11 +10,11 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
 
 | Phase | Status | Primary Crates | Goal |
 | --- | --- | --- | --- |
-| **Phase 1** | **Implemented & Merged on `main`** | All 8 workspace crates | Workspace DAG, Pure-Rust governance (`deny.toml`), core policies, cross-device boundaries, and smoke tests. |
+| **Phase 1** | **Implemented & Merged on `main`** | All 9 workspace crates | Workspace DAG, Pure-Rust governance (`deny.toml`), core policies, cross-device boundaries, and smoke tests. |
 | **Phase 2** | **Implemented & Merged on `main`** | `web-engine`, `file-normalizer` | Pure-Rust HTML/CSS/layout/JS/adblock engine, Merkle semantic diffing, Set-of-Mark, 4-channel normalization, 100% code indentation preservation, and `tantivy` BM25 indexing. |
-| **Phase 3** | **Upcoming (Planned)** | `agent-mcp`, `browser-core`, `browser-app` | Concrete `rmcp` transport (Elicitation & Subscriptions), live CDP bridge, headless grounding server, and end-to-end taint/circuit-breaker enforcement over `PureRustWebEngine`. |
-| **Phase 4** | **Upcoming (Planned)** | `browser-ui`, `browser-app`, `web-engine` | Native Pure-Rust GUI (`iced`/`egui`), GPU viewport rendering (`wgpu`/`vello`/`blitz`), `AccessKit` desktop accessibility, physical Handoff switch, and live Headless <-> Headful window hot-swap. |
-| **Phase 5** | **Upcoming (Planned)** | `browser-migrator`, `browser-app` | Concrete import/export for top 25–30 browsers (Chromium, Gecko, WebKit), TOML bundle support, OS keyring decryption with `zeroize`, and Android/iOS host shell embedding. |
+| **Phase 3** | **In Progress (Core Foundations Merged through PR #79; Transport Planned)** | `agent-mcp`, `browser-core`, `web-engine`, `browser-app` | MCP `2026-07-28` handoff tickets, Zero-Token Sleep `HandoffWaitGate`, per-tab `AsyncSharedStateOrchestrator`/`AsyncWebEngineBackend`, CPU PNG/SoM rasterizer, worker-thread `BoaJsRuntime`, `WasmRuntime`, non-pausable audit/disclosure, BYOK vault, WASI/terminal HITL boundaries, `robots.txt`/TDM opt-out, and Pure-Rust TLS policy (ADR 0005); concrete `rmcp`/CDP/HTTP transports planned. |
+| **Phase 4** | **In Progress (Accessibility & Host Foundations Merged through PR #79; GPU/GUI Planned)** | `browser-ui`, `browser-app`, `web-engine` | Unified AccessKit `0.25.2` chrome+viewport bridge, WCAG 2.2 preferences, HiDPI `scale_factor` propagation, and main-thread `UiHost` boundary (ADR 0004); concrete `egui 0.38` GUI chrome, `wgpu 30`/`anyrender_vello`/`blitz-dom` rendering, and live Headless <-> Headful window hot-swap planned. |
+| **Phase 5** | **In Progress (SQLite/HTML/CSV, Encryption & FFI Merged through PR #79; Scrapers Planned)** | `browser-migrator`, `browser-app`, `browser-app-ffi` | Pure-Rust SQLite 3 B-tree parser, Netscape HTML/CSV portable formats, Argon2id/XChaCha20Poly1305 encrypted exports, `browser-app-ffi` C-ABI crate, and 8-target Android/iOS/ARM64 CI matrix; TOML bundles, desktop profile scrapers, OS keyring decryption, and full `PureRustWebEngine` wiring in `browser-app` planned. |
 | **Phase 6** | **Upcoming (Planned)** | `media-describer`, `file-normalizer` | Local Pure-Rust multimodal ML (`candle` + `ocrs` + `symphonia`) for offline image, audio, and video description/transcription. |
 
 ---
@@ -70,55 +70,87 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
 
 ## Phase 3: Concrete MCP/CDP Server, Grounding API & Security Enforcement
 
-**Status:** **Upcoming (Planned)**
+**Status:** **In Progress — Core Foundations Implemented & Merged on `main` through PR #79 (`823f5aa7`); Concrete Network/Transport Wiring Planned**
 
 ### Entry Gate
 - Phase 2 exit gate satisfied on `main`.
 - Living documentation suite and docs CI active.
 
-### Planned Scope
-- Wire concrete `rmcp` v2.2+ transport in `agent-mcp` with native **MCP Elicitation** (human approval & intervention prompts) and **Resource Subscriptions** (event-driven wakeups with zero polling).
+### Implemented on `main` (through PR #79)
+- **Non-Blocking MCP & Runtime-Agnostic Async Orchestration (`web-engine`, `agent-mcp`):**
+  - MCP `2026-07-28` non-blocking handoff tickets (`HandoffTicket`, `McpToolOutcome`) and `subscriptions/listen` contract.
+  - Zero-polling, cancellation-safe Zero-Token Sleep `HandoffWaitGate` (`crates/agent-mcp/src/handoff_gate.rs`).
+  - Runtime-agnostic `AsyncWebEngineBackend` + per-tab `WebEngineFactory` (`crates/web-engine/src/backend.rs`) paired with `AsyncSharedStateOrchestrator` and per-tab `AsyncTabSession` / `StoragePartitionId` isolation (`crates/agent-mcp/src/async_orchestrator.rs`).
+- **Headless Visual Grounding, Worker-Thread JS & Wasm Foundation (`web-engine`):**
+  - GPU-free Pure-Rust CPU software PNG screenshot & Set-of-Mark rasterizer (`ScreenshotRenderer`, `CpuSoftwareRenderer`, `AutoFallbackRenderer` in `crates/web-engine/src/render.rs`).
+  - Persistent `BoaJsRuntime` running on a dedicated worker thread with per-page realm reset (`crates/web-engine/src/js.rs`).
+  - Pluggable Pure-Rust `WasmRuntime` trait and iOS W^X-safe `ValidatingWasmRuntime` (`crates/web-engine/src/wasm.rs`).
+- **Compliance Audit, Disclosure, Rights, BYOK Vault, Sandbox & TLS Policy (`browser-core`, `agent-mcp`, `browser-app`):**
+  - Non-pausable `AuditSink` / `InMemoryAuditSink` (`crates/browser-core/src/audit.rs`) and desktop-gated JSONL `FileAuditSink` (`crates/browser-app/src/audit_file.rs`), `ActorIdentity`, `AgentDisclosure`, and scoped `clear_browsing_data` / `rotate_session`.
+  - Pure-Rust RFC 9309 `robots.txt` and W3C TDM opt-out `RightsPolicyEvaluator` (`crates/browser-core/src/rights.rs`) enforced across MCP, CDP, and grounding.
+  - BYOK `ApiKeyVault`, zero-on-drop `SecretApiKey`, `ZeroizingMemoryVault`, and fail-closed `TaintGuardedVault` (`crates/browser-core/src/vault.rs`) wired into `agent-mcp`.
+  - Pure-Rust `WasiSandbox` and desktop-gated `TerminalBackend` HITL approval boundaries (`crates/browser-core/src/sandbox.rs`, wired in `browser-app`).
+  - Pure-Rust TLS provider policy (`TlsProviderProfile` in `crates/browser-app/src/tls_policy.rs`) and [ADR 0005](./adr/0005-tls-crypto-provider-policy.md).
+
+### Remaining Planned Scope
+- Wire concrete `rmcp` v2.2+ transport in `agent-mcp` with live **MCP Elicitation** and **Resource Subscriptions**.
 - Implement live CDP WebSocket/JSON-RPC bridge (`CdpBridge`) and headless CLI/HTTP Web Search Grounding endpoint (`GroundingEndpoint`) backed by `PureRustWebEngine` and `UniversalNormalizer`.
-- Connect `DefaultTaintFirewall` directly into every mutating MCP/CDP tool call so `UntrustedWebContent` triggers fail-closed denials or HITL elicitation gates automatically.
-- Introduce per-tab async isolation (`tokio` tasks, isolated `BoaJsRuntime` contexts, partitioned cookie jars) and SSRF/private-network request guards.
+- Wire outbound HTTPS/TLS transport over the decoupled `rustls-no-provider` seam ([ADR 0005](./adr/0005-tls-crypto-provider-policy.md)) with SSRF/private-network egress enforcement.
 
 ### Exit Gate
-- End-to-end integration tests verify MCP Elicitation, Zero-Token Sleep (zero emitted frames while `WaitingForHuman`), 3-action circuit breaker handoff, and taint firewall blocking of untrusted sensitive actions.
+- End-to-end integration tests verify live MCP Elicitation, Zero-Token Sleep (zero emitted frames while `WaitingForHuman`), 3-action circuit breaker handoff, and taint firewall blocking of untrusted sensitive actions.
 - All CI checks (`ci.yml` and `docs.yml`) pass with zero C/C++ `-sys` dependencies.
 
 ---
 
 ## Phase 4: Native Human GUI, GPU Rendering & Live Hot-Swap
 
-**Status:** **Upcoming (Planned)**
+**Status:** **In Progress — Accessibility & Main-Thread Host Foundations Implemented & Merged on `main` through PR #79 (`823f5aa7`); Concrete GPU/GUI Chrome Planned**
 
 ### Entry Gate
 - Phase 3 exit gate satisfied on `main`.
 
-### Planned Scope
-- Implement concrete `UiShell` in `browser-ui` using a permissive Pure-Rust GUI toolkit (`iced` or `egui`) with tree-style tabs, URL bar, history, bookmarks, download manager, and collapsible AI agent side panel.
-- Integrate GPU-accelerated web viewport rendering (`wgpu`/`vello`/`blitz`) and native desktop accessibility via `AccessKit`.
+### Implemented on `main` (through PR #79)
+- **Unified Accessibility & WCAG 2.2 Metrics (`browser-ui`, `browser-app`, `web-engine`):**
+  - Opt-in AccessKit `0.25.2` unified chrome + viewport tree bridge (`AccessKitBridge`) and focus-boundary traversal (`crates/browser-ui/src/accessibility.rs`).
+  - WCAG 2.2 preferences (`prefers_reduced_motion`, `font_scale`, BCP 47 `lang` validation) and explicit HiDPI `scale_factor` propagation across `browser-app`, `browser-ui`, and `web-engine`.
+- **Main-Thread `UiHost` Boundary & GPU/GUI Stack Alignment (`browser-ui`, ADR 0004):**
+  - Zero-dependency, `#![forbid(unsafe_code)]` split between `Send + Sync` `HostBridgeState` and main-thread `!Send + !Sync` `UiHost` / `HeadlessStubUiHost` (`crates/browser-ui/src/host.rs`).
+  - Accepted [ADR 0004](./adr/0004-gui-gpu-stack-alignment.md) standardizing Phase 4 on `wgpu 30` + `winit 0.30` + `egui 0.38` + `blitz-dom` / `anyrender_vello` (dropping `iced 0.14.0`).
+
+### Remaining Planned Scope
+- Implement concrete `UiShell` / `UiHost` in `browser-ui` using `egui 0.38` (`egui-wgpu 0.38`, `egui-winit 0.38`) with tree-style tabs, URL bar, history, bookmarks, download manager, and collapsible AI agent side panel.
+- Integrate GPU-accelerated web viewport rendering (`wgpu 30`/`anyrender_vello`/`blitz-dom`) with zero-copy `TextureHandleId` composition.
 - Implement the physical top/bottom Handoff control switch (`Human Mode` <-> `AI Agent Mode` <-> `Collaborative`) plus an emergency-stop keyboard shortcut (`Stop Agent / Take Control`).
 - Implement live Headless <-> Headful window attach/detach in `browser-app` without dropping active tabs, cookies, or JS state.
 - Expose granular TOML settings (`BrowserConfig` / `GranularSettingsModel`) in the native settings panel.
 
 ### Exit Gate
-- Interactive desktop smoke tests confirm Headless <-> GUI hot-swap, responsive layout adaptation across Phone/Tablet/Desktop viewports, `AccessKit` tree generation, and zero regressions in `--no-default-features` portable builds.
+- Interactive desktop smoke tests confirm Headless <-> GUI hot-swap, responsive layout adaptation across Phone/Tablet/Desktop viewports, live `AccessKit` tree generation, and zero regressions in `--no-default-features` portable builds.
 
 ---
 
 ## Phase 5: Universal Browser Migration & Mobile Host Embedding
 
-**Status:** **Upcoming (Planned)**
+**Status:** **In Progress — Pure-Rust Formats, SQLite Parser, Encrypted Exports & C-ABI FFI Implemented & Merged on `main` through PR #79 (`823f5aa7`); Desktop Scrapers & Full Engine Wiring Planned**
 
 ### Entry Gate
 - Phase 4 exit gate satisfied on `main`.
 
-### Planned Scope
+### Implemented on `main` (through PR #79)
+- **Pure-Rust Migration Parsers & Encrypted Exports (`browser-migrator`):**
+  - Zero-dependency, `#![forbid(unsafe_code)]`, read-only SQLite 3 B-tree page & record parser (`crates/browser-migrator/src/sqlite_reader.rs`).
+  - Pure-Rust Netscape HTML bookmark and RFC 4180 CSV bookmark/history import/export (`crates/browser-migrator/src/formats.rs`) with URL validation and error redaction.
+  - Argon2id + XChaCha20Poly1305 authenticated encrypted portable migration exports (`EncryptedPortableBundle` in `crates/browser-migrator/src/portable.rs`).
+- **Mobile Host Embedding & Cross-Compilation CI (`browser-app-ffi`, `.github/workflows/ci.yml`):**
+  - Panic-safe Pure-Rust C-ABI FFI crate (`crates/browser-app-ffi/`) exporting `rlib`/`staticlib`/`cdylib` and checked-in C99 header (`include/browser_app_ffi.h`).
+  - 8-target Android/iOS/ARM64 CI cross-check matrix (`aarch64-linux-android`, `armv7-linux-androideabi`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`, `aarch64-unknown-linux-gnu`, `aarch64-pc-windows-msvc`, `x86_64-apple-darwin`).
+
+### Remaining Planned Scope
 - Implement concrete desktop profile detection and bidirectional import/export in `browser-migrator` (gated behind `desktop-profiles`) for the top 25–30 browsers across Linux, Windows, and macOS (Chromium family, Gecko/Firefox family, WebKit/other).
 - Add TOML bundle serialization alongside JSON (`PortableMigrator`) and optional OS-keyring password decryption with explicit user consent and immediate RAM scrubbing via `zeroize`.
 - Replace Phase 1 `MockWebEngine`/`PlainTextNormalizer` defaults in `browser-app` with `PureRustWebEngine`/`UniversalNormalizer`.
-- Provide embeddable host-shell FFI/JNI/Swift bridges for `AppHostTarget::Android` and `AppHostTarget::Ios`.
+- Provide concrete Android JNI/Kotlin and iOS Swift host shell wrappers atop `browser-app-ffi`.
 
 ### Exit Gate
 - Migration round-trip tests pass across Chromium, Gecko, and portable JSON/TOML fixtures; `desktop-profiles` remains cleanly excluded under `--no-default-features`.

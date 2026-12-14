@@ -63,6 +63,8 @@
 pub mod accessibility;
 /// UI view model for the Human <-> AI Handoff switch and Emergency Stop status badge.
 pub mod handoff_ui;
+/// Main-thread [`UiHost`] boundary and thread-safe [`HostBridgeState`] for `Headless <-> Gui` hot-swap.
+pub mod host;
 /// Unified pointer, touch, keyboard, and remappable shortcut input abstractions.
 pub mod input;
 /// Responsive PC, Tablet, and Phone layout breakpoints, safe-area clamping, and focus landmarks.
@@ -83,6 +85,11 @@ pub use accessibility::{
     ViewportAccessibilitySubtree, ViewportBounds, ViewportNodeRole, VIEWPORT_NODE_ID_BASE,
 };
 pub use handoff_ui::HandoffSwitchState;
+pub use host::{
+    DirtyRect, FramePayloadRef, FrameSurfaceUpdate, GraphicsStackProfile, HeadlessStubUiHost,
+    HostBridgeState, SurfaceAttachmentState, TextureHandleId, UiHost, UiHostCommand, UiHostError,
+    UiHostEvent, DEFAULT_MAX_PENDING_COMMANDS,
+};
 pub use input::{
     AccessibilityActionKind, ArrowDirection, FocusExitDirection, InputEvent, InputOutcome,
     PointerButton, ShortcutAction, ShortcutBinding, ShortcutMap, SwipeDirection, UiCommand,

@@ -99,8 +99,8 @@ All contributions must comply with [`deny.toml`](./deny.toml):
 
 Before making changes, review:
 
-- [`docs/architecture.md`](./docs/architecture.md) — 8-crate Directed Acyclic Graph (DAG), trait boundaries, and triple-mode orchestration.
-- [`docs/roadmap.md`](./docs/roadmap.md) — Authoritative 6-phase roadmap (Phases 1–2 implemented on `main`; Phases 3–6 planned).
+- [`docs/architecture.md`](./docs/architecture.md) — 9-crate Directed Acyclic Graph (DAG), trait boundaries, and triple-mode orchestration.
+- [`docs/roadmap.md`](./docs/roadmap.md) — Authoritative 6-phase roadmap (Phases 1–2 implemented and Phases 3–5 foundations merged on `main`; remaining Phases 3–6 work planned).
 - [`docs/security.md`](./docs/security.md) — Taint firewall, anti-loop circuit breaker, Zero-Token Sleep, and supply-chain rules.
 - [`docs/cross-device.md`](./docs/cross-device.md) — PC/Tablet/Phone breakpoints, embeddable library boundary, and platform feature gates.
 - [`docs/adr/0001-pure-rust-workspace-boundaries.md`](./docs/adr/0001-pure-rust-workspace-boundaries.md) — Architectural Decision Record for workspace boundaries.
@@ -118,7 +118,7 @@ Never introduce circular dependencies between workspace crates.
 Run the full verification suite locally before opening a pull request:
 
 ```bash
-# 1. Type-check and test all 8 workspace crates
+# 1. Type-check and test all 9 workspace crates
 cargo check --workspace
 cargo test --workspace
 
@@ -154,9 +154,19 @@ cargo audit
 
 ---
 
-## 6. Pull Request Expectations
+## 6. Human-Centric Quality Standards
 
-- **PR Template:** Follow [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) and complete every checklist item.
+Technical builds alone are not sufficient for merge readiness. Every pull request must also meet these human-centric quality rules (enforced by `./scripts/check_docs_sync.sh` and `scripts/audit_repo_state.py`):
+
+- **Doc Readability & Concise Core Guides:** Keep prose bullets and table rows in `README.md`, `AGENTS.md`, `docs/roadmap.md`, and `CONTRIBUTING.md` at or below 500 characters outside fenced code blocks and badge lines. Record granular PR-by-PR history in [`CHANGELOG.md`](./CHANGELOG.md), keeping at most 2 milestone `PR #NNN` citations in each core guide.
+- **Plain-Language CLI & UI Copy:** User-facing CLI banners, help text, and error messages in `crates/browser-app/src/main.rs` and UI prompts must use clear, plain language—never raw `{:?}` Debug output or stale `"Phase 1"` banners.
+- **End-to-End Desktop Control Wiring:** Every `ChromeRenderAction` variant defined in `browser-ui` must be wired end-to-end into `BrowserApp` in `crates/browser-app/src/desktop_host.rs` without silent wildcard drops.
+
+---
+
+## 7. Pull Request Expectations
+
+- **PR Template:** Follow [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) and complete every technical and human-centric checklist item.
 - **Title & Description:** Provide a clear, descriptive PR title (at least 5 characters, no `WIP`/`TODO` prefix on ready-for-review PRs) and a non-empty description summarizing what changed and how it was verified.
 - **Truthful Documentation:** Update `README.md`, `docs/`, and the affected `crates/*/README.md` whenever public APIs, Cargo features, CLI flags, or workspace dependencies change. Always distinguish implemented behavior on `main` from planned Phase 3–6 work.
 - **CI Checks:** Ensure all required workflows in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) and [`.github/workflows/docs.yml`](./.github/workflows/docs.yml) pass cleanly. See [`docs/github-automation.md`](./docs/github-automation.md) for details on automated labeling and merge checks.

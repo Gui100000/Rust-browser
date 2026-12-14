@@ -23,6 +23,12 @@ pub mod converters;
 /// character markers, and automatic untruncated artifact export above 10,000 characters.
 pub mod exact_copy;
 pub mod html;
+/// 100% Pure-Rust post-capture screenshot & video editing (zoom/crop, resize, FPS retiming) and
+/// universal format export pipeline.
+pub mod media_editor;
+/// 100% Pure-Rust universal file metadata & properties inspector with format spoofing detection,
+/// SHA-256 digests, and bounded/redacted embedded metadata extraction.
+pub mod metadata;
 /// Core [`DocumentNormalizer`] trait, [`NormalizationInput`], [`NormalizerError`], and
 /// [`PlainTextNormalizer`].
 pub mod normalizer;
@@ -61,6 +67,20 @@ pub use exact_copy::{
     prepare_agent_copy_payload_default,
 };
 pub use html::HtmlNormalizer;
+pub use media_editor::{
+    CropRect, FocalAnchor, FpsAdjustment, MAX_EDIT_DIMENSION, MAX_EDIT_FPS, MAX_EDIT_TOTAL_PIXELS,
+    MAX_ZOOM_IN_FACTOR, MIN_EDIT_FPS, MIN_ZOOM_OUT_FACTOR, MediaEditError, MediaEditRequest,
+    MediaEditResult, PostCaptureMediaEditor, ResampleFilter, ResizeMode, ResizeSpec,
+    ZoomAdjustment,
+};
+pub use metadata::{
+    ArchiveMetadata, AudioMetadata, DEFAULT_METADATA_EMBEDDED_ENTRIES,
+    DEFAULT_METADATA_EMBEDDED_SCAN_BYTES, DEFAULT_METADATA_KEY_LEN, DEFAULT_METADATA_VALUE_LEN,
+    DocumentMetadata, EmbeddedMetadataEntry, FileMetadataInspector, FileMetadataReport,
+    ImageMetadata, MAX_METADATA_EMBEDDED_ENTRIES, MAX_METADATA_EMBEDDED_SCAN_BYTES,
+    MAX_METADATA_KEY_LEN, MAX_METADATA_VALUE_LEN, MediaProperties, MetadataInspectionConfig,
+    VideoMetadata, sha256_bytes, sha256_hex,
+};
 pub use normalizer::{
     DocumentNormalizer, NormalizationHeaders, NormalizationInput, NormalizerError,
     PlainTextNormalizer,

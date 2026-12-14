@@ -2,15 +2,18 @@
 //! DRM compatibility notices, and viewport/engine metric synchronization for [`BrowserApp`].
 
 use browser_core::{
-    ControlMode, DefaultTaintFirewall, ExecutionMode, HandoffState, TabManager, TabState,
-    ViewportSize,
+    AccessibilityConfig, ControlMode, DefaultTaintFirewall, ExecutionMode, HandoffState,
+    TabManager, TabState, ViewportSize,
 };
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, HostBridgeState, InputEvent,
     InputOutcome, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind, SurfaceAttachmentState,
     UiCommand, UiHostCommand, UiHostEvent, UiShell,
 };
-use web_engine::{LayoutViewport, PureRustWebEngine, WebEngineBackend, WebFeatureCategory};
+use web_engine::{
+    LayoutViewport, MediaQueryContext, PreferredColorScheme, PreferredContrast,
+    PreferredReducedMotion, PureRustWebEngine, WebEngineBackend, WebFeatureCategory,
+};
 
 use crate::{BrowserApp, DRM_NON_CIRCUMVENTION_DISCLOSURE};
 
@@ -26,7 +29,10 @@ impl BrowserApp {
     ///
     /// Changing `font_scale` immediately recomputes [`Self::layout`] (`LayoutScaleMetrics`) and
     /// forwards the sanitized zoom factor to [`PureRustWebEngine::set_viewport_metrics`] without
-    /// requiring a separate [`Self::handle_viewport_resize`] call.
+    /// requiring a separate [`Self::handle_viewport_resize`] call. Changing `high_contrast_mode` or
+    /// `prefers_reduced_motion` immediately propagates [`PreferredContrast`] and
+    /// [`PreferredReducedMotion`] (preserving the current [`PreferredColorScheme`]) to
+    /// [`PureRustWebEngine::set_media_preferences`] so active `@media` rules recascade.
     pub fn update_settings(&mut self, settings: GranularSettingsModel) {
         settings.apply_to_config(&mut self.config);
         self.orchestrator
@@ -39,6 +45,64 @@ impl BrowserApp {
         self.orchestrator
             .set_sandbox_policy(self.sandbox_execution_policy());
         self.sync_web_engine_viewport_metrics();
+        self.sync_web_engine_accessibility_media_preferences();
+    }
+
+    /// Updates [`AccessibilityConfig`] directly, synchronizing [`HeadlessUiShell`], viewport font
+    /// scaling, and [`PureRustWebEngine::set_media_preferences`] (`prefers-contrast` and
+    /// `prefers-reduced-motion`, preserving the active [`PreferredColorScheme`]).
+    pub fn set_accessibility_config(&mut self, mut accessibility: AccessibilityConfig) {
+        accessibility.font_scale = accessibility.clamped_font_scale();
+        self.config.accessibility = accessibility;
+        let updated_settings = GranularSettingsModel::from_config(&self.config);
+        self.ui.update_settings(updated_settings);
+        self.sync_web_engine_viewport_metrics();
+        self.sync_web_engine_accessibility_media_preferences();
+    }
+
+    /// Returns the active [`MediaQueryContext`] synchronized with the live [`PureRustWebEngine`].
+    #[must_use]
+    pub fn media_query_context(&self) -> MediaQueryContext {
+        self.orchestrator.engine().media_query_context()
+    }
+
+    /// Updates the active [`PreferredColorScheme`] (`prefers-color-scheme`) on the live
+    /// [`PureRustWebEngine`] while preserving the current [`PreferredContrast`] and
+    /// [`PreferredReducedMotion`] preferences, immediately recascading active `@media` rules.
+    pub fn set_color_scheme(&mut self, scheme: PreferredColorScheme) {
+        let current = self.orchestrator.engine().media_query_context();
+        self.orchestrator.engine_mut().set_media_preferences(
+            scheme,
+            current.prefers_contrast,
+            current.prefers_reduced_motion,
+        );
+    }
+
+    /// Updates all three WCAG 2.2 user media preferences (`prefers-color-scheme`,
+    /// `prefers-contrast`, and `prefers-reduced-motion`) on the live [`PureRustWebEngine`] and
+    /// keeps [`browser_core::BrowserConfig::accessibility`] and [`HeadlessUiShell`] synchronized
+    /// for `high_contrast_mode` and `prefers_reduced_motion`.
+    pub fn set_media_preferences(
+        &mut self,
+        color_scheme: PreferredColorScheme,
+        contrast: PreferredContrast,
+        reduced_motion: PreferredReducedMotion,
+    ) {
+        self.orchestrator.engine_mut().set_media_preferences(
+            color_scheme,
+            contrast,
+            reduced_motion,
+        );
+        let high_contrast_mode = matches!(contrast, PreferredContrast::More);
+        let prefers_reduced_motion = matches!(reduced_motion, PreferredReducedMotion::Reduce);
+        if self.config.accessibility.high_contrast_mode != high_contrast_mode
+            || self.config.accessibility.prefers_reduced_motion != prefers_reduced_motion
+        {
+            self.config.accessibility.high_contrast_mode = high_contrast_mode;
+            self.config.accessibility.prefers_reduced_motion = prefers_reduced_motion;
+            let updated_settings = GranularSettingsModel::from_config(&self.config);
+            self.ui.update_settings(updated_settings);
+        }
     }
 
     /// Forwards a UI [`InputEvent`] to [`HeadlessUiShell`], applies any returned
@@ -308,6 +372,29 @@ impl BrowserApp {
             layout.viewport.height,
             layout.scale_metrics.scale_factor,
             layout.scale_metrics.font_scale,
+        );
+    }
+
+    pub(crate) fn sync_web_engine_accessibility_media_preferences(&mut self) {
+        let current_scheme = self
+            .orchestrator
+            .engine()
+            .media_query_context()
+            .prefers_color_scheme;
+        let contrast = if self.config.accessibility.high_contrast_mode {
+            PreferredContrast::More
+        } else {
+            PreferredContrast::NoPreference
+        };
+        let reduced_motion = if self.config.accessibility.prefers_reduced_motion {
+            PreferredReducedMotion::Reduce
+        } else {
+            PreferredReducedMotion::NoPreference
+        };
+        self.orchestrator.engine_mut().set_media_preferences(
+            current_scheme,
+            contrast,
+            reduced_motion,
         );
     }
 

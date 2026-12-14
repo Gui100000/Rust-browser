@@ -15,15 +15,21 @@ use agent_mcp::{
     SharedStateOrchestrator, SubscriptionEvent, SubscriptionFilter,
 };
 use browser_core::{
-    ActionSensitivity, ActorIdentity, AgentConfig, AuditEventKind, ByokProviderRef, ControlMode,
-    CoreError, DEFAULT_RIGHTS_USER_AGENT, DefaultTaintFirewall, HandoffReason, HandoffResolution,
-    HookDecision, InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook,
-    LlmProviderId, OfflineRightsFetcher, OriginRightsBundle, RightsDecision, RightsPolicyEvaluator,
-    SkillRegistry, StoragePartitionId, TabId, TaintDecision, TaintFirewall, TrustLevel,
-    VaultConfig, VaultKeyHandle,
+    ActionSensitivity, ActorIdentity, AgentConfig, AuditEventKind, AuditRecord, AuditSink,
+    ByokProviderRef, ControlMode, CoreError, DEFAULT_RIGHTS_USER_AGENT, DefaultTaintFirewall,
+    DeviceFormFactor, HandoffReason, HandoffResolution, HookDecision, InMemoryAuditSink,
+    InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook, LlmProviderId,
+    OfflineRightsFetcher, OriginRightsBundle, RightsDecision, RightsPolicyEvaluator,
+    SandboxExecutionPolicy, SkillRegistry, StoragePartitionId, TabId, TaintDecision, TaintFirewall,
+    TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
+    TrustLevel, VaultConfig, VaultKeyHandle, WasiExecutionRequest, WasiExecutionResult,
+    WasiResourceLimits, WasiSandbox,
+};
+use file_normalizer::{
+    DocumentNormalizer, NormalizationInput, NormalizedBundle, NormalizerError, PlainTextNormalizer,
 };
 use serde_json::json;
-use web_engine::{AsyncMockWebEngineFactory, MockWebEngine};
+use web_engine::{AsyncMockWebEngineFactory, MockWebEngine, WebEngineBackend};
 
 fn block_on_ready<F: Future + Unpin>(mut fut: F) -> F::Output {
     let waker = Waker::noop();
@@ -681,4 +687,309 @@ fn parity_runtime_policy_setters_and_multi_tab_isolation() {
         )),
         "Tab 2 navigation should emit SemanticDiffAvailable"
     );
+}
+
+#[test]
+fn parity_builtin_modern_web_guidance_skills_seeded_by_default() {
+    let mut sync_orch =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let async_orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new());
+    async_orch
+        .register_tab(TabId(1), StoragePartitionId("p:builtin-skills".to_owned()))
+        .unwrap();
+
+    let list_call = McpToolCall {
+        tool_name: "list_skills".to_owned(),
+        arguments: json!({}),
+        trust: TrustLevel::UserDirect,
+        tab_id: Some(TabId(1)),
+        actor: None,
+        correlation_id: None,
+    };
+    let sync_list = sync_orch.handle_tool_call(list_call.clone()).unwrap();
+    let async_list = block_on_ready(async_orch.handle_tool_call(list_call)).unwrap();
+    assert_eq!(sync_list.payload, async_list.payload);
+
+    let skills = sync_list.payload["skills"]
+        .as_array()
+        .expect("skills array expected");
+    assert_eq!(skills.len(), 3);
+
+    for expected_name in [
+        "modern-web-guidance-human",
+        "modern-web-guidance-agent",
+        "modern-web-guidance-llm",
+    ] {
+        assert!(
+            skills.iter().any(|s| s["name"] == expected_name),
+            "built-in skill `{expected_name}` should be listed by default"
+        );
+        let get_call = McpToolCall {
+            tool_name: "get_skill".to_owned(),
+            arguments: json!({ "name": expected_name }),
+            trust: TrustLevel::UserDirect,
+            tab_id: Some(TabId(1)),
+            actor: None,
+            correlation_id: None,
+        };
+        let sync_get = sync_orch.handle_tool_call(get_call.clone()).unwrap();
+        let async_get = block_on_ready(async_orch.handle_tool_call(get_call)).unwrap();
+        assert_eq!(sync_get.payload, async_get.payload);
+        assert_eq!(sync_get.payload["name"], expected_name);
+    }
+
+    // `skills_enabled = false` suppresses skill discovery on both orchestrators.
+    let disabled_cfg = AgentConfig {
+        skills_enabled: false,
+        ..AgentConfig::default()
+    };
+    let mut sync_disabled = SharedStateOrchestrator::with_config(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+        disabled_cfg.clone(),
+    );
+    let async_disabled =
+        AsyncSharedStateOrchestrator::with_config(AsyncMockWebEngineFactory::new(), disabled_cfg);
+    async_disabled
+        .register_tab(TabId(1), StoragePartitionId("p:skills-off".to_owned()))
+        .unwrap();
+
+    let list_disabled = McpToolCall {
+        tool_name: "list_skills".to_owned(),
+        arguments: json!({}),
+        trust: TrustLevel::UserDirect,
+        tab_id: Some(TabId(1)),
+        actor: None,
+        correlation_id: None,
+    };
+    assert!(matches!(
+        sync_disabled.handle_tool_call(list_disabled.clone()),
+        Err(AgentError::Protocol(_))
+    ));
+    assert!(matches!(
+        block_on_ready(async_disabled.handle_tool_call(list_disabled)),
+        Err(AgentError::Protocol(_))
+    ));
+
+    // `with_skill_registry` still replaces the seeded default registry.
+    let mut sync_replaced =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
+            .with_skill_registry(InMemorySkillRegistry::new());
+    let async_replaced = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new())
+        .with_skill_registry(InMemorySkillRegistry::new());
+    async_replaced
+        .register_tab(TabId(1), StoragePartitionId("p:skills-replaced".to_owned()))
+        .unwrap();
+
+    let list_replaced = McpToolCall {
+        tool_name: "list_skills".to_owned(),
+        arguments: json!({}),
+        trust: TrustLevel::UserDirect,
+        tab_id: Some(TabId(1)),
+        actor: None,
+        correlation_id: None,
+    };
+    let sync_empty = sync_replaced
+        .handle_tool_call(list_replaced.clone())
+        .unwrap();
+    let async_empty = block_on_ready(async_replaced.handle_tool_call(list_replaced)).unwrap();
+    assert_eq!(sync_empty.payload["skills"].as_array().unwrap().len(), 0);
+    assert_eq!(async_empty.payload["skills"].as_array().unwrap().len(), 0);
+}
+
+struct TaggedWasiSandbox {
+    tag: &'static str,
+}
+
+impl WasiSandbox for TaggedWasiSandbox {
+    fn execute_wasi(
+        &self,
+        _request: &WasiExecutionRequest,
+        _limits: &WasiResourceLimits,
+    ) -> Result<WasiExecutionResult, CoreError> {
+        Ok(WasiExecutionResult {
+            exit_code: 0,
+            stdout: self.tag.to_owned(),
+            stderr: String::new(),
+            fuel_consumed: 1,
+            truncated: false,
+        })
+    }
+}
+
+struct TaggedTerminalBackend {
+    tag: &'static str,
+}
+
+impl TerminalBackend for TaggedTerminalBackend {
+    fn execute_command(
+        &self,
+        _request: &TerminalCommandRequest,
+        _approval: &TerminalApprovalToken,
+    ) -> Result<TerminalCommandResult, CoreError> {
+        Ok(TerminalCommandResult {
+            exit_code: 0,
+            stdout: self.tag.to_owned(),
+            stderr: String::new(),
+            truncated: false,
+        })
+    }
+}
+
+struct MarkerNormalizer {
+    marker: &'static str,
+}
+
+impl DocumentNormalizer for MarkerNormalizer {
+    fn supports_mime(&self, mime_type: &str) -> bool {
+        PlainTextNormalizer.supports_mime(mime_type)
+    }
+
+    fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
+        let mut bundle = PlainTextNormalizer.normalize(input)?;
+        bundle.markdown = format!("[{}] {}", self.marker, bundle.markdown);
+        Ok(bundle)
+    }
+}
+
+struct SharedAuditSink {
+    inner: Arc<InMemoryAuditSink>,
+}
+
+impl AuditSink for SharedAuditSink {
+    fn record(&self, record: AuditRecord) {
+        self.inner.record(record);
+    }
+
+    fn snapshot(&self) -> Vec<AuditRecord> {
+        self.inner.snapshot()
+    }
+}
+
+#[test]
+fn parity_engine_accessors_and_boxed_subsystem_setters_preserve_custom_sandboxes() {
+    let mut sync_orch =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+    // 1. Engine accessors on SharedStateOrchestrator.
+    assert_eq!(sync_orch.engine().current_url(), "about:blank");
+    sync_orch
+        .engine_mut()
+        .navigate("https://example.org/first")
+        .unwrap();
+    assert_eq!(
+        sync_orch.engine().current_url(),
+        "https://example.org/first"
+    );
+
+    let mut replacement = MockWebEngine::new();
+    replacement.navigate("https://example.org/second").unwrap();
+    let previous = sync_orch.replace_engine(replacement);
+    assert_eq!(previous.current_url(), "https://example.org/first");
+    assert_eq!(
+        sync_orch.engine().current_url(),
+        "https://example.org/second"
+    );
+
+    // 2. Boxed subsystem setters on both sync and async orchestrators.
+    let mut async_orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new());
+    async_orch
+        .register_tab(TabId(1), StoragePartitionId("p:boxed-setters".to_owned()))
+        .unwrap();
+
+    let sync_sink_store = Arc::new(InMemoryAuditSink::default());
+    let async_sink_store = Arc::new(InMemoryAuditSink::default());
+    sync_orch.set_audit_sink_boxed(Box::new(SharedAuditSink {
+        inner: Arc::clone(&sync_sink_store),
+    }));
+    async_orch.set_audit_sink_boxed(Box::new(SharedAuditSink {
+        inner: Arc::clone(&async_sink_store),
+    }));
+
+    sync_orch.set_normalizer_boxed(Box::new(MarkerNormalizer {
+        marker: "sync-norm",
+    }));
+    async_orch.set_normalizer_boxed(Box::new(MarkerNormalizer {
+        marker: "async-norm",
+    }));
+
+    let norm_input = NormalizationInput {
+        source_uri: "https://example.org/page.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        content: "hello".to_owned(),
+    };
+    assert_eq!(
+        sync_orch
+            .normalizer()
+            .normalize(&norm_input)
+            .unwrap()
+            .markdown,
+        "[sync-norm] hello"
+    );
+    assert_eq!(
+        async_orch
+            .normalizer()
+            .normalize(&norm_input)
+            .unwrap()
+            .markdown,
+        "[async-norm] hello"
+    );
+
+    sync_orch.set_wasi_sandbox_boxed(Box::new(TaggedWasiSandbox { tag: "custom-wasi" }));
+    async_orch.set_wasi_sandbox_boxed(Box::new(TaggedWasiSandbox { tag: "custom-wasi" }));
+    sync_orch.set_terminal_backend_boxed(Box::new(TaggedTerminalBackend { tag: "custom-term" }));
+    async_orch.set_terminal_backend_boxed(Box::new(TaggedTerminalBackend { tag: "custom-term" }));
+
+    // Updating device form factor and sandbox policy MUST NOT reset custom boxed WASI or terminal.
+    let policy = SandboxExecutionPolicy::default();
+    sync_orch.set_device_form_factor(DeviceFormFactor::Tablet);
+    sync_orch.set_device_form_factor(DeviceFormFactor::Desktop);
+    sync_orch.set_sandbox_policy(policy);
+    async_orch.set_device_form_factor(DeviceFormFactor::Tablet);
+    async_orch.set_device_form_factor(DeviceFormFactor::Desktop);
+    async_orch.set_sandbox_policy(policy);
+
+    let wasi_req = WasiExecutionRequest::new("module.wasm", TrustLevel::UserDirect);
+    let wasi_limits = WasiResourceLimits::default();
+    assert_eq!(
+        sync_orch
+            .wasi_sandbox()
+            .execute_wasi(&wasi_req, &wasi_limits)
+            .unwrap()
+            .stdout,
+        "custom-wasi"
+    );
+    assert_eq!(
+        async_orch
+            .wasi_sandbox()
+            .execute_wasi(&wasi_req, &wasi_limits)
+            .unwrap()
+            .stdout,
+        "custom-wasi"
+    );
+
+    let term_req =
+        TerminalCommandRequest::new("echo", vec!["hi".to_owned()], TrustLevel::UserDirect);
+    let sync_term = sync_orch
+        .approve_and_run_terminal_command(
+            TabId(1),
+            &term_req,
+            HandoffResolution::Approved,
+            ActorIdentity::Human,
+        )
+        .unwrap();
+    let async_term = async_orch
+        .approve_and_run_terminal_command(
+            TabId(1),
+            &term_req,
+            HandoffResolution::Approved,
+            ActorIdentity::Human,
+        )
+        .unwrap();
+    assert_eq!(sync_term.stdout, "custom-term");
+    assert_eq!(async_term.stdout, "custom-term");
+
+    // Verify boxed audit sinks recorded the terminal authorization events.
+    assert!(!sync_sink_store.snapshot().is_empty());
+    assert!(!async_sink_store.snapshot().is_empty());
 }

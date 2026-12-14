@@ -368,6 +368,12 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         self
     }
 
+    /// Replaces the configured non-pausable compliance [`AuditSink`] at runtime with a boxed
+    /// trait object, keeping the internal [`MultiAgentBridge`] synchronized.
+    pub fn set_audit_sink_boxed(&mut self, sink: Box<dyn AuditSink>) {
+        self.services.set_audit_sink_arc(Arc::from(sink));
+    }
+
     /// Configures the [`HumanInspectionPolicy`] used by this orchestrator's [`MultiAgentBridge`].
     #[must_use]
     pub fn with_multi_agent_bridge_policy(self, policy: HumanInspectionPolicy) -> Self {
@@ -429,8 +435,19 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// Overrides the configured [`DocumentNormalizer`] used during headless grounding.
     #[must_use]
     pub fn with_normalizer<N: DocumentNormalizer + 'static>(self, normalizer: N) -> Self {
-        self.write_core().normalizer = Arc::new(normalizer);
+        self.write_core().set_normalizer_arc(Arc::new(normalizer));
         self
+    }
+
+    /// Replaces the configured [`DocumentNormalizer`] at runtime with a boxed trait object.
+    pub fn set_normalizer_boxed(&self, normalizer: Box<dyn DocumentNormalizer>) {
+        self.write_core().set_normalizer_arc(Arc::from(normalizer));
+    }
+
+    /// Returns a cloned `Arc` handle to the configured [`DocumentNormalizer`].
+    #[must_use]
+    pub fn normalizer(&self) -> Arc<dyn DocumentNormalizer> {
+        Arc::clone(&self.read_core().normalizer)
     }
 
     /// Overrides the configured lifecycle [`InMemoryHookBus`] (builder pattern).
@@ -527,6 +544,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         self.write_core().set_wasi_sandbox(sandbox);
     }
 
+    /// Replaces the configured [`WasiSandbox`] implementation at runtime with a boxed trait
+    /// object. Subsequent calls to [`Self::set_device_form_factor`] or
+    /// [`Self::set_sandbox_policy`] preserve this custom sandbox instead of resetting it to
+    /// defaults.
+    pub fn set_wasi_sandbox_boxed(&self, sandbox: Box<dyn WasiSandbox>) {
+        self.write_core().set_wasi_sandbox_arc(Arc::from(sandbox));
+    }
+
     /// Returns a cloned `Arc` handle to the configured [`WasiSandbox`].
     #[must_use]
     pub fn wasi_sandbox(&self) -> Arc<dyn WasiSandbox> {
@@ -544,6 +569,13 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// Replaces the configured desktop [`TerminalBackend`] implementation.
     pub fn set_terminal_backend<T: TerminalBackend + 'static>(&self, backend: T) {
         self.write_core().set_terminal_backend(backend);
+    }
+
+    /// Replaces the configured desktop [`TerminalBackend`] implementation at runtime with a
+    /// boxed trait object.
+    pub fn set_terminal_backend_boxed(&self, backend: Box<dyn TerminalBackend>) {
+        self.write_core()
+            .set_terminal_backend_arc(Arc::from(backend));
     }
 
     /// Returns a cloned `Arc` handle to the configured [`TerminalBackend`].

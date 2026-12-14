@@ -572,7 +572,9 @@ impl ActionRollbackJournal {
             }
         }
 
-        let oldest = oldest_popped.expect("steps >= 1 and steps <= available");
+        let Some(oldest) = oldest_popped else {
+            return Err(RollbackError::NoCheckpoints { tab_id });
+        };
         let restored_snapshot = oldest.pre_action_snapshot;
         let restored_checkpoint = history.checkpoints.back().cloned();
         let target_url = restored_snapshot.url.clone();

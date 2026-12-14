@@ -6,8 +6,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use browser_core::{TaintedValue, TrustLevel};
 use serde::{Deserialize, Serialize};
 use web_engine::SemanticGraph;
+
+const fn default_untrusted_trust() -> TrustLevel {
+    TrustLevel::UntrustedWebContent
+}
 
 /// Origin style used to detect and preserve code indentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,7 +205,7 @@ impl FourChannelBundle {
 /// };
 ///
 /// let input = NormalizationInput {
-///     source_uri: "file:///guide.md".to_owned(),
+///     source_uri: "https://example.org/guide.md".to_owned(),
 ///     mime_type: "text/markdown".to_owned(),
 ///     content: "# Guide\n\n```rust\nfn main() {}\n```\n".to_owned(),
 /// };
@@ -263,9 +268,16 @@ impl ChannelSelection {
 /// Projected view of a [`NormalizedBundle`] containing only requested channels.
 ///
 /// Unselected channels are omitted from JSON serialization to eliminate payload amplification
-/// and reduce LLM token consumption.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// and reduce LLM token consumption, while mandatory taint provenance (`trust` and `provenance`)
+/// is always retained.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectedNormalizedBundle {
+    /// Mandatory taint classification preserved from the source [`NormalizedBundle`].
+    #[serde(default = "default_untrusted_trust")]
+    pub trust: TrustLevel,
+    /// Validated source URI or local file provenance describing where this bundle originated.
+    #[serde(default)]
+    pub provenance: String,
     /// Unmodified raw source channel, when selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<RawChannel>,
@@ -289,6 +301,33 @@ pub struct ProjectedNormalizedBundle {
     pub audios: Option<Vec<MediaManifestEntry>>,
 }
 
+impl Default for ProjectedNormalizedBundle {
+    fn default() -> Self {
+        Self {
+            trust: TrustLevel::UntrustedWebContent,
+            provenance: String::new(),
+            raw: None,
+            markdown: None,
+            semantic_graph: None,
+            code_blocks: None,
+            images: None,
+            videos: None,
+            audios: None,
+        }
+    }
+}
+
+impl ProjectedNormalizedBundle {
+    /// Wraps this projected bundle in an immutable [`TaintedValue`] carrying its
+    /// [`TrustLevel`] and `provenance`.
+    #[must_use]
+    pub fn into_tainted(self) -> TaintedValue<Self> {
+        let trust = self.trust;
+        let provenance = self.provenance.clone();
+        TaintedValue::new(self, trust, provenance)
+    }
+}
+
 /// In-memory normalized document bundle (Layer 2 of the two-layer 4-channel bundle contract).
 ///
 /// Combines the four Layer 1 persisted channels with three in-memory enrichment fields
@@ -308,6 +347,15 @@ pub struct ProjectedNormalizedBundle {
 /// [`ProjectedNormalizedBundle`] when sending subsets over IPC, MCP, or LLM grounding endpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedBundle {
+    /// Mandatory taint classification for this normalized document bundle.
+    ///
+    /// Always populated as [`TrustLevel::UntrustedWebContent`] by ingestion normalizers so
+    /// downstream agent code can enforce [`browser_core::DefaultTaintFirewall`] boundaries.
+    #[serde(default = "default_untrusted_trust")]
+    pub trust: TrustLevel,
+    /// Validated source URI or local file provenance describing where this bundle originated.
+    #[serde(default)]
+    pub provenance: String,
     /// Original URI, MIME type, and unmodified source text.
     pub raw: RawChannel,
     /// Normalized Markdown representation of the document.
@@ -325,10 +373,21 @@ pub struct NormalizedBundle {
 }
 
 impl NormalizedBundle {
+    /// Wraps this normalized bundle in an immutable [`TaintedValue`] carrying its
+    /// [`TrustLevel`] and `provenance`.
+    #[must_use]
+    pub fn into_tainted(self) -> TaintedValue<Self> {
+        let trust = self.trust;
+        let provenance = self.provenance.clone();
+        TaintedValue::new(self, trust, provenance)
+    }
+
     /// Projects this bundle into a [`ProjectedNormalizedBundle`] containing only selected channels.
     #[must_use]
     pub fn project(&self, selection: ChannelSelection) -> ProjectedNormalizedBundle {
         ProjectedNormalizedBundle {
+            trust: self.trust,
+            provenance: self.provenance.clone(),
             raw: selection.raw.then(|| self.raw.clone()),
             markdown: selection.markdown.then(|| self.markdown.clone()),
             semantic_graph: selection

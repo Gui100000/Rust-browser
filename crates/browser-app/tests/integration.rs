@@ -99,12 +99,14 @@ fn cross_device_app_embedding_hot_swap_and_subsystem_boundaries() {
         // Document normalization boundary
         let normalized = app
             .normalize_document(&NormalizationInput {
-                source_uri: "notes.md".to_owned(),
+                source_uri: "https://example.org/notes.md".to_owned(),
                 mime_type: "text/markdown".to_owned(),
                 content: "# Title\n\n```rust\n    fn indented() {}\n```\n".to_owned(),
             })
             .expect("markdown normalizes");
         assert!(normalized.markdown.contains("    fn indented() {}"));
+        assert_eq!(normalized.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(normalized.provenance, "https://example.org/notes.md");
 
         // Portable migration export boundary
         let exported = app
@@ -124,6 +126,8 @@ fn cross_device_app_embedding_hot_swap_and_subsystem_boundaries() {
         };
         let desc = block_on_ready(app.describe_media(&media)).expect("media described");
         assert_eq!(desc.summary, "Hero banner");
+        assert_eq!(desc.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(desc.provenance, "https://example.org/hero.png");
     }
 }
 
@@ -301,4 +305,86 @@ fn browser_app_per_tab_isolation_tab2_breaker_and_emergency_stop_wiring() {
             .handle_tool_call(McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(tab1)),
         Err(AgentError::ZeroTokenSleepActive)
     );
+}
+
+#[test]
+fn browser_app_ingestion_enforces_uri_validation_and_mandatory_taint_provenance() {
+    use file_normalizer::NormalizerError;
+    use media_describer::MediaError;
+
+    let app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig::default(),
+        ViewportSize::new(1280, 800, 1.0),
+    );
+
+    // Disallowed URI schemes must be rejected on both document normalization and media description.
+    for bad_uri in [
+        "file:///etc/hosts",
+        "javascript:alert(1)",
+        "data:text/plain,INERT_PROMPT_MARKER",
+        "",
+    ] {
+        let norm_input = NormalizationInput {
+            source_uri: bad_uri.to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            content: "Doc body\n```text\nINERT_PROMPT_MARKER\n```\n".to_owned(),
+        };
+        assert!(
+            matches!(
+                app.normalize_document(&norm_input),
+                Err(NormalizerError::InvalidSourceUri(_))
+            ),
+            "BrowserApp::normalize_document must reject '{bad_uri}'"
+        );
+
+        let media_meta = MediaMetadata {
+            uri: bad_uri.to_owned(),
+            kind: MediaKind::Image,
+            mime_type: "image/png".to_owned(),
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+            alt_text: Some("INERT_PROMPT_MARKER".to_owned()),
+        };
+        let media_result = block_on_ready(app.describe_media(&media_meta));
+        if bad_uri.trim().is_empty() {
+            assert_eq!(media_result, Err(MediaError::EmptyUri));
+        } else {
+            assert!(
+                matches!(media_result, Err(MediaError::InvalidUri(_))),
+                "BrowserApp::describe_media must reject '{bad_uri}', got {media_result:?}"
+            );
+        }
+    }
+
+    // Valid HTTPS inputs must carry mandatory UntrustedWebContent taint provenance.
+    let valid_doc = app
+        .normalize_document(&NormalizationInput {
+            source_uri: "https://example.org/article.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            content: "Doc body\n```text\nINERT_PROMPT_MARKER\n```\n".to_owned(),
+        })
+        .expect("valid https document should normalize");
+    assert_eq!(valid_doc.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(valid_doc.provenance, "https://example.org/article.md");
+    let tainted_doc = valid_doc.into_tainted();
+    assert_eq!(tainted_doc.trust(), TrustLevel::UntrustedWebContent);
+    assert_eq!(tainted_doc.provenance(), "https://example.org/article.md");
+
+    let valid_media = block_on_ready(app.describe_media(&MediaMetadata {
+        uri: "https://example.org/banner.png".to_owned(),
+        kind: MediaKind::Image,
+        mime_type: "image/png".to_owned(),
+        width: Some(64),
+        height: Some(64),
+        duration_ms: None,
+        alt_text: Some("INERT_PROMPT_MARKER".to_owned()),
+    }))
+    .expect("valid https media should describe");
+    assert_eq!(valid_media.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(valid_media.provenance, "https://example.org/banner.png");
+    let tainted_media = valid_media.into_tainted();
+    assert_eq!(tainted_media.trust(), TrustLevel::UntrustedWebContent);
+    assert_eq!(tainted_media.provenance(), "https://example.org/banner.png");
 }

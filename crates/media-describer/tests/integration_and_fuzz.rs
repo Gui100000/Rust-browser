@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
+use browser_core::TrustLevel;
 use media_describer::{
     MediaDescriber, MediaDescription, MediaError, MediaKind, MediaMetadata,
     MetadataFallbackDescriber,
@@ -58,6 +59,8 @@ fn trait_object_describes_all_modalities_and_enforces_uri_validation() {
     assert_eq!(image_desc.summary, "Architecture diagram");
     assert_eq!(image_desc.ocr_text, None);
     assert!((image_desc.confidence - 0.9).abs() < f32::EPSILON);
+    assert_eq!(image_desc.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(image_desc.provenance, "https://cdn.example.org/diagram.png");
 
     let video = MediaMetadata {
         uri: "https://cdn.example.org/demo.mp4".to_owned(),
@@ -123,13 +126,16 @@ fn fuzz_media_describer_never_panics_and_preserves_invariants() {
     let describer = MetadataFallbackDescriber;
 
     let uris = [
-        "",
-        "   ",
-        "\t\n",
-        "https://example.org/a.png",
-        "data:image/png;base64,AAAA",
-        "about:blank",
-        "🦀://unicode/path?x=1&y=2",
+        ("", false),
+        ("   ", false),
+        ("\t\n", false),
+        ("https://example.org/a.png", true),
+        ("http://example.org/b.webp", true),
+        ("file:///etc/hosts", false),
+        ("javascript:alert(1)", false),
+        ("data:image/png;base64,AAAA", false),
+        ("about:blank", false),
+        ("🦀://unicode/path?x=1&y=2", false),
     ];
     let mimes = [
         "",
@@ -151,7 +157,8 @@ fn fuzz_media_describer_never_panics_and_preserves_invariants() {
     let kinds = [MediaKind::Image, MediaKind::Video, MediaKind::Audio];
 
     for _ in 0..500 {
-        let uri = uris[rng.next_usize(uris.len())].to_owned();
+        let (uri_str, expected_valid) = uris[rng.next_usize(uris.len())];
+        let uri = uri_str.to_owned();
         let kind = kinds[rng.next_usize(kinds.len())];
         let mime_type = mimes[rng.next_usize(mimes.len())].to_owned();
         let width = match rng.next_usize(4) {
@@ -186,11 +193,18 @@ fn fuzz_media_describer_never_panics_and_preserves_invariants() {
         let result = block_on_ready(describer.describe(&metadata));
         if uri.trim().is_empty() {
             assert_eq!(result, Err(MediaError::EmptyUri));
+        } else if !expected_valid {
+            assert!(
+                matches!(result, Err(MediaError::InvalidUri(_))),
+                "expected InvalidUri for '{uri}', got {result:?}"
+            );
         } else {
-            let desc = result.expect("non-empty URI should succeed");
+            let desc = result.expect("valid http/https URI should succeed");
             assert!(!desc.summary.is_empty());
             assert!(desc.confidence.is_finite());
             assert!((0.0..=1.0).contains(&desc.confidence));
+            assert_eq!(desc.trust, TrustLevel::UntrustedWebContent);
+            assert_eq!(desc.provenance, uri);
         }
     }
 }

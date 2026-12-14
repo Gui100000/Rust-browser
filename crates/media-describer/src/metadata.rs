@@ -1,4 +1,9 @@
+use browser_core::{TaintedValue, TrustLevel};
 use serde::{Deserialize, Serialize};
+
+const fn default_untrusted_trust() -> TrustLevel {
+    TrustLevel::UntrustedWebContent
+}
 
 /// Supported media modalities for accessibility and AI grounding descriptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,4 +45,24 @@ pub struct MediaDescription {
     pub ocr_text: Option<String>,
     /// Confidence score for the description in the range `0.0..=1.0`.
     pub confidence: f32,
+    /// Mandatory taint classification for this media description.
+    ///
+    /// Always populated as [`TrustLevel::UntrustedWebContent`] by ingestion describers so
+    /// downstream agent code can enforce [`browser_core::DefaultTaintFirewall`] boundaries.
+    #[serde(default = "default_untrusted_trust")]
+    pub trust: TrustLevel,
+    /// Validated source URI describing where this media asset originated.
+    #[serde(default)]
+    pub provenance: String,
+}
+
+impl MediaDescription {
+    /// Wraps this media description in an immutable [`TaintedValue`] carrying its
+    /// [`TrustLevel`] and `provenance`.
+    #[must_use]
+    pub fn into_tainted(self) -> TaintedValue<Self> {
+        let trust = self.trust;
+        let provenance = self.provenance.clone();
+        TaintedValue::new(self, trust, provenance)
+    }
 }

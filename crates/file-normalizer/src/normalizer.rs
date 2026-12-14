@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use browser_core::{NavigationPolicy, TrustLevel};
 use thiserror::Error;
 use web_engine::{AriaRole, NodeId, SemanticGraph, SemanticNode};
 
@@ -15,6 +16,10 @@ use crate::bundle::{
 /// Errors returned during document normalization.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum NormalizerError {
+    /// The input source URI uses a disallowed scheme or failed URL validation.
+    #[error("invalid source URI: {0}")]
+    InvalidSourceUri(String),
+
     /// The input MIME type is not supported by this normalizer.
     #[error("unsupported MIME type: {0}")]
     UnsupportedMimeType(String),
@@ -26,6 +31,20 @@ pub enum NormalizerError {
     /// Local BM25 indexing or query execution failed.
     #[error("BM25 search index error: {0}")]
     SearchError(String),
+}
+
+/// Validates an external document source URI against an explicit `http`/`https` allowlist,
+/// rejecting `file://`, `javascript:`, `data:`, `about:blank`, empty/whitespace URIs, and
+/// private/loopback SSRF targets.
+pub(crate) fn validate_source_uri(raw: &str) -> Result<String, NormalizerError> {
+    let policy = NavigationPolicy {
+        allow_about_blank: false,
+        ..NavigationPolicy::default()
+    };
+    policy
+        .validate_url(raw)
+        .map(browser_core::ValidatedUrl::into_inner)
+        .map_err(|err| NormalizerError::InvalidSourceUri(err.to_string()))
 }
 
 /// Input payload passed to a [`DocumentNormalizer`].
@@ -68,7 +87,7 @@ impl fmt::Debug for NormalizationInput {
 /// }
 ///
 /// let input = NormalizationInput {
-///     source_uri: "file:///snippet.md".to_owned(),
+///     source_uri: "https://example.org/snippet.md".to_owned(),
 ///     mime_type: "text/markdown".to_owned(),
 ///     content: "```rust\nfn answer() -> u32 {\n    42\n}\n```\n".to_owned(),
 /// };
@@ -100,7 +119,7 @@ pub trait DocumentNormalizer: Send + Sync {
 /// use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 ///
 /// let input = NormalizationInput {
-///     source_uri: "file:///example.md".to_owned(),
+///     source_uri: "https://example.org/example.md".to_owned(),
 ///     mime_type: "text/markdown".to_owned(),
 ///     content: "```python\ndef greet():\n    return \"hi\"\n```\n".to_owned(),
 /// };
@@ -116,28 +135,29 @@ pub trait DocumentNormalizer: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlainTextNormalizer;
 
-impl DocumentNormalizer for PlainTextNormalizer {
-    fn supports_mime(&self, mime_type: &str) -> bool {
-        matches!(mime_type, "text/plain" | "text/markdown")
-    }
-
-    fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
-        if !self.supports_mime(&input.mime_type) {
-            return Err(NormalizerError::UnsupportedMimeType(
-                input.mime_type.clone(),
-            ));
+impl PlainTextNormalizer {
+    pub(crate) fn normalize_with_provenance(
+        &self,
+        provenance: String,
+        mime_type: &str,
+        content: &str,
+    ) -> Result<NormalizedBundle, NormalizerError> {
+        if !self.supports_mime(mime_type) {
+            return Err(NormalizerError::UnsupportedMimeType(mime_type.to_owned()));
         }
 
-        let code_blocks = extract_fenced_code_blocks(&input.content);
-        let graph = build_deduplicated_semantic_graph(input, &code_blocks);
+        let code_blocks = extract_fenced_code_blocks(content);
+        let graph = build_deduplicated_semantic_graph(&provenance, mime_type, content, &code_blocks);
 
         Ok(NormalizedBundle {
+            trust: TrustLevel::UntrustedWebContent,
+            provenance: provenance.clone(),
             raw: RawChannel {
-                source_uri: input.source_uri.clone(),
-                mime_type: input.mime_type.clone(),
-                content: input.content.clone(),
+                source_uri: provenance,
+                mime_type: mime_type.to_owned(),
+                content: content.to_owned(),
             },
-            markdown: input.content.clone(),
+            markdown: content.to_owned(),
             semantic_graph: graph,
             code_blocks,
             images: Vec::new(),
@@ -145,12 +165,24 @@ impl DocumentNormalizer for PlainTextNormalizer {
             audios: Vec::new(),
         })
     }
+}
+
+impl DocumentNormalizer for PlainTextNormalizer {
+    fn supports_mime(&self, mime_type: &str) -> bool {
+        matches!(mime_type, "text/plain" | "text/markdown")
+    }
+
+    fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
+        let validated_uri = validate_source_uri(&input.source_uri)?;
+        self.normalize_with_provenance(validated_uri, &input.mime_type, &input.content)
+    }
 
     fn normalize_projected(
         &self,
         input: &NormalizationInput,
         selection: ChannelSelection,
     ) -> Result<ProjectedNormalizedBundle, NormalizerError> {
+        let validated_uri = validate_source_uri(&input.source_uri)?;
         if !self.supports_mime(&input.mime_type) {
             return Err(NormalizerError::UnsupportedMimeType(
                 input.mime_type.clone(),
@@ -165,13 +197,18 @@ impl DocumentNormalizer for PlainTextNormalizer {
 
         let semantic_graph = if selection.semantic_graph {
             let blocks = extracted_code_blocks.as_deref().unwrap_or(&[]);
-            Some(build_deduplicated_semantic_graph(input, blocks))
+            Some(build_deduplicated_semantic_graph(
+                &validated_uri,
+                &input.mime_type,
+                &input.content,
+                blocks,
+            ))
         } else {
             None
         };
 
         let raw = selection.raw.then(|| RawChannel {
-            source_uri: input.source_uri.clone(),
+            source_uri: validated_uri.clone(),
             mime_type: input.mime_type.clone(),
             content: input.content.clone(),
         });
@@ -183,6 +220,8 @@ impl DocumentNormalizer for PlainTextNormalizer {
         };
 
         Ok(ProjectedNormalizedBundle {
+            trust: TrustLevel::UntrustedWebContent,
+            provenance: validated_uri,
             raw,
             markdown,
             semantic_graph,
@@ -195,16 +234,18 @@ impl DocumentNormalizer for PlainTextNormalizer {
 }
 
 fn build_deduplicated_semantic_graph(
-    input: &NormalizationInput,
+    source_uri: &str,
+    mime_type: &str,
+    content: &str,
     code_blocks: &[CodeBlock],
 ) -> SemanticGraph {
-    let mut graph = SemanticGraph::new(&input.source_uri, &input.source_uri);
+    let mut graph = SemanticGraph::new(source_uri, source_uri);
 
     let mut doc_attrs = BTreeMap::new();
-    doc_attrs.insert("source_uri".to_owned(), input.source_uri.clone());
-    doc_attrs.insert("mime_type".to_owned(), input.mime_type.clone());
+    doc_attrs.insert("source_uri".to_owned(), source_uri.to_owned());
+    doc_attrs.insert("mime_type".to_owned(), mime_type.to_owned());
     doc_attrs.insert("byte_start".to_owned(), "0".to_owned());
-    doc_attrs.insert("byte_len".to_owned(), input.content.len().to_string());
+    doc_attrs.insert("byte_len".to_owned(), content.len().to_string());
 
     graph.upsert_node(SemanticNode {
         id: NodeId(1),
@@ -385,7 +426,7 @@ mod tests {
         let normalizer = PlainTextNormalizer;
         let sample = "Intro\n```python\ndef greet(name):\n    if name:\n        return f\"hi {name}\"\n\treturn \"hi\"\n```\n";
         let input = NormalizationInput {
-            source_uri: "file:///example.md".to_owned(),
+            source_uri: "https://example.org/example.md".to_owned(),
             mime_type: "text/markdown".to_owned(),
             content: sample.to_owned(),
         };
@@ -393,6 +434,8 @@ mod tests {
         let bundle = normalizer
             .normalize(&input)
             .expect("markdown should normalize");
+        assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(bundle.provenance, "https://example.org/example.md");
         assert_eq!(bundle.code_blocks.len(), 1);
         assert_eq!(bundle.code_blocks[0].language.as_deref(), Some("python"));
         assert!(bundle.code_blocks[0].indentation_preserved);
@@ -408,7 +451,7 @@ mod tests {
         let normalizer = PlainTextNormalizer;
         let sample = "# Heading\n\nBody paragraph text.\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n";
         let input = NormalizationInput {
-            source_uri: "file:///docs/guide.md".to_owned(),
+            source_uri: "https://example.org/docs/guide.md".to_owned(),
             mime_type: "text/markdown".to_owned(),
             content: sample.to_owned(),
         };
@@ -432,7 +475,7 @@ mod tests {
         );
         assert_eq!(
             root.attributes.get("source_uri").map(String::as_str),
-            Some("file:///docs/guide.md")
+            Some("https://example.org/docs/guide.md")
         );
         assert_eq!(
             root.attributes.get("byte_start").map(String::as_str),
@@ -497,7 +540,7 @@ mod tests {
         );
 
         let input = NormalizationInput {
-            source_uri: "file:///bench/multi_kb.md".to_owned(),
+            source_uri: "https://example.org/bench/multi_kb.md".to_owned(),
             mime_type: "text/markdown".to_owned(),
             content: fixture,
         };
@@ -564,5 +607,63 @@ mod tests {
 
         assert_eq!(blocks[2].language.as_deref(), Some("rust"));
         assert_eq!(blocks[2].content, "    let unclosed = true;");
+    }
+
+    #[test]
+    fn plain_text_normalizer_rejects_disallowed_schemes_and_tags_provenance() {
+        let normalizer = PlainTextNormalizer;
+
+        for bad_uri in [
+            "",
+            "   ",
+            "file:///etc/hosts",
+            "FILE:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/markdown,#hi",
+            "about:blank",
+            "http://127.0.0.1/internal.md",
+            "http://169.254.169.254/latest/meta-data/",
+            "notes.md",
+        ] {
+            let input = NormalizationInput {
+                source_uri: bad_uri.to_owned(),
+                mime_type: "text/markdown".to_owned(),
+                content: "Doc body\n```text\nINERT_PROMPT_MARKER\n```\n".to_owned(),
+            };
+            let err = normalizer
+                .normalize(&input)
+                .expect_err(&format!("expected disallowed URI '{bad_uri}' to fail"));
+            assert!(
+                matches!(err, NormalizerError::InvalidSourceUri(_)),
+                "expected InvalidSourceUri for '{bad_uri}', got {err:?}"
+            );
+            let proj_err = normalizer
+                .normalize_projected(&input, ChannelSelection::llm_compact())
+                .expect_err(&format!(
+                    "expected normalize_projected to reject '{bad_uri}'"
+                ));
+            assert!(matches!(proj_err, NormalizerError::InvalidSourceUri(_)));
+        }
+
+        let valid = NormalizationInput {
+            source_uri: "  https://docs.example.org/guide.md  ".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            content: "# Safe\n".to_owned(),
+        };
+        let bundle = normalizer
+            .normalize(&valid)
+            .expect("valid https URI should normalize");
+        assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(bundle.provenance, "https://docs.example.org/guide.md");
+        assert_eq!(bundle.raw.source_uri, "https://docs.example.org/guide.md");
+
+        let json = serde_json::to_value(&bundle).expect("NormalizedBundle should serialize");
+        assert_eq!(json["trust"], "untrusted_web_content");
+        assert_eq!(json["provenance"], "https://docs.example.org/guide.md");
+
+        let tainted = bundle.clone().into_tainted();
+        assert_eq!(tainted.trust(), TrustLevel::UntrustedWebContent);
+        assert_eq!(tainted.provenance(), "https://docs.example.org/guide.md");
+        assert_eq!(tainted.value(), &bundle);
     }
 }

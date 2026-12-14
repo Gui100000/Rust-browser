@@ -1,6 +1,8 @@
 use browser_core::{ControlMode, HandoffReason, HandoffState};
 use serde::{Deserialize, Serialize};
 
+use crate::accessibility::StatusAnnouncement;
+
 /// UI view model for the Human <-> AI Handoff switch and Emergency Stop control.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffSwitchState {
@@ -10,12 +12,26 @@ pub struct HandoffSwitchState {
     pub zero_token_sleep_active: bool,
     pub emergency_stop_armed: bool,
     pub status_badge: String,
+    #[serde(default)]
+    pub announcement: StatusAnnouncement,
 }
 
 impl HandoffSwitchState {
-    /// Derives the UI switch state from a core [`HandoffState`].
+    /// Derives the UI switch state from a core [`HandoffState`] with an initial sequence ID of `1`.
     #[must_use]
     pub fn from_handoff_state(state: HandoffState) -> Self {
+        Self::from_handoff_state_with_sequence(state, 1)
+    }
+
+    /// Derives the UI switch state from a core [`HandoffState`] with a monotonic `sequence` ID.
+    ///
+    /// Maps routine mode switches to a [`crate::AccessibleRole::Status`] /
+    /// [`crate::LivePoliteness::Polite`] announcement (WCAG 2.2 SC 4.1.3 / ARIA22),
+    /// and maps [`HandoffReason::ManualEmergencyStop`] and
+    /// [`HandoffReason::CircuitBreakerTripped`] to [`crate::AccessibleRole::Alert`] /
+    /// [`crate::LivePoliteness::Assertive`] (WCAG 2.2 SC 4.1.3 / ARIA19).
+    #[must_use]
+    pub fn from_handoff_state_with_sequence(state: HandoffState, sequence: u64) -> Self {
         match state {
             HandoffState::Active { mode } => {
                 let badge = match mode {
@@ -31,20 +47,54 @@ impl HandoffSwitchState {
                     zero_token_sleep_active: false,
                     emergency_stop_armed: !matches!(mode, ControlMode::HumanGui),
                     status_badge: badge.to_owned(),
+                    announcement: StatusAnnouncement::polite(
+                        format!("Control mode changed to {badge}"),
+                        sequence,
+                    ),
                 }
             }
             HandoffState::WaitingForHuman {
                 reason,
                 previous_mode,
                 token_emissions_suspended,
-            } => Self {
-                active_mode: previous_mode,
-                waiting_for_human: true,
-                waiting_reason: Some(reason),
-                zero_token_sleep_active: token_emissions_suspended,
-                emergency_stop_armed: false,
-                status_badge: "Waiting for Human (Zero-Token Sleep)".to_owned(),
-            },
+            } => {
+                let announcement = match reason {
+                    HandoffReason::ManualEmergencyStop => StatusAnnouncement::assertive(
+                        "Emergency stop activated. Agent halted and Zero-Token Sleep enabled.",
+                        sequence,
+                    ),
+                    HandoffReason::CircuitBreakerTripped => StatusAnnouncement::assertive(
+                        "Anti-loop circuit breaker tripped. Agent paused waiting for human review.",
+                        sequence,
+                    ),
+                    HandoffReason::CaptchaDetected => StatusAnnouncement::polite(
+                        "Waiting for human: CAPTCHA verification required.",
+                        sequence,
+                    ),
+                    HandoffReason::TwoFactorAuth => StatusAnnouncement::polite(
+                        "Waiting for human: two-factor authentication required.",
+                        sequence,
+                    ),
+                    HandoffReason::PaymentConfirmation => StatusAnnouncement::polite(
+                        "Waiting for human: payment confirmation required.",
+                        sequence,
+                    ),
+                    HandoffReason::UserRequested => StatusAnnouncement::polite(
+                        "Waiting for human intervention as requested.",
+                        sequence,
+                    ),
+                };
+
+                Self {
+                    active_mode: previous_mode,
+                    waiting_for_human: true,
+                    waiting_reason: Some(reason),
+                    zero_token_sleep_active: token_emissions_suspended,
+                    emergency_stop_armed: false,
+                    status_badge: "Waiting for Human (Zero-Token Sleep)".to_owned(),
+                    announcement,
+                }
+            }
         }
     }
 }
@@ -52,6 +102,7 @@ impl HandoffSwitchState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accessibility::{AccessibleRole, LivePoliteness};
 
     #[test]
     fn maps_handoff_state_to_ui_switch_model() {
@@ -63,11 +114,42 @@ mod tests {
         assert!(waiting.waiting_for_human);
         assert!(waiting.zero_token_sleep_active);
         assert!(!waiting.emergency_stop_armed);
+        assert_eq!(waiting.announcement.role, AccessibleRole::Status);
+        assert_eq!(waiting.announcement.politeness, LivePoliteness::Polite);
 
         let agent = HandoffSwitchState::from_handoff_state(HandoffState::Active {
             mode: ControlMode::AutonomousAgent,
         });
         assert!(agent.emergency_stop_armed);
         assert_eq!(agent.status_badge, "AI Agent Mode");
+        assert_eq!(agent.announcement.role, AccessibleRole::Status);
+        assert_eq!(agent.announcement.politeness, LivePoliteness::Polite);
+    }
+
+    #[test]
+    fn emits_assertive_alert_for_emergency_stop_and_circuit_breaker() {
+        let emergency = HandoffSwitchState::from_handoff_state_with_sequence(
+            HandoffState::WaitingForHuman {
+                reason: HandoffReason::ManualEmergencyStop,
+                previous_mode: ControlMode::AutonomousAgent,
+                token_emissions_suspended: true,
+            },
+            2,
+        );
+        assert_eq!(emergency.announcement.role, AccessibleRole::Alert);
+        assert_eq!(emergency.announcement.politeness, LivePoliteness::Assertive);
+        assert_eq!(emergency.announcement.sequence, 2);
+
+        let breaker = HandoffSwitchState::from_handoff_state_with_sequence(
+            HandoffState::WaitingForHuman {
+                reason: HandoffReason::CircuitBreakerTripped,
+                previous_mode: ControlMode::AutonomousAgent,
+                token_emissions_suspended: true,
+            },
+            3,
+        );
+        assert_eq!(breaker.announcement.role, AccessibleRole::Alert);
+        assert_eq!(breaker.announcement.politeness, LivePoliteness::Assertive);
+        assert_eq!(breaker.announcement.sequence, 3);
     }
 }

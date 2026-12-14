@@ -23,6 +23,10 @@ pub enum TabState {
     Error(String),
 }
 
+const fn default_expanded() -> bool {
+    true
+}
+
 /// Lightweight tab metadata shared between Human GUI, Autonomous Agent, and Headless Grounding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabSummary {
@@ -31,12 +35,32 @@ pub struct TabSummary {
     pub title: String,
     pub state: TabState,
     pub active: bool,
+    #[serde(default)]
+    pub parent_id: Option<TabId>,
+    #[serde(default = "default_expanded")]
+    pub expanded: bool,
 }
 
 /// Platform-agnostic tab and session manager abstraction.
 pub trait TabManager: Send + Sync {
     fn session_id(&self) -> &SessionId;
     fn create_tab(&mut self, initial_url: impl Into<String>) -> TabId;
+    fn create_child_tab(
+        &mut self,
+        parent_id: TabId,
+        url: impl Into<String>,
+    ) -> Result<TabId, CoreError> {
+        if self.get_tab(parent_id).is_none() {
+            return Err(CoreError::TabNotFound(parent_id));
+        }
+        Ok(self.create_tab(url))
+    }
+    fn set_tab_expanded(&mut self, tab_id: TabId, _expanded: bool) -> Result<(), CoreError> {
+        if self.get_tab(tab_id).is_none() {
+            return Err(CoreError::TabNotFound(tab_id));
+        }
+        Ok(())
+    }
     fn close_tab(&mut self, id: TabId) -> Result<(), CoreError>;
     fn activate_tab(&mut self, id: TabId) -> Result<(), CoreError>;
     fn update_tab_url(&mut self, id: TabId, url: impl Into<String>) -> Result<(), CoreError>;
@@ -66,14 +90,8 @@ impl InMemoryTabManager {
             tabs: BTreeMap::new(),
         }
     }
-}
 
-impl TabManager for InMemoryTabManager {
-    fn session_id(&self) -> &SessionId {
-        &self.session_id
-    }
-
-    fn create_tab(&mut self, initial_url: impl Into<String>) -> TabId {
+    fn insert_tab(&mut self, parent_id: Option<TabId>, initial_url: impl Into<String>) -> TabId {
         let id = TabId(self.next_id);
         self.next_id += 1;
 
@@ -88,14 +106,51 @@ impl TabManager for InMemoryTabManager {
             url,
             state: TabState::Ready,
             active: true,
+            parent_id,
+            expanded: true,
         };
         self.tabs.insert(id, summary);
         self.active_tab_id = Some(id);
         id
     }
+}
+
+impl TabManager for InMemoryTabManager {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    fn create_tab(&mut self, initial_url: impl Into<String>) -> TabId {
+        self.insert_tab(None, initial_url)
+    }
+
+    fn create_child_tab(
+        &mut self,
+        parent_id: TabId,
+        url: impl Into<String>,
+    ) -> Result<TabId, CoreError> {
+        if !self.tabs.contains_key(&parent_id) {
+            return Err(CoreError::TabNotFound(parent_id));
+        }
+        Ok(self.insert_tab(Some(parent_id), url))
+    }
+
+    fn set_tab_expanded(&mut self, tab_id: TabId, expanded: bool) -> Result<(), CoreError> {
+        let tab = self
+            .tabs
+            .get_mut(&tab_id)
+            .ok_or(CoreError::TabNotFound(tab_id))?;
+        tab.expanded = expanded;
+        Ok(())
+    }
 
     fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
-        self.tabs.remove(&id).ok_or(CoreError::TabNotFound(id))?;
+        let removed = self.tabs.remove(&id).ok_or(CoreError::TabNotFound(id))?;
+        for tab in self.tabs.values_mut() {
+            if tab.parent_id == Some(id) {
+                tab.parent_id = removed.parent_id;
+            }
+        }
         if self.active_tab_id == Some(id) {
             self.active_tab_id = self.tabs.keys().next().copied();
             if let Some(next_active) = self.active_tab_id {
@@ -160,5 +215,101 @@ mod tests {
         manager.close_tab(t1).expect("tab 1 should close");
         assert_eq!(manager.active_tab().map(|t| t.id), Some(t2));
         assert_eq!(manager.list_tabs().len(), 1);
+    }
+
+    #[test]
+    fn creates_child_tabs_and_toggles_expanded_state() {
+        let mut manager = InMemoryTabManager::new("session-tree");
+        let root = manager.create_tab("https://rust-lang.org");
+        let child = manager
+            .create_child_tab(root, "https://doc.rust-lang.org")
+            .expect("child tab should be created under existing root");
+
+        let root_tab = manager.get_tab(root).expect("root tab exists");
+        assert_eq!(root_tab.parent_id, None);
+        assert!(root_tab.expanded);
+
+        let child_tab = manager.get_tab(child).expect("child tab exists");
+        assert_eq!(child_tab.parent_id, Some(root));
+        assert!(child_tab.expanded);
+        assert!(child_tab.active);
+
+        manager
+            .set_tab_expanded(root, false)
+            .expect("root tab should collapse");
+        assert!(!manager.get_tab(root).expect("root tab exists").expanded);
+
+        manager
+            .set_tab_expanded(root, true)
+            .expect("root tab should expand");
+        assert!(manager.get_tab(root).expect("root tab exists").expanded);
+    }
+
+    #[test]
+    fn returns_tab_not_found_for_missing_parent_or_target() {
+        let mut manager = InMemoryTabManager::new("session-errors");
+        let missing = TabId(999);
+
+        assert_eq!(
+            manager.create_child_tab(missing, "https://example.org"),
+            Err(CoreError::TabNotFound(missing))
+        );
+        assert_eq!(
+            manager.set_tab_expanded(missing, false),
+            Err(CoreError::TabNotFound(missing))
+        );
+    }
+
+    #[test]
+    fn closing_parent_tab_reparents_direct_children_without_orphans() {
+        let mut manager = InMemoryTabManager::new("session-reparent");
+        let root = manager.create_tab("https://root.example");
+        let middle = manager
+            .create_child_tab(root, "https://middle.example")
+            .expect("middle child created");
+        let leaf_a = manager
+            .create_child_tab(middle, "https://leaf-a.example")
+            .expect("leaf a created");
+        let leaf_b = manager
+            .create_child_tab(middle, "https://leaf-b.example")
+            .expect("leaf b created");
+
+        // Closing intermediate parent promotes its direct children to grandparent (root).
+        manager.close_tab(middle).expect("middle tab should close");
+        assert_eq!(
+            manager.get_tab(leaf_a).expect("leaf a exists").parent_id,
+            Some(root)
+        );
+        assert_eq!(
+            manager.get_tab(leaf_b).expect("leaf b exists").parent_id,
+            Some(root)
+        );
+
+        // Closing root promotes its direct children to top-level roots (None).
+        manager.close_tab(root).expect("root tab should close");
+        assert_eq!(
+            manager.get_tab(leaf_a).expect("leaf a exists").parent_id,
+            None
+        );
+        assert_eq!(
+            manager.get_tab(leaf_b).expect("leaf b exists").parent_id,
+            None
+        );
+    }
+
+    #[test]
+    fn tab_summary_serde_defaults_preserve_backwards_compatibility() {
+        let legacy_toml = r#"
+            id = 7
+            url = "https://rust-lang.org"
+            title = "Rust"
+            state = "ready"
+            active = true
+        "#;
+        let summary: TabSummary =
+            toml::from_str(legacy_toml).expect("legacy TabSummary TOML should deserialize");
+        assert_eq!(summary.id, TabId(7));
+        assert_eq!(summary.parent_id, None);
+        assert!(summary.expanded);
     }
 }

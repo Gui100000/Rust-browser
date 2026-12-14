@@ -19,16 +19,20 @@ mod btree;
 mod extractors;
 mod record;
 mod types;
+mod wal;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::portable::MigrationError;
 
 pub use self::record::decode_varint;
 pub use self::types::{SqliteHeader, SqliteRow, SqliteSchemaEntry, SqliteValue, TextEncoding};
+pub use self::wal::{
+    WAL_FORMAT_VERSION, WAL_FRAME_HEADER_LEN, WAL_HEADER_LEN, WAL_MAGIC_BE, WAL_MAGIC_LE,
+};
 
 /// SQLite 3 file format header magic string (`"SQLite format 3\0"`).
 pub const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -66,10 +70,11 @@ const MIN_USABLE_PAGE_SIZE: usize = 480;
 /// let err = SqliteReader::open_bytes(b"not a sqlite database").unwrap_err();
 /// assert!(matches!(err, MigrationError::UnsupportedFormat(_)));
 /// ```
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SqliteReader<'a> {
     bytes: &'a [u8],
     header: SqliteHeader,
+    wal_pages: BTreeMap<u32, &'a [u8]>,
 }
 
 impl<'a> SqliteReader<'a> {
@@ -78,6 +83,15 @@ impl<'a> SqliteReader<'a> {
     /// Enforces [`MAX_SQLITE_DB_BYTES`] and validates the 100-byte SQLite 3 file
     /// header before returning a reader.
     pub fn open_bytes(bytes: &'a [u8]) -> Result<Self, MigrationError> {
+        Self::open_bytes_with_wal(bytes, None)
+    }
+
+    /// Validates and opens a SQLite 3 database with an optional `-wal` companion
+    /// byte slice whose committed frames override base database pages in memory.
+    pub fn open_bytes_with_wal(
+        bytes: &'a [u8],
+        wal_bytes: Option<&'a [u8]>,
+    ) -> Result<Self, MigrationError> {
         if bytes.len() > MAX_SQLITE_DB_BYTES {
             return Err(MigrationError::PayloadTooLarge {
                 actual_bytes: bytes.len(),
@@ -160,6 +174,12 @@ impl<'a> SqliteReader<'a> {
             }
         };
 
+        let wal_overlay = match wal_bytes {
+            Some(wal) => wal::parse_wal_overlay(wal, page_size)?,
+            None => wal::WalOverlay::default(),
+        };
+        let effective_page_count = wal_overlay.committed_db_size.unwrap_or(page_count);
+
         Ok(Self {
             bytes,
             header: SqliteHeader {
@@ -168,10 +188,17 @@ impl<'a> SqliteReader<'a> {
                 read_version,
                 reserved_bytes,
                 usable_size,
-                page_count,
+                page_count: effective_page_count,
                 text_encoding,
             },
+            wal_pages: wal_overlay.pages,
         })
+    }
+
+    /// Returns the number of database pages currently overridden by committed `-wal` frames.
+    #[must_use]
+    pub fn wal_overlaid_page_count(&self) -> usize {
+        self.wal_pages.len()
     }
 
     /// Returns the parsed 100-byte SQLite database header.

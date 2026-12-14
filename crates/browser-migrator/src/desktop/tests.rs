@@ -577,3 +577,93 @@ fn desktop_profile_location_redacts_profile_path_and_name_in_debug_output() {
     assert!(!debug_output.contains("/home/alice"));
     assert!(!debug_output.contains("x9y8z7"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_desktop_profile_scraper_discovers_real_profiles_enforces_auth_and_extracts_wal() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_home = std::env::temp_dir().join(format!(
+        "rust-browser-local-scraper-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_home);
+
+    let chrome_default = temp_home.join(".config/google-chrome/Default");
+    std::fs::create_dir_all(&chrome_default).expect("create fixture chrome profile");
+
+    let (db_bytes, wal_bytes) =
+        crate::sqlite_reader::tests::make_chromium_history_fixture_with_wal();
+    std::fs::write(chrome_default.join("History"), &db_bytes).expect("write History");
+    std::fs::write(chrome_default.join("History-wal"), &wal_bytes).expect("write History-wal");
+    std::fs::write(
+        chrome_default.join("Bookmarks"),
+        r#"{
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "name": "Bookmarks Bar",
+                    "children": [
+                        {
+                            "type": "url",
+                            "name": "Rust Lang",
+                            "url": "https://www.rust-lang.org"
+                        }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .expect("write Bookmarks");
+
+    let scraper = LocalDesktopProfileScraper::with_env(ProfileEnv::with_home(&temp_home));
+    let discovered = scraper.discover_profiles();
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].browser, DesktopBrowserKind::Chrome);
+    assert_eq!(discovered[0].profile_name, "Default");
+
+    // Unauthorized scrape fails closed.
+    assert!(matches!(
+        scraper.scrape_profile(&discovered[0], None),
+        Err(MigrationError::Unauthorized(_))
+    ));
+
+    // Browser-mismatched authorization fails closed.
+    let ff_auth = firefox_auth();
+    assert!(matches!(
+        scraper.scrape_profile(&discovered[0], Some(&ff_auth)),
+        Err(MigrationError::Unauthorized(_))
+    ));
+
+    // Authorized Chrome scrape extracts committed WAL history + Bookmarks JSON.
+    let chrome_auth = ProfileScrapeAuthorization::grant_explicit_user_consent(
+        DesktopBrowserKind::Chrome,
+        true,
+        "User confirmed Chrome desktop migration",
+    )
+    .expect("valid chrome auth");
+    let bundle = scraper
+        .scrape_profile(&discovered[0], Some(&chrome_auth))
+        .expect("authorized scrape succeeds");
+
+    assert_eq!(bundle.history.len(), 2);
+    assert_eq!(bundle.history[1].url, "https://wal-committed.example.org");
+    assert_eq!(bundle.bookmarks.len(), 1);
+    assert_eq!(bundle.bookmarks[0].url, "https://www.rust-lang.org");
+    assert_eq!(bundle.bookmarks[0].folder.as_deref(), Some("Bookmarks Bar"));
+
+    // Symlink-escaping -wal file is rejected fail-closed.
+    let outside = temp_home.join("outside-wal");
+    std::fs::write(&outside, &wal_bytes).expect("write outside wal");
+    let _ = std::fs::remove_file(chrome_default.join("History-wal"));
+    std::os::unix::fs::symlink(&outside, chrome_default.join("History-wal"))
+        .expect("create escaping wal symlink");
+    assert!(matches!(
+        scraper.scrape_profile(&discovered[0], Some(&chrome_auth)),
+        Err(MigrationError::InvalidProfilePath(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&temp_home);
+}

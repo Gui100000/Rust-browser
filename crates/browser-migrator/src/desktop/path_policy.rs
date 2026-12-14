@@ -244,7 +244,7 @@ pub(super) struct ProfileEnv {
 }
 
 impl ProfileEnv {
-    fn from_env() -> Self {
+    pub(super) fn from_env() -> Self {
         Self::from_raw(
             std::env::var_os("HOME"),
             std::env::var_os("USERPROFILE"),
@@ -312,7 +312,7 @@ fn sanitize_env_path(raw: Option<OsString>) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AnchoredProfileRoot {
     base: PathBuf,
-    root: PathBuf,
+    pub(super) root: PathBuf,
 }
 
 pub(super) fn anchored_profile_roots_in_env(

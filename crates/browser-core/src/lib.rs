@@ -19,6 +19,10 @@ pub mod device;
 pub mod error;
 pub mod handoff;
 pub mod hooks;
+#[cfg(feature = "desktop-keyring")]
+pub mod os_keyring;
+#[cfg(feature = "persistence")]
+pub mod persistence;
 pub mod rights;
 pub mod sandbox;
 pub mod skills;
@@ -76,6 +80,10 @@ pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSi
 pub use error::CoreError;
 pub use handoff::{ControlMode, HandoffController, HandoffReason, HandoffResolution, HandoffState};
 pub use hooks::{HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook};
+#[cfg(feature = "desktop-keyring")]
+pub use os_keyring::{DEFAULT_KEYRING_SERVICE, OsKeyringBackendKind, OsKeyringVault};
+#[cfg(feature = "persistence")]
+pub use persistence::{RedbAuditSink, RedbTabManager};
 pub use rights::{
     DEFAULT_RIGHTS_CACHE_MAX_ENTRIES, DEFAULT_RIGHTS_CACHE_TTL, DEFAULT_RIGHTS_USER_AGENT,
     OfflineRightsFetcher, OriginRightsBundle, RightsDecision, RightsMetadata, RightsOriginFetcher,

@@ -15,5 +15,6 @@ pub use self::authorization::{
 };
 pub use self::path_policy::{allowed_profile_roots, validate_profile_path};
 pub use self::scraper::{
-    DesktopProfileScraper, StubDesktopProfileScraper, read_profile_sqlite_snapshot,
+    DesktopProfileScraper, LocalDesktopProfileScraper, StubDesktopProfileScraper,
+    read_profile_sqlite_snapshot,
 };

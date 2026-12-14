@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -182,74 +183,331 @@ pub fn validate_scrape_authorization(
     token.validate_for(location.browser)
 }
 
-/// Returns the known desktop profile root directories for `browser` relative to
-/// the user's home directory.
-fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [&'static str] {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum ProfileRootAnchor {
+    Home,
+    XdgConfigHome,
+    AppData,
+    LocalAppData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RelativeProfileRoot {
+    anchor: ProfileRootAnchor,
+    /// Relative path under the anchor override (or under `Home` when `anchor == Home`).
+    relative_path: &'static str,
+    /// Fallback relative path under `Home` when the OS override env var is unset or invalid.
+    home_fallback_path: &'static str,
+}
+
+impl RelativeProfileRoot {
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
+    const fn home(path: &'static str) -> Self {
+        Self {
+            anchor: ProfileRootAnchor::Home,
+            relative_path: path,
+            home_fallback_path: path,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const fn xdg_config(relative_path: &'static str, home_fallback_path: &'static str) -> Self {
+        Self {
+            anchor: ProfileRootAnchor::XdgConfigHome,
+            relative_path,
+            home_fallback_path,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    const fn appdata(relative_path: &'static str, home_fallback_path: &'static str) -> Self {
+        Self {
+            anchor: ProfileRootAnchor::AppData,
+            relative_path,
+            home_fallback_path,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    const fn local_appdata(relative_path: &'static str, home_fallback_path: &'static str) -> Self {
+        Self {
+            anchor: ProfileRootAnchor::LocalAppData,
+            relative_path,
+            home_fallback_path,
+        }
+    }
+}
+
+/// Returns the known desktop profile root specifications for `browser` on the
+/// compiled target operating system.
+#[cfg(target_os = "linux")]
+fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [RelativeProfileRoot] {
     match browser {
-        DesktopBrowserKind::Firefox => &[
-            ".mozilla/firefox",
-            "snap/firefox/common/.mozilla/firefox",
-            ".var/app/org.mozilla.firefox/.mozilla/firefox",
-            "Library/Application Support/Firefox/Profiles",
-            "AppData/Roaming/Mozilla/Firefox/Profiles",
-        ],
-        DesktopBrowserKind::Chrome => &[
-            ".config/google-chrome",
-            "Library/Application Support/Google/Chrome",
-            "AppData/Local/Google/Chrome/User Data",
-        ],
-        DesktopBrowserKind::Chromium => &[
-            ".config/chromium",
-            "Library/Application Support/Chromium",
-            "AppData/Local/Chromium/User Data",
-        ],
-        DesktopBrowserKind::Edge => &[
-            ".config/microsoft-edge",
-            "Library/Application Support/Microsoft Edge",
-            "AppData/Local/Microsoft/Edge/User Data",
-        ],
-        DesktopBrowserKind::Brave => &[
-            ".config/BraveSoftware/Brave-Browser",
-            "Library/Application Support/BraveSoftware/Brave-Browser",
-            "AppData/Local/BraveSoftware/Brave-Browser/User Data",
-        ],
-        DesktopBrowserKind::Safari => &[
-            "Library/Safari",
-            "Library/Containers/com.apple.Safari/Data/Library/Safari",
-        ],
-        DesktopBrowserKind::Arc => &[
-            "Library/Application Support/Arc/User Data",
-            "AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7akyb4t/LocalCache/Local/Arc/User Data",
-        ],
+        DesktopBrowserKind::Firefox => const {
+            &[
+                RelativeProfileRoot::home(".mozilla/firefox"),
+                RelativeProfileRoot::home("snap/firefox/common/.mozilla/firefox"),
+                RelativeProfileRoot::home(".var/app/org.mozilla.firefox/.mozilla/firefox"),
+            ]
+        },
+        DesktopBrowserKind::Chrome => const {
+            &[RelativeProfileRoot::xdg_config(
+                "google-chrome",
+                ".config/google-chrome",
+            )]
+        },
+        DesktopBrowserKind::Chromium => {
+            const { &[RelativeProfileRoot::xdg_config("chromium", ".config/chromium")] }
+        }
+        DesktopBrowserKind::Edge => const {
+            &[RelativeProfileRoot::xdg_config(
+                "microsoft-edge",
+                ".config/microsoft-edge",
+            )]
+        },
+        DesktopBrowserKind::Brave => const {
+            &[RelativeProfileRoot::xdg_config(
+                "BraveSoftware/Brave-Browser",
+                ".config/BraveSoftware/Brave-Browser",
+            )]
+        },
+        DesktopBrowserKind::Safari | DesktopBrowserKind::Arc => &[],
     }
 }
 
-fn resolve_home_dir() -> Result<PathBuf, MigrationError> {
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(home));
+/// Returns the known desktop profile root specifications for `browser` on the
+/// compiled target operating system.
+#[cfg(target_os = "macos")]
+fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [RelativeProfileRoot] {
+    match browser {
+        DesktopBrowserKind::Firefox => const {
+            &[RelativeProfileRoot::home(
+                "Library/Application Support/Firefox/Profiles",
+            )]
+        },
+        DesktopBrowserKind::Chrome => const {
+            &[RelativeProfileRoot::home(
+                "Library/Application Support/Google/Chrome",
+            )]
+        },
+        DesktopBrowserKind::Chromium => const {
+            &[RelativeProfileRoot::home(
+                "Library/Application Support/Chromium",
+            )]
+        },
+        DesktopBrowserKind::Edge => const {
+            &[RelativeProfileRoot::home(
+                "Library/Application Support/Microsoft Edge",
+            )]
+        },
+        DesktopBrowserKind::Brave => const {
+            &[RelativeProfileRoot::home(
+                "Library/Application Support/BraveSoftware/Brave-Browser",
+            )]
+        },
+        DesktopBrowserKind::Safari => const {
+            &[
+                RelativeProfileRoot::home("Library/Safari"),
+                RelativeProfileRoot::home(
+                    "Library/Containers/com.apple.Safari/Data/Library/Safari",
+                ),
+            ]
+        },
+        DesktopBrowserKind::Arc => const {
+            &[RelativeProfileRoot::home(
+                "Library/Application Support/Arc/User Data",
+            )]
+        },
     }
-    if let Some(userprofile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(userprofile));
-    }
-    Err(MigrationError::InvalidProfilePath(
-        "unable to resolve user home directory for profile root validation".to_owned(),
-    ))
 }
 
-/// Returns the allowed desktop profile root directories for `browser` under the
-/// current user's home directory.
-pub fn allowed_profile_roots(browser: DesktopBrowserKind) -> Vec<PathBuf> {
-    let Ok(home) = resolve_home_dir() else {
-        return Vec::new();
-    };
-    allowed_profile_roots_in_home(browser, &home)
+/// Returns the known desktop profile root specifications for `browser` on the
+/// compiled target operating system.
+#[cfg(target_os = "windows")]
+fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [RelativeProfileRoot] {
+    match browser {
+        DesktopBrowserKind::Firefox => const {
+            &[RelativeProfileRoot::appdata(
+                "Mozilla/Firefox/Profiles",
+                "AppData/Roaming/Mozilla/Firefox/Profiles",
+            )]
+        },
+        DesktopBrowserKind::Chrome => const {
+            &[RelativeProfileRoot::local_appdata(
+                "Google/Chrome/User Data",
+                "AppData/Local/Google/Chrome/User Data",
+            )]
+        },
+        DesktopBrowserKind::Chromium => const {
+            &[RelativeProfileRoot::local_appdata(
+                "Chromium/User Data",
+                "AppData/Local/Chromium/User Data",
+            )]
+        },
+        DesktopBrowserKind::Edge => const {
+            &[RelativeProfileRoot::local_appdata(
+                "Microsoft/Edge/User Data",
+                "AppData/Local/Microsoft/Edge/User Data",
+            )]
+        },
+        DesktopBrowserKind::Brave => const {
+            &[RelativeProfileRoot::local_appdata(
+                "BraveSoftware/Brave-Browser/User Data",
+                "AppData/Local/BraveSoftware/Brave-Browser/User Data",
+            )]
+        },
+        DesktopBrowserKind::Safari => &[],
+        DesktopBrowserKind::Arc => const {
+            &[RelativeProfileRoot::local_appdata(
+                "Packages/TheBrowserCompany.Arc_ttt1ap7akyb4t/LocalCache/Local/Arc/User Data",
+                "AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7akyb4t/LocalCache/Local/Arc/User Data",
+            )]
+        },
+    }
 }
 
-fn allowed_profile_roots_in_home(browser: DesktopBrowserKind, home: &Path) -> Vec<PathBuf> {
-    let normalized_home = normalize_lexical_path(home);
+/// Returns an empty slice on unsupported target operating systems.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn relative_profile_roots(_browser: DesktopBrowserKind) -> &'static [RelativeProfileRoot] {
+    &[]
+}
+
+/// Validated environment directories used to anchor desktop browser profile roots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProfileEnv {
+    home: Option<PathBuf>,
+    xdg_config_home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+}
+
+impl ProfileEnv {
+    fn from_env() -> Self {
+        Self::from_raw(
+            std::env::var_os("HOME"),
+            std::env::var_os("USERPROFILE"),
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("APPDATA"),
+            std::env::var_os("LOCALAPPDATA"),
+        )
+    }
+
+    fn from_raw(
+        home: Option<OsString>,
+        userprofile: Option<OsString>,
+        xdg_config_home: Option<OsString>,
+        appdata: Option<OsString>,
+        local_appdata: Option<OsString>,
+    ) -> Self {
+        let resolved_home = sanitize_env_path(home).or_else(|| sanitize_env_path(userprofile));
+        Self {
+            home: resolved_home,
+            xdg_config_home: sanitize_env_path(xdg_config_home),
+            appdata: sanitize_env_path(appdata),
+            local_appdata: sanitize_env_path(local_appdata),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_home(home: &Path) -> Self {
+        Self {
+            home: sanitize_env_path(Some(home.as_os_str().to_os_string())),
+            ..Self::default()
+        }
+    }
+}
+
+/// Accepts an environment directory override only when it is non-empty,
+/// NUL-free, absolute, and free of parent directory (`..`) components.
+fn sanitize_env_path(raw: Option<OsString>) -> Option<PathBuf> {
+    let val = raw?;
+    if val.is_empty() || val.as_encoded_bytes().contains(&0) {
+        return None;
+    }
+
+    let path = PathBuf::from(val);
+    if !path.is_absolute() {
+        return None;
+    }
+
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+
+    if path
+        .to_str()
+        .is_some_and(|s| s.split(['/', '\\']).any(|seg| seg == ".."))
+    {
+        return None;
+    }
+
+    Some(normalize_lexical_path(&path))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnchoredProfileRoot {
+    base: PathBuf,
+    root: PathBuf,
+}
+
+fn anchored_profile_roots_in_env(
+    browser: DesktopBrowserKind,
+    env: &ProfileEnv,
+) -> Vec<AnchoredProfileRoot> {
     relative_profile_roots(browser)
         .iter()
-        .map(|rel| normalize_lexical_path(&normalized_home.join(rel)))
+        .filter_map(|spec| {
+            let (base, rel) = match spec.anchor {
+                ProfileRootAnchor::Home => (env.home.as_ref()?, spec.relative_path),
+                ProfileRootAnchor::XdgConfigHome => {
+                    if let Some(xdg) = env.xdg_config_home.as_ref() {
+                        (xdg, spec.relative_path)
+                    } else {
+                        (env.home.as_ref()?, spec.home_fallback_path)
+                    }
+                }
+                ProfileRootAnchor::AppData => {
+                    if let Some(appdata) = env.appdata.as_ref() {
+                        (appdata, spec.relative_path)
+                    } else {
+                        (env.home.as_ref()?, spec.home_fallback_path)
+                    }
+                }
+                ProfileRootAnchor::LocalAppData => {
+                    if let Some(local_appdata) = env.local_appdata.as_ref() {
+                        (local_appdata, spec.relative_path)
+                    } else {
+                        (env.home.as_ref()?, spec.home_fallback_path)
+                    }
+                }
+            };
+
+            let normalized_base = normalize_lexical_path(base);
+            let normalized_root = normalize_lexical_path(&normalized_base.join(rel));
+            Some(AnchoredProfileRoot {
+                base: normalized_base,
+                root: normalized_root,
+            })
+        })
+        .collect()
+}
+
+/// Returns the allowed desktop profile root directories for `browser` on the
+/// current target OS, honoring validated OS directory overrides
+/// (`XDG_CONFIG_HOME`, `APPDATA`, `LOCALAPPDATA`) with fallback to the user's
+/// home directory.
+pub fn allowed_profile_roots(browser: DesktopBrowserKind) -> Vec<PathBuf> {
+    let env = ProfileEnv::from_env();
+    anchored_profile_roots_in_env(browser, &env)
+        .into_iter()
+        .map(|anchored| anchored.root)
         .collect()
 }
 
@@ -316,20 +574,29 @@ fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, MigrationError
 /// - Non-empty, non-whitespace input without NUL bytes
 /// - No parent directory (`..`) traversal components
 /// - Safe tilde (`~/`) expansion anchored to the current user's home directory
-/// - Strict containment within a known profile root for `browser`
-/// - No symlink escape outside the allowed browser profile root (or home directory)
+/// - Strict containment within a target-OS-scoped profile root for `browser`
+/// - No symlink escape outside the matched browser profile root or its anchor base directory
 pub fn validate_profile_path(
     browser: DesktopBrowserKind,
     profile_path: &str,
 ) -> Result<PathBuf, MigrationError> {
-    let home = resolve_home_dir()?;
-    validate_profile_path_in_home(browser, profile_path, &home)
+    let env = ProfileEnv::from_env();
+    validate_profile_path_in_env(browser, profile_path, &env)
 }
 
+#[cfg(test)]
 fn validate_profile_path_in_home(
     browser: DesktopBrowserKind,
     profile_path: &str,
     home: &Path,
+) -> Result<PathBuf, MigrationError> {
+    validate_profile_path_in_env(browser, profile_path, &ProfileEnv::with_home(home))
+}
+
+fn validate_profile_path_in_env(
+    browser: DesktopBrowserKind,
+    profile_path: &str,
+    env: &ProfileEnv,
 ) -> Result<PathBuf, MigrationError> {
     if profile_path.trim().is_empty() {
         return Err(MigrationError::InvalidProfilePath(
@@ -362,6 +629,12 @@ fn validate_profile_path_in_home(
                 "invalid tilde-expanded profile path '{profile_path}'"
             )));
         }
+        let home = env.home.as_ref().ok_or_else(|| {
+            MigrationError::InvalidProfilePath(
+                "unable to resolve user home directory for tilde profile path expansion"
+                    .to_owned(),
+            )
+        })?;
         home.join(rest)
     } else if profile_path.starts_with('~') {
         return Err(MigrationError::InvalidProfilePath(format!(
@@ -387,10 +660,10 @@ fn validate_profile_path_in_home(
     }
 
     let lexical_path = normalize_lexical_path(&expanded);
-    let allowed_roots = allowed_profile_roots_in_home(browser, home);
-    let matched_root = allowed_roots
+    let allowed_roots = anchored_profile_roots_in_env(browser, env);
+    let matched = allowed_roots
         .iter()
-        .find(|root| lexical_path.starts_with(root))
+        .find(|anchored| lexical_path.starts_with(&anchored.root))
         .ok_or_else(|| {
             MigrationError::InvalidProfilePath(format!(
                 "profile path '{profile_path}' is outside allowed {:?} profile roots",
@@ -398,11 +671,11 @@ fn validate_profile_path_in_home(
             ))
         })?;
 
-    let resolved_home = resolve_with_existing_ancestor(home)?;
-    let resolved_root = resolve_with_existing_ancestor(matched_root)?;
-    if !resolved_root.starts_with(&resolved_home) {
+    let resolved_base = resolve_with_existing_ancestor(&matched.base)?;
+    let resolved_root = resolve_with_existing_ancestor(&matched.root)?;
+    if !resolved_root.starts_with(&resolved_base) {
         return Err(MigrationError::InvalidProfilePath(format!(
-            "allowed {:?} profile root escapes home directory via symlink",
+            "allowed {:?} profile root escapes base directory via symlink",
             browser
         )));
     }
@@ -437,13 +710,28 @@ pub trait DesktopProfileScraper: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StubDesktopProfileScraper;
 
+fn discover_stub_profiles_from_roots(roots: Vec<PathBuf>) -> Vec<DesktopProfileLocation> {
+    let Some(firefox_root) = roots.into_iter().next() else {
+        return Vec::new();
+    };
+    let Some(profile_path) = firefox_root
+        .join("default-release")
+        .to_str()
+        .map(str::to_owned)
+    else {
+        return Vec::new();
+    };
+
+    vec![DesktopProfileLocation {
+        browser: DesktopBrowserKind::Firefox,
+        profile_name: "default-release".to_owned(),
+        profile_path,
+    }]
+}
+
 impl DesktopProfileScraper for StubDesktopProfileScraper {
     fn discover_profiles(&self) -> Vec<DesktopProfileLocation> {
-        vec![DesktopProfileLocation {
-            browser: DesktopBrowserKind::Firefox,
-            profile_name: "default-release".to_owned(),
-            profile_path: "~/.mozilla/firefox/default-release".to_owned(),
-        }]
+        discover_stub_profiles_from_roots(allowed_profile_roots(DesktopBrowserKind::Firefox))
     }
 
     fn scrape_profile(
@@ -575,6 +863,11 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::time::{SystemTime, UNIX_EPOCH};
 
+        #[cfg(target_os = "linux")]
+        let firefox_rel = ".mozilla/firefox";
+        #[cfg(target_os = "macos")]
+        let firefox_rel = "Library/Application Support/Firefox/Profiles";
+
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
@@ -586,7 +879,7 @@ mod tests {
         ));
         let fake_home = base_dir.join("home");
         let outside_dir = base_dir.join("outside");
-        let firefox_root = fake_home.join(".mozilla/firefox");
+        let firefox_root = fake_home.join(firefox_rel);
         let valid_profile = firefox_root.join("default-release");
 
         std::fs::create_dir_all(&valid_profile).expect("create valid profile dir");
@@ -599,12 +892,13 @@ mod tests {
         symlink(base_dir.join("does-not-exist"), &broken_link).expect("create broken symlink");
 
         // Contained profile via tilde succeeds
-        let ok_tilde = validate_profile_path_in_home(
-            DesktopBrowserKind::Firefox,
-            "~/.mozilla/firefox/default-release",
-            &fake_home,
+        let tilde_valid = format!("~/{firefox_rel}/default-release");
+        let ok_tilde =
+            validate_profile_path_in_home(DesktopBrowserKind::Firefox, &tilde_valid, &fake_home);
+        assert!(
+            ok_tilde.is_ok(),
+            "expected valid tilde path to succeed: {ok_tilde:?}"
         );
-        assert!(ok_tilde.is_ok(), "expected valid tilde path to succeed: {ok_tilde:?}");
 
         // Contained profile via absolute path succeeds
         let ok_abs = validate_profile_path_in_home(
@@ -612,23 +906,25 @@ mod tests {
             valid_profile.to_str().expect("utf8 path"),
             &fake_home,
         );
-        assert!(ok_abs.is_ok(), "expected valid absolute path to succeed: {ok_abs:?}");
+        assert!(
+            ok_abs.is_ok(),
+            "expected valid absolute path to succeed: {ok_abs:?}"
+        );
 
         // Symlink pointing outside allowed root is rejected
-        let escape_res = validate_profile_path_in_home(
-            DesktopBrowserKind::Firefox,
-            "~/.mozilla/firefox/escape-profile",
-            &fake_home,
-        );
+        let tilde_escape = format!("~/{firefox_rel}/escape-profile");
+        let escape_res =
+            validate_profile_path_in_home(DesktopBrowserKind::Firefox, &tilde_escape, &fake_home);
         assert!(
             matches!(escape_res, Err(MigrationError::InvalidProfilePath(_))),
             "expected symlink escape to be rejected, got {escape_res:?}"
         );
 
         // Nested path beneath an escaping symlink is also rejected
+        let tilde_nested_escape = format!("~/{firefox_rel}/escape-profile/nested-nonexistent");
         let nested_escape_res = validate_profile_path_in_home(
             DesktopBrowserKind::Firefox,
-            "~/.mozilla/firefox/escape-profile/nested-nonexistent",
+            &tilde_nested_escape,
             &fake_home,
         );
         assert!(
@@ -637,17 +933,351 @@ mod tests {
         );
 
         // Broken symlink inside root is rejected
-        let broken_res = validate_profile_path_in_home(
-            DesktopBrowserKind::Firefox,
-            "~/.mozilla/firefox/broken-profile",
-            &fake_home,
-        );
+        let tilde_broken = format!("~/{firefox_rel}/broken-profile");
+        let broken_res =
+            validate_profile_path_in_home(DesktopBrowserKind::Firefox, &tilde_broken, &fake_home);
         assert!(
             matches!(broken_res, Err(MigrationError::InvalidProfilePath(_))),
             "expected broken symlink to be rejected, got {broken_res:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn profile_env_validates_and_sanitizes_os_directory_overrides() {
+        let base = std::env::temp_dir().join("browser_migrator_profile_env_test");
+        let home_dir = base.join("home");
+        let userprofile_dir = base.join("userprofile");
+        let xdg_dir = base.join("xdg");
+        let appdata_dir = base.join("appdata");
+        let local_appdata_dir = base.join("local_appdata");
+
+        let valid_env = ProfileEnv::from_raw(
+            Some(home_dir.as_os_str().to_os_string()),
+            Some(userprofile_dir.as_os_str().to_os_string()),
+            Some(xdg_dir.as_os_str().to_os_string()),
+            Some(appdata_dir.as_os_str().to_os_string()),
+            Some(local_appdata_dir.as_os_str().to_os_string()),
+        );
+        assert_eq!(valid_env.home, Some(normalize_lexical_path(&home_dir)));
+        assert_eq!(
+            valid_env.xdg_config_home,
+            Some(normalize_lexical_path(&xdg_dir))
+        );
+        assert_eq!(
+            valid_env.appdata,
+            Some(normalize_lexical_path(&appdata_dir))
+        );
+        assert_eq!(
+            valid_env.local_appdata,
+            Some(normalize_lexical_path(&local_appdata_dir))
+        );
+
+        // Falls back to USERPROFILE when HOME is empty or invalid
+        let fallback_home = ProfileEnv::from_raw(
+            Some(OsString::from("")),
+            Some(userprofile_dir.as_os_str().to_os_string()),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            fallback_home.home,
+            Some(normalize_lexical_path(&userprofile_dir))
+        );
+
+        // Rejects relative, empty, NUL-containing, and `..`-containing overrides
+        let traversal_path = format!("{}/../escape", base.display());
+        let nul_path = format!("{}/bad\0dir", base.display());
+        let sanitized = ProfileEnv::from_raw(
+            Some(home_dir.as_os_str().to_os_string()),
+            None,
+            Some(OsString::from("relative/xdg")),
+            Some(OsString::from(traversal_path)),
+            Some(OsString::from(nul_path)),
+        );
+        assert_eq!(sanitized.home, Some(normalize_lexical_path(&home_dir)));
+        assert_eq!(sanitized.xdg_config_home, None);
+        assert_eq!(sanitized.appdata, None);
+        assert_eq!(sanitized.local_appdata, None);
+    }
+
+    #[test]
+    fn discover_stub_profiles_returns_empty_when_no_firefox_root_resolves() {
+        assert!(discover_stub_profiles_from_roots(Vec::new()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_xdg_config_home_override_and_symlink_containment() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base_dir = std::env::temp_dir().join(format!(
+            "browser_migrator_xdg_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        let fake_home = base_dir.join("home");
+        let custom_xdg = base_dir.join("custom-xdg");
+        let outside_dir = base_dir.join("outside");
+        let chrome_root = custom_xdg.join("google-chrome");
+        let valid_profile = chrome_root.join("Default");
+
+        std::fs::create_dir_all(&fake_home).expect("create fake home");
+        std::fs::create_dir_all(&valid_profile).expect("create valid chrome profile");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        let profile_escape = chrome_root.join("EscapeProfile");
+        symlink(&outside_dir, &profile_escape).expect("create escaping profile symlink");
+
+        let escaped_chromium_root = custom_xdg.join("chromium");
+        symlink(&outside_dir, &escaped_chromium_root).expect("create escaping root symlink");
+
+        // Valid XDG_CONFIG_HOME works even when HOME is unset
+        let xdg_only_env = ProfileEnv::from_raw(
+            None,
+            None,
+            Some(custom_xdg.as_os_str().to_os_string()),
+            None,
+            None,
+        );
+        let ok = validate_profile_path_in_env(
+            DesktopBrowserKind::Chrome,
+            valid_profile.to_str().expect("utf8 path"),
+            &xdg_only_env,
+        );
+        assert!(
+            ok.is_ok(),
+            "expected valid XDG_CONFIG_HOME Chrome profile to succeed without HOME: {ok:?}"
+        );
+
+        // Tilde expansion still requires HOME
+        let tilde_without_home = validate_profile_path_in_env(
+            DesktopBrowserKind::Chrome,
+            "~/.config/google-chrome/Default",
+            &xdg_only_env,
+        );
+        assert!(matches!(
+            tilde_without_home,
+            Err(MigrationError::InvalidProfilePath(_))
+        ));
+
+        // Symlink escaping the redirected profile root is rejected
+        let escape_res = validate_profile_path_in_env(
+            DesktopBrowserKind::Chrome,
+            profile_escape.to_str().expect("utf8 path"),
+            &xdg_only_env,
+        );
+        assert!(
+            matches!(escape_res, Err(MigrationError::InvalidProfilePath(_))),
+            "expected symlink escape under XDG_CONFIG_HOME to be rejected, got {escape_res:?}"
+        );
+
+        // Root directory itself escaping the XDG_CONFIG_HOME anchor base via symlink is rejected
+        let root_escape_profile = escaped_chromium_root.join("Default");
+        let root_escape_res = validate_profile_path_in_env(
+            DesktopBrowserKind::Chromium,
+            root_escape_profile.to_str().expect("utf8 path"),
+            &xdg_only_env,
+        );
+        assert!(
+            matches!(root_escape_res, Err(MigrationError::InvalidProfilePath(_))),
+            "expected root symlink escape under XDG_CONFIG_HOME to be rejected, got {root_escape_res:?}"
+        );
+
+        // Invalid relative XDG_CONFIG_HOME falls back to HOME/.config
+        let fallback_env = ProfileEnv::from_raw(
+            Some(fake_home.as_os_str().to_os_string()),
+            None,
+            Some(OsString::from("relative/xdg")),
+            None,
+            None,
+        );
+        let fallback_res = validate_profile_path_in_env(
+            DesktopBrowserKind::Chrome,
+            "~/.config/google-chrome/Default",
+            &fallback_env,
+        );
+        assert!(
+            fallback_res.is_ok(),
+            "expected fallback to HOME/.config when XDG_CONFIG_HOME is invalid: {fallback_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_rejects_non_native_os_profile_roots() {
+        let fake_home = std::env::temp_dir().join("browser_migrator_linux_non_native");
+        let env = ProfileEnv::with_home(&fake_home);
+
+        assert!(anchored_profile_roots_in_env(DesktopBrowserKind::Safari, &env).is_empty());
+        assert!(anchored_profile_roots_in_env(DesktopBrowserKind::Arc, &env).is_empty());
+
+        for (browser, bad_path) in [
+            (
+                DesktopBrowserKind::Firefox,
+                "~/Library/Application Support/Firefox/Profiles/default-release",
+            ),
+            (
+                DesktopBrowserKind::Firefox,
+                "~/AppData/Roaming/Mozilla/Firefox/Profiles/default-release",
+            ),
+            (
+                DesktopBrowserKind::Chrome,
+                "~/Library/Application Support/Google/Chrome/Default",
+            ),
+            (
+                DesktopBrowserKind::Chrome,
+                "~/AppData/Local/Google/Chrome/User Data/Default",
+            ),
+            (DesktopBrowserKind::Safari, "~/Library/Safari/Bookmarks"),
+            (
+                DesktopBrowserKind::Arc,
+                "~/Library/Application Support/Arc/User Data/Default",
+            ),
+        ] {
+            let res = validate_profile_path_in_env(browser, bad_path, &env);
+            assert!(
+                matches!(res, Err(MigrationError::InvalidProfilePath(_))),
+                "expected non-native path '{bad_path}' for {browser:?} to be rejected on Linux, got {res:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_scopes_roots_and_rejects_non_native_paths() {
+        let fake_home = std::env::temp_dir().join("browser_migrator_macos_non_native");
+        let env = ProfileEnv::with_home(&fake_home);
+
+        assert!(
+            validate_profile_path_in_env(
+                DesktopBrowserKind::Safari,
+                "~/Library/Safari/Bookmarks",
+                &env
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile_path_in_env(
+                DesktopBrowserKind::Firefox,
+                "~/Library/Application Support/Firefox/Profiles/default-release",
+                &env
+            )
+            .is_ok()
+        );
+
+        for (browser, bad_path) in [
+            (
+                DesktopBrowserKind::Firefox,
+                "~/.mozilla/firefox/default-release",
+            ),
+            (
+                DesktopBrowserKind::Firefox,
+                "~/AppData/Roaming/Mozilla/Firefox/Profiles/default-release",
+            ),
+            (DesktopBrowserKind::Chrome, "~/.config/google-chrome/Default"),
+            (
+                DesktopBrowserKind::Chrome,
+                "~/AppData/Local/Google/Chrome/User Data/Default",
+            ),
+        ] {
+            let res = validate_profile_path_in_env(browser, bad_path, &env);
+            assert!(
+                matches!(res, Err(MigrationError::InvalidProfilePath(_))),
+                "expected non-native path '{bad_path}' for {browser:?} to be rejected on macOS, got {res:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_appdata_and_local_appdata_overrides_and_non_native_rejection() {
+        let base_dir = std::env::temp_dir().join("browser_migrator_windows_overrides");
+        let fake_home = base_dir.join("home");
+        let custom_appdata = base_dir.join("custom-roaming");
+        let custom_local = base_dir.join("custom-local");
+
+        // Valid APPDATA / LOCALAPPDATA work even when USERPROFILE/HOME are unset
+        let overrides_only = ProfileEnv::from_raw(
+            None,
+            None,
+            None,
+            Some(custom_appdata.as_os_str().to_os_string()),
+            Some(custom_local.as_os_str().to_os_string()),
+        );
+        let firefox_profile = custom_appdata.join("Mozilla/Firefox/Profiles/default-release");
+        let chrome_profile = custom_local.join("Google/Chrome/User Data/Default");
+
+        assert!(
+            validate_profile_path_in_env(
+                DesktopBrowserKind::Firefox,
+                firefox_profile.to_str().expect("utf8 path"),
+                &overrides_only,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile_path_in_env(
+                DesktopBrowserKind::Chrome,
+                chrome_profile.to_str().expect("utf8 path"),
+                &overrides_only,
+            )
+            .is_ok()
+        );
+
+        // Invalid APPDATA / LOCALAPPDATA fall back to USERPROFILE
+        let fallback_env = ProfileEnv::from_raw(
+            None,
+            Some(fake_home.as_os_str().to_os_string()),
+            None,
+            Some(OsString::from("relative\\roaming")),
+            Some(OsString::from("relative\\local")),
+        );
+        assert!(
+            validate_profile_path_in_env(
+                DesktopBrowserKind::Firefox,
+                "~/AppData/Roaming/Mozilla/Firefox/Profiles/default-release",
+                &fallback_env,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile_path_in_env(
+                DesktopBrowserKind::Chrome,
+                "~/AppData/Local/Google/Chrome/User Data/Default",
+                &fallback_env,
+            )
+            .is_ok()
+        );
+
+        // Non-native OS roots and Safari are rejected
+        assert!(anchored_profile_roots_in_env(DesktopBrowserKind::Safari, &fallback_env).is_empty());
+        for (browser, bad_path) in [
+            (
+                DesktopBrowserKind::Firefox,
+                "~/.mozilla/firefox/default-release",
+            ),
+            (
+                DesktopBrowserKind::Firefox,
+                "~/Library/Application Support/Firefox/Profiles/default-release",
+            ),
+            (DesktopBrowserKind::Safari, "~/Library/Safari/Bookmarks"),
+        ] {
+            let res = validate_profile_path_in_env(browser, bad_path, &fallback_env);
+            assert!(
+                matches!(res, Err(MigrationError::InvalidProfilePath(_))),
+                "expected non-native path '{bad_path}' for {browser:?} to be rejected on Windows, got {res:?}"
+            );
+        }
     }
 
     #[test]

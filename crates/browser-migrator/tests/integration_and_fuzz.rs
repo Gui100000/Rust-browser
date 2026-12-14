@@ -134,31 +134,9 @@ fn portable_migrator_rejects_downgrades_unsafe_urls_and_oversized_payloads() {
 fn desktop_profile_scraper_authorization_path_and_zeroize_boundaries() {
     const { assert!(DESKTOP_PROFILES_ENABLED) };
     let scraper = StubDesktopProfileScraper;
+    let roots = allowed_profile_roots(DesktopBrowserKind::Firefox);
     let profiles = scraper.discover_profiles();
-    assert!(!profiles.is_empty());
-
-    let firefox_profile = &profiles[0];
-    assert_eq!(firefox_profile.browser, DesktopBrowserKind::Firefox);
-
-    // Missing auth fails closed
-    assert!(matches!(
-        validate_scrape_authorization(firefox_profile, None),
-        Err(MigrationError::Unauthorized(_))
-    ));
-    assert!(matches!(
-        scraper.scrape_profile(firefox_profile, None),
-        Err(MigrationError::Unauthorized(_))
-    ));
-
-    // Empty consent reason rejected
-    assert!(matches!(
-        ProfileScrapeAuthorization::grant_explicit_user_consent(
-            DesktopBrowserKind::Firefox,
-            false,
-            "   "
-        ),
-        Err(MigrationError::Unauthorized(_))
-    ));
+    assert_eq!(profiles.is_empty(), roots.is_empty());
 
     // Valid auth succeeds
     let mut auth = ProfileScrapeAuthorization::grant_explicit_user_consent(
@@ -171,8 +149,34 @@ fn desktop_profile_scraper_authorization_path_and_zeroize_boundaries() {
     assert!(!auth.allows_keyring_access());
     assert!(auth.is_active());
 
-    let roots = allowed_profile_roots(DesktopBrowserKind::Firefox);
-    if !roots.is_empty() {
+    // Empty consent reason rejected
+    assert!(matches!(
+        ProfileScrapeAuthorization::grant_explicit_user_consent(
+            DesktopBrowserKind::Firefox,
+            false,
+            "   "
+        ),
+        Err(MigrationError::Unauthorized(_))
+    ));
+
+    if let Some(expected_root) = roots.first() {
+        let firefox_profile = &profiles[0];
+        assert_eq!(firefox_profile.browser, DesktopBrowserKind::Firefox);
+        assert_eq!(
+            std::path::Path::new(&firefox_profile.profile_path),
+            expected_root.join("default-release")
+        );
+
+        // Missing auth fails closed
+        assert!(matches!(
+            validate_scrape_authorization(firefox_profile, None),
+            Err(MigrationError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            scraper.scrape_profile(firefox_profile, None),
+            Err(MigrationError::Unauthorized(_))
+        ));
+
         let validated =
             validate_profile_path(firefox_profile.browser, &firefox_profile.profile_path)
                 .expect("default firefox profile path should validate");
@@ -182,33 +186,80 @@ fn desktop_profile_scraper_authorization_path_and_zeroize_boundaries() {
             .scrape_profile(firefox_profile, Some(&auth))
             .expect("authorized scrape should succeed");
         assert_eq!(scraped.schema_version, 1);
+
+        // Target-OS-scoped root assertions
+        #[cfg(target_os = "linux")]
+        {
+            assert!(expected_root.ends_with(".mozilla/firefox"));
+            assert!(allowed_profile_roots(DesktopBrowserKind::Safari).is_empty());
+            assert!(allowed_profile_roots(DesktopBrowserKind::Arc).is_empty());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(expected_root.ends_with("Library/Application Support/Firefox/Profiles"));
+            assert!(!allowed_profile_roots(DesktopBrowserKind::Safari).is_empty());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(expected_root.ends_with("Mozilla/Firefox/Profiles"));
+            assert!(allowed_profile_roots(DesktopBrowserKind::Safari).is_empty());
+        }
     }
 
-    // Traversal and wrong-root paths always rejected
+    // Traversal, NUL, and non-native-OS paths are always rejected
+    #[cfg(target_os = "linux")]
+    let non_native_firefox_paths = [
+        "~/Library/Application Support/Firefox/Profiles/default-release",
+        "~/AppData/Roaming/Mozilla/Firefox/Profiles/default-release",
+    ];
+    #[cfg(target_os = "macos")]
+    let non_native_firefox_paths = [
+        "~/.mozilla/firefox/default-release",
+        "~/AppData/Roaming/Mozilla/Firefox/Profiles/default-release",
+    ];
+    #[cfg(target_os = "windows")]
+    let non_native_firefox_paths = [
+        "~/.mozilla/firefox/default-release",
+        "~/Library/Application Support/Firefox/Profiles/default-release",
+    ];
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let non_native_firefox_paths = [
+        "~/.mozilla/firefox/default-release",
+        "~/Library/Application Support/Firefox/Profiles/default-release",
+    ];
+
     for bad_path in [
         "",
         "~/.mozilla/firefox/../../etc/passwd",
         "/etc/passwd",
         "~/.mozilla/firefox/bad\0name",
-    ] {
+    ]
+    .into_iter()
+    .chain(non_native_firefox_paths)
+    {
         let bad_loc = DesktopProfileLocation {
             browser: DesktopBrowserKind::Firefox,
             profile_name: "bad".to_owned(),
             profile_path: bad_path.to_owned(),
         };
-        assert!(matches!(
-            scraper.scrape_profile(&bad_loc, Some(&auth)),
-            Err(MigrationError::InvalidProfilePath(_))
-        ));
+        assert!(
+            matches!(
+                scraper.scrape_profile(&bad_loc, Some(&auth)),
+                Err(MigrationError::InvalidProfilePath(_))
+            ),
+            "expected '{bad_path}' to be rejected with InvalidProfilePath"
+        );
     }
 
     // Revoking authorization immediately blocks further scrapes
     auth.revoke();
     assert!(!auth.is_active());
-    assert!(matches!(
-        scraper.scrape_profile(firefox_profile, Some(&auth)),
-        Err(MigrationError::Unauthorized(_))
-    ));
+    if let Some(firefox_profile) = profiles.first() {
+        assert!(matches!(
+            scraper.scrape_profile(firefox_profile, Some(&auth)),
+            Err(MigrationError::Unauthorized(_))
+        ));
+    }
 
     // SensitiveProfileBuffer redacts debug output and clears memory
     let mut secret = SensitiveProfileBuffer::new(b"test-secret-payload".to_vec());

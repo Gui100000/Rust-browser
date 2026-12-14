@@ -46,6 +46,7 @@
 #[cfg(feature = "desktop-profiles")]
 mod audit_file;
 
+use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "desktop-profiles")]
 use std::path::Path;
 
@@ -66,12 +67,17 @@ use browser_migrator::{
 };
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome,
-    LayoutMode, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind, UiCommand, UiShell,
+    LayoutMode, LivePoliteness, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind,
+    UiCommand, UiShell, ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds,
+    ViewportNodeRole,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use serde::{Deserialize, Serialize};
-use web_engine::{LayoutViewport, MockWebEngine, PureRustWebEngine, WebFeatureCategory};
+use web_engine::{
+    AriaLive, AriaRole, LayoutViewport, MockWebEngine, PureRustWebEngine, SemanticGraph,
+    WebEngineBackend, WebFeatureCategory,
+};
 
 /// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.
 pub const DRM_NON_CIRCUMVENTION_DISCLOSURE: &str =
@@ -329,7 +335,9 @@ impl BrowserApp {
                     self.ui.sync_handoff(self.orchestrator.handoff().state());
                     self.ui.sync_tabs(&self.tabs.list_tabs());
                 }
-                UiCommand::FocusUrlBar => {}
+                UiCommand::FocusUrlBar
+                | UiCommand::ActivateViewportNode { .. }
+                | UiCommand::PerformViewportAccessibilityAction { .. } => {}
             }
         }
         outcome
@@ -402,7 +410,32 @@ impl BrowserApp {
         self.ui.sync_compatibility_notices(notices);
     }
 
-    /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs or session state.
+    /// Projects `graph` into a [`ViewportAccessibilitySubtree`] with window-coordinate bounds
+    /// translated for the active [`ResponsiveLayout`] and mounts it into [`HeadlessUiShell`].
+    pub fn mount_semantic_graph_accessibility(&mut self, graph: &SemanticGraph) {
+        let layout = self.ui.layout();
+        let lang = self.ui.settings().sanitized_ui_language();
+        let subtree = project_semantic_graph_to_viewport_subtree(graph, &layout, lang);
+        self.ui.mount_viewport_accessibility(subtree);
+    }
+
+    /// Extracts the active [`SemanticGraph`] from [`PureRustWebEngine`], projects it into a
+    /// [`ViewportAccessibilitySubtree`] with window-translated bounds, and mounts it into
+    /// [`HeadlessUiShell`].
+    pub fn sync_viewport_accessibility(&mut self) {
+        let graph = self.web_engine.extract_semantic_graph();
+        self.mount_semantic_graph_accessibility(&graph);
+    }
+
+    /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs
+    /// or [`SemanticGraph`] state.
+    ///
+    /// - Switching to [`ExecutionMode::Gui`] attaches the OS accessibility adapter, mounts the
+    ///   active viewport subtree under the shell's viewport host node, sets predictable initial
+    ///   keyboard focus (`layout.focus_landmarks()[0]`), and emits a live-region announcement for
+    ///   [`browser_ui::HandoffSwitchState`] (WCAG 2.2 SC 4.1.3).
+    /// - Switching to [`ExecutionMode::Headless`] updates handoff state and detaches the OS
+    ///   accessibility adapter while preserving open tabs and the web engine's [`SemanticGraph`].
     pub fn hot_swap_mode(&mut self, next_mode: ExecutionMode) {
         self.config.execution_mode = next_mode;
         let target_control_mode = match next_mode {
@@ -410,7 +443,24 @@ impl BrowserApp {
             ExecutionMode::Gui => ControlMode::HumanGui,
         };
         self.orchestrator.switch_control_mode(target_control_mode);
-        self.ui.sync_handoff(self.orchestrator.handoff().state());
+        match next_mode {
+            ExecutionMode::Gui => {
+                self.ui.attach_accessibility_adapter();
+                let graph = self.web_engine.extract_semantic_graph();
+                if self.ui.viewport_accessibility().is_none()
+                    || (!graph.nodes.is_empty() && graph.url != "about:blank")
+                {
+                    self.mount_semantic_graph_accessibility(&graph);
+                }
+                let initial_focus = self.ui.layout().focus_landmarks()[0];
+                self.ui.set_focus(initial_focus);
+                self.ui.sync_handoff(self.orchestrator.handoff().state());
+            }
+            ExecutionMode::Headless => {
+                self.ui.sync_handoff(self.orchestrator.handoff().state());
+                self.ui.detach_accessibility_adapter();
+            }
+        }
     }
 
     /// Returns a shared reference to the synchronized [`PureRustWebEngine`].
@@ -817,6 +867,182 @@ impl BrowserApp {
             handoff_badge: self.ui.handoff_switch().status_badge.clone(),
             unsupported_drm_notice_count: self.ui.compatibility_notices().len(),
         }
+    }
+}
+
+/// Maps a [`web_engine::AriaRole`] to the decoupled [`ViewportNodeRole`] in `browser-ui`.
+#[must_use]
+pub const fn map_aria_role_to_viewport_role(role: &AriaRole) -> ViewportNodeRole {
+    match role {
+        AriaRole::Document => ViewportNodeRole::Document,
+        AriaRole::Heading => ViewportNodeRole::Heading,
+        AriaRole::Paragraph => ViewportNodeRole::Paragraph,
+        AriaRole::Link => ViewportNodeRole::Link,
+        AriaRole::Button => ViewportNodeRole::Button,
+        AriaRole::TextBox => ViewportNodeRole::TextBox,
+        AriaRole::CodeBlock => ViewportNodeRole::CodeBlock,
+        AriaRole::Image => ViewportNodeRole::Image,
+        AriaRole::Navigation => ViewportNodeRole::Navigation,
+        AriaRole::Region => ViewportNodeRole::Region,
+        AriaRole::Generic => ViewportNodeRole::Generic,
+        AriaRole::List => ViewportNodeRole::List,
+        AriaRole::ListItem => ViewportNodeRole::ListItem,
+        AriaRole::CheckBox => ViewportNodeRole::CheckBox,
+        AriaRole::Radio => ViewportNodeRole::Radio,
+        AriaRole::ComboBox => ViewportNodeRole::ComboBox,
+        AriaRole::Table => ViewportNodeRole::Table,
+        AriaRole::Row => ViewportNodeRole::Row,
+        AriaRole::Cell => ViewportNodeRole::Cell,
+        AriaRole::Form => ViewportNodeRole::Form,
+        AriaRole::Main => ViewportNodeRole::Main,
+        AriaRole::Banner => ViewportNodeRole::Banner,
+        AriaRole::ContentInfo => ViewportNodeRole::ContentInfo,
+        AriaRole::Search => ViewportNodeRole::Search,
+        AriaRole::Article => ViewportNodeRole::Article,
+        AriaRole::Dialog => ViewportNodeRole::Dialog,
+        AriaRole::Alert => ViewportNodeRole::Alert,
+        AriaRole::Status => ViewportNodeRole::Status,
+        AriaRole::Tab => ViewportNodeRole::Tab,
+        AriaRole::TabList => ViewportNodeRole::TabList,
+        AriaRole::TabPanel => ViewportNodeRole::TabPanel,
+    }
+}
+
+/// Projects a [`web_engine::SemanticGraph`] into a toolkit-agnostic
+/// [`ViewportAccessibilitySubtree`] with deterministic document-order keyboard focus traversal
+/// and window-coordinate bounding boxes translated through `layout`.
+#[must_use]
+pub fn project_semantic_graph_to_viewport_subtree(
+    graph: &SemanticGraph,
+    layout: &ResponsiveLayout,
+    lang: impl Into<String>,
+) -> ViewportAccessibilitySubtree {
+    let lang = lang.into();
+    let mut nodes = BTreeMap::new();
+    let mut referenced_children = HashSet::new();
+
+    for (&node_id, semantic_node) in &graph.nodes {
+        let states = semantic_node.aria_states();
+        let role = map_aria_role_to_viewport_role(&semantic_node.role);
+        let tabindex = semantic_node
+            .attributes
+            .get("tabindex")
+            .and_then(|value| value.trim().parse::<i32>().ok());
+        let focusable = !states.disabled
+            && !states.hidden
+            && match tabindex {
+                Some(idx) if idx < 0 => false,
+                Some(_) => true,
+                None => semantic_node.role.is_interactive(),
+            };
+        let viewport_bounds = semantic_node
+            .bounds
+            .map(|b| ViewportBounds::new(b.x, b.y, b.width, b.height));
+        let window_bounds = viewport_bounds.map(|b| b.translate_to_window(layout));
+        let children: Vec<u64> = semantic_node
+            .children
+            .iter()
+            .filter(|child_id| **child_id != node_id && graph.nodes.contains_key(child_id))
+            .map(|child_id| {
+                referenced_children.insert(child_id.0);
+                child_id.0
+            })
+            .collect();
+        let live = match states.live {
+            AriaLive::Off => None,
+            AriaLive::Polite => Some(LivePoliteness::Polite),
+            AriaLive::Assertive => Some(LivePoliteness::Assertive),
+        };
+        let node_lang = semantic_node
+            .attributes
+            .get("lang")
+            .filter(|l| !l.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| lang.clone());
+
+        nodes.insert(
+            node_id.0,
+            ViewportAccessibilityNode {
+                id: node_id.0,
+                role,
+                name: semantic_node.text.clone(),
+                value: states.value,
+                children,
+                viewport_bounds,
+                window_bounds,
+                focusable,
+                disabled: states.disabled,
+                hidden: states.hidden,
+                checked: states.checked,
+                expanded: states.expanded,
+                selected: states.selected,
+                level: states.level.map(usize::from),
+                live,
+                lang: node_lang,
+            },
+        );
+    }
+
+    let mut root_ids = Vec::new();
+    let mut seen_roots = HashSet::new();
+    if let Some(root) = graph.root_id {
+        if nodes.contains_key(&root.0) && seen_roots.insert(root.0) {
+            root_ids.push(root.0);
+        }
+    }
+    for &id in nodes.keys() {
+        if !referenced_children.contains(&id) && seen_roots.insert(id) {
+            root_ids.push(id);
+        }
+    }
+
+    // Build deterministic depth-first sequential focus order (WCAG 2.2 SC 2.4.3).
+    let mut focus_order = Vec::new();
+    let mut visited = HashSet::with_capacity(nodes.len());
+    for &root_id in &root_ids {
+        collect_focus_order(root_id, &nodes, &mut visited, &mut focus_order);
+    }
+    for &id in nodes.keys() {
+        if !visited.contains(&id) {
+            collect_focus_order(id, &nodes, &mut visited, &mut focus_order);
+        }
+    }
+
+    let mut subtree = ViewportAccessibilitySubtree {
+        url: graph.url.clone(),
+        title: graph.title.clone(),
+        root_ids,
+        nodes,
+        focus_order,
+        focused_node_id: graph.focused_id.map(|id| id.0),
+        viewport_rect: Some(layout.web_viewport_rect),
+        scale_factor: layout.scale_metrics.scale_factor,
+        lang,
+    };
+    subtree.translate_bounds(layout);
+    subtree
+}
+
+fn collect_focus_order(
+    node_id: u64,
+    nodes: &BTreeMap<u64, ViewportAccessibilityNode>,
+    visited: &mut HashSet<u64>,
+    out: &mut Vec<u64>,
+) {
+    if !visited.insert(node_id) {
+        return;
+    }
+    let Some(node) = nodes.get(&node_id) else {
+        return;
+    };
+    if node.hidden {
+        return;
+    }
+    if node.can_receive_focus() {
+        out.push(node_id);
+    }
+    for &child_id in &node.children {
+        collect_focus_order(child_id, nodes, visited, out);
     }
 }
 
@@ -2197,5 +2423,268 @@ mod tests {
         assert_eq!(contents_after.lines().count(), 3);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn build_sample_semantic_graph() -> SemanticGraph {
+        use web_engine::{AriaStates, BoundingBox, NodeId, SemanticNode};
+
+        let mut graph = SemanticGraph::new("https://auth.example/2fa", "Two-Factor Verification");
+        let mut root = SemanticNode::new(NodeId(1), AriaRole::Document, "Two-Factor Verification");
+        root.children = vec![NodeId(2), NodeId(3), NodeId(4)];
+
+        let code_input = SemanticNode::new(NodeId(2), AriaRole::TextBox, "Verification code")
+            .with_bounds(BoundingBox {
+                x: 24.0,
+                y: 48.0,
+                width: 240.0,
+                height: 40.0,
+            })
+            .with_aria_states(&AriaStates {
+                value: Some("123456".to_owned()),
+                ..AriaStates::default()
+            });
+
+        let disabled_resend = SemanticNode::new(NodeId(3), AriaRole::Button, "Resend (wait)")
+            .with_bounds(BoundingBox {
+                x: 24.0,
+                y: 96.0,
+                width: 140.0,
+                height: 36.0,
+            })
+            .with_aria_states(&AriaStates {
+                disabled: true,
+                ..AriaStates::default()
+            });
+
+        let verify_btn = SemanticNode::new(NodeId(4), AriaRole::Button, "Verify")
+            .with_bounds(BoundingBox {
+                x: 24.0,
+                y: 144.0,
+                width: 120.0,
+                height: 40.0,
+            });
+
+        graph.root_id = Some(NodeId(1));
+        graph.upsert_node(root);
+        graph.upsert_node(code_input);
+        graph.upsert_node(disabled_resend);
+        graph.upsert_node(verify_btn);
+        graph
+    }
+
+    #[test]
+    fn semantic_graph_projection_and_round_trip_focus_traversal_without_traps() {
+        use browser_ui::{ChromeFocusTarget, FocusExitDirection};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let graph = build_sample_semantic_graph();
+        app.mount_semantic_graph_accessibility(&graph);
+
+        let subtree = app
+            .ui()
+            .viewport_accessibility()
+            .expect("projected viewport subtree should be mounted");
+        assert_eq!(subtree.title, "Two-Factor Verification");
+        assert_eq!(subtree.focus_order, vec![2, 4]);
+
+        // Verify window-coordinate bounding-box translation includes desktop chrome + sidebar offsets.
+        let layout = app.layout();
+        let code_bounds = subtree.nodes[&2]
+            .window_bounds
+            .expect("translated window bounds");
+        assert_eq!(code_bounds.x, layout.web_viewport_rect.x as f32 + 24.0);
+        assert_eq!(code_bounds.y, layout.web_viewport_rect.y as f32 + 48.0);
+
+        // Resizing to compact Phone with safe-area insets refreshes translated bounds automatically.
+        app.handle_viewport_resize(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        let phone_bounds = app
+            .ui()
+            .viewport_accessibility()
+            .expect("subtree retained across resize")
+            .nodes[&2]
+            .window_bounds
+            .expect("retranslated phone bounds");
+        assert_eq!(phone_bounds.x, 24.0);
+        assert_eq!(phone_bounds.y, 47.0 + 48.0);
+
+        // Resize back to Desktop and verify round-trip forward + backward keyboard traversal without traps.
+        app.handle_viewport_resize(ViewportSize::new(1440, 900, 1.0), SafeAreaInsets::default());
+        app.ui_mut().set_focus(ChromeFocusTarget::UrlBar);
+
+        for expected in [
+            ChromeFocusTarget::TabTree,
+            ChromeFocusTarget::HandoffSwitch,
+            ChromeFocusTarget::EmergencyStopButton,
+            ChromeFocusTarget::SettingsPanel,
+            ChromeFocusTarget::ViewportNode(2),
+            ChromeFocusTarget::ViewportNode(4),
+            ChromeFocusTarget::UrlBar,
+        ] {
+            assert_eq!(
+                app.handle_input_command(InputEvent::FocusNext),
+                InputOutcome::FocusChanged { target: expected }
+            );
+        }
+
+        for expected in [
+            ChromeFocusTarget::ViewportNode(4),
+            ChromeFocusTarget::ViewportNode(2),
+            ChromeFocusTarget::SettingsPanel,
+        ] {
+            assert_eq!(
+                app.handle_input_command(InputEvent::FocusPrevious),
+                InputOutcome::FocusChanged { target: expected }
+            );
+        }
+
+        // Explicit FocusBoundaryExit returns to adjacent chrome landmark without trapping.
+        assert_eq!(
+            app.handle_input_command(InputEvent::FocusBoundaryExit {
+                direction: FocusExitDirection::Forward,
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::UrlBar
+            }
+        );
+    }
+
+    #[test]
+    fn hot_swap_mode_runs_accessibility_lifecycle_preserving_tabs_and_semantic_graph() {
+        use browser_ui::{ChromeFocusTarget, RecordingAccessibilityBridge};
+
+        let cfg = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            cfg,
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        assert!(!app.ui().is_accessibility_attached());
+
+        let recorder = RecordingAccessibilityBridge::new();
+        app.ui_mut()
+            .set_accessibility_bridge(Box::new(recorder.clone()));
+
+        // Open a second tab and load HTML into PureRustWebEngine while Headless.
+        app.open_tab("https://rust-lang.org")
+            .expect("public https URL should open");
+        app.web_engine_mut().load_html(
+            "https://rust-lang.org",
+            "<html><head><title>Rust</title></head><body><main><button>Install</button></main></body></html>",
+        );
+        let graph_before = app.web_engine().extract_semantic_graph();
+        assert!(!graph_before.nodes.is_empty());
+        assert!(recorder.is_empty());
+
+        let seq_before = app.ui().announcement_sequence();
+
+        // Hot-swap Headless -> Gui: attaches adapter, mounts viewport subtree, sets initial focus,
+        // and emits a HandoffSwitchState live-region announcement without dropping tabs.
+        app.hot_swap_mode(ExecutionMode::Gui);
+        assert!(app.ui().is_accessibility_attached());
+        assert_eq!(app.tabs().list_tabs().len(), 2);
+        assert_eq!(
+            app.ui().focus_state().active_target,
+            ChromeFocusTarget::UrlBar
+        );
+        assert!(app.ui().announcement_sequence() > seq_before);
+        assert_eq!(app.ui().handoff_switch().status_badge, "Human Mode");
+        let mounted = app
+            .ui()
+            .viewport_accessibility()
+            .expect("viewport subtree should be mounted on Gui hot-swap");
+        assert!(!mounted.nodes.is_empty());
+        assert!(!recorder.is_empty());
+        let latest_gui_snap = recorder.latest().expect("latest Gui snapshot");
+        assert!(latest_gui_snap.viewport_subtree.is_some());
+        assert!(latest_gui_snap
+            .latest_announcement
+            .message
+            .contains("Human Mode"));
+
+        let published_count_in_gui = recorder.len();
+
+        // Hot-swap Gui -> Headless: detaches OS adapter without dropping tabs or SemanticGraph.
+        app.hot_swap_mode(ExecutionMode::Headless);
+        assert!(!app.ui().is_accessibility_attached());
+        assert_eq!(app.tabs().list_tabs().len(), 2);
+        assert_eq!(app.web_engine().extract_semantic_graph(), graph_before);
+
+        // Further UI focus transitions while detached do not publish to the detached bridge.
+        let count_after_detach = recorder.len();
+        assert!(count_after_detach >= published_count_in_gui);
+        app.handle_input_command(InputEvent::FocusNext);
+        assert_eq!(recorder.len(), count_after_detach);
+    }
+
+    #[cfg(feature = "accesskit")]
+    #[test]
+    fn unified_accesskit_tree_bridge_mounts_projected_semantic_graph_with_disjoint_ids_and_translated_bounds()
+    {
+        use browser_ui::{AccessKitBridge, ChromeFocusTarget};
+
+        let cfg = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            cfg,
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let bridge = AccessKitBridge::new();
+        app.ui_mut()
+            .set_accessibility_bridge(Box::new(bridge.clone()));
+
+        let graph = build_sample_semantic_graph();
+        app.mount_semantic_graph_accessibility(&graph);
+        assert!(bridge.is_empty());
+
+        app.hot_swap_mode(ExecutionMode::Gui);
+        let update = bridge.latest().expect("AccessKit TreeUpdate emitted on Gui hot-swap");
+        assert_eq!(update.focus, AccessKitBridge::URL_BAR_NODE_ID);
+
+        let by_id: BTreeMap<_, _> = update.nodes.iter().map(|(id, node)| (*id, node)).collect();
+        let viewport_host = by_id[&AccessKitBridge::WEB_VIEWPORT_NODE_ID];
+        assert_eq!(viewport_host.label(), Some("Two-Factor Verification"));
+        assert_eq!(
+            viewport_host.children(),
+            &[AccessKitBridge::viewport_node_id(1)]
+        );
+
+        // Focus into viewport node 2 ("Verification code") and confirm TreeUpdate focus tracks it.
+        app.ui_mut().set_focus(ChromeFocusTarget::ViewportNode(2));
+        let focused_update = bridge.latest().expect("focused TreeUpdate");
+        assert_eq!(focused_update.focus, AccessKitBridge::viewport_node_id(2));
+        let by_id_focused: BTreeMap<_, _> = focused_update
+            .nodes
+            .iter()
+            .map(|(id, node)| (*id, node))
+            .collect();
+        let input_node = by_id_focused[&AccessKitBridge::viewport_node_id(2)];
+        assert_eq!(input_node.label(), Some("Verification code"));
+        assert_eq!(input_node.value(), Some("123456"));
+        let layout = app.layout();
+        let expected_x0 = f64::from(layout.web_viewport_rect.x) + 24.0;
+        let expected_y0 = f64::from(layout.web_viewport_rect.y) + 48.0;
+        let bounds = input_node.bounds().expect("translated AccessKit bounds");
+        assert_eq!(bounds.x0, expected_x0);
+        assert_eq!(bounds.y0, expected_y0);
+        assert_eq!(bounds.x1, expected_x0 + 240.0);
+        assert_eq!(bounds.y1, expected_y0 + 40.0);
     }
 }

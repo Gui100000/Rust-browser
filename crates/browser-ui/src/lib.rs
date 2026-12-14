@@ -79,12 +79,13 @@ pub use accessibility::AccessKitBridge;
 pub use accessibility::{
     AccessibilityBridge, AccessibilitySnapshot, AccessibleRole, ChromeFocusTarget, FocusState,
     FocusVisibleMode, LivePoliteness, NoopAccessibilityBridge, RecordingAccessibilityBridge,
-    StatusAnnouncement, TabTreeModel, TabTreeNode, UrlBarModel,
+    StatusAnnouncement, TabTreeModel, TabTreeNode, UrlBarModel, ViewportAccessibilityNode,
+    ViewportAccessibilitySubtree, ViewportBounds, ViewportNodeRole, VIEWPORT_NODE_ID_BASE,
 };
 pub use handoff_ui::HandoffSwitchState;
 pub use input::{
-    ArrowDirection, InputEvent, InputOutcome, PointerButton, ShortcutAction, ShortcutBinding,
-    ShortcutMap, SwipeDirection, UiCommand,
+    AccessibilityActionKind, ArrowDirection, FocusExitDirection, InputEvent, InputOutcome,
+    PointerButton, ShortcutAction, ShortcutBinding, ShortcutMap, SwipeDirection, UiCommand,
 };
 pub use layout::{
     ChromePlacement, LayoutMode, LayoutScaleMetrics, Rect, ResponsiveLayout, SafeAreaInsets,

@@ -115,3 +115,308 @@ fn debug_redacts_sensitive_tokens() {
     assert!(!rendered.contains("sk-secret-token-12345"));
     assert!(!rendered.contains("supersecretvalue999"));
 }
+
+#[test]
+fn text_only_validation_allows_legitimate_utf8_and_rejects_binary_media_and_control_payloads() {
+    let bridge = MultiAgentBridge::default();
+    bridge
+        .register_participant(sample_agent("agent-a"))
+        .expect("agent-a");
+    let ch = BridgeChannelId::new("text-only");
+
+    // Legitimate UTF-8 text with newlines, CR/LF, tabs, accents, CJK, and emoji passes.
+    let valid_body = "Line 1\n\tIndented line 2\r\nCafé naïve 日本語 🦀 — plain UTF-8 text!";
+    let ok = bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "agent-a",
+                None,
+                "valid UTF-8\tsummary",
+                valid_body,
+                TrustLevel::ExternalToolOutput,
+            ),
+            1_000,
+        )
+        .expect("valid UTF-8 plain text with newlines and tabs should succeed");
+    assert_eq!(ok.payload_body, valid_body);
+
+    // Unsafe NUL, control characters, replacement chars, binary headers, and media data URIs rejected.
+    let invalid_payloads = [
+        "hello\0world",
+        "ansi \x1b[31mred\x1b[0m",
+        "bell\x07char",
+        "delete\x7fchar",
+        "c1\u{0085}control",
+        "lossy\u{FFFD}binary",
+        "%PDF-1.7\n%binary",
+        "GIF89a\x01\x00",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "DATA:AUDIO/MPEG;base64,SUQz",
+        "embedded data:video/mp4;base64,AAAA",
+        "payload data:application/octet-stream;base64,AAAA",
+        "payload data:;base64,SGVsbG8=",
+    ];
+
+    for (idx, bad) in invalid_payloads.iter().enumerate() {
+        let ts = (idx as u64 + 2) * 1_000;
+        let err_body = bridge
+            .send_message_at(
+                BridgeMessageRequest::new(
+                    ch.clone(),
+                    "agent-a",
+                    None,
+                    "ok summary",
+                    *bad,
+                    TrustLevel::ExternalToolOutput,
+                ),
+                ts,
+            )
+            .expect_err("non-text payload_body must be rejected");
+        assert!(
+            matches!(err_body, BridgeError::NonTextPayload(_)),
+            "expected NonTextPayload for body `{bad:?}`, got {err_body:?}"
+        );
+
+        let err_summary = bridge
+            .send_message_at(
+                BridgeMessageRequest::new(
+                    ch.clone(),
+                    "agent-a",
+                    None,
+                    *bad,
+                    "ok body",
+                    TrustLevel::ExternalToolOutput,
+                ),
+                ts,
+            )
+            .expect_err("non-text payload_summary must be rejected");
+        assert!(
+            matches!(err_summary, BridgeError::NonTextPayload(_)),
+            "expected NonTextPayload for summary `{bad:?}`, got {err_summary:?}"
+        );
+    }
+}
+
+#[test]
+fn message_char_limit_enforces_exact_10000_char_boundary_including_multibyte_unicode() {
+    let bridge = MultiAgentBridge::default();
+    bridge
+        .register_participant(sample_agent("agent-a"))
+        .expect("agent-a");
+    let ch = BridgeChannelId::new("char-limit");
+
+    // Exactly 10,000 ASCII chars passes.
+    let exact_ascii = "a".repeat(MAX_BRIDGE_CHAT_MESSAGE_CHARS);
+    assert_eq!(exact_ascii.chars().count(), 10_000);
+    bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "agent-a",
+                None,
+                "exact ascii",
+                exact_ascii,
+                TrustLevel::ExternalToolOutput,
+            ),
+            1_000,
+        )
+        .expect("10,000 ASCII chars must succeed");
+
+    // 10,001 ASCII chars rejected with MessageTooLong.
+    let too_long_ascii = "a".repeat(MAX_BRIDGE_CHAT_MESSAGE_CHARS + 1);
+    let err_ascii = bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "agent-a",
+                None,
+                "too long ascii",
+                too_long_ascii,
+                TrustLevel::ExternalToolOutput,
+            ),
+            2_000,
+        )
+        .expect_err("10,001 ASCII chars must be rejected");
+    assert_eq!(
+        err_ascii,
+        BridgeError::MessageTooLong {
+            chars: 10_001,
+            max: MAX_BRIDGE_CHAT_MESSAGE_CHARS,
+        }
+    );
+
+    // Exactly 10,000 4-byte Unicode chars (40,000 UTF-8 bytes) passes under default policy.
+    let exact_unicode = "🦀".repeat(MAX_BRIDGE_CHAT_MESSAGE_CHARS);
+    assert_eq!(exact_unicode.chars().count(), 10_000);
+    assert_eq!(exact_unicode.len(), 40_000);
+    bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "agent-a",
+                None,
+                "exact unicode",
+                exact_unicode,
+                TrustLevel::ExternalToolOutput,
+            ),
+            3_000,
+        )
+        .expect("10,000 4-byte Unicode chars must succeed");
+
+    // 10,001 multi-byte Unicode chars rejected by char count.
+    let too_long_unicode = "🦀".repeat(MAX_BRIDGE_CHAT_MESSAGE_CHARS + 1);
+    let err_unicode = bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch,
+                "agent-a",
+                None,
+                "too long unicode",
+                too_long_unicode,
+                TrustLevel::ExternalToolOutput,
+            ),
+            4_000,
+        )
+        .expect_err("10,001 Unicode chars must be rejected");
+    assert_eq!(
+        err_unicode,
+        BridgeError::MessageTooLong {
+            chars: 10_001,
+            max: MAX_BRIDGE_CHAT_MESSAGE_CHARS,
+        }
+    );
+}
+
+#[test]
+fn strict_one_msg_per_sec_rate_limit_and_automatic_permanent_ban_eviction() {
+    let bridge = MultiAgentBridge::default();
+    bridge
+        .register_participant(sample_agent("spammer"))
+        .expect("spammer");
+    bridge
+        .register_participant(sample_agent("honest"))
+        .expect("honest");
+    let ch = BridgeChannelId::new("rate-limit");
+
+    // t=0ms succeeds, t=1000ms succeeds (exact 1 second boundary).
+    let m0 = bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "spammer",
+                None,
+                "msg 0",
+                "first message at t=0",
+                TrustLevel::ExternalToolOutput,
+            ),
+            0,
+        )
+        .expect("message at t=0ms should succeed");
+    assert_eq!(m0.timestamp_ms, 0);
+
+    let m1 = bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "spammer",
+                None,
+                "msg 1",
+                "second message at t=1000ms",
+                TrustLevel::ExternalToolOutput,
+            ),
+            1_000,
+        )
+        .expect("message at t=1000ms should succeed");
+    assert_eq!(m1.timestamp_ms, 1_000);
+
+    // t=1999ms (999ms after t=1000ms) violates 1 msg/sec -> automatic permanent ban & eviction!
+    let spam_err = bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "spammer",
+                None,
+                "spam!",
+                "too fast at 999ms",
+                TrustLevel::ExternalToolOutput,
+            ),
+            1_999,
+        )
+        .expect_err("message 999ms after previous must trigger permanent ban");
+    assert!(matches!(
+        spam_err,
+        BridgeError::ParticipantPermanentlyBanned {
+            ref participant_id,
+            ..
+        } if participant_id == "spammer"
+    ));
+
+    // Spammer is immediately evicted from active participants and recorded as permanently banned.
+    assert!(bridge.is_participant_banned("spammer"));
+    assert_eq!(bridge.banned_participants(), vec!["spammer".to_owned()]);
+    assert!(
+        !bridge
+            .participants()
+            .iter()
+            .any(|p| p.participant_id == "spammer")
+    );
+    let snap = bridge.inspect_live_stream(0, 10);
+    assert_eq!(snap.banned_participants, vec!["spammer".to_owned()]);
+
+    // Subsequent send (even far in the future) fails closed permanently.
+    assert!(matches!(
+        bridge.send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "spammer",
+                None,
+                "later",
+                "trying again much later",
+                TrustLevel::ExternalToolOutput,
+            ),
+            60_000,
+        ),
+        Err(BridgeError::ParticipantPermanentlyBanned { .. })
+    ));
+
+    // Re-registration fails closed permanently.
+    assert!(matches!(
+        bridge.register_participant(sample_agent("spammer")),
+        Err(BridgeError::ParticipantPermanentlyBanned { .. })
+    ));
+
+    // Tool authorization for banned agent also fails closed.
+    assert!(matches!(
+        bridge.authorize_tool_invocation("spammer", "read_dom"),
+        Err(BridgeError::ParticipantPermanentlyBanned { .. })
+    ));
+
+    // Honest agent continues operating completely unaffected.
+    bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "honest",
+                None,
+                "honest 1",
+                "still allowed",
+                TrustLevel::ExternalToolOutput,
+            ),
+            1_999,
+        )
+        .expect("non-spamming agent must remain unaffected");
+    bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch,
+                "honest",
+                None,
+                "honest 2",
+                "still allowed at +1000ms",
+                TrustLevel::ExternalToolOutput,
+            ),
+            2_999,
+        )
+        .expect("non-spamming agent succeeds at +1000ms");
+}

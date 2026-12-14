@@ -22,8 +22,15 @@
 //! 4. **Bounded Memory & Anti-Loop Circuit Breaker:** Hard caps on retained history, pending
 //!    review queues, payload byte sizes, and consecutive non-human turns per channel prevent
 //!    memory exhaustion and infinite agent-to-agent ping-pong loops.
+//! 5. **Multi-Agent Text Chat Controls:** Inter-agent messages are restricted to plain UTF-8 text
+//!    (no binary/media payloads or unsafe NUL/control characters), capped at
+//!    [`MAX_BRIDGE_CHAT_MESSAGE_CHARS`] (`10,000`) characters, and strictly rate-limited to at
+//!    most `1` message/second per non-human participant; violating the rate limit automatically
+//!    evicts and permanently bans the spamming agent.
 
 mod bridge;
+mod chat_controls;
+mod intervention;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -49,8 +56,18 @@ pub const DEFAULT_MAX_PENDING_PER_CHANNEL: usize = 64;
 /// Default maximum consecutive non-human turns on a channel before the ping-pong circuit breaker trips.
 pub const DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS: usize = 8;
 
+/// Maximum number of Unicode characters allowed per inter-agent chat message.
+pub const MAX_BRIDGE_CHAT_MESSAGE_CHARS: usize = 10_000;
+
+/// Strict minimum interval in milliseconds between consecutive messages from the same non-human
+/// participant (`1` message per second).
+pub const MIN_AGENT_MESSAGE_INTERVAL_MS: u64 = 1_000;
+
 /// Default maximum byte length allowed for a message's combined summary and body payload.
-pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 16_384;
+///
+/// Sized at 64 KiB so a full [`MAX_BRIDGE_CHAT_MESSAGE_CHARS`] (`10,000`) multi-byte UTF-8
+/// message body (up to 40,000 bytes) plus summary fits under the default policy.
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 65_536;
 
 /// Maximum byte length allowed for a participant identifier.
 pub const MAX_PARTICIPANT_ID_LEN: usize = 128;

@@ -421,6 +421,9 @@ pub struct LiveInspectionSnapshot {
     pub paused_channels: Vec<BridgeChannelId>,
     /// Channels whose anti-loop ping-pong circuit breaker is currently tripped.
     pub tripped_channels: Vec<BridgeChannelId>,
+    /// Participant IDs permanently banned and evicted for violating chat rate limits.
+    #[serde(default)]
+    pub banned_participants: Vec<String>,
 }
 
 /// Typed errors returned by [`MultiAgentBridge`] operations.
@@ -438,9 +441,31 @@ pub enum BridgeError {
     #[error("bridge participant `{0}` has been terminated by human intervention")]
     ParticipantTerminated(String),
 
+    /// Participant was automatically evicted and permanently banned from chat for spamming.
+    #[error("bridge participant `{participant_id}` is permanently banned from chat: {reason}")]
+    ParticipantPermanentlyBanned {
+        /// Identifier of the permanently banned participant.
+        participant_id: String,
+        /// Human-readable reason for the permanent ban.
+        reason: String,
+    },
+
     /// Channel identifier failed validation.
     #[error("invalid bridge channel id: {0}")]
     InvalidChannelId(String),
+
+    /// Message payload contained non-text, binary, media, or unsafe control content.
+    #[error("bridge message rejected as non-text payload: {0}")]
+    NonTextPayload(String),
+
+    /// Message text exceeded the maximum character limit ([`super::MAX_BRIDGE_CHAT_MESSAGE_CHARS`]).
+    #[error("bridge message length ({chars} chars) exceeds maximum ({max} chars)")]
+    MessageTooLong {
+        /// Observed Unicode character count of the message field.
+        chars: usize,
+        /// Maximum permitted Unicode character count.
+        max: usize,
+    },
 
     /// Message payload exceeded the configured `max_payload_bytes` cap.
     #[error("bridge message payload ({len} bytes) exceeds maximum ({max} bytes)")]

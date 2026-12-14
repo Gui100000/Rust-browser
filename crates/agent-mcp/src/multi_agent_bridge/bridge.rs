@@ -7,30 +7,35 @@ use browser_core::{
     TrustLevel, redact_sensitive_text,
 };
 
+use super::chat_controls::{
+    check_rate_limit_interval, validate_message_char_length, validate_plain_text_payload,
+};
 use super::{
     BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest, HumanInspectionPolicy,
-    HumanInterventionAction, HumanInterventionOutcome, LiveInspectionSnapshot,
-    MAX_CAPABILITIES_PER_PARTICIPANT, MAX_DISPLAY_NAME_LEN, MAX_PARTICIPANT_ID_LEN,
-    MessageInspectionState, ParticipantDescriptor, ParticipantRole, current_utc_timestamp_ms,
-    is_privileged_browser_capability, truncate_for_debug, validate_identifier,
+    LiveInspectionSnapshot, MAX_CAPABILITIES_PER_PARTICIPANT, MAX_DISPLAY_NAME_LEN,
+    MAX_PARTICIPANT_ID_LEN, MIN_AGENT_MESSAGE_INTERVAL_MS, MessageInspectionState,
+    ParticipantDescriptor, ParticipantRole, current_utc_timestamp_ms,
+    is_privileged_browser_capability, validate_identifier,
 };
 
 #[derive(Debug, Default)]
-struct ChannelState {
-    paused: bool,
-    circuit_breaker_tripped: bool,
-    consecutive_agent_turns: usize,
-    taint_watermark: Option<TrustLevel>,
+pub(super) struct ChannelState {
+    pub(super) paused: bool,
+    pub(super) circuit_breaker_tripped: bool,
+    pub(super) consecutive_agent_turns: usize,
+    pub(super) taint_watermark: Option<TrustLevel>,
 }
 
 #[derive(Debug)]
-struct BridgeState {
-    policy: HumanInspectionPolicy,
-    participants: BTreeMap<String, ParticipantDescriptor>,
-    terminated_participants: BTreeSet<String>,
-    channels: BTreeMap<BridgeChannelId, ChannelState>,
-    history: VecDeque<BridgeMessage>,
-    next_sequence_id: u64,
+pub(super) struct BridgeState {
+    pub(super) policy: HumanInspectionPolicy,
+    pub(super) participants: BTreeMap<String, ParticipantDescriptor>,
+    pub(super) terminated_participants: BTreeSet<String>,
+    pub(super) banned_participants: BTreeMap<String, String>,
+    pub(super) last_message_timestamp_ms: BTreeMap<String, u64>,
+    pub(super) channels: BTreeMap<BridgeChannelId, ChannelState>,
+    pub(super) history: VecDeque<BridgeMessage>,
+    pub(super) next_sequence_id: u64,
 }
 
 /// Thread-safe multi-agent and agent-to-non-agentic-LLM collaboration bridge with real-time
@@ -48,6 +53,7 @@ impl fmt::Debug for MultiAgentBridge {
             .field("policy", &state.policy)
             .field("participant_count", &state.participants.len())
             .field("terminated_count", &state.terminated_participants.len())
+            .field("banned_count", &state.banned_participants.len())
             .field("channel_count", &state.channels.len())
             .field("retained_messages", &state.history.len())
             .field("next_sequence_id", &state.next_sequence_id)
@@ -77,6 +83,8 @@ impl MultiAgentBridge {
                 policy: policy.sanitized(),
                 participants: BTreeMap::new(),
                 terminated_participants: BTreeSet::new(),
+                banned_participants: BTreeMap::new(),
+                last_message_timestamp_ms: BTreeMap::new(),
                 channels: BTreeMap::new(),
                 history: VecDeque::new(),
                 next_sequence_id: 1,
@@ -127,6 +135,24 @@ impl MultiAgentBridge {
         self.lock_state()
             .terminated_participants
             .contains(participant_id)
+    }
+
+    /// Returns `true` if `participant_id` has been permanently banned from chat for spamming.
+    #[must_use]
+    pub fn is_participant_banned(&self, participant_id: &str) -> bool {
+        self.lock_state()
+            .banned_participants
+            .contains_key(participant_id)
+    }
+
+    /// Returns a sorted snapshot of all permanently banned participant IDs.
+    #[must_use]
+    pub fn banned_participants(&self) -> Vec<String> {
+        self.lock_state()
+            .banned_participants
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Registers a participant on the bridge after validating identifier bounds and enforcing
@@ -216,6 +242,28 @@ impl MultiAgentBridge {
         }
 
         let mut state = self.lock_state();
+        if let Some(reason) = state.banned_participants.get(&descriptor.participant_id) {
+            let err = BridgeError::ParticipantPermanentlyBanned {
+                participant_id: descriptor.participant_id.clone(),
+                reason: reason.clone(),
+            };
+            drop(state);
+            self.record_audit(
+                descriptor
+                    .role
+                    .to_actor_identity(&descriptor.participant_id),
+                descriptor.max_trust_level,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Denied {
+                    reason: err.to_string(),
+                },
+                format!(
+                    "bridge blocked re-registration of permanently banned participant `{}`",
+                    descriptor.participant_id
+                ),
+            );
+            return Err(err);
+        }
         if state
             .terminated_participants
             .contains(&descriptor.participant_id)
@@ -264,6 +312,12 @@ impl MultiAgentBridge {
         tool_name: &str,
     ) -> Result<(), BridgeError> {
         let state = self.lock_state();
+        if let Some(reason) = state.banned_participants.get(participant_id) {
+            return Err(BridgeError::ParticipantPermanentlyBanned {
+                participant_id: participant_id.to_owned(),
+                reason: reason.clone(),
+            });
+        }
         if state.terminated_participants.contains(participant_id) {
             return Err(BridgeError::ParticipantTerminated(
                 participant_id.to_owned(),
@@ -299,20 +353,41 @@ impl MultiAgentBridge {
         Ok(())
     }
 
-    /// Sends a message over [`MultiAgentBridge`], enforcing participant registration, payload
-    /// size limits, channel pause state, per-channel ping-pong circuit breaking,
-    /// [`ParticipantRole::NonAgenticLlm`] privilege isolation, strict taint monotonicity,
-    /// optional human approval for cross-agent writes, bounded ring-buffer history, and
-    /// non-pausable redacted [`AuditSink`] logging.
+    /// Sends a message over [`MultiAgentBridge`] using the current UTC clock, enforcing
+    /// text-only payloads, the [`super::MAX_BRIDGE_CHAT_MESSAGE_CHARS`] limit, strict
+    /// 1 message/second per-agent rate limiting with automatic permanent spam ban/eviction,
+    /// participant registration, payload byte limits, channel pause state, per-channel
+    /// ping-pong circuit breaking, [`ParticipantRole::NonAgenticLlm`] privilege isolation,
+    /// strict taint monotonicity, optional human approval for cross-agent writes, bounded
+    /// ring-buffer history, and non-pausable redacted [`AuditSink`] logging.
     ///
     /// # Errors
-    /// Returns a [`BridgeError`] variant if any validation, privilege, taint, pause, queue, or
-    /// circuit-breaker policy is violated.
+    /// Returns a [`BridgeError`] variant if any text, length, rate-limit, ban, validation,
+    /// privilege, taint, pause, queue, or circuit-breaker policy is violated.
     pub fn send_message(
         &self,
         request: BridgeMessageRequest,
     ) -> Result<BridgeMessage, BridgeError> {
+        self.send_message_at(request, current_utc_timestamp_ms())
+    }
+
+    /// Sends a message over [`MultiAgentBridge`] at an explicit deterministic timestamp
+    /// `now_ms` (milliseconds since epoch), enabling instantaneous, deterministic verification
+    /// of the strict 1 message/second rate limit and permanent spam ban without sleeping.
+    ///
+    /// # Errors
+    /// Returns a [`BridgeError`] variant if any text, length, rate-limit, ban, validation,
+    /// privilege, taint, pause, queue, or circuit-breaker policy is violated.
+    pub fn send_message_at(
+        &self,
+        request: BridgeMessageRequest,
+        now_ms: u64,
+    ) -> Result<BridgeMessage, BridgeError> {
         request.channel_id.validate()?;
+        validate_plain_text_payload("payload_summary", &request.payload_summary)?;
+        validate_plain_text_payload("payload_body", &request.payload_body)?;
+        validate_message_char_length(&request.payload_summary)?;
+        validate_message_char_length(&request.payload_body)?;
 
         let mut state = self.lock_state();
         let policy = state.policy;
@@ -325,6 +400,28 @@ impl MultiAgentBridge {
             });
         }
 
+        if let Some(reason) = state.banned_participants.get(&request.sender_id) {
+            let err = BridgeError::ParticipantPermanentlyBanned {
+                participant_id: request.sender_id.clone(),
+                reason: reason.clone(),
+            };
+            drop(state);
+            self.record_audit(
+                ActorIdentity::AutonomousAgent {
+                    agent_id: request.sender_id.clone(),
+                },
+                request.trust_level,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Denied {
+                    reason: err.to_string(),
+                },
+                format!(
+                    "bridge rejected message from permanently banned participant `{}` on channel `{}`",
+                    request.sender_id, request.channel_id
+                ),
+            );
+            return Err(err);
+        }
         if state.terminated_participants.contains(&request.sender_id) {
             return Err(BridgeError::ParticipantTerminated(request.sender_id));
         }
@@ -335,6 +432,12 @@ impl MultiAgentBridge {
             .ok_or_else(|| BridgeError::ParticipantNotFound(request.sender_id.clone()))?;
 
         if let Some(ref recipient_id) = request.recipient_id {
+            if let Some(reason) = state.banned_participants.get(recipient_id) {
+                return Err(BridgeError::ParticipantPermanentlyBanned {
+                    participant_id: recipient_id.clone(),
+                    reason: reason.clone(),
+                });
+            }
             if state.terminated_participants.contains(recipient_id) {
                 return Err(BridgeError::ParticipantTerminated(recipient_id.clone()));
             }
@@ -457,6 +560,43 @@ impl MultiAgentBridge {
                 );
                 return Err(err);
             }
+
+            // Enforce strict 1 message/second per-agent rate limit; spamming triggers
+            // automatic permanent ban and immediate eviction.
+            if let Some(&prev_ms) = state.last_message_timestamp_ms.get(&sender.participant_id)
+                && let Err(elapsed_ms) = check_rate_limit_interval(prev_ms, now_ms)
+            {
+                let reason = format!(
+                    "spam rate limit violation: sent message {elapsed_ms}ms after previous message (minimum interval: {MIN_AGENT_MESSAGE_INTERVAL_MS}ms)"
+                );
+                state.participants.remove(&sender.participant_id);
+                state
+                    .last_message_timestamp_ms
+                    .remove(&sender.participant_id);
+                state
+                    .banned_participants
+                    .insert(sender.participant_id.clone(), reason.clone());
+                let err = BridgeError::ParticipantPermanentlyBanned {
+                    participant_id: sender.participant_id.clone(),
+                    reason,
+                };
+                drop(state);
+                self.record_audit(
+                    sender.role.to_actor_identity(&sender.participant_id),
+                    request.trust_level,
+                    AuditEventKind::EmergencyStop,
+                    AuditOutcome::Denied {
+                        reason: err.to_string(),
+                    },
+                    format!(
+                        "bridge permanently banned and evicted spamming participant `{}` ({}) on channel `{}`",
+                        sender.participant_id,
+                        sender.role.as_str(),
+                        request.channel_id
+                    ),
+                );
+                return Err(err);
+            }
         }
 
         // Strict taint monotonicity evaluation.
@@ -515,7 +655,7 @@ impl MultiAgentBridge {
                 sender_id: sender.participant_id.clone(),
                 sender_role: sender.role,
                 recipient_id: request.recipient_id.clone(),
-                timestamp_ms: current_utc_timestamp_ms(),
+                timestamp_ms: now_ms,
                 payload_summary: format!(
                     "[BLOCKED BY TAINT] {}",
                     redact_sensitive_text(&request.payload_summary)
@@ -525,6 +665,11 @@ impl MultiAgentBridge {
                 inspection_state: MessageInspectionState::BlockedByTaint,
             };
             push_bounded_history(&mut state.history, blocked_msg, policy.max_history_messages);
+            if sender.role != ParticipantRole::Human {
+                state
+                    .last_message_timestamp_ms
+                    .insert(sender.participant_id.clone(), now_ms);
+            }
 
             let err = BridgeError::TaintEscalationDenied {
                 requested: request.trust_level,
@@ -588,7 +733,7 @@ impl MultiAgentBridge {
             sender_id: sender.participant_id.clone(),
             sender_role: sender.role,
             recipient_id: request.recipient_id.clone(),
-            timestamp_ms: current_utc_timestamp_ms(),
+            timestamp_ms: now_ms,
             payload_summary: request.payload_summary,
             payload_body: request.payload_body,
             trust_level: request.trust_level,
@@ -600,6 +745,12 @@ impl MultiAgentBridge {
             message.clone(),
             policy.max_history_messages,
         );
+
+        if sender.role != ParticipantRole::Human {
+            state
+                .last_message_timestamp_ms
+                .insert(sender.participant_id.clone(), now_ms);
+        }
 
         let channel_state = state
             .channels
@@ -674,6 +825,7 @@ impl MultiAgentBridge {
             .filter(|(_, ch)| ch.circuit_breaker_tripped)
             .map(|(id, _)| id.clone())
             .collect();
+        let banned_participants: Vec<String> = state.banned_participants.keys().cloned().collect();
 
         LiveInspectionSnapshot {
             messages,
@@ -681,200 +833,11 @@ impl MultiAgentBridge {
             total_retained,
             paused_channels,
             tripped_channels,
+            banned_participants,
         }
     }
 
-    /// Executes a real-time [`HumanInterventionAction`] on `channel_id`.
-    ///
-    /// Strictly requires `trust == TrustLevel::UserDirect`; any non-human or untrusted caller is
-    /// denied and logged to the non-pausable [`AuditSink`].
-    ///
-    /// # Errors
-    /// - Returns [`BridgeError::HumanAuthorizationRequired`] if `trust != TrustLevel::UserDirect`.
-    /// - Returns [`BridgeError::InvalidChannelId`] if `channel_id` fails validation.
-    /// - Returns [`BridgeError::MessageNotFound`] if `RedactMessage` targets an unknown sequence ID.
-    /// - Returns [`BridgeError::ParticipantNotFound`] or [`BridgeError::InvalidParticipant`] if
-    ///   `TerminateAgent` targets an unknown participant or a [`ParticipantRole::Human`].
-    pub fn human_intervene(
-        &self,
-        channel_id: &BridgeChannelId,
-        action: HumanInterventionAction,
-        actor: ActorIdentity,
-        trust: TrustLevel,
-    ) -> Result<HumanInterventionOutcome, BridgeError> {
-        channel_id.validate()?;
-
-        if trust != TrustLevel::UserDirect {
-            let err = BridgeError::HumanAuthorizationRequired(
-                "only direct local human operators (TrustLevel::UserDirect) may intervene on the multi-agent bridge"
-                    .to_owned(),
-            );
-            self.record_audit(
-                actor,
-                trust,
-                AuditEventKind::SensitiveAction,
-                AuditOutcome::Denied {
-                    reason: err.to_string(),
-                },
-                format!(
-                    "bridge denied non-human intervention on channel `{channel_id}` with trust={trust:?}"
-                ),
-            );
-            return Err(err);
-        }
-
-        let mut state = self.lock_state();
-        let policy = state.policy;
-        let mut affected_sequence_ids = Vec::new();
-        let mut injected_message = None;
-        let mut terminated_participant_id = None;
-        let audit_summary: String;
-        let audit_event: AuditEventKind;
-        let audit_outcome: AuditOutcome;
-
-        match action {
-            HumanInterventionAction::Approve => {
-                for msg in &mut state.history {
-                    if msg.channel_id == *channel_id
-                        && msg.inspection_state == MessageInspectionState::PausedForHumanReview
-                    {
-                        msg.inspection_state = MessageInspectionState::Visible;
-                        affected_sequence_ids.push(msg.sequence_id);
-                    }
-                }
-                audit_event = AuditEventKind::HandoffResolved;
-                audit_outcome = AuditOutcome::Approved;
-                audit_summary = format!(
-                    "human approved {} pending message(s) on channel `{channel_id}`",
-                    affected_sequence_ids.len()
-                );
-            }
-            HumanInterventionAction::PauseChannel => {
-                let ch = state.channels.entry(channel_id.clone()).or_default();
-                ch.paused = true;
-                audit_event = AuditEventKind::HandoffTriggered;
-                audit_outcome = AuditOutcome::Allowed;
-                audit_summary = format!("human paused bridge channel `{channel_id}`");
-            }
-            HumanInterventionAction::ResumeChannel => {
-                let ch = state.channels.entry(channel_id.clone()).or_default();
-                ch.paused = false;
-                ch.circuit_breaker_tripped = false;
-                ch.consecutive_agent_turns = 0;
-                audit_event = AuditEventKind::HandoffResolved;
-                audit_outcome = AuditOutcome::Approved;
-                audit_summary = format!(
-                    "human resumed bridge channel `{channel_id}` and reset anti-loop counter"
-                );
-            }
-            HumanInterventionAction::RedactMessage {
-                sequence_id,
-                replacement,
-            } => {
-                let Some(msg) = state
-                    .history
-                    .iter_mut()
-                    .find(|msg| msg.sequence_id == sequence_id && msg.channel_id == *channel_id)
-                else {
-                    return Err(BridgeError::MessageNotFound { sequence_id });
-                };
-                let sanitized_replacement = if replacement.trim().is_empty() {
-                    "[REDACTED BY HUMAN]".to_owned()
-                } else {
-                    redact_sensitive_text(&replacement)
-                };
-                msg.payload_summary.clone_from(&sanitized_replacement);
-                msg.payload_body = sanitized_replacement;
-                msg.inspection_state = MessageInspectionState::RedactedByHuman;
-                affected_sequence_ids.push(sequence_id);
-                audit_event = AuditEventKind::SensitiveAction;
-                audit_outcome = AuditOutcome::Allowed;
-                audit_summary =
-                    format!("human redacted message seq={sequence_id} on channel `{channel_id}`");
-            }
-            HumanInterventionAction::InjectHumanDirective { message } => {
-                if message.trim().is_empty() {
-                    return Err(BridgeError::InvalidParticipant(
-                        "human directive message must not be empty".to_owned(),
-                    ));
-                }
-                if message.len() > policy.max_payload_bytes {
-                    return Err(BridgeError::PayloadTooLarge {
-                        len: message.len(),
-                        max: policy.max_payload_bytes,
-                    });
-                }
-                let seq = state.next_sequence_id;
-                state.next_sequence_id = state.next_sequence_id.saturating_add(1);
-                let directive = BridgeMessage {
-                    sequence_id: seq,
-                    channel_id: channel_id.clone(),
-                    sender_id: "human_operator".to_owned(),
-                    sender_role: ParticipantRole::Human,
-                    recipient_id: None,
-                    timestamp_ms: current_utc_timestamp_ms(),
-                    payload_summary: truncate_for_debug(&message, 120),
-                    payload_body: message,
-                    trust_level: TrustLevel::UserDirect,
-                    inspection_state: MessageInspectionState::Visible,
-                };
-                push_bounded_history(
-                    &mut state.history,
-                    directive.clone(),
-                    policy.max_history_messages,
-                );
-                let ch = state.channels.entry(channel_id.clone()).or_default();
-                ch.consecutive_agent_turns = 0;
-                ch.circuit_breaker_tripped = false;
-                ch.taint_watermark = None;
-                affected_sequence_ids.push(seq);
-                audit_event = AuditEventKind::HandoffResolved;
-                audit_outcome = AuditOutcome::Approved;
-                audit_summary = format!(
-                    "human injected directive seq={seq} into channel `{channel_id}`: {}",
-                    redact_sensitive_text(&directive.payload_summary)
-                );
-                injected_message = Some(directive);
-            }
-            HumanInterventionAction::TerminateAgent { participant_id } => {
-                let participant = state
-                    .participants
-                    .get(&participant_id)
-                    .ok_or_else(|| BridgeError::ParticipantNotFound(participant_id.clone()))?;
-                if participant.role == ParticipantRole::Human {
-                    return Err(BridgeError::InvalidParticipant(
-                        "cannot terminate a Human participant".to_owned(),
-                    ));
-                }
-                state.terminated_participants.insert(participant_id.clone());
-                terminated_participant_id = Some(participant_id.clone());
-                audit_event = AuditEventKind::EmergencyStop;
-                audit_outcome = AuditOutcome::Allowed;
-                audit_summary = format!(
-                    "human terminated participant `{participant_id}` via channel `{channel_id}`"
-                );
-            }
-        }
-
-        let (channel_paused, circuit_breaker_tripped) = state
-            .channels
-            .get(channel_id)
-            .map_or((false, false), |ch| (ch.paused, ch.circuit_breaker_tripped));
-        drop(state);
-
-        self.record_audit(actor, trust, audit_event, audit_outcome, audit_summary);
-
-        Ok(HumanInterventionOutcome {
-            channel_id: channel_id.clone(),
-            channel_paused,
-            circuit_breaker_tripped,
-            affected_sequence_ids,
-            injected_message,
-            terminated_participant_id,
-        })
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, BridgeState> {
+    pub(super) fn lock_state(&self) -> MutexGuard<'_, BridgeState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -887,7 +850,7 @@ impl MultiAgentBridge {
         )
     }
 
-    fn record_audit(
+    pub(super) fn record_audit(
         &self,
         actor: ActorIdentity,
         trust: TrustLevel,
@@ -900,7 +863,7 @@ impl MultiAgentBridge {
     }
 }
 
-fn push_bounded_history(
+pub(super) fn push_bounded_history(
     history: &mut VecDeque<BridgeMessage>,
     message: BridgeMessage,
     max_history: usize,

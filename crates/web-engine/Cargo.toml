@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "WebEngineBackend trait, DOM/ARIA semantic graph, deterministic Merkle diffing, and compatibility diagnostics."
 
 [features]

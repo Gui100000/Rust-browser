@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Async MediaDescriber trait and metadata/alt-text description scaffolding."
 
 [dependencies]

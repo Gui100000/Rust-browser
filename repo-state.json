@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #98 (46e585f6, including PR #97 c28e0ea); concrete transports, GPU/GUI chrome, desktop scrapers, and Phase 6 ML planned",
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #117 (8f1b4db7, including PR #99-#116); concrete transports, GPU/GUI chrome, desktop scrapers, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

@@ -1,0 +1,445 @@
+//! Integration tests for Pure-Rust, GPU-free viewport video recording.
+
+use web_engine::{
+    CaptureOutcome, MockWebEngine, PFS_MAGIC, PureRustWebEngine, RecordingError,
+    VideoContainerFormat, VideoRecordingConfig, ViewportRecorder, WebEngineBackend,
+};
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Parses and validates a standard RIFF/AVI `MPNG` container produced by [`ViewportRecorder`],
+/// returning `(width, height, fps, extracted_frame_payloads)`.
+fn parse_and_verify_avi_png(bytes: &[u8]) -> (u32, u32, u32, Vec<&[u8]>) {
+    assert!(bytes.len() >= 12, "AVI too short for RIFF header");
+    assert_eq!(&bytes[0..4], b"RIFF", "missing RIFF magic");
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    assert_eq!(riff_size + 8, bytes.len(), "RIFF size mismatch");
+    assert_eq!(&bytes[8..12], b"AVI ", "missing AVI form type");
+
+    let mut pos = 12usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut fps = 0u32;
+    let mut avih_frames = 0u32;
+    let mut strh_frames = 0u32;
+    let mut saw_hdrl = false;
+    let mut saw_movi = false;
+    let mut saw_idx1 = false;
+    let mut movi_frames: Vec<(u32, &[u8])> = Vec::new();
+    let mut idx_entries: Vec<(u32, u32)> = Vec::new();
+
+    while pos < bytes.len() {
+        assert!(pos + 8 <= bytes.len(), "truncated top-level chunk");
+        let fourcc = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start + size;
+        assert!(payload_end <= bytes.len(), "truncated chunk payload");
+
+        match fourcc {
+            b"LIST" => {
+                assert!(size >= 4, "LIST chunk missing list type");
+                let list_type = &bytes[payload_start..payload_start + 4];
+                match list_type {
+                    b"hdrl" => {
+                        saw_hdrl = true;
+                        let mut hpos = payload_start + 4;
+                        while hpos < payload_end {
+                            let hcc = &bytes[hpos..hpos + 4];
+                            let hsize =
+                                u32::from_le_bytes(bytes[hpos + 4..hpos + 8].try_into().unwrap())
+                                    as usize;
+                            let hdata = &bytes[hpos + 8..hpos + 8 + hsize];
+                            if hcc == b"avih" {
+                                assert_eq!(hsize, 56);
+                                let us_per_frame =
+                                    u32::from_le_bytes(hdata[0..4].try_into().unwrap());
+                                assert!(us_per_frame > 0);
+                                avih_frames = u32::from_le_bytes(hdata[16..20].try_into().unwrap());
+                                let streams = u32::from_le_bytes(hdata[24..28].try_into().unwrap());
+                                assert_eq!(streams, 1, "expected 1 video stream");
+                                width = u32::from_le_bytes(hdata[32..36].try_into().unwrap());
+                                height = u32::from_le_bytes(hdata[36..40].try_into().unwrap());
+                            } else if hcc == b"LIST" && &hdata[0..4] == b"strl" {
+                                let mut spos = 4usize;
+                                while spos < hdata.len() {
+                                    let scc = &hdata[spos..spos + 4];
+                                    let ssize = u32::from_le_bytes(
+                                        hdata[spos + 4..spos + 8].try_into().unwrap(),
+                                    ) as usize;
+                                    let sdata = &hdata[spos + 8..spos + 8 + ssize];
+                                    if scc == b"strh" {
+                                        assert_eq!(ssize, 56);
+                                        assert_eq!(&sdata[0..4], b"vids");
+                                        assert_eq!(&sdata[4..8], b"MPNG");
+                                        let scale =
+                                            u32::from_le_bytes(sdata[20..24].try_into().unwrap());
+                                        let rate =
+                                            u32::from_le_bytes(sdata[24..28].try_into().unwrap());
+                                        assert_eq!(scale, 1);
+                                        fps = rate;
+                                        strh_frames =
+                                            u32::from_le_bytes(sdata[32..36].try_into().unwrap());
+                                    } else if scc == b"strf" {
+                                        assert_eq!(ssize, 40);
+                                        assert_eq!(
+                                            u32::from_le_bytes(sdata[0..4].try_into().unwrap()),
+                                            40
+                                        );
+                                        assert_eq!(
+                                            i32::from_le_bytes(sdata[4..8].try_into().unwrap())
+                                                as u32,
+                                            width
+                                        );
+                                        assert_eq!(
+                                            i32::from_le_bytes(sdata[8..12].try_into().unwrap())
+                                                as u32,
+                                            height
+                                        );
+                                        assert_eq!(
+                                            u16::from_le_bytes(sdata[14..16].try_into().unwrap()),
+                                            32
+                                        );
+                                        assert_eq!(&sdata[16..20], b"MPNG");
+                                    }
+                                    spos += 8 + ssize + (ssize & 1);
+                                }
+                            }
+                            hpos += 8 + hsize + (hsize & 1);
+                        }
+                    }
+                    b"movi" => {
+                        saw_movi = true;
+                        let movi_start = payload_start;
+                        let mut mpos = payload_start + 4;
+                        while mpos < payload_end {
+                            let mcc = &bytes[mpos..mpos + 4];
+                            assert_eq!(mcc, b"00dc", "expected compressed video frame chunk 00dc");
+                            let msize =
+                                u32::from_le_bytes(bytes[mpos + 4..mpos + 8].try_into().unwrap())
+                                    as usize;
+                            let rel_offset = (mpos - movi_start) as u32;
+                            let frame_slice = &bytes[mpos + 8..mpos + 8 + msize];
+                            assert!(
+                                frame_slice.starts_with(PNG_SIGNATURE),
+                                "00dc frame must contain a valid PNG signature"
+                            );
+                            movi_frames.push((rel_offset, frame_slice));
+                            mpos += 8 + msize + (msize & 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            b"idx1" => {
+                saw_idx1 = true;
+                assert_eq!(size % 16, 0, "idx1 size must be a multiple of 16");
+                let mut ipos = payload_start;
+                while ipos < payload_end {
+                    assert_eq!(&bytes[ipos..ipos + 4], b"00dc");
+                    let flags = u32::from_le_bytes(bytes[ipos + 4..ipos + 8].try_into().unwrap());
+                    assert_eq!(flags, 0x10, "expected AVIIF_KEYFRAME flag");
+                    let offset = u32::from_le_bytes(bytes[ipos + 8..ipos + 12].try_into().unwrap());
+                    let length =
+                        u32::from_le_bytes(bytes[ipos + 12..ipos + 16].try_into().unwrap());
+                    idx_entries.push((offset, length));
+                    ipos += 16;
+                }
+            }
+            _ => {}
+        }
+
+        pos = payload_end + (size & 1);
+    }
+
+    assert!(saw_hdrl, "missing hdrl LIST");
+    assert!(saw_movi, "missing movi LIST");
+    assert!(saw_idx1, "missing idx1 chunk");
+    assert_eq!(avih_frames as usize, movi_frames.len());
+    assert_eq!(strh_frames as usize, movi_frames.len());
+    assert_eq!(idx_entries.len(), movi_frames.len());
+    for ((rel_offset, payload), (idx_offset, idx_len)) in movi_frames.iter().zip(idx_entries.iter())
+    {
+        assert_eq!(*rel_offset, *idx_offset, "idx1 offset mismatch");
+        assert_eq!(payload.len() as u32, *idx_len, "idx1 length mismatch");
+    }
+
+    (
+        width,
+        height,
+        fps,
+        movi_frames.into_iter().map(|(_, p)| p).collect(),
+    )
+}
+
+#[test]
+fn multi_frame_capture_and_static_deduplication_with_avi_png() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(320, 180);
+    engine.load_html(
+        "https://example.org/wizard",
+        r#"<html><body>
+            <main style="width: 300px; height: 160px;">
+                <h1>Step 1</h1>
+                <button style="width: 120px; height: 36px;">Next</button>
+            </main>
+        </body></html>"#,
+    );
+
+    let config = VideoRecordingConfig::default()
+        .with_fps(10)
+        .with_set_of_mark(false)
+        .with_deduplicate_unchanged_frames(true)
+        .with_format(VideoContainerFormat::AviPng);
+
+    assert!(!engine.is_recording_viewport());
+    engine
+        .start_viewport_recording(config)
+        .expect("start recording");
+    assert!(engine.is_recording_viewport());
+
+    // Frame 0 at t=0ms (captured)
+    let f0 = engine.capture_recording_frame(0).expect("capture t=0");
+    assert!(matches!(
+        f0,
+        CaptureOutcome::Captured { frame_index: 0, .. }
+    ));
+
+    // Static viewport at t=100ms and t=200ms -> deduplicated, extending frame 0 duration.
+    let f1 = engine.capture_recording_frame(100).expect("capture t=100");
+    assert_eq!(
+        f1,
+        CaptureOutcome::Deduplicated {
+            frame_index: 0,
+            extended_duration_ms: 200
+        }
+    );
+    let f2 = engine.capture_recording_frame(200).expect("capture t=200");
+    assert_eq!(
+        f2,
+        CaptureOutcome::Deduplicated {
+            frame_index: 0,
+            extended_duration_ms: 300
+        }
+    );
+
+    // Mutate DOM to Step 2 -> new visual state at t=300ms (captured)
+    engine.load_html(
+        "https://example.org/wizard",
+        r#"<html><body>
+            <main style="width: 300px; height: 160px;">
+                <h1>Step 2</h1>
+                <button style="width: 180px; height: 48px;">Confirm</button>
+                <a href="/done">Finish</a>
+            </main>
+        </body></html>"#,
+    );
+    let f3 = engine.capture_recording_frame(300).expect("capture t=300");
+    assert!(matches!(
+        f3,
+        CaptureOutcome::Captured { frame_index: 1, .. }
+    ));
+
+    let recording = engine.stop_viewport_recording().expect("stop recording");
+    assert!(!engine.is_recording_viewport());
+    assert_eq!(recording.source_url, "https://example.org/wizard");
+    assert_eq!(recording.width, 320);
+    assert_eq!(recording.height, 180);
+    assert_eq!(recording.fps, 10);
+    assert_eq!(recording.frame_count, 2);
+    assert_eq!(recording.deduplicated_frame_count, 2);
+    assert_eq!(recording.total_duration_ms, 400);
+    assert_eq!(recording.mime_type, "video/x-msvideo");
+    assert_eq!(recording.frames[0].timestamp_ms, 0);
+    assert_eq!(recording.frames[0].duration_ms, 300);
+    assert_eq!(recording.frames[1].timestamp_ms, 300);
+    assert_eq!(recording.frames[1].duration_ms, 100);
+    assert_ne!(
+        recording.frames[0].semantic_root_hash,
+        recording.frames[1].semantic_root_hash
+    );
+    assert_ne!(
+        recording.frames[0].pixel_hash,
+        recording.frames[1].pixel_hash
+    );
+
+    let (w, h, fps, avi_frames) = parse_and_verify_avi_png(&recording.container_bytes);
+    assert_eq!((w, h, fps), (320, 180, 10));
+    assert_eq!(avi_frames.len(), 2);
+    assert_eq!(avi_frames[0], recording.frames[0].payload.as_slice());
+    assert_eq!(avi_frames[1], recording.frames[1].payload.as_slice());
+}
+
+#[test]
+fn set_of_mark_recording_and_pfs1_container_format() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(240, 160);
+    engine.load_html(
+        "https://example.org/form",
+        r#"<html><body>
+            <button style="width: 100px; height: 32px;">Submit</button>
+            <input type="text" style="width: 140px; height: 28px;" />
+        </body></html>"#,
+    );
+
+    let mut som_recorder = ViewportRecorder::new();
+    som_recorder
+        .start(
+            VideoRecordingConfig::default()
+                .with_fps(15)
+                .with_set_of_mark(true)
+                .with_format(VideoContainerFormat::PngFrameSequence),
+        )
+        .expect("start som recorder");
+    som_recorder
+        .capture_frame(&mut engine, 0)
+        .expect("capture som frame");
+    let som_rec = som_recorder.stop().expect("stop som recorder");
+
+    let mut plain_recorder = ViewportRecorder::new();
+    plain_recorder
+        .start(
+            VideoRecordingConfig::default()
+                .with_fps(15)
+                .with_set_of_mark(false)
+                .with_format(VideoContainerFormat::PngFrameSequence),
+        )
+        .expect("start plain recorder");
+    plain_recorder
+        .capture_frame(&mut engine, 0)
+        .expect("capture plain frame");
+    let plain_rec = plain_recorder.stop().expect("stop plain recorder");
+
+    assert_eq!(som_rec.mime_type, "application/x-png-frame-sequence");
+    assert!(som_rec.frames[0].som_marker_count >= 2);
+    assert_eq!(plain_rec.frames[0].som_marker_count, 0);
+    assert_ne!(som_rec.frames[0].pixel_hash, plain_rec.frames[0].pixel_hash);
+
+    // Parse and verify PFS1 binary container header and frame record.
+    let bytes = &som_rec.container_bytes;
+    assert_eq!(&bytes[0..4], PFS_MAGIC);
+    assert_eq!(u16::from_le_bytes(bytes[4..6].try_into().unwrap()), 1);
+    assert_eq!(u16::from_le_bytes(bytes[6..8].try_into().unwrap()), 15);
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 240);
+    assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 160);
+    assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 0);
+
+    let payload_len = u32::from_le_bytes(bytes[68..72].try_into().unwrap()) as usize;
+    assert_eq!(bytes.len(), 72 + payload_len);
+    assert!(bytes[72..].starts_with(PNG_SIGNATURE));
+}
+
+#[test]
+fn hard_frame_duration_and_byte_limits_are_strictly_enforced() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(64, 64);
+    engine.load_html(
+        "https://example.org/limits",
+        r#"<html><body><button style="width: 40px; height: 20px;">A</button></body></html>"#,
+    );
+
+    // 1. max_frames enforcement when deduplication is disabled.
+    let mut frame_cap_rec = ViewportRecorder::new();
+    frame_cap_rec
+        .start(
+            VideoRecordingConfig::default()
+                .with_max_frames(2)
+                .with_deduplicate_unchanged_frames(false),
+        )
+        .expect("start");
+    frame_cap_rec
+        .capture_frame(&mut engine, 0)
+        .expect("frame 0");
+    frame_cap_rec
+        .capture_frame(&mut engine, 100)
+        .expect("frame 1");
+    assert_eq!(
+        frame_cap_rec.capture_frame(&mut engine, 200),
+        Err(RecordingError::FrameLimitExceeded { max_frames: 2 })
+    );
+    // Session remains valid and stoppable after limit rejection.
+    let rec = frame_cap_rec.stop().expect("stop after frame limit");
+    assert_eq!(rec.frame_count, 2);
+
+    // 2. max_duration_ms and non-monotonic timestamp enforcement.
+    let mut dur_rec = ViewportRecorder::new();
+    dur_rec
+        .start(VideoRecordingConfig::default().with_max_duration_ms(500))
+        .expect("start");
+    dur_rec.capture_frame(&mut engine, 100).expect("t=100");
+    assert_eq!(
+        dur_rec.capture_frame(&mut engine, 50),
+        Err(RecordingError::NonMonotonicTimestamp {
+            elapsed_ms: 50,
+            last_timestamp_ms: 100
+        })
+    );
+    assert_eq!(
+        dur_rec.capture_frame(&mut engine, 501),
+        Err(RecordingError::DurationLimitExceeded {
+            elapsed_ms: 501,
+            max_duration_ms: 500
+        })
+    );
+    let _ = dur_rec.stop().expect("stop after duration limit");
+
+    // 3. max_bytes hard budget enforcement.
+    let mut byte_rec = ViewportRecorder::new();
+    byte_rec
+        .start(VideoRecordingConfig::default().with_max_bytes(512))
+        .expect("start");
+    let err = byte_rec
+        .capture_frame(&mut engine, 0)
+        .expect_err("64x64 RGBA PNG exceeds 512-byte budget");
+    assert!(matches!(
+        err,
+        RecordingError::ByteBudgetExceeded { max_bytes: 512, .. }
+    ));
+    assert_eq!(byte_rec.captured_frame_count(), 0);
+    let _ = byte_rec.stop().expect("stop after byte budget rejection");
+
+    // 4. Mid-recording viewport resize triggers DimensionMismatch cleanly without panicking.
+    let mut dim_rec = ViewportRecorder::new();
+    dim_rec
+        .start(VideoRecordingConfig::default())
+        .expect("start");
+    dim_rec.capture_frame(&mut engine, 0).expect("64x64 frame");
+    engine.set_viewport(128, 64);
+    assert_eq!(
+        dim_rec.capture_frame(&mut engine, 100),
+        Err(RecordingError::DimensionMismatch {
+            expected_width: 64,
+            expected_height: 64,
+            actual_width: 128,
+            actual_height: 64
+        })
+    );
+    let _ = dim_rec.stop().expect("stop after dimension mismatch");
+}
+
+#[test]
+fn mock_web_engine_supports_default_record_viewport_frame_into() {
+    let mut mock = MockWebEngine::new();
+    mock.navigate("https://example.org/mock-video")
+        .expect("navigate");
+
+    let mut recorder = ViewportRecorder::new();
+    recorder
+        .start(VideoRecordingConfig::default().with_set_of_mark(true))
+        .expect("start");
+
+    let outcome = mock
+        .record_viewport_frame_into(&mut recorder, 0)
+        .expect("capture via default trait method");
+    assert!(matches!(
+        outcome,
+        CaptureOutcome::Captured { frame_index: 0, .. }
+    ));
+
+    let recording = recorder.stop().expect("stop");
+    assert_eq!(recording.frame_count, 1);
+    assert_eq!(recording.width, 1280);
+    assert_eq!(recording.height, 720);
+    assert_eq!(recording.frames[0].som_marker_count, 1);
+}

@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod dom;
 pub mod js;
 pub mod layout;
+pub mod recorder;
 pub mod render;
 pub mod semantic;
 pub mod wasm;
@@ -37,6 +38,13 @@ pub use dom::{
 pub use js::BoaJsRuntime;
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
 pub use layout::{LayoutBoundsMap, LayoutViewport, compute_layout, compute_layout_with_scale};
+pub use recorder::{
+    CaptureOutcome, DEFAULT_MAX_RECORDING_BYTES, DEFAULT_MAX_RECORDING_DURATION_MS,
+    DEFAULT_MAX_RECORDING_FRAMES, DEFAULT_RECORDING_FPS, HARD_MAX_RECORDING_BYTES,
+    HARD_MAX_RECORDING_FRAMES, MAX_RECORDING_FPS, MIN_RECORDING_FPS, PFS_MAGIC, RecordedFrame,
+    RecordingError, VideoContainerFormat, VideoRecordingConfig, ViewportRecorder,
+    ViewportRecording,
+};
 pub use render::{
     AutoFallbackRenderer, CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderMode, RenderedFrame,
     ScreenshotRenderer,

@@ -22,6 +22,9 @@ use crate::diagnostics::{
 use crate::dom::{DomDocument, MAX_DOM_DEPTH};
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
+use crate::recorder::{
+    CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecorder, ViewportRecording,
+};
 use crate::render::{
     AutoFallbackRenderer, CpuSoftwareRenderer, RenderMode, RenderedFrame, ScreenshotRenderer,
 };
@@ -924,6 +927,16 @@ pub trait WebEngineBackend: Send + Sync {
         let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
         CpuSoftwareRenderer::new().render_png(&graph, som.as_ref(), viewport)
     }
+
+    /// Captures the current viewport as a video frame into an active [`ViewportRecorder`] at
+    /// `elapsed_ms` milliseconds since recording start.
+    fn record_viewport_frame_into(
+        &mut self,
+        recorder: &mut ViewportRecorder,
+        elapsed_ms: u64,
+    ) -> Result<CaptureOutcome, RecordingError> {
+        recorder.capture_frame(self, elapsed_ms)
+    }
 }
 
 /// Concrete 100% Pure-Rust [`WebEngineBackend`] combining `html5ever` DOM/CSS parsing,
@@ -947,6 +960,7 @@ pub struct PureRustWebEngine {
     content_blocker: Box<dyn ContentBlocker>,
     adblock_enabled: bool,
     navigation_policy: EngineNavigationPolicy,
+    viewport_recorder: ViewportRecorder,
 }
 
 impl Default for PureRustWebEngine {
@@ -994,6 +1008,7 @@ impl PureRustWebEngine {
             content_blocker: Box::new(NoopContentBlocker),
             adblock_enabled: true,
             navigation_policy: EngineNavigationPolicy::default(),
+            viewport_recorder: ViewportRecorder::new(),
         }
     }
 
@@ -1162,6 +1177,47 @@ impl PureRustWebEngine {
     pub fn take_semantic_diff(&mut self) -> Option<SemanticDiff> {
         let prev = self.last_snapshot.replace(self.graph.clone())?;
         Some(prev.diff(&self.graph))
+    }
+
+    /// Starts an agent-requested GPU-free viewport video recording session on this engine.
+    pub fn start_viewport_recording(
+        &mut self,
+        config: VideoRecordingConfig,
+    ) -> Result<(), RecordingError> {
+        self.viewport_recorder.start(config)
+    }
+
+    /// Returns `true` if a viewport video recording session is currently active on this engine.
+    #[must_use]
+    pub const fn is_recording_viewport(&self) -> bool {
+        self.viewport_recorder.is_active()
+    }
+
+    /// Captures the current viewport state as a video frame at `elapsed_ms` milliseconds into the
+    /// engine's active recording session.
+    pub fn capture_recording_frame(
+        &mut self,
+        elapsed_ms: u64,
+    ) -> Result<CaptureOutcome, RecordingError> {
+        let include_som = self
+            .viewport_recorder
+            .active_config()
+            .ok_or(RecordingError::NotActive)?
+            .include_set_of_mark;
+        let semantic_root_hash = self.graph.merkle_root_hash();
+        let frame = self.render_viewport_png(include_som)?;
+        self.viewport_recorder.capture_rendered_frame(
+            &self.url,
+            semantic_root_hash,
+            frame,
+            elapsed_ms,
+        )
+    }
+
+    /// Stops the active viewport video recording session and returns the finalized
+    /// [`ViewportRecording`].
+    pub fn stop_viewport_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
+        self.viewport_recorder.stop()
     }
 }
 

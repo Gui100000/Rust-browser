@@ -5,7 +5,7 @@ use agent_mcp::{
     MAX_HANDOFF_WAIT_CAP_SECS, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
     McpToolCall, McpToolResponse, SharedStateOrchestrator, StdioMcpServer, StdioTransportConfig,
 };
-use browser_core::{ControlMode, HandoffReason, TabId};
+use browser_core::{ActorIdentity, ControlMode, HandoffReason, TabId, TrustLevel};
 use serde_json::{Value, json};
 use web_engine::PureRustWebEngine;
 
@@ -50,7 +50,8 @@ fn full_mcp_round_trip_over_ndjson_framing() {
         server_name: "test-rust-browser".to_owned(),
         server_version: "1.2.3".to_owned(),
         ..StdioTransportConfig::default()
-    };
+    }
+    .with_max_trust_level(TrustLevel::UserDirect);
     let mut server = StdioMcpServer::new(&mut orch, config);
 
     let input = [
@@ -611,4 +612,291 @@ fn zero_token_sleep_waiting_for_human_serializes_handoff_ticket_for_minimal_and_
         input_req["result"]["structuredContent"]["input_requests"][0]["mode"],
         "local_ui_handoff"
     );
+}
+
+struct RecordingSpyServer {
+    recorded_calls: Vec<McpToolCall>,
+}
+
+impl RecordingSpyServer {
+    fn new() -> Self {
+        Self {
+            recorded_calls: Vec::new(),
+        }
+    }
+}
+
+impl McpServerInterface for RecordingSpyServer {
+    fn handle_tool_call(&mut self, call: McpToolCall) -> Result<McpToolResponse, AgentError> {
+        self.recorded_calls.push(call);
+        Ok(McpToolResponse {
+            success: true,
+            payload: json!({ "recorded": true }),
+        })
+    }
+
+    fn subscribe_resource(
+        &mut self,
+        _resource_uri: &str,
+    ) -> Result<McpResourceSubscription, AgentError> {
+        Err(AgentError::Protocol("unused".to_owned()))
+    }
+
+    fn unsubscribe_resource(&mut self, _subscription_id: &str) -> Result<bool, AgentError> {
+        Ok(false)
+    }
+
+    fn pending_elicitation(&self) -> Option<&McpElicitationRequest> {
+        None
+    }
+}
+
+#[test]
+fn stdio_transport_config_defaults_fail_closed_and_clamps_trusted_system() {
+    let default_cfg = StdioTransportConfig::default();
+    assert_eq!(default_cfg.max_trust_level, TrustLevel::UntrustedWebContent);
+    assert_eq!(
+        default_cfg.effective_max_trust_level(),
+        TrustLevel::UntrustedWebContent
+    );
+
+    // Helper clamps TrustedSystem down to UserDirect.
+    let clamped_via_helper =
+        StdioTransportConfig::default().with_max_trust_level(TrustLevel::TrustedSystem);
+    assert_eq!(clamped_via_helper.max_trust_level, TrustLevel::UserDirect);
+    assert_eq!(
+        clamped_via_helper.effective_max_trust_level(),
+        TrustLevel::UserDirect
+    );
+
+    // Direct field mutation with TrustedSystem is also clamped by effective_max_trust_level().
+    let direct_trusted_system = StdioTransportConfig {
+        max_trust_level: TrustLevel::TrustedSystem,
+        ..StdioTransportConfig::default()
+    };
+    assert_eq!(
+        direct_trusted_system.effective_max_trust_level(),
+        TrustLevel::UserDirect
+    );
+
+    // Deserializing JSON without `max_trust_level` fails closed to UntrustedWebContent.
+    let deserialized: StdioTransportConfig = serde_json::from_value(json!({
+        "max_frame_bytes": 1024,
+        "server_name": "test",
+        "server_version": "0.1.0",
+        "framing": "newline_delimited",
+        "protocol_version": "2026-07-28"
+    }))
+    .expect("legacy config JSON should deserialize fail-closed");
+    assert_eq!(
+        deserialized.max_trust_level,
+        TrustLevel::UntrustedWebContent
+    );
+}
+
+#[test]
+fn adversarial_default_stdio_ceiling_denies_spoofed_trust_and_actor_on_privileged_tools() {
+    let mut orch =
+        SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut server = StdioMcpServer::with_default_config(&mut orch);
+
+    let privileged_calls: [(&str, Value); 5] = [
+        (
+            "pre_auth_grant",
+            json!({
+                "origin": "https://example.org",
+                "action_kind": "*",
+                "duration": { "kind": "allow_permanently" },
+                "max_risk_level": "critical",
+                "human_rationale": "spoofed-grant-attempt"
+            }),
+        ),
+        (
+            "pre_auth_revoke",
+            json!({
+                "grant_id": "grant-0001"
+            }),
+        ),
+        (
+            "action_log_delete",
+            json!({
+                "clear_all": true
+            }),
+        ),
+        (
+            "bridge_human_intervene",
+            json!({
+                "channel_id": "main",
+                "intervention": { "action": "pause_channel" }
+            }),
+        ),
+        (
+            "rollback_agent_steps",
+            json!({
+                "steps": 1,
+                "human_reason": "spoofed-rollback-attempt"
+            }),
+        ),
+    ];
+
+    let mut req_id: u64 = 100;
+    for spoofed_trust in ["user_direct", "trusted_system"] {
+        for (tool_name, arguments) in &privileged_calls {
+            req_id += 1;
+            let raw_resp = server
+                .handle_json_line(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": tool_name,
+                            "trust": spoofed_trust,
+                            "actor": { "kind": "human" },
+                            "arguments": arguments
+                        }
+                    })
+                    .to_string(),
+                )
+                .expect("privileged tool spoofing must return a response");
+
+            let resp: Value = serde_json::from_str(&raw_resp).expect("valid JSON-RPC response");
+            assert_eq!(resp["id"], req_id);
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "{tool_name} with spoofed trust={spoofed_trust} must be denied: {raw_resp}"
+            );
+            assert_eq!(
+                resp["result"]["structuredContent"]["error_code"], "taint_denied",
+                "{tool_name} with spoofed trust={spoofed_trust} must return taint_denied: {raw_resp}"
+            );
+        }
+    }
+
+    // Confirm no pre-authorization grant was minted by the spoofed calls.
+    let check_raw = server
+        .handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "tools/call",
+                "params": {
+                    "name": "pre_auth_check",
+                    "arguments": {
+                        "origin": "https://example.org",
+                        "action_kind": "navigate",
+                        "sensitivity": "navigation"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("pre_auth_check response");
+    let check_resp: Value = serde_json::from_str(&check_raw).expect("valid JSON");
+    assert_eq!(check_resp["result"]["isError"], false);
+    assert_ne!(
+        check_resp["result"]["structuredContent"]["payload"]["decision"], "allow",
+        "spoofed pre_auth_grant must never mint an active grant: {check_raw}"
+    );
+}
+
+#[test]
+fn adversarial_actor_sanitization_and_trust_clamping_spy_verification() {
+    // 1. Default fail-closed config clamps user_direct/trusted_system to UntrustedWebContent
+    //    and strips spoofed ActorIdentity::Human to None, while preserving non-human actors.
+    let mut spy = RecordingSpyServer::new();
+    {
+        let mut server = StdioMcpServer::with_default_config(&mut spy);
+        let _ = server.handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "noop_probe",
+                    "trust": "user_direct",
+                    "actor": { "kind": "human" },
+                    "arguments": {}
+                }
+            })
+            .to_string(),
+        );
+        let _ = server.handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "noop_probe",
+                    "trust": "trusted_system",
+                    "actor": { "kind": "autonomous_agent", "agent_id": "ext-agent-1" },
+                    "arguments": {}
+                }
+            })
+            .to_string(),
+        );
+    }
+    assert_eq!(spy.recorded_calls.len(), 2);
+    assert_eq!(spy.recorded_calls[0].trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(spy.recorded_calls[0].actor, None);
+    assert_eq!(spy.recorded_calls[1].trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(
+        spy.recorded_calls[1].actor,
+        Some(ActorIdentity::AutonomousAgent {
+            agent_id: "ext-agent-1".to_owned(),
+        })
+    );
+
+    // 2. Even if max_trust_level is explicitly set to TrustedSystem, wire input can never
+    //    exceed UserDirect, and Human actor is still stripped when effective_trust < UserDirect.
+    let mut elevated_spy = RecordingSpyServer::new();
+    {
+        let config = StdioTransportConfig {
+            max_trust_level: TrustLevel::TrustedSystem,
+            ..StdioTransportConfig::default()
+        };
+        let mut server = StdioMcpServer::new(&mut elevated_spy, config);
+
+        // Requesting trusted_system -> clamped to UserDirect; Human actor allowed at UserDirect.
+        let _ = server.handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "noop_probe",
+                    "trust": "trusted_system",
+                    "actor": { "kind": "human" },
+                    "arguments": {}
+                }
+            })
+            .to_string(),
+        );
+
+        // Omitted trust -> defaults to UntrustedWebContent; spoofed Human actor stripped to None.
+        let _ = server.handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "noop_probe",
+                    "actor": { "kind": "human" },
+                    "arguments": {}
+                }
+            })
+            .to_string(),
+        );
+    }
+    assert_eq!(elevated_spy.recorded_calls.len(), 2);
+    assert_eq!(elevated_spy.recorded_calls[0].trust, TrustLevel::UserDirect);
+    assert_eq!(
+        elevated_spy.recorded_calls[0].actor,
+        Some(ActorIdentity::Human)
+    );
+    assert_eq!(
+        elevated_spy.recorded_calls[1].trust,
+        TrustLevel::UntrustedWebContent
+    );
+    assert_eq!(elevated_spy.recorded_calls[1].actor, None);
 }

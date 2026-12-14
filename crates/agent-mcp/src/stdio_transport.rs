@@ -68,6 +68,22 @@ pub struct StdioTransportConfig {
     pub framing: JsonRpcFraming,
     /// MCP protocol version advertised in `initialize` `protocolVersion`.
     pub protocol_version: String,
+    /// Maximum [`TrustLevel`] accepted from wire `tools/call` requests (defaults fail-closed
+    /// to [`TrustLevel::UntrustedWebContent`]; [`TrustLevel::TrustedSystem`] is always clamped
+    /// down to [`TrustLevel::UserDirect`]).
+    #[serde(default = "default_max_trust_level")]
+    pub max_trust_level: TrustLevel,
+}
+
+const fn default_max_trust_level() -> TrustLevel {
+    TrustLevel::UntrustedWebContent
+}
+
+const fn clamp_wire_trust_ceiling(level: TrustLevel) -> TrustLevel {
+    match level {
+        TrustLevel::TrustedSystem => TrustLevel::UserDirect,
+        other => other,
+    }
 }
 
 impl Default for StdioTransportConfig {
@@ -78,6 +94,7 @@ impl Default for StdioTransportConfig {
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             framing: JsonRpcFraming::AutoDetect,
             protocol_version: DEFAULT_MCP_PROTOCOL_VERSION.to_owned(),
+            max_trust_level: TrustLevel::UntrustedWebContent,
         }
     }
 }
@@ -93,6 +110,24 @@ impl StdioTransportConfig {
         } else {
             self.max_frame_bytes
         }
+    }
+
+    /// Configures the maximum [`TrustLevel`] a wire caller may request via `tools/call`.
+    ///
+    /// Wire transports are never permitted to mint [`TrustLevel::TrustedSystem`]; passing
+    /// `TrustedSystem` is clamped down to [`TrustLevel::UserDirect`]. Omitted `trust` fields
+    /// always default fail-closed to [`TrustLevel::UntrustedWebContent`].
+    #[must_use]
+    pub const fn with_max_trust_level(mut self, max_trust_level: TrustLevel) -> Self {
+        self.max_trust_level = clamp_wire_trust_ceiling(max_trust_level);
+        self
+    }
+
+    /// Returns the bounded effective maximum wire [`TrustLevel`], clamping
+    /// [`TrustLevel::TrustedSystem`] down to [`TrustLevel::UserDirect`].
+    #[must_use]
+    pub const fn effective_max_trust_level(&self) -> TrustLevel {
+        clamp_wire_trust_ceiling(self.max_trust_level)
     }
 }
 
@@ -319,13 +354,14 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
     }
 
     fn handle_tools_call(&mut self, request_id: Value, params: Option<&Value>) -> String {
-        let tool_call = match parse_tools_call_params(params) {
-            Ok(call) => call,
-            Err(message) => {
-                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                return encode_jsonrpc_error(request_id, JSONRPC_INVALID_PARAMS, &message);
-            }
-        };
+        let tool_call =
+            match parse_tools_call_params(params, self.config.effective_max_trust_level()) {
+                Ok(call) => call,
+                Err(message) => {
+                    self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
+                    return encode_jsonrpc_error(request_id, JSONRPC_INVALID_PARAMS, &message);
+                }
+            };
 
         match self.server.call_tool_v2(tool_call) {
             Ok(outcome) => {
@@ -699,7 +735,10 @@ fn extract_client_capabilities(params: &Value) -> Option<ClientCapabilities> {
     }
 }
 
-fn parse_tools_call_params(params: Option<&Value>) -> Result<McpToolCall, String> {
+fn parse_tools_call_params(
+    params: Option<&Value>,
+    max_trust_level: TrustLevel,
+) -> Result<McpToolCall, String> {
     let Some(obj) = params.and_then(Value::as_object) else {
         return Err("Invalid params: `params` must be a JSON object".to_owned());
     };
@@ -719,11 +758,13 @@ fn parse_tools_call_params(params: Option<&Value>) -> Result<McpToolCall, String
         }
     };
 
-    let trust = match obj.get("trust") {
+    let effective_max_trust = clamp_wire_trust_ceiling(max_trust_level);
+    let requested_trust = match obj.get("trust") {
         None | Some(Value::Null) => TrustLevel::UntrustedWebContent,
         Some(val) => serde_json::from_value::<TrustLevel>(val.clone())
             .map_err(|_| "Invalid params: invalid `trust` value".to_owned())?,
     };
+    let effective_trust = requested_trust.min(effective_max_trust);
 
     let tab_id = match obj.get("tab_id") {
         None | Some(Value::Null) => None,
@@ -737,10 +778,15 @@ fn parse_tools_call_params(params: Option<&Value>) -> Result<McpToolCall, String
 
     let actor = match obj.get("actor") {
         None | Some(Value::Null) => None,
-        Some(val) => Some(
-            serde_json::from_value::<ActorIdentity>(val.clone())
-                .map_err(|_| "Invalid params: invalid `actor` descriptor".to_owned())?,
-        ),
+        Some(val) => {
+            let parsed = serde_json::from_value::<ActorIdentity>(val.clone())
+                .map_err(|_| "Invalid params: invalid `actor` descriptor".to_owned())?;
+            if matches!(parsed, ActorIdentity::Human) && effective_trust < TrustLevel::UserDirect {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
     };
 
     let correlation_id = match obj.get("correlation_id") {
@@ -756,7 +802,7 @@ fn parse_tools_call_params(params: Option<&Value>) -> Result<McpToolCall, String
     Ok(McpToolCall {
         tool_name: name.to_owned(),
         arguments,
-        trust,
+        trust: effective_trust,
         tab_id,
         actor,
         correlation_id,

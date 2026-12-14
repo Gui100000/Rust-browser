@@ -148,10 +148,12 @@ fn mcp_stdio_ndjson_full_lifecycle_and_clean_stdout() {
     assert!(lines[3].contains(r#""id":4"#));
     assert!(lines[3].contains(r#""isError":false"#));
 
-    // 5. tools/call navigate on real PureRustWebEngine
+    // 5. tools/call navigate on live browser-app --mcp-stdio fails closed at UntrustedWebContent
+    //    (clamping spoofed `trust: "user_direct"` and requesting human approval via input_required)
     assert!(lines[4].contains(r#""id":5"#));
     assert!(lines[4].contains(r#""isError":false"#));
-    assert!(lines[4].contains("rust-lang.org"));
+    assert!(lines[4].contains(r#""outcome":"input_required""#));
+    assert!(lines[4].contains(r#""mode":"local_ui_handoff""#));
 }
 
 #[test]

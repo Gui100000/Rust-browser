@@ -22,7 +22,7 @@ repository = "https://github.com/Gui100000/Rust-browser"
 # Lightweight, 100% Pure Rust foundational dependencies (Phase 1)
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
-toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "display"] }
 thiserror = { version = "2.0", default-features = false, features = ["std"] }
 
 # Phase 2 Pure-Rust web engine & document normalization dependencies

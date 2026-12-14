@@ -65,7 +65,7 @@ deny = [
     { crate = "deno_core", reason = "Pulls in C++ V8 runtime; use Pure-Rust boa_engine instead." },
     { crate = "v8", reason = "C++ V8 runtime violates 100% Pure-Rust requirement; use boa_engine." },
     { crate = "tesseract-sys", reason = "C++ Tesseract FFI violates Pure-Rust requirement; use ocrs." },
-    { crate = "cc", reason = "C/C++ build-script compiler toolchain violates 100% Pure-Rust requirement; use Pure-Rust crates with default-features = false." },
+    { crate = "cc", wrappers = ["android-activity"], reason = "C/C++ build-script compiler toolchain violates 100% Pure-Rust requirement; use Pure-Rust crates with default-features = false. android-activity is only an unreachable cross-target phantom edge in krates (winit is cfg-gated out of Android/iOS in browser-ui, while winit's cfg(target_os = \"android\") edge matches Android targets in [graph].targets)." },
     { crate = "cmake", reason = "CMake C/C++ build-system toolchain violates 100% Pure-Rust requirement; use Pure-Rust crates natively compilable with Cargo." },
     { crate = "bindgen", reason = "C/C++ header FFI binding generator violates 100% Pure-Rust requirement; avoid native C/C++ libraries." },
     { crate = "aws-lc-sys", reason = "C/assembly AWS-LC crypto FFI violates 100% Pure-Rust requirement; use Pure-Rust crypto backends with rustls." },

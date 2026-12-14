@@ -56,6 +56,7 @@
 //! assert!(!shell.layout().show_tab_sidebar);
 //! ```
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 /// Toolkit-agnostic WCAG 2.2 accessibility roles, focus state, live announcements, and tab/URL models.
@@ -73,6 +74,8 @@ pub mod settings;
 /// Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
 pub mod shell;
 
+#[cfg(feature = "accesskit")]
+pub use accessibility::AccessKitBridge;
 pub use accessibility::{
     AccessibilityBridge, AccessibilitySnapshot, AccessibleRole, ChromeFocusTarget, FocusState,
     FocusVisibleMode, LivePoliteness, NoopAccessibilityBridge, RecordingAccessibilityBridge,

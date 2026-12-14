@@ -36,6 +36,9 @@ yolowdoc = { version = "0.2", default-features = false }
 yolowpdf = { version = "0.3", default-features = false }
 ocrs = { version = "0.14", default-features = false, features = ["rten"] }
 
+# Optional Pure-Rust desktop accessibility tree (feature-gated in browser-ui)
+accesskit = { version = "0.25", default-features = false }
+
 # Internal workspace crates
 browser-core = { path = "crates/browser-core" }
 web-engine = { path = "crates/web-engine", default-features = false }

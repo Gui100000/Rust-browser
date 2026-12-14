@@ -8,7 +8,12 @@ repository.workspace = true
 publish = false
 description = "Responsive, touch-and-desktop-ready UI architecture boundaries for PC, Tablet, and Phone."
 
+[features]
+default = []
+accesskit = ["dep:accesskit"]
+
 [dependencies]
+accesskit = { workspace = true, optional = true }
 browser-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true

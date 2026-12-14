@@ -14,7 +14,8 @@ pub mod portable;
 pub const DESKTOP_PROFILES_ENABLED: bool = cfg!(feature = "desktop-profiles");
 
 pub use portable::{
-    JsonPortableMigrator, MigrationError, PortableBookmark, PortableHistoryEntry,
+    ENCRYPTED_BUNDLE_VERSION, EncryptedPortableBundle, ExportSelection, JsonPortableMigrator,
+    MAX_PORTABLE_BUNDLE_BYTES, MigrationError, PortableBookmark, PortableHistoryEntry,
     PortableMigrationBundle, PortableMigrator, PortableSettings,
 };
 

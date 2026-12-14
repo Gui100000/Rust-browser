@@ -1,10 +1,16 @@
-//! Pure-Rust web engine backend trait ([`WebEngineBackend`]), concrete implementation
-//! ([`PureRustWebEngine`]), deterministic test double ([`MockWebEngine`]), SSRF-hardened
-//! [`EngineNavigationPolicy`], and viewport-clipped [`SetOfMarkOverlay`] visual grounding.
+//! Pure-Rust web engine backend traits ([`WebEngineBackend`], [`AsyncWebEngineBackend`],
+//! [`WebEngineFactory`]), concrete implementations ([`PureRustWebEngine`],
+//! [`AsyncPureRustWebEngine`], [`SyncToAsyncEngine`]), deterministic test doubles
+//! ([`MockWebEngine`], [`AsyncMockWebEngine`]), SSRF-hardened [`EngineNavigationPolicy`], and
+//! viewport-clipped [`SetOfMarkOverlay`] visual grounding.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,7 +22,9 @@ use crate::diagnostics::{
 use crate::dom::{DomDocument, MAX_DOM_DEPTH};
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
-use crate::render::{CpuSoftwareRenderer, RenderedFrame, ScreenshotRenderer};
+use crate::render::{
+    AutoFallbackRenderer, CpuSoftwareRenderer, RenderMode, RenderedFrame, ScreenshotRenderer,
+};
 use crate::semantic::{
     AriaRole, BoundingBox, NodeId, NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode,
     extract_semantic_graph_from_dom,
@@ -1518,6 +1526,504 @@ impl WebEngineBackend for MockWebEngine {
     }
 }
 
+/// Boxed `Send` future alias keeping [`AsyncWebEngineBackend`] object-safe with zero external
+/// async runtime dependencies.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Acquires a [`Mutex`] guard, recovering cleanly from poisoned locks without panicking.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runtime-agnostic, object-safe asynchronous web engine backend trait.
+///
+/// All operations take `&self` and return a [`BoxFuture`] so each tab can own an isolated engine
+/// instance and be polled concurrently by any Pure-Rust executor without coupling `web-engine` to
+/// a specific async runtime.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::task::{Context, Poll, Waker};
+/// use web_engine::{
+///     AsyncMockWebEngineFactory, AsyncWebEngineBackend, WebEngineFactory,
+/// };
+///
+/// let factory = AsyncMockWebEngineFactory::new();
+/// let engine = factory.create_engine(1);
+/// let mut cx = Context::from_waker(Waker::noop());
+///
+/// let mut nav = engine.navigate("https://example.org/tab-1");
+/// match nav.as_mut().poll(&mut cx) {
+///     Poll::Ready(Ok(())) => {}
+///     other => panic!("expected immediate navigation success, got {other:?}"),
+/// }
+///
+/// let mut url_fut = engine.current_url();
+/// match url_fut.as_mut().poll(&mut cx) {
+///     Poll::Ready(url) => assert_eq!(url.as_deref(), Some("https://example.org/tab-1")),
+///     Poll::Pending => panic!("expected immediate current_url resolution"),
+/// }
+/// ```
+pub trait AsyncWebEngineBackend: Send + Sync {
+    /// Navigates this engine instance to `url`.
+    fn navigate(&self, url: &str) -> BoxFuture<'_, Result<(), EngineError>>;
+
+    /// Returns the currently loaded URL, or `None` when no URL is loaded.
+    fn current_url(&self) -> BoxFuture<'_, Option<String>>;
+
+    /// Extracts the current DOM/ARIA [`SemanticGraph`].
+    fn extract_semantic_graph(&self) -> BoxFuture<'_, SemanticGraph>;
+
+    /// Evaluates a JavaScript snippet and returns its stringified result.
+    fn evaluate_script(&self, script: &str) -> BoxFuture<'_, Result<String, EngineError>>;
+
+    /// Generates a viewport-clipped [`SetOfMarkOverlay`] for interactive elements.
+    fn capture_set_of_mark(&self) -> BoxFuture<'_, SetOfMarkOverlay>;
+
+    /// Returns structured compatibility diagnostics collected for the current page.
+    fn diagnostics(&self) -> BoxFuture<'_, Vec<CompatibilityDiagnostic>>;
+
+    /// Applies a batch of [`DomMutation`] entries to the engine and returns the number of
+    /// mutations processed.
+    ///
+    /// The default implementation is a no-op returning `Ok(0)` for backends that do not accept
+    /// externally injected DOM mutations.
+    fn sync_mutations(&self, _mutations: &[DomMutation]) -> BoxFuture<'_, Result<usize, EngineError>> {
+        Box::pin(async move { Ok(0) })
+    }
+
+    /// Renders the current viewport to a PNG [`RenderedFrame`] using [`AutoFallbackRenderer`] for
+    /// the requested [`RenderMode`], optionally overlaying Set-of-Mark visual grounding badges.
+    fn render_viewport_png(
+        &self,
+        mode: RenderMode,
+        include_som: bool,
+    ) -> BoxFuture<'_, Result<RenderedFrame, EngineError>> {
+        Box::pin(async move {
+            let graph = self.extract_semantic_graph().await;
+            let som = if include_som {
+                Some(self.capture_set_of_mark().await)
+            } else {
+                None
+            };
+            let viewport = som.as_ref().map_or_else(LayoutViewport::default, |overlay| {
+                LayoutViewport::from_dimensions(overlay.viewport_width, overlay.viewport_height)
+            });
+            AutoFallbackRenderer::new(mode).render_png(&graph, som.as_ref(), viewport)
+        })
+    }
+}
+
+/// Factory trait constructing an isolated [`AsyncWebEngineBackend`] instance per tab.
+///
+/// Accepts a numeric `tab_key: u64` so `web-engine` remains a leaf crate with zero dependency on
+/// `browser-core`.
+pub trait WebEngineFactory: Send + Sync {
+    /// Concrete [`AsyncWebEngineBackend`] created for each tab.
+    type Engine: AsyncWebEngineBackend;
+
+    /// Creates a fresh, isolated engine instance for the tab identified by `tab_key`.
+    fn create_engine(&self, tab_key: u64) -> Self::Engine;
+}
+
+/// Isolated, per-tab asynchronous mock engine backed by a per-instance `std::sync::Mutex<MockWebEngine>`.
+///
+/// The internal lock is acquired only briefly during synchronous state access, is never held
+/// across an `.await` point, and recovers cleanly from poisoned locks without panicking.
+#[derive(Debug)]
+pub struct AsyncMockWebEngine {
+    inner: Mutex<MockWebEngine>,
+    viewport: LayoutViewport,
+}
+
+impl Default for AsyncMockWebEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncMockWebEngine {
+    /// Creates a new [`AsyncMockWebEngine`] positioned at `about:blank` with a 1280x720 viewport.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::from_engine(MockWebEngine::new())
+    }
+
+    /// Wraps an existing [`MockWebEngine`] in an isolated [`AsyncMockWebEngine`].
+    #[must_use]
+    pub fn from_engine(engine: MockWebEngine) -> Self {
+        Self {
+            inner: Mutex::new(engine),
+            viewport: LayoutViewport::default(),
+        }
+    }
+
+    /// Configures the logical viewport dimensions used by [`AsyncWebEngineBackend::capture_set_of_mark`].
+    #[must_use]
+    pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
+        self.viewport = LayoutViewport::from_dimensions(width, height);
+        self
+    }
+
+    /// Configures the engine-level [`EngineNavigationPolicy`].
+    #[must_use]
+    pub fn with_navigation_policy(self, policy: EngineNavigationPolicy) -> Self {
+        let engine = self
+            .inner
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .with_navigation_policy(policy);
+        Self {
+            inner: Mutex::new(engine),
+            viewport: self.viewport,
+        }
+    }
+
+    /// Configures whether adblock request filtering is enabled.
+    #[must_use]
+    pub fn with_adblock(self, enabled: bool) -> Self {
+        let engine = self
+            .inner
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .with_adblock(enabled);
+        Self {
+            inner: Mutex::new(engine),
+            viewport: self.viewport,
+        }
+    }
+
+    /// Configures substring URL block rules evaluated when adblock is enabled.
+    #[must_use]
+    pub fn with_adblock_rules(self, rules: Vec<String>) -> Self {
+        let engine = self
+            .inner
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .with_adblock_rules(rules);
+        Self {
+            inner: Mutex::new(engine),
+            viewport: self.viewport,
+        }
+    }
+
+    /// Executes a short synchronous closure against the underlying [`MockWebEngine`].
+    pub fn with_inner<R>(&self, f: impl FnOnce(&mut MockWebEngine) -> R) -> R {
+        let mut guard = lock_unpoisoned(&self.inner);
+        f(&mut guard)
+    }
+}
+
+impl AsyncWebEngineBackend for AsyncMockWebEngine {
+    fn navigate(&self, url: &str) -> BoxFuture<'_, Result<(), EngineError>> {
+        let url = url.to_owned();
+        Box::pin(async move {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.navigate(&url)
+        })
+    }
+
+    fn current_url(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            let url = guard.current_url();
+            (!url.is_empty()).then(|| url.to_owned())
+        })
+    }
+
+    fn extract_semantic_graph(&self) -> BoxFuture<'_, SemanticGraph> {
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.extract_semantic_graph()
+        })
+    }
+
+    fn evaluate_script(&self, script: &str) -> BoxFuture<'_, Result<String, EngineError>> {
+        let script = script.to_owned();
+        Box::pin(async move {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.evaluate_script(&script)
+        })
+    }
+
+    fn capture_set_of_mark(&self) -> BoxFuture<'_, SetOfMarkOverlay> {
+        let viewport = self.viewport;
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.capture_set_of_mark(viewport.width, viewport.height)
+        })
+    }
+
+    fn diagnostics(&self) -> BoxFuture<'_, Vec<CompatibilityDiagnostic>> {
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.diagnostics()
+        })
+    }
+
+    fn sync_mutations(&self, mutations: &[DomMutation]) -> BoxFuture<'_, Result<usize, EngineError>> {
+        let mutations = mutations.to_vec();
+        Box::pin(async move {
+            if mutations.is_empty() {
+                return Ok(0);
+            }
+            let mut guard = lock_unpoisoned(&self.inner);
+            for mutation in mutations {
+                guard.record_mutation(mutation);
+            }
+            Ok(guard.flush_mutations())
+        })
+    }
+}
+
+/// [`WebEngineFactory`] that produces isolated [`AsyncMockWebEngine`] instances for each tab.
+#[derive(Debug, Clone)]
+pub struct AsyncMockWebEngineFactory {
+    navigation_policy: EngineNavigationPolicy,
+    adblock_enabled: bool,
+    adblock_rules: Vec<String>,
+    viewport: LayoutViewport,
+}
+
+impl Default for AsyncMockWebEngineFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncMockWebEngineFactory {
+    /// Creates an [`AsyncMockWebEngineFactory`] with default policy, adblock enabled, and a
+    /// 1280x720 viewport.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            navigation_policy: EngineNavigationPolicy::default(),
+            adblock_enabled: true,
+            adblock_rules: Vec::new(),
+            viewport: LayoutViewport::default(),
+        }
+    }
+
+    /// Configures the [`EngineNavigationPolicy`] applied to every created tab engine.
+    #[must_use]
+    pub fn with_navigation_policy(mut self, policy: EngineNavigationPolicy) -> Self {
+        self.navigation_policy = policy;
+        self
+    }
+
+    /// Configures whether adblock request filtering is enabled on created tab engines.
+    #[must_use]
+    pub fn with_adblock(mut self, enabled: bool) -> Self {
+        self.adblock_enabled = enabled;
+        self
+    }
+
+    /// Configures substring URL block rules applied to every created tab engine.
+    #[must_use]
+    pub fn with_adblock_rules(mut self, rules: Vec<String>) -> Self {
+        self.adblock_rules = rules;
+        self
+    }
+
+    /// Configures the logical viewport dimensions applied to every created tab engine.
+    #[must_use]
+    pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
+        self.viewport = LayoutViewport::from_dimensions(width, height);
+        self
+    }
+}
+
+impl WebEngineFactory for AsyncMockWebEngineFactory {
+    type Engine = AsyncMockWebEngine;
+
+    fn create_engine(&self, _tab_key: u64) -> Self::Engine {
+        AsyncMockWebEngine::new()
+            .with_navigation_policy(self.navigation_policy.clone())
+            .with_adblock(self.adblock_enabled)
+            .with_adblock_rules(self.adblock_rules.clone())
+            .with_viewport(self.viewport.width, self.viewport.height)
+    }
+}
+
+/// Generic adapter wrapping any synchronous [`WebEngineBackend`] in a per-instance
+/// `std::sync::Mutex<E>` so it implements [`AsyncWebEngineBackend`] with zero shared global lock.
+///
+/// The internal lock is acquired only for brief synchronous operations, is never held across an
+/// `.await` boundary, and recovers cleanly from poisoned locks without panicking.
+pub struct SyncToAsyncEngine<E: WebEngineBackend> {
+    inner: Mutex<E>,
+    viewport: LayoutViewport,
+}
+
+impl<E: WebEngineBackend> fmt::Debug for SyncToAsyncEngine<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncToAsyncEngine")
+            .field("backend", &std::any::type_name::<E>())
+            .field("viewport", &self.viewport)
+            .finish()
+    }
+}
+
+impl<E: WebEngineBackend + Default> Default for SyncToAsyncEngine<E> {
+    fn default() -> Self {
+        Self::new(E::default())
+    }
+}
+
+impl<E: WebEngineBackend> SyncToAsyncEngine<E> {
+    /// Wraps a synchronous [`WebEngineBackend`] instance in a [`SyncToAsyncEngine`].
+    #[must_use]
+    pub fn new(engine: E) -> Self {
+        Self {
+            inner: Mutex::new(engine),
+            viewport: LayoutViewport::default(),
+        }
+    }
+
+    /// Configures the logical viewport dimensions used by [`AsyncWebEngineBackend::capture_set_of_mark`].
+    #[must_use]
+    pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
+        self.viewport = LayoutViewport::from_dimensions(width, height);
+        self
+    }
+
+    /// Executes a short synchronous closure against the wrapped [`WebEngineBackend`].
+    pub fn with_inner<R>(&self, f: impl FnOnce(&mut E) -> R) -> R {
+        let mut guard = lock_unpoisoned(&self.inner);
+        f(&mut guard)
+    }
+}
+
+impl<E: WebEngineBackend> AsyncWebEngineBackend for SyncToAsyncEngine<E> {
+    fn navigate(&self, url: &str) -> BoxFuture<'_, Result<(), EngineError>> {
+        let url = url.to_owned();
+        Box::pin(async move {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.navigate(&url)
+        })
+    }
+
+    fn current_url(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            let url = guard.current_url();
+            (!url.is_empty()).then(|| url.to_owned())
+        })
+    }
+
+    fn extract_semantic_graph(&self) -> BoxFuture<'_, SemanticGraph> {
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.extract_semantic_graph()
+        })
+    }
+
+    fn evaluate_script(&self, script: &str) -> BoxFuture<'_, Result<String, EngineError>> {
+        let script = script.to_owned();
+        Box::pin(async move {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.evaluate_script(&script)
+        })
+    }
+
+    fn capture_set_of_mark(&self) -> BoxFuture<'_, SetOfMarkOverlay> {
+        let viewport = self.viewport;
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.capture_set_of_mark(viewport.width, viewport.height)
+        })
+    }
+
+    fn diagnostics(&self) -> BoxFuture<'_, Vec<CompatibilityDiagnostic>> {
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.diagnostics()
+        })
+    }
+
+    fn sync_mutations(&self, mutations: &[DomMutation]) -> BoxFuture<'_, Result<usize, EngineError>> {
+        let mutations = mutations.to_vec();
+        Box::pin(async move {
+            let count = mutations.len();
+            if count == 0 {
+                return Ok(0);
+            }
+            let mut guard = lock_unpoisoned(&self.inner);
+            let _ = guard.apply_mutations(mutations);
+            Ok(count)
+        })
+    }
+}
+
+/// Asynchronous per-tab Pure-Rust web engine wrapping [`PureRustWebEngine`] via
+/// [`SyncToAsyncEngine`].
+///
+/// Each instance owns an independent DOM tree, layout cache, mutation journal, and (when the `js`
+/// feature is enabled) its own persistent `BoaJsRuntime` worker thread with zero shared global
+/// lock.
+pub type AsyncPureRustWebEngine = SyncToAsyncEngine<PureRustWebEngine>;
+
+/// [`WebEngineFactory`] that produces isolated [`AsyncPureRustWebEngine`] instances for each tab.
+#[derive(Debug, Clone)]
+pub struct AsyncPureRustWebEngineFactory {
+    navigation_policy: EngineNavigationPolicy,
+    adblock_enabled: bool,
+    viewport: LayoutViewport,
+}
+
+impl Default for AsyncPureRustWebEngineFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncPureRustWebEngineFactory {
+    /// Creates an [`AsyncPureRustWebEngineFactory`] with default policy, adblock enabled, and a
+    /// 1280x720 viewport.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            navigation_policy: EngineNavigationPolicy::default(),
+            adblock_enabled: true,
+            viewport: LayoutViewport::default(),
+        }
+    }
+
+    /// Configures the [`EngineNavigationPolicy`] applied to every created tab engine.
+    #[must_use]
+    pub fn with_navigation_policy(mut self, policy: EngineNavigationPolicy) -> Self {
+        self.navigation_policy = policy;
+        self
+    }
+
+    /// Configures whether adblock request filtering is enabled on created tab engines.
+    #[must_use]
+    pub fn with_adblock(mut self, enabled: bool) -> Self {
+        self.adblock_enabled = enabled;
+        self
+    }
+
+    /// Configures the logical viewport dimensions applied to every created tab engine.
+    #[must_use]
+    pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
+        self.viewport = LayoutViewport::from_dimensions(width, height);
+        self
+    }
+}
+
+impl WebEngineFactory for AsyncPureRustWebEngineFactory {
+    type Engine = AsyncPureRustWebEngine;
+
+    fn create_engine(&self, _tab_key: u64) -> Self::Engine {
+        let mut engine = PureRustWebEngine::new()
+            .with_navigation_policy(self.navigation_policy.clone())
+            .with_adblock(self.adblock_enabled);
+        engine.set_viewport(self.viewport.width, self.viewport.height);
+        SyncToAsyncEngine::new(engine).with_viewport(self.viewport.width, self.viewport.height)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2415,5 +2921,180 @@ mod tests {
         // Non-finite and out-of-range inputs are sanitized cleanly.
         engine.set_viewport_metrics(0, 0, f32::NAN, f32::INFINITY);
         assert_eq!(engine.viewport_metrics(), LayoutViewport::new(1, 1, 1.0, 1.0));
+    }
+
+    fn poll_immediate<T>(mut fut: BoxFuture<'_, T>) -> T {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("expected immediate BoxFuture resolution"),
+        }
+    }
+
+    #[test]
+    fn async_engine_traits_and_adapters_are_send_sync_and_object_safe() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<AsyncMockWebEngine>();
+        assert_send_sync::<AsyncMockWebEngineFactory>();
+        assert_send_sync::<SyncToAsyncEngine<PureRustWebEngine>>();
+        assert_send_sync::<AsyncPureRustWebEngine>();
+        assert_send_sync::<AsyncPureRustWebEngineFactory>();
+        assert_send_sync::<Box<dyn AsyncWebEngineBackend>>();
+        assert_send_sync::<std::sync::Arc<dyn AsyncWebEngineBackend>>();
+
+        let boxed: Box<dyn AsyncWebEngineBackend> = Box::new(AsyncMockWebEngine::new());
+        assert_eq!(
+            poll_immediate(boxed.current_url()).as_deref(),
+            Some("about:blank")
+        );
+    }
+
+    #[test]
+    fn async_mock_and_sync_to_async_recover_cleanly_from_poisoned_locks() {
+        let mock = std::sync::Arc::new(AsyncMockWebEngine::new());
+        let mock_clone = std::sync::Arc::clone(&mock);
+        let _ = std::thread::spawn(move || {
+            mock_clone.with_inner(|_| panic!("intentional poison for test"));
+        })
+        .join();
+        assert!(mock.inner.is_poisoned());
+
+        poll_immediate(mock.navigate("https://example.org/recovered"))
+            .expect("poisoned AsyncMockWebEngine should recover cleanly");
+        assert_eq!(
+            poll_immediate(mock.current_url()).as_deref(),
+            Some("https://example.org/recovered")
+        );
+        assert_eq!(poll_immediate(mock.extract_semantic_graph()).nodes.len(), 2);
+        assert_eq!(
+            poll_immediate(mock.evaluate_script("1 + 1")).expect("script eval"),
+            "mock_eval(1 + 1)"
+        );
+        assert_eq!(poll_immediate(mock.capture_set_of_mark()).items.len(), 1);
+        assert!(poll_immediate(mock.diagnostics()).is_empty());
+
+        let pure = std::sync::Arc::new(AsyncPureRustWebEngine::default());
+        let pure_clone = std::sync::Arc::clone(&pure);
+        let _ = std::thread::spawn(move || {
+            pure_clone.with_inner(|_| panic!("intentional poison for pure engine"));
+        })
+        .join();
+        assert!(pure.inner.is_poisoned());
+
+        poll_immediate(pure.navigate("https://example.org/pure-recovered"))
+            .expect("poisoned AsyncPureRustWebEngine should recover cleanly");
+        assert_eq!(
+            poll_immediate(pure.current_url()).as_deref(),
+            Some("https://example.org/pure-recovered")
+        );
+    }
+
+    #[test]
+    fn async_mock_engine_supports_sync_mutations_and_render_viewport_png() {
+        let engine = AsyncMockWebEngine::new();
+        poll_immediate(engine.navigate("https://example.org/async-mock"))
+            .expect("navigate should succeed");
+
+        let applied = poll_immediate(engine.sync_mutations(&[DomMutation::SetText {
+            node_id: NodeId(2),
+            text: "Updated Async".to_owned(),
+        }]))
+        .expect("sync_mutations should succeed");
+        assert_eq!(applied, 1);
+
+        let graph = poll_immediate(engine.extract_semantic_graph());
+        assert_eq!(graph.nodes[&NodeId(2)].text, "Updated Async");
+
+        let frame = poll_immediate(engine.render_viewport_png(RenderMode::Auto, true))
+            .expect("render_viewport_png should succeed");
+        assert_eq!(frame.width, 1280);
+        assert_eq!(frame.height, 720);
+        assert_eq!(frame.mode_used, RenderMode::CpuSoftware);
+        assert!(frame.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(frame.som_marker_count, 1);
+    }
+
+    #[test]
+    fn concurrent_16_tab_isolation_across_async_mock_and_pure_rust_factories() {
+        const TAB_COUNT: usize = 16;
+
+        let mock_factory = AsyncMockWebEngineFactory::new();
+        let mock_engines: Vec<AsyncMockWebEngine> = (0..TAB_COUNT)
+            .map(|idx| mock_factory.create_engine(idx as u64 + 1))
+            .collect();
+
+        std::thread::scope(|scope| {
+            for (idx, engine) in mock_engines.iter().enumerate() {
+                scope.spawn(move || {
+                    let url = format!("https://mock.example.org/tab-{idx}");
+                    poll_immediate(engine.navigate(&url)).expect("mock navigate");
+                    assert_eq!(
+                        poll_immediate(engine.current_url()).as_deref(),
+                        Some(url.as_str())
+                    );
+                    let graph = poll_immediate(engine.extract_semantic_graph());
+                    assert_eq!(graph.url, url);
+                    let res = poll_immediate(engine.evaluate_script(&format!("tab_{idx}")))
+                        .expect("mock eval");
+                    assert_eq!(res, format!("mock_eval(tab_{idx})"));
+                });
+            }
+        });
+
+        let pure_factory = AsyncPureRustWebEngineFactory::new();
+        let pure_engines: Vec<AsyncPureRustWebEngine> = (0..TAB_COUNT)
+            .map(|idx| pure_factory.create_engine(idx as u64 + 100))
+            .collect();
+
+        std::thread::scope(|scope| {
+            for (idx, engine) in pure_engines.iter().enumerate() {
+                scope.spawn(move || {
+                    let url = format!("https://pure.example.org/tab-{idx}");
+                    poll_immediate(engine.navigate(&url)).expect("pure navigate");
+                    assert_eq!(
+                        poll_immediate(engine.current_url()).as_deref(),
+                        Some(url.as_str())
+                    );
+                    let graph = poll_immediate(engine.extract_semantic_graph());
+                    assert_eq!(graph.url, url);
+
+                    #[cfg(feature = "js")]
+                    {
+                        let setup = format!("globalThis.tabKey = {idx}; globalThis.tabKey");
+                        assert_eq!(
+                            poll_immediate(engine.evaluate_script(&setup)).expect("js set"),
+                            idx.to_string()
+                        );
+                        assert_eq!(
+                            poll_immediate(engine.evaluate_script("globalThis.tabKey"))
+                                .expect("js read"),
+                            idx.to_string()
+                        );
+                    }
+                    #[cfg(not(feature = "js"))]
+                    {
+                        assert!(matches!(
+                            poll_immediate(engine.evaluate_script("1 + 1")),
+                            Err(EngineError::ScriptError(_))
+                        ));
+                    }
+                });
+            }
+        });
+
+        // Verify post-concurrency isolation: every tab still retains its own URL and state.
+        for (idx, engine) in pure_engines.iter().enumerate() {
+            let expected = format!("https://pure.example.org/tab-{idx}");
+            assert_eq!(
+                poll_immediate(engine.current_url()).as_deref(),
+                Some(expected.as_str())
+            );
+            #[cfg(feature = "js")]
+            assert_eq!(
+                poll_immediate(engine.evaluate_script("globalThis.tabKey")).expect("js verify"),
+                idx.to_string()
+            );
+        }
     }
 }

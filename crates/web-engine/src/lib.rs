@@ -1,4 +1,6 @@
-//! Pure-Rust web engine abstraction (`WebEngineBackend`), `html5ever` DOM + CSS computed-style
+#![forbid(unsafe_code)]
+//! Pure-Rust web engine abstraction (`WebEngineBackend`), runtime-agnostic async engine boundary
+//! (`AsyncWebEngineBackend`, `BoxFuture`, `WebEngineFactory`), `html5ever` DOM + CSS computed-style
 //! cascade, `taffy` layout engine, `boa_engine` JavaScript runtime, optional `adblock` filtering,
 //! DOM/ARIA semantic graph, recursive Merkle diffing, Set-of-Mark overlays, and structured
 //! compatibility diagnostics.
@@ -16,9 +18,11 @@ pub mod semantic;
 pub use adblock::AdblockContentBlocker;
 pub use adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
 pub use backend::{
-    DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal, MockWebEngine,
-    MutationJournal, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay, WasmExecutionResult,
-    WebEngineBackend,
+    AsyncMockWebEngine, AsyncMockWebEngineFactory, AsyncPureRustWebEngine,
+    AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BoxFuture, DomMutation, EngineError,
+    EngineNavigationPolicy, InMemoryMutationJournal, MockWebEngine, MutationJournal,
+    PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay, SyncToAsyncEngine, WasmExecutionResult,
+    WebEngineBackend, WebEngineFactory,
 };
 pub use diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,

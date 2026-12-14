@@ -1,7 +1,21 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use muskitty_css_parser::{
+    BlockKind, ComponentValue, Declaration, Rule, Token, parse_a_blocks_contents, parse_stylesheet,
+    tokenize,
+};
 
 use super::media::{MediaQueryContext, parse_stylesheet_rules_with_media};
 use super::{ComputedStyle, CssDisplay, CssRule, CssWhiteSpace, ElementData};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Combinator {
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct ParsedCompoundSelector {
@@ -97,7 +111,7 @@ impl ParsedCompoundSelector {
                     }
                     if let Some((attr_name, expected)) = expr.split_once('=') {
                         let attr_name = attr_name.trim().to_ascii_lowercase();
-                        let expected = unquote_attr_value(expected.trim()).to_owned();
+                        let expected = unquote_attr_value(expected.trim());
                         attrs.push((attr_name, Some(expected)));
                     } else {
                         attrs.push((expr.trim().to_ascii_lowercase(), None));
@@ -156,7 +170,9 @@ pub(super) struct ParsedSelector {
     pub(super) rule_idx: usize,
     pub(super) specificity: u32,
     pub(super) rightmost: ParsedCompoundSelector,
-    pub(super) ancestors: Vec<ParsedCompoundSelector>,
+    /// Ordered left-to-right `(combinator, compound)` chain where `combinator` connects
+    /// `compound` to the compound selector immediately to its right.
+    pub(super) combinators: Vec<(Combinator, ParsedCompoundSelector)>,
 }
 
 #[derive(Debug, Default)]
@@ -176,17 +192,19 @@ impl SelectorIndex {
                 if sel.is_empty() {
                     continue;
                 }
-                let parts = split_combinator_parts(sel);
+                let Some(parts) = split_combinator_parts(sel) else {
+                    continue;
+                };
                 if parts.is_empty() {
                     continue;
                 }
-                let mut parsed_parts = Vec::with_capacity(parts.len());
+                let mut parsed_compounds = Vec::with_capacity(parts.len());
                 let mut total_spec = 0u32;
                 let mut valid = true;
-                for part in parts {
+                for (comb, part) in parts {
                     if let Some(parsed) = ParsedCompoundSelector::parse(part) {
                         total_spec += parsed.specificity;
-                        parsed_parts.push(parsed);
+                        parsed_compounds.push((comb, parsed));
                     } else {
                         valid = false;
                         break;
@@ -195,14 +213,24 @@ impl SelectorIndex {
                 if !valid {
                     continue;
                 }
-                let Some(rightmost) = parsed_parts.pop() else {
+                let Some((last_comb, rightmost)) = parsed_compounds.pop() else {
                     continue;
                 };
+                let mut combinators = Vec::with_capacity(parsed_compounds.len());
+                let mut iter = parsed_compounds.into_iter().peekable();
+                while let Some((_, compound)) = iter.next() {
+                    let next_comb = match iter.peek() {
+                        Some((Some(c), _)) => *c,
+                        Some((None, _)) => Combinator::Descendant,
+                        None => last_comb.unwrap_or(Combinator::Descendant),
+                    };
+                    combinators.push((next_comb, compound));
+                }
                 let parsed_selector = ParsedSelector {
                     rule_idx,
                     specificity: total_spec,
                     rightmost,
-                    ancestors: parsed_parts,
+                    combinators,
                 };
                 index.insert(parsed_selector);
             }
@@ -255,10 +283,15 @@ fn split_selector_list(selector_list: &str) -> Vec<&str> {
     out
 }
 
-fn split_combinator_parts(selector: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+/// Splits a complex selector into `(leading_combinator, compound_selector)` pairs, supporting
+/// descendant whitespace, child (`>`), adjacent sibling (`+`), and general sibling (`~`)
+/// combinators while respecting quoted strings and `[...]` attribute brackets.
+fn split_combinator_parts(selector: &str) -> Option<Vec<(Option<Combinator>, &str)>> {
+    let mut out: Vec<(Option<Combinator>, &str)> = Vec::new();
     let bytes = selector.as_bytes();
     let mut start: Option<usize> = None;
+    let mut pending_comb: Option<Combinator> = None;
+    let mut explicit_comb = false;
     let mut bracket_depth = 0usize;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
@@ -290,12 +323,26 @@ fn split_combinator_parts(selector: &str) -> Vec<&str> {
             if start.is_none() {
                 start = Some(i);
             }
+        } else if bracket_depth == 0 && matches!(b, b'>' | b'+' | b'~') {
+            if let Some(s) = start.take() {
+                out.push((pending_comb.take(), &selector[s..i]));
+                explicit_comb = false;
+            }
+            if out.is_empty() || explicit_comb {
+                // Leading or consecutive explicit combinators are invalid.
+                return None;
+            }
+            pending_comb = Some(match b {
+                b'>' => Combinator::Child,
+                b'+' => Combinator::AdjacentSibling,
+                _ => Combinator::GeneralSibling,
+            });
+            explicit_comb = true;
         } else if bracket_depth == 0 && b.is_ascii_whitespace() {
             if let Some(s) = start.take() {
-                let part = &selector[s..i];
-                if part != ">" {
-                    out.push(part);
-                }
+                out.push((pending_comb.take(), &selector[s..i]));
+                explicit_comb = false;
+                pending_comb = Some(Combinator::Descendant);
             }
         } else if start.is_none() {
             start = Some(i);
@@ -303,12 +350,16 @@ fn split_combinator_parts(selector: &str) -> Vec<&str> {
     }
 
     if let Some(s) = start {
-        let part = &selector[s..];
-        if part != ">" {
-            out.push(part);
-        }
+        out.push((pending_comb.take(), &selector[s..]));
+        explicit_comb = false;
     }
-    out
+
+    if explicit_comb {
+        // Trailing combinator with no right-hand compound selector.
+        return None;
+    }
+
+    Some(out)
 }
 
 pub(super) fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
@@ -345,8 +396,23 @@ pub(super) fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
     }
 }
 
+/// Splits a declaration value into `(clean_value, is_important)` by stripping a trailing
+/// `!important` annotation (case-insensitive, allowing whitespace between `!` and `important`).
+pub(super) fn split_important_value(value: &str) -> (&str, bool) {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(prefix) = lower.strip_suffix("important") {
+        let before_important = prefix.trim_end();
+        if let Some(before_bang) = before_important.strip_suffix('!') {
+            let cut = before_bang.len();
+            return (trimmed[..cut].trim_end(), true);
+        }
+    }
+    (trimmed, false)
+}
+
 pub(super) fn apply_css_declaration(prop: &str, value: &str, style: &mut ComputedStyle) {
-    let val = value.split("!important").next().unwrap_or(value).trim();
+    let (val, _) = split_important_value(value);
     match prop {
         "display" => {
             if let Some(d) = CssDisplay::parse(val) {
@@ -409,50 +475,187 @@ fn parse_px(value: &str) -> Option<f32> {
     }
 }
 
-/// Parses CSS stylesheet text into [`CssRule`] entries (ignoring `/* ... */` comments and `@` rules).
-#[must_use]
-pub fn parse_css_rules(css: &str) -> Vec<CssRule> {
-    let cleaned = strip_css_comments(css);
-    let mut rules = Vec::new();
-    let mut chars = cleaned.chars().peekable();
-    let mut current_selector = String::new();
+/// Converts parsed `muskitty-css-parser` declarations into normalized `(property, value)` pairs,
+/// preserving `!important` markers for cascade precedence.
+pub(super) fn declarations_to_pairs(decls: &[Declaration]) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(decls.len());
+    for decl in decls {
+        let prop = decl.name.trim().to_ascii_lowercase();
+        if prop.is_empty() {
+            continue;
+        }
+        let mut val = serialize_component_values(&decl.value);
+        if val.is_empty() {
+            continue;
+        }
+        if decl.important {
+            val.push_str(" !important");
+        }
+        out.push((prop, val));
+    }
+    out
+}
 
-    while let Some(ch) = chars.next() {
-        if ch == '{' {
-            let selector = current_selector.trim().to_owned();
-            current_selector.clear();
-            let mut body = String::new();
-            let mut depth = 1usize;
-            for bch in chars.by_ref() {
-                if bch == '{' {
-                    depth += 1;
-                    body.push(bch);
-                } else if bch == '}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    body.push(bch);
-                } else {
-                    body.push(bch);
-                }
+/// Serializes a slice of CSS [`ComponentValue`] items back into canonical CSS source text,
+/// skipping comment tokens and preserving quoted strings, `data:` URLs, and escapes.
+pub(super) fn serialize_component_values(values: &[ComponentValue]) -> String {
+    let mut out = String::new();
+    for cv in values {
+        serialize_component_value(cv, &mut out);
+    }
+    out.trim().to_owned()
+}
+
+fn serialize_component_value(cv: &ComponentValue, out: &mut String) {
+    match cv {
+        ComponentValue::PreservedToken(token) => serialize_token(token, out),
+        ComponentValue::Function(func) => {
+            out.push_str(&func.name);
+            out.push('(');
+            for arg in &func.value {
+                serialize_component_value(arg, out);
             }
-            if !selector.is_empty() && !selector.starts_with('@') {
-                let declarations = parse_css_declarations(&body);
-                if !declarations.is_empty() {
-                    rules.push(CssRule {
-                        selector,
-                        declarations,
-                    });
-                }
+            out.push(')');
+        }
+        ComponentValue::SimpleBlock(block) => {
+            let (open, close) = match block.kind {
+                BlockKind::Curly => ('{', '}'),
+                BlockKind::Square => ('[', ']'),
+                BlockKind::Paren => ('(', ')'),
+            };
+            out.push(open);
+            for item in &block.value {
+                serialize_component_value(item, out);
             }
-        } else if ch == ';' && current_selector.trim_start().starts_with('@') {
-            current_selector.clear();
-        } else {
-            current_selector.push(ch);
+            out.push(close);
         }
     }
+}
 
+fn serialize_token(token: &Token, out: &mut String) {
+    match token {
+        Token::Ident(s) => out.push_str(s),
+        Token::Function(name) => {
+            out.push_str(name);
+            out.push('(');
+        }
+        Token::AtKeyword(name) => {
+            out.push('@');
+            out.push_str(name);
+        }
+        Token::Hash(name, _) => {
+            out.push('#');
+            out.push_str(name);
+        }
+        Token::String(s) => {
+            push_css_quoted_string(s, out);
+        }
+        Token::Url(u) => {
+            out.push_str("url(");
+            if u.chars()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')'))
+            {
+                push_css_quoted_string(u, out);
+            } else {
+                out.push_str(u);
+            }
+            out.push(')');
+        }
+        Token::Delim(c) => out.push(*c),
+        Token::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Token::Percentage(n) => {
+            let _ = write!(out, "{n}%");
+        }
+        Token::Dimension(n, unit) => {
+            let _ = write!(out, "{n}{unit}");
+        }
+        Token::UnicodeRange(start, end) => match (start, end) {
+            (Some(s), Some(e)) if s != e => {
+                let _ = write!(out, "U+{s:X}-{e:X}");
+            }
+            (Some(s), _) => {
+                let _ = write!(out, "U+{s:X}");
+            }
+            _ => {}
+        },
+        Token::Whitespace => {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        Token::Colon => out.push(':'),
+        Token::Semicolon => out.push(';'),
+        Token::Comma => out.push(','),
+        Token::OpenBracket => out.push('['),
+        Token::CloseBracket => out.push(']'),
+        Token::OpenParen => out.push('('),
+        Token::CloseParen => out.push(')'),
+        Token::OpenBrace => out.push('{'),
+        Token::CloseBrace => out.push('}'),
+        Token::Comment(_)
+        | Token::BadString
+        | Token::BadUrl
+        | Token::Cdo
+        | Token::Cdc
+        | Token::Eof => {}
+    }
+}
+
+fn push_css_quoted_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\a "),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+/// Serializes a qualified-rule prelude into a selector string, trimming any stray leading
+/// `}` recovery tokens left over from malformed preceding CSS blocks.
+pub(super) fn serialize_selector_prelude(prelude: &[ComponentValue]) -> String {
+    let mut start = 0usize;
+    while let Some(cv) = prelude.get(start) {
+        if matches!(
+            cv,
+            ComponentValue::PreservedToken(
+                Token::Whitespace | Token::Comment(_) | Token::CloseBrace
+            )
+        ) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    serialize_component_values(&prelude[start..])
+}
+
+/// Parses CSS stylesheet text into [`CssRule`] entries using `muskitty-css-parser`
+/// (ignoring `/* ... */` comments and `@` rules).
+#[must_use]
+pub fn parse_css_rules(css: &str) -> Vec<CssRule> {
+    let stylesheet = parse_stylesheet(css);
+    let mut rules = Vec::new();
+    for rule in &stylesheet.rules {
+        if let Rule::QualifiedRule(qr) = rule {
+            let selector = serialize_selector_prelude(&qr.prelude);
+            if selector.is_empty() {
+                continue;
+            }
+            let declarations = declarations_to_pairs(&qr.declarations);
+            if !declarations.is_empty() {
+                rules.push(CssRule {
+                    selector,
+                    declarations,
+                });
+            }
+        }
+    }
     rules
 }
 
@@ -466,17 +669,15 @@ pub fn parse_stylesheet_for_media(css: &str, media: &MediaQueryContext) -> Vec<C
     parse_stylesheet_rules_with_media(css, media)
 }
 
-/// Parses `prop: value; prop2: value2` declarations into lowercase property pairs.
+/// Parses `prop: value; prop2: value2` declarations into lowercase property pairs using
+/// `muskitty-css-parser`, preserving quoted strings, `data:` URLs, escapes, and `!important`.
 #[must_use]
 pub fn parse_css_declarations(decls: &str) -> Vec<(String, String)> {
+    let block = parse_a_blocks_contents(decls);
     let mut out = Vec::new();
-    for item in decls.split(';') {
-        if let Some((prop, val)) = item.split_once(':') {
-            let p = prop.trim().to_ascii_lowercase();
-            let v = val.trim().to_owned();
-            if !p.is_empty() && !v.is_empty() {
-                out.push((p, v));
-            }
+    for item in &block.rules {
+        if let Rule::Declarations(list) = item {
+            out.extend(declarations_to_pairs(list));
         }
     }
     out
@@ -511,29 +712,39 @@ fn strip_pseudo_classes(compound: &str) -> &str {
     compound.trim()
 }
 
-fn unquote_attr_value(value: &str) -> &str {
+fn unquote_attr_value(value: &str) -> String {
     if value.len() >= 2
         && ((value.starts_with('"') && value.ends_with('"'))
             || (value.starts_with('\'') && value.ends_with('\'')))
     {
-        &value[1..value.len() - 1]
+        let inner = &value[1..value.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else {
-        value
+        value.to_owned()
     }
 }
 
+/// Strips CSS `/* ... */` comments using `muskitty-css-parser`'s CSS Syntax Level 3 tokenizer
+/// so comment-like sequences inside quoted strings and `url(...)` tokens are preserved verbatim.
+#[allow(dead_code)]
 pub(super) fn strip_css_comments(css: &str) -> String {
+    let tokens = tokenize(css);
     let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + 2..];
-        if let Some(end) = after_open.find("*/") {
-            rest = &after_open[end + 2..];
-        } else {
-            return out;
+    for token in &tokens {
+        if !matches!(token, Token::Comment(_)) {
+            serialize_token(token, &mut out);
         }
     }
-    out.push_str(rest);
     out
 }

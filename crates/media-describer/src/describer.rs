@@ -4,7 +4,9 @@ use std::pin::Pin;
 use browser_core::{NavigationPolicy, TrustLevel};
 use thiserror::Error;
 
-use crate::metadata::{MediaDescription, MediaKind, MediaMetadata};
+#[cfg(any(feature = "ocr", feature = "candle"))]
+use crate::metadata::MediaPayloadFormat;
+use crate::metadata::{MediaDescription, MediaKind, MediaMetadata, MediaPayload};
 
 /// Boxed `Send` future alias keeping [`MediaDescriber`] object-safe with zero external runtime deps.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -23,6 +25,27 @@ pub enum MediaError {
     /// The requested media modality is not supported by this describer backend.
     #[error("unsupported media modality: {0:?}")]
     UnsupportedKind(MediaKind),
+
+    /// The supplied media payload exceeded the configured byte-size cap.
+    #[error("media payload too large: {size} bytes exceeds limit of {max} bytes")]
+    PayloadTooLarge {
+        /// Actual byte length of the rejected payload.
+        size: usize,
+        /// Maximum permitted byte length.
+        max: usize,
+    },
+
+    /// The supplied media payload failed format or dimension validation.
+    #[error("invalid media payload: {0}")]
+    InvalidPayload(String),
+
+    /// The Pure-Rust OCR engine failed to initialize or transcribe the image payload.
+    #[error("OCR processing failed: {0}")]
+    OcrFailed(String),
+
+    /// The local `candle-core` multimodal captioning seam failed during tensor preparation.
+    #[error("captioning processing failed: {0}")]
+    CaptioningFailed(String),
 }
 
 /// Async trait boundary for generating accessible and AI-ready media descriptions.
@@ -61,6 +84,68 @@ pub trait MediaDescriber: Send + Sync {
         &'a self,
         metadata: &'a MediaMetadata,
     ) -> BoxFuture<'a, Result<MediaDescription, MediaError>>;
+
+    /// Produces a structured [`MediaDescription`] for the given [`MediaMetadata`] and optional
+    /// byte-bearing [`MediaPayload`].
+    ///
+    /// Defaults to delegating to [`Self::describe`] so metadata-only implementations remain
+    /// 100% backwards-compatible.
+    fn describe_with_payload<'a>(
+        &'a self,
+        metadata: &'a MediaMetadata,
+        _payload: Option<&'a MediaPayload>,
+    ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
+        self.describe(metadata)
+    }
+}
+
+/// Validates `metadata.uri` via [`NavigationPolicy`] and builds the baseline metadata/alt-text
+/// [`MediaDescription`] tagged with [`TrustLevel::UntrustedWebContent`].
+fn describe_metadata_fallback(metadata: &MediaMetadata) -> Result<MediaDescription, MediaError> {
+    if metadata.uri.trim().is_empty() {
+        return Err(MediaError::EmptyUri);
+    }
+
+    let policy = NavigationPolicy {
+        allow_about_blank: false,
+        ..NavigationPolicy::default()
+    };
+    let validated_uri = policy
+        .validate_url(&metadata.uri)
+        .map_err(|err| MediaError::InvalidUri(err.to_string()))?;
+
+    let valid_alt = metadata
+        .alt_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mime = match metadata.mime_type.trim() {
+        "" => "application/octet-stream",
+        non_empty => non_empty,
+    };
+
+    let summary = match valid_alt {
+        Some(alt) => alt.to_owned(),
+        None => match (metadata.kind, metadata.width, metadata.height) {
+            (MediaKind::Image, Some(w), Some(h)) if w > 0 && h > 0 => {
+                format!("Image ({w}x{h}, {mime})")
+            }
+            (MediaKind::Video, Some(w), Some(h)) if w > 0 && h > 0 => {
+                format!("Video ({w}x{h}, {mime})")
+            }
+            (MediaKind::Audio, _, _) => format!("Audio ({mime})"),
+            (kind, _, _) => format!("{kind:?} ({mime})"),
+        },
+    };
+
+    Ok(MediaDescription {
+        summary,
+        ocr_text: None,
+        confidence: if valid_alt.is_some() { 0.9 } else { 0.4 },
+        trust: TrustLevel::UntrustedWebContent,
+        provenance: validated_uri.into_inner(),
+    })
 }
 
 /// Pure-Rust metadata/alt-text fallback describer used in Phase 1 and offline/low-power modes.
@@ -72,51 +157,204 @@ impl MediaDescriber for MetadataFallbackDescriber {
         &'a self,
         metadata: &'a MediaMetadata,
     ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
+        Box::pin(async move { describe_metadata_fallback(metadata) })
+    }
+}
+
+/// Opt-in Pure-Rust OCR describer backed by `ocrs` (`rten`), zero C/C++ dependencies.
+///
+/// Enforces [`NavigationPolicy`] URI validation and [`TrustLevel::UntrustedWebContent`] taint
+/// provenance on every call. When [`MediaDescriber::describe_with_payload`] is invoked for
+/// [`MediaKind::Image`] with a validated [`MediaPayloadFormat::Rgb8`] buffer, runs `ocrs`
+/// and populates [`MediaDescription::ocr_text`].
+#[cfg(feature = "ocr")]
+pub struct OcrsMediaDescriber {
+    engine: ocrs::OcrEngine,
+}
+
+#[cfg(feature = "ocr")]
+impl std::fmt::Debug for OcrsMediaDescriber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrsMediaDescriber").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "ocr")]
+impl OcrsMediaDescriber {
+    /// Initializes an [`OcrsMediaDescriber`] from pre-loaded `ocrs::OcrEngineParams`.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::OcrFailed`] if `ocrs::OcrEngine::new` fails.
+    pub fn from_params(params: ocrs::OcrEngineParams) -> Result<Self, MediaError> {
+        let engine = ocrs::OcrEngine::new(params)
+            .map_err(|err| MediaError::OcrFailed(format!("ocrs engine init failed: {err}")))?;
+        Ok(Self { engine })
+    }
+
+    /// Runs `ocrs` over a validated [`MediaPayloadFormat::Rgb8`] image payload and returns
+    /// trimmed non-empty OCR text, if any.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::PayloadTooLarge`] / [`MediaError::InvalidPayload`] if the payload
+    /// fails validation or is not RGB8, or [`MediaError::OcrFailed`] if `ocrs` returns an error.
+    pub fn extract_text_from_payload(
+        &self,
+        payload: &MediaPayload,
+    ) -> Result<Option<String>, MediaError> {
+        payload.validate()?;
+        let MediaPayloadFormat::Rgb8 { width, height } = payload.format else {
+            return Err(MediaError::InvalidPayload(
+                "OcrsMediaDescriber requires decoded MediaPayloadFormat::Rgb8 image bytes"
+                    .to_owned(),
+            ));
+        };
+
+        let img_source =
+            ocrs::ImageSource::from_bytes(&payload.bytes, (width, height)).map_err(|err| {
+                MediaError::InvalidPayload(format!("invalid RGB8 image for ocrs: {err}"))
+            })?;
+        let ocr_input = self
+            .engine
+            .prepare_input(img_source)
+            .map_err(|err| MediaError::OcrFailed(format!("ocrs prepare_input failed: {err}")))?;
+        let text = self
+            .engine
+            .get_text(&ocr_input)
+            .map_err(|err| MediaError::OcrFailed(format!("ocrs recognition failed: {err}")))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_owned()))
+        }
+    }
+}
+
+#[cfg(feature = "ocr")]
+impl MediaDescriber for OcrsMediaDescriber {
+    fn describe<'a>(
+        &'a self,
+        metadata: &'a MediaMetadata,
+    ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
+        Box::pin(async move { describe_metadata_fallback(metadata) })
+    }
+
+    fn describe_with_payload<'a>(
+        &'a self,
+        metadata: &'a MediaMetadata,
+        payload: Option<&'a MediaPayload>,
+    ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
         Box::pin(async move {
-            if metadata.uri.trim().is_empty() {
-                return Err(MediaError::EmptyUri);
+            // Always validate URI and taint provenance first before touching untrusted bytes.
+            let mut description = describe_metadata_fallback(metadata)?;
+            if let Some(media_payload) = payload {
+                media_payload.validate()?;
+                if metadata.kind == MediaKind::Image
+                    && let Some(ocr_text) = self.extract_text_from_payload(media_payload)?
+                {
+                    description.ocr_text = Some(ocr_text);
+                    description.confidence = description.confidence.max(0.75);
+                }
             }
+            Ok(description)
+        })
+    }
+}
 
-            let policy = NavigationPolicy {
-                allow_about_blank: false,
-                ..NavigationPolicy::default()
-            };
-            let validated_uri = policy
-                .validate_url(&metadata.uri)
-                .map_err(|err| MediaError::InvalidUri(err.to_string()))?;
+/// Opt-in Pure-Rust `candle-core` local multimodal captioning seam reserved for Phase 6 models.
+///
+/// Validates URIs via [`NavigationPolicy`], enforces [`MAX_MEDIA_PAYLOAD_BYTES`], prepares
+/// normalized `[height, width, 3]` CPU `F32` tensors via `candle-core`, and preserves
+/// [`TrustLevel::UntrustedWebContent`] taint provenance on every returned description.
+#[cfg(feature = "candle")]
+#[derive(Debug, Clone)]
+pub struct CandleCaptioningSeam {
+    device: candle_core::Device,
+}
 
-            let valid_alt = metadata
-                .alt_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+#[cfg(feature = "candle")]
+impl Default for CandleCaptioningSeam {
+    fn default() -> Self {
+        Self::new_cpu()
+    }
+}
 
-            let mime = match metadata.mime_type.trim() {
-                "" => "application/octet-stream",
-                non_empty => non_empty,
-            };
+#[cfg(feature = "candle")]
+impl CandleCaptioningSeam {
+    /// Creates a CPU-backed [`CandleCaptioningSeam`] (100% Pure Rust, zero GPU/C++ FFI).
+    #[must_use]
+    pub fn new_cpu() -> Self {
+        Self {
+            device: candle_core::Device::Cpu,
+        }
+    }
 
-            let summary = match valid_alt {
-                Some(alt) => alt.to_owned(),
-                None => match (metadata.kind, metadata.width, metadata.height) {
-                    (MediaKind::Image, Some(w), Some(h)) if w > 0 && h > 0 => {
-                        format!("Image ({w}x{h}, {mime})")
-                    }
-                    (MediaKind::Video, Some(w), Some(h)) if w > 0 && h > 0 => {
-                        format!("Video ({w}x{h}, {mime})")
-                    }
-                    (MediaKind::Audio, _, _) => format!("Audio ({mime})"),
-                    (kind, _, _) => format!("{kind:?} ({mime})"),
-                },
-            };
+    /// Returns a reference to the underlying `candle_core::Device`.
+    #[must_use]
+    pub const fn device(&self) -> &candle_core::Device {
+        &self.device
+    }
 
-            Ok(MediaDescription {
-                summary,
-                ocr_text: None,
-                confidence: if valid_alt.is_some() { 0.9 } else { 0.4 },
-                trust: TrustLevel::UntrustedWebContent,
-                provenance: validated_uri.into_inner(),
-            })
+    /// Converts a validated [`MediaPayloadFormat::Rgb8`] payload into a normalized
+    /// `[height, width, 3]` `F32` tensor in `0.0..=1.0` on [`Self::device`].
+    ///
+    /// # Errors
+    /// Returns [`MediaError::PayloadTooLarge`] / [`MediaError::InvalidPayload`] if payload
+    /// validation fails or is not RGB8, or [`MediaError::CaptioningFailed`] if tensor
+    /// construction fails.
+    pub fn prepare_rgb8_tensor(
+        &self,
+        payload: &MediaPayload,
+    ) -> Result<candle_core::Tensor, MediaError> {
+        payload.validate()?;
+        let MediaPayloadFormat::Rgb8 { width, height } = payload.format else {
+            return Err(MediaError::InvalidPayload(
+                "CandleCaptioningSeam requires decoded MediaPayloadFormat::Rgb8 image bytes"
+                    .to_owned(),
+            ));
+        };
+
+        let raw = candle_core::Tensor::from_slice(
+            &payload.bytes,
+            (height as usize, width as usize, 3usize),
+            &self.device,
+        )
+        .map_err(|err| MediaError::CaptioningFailed(format!("tensor creation failed: {err}")))?;
+
+        let float_tensor = raw
+            .to_dtype(candle_core::DType::F32)
+            .map_err(|err| MediaError::CaptioningFailed(format!("tensor cast failed: {err}")))?;
+
+        (float_tensor / 255.0)
+            .map_err(|err| MediaError::CaptioningFailed(format!("tensor normalize failed: {err}")))
+    }
+}
+
+#[cfg(feature = "candle")]
+impl MediaDescriber for CandleCaptioningSeam {
+    fn describe<'a>(
+        &'a self,
+        metadata: &'a MediaMetadata,
+    ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
+        Box::pin(async move { describe_metadata_fallback(metadata) })
+    }
+
+    fn describe_with_payload<'a>(
+        &'a self,
+        metadata: &'a MediaMetadata,
+        payload: Option<&'a MediaPayload>,
+    ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
+        Box::pin(async move {
+            let description = describe_metadata_fallback(metadata)?;
+            if let Some(media_payload) = payload {
+                media_payload.validate()?;
+                if metadata.kind == MediaKind::Image
+                    && matches!(media_payload.format, MediaPayloadFormat::Rgb8 { .. })
+                {
+                    let _tensor = self.prepare_rgb8_tensor(media_payload)?;
+                }
+            }
+            Ok(description)
         })
     }
 }

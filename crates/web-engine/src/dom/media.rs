@@ -2,14 +2,23 @@
 #![warn(missing_docs)]
 
 //! Pure-Rust CSS `@media` query parsing, bounded block extraction, and
-//! responsive / WCAG 2.2 accessibility media-feature evaluation.
+//! responsive / WCAG 2.2 accessibility media-feature evaluation backed by
+//! `muskitty-css-parser`.
+//!
+//! Supports CSS Media Queries Level 3 (`min-width`, `max-width`, `orientation`,
+//! `prefers-*`) and Level 4 range operators (`<`, `<=`, `>`, `>=`, `=`, including
+//! double-bounded intervals such as `(400px <= width <= 800px)`).
 //!
 //! All evaluation is 100% Pure Rust, iterative (zero unbounded recursion), and
 //! fail-closed on unknown or malformed queries.
 
+use muskitty_css_parser::{
+    BlockKind, ComponentValue, Rule, Token, parse_comma_separated_list_of_component_values,
+    parse_stylesheet, tokenize,
+};
 use serde::{Deserialize, Serialize};
 
-use super::css::{parse_css_declarations, strip_css_comments};
+use super::css::{declarations_to_pairs, serialize_component_values, serialize_selector_prelude};
 use super::style::CssRule;
 
 /// Maximum CSS stylesheet byte length processed by the `@media` extractor (1 MiB).
@@ -259,54 +268,96 @@ pub fn evaluate_media_query_list(query_list: &str, ctx: &MediaQueryContext) -> b
         return false;
     }
 
-    let cleaned = if query_list.contains("/*") {
-        strip_css_comments(query_list)
-    } else {
-        query_list.to_owned()
-    };
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    // Validate balanced parentheses and nesting depth on the token stream so malformed
+    // queries such as `(min-width: 100px` or `min-width: 100px)` fail closed instead of
+    // auto-closing at EOF.
+    let raw_tokens = tokenize(query_list);
+    if !validate_query_parens(&raw_tokens) {
+        return false;
+    }
+
+    let has_non_trivia = raw_tokens
+        .iter()
+        .any(|t| !matches!(t, Token::Whitespace | Token::Comment(_)));
+    if !has_non_trivia {
         // Per CSS Media Queries Level 4, an empty `@media { ... }` prelude matches `all`.
         return true;
     }
 
-    let clauses = split_top_level_commas(trimmed, MAX_MEDIA_QUERY_CLAUSES);
-    for clause in clauses {
-        if evaluate_single_media_query(clause, ctx) {
+    let clauses = parse_comma_separated_list_of_component_values(query_list);
+    for clause in clauses.iter().take(MAX_MEDIA_QUERY_CLAUSES) {
+        if evaluate_single_media_query_cvs(clause, ctx) {
             return true;
         }
     }
     false
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MediaToken<'a> {
-    Word(&'a str),
-    Paren(&'a str),
+/// Validates that parentheses in a tokenized media query are strictly balanced and do not
+/// exceed [`MAX_MEDIA_PAREN_DEPTH`].
+#[must_use]
+fn validate_query_parens(tokens: &[Token]) -> bool {
+    let mut depth = 0usize;
+    for token in tokens {
+        match token {
+            Token::OpenParen | Token::Function(_) => {
+                depth = depth.saturating_add(1);
+                if depth > MAX_MEDIA_PAREN_DEPTH {
+                    return false;
+                }
+            }
+            Token::CloseParen => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
-/// Evaluates a single comma-delimited media query clause.
+/// Evaluates a parsed `@media` prelude component-value list directly without re-serializing.
+#[must_use]
+fn evaluate_media_prelude_cvs(prelude: &[ComponentValue], ctx: &MediaQueryContext) -> bool {
+    let serialized = serialize_component_values(prelude);
+    if serialized.len() > MAX_MEDIA_QUERY_LENGTH {
+        return false;
+    }
+    if serialized.is_empty() {
+        return true;
+    }
+    evaluate_media_query_list(&serialized, ctx)
+}
+
+/// Evaluates a single comma-delimited media query clause parsed as CSS component values.
 ///
 /// Uses three-valued inner evaluation (`Option<bool>`) so unknown features or malformed
 /// syntax fail closed (`false`) even when preceded by `not`.
 #[must_use]
-fn evaluate_single_media_query(query: &str, ctx: &MediaQueryContext) -> bool {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+fn evaluate_single_media_query_cvs(clause: &[ComponentValue], ctx: &MediaQueryContext) -> bool {
+    let items: Vec<&ComponentValue> = clause
+        .iter()
+        .filter(|cv| {
+            !matches!(
+                cv,
+                ComponentValue::PreservedToken(Token::Whitespace | Token::Comment(_))
+            )
+        })
+        .collect();
+
+    if items.is_empty() {
         return false;
     }
-
-    let Some(tokens) = tokenize_media_query(trimmed) else {
-        return false;
-    };
-    if tokens.is_empty() {
+    if items.len() > MAX_MEDIA_QUERY_CLAUSES.saturating_mul(2).saturating_add(4) {
         return false;
     }
 
     let mut idx = 0usize;
     let mut negated = false;
 
-    if let Some(MediaToken::Word(first)) = tokens.get(idx) {
+    if let Some(ComponentValue::PreservedToken(Token::Ident(first))) = items.get(idx) {
         if first.eq_ignore_ascii_case("not") {
             negated = true;
             idx += 1;
@@ -315,24 +366,26 @@ fn evaluate_single_media_query(query: &str, ctx: &MediaQueryContext) -> bool {
         }
     }
 
-    if idx >= tokens.len() {
+    if idx >= items.len() {
         return false;
     }
 
     let mut matched = true;
 
-    if let Some(MediaToken::Word(media_type)) = tokens.get(idx) {
+    if let Some(ComponentValue::PreservedToken(Token::Ident(media_type))) = items.get(idx) {
         let Some(type_match) = evaluate_media_type(media_type, ctx) else {
             return false;
         };
         matched &= type_match;
         idx += 1;
 
-        if idx < tokens.len() {
-            match tokens.get(idx) {
-                Some(MediaToken::Word(kw)) if kw.eq_ignore_ascii_case("and") => {
+        if idx < items.len() {
+            match items.get(idx) {
+                Some(ComponentValue::PreservedToken(Token::Ident(kw)))
+                    if kw.eq_ignore_ascii_case("and") =>
+                {
                     idx += 1;
-                    if idx >= tokens.len() {
+                    if idx >= items.len() {
                         return false;
                     }
                 }
@@ -342,25 +395,30 @@ fn evaluate_single_media_query(query: &str, ctx: &MediaQueryContext) -> bool {
     }
 
     let mut feature_count = 0usize;
-    while idx < tokens.len() {
+    while idx < items.len() {
         if feature_count >= MAX_MEDIA_QUERY_CLAUSES {
             return false;
         }
-        let Some(MediaToken::Paren(inner)) = tokens.get(idx) else {
+        let Some(ComponentValue::SimpleBlock(block)) = items.get(idx) else {
             return false;
         };
-        let Some(feature_match) = evaluate_media_feature(inner, ctx) else {
+        if block.kind != BlockKind::Paren {
+            return false;
+        }
+        let Some(feature_match) = evaluate_media_feature_block(&block.value, ctx) else {
             return false;
         };
         matched &= feature_match;
         feature_count += 1;
         idx += 1;
 
-        if idx < tokens.len() {
-            match tokens.get(idx) {
-                Some(MediaToken::Word(kw)) if kw.eq_ignore_ascii_case("and") => {
+        if idx < items.len() {
+            match items.get(idx) {
+                Some(ComponentValue::PreservedToken(Token::Ident(kw)))
+                    if kw.eq_ignore_ascii_case("and") =>
+                {
                     idx += 1;
-                    if idx >= tokens.len() {
+                    if idx >= items.len() {
                         return false;
                     }
                 }
@@ -385,74 +443,179 @@ fn evaluate_media_type(media_type: &str, ctx: &MediaQueryContext) -> Option<bool
     }
 }
 
+/// Comparison operator for CSS Media Queries Level 4 range syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl RangeOp {
+    /// Evaluates `lhs <op> rhs` for finite CSS pixel lengths.
+    #[must_use]
+    fn compare(self, lhs: f32, rhs: f32) -> bool {
+        match self {
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+            Self::Eq => (lhs - rhs).abs() < 0.01,
+        }
+    }
+
+    /// Returns `true` for `<` or `<=`.
+    #[must_use]
+    const fn is_less(self) -> bool {
+        matches!(self, Self::Lt | Self::Le)
+    }
+
+    /// Returns `true` for `>` or `>=`.
+    #[must_use]
+    const fn is_greater(self) -> bool {
+        matches!(self, Self::Gt | Self::Ge)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RangeAtom<'a> {
+    Ident(&'a str),
+    LengthPx(f32),
+    Op(RangeOp),
+}
+
+/// Evaluates a parenthesized media feature expression (`(min-width: 600px)`, `(prefers-reduced-motion)`,
+/// or Media Queries Level 4 ranges like `(width >= 600px)` and `(400px <= width <= 800px)`).
 #[must_use]
-fn evaluate_media_feature(inner: &str, ctx: &MediaQueryContext) -> Option<bool> {
-    let trimmed = inner.trim();
-    if trimmed.is_empty() {
+fn evaluate_media_feature_block(
+    values: &[ComponentValue],
+    ctx: &MediaQueryContext,
+) -> Option<bool> {
+    let has_colon = values
+        .iter()
+        .any(|cv| matches!(cv, ComponentValue::PreservedToken(Token::Colon)));
+    let has_range_delim = values.iter().any(|cv| {
+        matches!(
+            cv,
+            ComponentValue::PreservedToken(Token::Delim('<' | '>' | '='))
+        )
+    });
+
+    if has_colon && has_range_delim {
         return None;
     }
 
-    if let Some((raw_name, raw_val)) = trimmed.split_once(':') {
-        let name = raw_name.trim().to_ascii_lowercase();
-        let val = raw_val.trim().to_ascii_lowercase();
-        if name.is_empty() || val.is_empty() {
+    if has_range_delim {
+        return evaluate_media_range_feature(values, ctx);
+    }
+
+    let items: Vec<&ComponentValue> = values
+        .iter()
+        .filter(|cv| {
+            !matches!(
+                cv,
+                ComponentValue::PreservedToken(Token::Whitespace | Token::Comment(_))
+            )
+        })
+        .collect();
+
+    if items.is_empty() {
+        return None;
+    }
+
+    if has_colon {
+        // Legacy `(feature: value)` form.
+        if items.len() != 3 {
             return None;
         }
-
+        let ComponentValue::PreservedToken(Token::Ident(raw_name)) = items[0] else {
+            return None;
+        };
+        if !matches!(items[1], ComponentValue::PreservedToken(Token::Colon)) {
+            return None;
+        }
+        let name = raw_name.to_ascii_lowercase();
         let root_font = ctx.safe_root_font_size_px();
         match name.as_str() {
             "min-width" => {
-                let threshold = parse_media_length_px(&val, root_font)?;
+                let threshold = component_value_to_length_px(items[2], root_font)?;
                 Some(ctx.safe_width_px() >= threshold)
             }
             "max-width" => {
-                let threshold = parse_media_length_px(&val, root_font)?;
+                let threshold = component_value_to_length_px(items[2], root_font)?;
                 Some(ctx.safe_width_px() <= threshold)
             }
             "width" => {
-                let target = parse_media_length_px(&val, root_font)?;
+                let target = component_value_to_length_px(items[2], root_font)?;
                 Some((ctx.safe_width_px() - target).abs() < 0.01)
             }
             "min-height" => {
-                let threshold = parse_media_length_px(&val, root_font)?;
+                let threshold = component_value_to_length_px(items[2], root_font)?;
                 Some(ctx.safe_height_px() >= threshold)
             }
             "max-height" => {
-                let threshold = parse_media_length_px(&val, root_font)?;
+                let threshold = component_value_to_length_px(items[2], root_font)?;
                 Some(ctx.safe_height_px() <= threshold)
             }
             "height" => {
-                let target = parse_media_length_px(&val, root_font)?;
+                let target = component_value_to_length_px(items[2], root_font)?;
                 Some((ctx.safe_height_px() - target).abs() < 0.01)
             }
-            "orientation" => match val.as_str() {
-                "landscape" => Some(ctx.effective_orientation() == MediaOrientation::Landscape),
-                "portrait" => Some(ctx.effective_orientation() == MediaOrientation::Portrait),
-                _ => None,
-            },
-            "prefers-reduced-motion" => match val.as_str() {
-                "reduce" => Some(ctx.prefers_reduced_motion == PreferredReducedMotion::Reduce),
-                "no-preference" => {
-                    Some(ctx.prefers_reduced_motion == PreferredReducedMotion::NoPreference)
+            "orientation" => {
+                let ComponentValue::PreservedToken(Token::Ident(val)) = items[2] else {
+                    return None;
+                };
+                match val.to_ascii_lowercase().as_str() {
+                    "landscape" => Some(ctx.effective_orientation() == MediaOrientation::Landscape),
+                    "portrait" => Some(ctx.effective_orientation() == MediaOrientation::Portrait),
+                    _ => None,
                 }
-                _ => None,
-            },
-            "prefers-color-scheme" => match val.as_str() {
-                "light" => Some(ctx.prefers_color_scheme == PreferredColorScheme::Light),
-                "dark" => Some(ctx.prefers_color_scheme == PreferredColorScheme::Dark),
-                _ => None,
-            },
-            "prefers-contrast" => match val.as_str() {
-                "more" => Some(ctx.prefers_contrast == PreferredContrast::More),
-                "less" => Some(ctx.prefers_contrast == PreferredContrast::Less),
-                "no-preference" => Some(ctx.prefers_contrast == PreferredContrast::NoPreference),
-                _ => None,
-            },
+            }
+            "prefers-reduced-motion" => {
+                let ComponentValue::PreservedToken(Token::Ident(val)) = items[2] else {
+                    return None;
+                };
+                match val.to_ascii_lowercase().as_str() {
+                    "reduce" => Some(ctx.prefers_reduced_motion == PreferredReducedMotion::Reduce),
+                    "no-preference" => {
+                        Some(ctx.prefers_reduced_motion == PreferredReducedMotion::NoPreference)
+                    }
+                    _ => None,
+                }
+            }
+            "prefers-color-scheme" => {
+                let ComponentValue::PreservedToken(Token::Ident(val)) = items[2] else {
+                    return None;
+                };
+                match val.to_ascii_lowercase().as_str() {
+                    "light" => Some(ctx.prefers_color_scheme == PreferredColorScheme::Light),
+                    "dark" => Some(ctx.prefers_color_scheme == PreferredColorScheme::Dark),
+                    _ => None,
+                }
+            }
+            "prefers-contrast" => {
+                let ComponentValue::PreservedToken(Token::Ident(val)) = items[2] else {
+                    return None;
+                };
+                match val.to_ascii_lowercase().as_str() {
+                    "more" => Some(ctx.prefers_contrast == PreferredContrast::More),
+                    "less" => Some(ctx.prefers_contrast == PreferredContrast::Less),
+                    "no-preference" => {
+                        Some(ctx.prefers_contrast == PreferredContrast::NoPreference)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
-    } else {
+    } else if items.len() == 1 {
         // Boolean media feature evaluation (e.g., `(prefers-reduced-motion)`).
-        match trimmed.to_ascii_lowercase().as_str() {
+        let ComponentValue::PreservedToken(Token::Ident(name)) = items[0] else {
+            return None;
+        };
+        match name.to_ascii_lowercase().as_str() {
             "prefers-reduced-motion" => {
                 Some(ctx.prefers_reduced_motion == PreferredReducedMotion::Reduce)
             }
@@ -462,151 +625,151 @@ fn evaluate_media_feature(inner: &str, ctx: &MediaQueryContext) -> Option<bool> 
             "height" => Some(ctx.safe_height_px() > 0.0),
             _ => None,
         }
-    }
-}
-
-/// Parses a non-negative CSS media length supporting `px`, `rem`, `em`, and unitless `0`.
-#[must_use]
-fn parse_media_length_px(raw: &str, root_font_size_px: f32) -> Option<f32> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let (num_str, multiplier) = if let Some(num) = trimmed.strip_suffix("px") {
-        (num.trim(), 1.0_f32)
-    } else if let Some(num) = trimmed.strip_suffix("rem") {
-        (num.trim(), sanitize_root_font_size_px(root_font_size_px))
-    } else if let Some(num) = trimmed.strip_suffix("em") {
-        (num.trim(), sanitize_root_font_size_px(root_font_size_px))
     } else {
-        let parsed = trimmed.parse::<f32>().ok()?;
-        return (parsed.is_finite() && parsed == 0.0).then_some(0.0);
-    };
-
-    if num_str.is_empty() {
-        return None;
+        None
     }
-    let parsed = num_str.parse::<f32>().ok()?;
-    if !parsed.is_finite() || parsed < 0.0 {
-        return None;
-    }
-    let px = parsed * multiplier;
-    px.is_finite().then_some(px)
 }
 
+/// Evaluates Media Queries Level 4 range expressions:
+/// - `<feature> <op> <length>` (e.g., `(width >= 600px)`)
+/// - `<length> <op> <feature>` (e.g., `(600px <= width)`)
+/// - `<length1> <op1> <feature> <op2> <length2>` (e.g., `(400px <= width <= 800px)`)
 #[must_use]
-fn split_top_level_commas(input: &str, max_parts: usize) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let bytes = input.as_bytes();
-    let mut start = 0usize;
-    let mut paren_depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'(' {
-            paren_depth = paren_depth.saturating_add(1);
-        } else if b == b')' {
-            paren_depth = paren_depth.saturating_sub(1);
-        } else if b == b',' && paren_depth == 0 {
-            if parts.len() >= max_parts {
-                return parts;
-            }
-            parts.push(&input[start..i]);
-            start = i + 1;
-        }
-    }
-
-    if parts.len() < max_parts {
-        parts.push(&input[start..]);
-    }
-    parts
-}
-
-#[must_use]
-fn tokenize_media_query(query: &str) -> Option<Vec<MediaToken<'_>>> {
-    let bytes = query.as_bytes();
-    let mut tokens = Vec::new();
+fn evaluate_media_range_feature(
+    values: &[ComponentValue],
+    ctx: &MediaQueryContext,
+) -> Option<bool> {
+    let root_font = ctx.safe_root_font_size_px();
+    let mut atoms: Vec<RangeAtom<'_>> = Vec::with_capacity(5);
     let mut i = 0usize;
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b == b'(' {
-            let content_start = i + 1;
-            let mut depth = 1usize;
-            let mut quote: Option<u8> = None;
-            let mut escaped = false;
-            i += 1;
-
-            while i < bytes.len() && depth > 0 {
-                let ch = bytes[i];
-                if let Some(q) = quote {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == b'\\' {
-                        escaped = true;
-                    } else if ch == q {
-                        quote = None;
-                    }
-                } else if ch == b'"' || ch == b'\'' {
-                    quote = Some(ch);
-                } else if ch == b'(' {
-                    depth = depth.saturating_add(1);
-                    if depth > MAX_MEDIA_PAREN_DEPTH {
-                        return None;
-                    }
-                } else if ch == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
+    while i < values.len() {
+        match &values[i] {
+            ComponentValue::PreservedToken(Token::Whitespace | Token::Comment(_)) => {
+                i += 1;
+            }
+            ComponentValue::PreservedToken(Token::Delim('<')) => {
+                // `<=` must have `=` immediately following `<` with no whitespace.
+                if matches!(
+                    values.get(i + 1),
+                    Some(ComponentValue::PreservedToken(Token::Delim('=')))
+                ) {
+                    atoms.push(RangeAtom::Op(RangeOp::Le));
+                    i += 2;
+                } else {
+                    atoms.push(RangeAtom::Op(RangeOp::Lt));
+                    i += 1;
                 }
+            }
+            ComponentValue::PreservedToken(Token::Delim('>')) => {
+                if matches!(
+                    values.get(i + 1),
+                    Some(ComponentValue::PreservedToken(Token::Delim('=')))
+                ) {
+                    atoms.push(RangeAtom::Op(RangeOp::Ge));
+                    i += 2;
+                } else {
+                    atoms.push(RangeAtom::Op(RangeOp::Gt));
+                    i += 1;
+                }
+            }
+            ComponentValue::PreservedToken(Token::Delim('=')) => {
+                atoms.push(RangeAtom::Op(RangeOp::Eq));
                 i += 1;
             }
-
-            if depth != 0 || i >= bytes.len() {
-                return None;
-            }
-            tokens.push(MediaToken::Paren(&query[content_start..i]));
-            i += 1;
-        } else if b == b')' {
-            return None;
-        } else {
-            let start = i;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && bytes[i] != b'('
-                && bytes[i] != b')'
-            {
+            ComponentValue::PreservedToken(Token::Ident(name)) => {
+                atoms.push(RangeAtom::Ident(name.as_str()));
                 i += 1;
             }
-            tokens.push(MediaToken::Word(&query[start..i]));
+            other => {
+                let px = component_value_to_length_px(other, root_font)?;
+                atoms.push(RangeAtom::LengthPx(px));
+                i += 1;
+            }
         }
-
-        if tokens.len() > MAX_MEDIA_QUERY_CLAUSES.saturating_mul(2).saturating_add(4) {
+        if atoms.len() > 5 {
             return None;
         }
     }
 
-    Some(tokens)
+    match atoms.as_slice() {
+        [
+            RangeAtom::Ident(name),
+            RangeAtom::Op(op),
+            RangeAtom::LengthPx(rhs),
+        ] => {
+            let lhs = range_feature_value_px(name, ctx)?;
+            Some(op.compare(lhs, *rhs))
+        }
+        [
+            RangeAtom::LengthPx(lhs),
+            RangeAtom::Op(op),
+            RangeAtom::Ident(name),
+        ] => {
+            let rhs = range_feature_value_px(name, ctx)?;
+            Some(op.compare(*lhs, rhs))
+        }
+        [
+            RangeAtom::LengthPx(lhs),
+            RangeAtom::Op(op1),
+            RangeAtom::Ident(name),
+            RangeAtom::Op(op2),
+            RangeAtom::LengthPx(rhs),
+        ] => {
+            // Media Queries Level 4 §3.2: both operators in a double-bounded range must point
+            // in the same direction (both `<`/`<=` or both `>`/`>=`).
+            let valid_direction =
+                (op1.is_less() && op2.is_less()) || (op1.is_greater() && op2.is_greater());
+            if !valid_direction {
+                return None;
+            }
+            let mid = range_feature_value_px(name, ctx)?;
+            Some(op1.compare(*lhs, mid) && op2.compare(mid, *rhs))
+        }
+        _ => None,
+    }
 }
 
-/// Iteratively parses CSS stylesheet rules while evaluating `@media` blocks against `media`.
+#[must_use]
+fn range_feature_value_px(feature_name: &str, ctx: &MediaQueryContext) -> Option<f32> {
+    if feature_name.eq_ignore_ascii_case("width") {
+        Some(ctx.safe_width_px())
+    } else if feature_name.eq_ignore_ascii_case("height") {
+        Some(ctx.safe_height_px())
+    } else {
+        None
+    }
+}
+
+/// Converts a CSS length component value (`px`, `em`, `rem`, or unitless `0`) to CSS pixels.
+#[must_use]
+fn component_value_to_length_px(cv: &ComponentValue, root_font_size_px: f32) -> Option<f32> {
+    match cv {
+        ComponentValue::PreservedToken(Token::Dimension(num, unit)) => {
+            let raw = num.value as f32;
+            if !raw.is_finite() || raw < 0.0 {
+                return None;
+            }
+            let multiplier = if unit.eq_ignore_ascii_case("px") {
+                1.0_f32
+            } else if unit.eq_ignore_ascii_case("rem") || unit.eq_ignore_ascii_case("em") {
+                sanitize_root_font_size_px(root_font_size_px)
+            } else {
+                return None;
+            };
+            let px = raw * multiplier;
+            px.is_finite().then_some(px)
+        }
+        ComponentValue::PreservedToken(Token::Number(num)) => {
+            let raw = num.value as f32;
+            (raw.is_finite() && raw == 0.0).then_some(0.0)
+        }
+        _ => None,
+    }
+}
+
+/// Iteratively parses CSS stylesheet rules using `muskitty-css-parser` while evaluating
+/// `@media` blocks against `media`.
 ///
 /// Preserves exact CSS source order, supports bounded nested `@media` blocks up to
 /// [`MAX_MEDIA_NESTING_DEPTH`], caps processed stylesheet bytes at [`MAX_MEDIA_CSS_BYTES`],
@@ -617,146 +780,79 @@ pub(super) fn parse_stylesheet_rules_with_media(
     media: &MediaQueryContext,
 ) -> Vec<CssRule> {
     let bounded = truncate_utf8(css, MAX_MEDIA_CSS_BYTES);
-    let cleaned = strip_css_comments(bounded);
+
+    // Pre-check whether `@media` blocks in truncated/malformed input are properly closed by
+    // tracking brace balance on the token stream; unclosed `@media` blocks at EOF are dropped
+    // fail-closed.
+    let stylesheet = parse_stylesheet(bounded);
+    let unclosed_tail = has_unclosed_brace(bounded);
 
     let mut rules = Vec::new();
-    let mut work_stack: Vec<(&str, usize)> = vec![(cleaned.as_str(), 0)];
+    let mut work_stack: Vec<(&[Rule], usize, usize)> = vec![(&stylesheet.rules, 0, 0)];
 
-    while let Some((slice, depth)) = work_stack.pop() {
-        let bytes = slice.as_bytes();
-        let mut i = 0usize;
-        let mut stmt_start = 0usize;
-        let mut quote: Option<u8> = None;
-        let mut escaped = false;
+    while let Some((rule_slice, next_idx, depth)) = work_stack.pop() {
+        if next_idx >= rule_slice.len() || rules.len() >= MAX_EXTRACTED_CSS_RULES {
+            continue;
+        }
+        let rule = &rule_slice[next_idx];
+        // Schedule remaining sibling rules after processing the current rule (in source order).
+        if next_idx + 1 < rule_slice.len() {
+            work_stack.push((rule_slice, next_idx + 1, depth));
+        }
 
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == q {
-                    quote = None;
+        match rule {
+            Rule::QualifiedRule(qr) => {
+                let selector = serialize_selector_prelude(&qr.prelude);
+                if selector.is_empty() {
+                    continue;
                 }
-                i += 1;
-                continue;
-            }
-
-            if b == b'"' || b == b'\'' {
-                quote = Some(b);
-                i += 1;
-                continue;
-            }
-
-            if b == b';' {
-                if slice[stmt_start..i].trim_start().starts_with('@') {
-                    stmt_start = i + 1;
+                let declarations = declarations_to_pairs(&qr.declarations);
+                if !declarations.is_empty() && rules.len() < MAX_EXTRACTED_CSS_RULES {
+                    rules.push(CssRule {
+                        selector,
+                        declarations,
+                    });
                 }
-                i += 1;
-                continue;
             }
-
-            if b == b'}' {
-                // Recover cleanly from stray unmatched closing braces.
-                stmt_start = i + 1;
-                i += 1;
-                continue;
-            }
-
-            if b == b'{' {
-                let header = slice[stmt_start..i].trim();
-                let (body, next_pos, closed) = find_matching_brace(slice, i + 1);
-
-                if let Some(query_list) = parse_at_media_prelude(header) {
-                    if next_pos < slice.len() {
-                        work_stack.push((&slice[next_pos..], depth));
-                    }
-                    if closed
-                        && depth < MAX_MEDIA_NESTING_DEPTH
-                        && evaluate_media_query_list(query_list, media)
-                    {
-                        work_stack.push((body, depth + 1));
-                    }
-                    break;
+            Rule::AtRule(at_rule) => {
+                if !at_rule.name.eq_ignore_ascii_case("media") {
+                    continue;
                 }
-
-                if !header.is_empty() && !header.starts_with('@') {
-                    let declarations = parse_css_declarations(body);
-                    if !declarations.is_empty() && rules.len() < MAX_EXTRACTED_CSS_RULES {
-                        rules.push(CssRule {
-                            selector: header.to_owned(),
-                            declarations,
-                        });
-                    }
+                let Some(ref child_rules) = at_rule.child_rules else {
+                    continue;
+                };
+                // If this is the final top-level rule and the input had an unclosed `{`,
+                // fail closed instead of accepting partial rules from a truncated `@media` block.
+                let is_last_top_level = depth == 0 && next_idx + 1 == rule_slice.len();
+                if unclosed_tail && is_last_top_level {
+                    continue;
                 }
-
-                i = next_pos;
-                stmt_start = next_pos;
-                continue;
+                if depth < MAX_MEDIA_NESTING_DEPTH
+                    && evaluate_media_prelude_cvs(&at_rule.prelude, media)
+                {
+                    work_stack.push((child_rules.as_slice(), 0, depth + 1));
+                }
             }
-
-            i += 1;
+            Rule::Declarations(_) => {}
         }
     }
 
     rules
 }
 
-/// Checks whether a block header is an `@media` rule and returns its query prelude.
+/// Returns `true` if the tokenized CSS input has more `{` tokens than matching `}` tokens
+/// (ignoring `{`/`}` inside strings and comments).
 #[must_use]
-fn parse_at_media_prelude(header: &str) -> Option<&str> {
-    let trimmed = header.trim();
-    if trimmed.len() < 6 {
-        return None;
-    }
-    let (prefix, rest) = trimmed.split_at_checked(6)?;
-    if !prefix.eq_ignore_ascii_case("@media") {
-        return None;
-    }
-    match rest.as_bytes().first().copied() {
-        None => Some(""),
-        Some(b) if b.is_ascii_whitespace() || b == b'(' => Some(rest.trim()),
-        _ => None,
-    }
-}
-
-/// Scans from `body_start` (immediately after `{`) to find the matching `}`, respecting
-/// nested `{ ... }` blocks and quoted string literals.
-///
-/// Returns `(body_slice, next_index_after_close, was_closed)`.
-#[must_use]
-fn find_matching_brace(slice: &str, body_start: usize) -> (&str, usize, bool) {
-    let bytes = slice.as_bytes();
-    let mut i = body_start;
-    let mut depth = 1usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'{' {
-            depth = depth.saturating_add(1);
-        } else if b == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return (&slice[body_start..i], i + 1, true);
-            }
+fn has_unclosed_brace(css: &str) -> bool {
+    let mut depth = 0usize;
+    for token in tokenize(css) {
+        match token {
+            Token::OpenBrace => depth = depth.saturating_add(1),
+            Token::CloseBrace => depth = depth.saturating_sub(1),
+            _ => {}
         }
-        i += 1;
     }
-
-    (&slice[body_start..], slice.len(), false)
+    depth > 0
 }
 
 /// Truncates `input` to at most `max_bytes` along a valid UTF-8 character boundary.

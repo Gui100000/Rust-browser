@@ -645,3 +645,91 @@ fn pure_rust_engine_set_media_preferences_updates_styles_and_visibility_without_
     assert!(find_semantic_node_by_id(&reloaded_graph, "spinner").is_none());
     assert!(find_semantic_node_by_id(&reloaded_graph, "dark-badge").is_some());
 }
+
+#[test]
+fn media_queries_level4_range_operators_and_intervals() {
+    let tablet = MediaQueryContext::new(768.0, 1024.0);
+    let phone = MediaQueryContext::new(390.0, 844.0);
+    let desktop = MediaQueryContext::new(1280.0, 720.0);
+
+    // Single-bound `<`, `<=`, `>`, `>=`, `=` in both `<feature> <op> <value>` and reversed forms
+    assert!(evaluate_media_query_list("(width >= 768px)", &tablet));
+    assert!(evaluate_media_query_list("(768px <= width)", &tablet));
+    assert!(!evaluate_media_query_list("(width > 768px)", &tablet));
+    assert!(evaluate_media_query_list("(width <= 768px)", &tablet));
+    assert!(evaluate_media_query_list("(width = 768px)", &tablet));
+    assert!(evaluate_media_query_list("(768px = width)", &tablet));
+    assert!(evaluate_media_query_list("(width < 600px)", &phone));
+    assert!(evaluate_media_query_list("(600px > width)", &phone));
+    assert!(!evaluate_media_query_list("(width < 600px)", &desktop));
+
+    // Height ranges and em/rem units (45rem * 16px = 720px)
+    assert!(evaluate_media_query_list("(height = 45rem)", &desktop));
+    assert!(evaluate_media_query_list("(height >= 50em)", &tablet));
+    assert!(!evaluate_media_query_list("(height >= 50em)", &desktop));
+
+    // Double-bounded intervals (ascending and descending)
+    assert!(evaluate_media_query_list(
+        "(400px <= width <= 1024px)",
+        &tablet
+    ));
+    assert!(!evaluate_media_query_list(
+        "(400px <= width <= 1024px)",
+        &phone
+    ));
+    assert!(!evaluate_media_query_list(
+        "(400px <= width <= 1024px)",
+        &desktop
+    ));
+    assert!(evaluate_media_query_list(
+        "(1024px >= width > 400px)",
+        &tablet
+    ));
+    assert!(!evaluate_media_query_list(
+        "(768px > width >= 400px)",
+        &tablet
+    ));
+
+    // Invalid Level 4 range forms must fail closed (even with `not`)
+    for invalid in [
+        "(400px <= width >= 800px)",
+        "(400px >= width <= 800px)",
+        "(400px = width = 800px)",
+        "(width < = 800px)",
+        "(width >= -10px)",
+        "(unknown-feature >= 100px)",
+        "not (unknown-feature >= 100px)",
+        "(width == 768px)",
+        "(width >= 50vw)",
+    ] {
+        assert!(
+            !evaluate_media_query_list(invalid, &tablet),
+            "expected invalid Level 4 range `{invalid}` to fail closed"
+        );
+    }
+
+    // End-to-end stylesheet cascade using Level 4 range syntax
+    let html = r#"<html><head><style>
+        #box { width: 100px; }
+        @media (400px <= width <= 1000px) {
+            #box { width: 500px; padding: 14px; }
+        }
+        @media (width > 1000px) {
+            #box { width: 900px; }
+        }
+    </style></head><body><div id="box">Range</div></body></html>"#;
+
+    let tablet_doc = DomDocument::parse_html_with_media(html, &tablet);
+    let box_tablet = find_element_by_id(&tablet_doc, "box");
+    assert_eq!(box_tablet.computed_style.width_px, Some(500.0));
+    assert_eq!(box_tablet.computed_style.padding_px, 14.0);
+
+    let desktop_doc = DomDocument::parse_html_with_media(html, &desktop);
+    let box_desktop = find_element_by_id(&desktop_doc, "box");
+    assert_eq!(box_desktop.computed_style.width_px, Some(900.0));
+    assert_eq!(box_desktop.computed_style.padding_px, 0.0);
+
+    let phone_doc = DomDocument::parse_html_with_media(html, &phone);
+    let box_phone = find_element_by_id(&phone_doc, "box");
+    assert_eq!(box_phone.computed_style.width_px, Some(100.0));
+}

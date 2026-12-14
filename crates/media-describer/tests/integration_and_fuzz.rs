@@ -3,8 +3,8 @@ use std::task::{Context, Poll, Waker};
 
 use browser_core::TrustLevel;
 use media_describer::{
-    MediaDescriber, MediaDescription, MediaError, MediaKind, MediaMetadata,
-    MetadataFallbackDescriber,
+    MAX_MEDIA_PAYLOAD_BYTES, MediaDescriber, MediaDescription, MediaError, MediaKind,
+    MediaMetadata, MediaPayload, MediaPayloadFormat, MetadataFallbackDescriber,
 };
 
 struct SplitMix64(u64);
@@ -210,4 +210,170 @@ fn fuzz_media_describer_never_panics_and_preserves_invariants() {
             assert_eq!(desc.provenance, uri);
         }
     }
+}
+
+#[test]
+fn media_payload_validation_and_default_describe_with_payload() {
+    // Valid RGB8 and encoded payloads pass validation.
+    let rgb = MediaPayload::rgb8(4, 3, vec![128; 4 * 3 * 3]).expect("valid RGB8 payload");
+    assert_eq!(
+        rgb.format,
+        MediaPayloadFormat::Rgb8 {
+            width: 4,
+            height: 3
+        }
+    );
+    let enc = MediaPayload::encoded(vec![0x89, b'P', b'N', b'G']).expect("valid encoded payload");
+    assert_eq!(enc.format, MediaPayloadFormat::Encoded);
+
+    // Empty, zero-dimension, mismatched-length, and oversized payloads fail closed.
+    assert!(matches!(
+        MediaPayload::encoded(Vec::new()),
+        Err(MediaError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        MediaPayload::rgb8(0, 4, Vec::new()),
+        Err(MediaError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        MediaPayload::rgb8(4, 4, vec![0; 10]),
+        Err(MediaError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        MediaPayload::encoded(vec![0; MAX_MEDIA_PAYLOAD_BYTES + 1]),
+        Err(MediaError::PayloadTooLarge {
+            size,
+            max: MAX_MEDIA_PAYLOAD_BYTES
+        }) if size == MAX_MEDIA_PAYLOAD_BYTES + 1
+    ));
+
+    // Default `describe_with_payload` delegates cleanly to `describe`.
+    let metadata = MediaMetadata {
+        uri: "https://cdn.example.org/banner.png".to_owned(),
+        kind: MediaKind::Image,
+        mime_type: "image/png".to_owned(),
+        width: Some(4),
+        height: Some(3),
+        duration_ms: None,
+        alt_text: Some("Banner".to_owned()),
+    };
+    let desc =
+        block_on_ready(MetadataFallbackDescriber.describe_with_payload(&metadata, Some(&rgb)))
+            .expect("fallback describe_with_payload should succeed");
+    assert_eq!(desc.summary, "Banner");
+    assert_eq!(desc.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(desc.provenance, "https://cdn.example.org/banner.png");
+}
+
+#[cfg(feature = "ocr")]
+#[test]
+fn ocrs_media_describer_enforces_navigation_policy_taint_and_payload_validation() {
+    use media_describer::OcrsMediaDescriber;
+
+    let describer = OcrsMediaDescriber::from_params(ocrs::OcrEngineParams::default())
+        .expect("default ocrs engine initializes");
+
+    // 1. Disallowed URI fails closed before touching payload bytes.
+    let bad_meta = MediaMetadata {
+        uri: "file:///etc/passwd".to_owned(),
+        kind: MediaKind::Image,
+        mime_type: "image/png".to_owned(),
+        width: Some(4),
+        height: Some(4),
+        duration_ms: None,
+        alt_text: None,
+    };
+    let rgb = MediaPayload::rgb8(4, 4, vec![255; 4 * 4 * 3]).expect("valid 4x4 rgb8");
+    assert!(matches!(
+        block_on_ready(describer.describe_with_payload(&bad_meta, Some(&rgb))),
+        Err(MediaError::InvalidUri(_))
+    ));
+
+    // 2. Oversized or non-RGB8 payloads fail closed.
+    let valid_meta = MediaMetadata {
+        uri: "https://cdn.example.org/scan.png".to_owned(),
+        kind: MediaKind::Image,
+        mime_type: "image/png".to_owned(),
+        width: Some(4),
+        height: Some(4),
+        duration_ms: None,
+        alt_text: Some("Scanned receipt".to_owned()),
+    };
+    let oversized = MediaPayload {
+        bytes: vec![0; MAX_MEDIA_PAYLOAD_BYTES + 1],
+        format: MediaPayloadFormat::Encoded,
+    };
+    assert!(matches!(
+        block_on_ready(describer.describe_with_payload(&valid_meta, Some(&oversized))),
+        Err(MediaError::PayloadTooLarge { .. })
+    ));
+
+    let encoded = MediaPayload::encoded(vec![0x89, b'P', b'N', b'G']).expect("encoded");
+    assert!(matches!(
+        block_on_ready(describer.describe_with_payload(&valid_meta, Some(&encoded))),
+        Err(MediaError::InvalidPayload(_))
+    ));
+
+    // 3. Metadata-only call (`None` payload) preserves taint provenance and succeeds.
+    let meta_only = block_on_ready(describer.describe_with_payload(&valid_meta, None))
+        .expect("metadata-only ocrs call succeeds");
+    assert_eq!(meta_only.summary, "Scanned receipt");
+    assert_eq!(meta_only.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(meta_only.provenance, "https://cdn.example.org/scan.png");
+
+    // 4. Valid RGB8 payload runs through `ocrs` (with default empty model params, returns OcrFailed
+    //    or Ok(None) cleanly without panicking).
+    let res = block_on_ready(describer.describe_with_payload(&valid_meta, Some(&rgb)));
+    match res {
+        Ok(desc) => {
+            assert_eq!(desc.trust, TrustLevel::UntrustedWebContent);
+            assert_eq!(desc.provenance, "https://cdn.example.org/scan.png");
+        }
+        Err(MediaError::OcrFailed(_)) => {}
+        Err(other) => panic!("unexpected error from ocrs describer: {other:?}"),
+    }
+}
+
+#[cfg(feature = "candle")]
+#[test]
+fn candle_captioning_seam_prepares_normalized_cpu_tensor_and_enforces_policy() {
+    use media_describer::CandleCaptioningSeam;
+
+    let seam = CandleCaptioningSeam::new_cpu();
+    let payload = MediaPayload::rgb8(
+        3,
+        2,
+        vec![
+            0, 127, 255, 255, 0, 127, 0, 0, 0, 255, 255, 255, 64, 128, 192, 10, 20, 30,
+        ],
+    )
+    .expect("valid 3x2 rgb8");
+    let tensor = seam
+        .prepare_rgb8_tensor(&payload)
+        .expect("tensor preparation should succeed");
+    assert_eq!(tensor.dims(), &[2, 3, 3]);
+
+    let valid_meta = MediaMetadata {
+        uri: "https://cdn.example.org/photo.jpg".to_owned(),
+        kind: MediaKind::Image,
+        mime_type: "image/jpeg".to_owned(),
+        width: Some(3),
+        height: Some(2),
+        duration_ms: None,
+        alt_text: Some("Sample photo".to_owned()),
+    };
+    let desc = block_on_ready(seam.describe_with_payload(&valid_meta, Some(&payload)))
+        .expect("candle seam describe_with_payload should succeed");
+    assert_eq!(desc.summary, "Sample photo");
+    assert_eq!(desc.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(desc.provenance, "https://cdn.example.org/photo.jpg");
+
+    let bad_meta = MediaMetadata {
+        uri: "http://127.0.0.1/private.png".to_owned(),
+        ..valid_meta
+    };
+    assert!(matches!(
+        block_on_ready(seam.describe_with_payload(&bad_meta, Some(&payload))),
+        Err(MediaError::InvalidUri(_))
+    ));
 }

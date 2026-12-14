@@ -25,7 +25,8 @@ pub use self::media::{
 pub use self::style::{ComputedStyle, CssDisplay, CssRule, CssWhiteSpace};
 
 use self::css::{
-    ParsedCompoundSelector, ParsedSelector, SelectorIndex, apply_css_declaration, apply_ua_defaults,
+    Combinator, ParsedCompoundSelector, ParsedSelector, SelectorIndex, apply_css_declaration,
+    apply_ua_defaults, split_important_value,
 };
 use self::parser::ArenaTreeSink;
 
@@ -461,22 +462,54 @@ impl DomDocument {
                 // Apply UA defaults based on HTML tag.
                 apply_ua_defaults(el, &mut style);
 
-                // Apply matching stylesheet rules in specificity order using indexed buckets.
+                // Apply matching stylesheet rules in specificity order using indexed buckets,
+                // honoring CSS Cascade Level 4 `!important` precedence:
+                // normal stylesheet -> normal inline -> !important stylesheet -> !important inline.
+                let inline_decls = el.attr("style").map(parse_css_declarations);
+
                 if !rules.is_empty() {
                     matched.clear();
                     self.collect_matching_rules(node_id, el, selector_index, &mut matched);
                     matched.sort_unstable_by_key(|&(spec, order)| (spec, order));
                     for &(_, order) in &matched {
                         for (prop, val) in &rules[order].declarations {
+                            let (_, is_important) = split_important_value(val);
+                            if !is_important {
+                                apply_css_declaration(prop, val, &mut style);
+                            }
+                        }
+                    }
+                }
+
+                // Normal inline `style="..."` overrides normal stylesheet declarations.
+                if let Some(ref decls) = inline_decls {
+                    for (prop, val) in decls {
+                        let (_, is_important) = split_important_value(val);
+                        if !is_important {
                             apply_css_declaration(prop, val, &mut style);
                         }
                     }
                 }
 
-                // Apply inline `style="..."` with highest specificity.
-                if let Some(inline) = el.attr("style") {
-                    for (prop, val) in parse_css_declarations(inline) {
-                        apply_css_declaration(&prop, &val, &mut style);
+                // `!important` stylesheet declarations override normal inline styles.
+                if !rules.is_empty() {
+                    for &(_, order) in &matched {
+                        for (prop, val) in &rules[order].declarations {
+                            let (_, is_important) = split_important_value(val);
+                            if is_important {
+                                apply_css_declaration(prop, val, &mut style);
+                            }
+                        }
+                    }
+                }
+
+                // `!important` inline declarations have the highest author precedence.
+                if let Some(ref decls) = inline_decls {
+                    for (prop, val) in decls {
+                        let (_, is_important) = split_important_value(val);
+                        if is_important {
+                            apply_css_declaration(prop, val, &mut style);
+                        }
                     }
                 }
             }
@@ -538,7 +571,7 @@ impl DomDocument {
             if !sel.rightmost.matches_element(el) {
                 continue;
             }
-            if !sel.ancestors.is_empty() && !self.ancestors_match(node_id, &sel.ancestors) {
+            if !sel.combinators.is_empty() && !self.combinators_match(node_id, &sel.combinators) {
                 continue;
             }
             if let Some(existing) = matched.iter_mut().find(|(_, order)| *order == sel.rule_idx) {
@@ -551,28 +584,117 @@ impl DomDocument {
         }
     }
 
-    fn ancestors_match(&self, node_id: DomNodeId, ancestors: &[ParsedCompoundSelector]) -> bool {
-        let mut current = self.nodes.get(node_id).and_then(|n| n.parent);
-        for part in ancestors.iter().rev() {
-            let mut found = None;
-            while let Some(anc_id) = current {
-                if let Some(DomNode {
-                    data: DomNodeData::Element(anc_el),
-                    ..
-                }) = self.nodes.get(anc_id)
-                    && part.matches_element(anc_el)
-                {
-                    found = Some(anc_id);
-                    break;
-                }
-                current = self.nodes.get(anc_id).and_then(|n| n.parent);
+    fn combinators_match(
+        &self,
+        node_id: DomNodeId,
+        combinators: &[(Combinator, ParsedCompoundSelector)],
+    ) -> bool {
+        // Iterative right-to-left matcher bounded by MAX_DOM_DEPTH to avoid stack overflow.
+        let mut stack: Vec<(DomNodeId, usize)> = vec![(node_id, combinators.len())];
+        let mut steps = 0usize;
+        const MAX_MATCH_STEPS: usize = MAX_DOM_DEPTH * 8;
+
+        while let Some((curr_id, remaining)) = stack.pop() {
+            if remaining == 0 {
+                return true;
             }
-            let Some(matched_anc) = found else {
+            steps += 1;
+            if steps > MAX_MATCH_STEPS {
                 return false;
-            };
-            current = self.nodes.get(matched_anc).and_then(|n| n.parent);
+            }
+
+            let (comb, expected) = &combinators[remaining - 1];
+            match comb {
+                Combinator::Child => {
+                    if let Some(parent_id) = self.parent_element(curr_id)
+                        && self.element_matches(parent_id, expected)
+                    {
+                        stack.push((parent_id, remaining - 1));
+                    }
+                }
+                Combinator::Descendant => {
+                    let mut anc = self.parent_element(curr_id);
+                    let mut depth = 0usize;
+                    while let Some(anc_id) = anc {
+                        if depth >= MAX_DOM_DEPTH {
+                            break;
+                        }
+                        if self.element_matches(anc_id, expected) {
+                            stack.push((anc_id, remaining - 1));
+                        }
+                        anc = self.parent_element(anc_id);
+                        depth += 1;
+                    }
+                }
+                Combinator::AdjacentSibling => {
+                    if let Some(prev_id) = self.previous_element_sibling(curr_id)
+                        && self.element_matches(prev_id, expected)
+                    {
+                        stack.push((prev_id, remaining - 1));
+                    }
+                }
+                Combinator::GeneralSibling => {
+                    let mut prev = self.previous_element_sibling(curr_id);
+                    let mut depth = 0usize;
+                    while let Some(prev_id) = prev {
+                        if depth >= MAX_DOM_DEPTH {
+                            break;
+                        }
+                        if self.element_matches(prev_id, expected) {
+                            stack.push((prev_id, remaining - 1));
+                        }
+                        prev = self.previous_element_sibling(prev_id);
+                        depth += 1;
+                    }
+                }
+            }
         }
-        true
+        false
+    }
+
+    fn element_matches(&self, id: DomNodeId, expected: &ParsedCompoundSelector) -> bool {
+        matches!(
+            self.nodes.get(id),
+            Some(DomNode {
+                data: DomNodeData::Element(el),
+                ..
+            }) if expected.matches_element(el)
+        )
+    }
+
+    fn parent_element(&self, id: DomNodeId) -> Option<DomNodeId> {
+        let mut curr = self.nodes.get(id).and_then(|n| n.parent);
+        while let Some(pid) = curr {
+            if matches!(
+                self.nodes.get(pid),
+                Some(DomNode {
+                    data: DomNodeData::Element(_),
+                    ..
+                })
+            ) {
+                return Some(pid);
+            }
+            curr = self.nodes.get(pid).and_then(|n| n.parent);
+        }
+        None
+    }
+
+    fn previous_element_sibling(&self, id: DomNodeId) -> Option<DomNodeId> {
+        let parent_id = self.nodes.get(id).and_then(|n| n.parent)?;
+        let siblings = &self.nodes.get(parent_id)?.children;
+        let pos = siblings.iter().position(|&child| child == id)?;
+        for &sib_id in siblings[..pos].iter().rev() {
+            if matches!(
+                self.nodes.get(sib_id),
+                Some(DomNode {
+                    data: DomNodeData::Element(_),
+                    ..
+                })
+            ) {
+                return Some(sib_id);
+            }
+        }
+        None
     }
 }
 

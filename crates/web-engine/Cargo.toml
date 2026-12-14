@@ -26,6 +26,8 @@ adblock = ["dep:adblock"]
 
 [dependencies]
 html5ever.workspace = true
+muskitty-css-parser.workspace = true
+whatlang.workspace = true
 miniz_oxide.workspace = true
 serde.workspace = true
 thiserror.workspace = true

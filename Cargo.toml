@@ -34,6 +34,8 @@ thiserror = { version = "2.0", default-features = false, features = ["std"] }
 
 # Phase 2 Pure-Rust web engine & document normalization dependencies
 html5ever = { version = "0.40", default-features = false }
+muskitty-css-parser = { version = "0.3", default-features = false }
+whatlang = { version = "0.18", default-features = false }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size"] }
 boa_engine = { version = "0.22", default-features = false }
@@ -43,6 +45,7 @@ tantivy = { version = "0.27", default-features = false, features = ["stopwords",
 yolowdoc = { version = "0.2", default-features = false }
 yolowpdf = { version = "0.3", default-features = false }
 ocrs = { version = "0.14", default-features = false, features = ["rten"] }
+candle-core = { version = "0.11", default-features = false }
 
 # Opt-in Pure-Rust TLS / HTTPS transport dependencies (ADR 0005, feature `net` in web-engine)
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }

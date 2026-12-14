@@ -14,8 +14,15 @@ pub mod metadata;
 /// Functional and visual web page description generator for humans, AI agents, and LLMs.
 pub mod site_description;
 
+#[cfg(feature = "candle")]
+pub use describer::CandleCaptioningSeam;
+#[cfg(feature = "ocr")]
+pub use describer::OcrsMediaDescriber;
 pub use describer::{BoxFuture, MediaDescriber, MediaError, MetadataFallbackDescriber};
-pub use metadata::{MediaDescription, MediaKind, MediaMetadata};
+pub use metadata::{
+    MAX_MEDIA_PAYLOAD_BYTES, MediaDescription, MediaKind, MediaMetadata, MediaPayload,
+    MediaPayloadFormat,
+};
 pub use site_description::{
     ControlKind, ControlState, DEFAULT_MAX_OUTPUT_BYTES, DescribedFeature,
     FunctionalVisualSiteDescriber, InteractiveFeatureDescriptor, RegionFeatureGroup,

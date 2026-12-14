@@ -4,8 +4,8 @@
 //!
 //! # Un-bypassable Security Boundary Invariant
 //!
-//! Every mode—both [`TabContextMode::DualIsolated`] (default) and
-//! [`TabContextMode::UnifiedShared`] (explicit human opt-in with risk acknowledgment)—always
+//! Every mode—both [`browser_core::TabContextMode::DualIsolated`] (default) and
+//! [`browser_core::TabContextMode::UnifiedShared`] (explicit human opt-in with risk acknowledgment)—always
 //! displays and enforces that **Agent Terminal Sandboxing & HITL Gate remain strictly enforced**.
 
 use std::collections::BTreeMap;

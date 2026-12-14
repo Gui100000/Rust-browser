@@ -934,3 +934,77 @@ fn sanitize_display_text_and_assess_action_risk_strip_bidi_zero_width_and_contro
         .expect("eval ok");
     assert!(matches!(denied, PreAuthorizationDecision::Denied { .. }));
 }
+
+#[test]
+fn untrusted_web_content_readonly_is_denied_and_never_consumes_allow_once_grant() {
+    let store = PreAuthorizationStore::new();
+    let scope = PreAuthorizationScope::new(
+        "https://checkout.example.com",
+        "checkout.submit",
+        Some("checkout-agent".to_owned()),
+    )
+    .expect("valid scope");
+
+    let grant = store
+        .grant_with_message(
+            TrustLevel::UserDirect,
+            scope,
+            GrantDuration::AllowOnce,
+            ActionRiskLevel::High,
+            "One-time checkout approval for trusted agent",
+            Some("private test directive"),
+        )
+        .expect("UserDirect grant ok");
+    assert!(
+        store
+            .is_grant_active(&grant.grant_id)
+            .expect("active check")
+    );
+
+    // UntrustedWebContent claiming ReadOnly sensitivity must be unconditionally denied
+    // without acquiring/mutating grant consumption counters.
+    let untrusted_decision = store
+        .evaluate_and_consume(
+            "https://checkout.example.com",
+            "checkout.submit",
+            ActionSensitivity::ReadOnly,
+            TrustLevel::UntrustedWebContent,
+            Some("checkout-agent"),
+            None,
+        )
+        .expect("eval ok");
+    assert!(
+        matches!(untrusted_decision, PreAuthorizationDecision::Denied { .. }),
+        "expected Denied for UntrustedWebContent, got {untrusted_decision:?}"
+    );
+    assert!(
+        store
+            .is_grant_active(&grant.grant_id)
+            .expect("active check"),
+        "AllowOnce grant must remain unconsumed after UntrustedWebContent probe"
+    );
+
+    // Legitimate ExternalToolOutput caller can still consume the unspent AllowOnce grant.
+    let trusted_decision = store
+        .evaluate_and_consume(
+            "https://checkout.example.com",
+            "checkout.submit",
+            ActionSensitivity::ReadOnly,
+            TrustLevel::ExternalToolOutput,
+            Some("checkout-agent"),
+            None,
+        )
+        .expect("eval ok");
+    assert_eq!(
+        trusted_decision,
+        PreAuthorizationDecision::Allowed {
+            grant_id: grant.grant_id.clone(),
+            remaining_uses: Some(0),
+        }
+    );
+    assert!(
+        !store
+            .is_grant_active(&grant.grant_id)
+            .expect("active check")
+    );
+}

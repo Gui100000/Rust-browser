@@ -543,3 +543,66 @@ fn export_artifact_prefix_enforces_path_confinement_against_traversal_dotfile_an
         }
     }
 }
+
+#[test]
+fn prepare_agent_copy_payload_rejects_parent_traversal_and_symlinks() {
+    let temp = TempExportDir::new("exact_copy_traversal_symlink");
+    let doc = build_exact_copy(
+        "sensitive export text exceeding inline limit",
+        ExactCopyScope::Selection,
+        None,
+    );
+    let cfg = ExactCopyExportConfig {
+        max_inline_chars: 1,
+        preview_chars: 16,
+        include_marked_artifact: true,
+        artifact_prefix: "sec".to_owned(),
+    };
+
+    // Parent traversal in export_dir must be rejected without creating files.
+    let traversal_dir = temp.path().join("..").join("should_not_exist_exact_copy");
+    let traversal_res = prepare_agent_copy_payload(doc.clone(), &traversal_dir, &cfg);
+    assert!(
+        traversal_res.is_err(),
+        "export_dir containing `..` must be rejected"
+    );
+    assert!(!traversal_dir.exists());
+
+    #[cfg(unix)]
+    {
+        // Symlink export_dir must be rejected.
+        let outside = TempExportDir::new("exact_copy_symlink_dir_target");
+        fs::create_dir_all(temp.path()).expect("create temp dir");
+        fs::create_dir_all(outside.path()).expect("create outside dir");
+        let link_dir = temp.path().join("link_export_dir");
+        std::os::unix::fs::symlink(outside.path(), &link_dir).expect("create symlink export_dir");
+        let symlink_dir_res = prepare_agent_copy_payload(doc.clone(), &link_dir, &cfg);
+        assert!(
+            symlink_dir_res.is_err(),
+            "symlink export_dir must be rejected"
+        );
+        assert_eq!(
+            std::fs::read_dir(outside.path()).expect("read dir").count(),
+            0
+        );
+
+        // Pre-existing symlink at raw artifact target must be rejected before fs::write.
+        let safe_dir = temp.path().join("safe_export");
+        std::fs::create_dir_all(&safe_dir).expect("create safe_dir");
+        let victim_file = outside.path().join("victim.txt");
+        std::fs::write(&victim_file, b"original-untouched").expect("write victim");
+        let short_hash = &doc.stats.sha256[..16];
+        let raw_link = safe_dir.join(format!("sec_{short_hash}_raw.txt"));
+        std::os::unix::fs::symlink(&victim_file, &raw_link).expect("create raw artifact symlink");
+
+        let symlink_artifact_res = prepare_agent_copy_payload(doc, &safe_dir, &cfg);
+        assert!(
+            symlink_artifact_res.is_err(),
+            "symlink artifact path must be rejected before fs::write"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_file).expect("read victim"),
+            "original-untouched"
+        );
+    }
+}

@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use agent_mcp::{
-    AgentError, AsyncSharedStateOrchestrator, MCP_ERR_TAINT_DENIED, McpJsonRpcDispatcher,
-    McpToolCall, SharedStateOrchestrator, mcp_tool_catalog,
+    AgentError, AsyncMcpServerInterface, AsyncSharedStateOrchestrator, MCP_ERR_TAINT_DENIED,
+    McpJsonRpcDispatcher, McpServerInterface, McpToolCall, SharedStateOrchestrator,
+    mcp_tool_catalog,
 };
 use browser_core::{
     ActionLogFilter, ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, StoragePartitionId,
@@ -597,4 +598,236 @@ fn sync_and_async_exact_copy_inline_and_auto_export_above_10000_chars() {
     // Clean up temporary export directories.
     let _ = fs::remove_dir_all(&sync_export_dir);
     let _ = fs::remove_dir_all(&async_export_dir);
+}
+
+#[test]
+fn exact_copy_text_blocks_external_export_dir_confines_user_direct_and_gates_disk_exports() {
+    let sync_root = unique_temp_dir("exact_copy_confined_sync");
+    let async_root = unique_temp_dir("exact_copy_confined_async");
+    fs::create_dir_all(&sync_root).expect("create sync root");
+    fs::create_dir_all(&async_root).expect("create async root");
+
+    let outside_target = unique_temp_dir("exact_copy_outside_target");
+    let nested_external_target = outside_target.join("nested_attacker_dir");
+
+    let mut sync_orch =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    sync_orch.set_exact_copy_export_dir(Some(sync_root.clone()));
+
+    let async_orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new());
+    async_orch
+        .register_tab(TabId(1), StoragePartitionId("session:tab-1".to_owned()))
+        .expect("register tab 1");
+    async_orch.set_exact_copy_export_dir(Some(async_root.clone()));
+
+    // 1. ExternalToolOutput with max_inline_chars: 1 and caller-supplied nested export_dir
+    //    must be denied with TaintDenied and create zero directories or files on disk.
+    let external_override_call = McpToolCall {
+        tool_name: "exact_copy_text".to_owned(),
+        arguments: json!({
+            "raw_text": "attacker payload that exceeds 1 char",
+            "max_inline_chars": 1,
+            "export_dir": nested_external_target.to_string_lossy(),
+        }),
+        trust: TrustLevel::ExternalToolOutput,
+        tab_id: Some(TabId(1)),
+        actor: Some(ActorIdentity::AutonomousAgent {
+            agent_id: "external-agent".to_owned(),
+        }),
+        correlation_id: None,
+    };
+    let sync_ext_err = sync_orch
+        .handle_tool_call(external_override_call.clone())
+        .expect_err("ExternalToolOutput export_dir override must be denied on sync orchestrator");
+    assert!(
+        matches!(sync_ext_err, AgentError::TaintDenied(_)),
+        "expected TaintDenied, got {sync_ext_err:?}"
+    );
+    let async_ext_err = poll_ready(async_orch.handle_tool_call(external_override_call))
+        .expect_err("ExternalToolOutput export_dir override must be denied on async orchestrator");
+    assert!(
+        matches!(async_ext_err, AgentError::TaintDenied(_)),
+        "expected TaintDenied, got {async_ext_err:?}"
+    );
+    assert!(
+        !outside_target.exists() && !nested_external_target.exists(),
+        "ExternalToolOutput export_dir override must create zero directories or files on disk"
+    );
+
+    // 2. ExternalToolOutput disk export WITHOUT export_dir (max_inline_chars: 1) must trigger
+    //    HumanApprovalRequired via LocalFileUpload taint policy (entering Zero-Token Sleep)
+    //    and write zero files.
+    let mut approval_sync_orch =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    approval_sync_orch.set_exact_copy_export_dir(Some(sync_root.clone()));
+
+    let external_disk_export_call = McpToolCall {
+        tool_name: "exact_copy_text".to_owned(),
+        arguments: json!({
+            "raw_text": "external disk export payload",
+            "max_inline_chars": 1,
+        }),
+        trust: TrustLevel::ExternalToolOutput,
+        tab_id: Some(TabId(1)),
+        actor: Some(ActorIdentity::AutonomousAgent {
+            agent_id: "external-agent".to_owned(),
+        }),
+        correlation_id: None,
+    };
+    let sync_approval_err = approval_sync_orch
+        .handle_tool_call(external_disk_export_call.clone())
+        .expect_err("ExternalToolOutput disk export must require human approval (sync)");
+    assert!(
+        matches!(sync_approval_err, AgentError::HumanApprovalRequired(_)),
+        "expected HumanApprovalRequired, got {sync_approval_err:?}"
+    );
+    let async_approval_err = poll_ready(async_orch.handle_tool_call(external_disk_export_call))
+        .expect_err("ExternalToolOutput disk export must require human approval (async)");
+    assert!(
+        matches!(async_approval_err, AgentError::HumanApprovalRequired(_)),
+        "expected HumanApprovalRequired, got {async_approval_err:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&sync_root).expect("read sync root").count(),
+        0,
+        "sync root must remain empty when human approval is required"
+    );
+    assert_eq!(
+        fs::read_dir(&async_root).expect("read async root").count(),
+        0,
+        "async root must remain empty when human approval is required"
+    );
+
+    // 3. UserDirect export_dir with `..` traversal must fail closed with TaintDenied.
+    let traversal_path = sync_root.join("..").join("escaped_traversal_dir");
+    let traversal_call = McpToolCall {
+        tool_name: "exact_copy_text".to_owned(),
+        arguments: json!({
+            "raw_text": "user direct traversal attempt",
+            "max_inline_chars": 1,
+            "export_dir": traversal_path.to_string_lossy(),
+        }),
+        trust: TrustLevel::UserDirect,
+        tab_id: Some(TabId(1)),
+        actor: Some(ActorIdentity::Human),
+        correlation_id: None,
+    };
+    let traversal_err = sync_orch
+        .handle_tool_call(traversal_call)
+        .expect_err("UserDirect `..` traversal must be denied");
+    assert!(
+        matches!(traversal_err, AgentError::TaintDenied(_)),
+        "expected TaintDenied for `..` traversal, got {traversal_err:?}"
+    );
+    assert!(!traversal_path.exists());
+
+    // 4. UserDirect export_dir pointing outside configured root must fail closed with TaintDenied.
+    let outside_call = McpToolCall {
+        tool_name: "exact_copy_text".to_owned(),
+        arguments: json!({
+            "raw_text": "user direct outside root attempt",
+            "max_inline_chars": 1,
+            "export_dir": outside_target.to_string_lossy(),
+        }),
+        trust: TrustLevel::UserDirect,
+        tab_id: Some(TabId(1)),
+        actor: Some(ActorIdentity::Human),
+        correlation_id: None,
+    };
+    let outside_err = sync_orch
+        .handle_tool_call(outside_call)
+        .expect_err("UserDirect outside export_dir must be denied");
+    assert!(
+        matches!(outside_err, AgentError::TaintDenied(_)),
+        "expected TaintDenied for outside root, got {outside_err:?}"
+    );
+    assert!(!outside_target.exists());
+
+    // 5. UserDirect export_dir pointing to or traversing a symlink must fail closed with TaintDenied.
+    #[cfg(unix)]
+    {
+        let symlink_outside = unique_temp_dir("exact_copy_symlink_outside");
+        fs::create_dir_all(&symlink_outside).expect("create symlink outside target");
+        let escape_link = sync_root.join("escape_link");
+        std::os::unix::fs::symlink(&symlink_outside, &escape_link).expect("create escape symlink");
+
+        for target in [escape_link.clone(), escape_link.join("nested_subdir")] {
+            let symlink_call = McpToolCall {
+                tool_name: "exact_copy_text".to_owned(),
+                arguments: json!({
+                    "raw_text": "user direct symlink escape attempt",
+                    "max_inline_chars": 1,
+                    "export_dir": target.to_string_lossy(),
+                }),
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(1)),
+                actor: Some(ActorIdentity::Human),
+                correlation_id: None,
+            };
+            let symlink_err = sync_orch
+                .handle_tool_call(symlink_call)
+                .expect_err("UserDirect symlink escape must be denied");
+            assert!(
+                matches!(symlink_err, AgentError::TaintDenied(_)),
+                "expected TaintDenied for symlink escape {}, got {symlink_err:?}",
+                target.display()
+            );
+        }
+        assert_eq!(
+            fs::read_dir(&symlink_outside)
+                .expect("read symlink outside")
+                .count(),
+            0,
+            "symlink target directory must remain untouched"
+        );
+        let _ = fs::remove_dir_all(&symlink_outside);
+    }
+
+    // 6. UserDirect export_dir override with no configured export root must fail closed with TaintDenied.
+    let mut unconfigured_orch =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let missing_root_call = McpToolCall {
+        tool_name: "exact_copy_text".to_owned(),
+        arguments: json!({
+            "raw_text": "user direct missing root attempt",
+            "max_inline_chars": 1,
+            "export_dir": outside_target.to_string_lossy(),
+        }),
+        trust: TrustLevel::UserDirect,
+        tab_id: Some(TabId(1)),
+        actor: Some(ActorIdentity::Human),
+        correlation_id: None,
+    };
+    let missing_root_err = unconfigured_orch
+        .handle_tool_call(missing_root_call)
+        .expect_err("UserDirect override without configured export root must be denied");
+    assert!(
+        matches!(missing_root_err, AgentError::TaintDenied(_)),
+        "expected TaintDenied for missing root, got {missing_root_err:?}"
+    );
+    assert!(!outside_target.exists());
+
+    // 7. UserDirect export_dir override to a non-existent nested subdir inside configured root succeeds.
+    let allowed_nested = sync_root.join("sub").join("nested_allowed");
+    let allowed_call = McpToolCall {
+        tool_name: "exact_copy_text".to_owned(),
+        arguments: json!({
+            "raw_text": "user direct confined nested export",
+            "max_inline_chars": 1,
+            "export_dir": allowed_nested.to_string_lossy(),
+        }),
+        trust: TrustLevel::UserDirect,
+        tab_id: Some(TabId(1)),
+        actor: Some(ActorIdentity::Human),
+        correlation_id: None,
+    };
+    let allowed_resp = sync_orch
+        .handle_tool_call(allowed_call)
+        .expect("UserDirect nested subdir inside configured root should succeed");
+    assert_eq!(allowed_resp.payload["delivery"], json!("exported_artifact"));
+    assert!(allowed_nested.exists());
+
+    let _ = fs::remove_dir_all(&sync_root);
+    let _ = fs::remove_dir_all(&async_root);
+    let _ = fs::remove_dir_all(&outside_target);
 }

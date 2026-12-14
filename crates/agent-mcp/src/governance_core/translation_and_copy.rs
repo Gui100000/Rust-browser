@@ -1,8 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::PoisonError;
 
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, TabId, TrustLevel,
+    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, TabId, TrustLevel,
     redact_sensitive_text,
 };
 use file_normalizer::exact_copy::{
@@ -19,7 +19,9 @@ use web_engine::{
 use crate::protocol::{AgentError, McpToolResponse};
 use crate::session_handoff::HandoffArtifactRef;
 
-use super::{GovernanceServices, record_mcp_action_log};
+use super::{
+    GateOutcome, GovernanceCore, GovernanceServices, SansIoToolOutcome, record_mcp_action_log,
+};
 
 fn effective_target_language_json(override_mode: &AgentTranslationOverride) -> serde_json::Value {
     match override_mode {
@@ -519,81 +521,291 @@ fn parse_exact_copy_config(
     })
 }
 
+fn validate_and_confine_export_dir_override(
+    services: &GovernanceServices,
+    tab_id: TabId,
+    actor: &ActorIdentity,
+    caller_trust: TrustLevel,
+    correlation_id: Option<&str>,
+    val: &serde_json::Value,
+) -> Result<PathBuf, AgentError> {
+    let deny = |reason: String| -> AgentError {
+        services.record_audit(
+            actor.clone(),
+            caller_trust,
+            correlation_id,
+            Some(tab_id),
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Denied {
+                reason: reason.clone(),
+            },
+            format!("denied exact_copy_text export_dir override: {reason}"),
+        );
+        AgentError::TaintDenied(reason)
+    };
+
+    if caller_trust < TrustLevel::UserDirect {
+        return Err(deny(
+            "only UserDirect callers may override exact_copy_text `export_dir`".to_owned(),
+        ));
+    }
+
+    let raw_dir = val.as_str().ok_or_else(|| {
+        AgentError::Protocol("exact_copy_text argument `export_dir` must be a string".to_owned())
+    })?;
+    if raw_dir.trim().is_empty() || raw_dir.contains('\0') {
+        return Err(AgentError::Protocol(
+            "exact_copy_text `export_dir` must be a non-empty valid path".to_owned(),
+        ));
+    }
+
+    let override_path = Path::new(raw_dir);
+    if override_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(deny(
+            "exact_copy_text `export_dir` override must not contain parent-directory traversal (`..`)"
+                .to_owned(),
+        ));
+    }
+
+    let Some(configured_root) = services
+        .exact_copy_export_dir
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
+        return Err(deny(
+            "exact_copy_text `export_dir` override requires a configured export root".to_owned(),
+        ));
+    };
+
+    let canonical_root = std::fs::canonicalize(&configured_root).map_err(|_| {
+        deny(
+            "exact_copy_text configured export root does not exist or cannot be canonicalized"
+                .to_owned(),
+        )
+    })?;
+
+    let candidate = if override_path.is_absolute() {
+        override_path.to_path_buf()
+    } else {
+        canonical_root.join(override_path)
+    };
+
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(deny(
+                "exact_copy_text `export_dir` override must not point to a symlink".to_owned(),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(deny(
+                "exact_copy_text `export_dir` override could not be inspected safely".to_owned(),
+            ));
+        }
+    }
+
+    let mut nearest_existing: Option<&Path> = None;
+    for ancestor in candidate.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(deny(
+                        "exact_copy_text `export_dir` override traverses a symlink".to_owned(),
+                    ));
+                }
+                nearest_existing = Some(ancestor);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(deny(
+                    "exact_copy_text `export_dir` override ancestor could not be inspected safely"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
+    let Some(nearest_existing) = nearest_existing else {
+        return Err(deny(
+            "exact_copy_text `export_dir` override has no existing ancestor within the configured export root"
+                .to_owned(),
+        ));
+    };
+
+    let canonical_ancestor = std::fs::canonicalize(nearest_existing).map_err(|_| {
+        deny("exact_copy_text `export_dir` override ancestor cannot be canonicalized".to_owned())
+    })?;
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        return Err(deny(
+            "exact_copy_text `export_dir` override escapes the configured export root".to_owned(),
+        ));
+    }
+
+    if let Some((base, rel)) = nearest_existing
+        .strip_prefix(&configured_root)
+        .ok()
+        .map(|rel| (configured_root.as_path(), rel))
+        .or_else(|| {
+            nearest_existing
+                .strip_prefix(&canonical_root)
+                .ok()
+                .map(|rel| (canonical_root.as_path(), rel))
+        })
+    {
+        let mut cursor = base.to_path_buf();
+        for comp in rel.components() {
+            cursor.push(comp);
+            if std::fs::symlink_metadata(&cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(deny(
+                    "exact_copy_text `export_dir` override traverses a symlink within the export root"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
+    let remaining = candidate.strip_prefix(nearest_existing).map_err(|_| {
+        deny(
+            "exact_copy_text `export_dir` override could not be resolved within the export root"
+                .to_owned(),
+        )
+    })?;
+    if remaining
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(deny(
+            "exact_copy_text `export_dir` override contains disallowed path components".to_owned(),
+        ));
+    }
+
+    Ok(canonical_ancestor.join(remaining))
+}
+
 /// Executes the MCP `exact_copy_text` tool.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_exact_copy_text(
+    core: &GovernanceCore,
     services: &GovernanceServices,
     tab_id: TabId,
     arguments: &serde_json::Value,
     actor: &ActorIdentity,
     caller_trust: TrustLevel,
     correlation_id: Option<&str>,
-) -> Result<McpToolResponse, AgentError> {
-    let scope = parse_exact_copy_scope(arguments)?;
+) -> SansIoToolOutcome {
+    let scope = match parse_exact_copy_scope(arguments) {
+        Ok(scope) => scope,
+        Err(error) => {
+            return SansIoToolOutcome::Reject {
+                error,
+                trigger_handoff: None,
+            };
+        }
+    };
     let source_uri = match arguments.get("source_uri") {
         None | Some(serde_json::Value::Null) => None,
-        Some(val) => Some(
-            val.as_str()
-                .ok_or_else(|| {
-                    AgentError::Protocol(
+        Some(val) => match val.as_str() {
+            Some(s) => Some(s.to_owned()),
+            None => {
+                return SansIoToolOutcome::Reject {
+                    error: AgentError::Protocol(
                         "exact_copy_text argument `source_uri` must be a string".to_owned(),
-                    )
-                })?
-                .to_owned(),
-        ),
+                    ),
+                    trigger_handoff: None,
+                };
+            }
+        },
     };
 
     let export_dir_override: Option<PathBuf> = match arguments.get("export_dir") {
         None | Some(serde_json::Value::Null) => None,
-        Some(val) => {
-            if caller_trust == TrustLevel::UntrustedWebContent {
-                let deny_reason =
-                    "untrusted web content cannot override exact_copy_text `export_dir`".to_owned();
-                services.record_audit(
-                    actor.clone(),
-                    caller_trust,
-                    correlation_id,
-                    Some(tab_id),
-                    AuditEventKind::SensitiveAction,
-                    AuditOutcome::Denied {
-                        reason: deny_reason.clone(),
-                    },
-                    "denied untrusted exact_copy_text export_dir override",
-                );
-                return Err(AgentError::TaintDenied(deny_reason));
+        Some(val) => match validate_and_confine_export_dir_override(
+            services,
+            tab_id,
+            actor,
+            caller_trust,
+            correlation_id,
+            val,
+        ) {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                return SansIoToolOutcome::Reject {
+                    error,
+                    trigger_handoff: None,
+                };
             }
-            let raw_dir = val.as_str().ok_or_else(|| {
-                AgentError::Protocol(
-                    "exact_copy_text argument `export_dir` must be a string".to_owned(),
-                )
-            })?;
-            if raw_dir.trim().is_empty() || raw_dir.contains('\0') {
-                return Err(AgentError::Protocol(
-                    "exact_copy_text `export_dir` must be a non-empty valid path".to_owned(),
-                ));
-            }
-            Some(PathBuf::from(raw_dir))
+        },
+    };
+
+    let config = match parse_exact_copy_config(arguments) {
+        Ok(config) => config,
+        Err(error) => {
+            return SansIoToolOutcome::Reject {
+                error,
+                trigger_handoff: None,
+            };
         }
     };
 
-    let config = parse_exact_copy_config(arguments)?;
-
     let doc = if let Some(raw_val) = arguments.get("raw_text") {
-        let raw_text = raw_val.as_str().ok_or_else(|| {
-            AgentError::Protocol("exact_copy_text argument `raw_text` must be a string".to_owned())
-        })?;
+        let Some(raw_text) = raw_val.as_str() else {
+            return SansIoToolOutcome::Reject {
+                error: AgentError::Protocol(
+                    "exact_copy_text argument `raw_text` must be a string".to_owned(),
+                ),
+                trigger_handoff: None,
+            };
+        };
         build_exact_copy(raw_text, scope, source_uri)
     } else if let Some(html_val) = arguments.get("html") {
-        let html = html_val.as_str().ok_or_else(|| {
-            AgentError::Protocol("exact_copy_text argument `html` must be a string".to_owned())
-        })?;
+        let Some(html) = html_val.as_str() else {
+            return SansIoToolOutcome::Reject {
+                error: AgentError::Protocol(
+                    "exact_copy_text argument `html` must be a string".to_owned(),
+                ),
+                trigger_handoff: None,
+            };
+        };
         extract_exact_copy_from_html(html, scope, source_uri)
     } else {
-        return Err(AgentError::Protocol(
-            "exact_copy_text requires string argument `raw_text` or `html`".to_owned(),
-        ));
+        return SansIoToolOutcome::Reject {
+            error: AgentError::Protocol(
+                "exact_copy_text requires string argument `raw_text` or `html`".to_owned(),
+            ),
+            trigger_handoff: None,
+        };
     };
 
-    let (payload, handoff_artifacts) = prepare_exact_copy_document_inner(
+    if doc.stats.char_count > config.max_inline_chars
+        && caller_trust < TrustLevel::UserDirect
+        && let GateOutcome::Reject {
+            error,
+            trigger_handoff,
+        } = core.evaluate_taint_policy(
+            services,
+            caller_trust,
+            ActionSensitivity::LocalFileUpload,
+            tab_id,
+            actor,
+            correlation_id,
+        )
+    {
+        return SansIoToolOutcome::Reject {
+            error,
+            trigger_handoff,
+        };
+    }
+
+    let (payload, handoff_artifacts) = match prepare_exact_copy_document_inner(
         services,
         Some(tab_id),
         actor,
@@ -602,7 +814,15 @@ pub(crate) fn execute_exact_copy_text(
         doc,
         export_dir_override.as_deref(),
         &config,
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(error) => {
+            return SansIoToolOutcome::Reject {
+                error,
+                trigger_handoff: None,
+            };
+        }
+    };
 
     let response_payload = match payload {
         AgentCopyPayload::Inline(inline_doc) => json!({
@@ -623,7 +843,7 @@ pub(crate) fn execute_exact_copy_text(
         }),
     };
 
-    Ok(McpToolResponse {
+    SansIoToolOutcome::Response(McpToolResponse {
         success: true,
         payload: response_payload,
     })

@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use browser_core::{TaintedValue, TrustLevel};
+use browser_core::{RightsMetadata, TaintedValue, TrustLevel};
 use serde::{Deserialize, Serialize};
 use web_engine::SemanticGraph;
 
@@ -169,6 +169,8 @@ pub struct FourChannelBundleDir {
     pub audio_manifest_path: PathBuf,
     /// Path to the `audio/` media directory.
     pub audio_dir: PathBuf,
+    /// Path to the optional `rights_manifest.json` sidecar file, when rights metadata is present.
+    pub rights_manifest_path: Option<PathBuf>,
 }
 
 /// Complete 4-channel bundle pairing the in-memory [`NormalizedBundle`] (Layer 2) with rich
@@ -299,6 +301,9 @@ pub struct ProjectedNormalizedBundle {
     /// Lightweight audio manifest entries, when `media_manifests` is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audios: Option<Vec<MediaManifestEntry>>,
+    /// Optional structured rights, crawler opt-out, TDM reservation, and licensing metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights_metadata: Option<RightsMetadata>,
 }
 
 impl Default for ProjectedNormalizedBundle {
@@ -313,6 +318,7 @@ impl Default for ProjectedNormalizedBundle {
             images: None,
             videos: None,
             audios: None,
+            rights_metadata: None,
         }
     }
 }
@@ -370,6 +376,9 @@ pub struct NormalizedBundle {
     pub videos: Vec<MediaManifestEntry>,
     /// Lightweight manifest entries for discovered audio elements.
     pub audios: Vec<MediaManifestEntry>,
+    /// Optional structured rights, crawler opt-out, TDM reservation, and licensing metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights_metadata: Option<RightsMetadata>,
 }
 
 impl NormalizedBundle {
@@ -397,6 +406,7 @@ impl NormalizedBundle {
             images: selection.media_manifests.then(|| self.images.clone()),
             videos: selection.media_manifests.then(|| self.videos.clone()),
             audios: selection.media_manifests.then(|| self.audios.clone()),
+            rights_metadata: self.rights_metadata.clone(),
         }
     }
 
@@ -489,6 +499,17 @@ impl NormalizedBundle {
             serde_json::to_string_pretty(&manifests.audios).map_err(io::Error::other)?,
         )?;
 
+        let rights_manifest_path = if let Some(rights) = &self.rights_metadata {
+            let path = output_dir.join("rights_manifest.json");
+            fs::write(
+                &path,
+                serde_json::to_string_pretty(rights).map_err(io::Error::other)?,
+            )?;
+            Some(path)
+        } else {
+            None
+        };
+
         Ok(FourChannelBundleDir {
             root_dir: output_dir.to_path_buf(),
             content_md_path,
@@ -498,6 +519,7 @@ impl NormalizedBundle {
             video_dir,
             audio_manifest_path,
             audio_dir,
+            rights_manifest_path,
         })
     }
 }
@@ -522,4 +544,55 @@ pub fn write_video_manifests_json(
     let json = serialize_video_manifests_json(manifests).map_err(io::Error::other)?;
     fs::write(&video_manifest_path, json)?;
     Ok(video_manifest_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_bundle_omits_none_rights_metadata_and_deserializes_legacy_json() {
+        let legacy_json = r##"{
+            "trust": "untrusted_web_content",
+            "provenance": "https://example.org/doc",
+            "markdown": "# Hello"
+        }"##;
+        let parsed: ProjectedNormalizedBundle =
+            serde_json::from_str(legacy_json).expect("legacy projected bundle should deserialize");
+        assert_eq!(parsed.rights_metadata, None);
+
+        let serialized = serde_json::to_string(&parsed).expect("should serialize");
+        assert!(!serialized.contains("rights_metadata"));
+    }
+
+    #[test]
+    fn normalized_bundle_project_preserves_rights_metadata() {
+        let mut bundle = NormalizedBundle {
+            trust: TrustLevel::UntrustedWebContent,
+            provenance: "https://example.org/doc".to_owned(),
+            raw: RawChannel {
+                source_uri: "https://example.org/doc".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                content: "hello".to_owned(),
+            },
+            markdown: "hello".to_owned(),
+            semantic_graph: SemanticGraph::new("https://example.org/doc", "doc"),
+            code_blocks: Vec::new(),
+            images: Vec::new(),
+            videos: Vec::new(),
+            audios: Vec::new(),
+            rights_metadata: Some(RightsMetadata {
+                tdm_reservation: Some(true),
+                noai: true,
+                ..RightsMetadata::default()
+            }),
+        };
+
+        let projected = bundle.project(ChannelSelection::llm_compact());
+        assert_eq!(projected.rights_metadata, bundle.rights_metadata);
+
+        bundle.rights_metadata = None;
+        let projected_none = bundle.project(ChannelSelection::llm_compact());
+        assert_eq!(projected_none.rights_metadata, None);
+    }
 }

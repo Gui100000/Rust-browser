@@ -25,6 +25,7 @@ pub mod search;
 pub mod slicer;
 pub mod video;
 
+pub use browser_core::RightsMetadata;
 pub use bundle::{
     AudioManifestEntry, ChannelSelection, CodeBlock, CodeSourceStyle, FourChannelBundle,
     FourChannelBundleDir, FourChannelManifests, ImageManifestEntry, MediaManifestEntry,
@@ -39,7 +40,10 @@ pub use converters::YolowDocNormalizer;
 pub use converters::YolowPdfNormalizer;
 pub use converters::{NoopOcrTranscriber, OcrTranscriber, UniversalNormalizer};
 pub use html::HtmlNormalizer;
-pub use normalizer::{DocumentNormalizer, NormalizationInput, NormalizerError, PlainTextNormalizer};
+pub use normalizer::{
+    DocumentNormalizer, NormalizationHeaders, NormalizationInput, NormalizerError,
+    PlainTextNormalizer,
+};
 pub use search::{Bm25ChunkIndex, DocumentChunk, SearchHit, slice_markdown_into_chunks};
 pub use slicer::{Bm25Slicer, SlicedChunk};
 pub use video::{

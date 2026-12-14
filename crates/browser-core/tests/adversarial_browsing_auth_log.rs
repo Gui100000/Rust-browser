@@ -1695,21 +1695,77 @@ fn download_registry_fail_closed_filename_sanitization_and_adversarial_inputs() 
         Err(CoreError::ConfigError(_))
     ));
 
-    // 5. Adversarial Unicode bidi override (\u{202E}) and single leading-dot dotfiles:
-    //    Verify panic-free handling and that no path separators or traversal are introduced.
-    //    (Note: if browsing.rs is hardened in a future PR to reject Unicode Cf bidi format
-    //    characters or leading dots, both Ok and Err outcomes here remain verified safe.)
-    for adversarial_edge in ["invoice\u{202E}fdp.exe", ".env", ".bashrc"] {
-        match sanitize_download_filename(adversarial_edge) {
-            Ok(cleaned) => {
-                assert!(!cleaned.contains('/'));
-                assert!(!cleaned.contains('\\'));
-                assert!(!cleaned.contains(".."));
-                assert!(!cleaned.contains('\0'));
-            }
-            Err(CoreError::ConfigError(_)) => {}
-            Err(other) => panic!("unexpected error variant for '{adversarial_edge:?}': {other:?}"),
-        }
+    // 5. Adversarial Unicode bidi overrides (Trojan Source / RLO spoofing), zero-width format
+    //    characters, and leading-dot dotfiles:
+    //    Assert that bidi/zero-width characters are stripped and leading dots are neutralized.
+    let bidi_and_zero_width_chars = [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200B}', '\u{200C}',
+        '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{00AD}',
+    ];
+    for (raw, expected) in [
+        ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
+        ("invoice_\u{202E}fdp.exe", "invoice_fdp.exe"),
+        ("\u{202A}report\u{202C}.pdf", "report.pdf"),
+        ("\u{2066}doc\u{2069}\u{200E}\u{200F}\u{061C}.txt", "doc.txt"),
+        (
+            "re\u{200B}po\u{200C}rt\u{200D}\u{2060}\u{FEFF}.pdf",
+            "report.pdf",
+        ),
+        (".env", "env"),
+        (".bashrc", "bashrc"),
+        (".ssh", "ssh"),
+        ("\u{202E}.bashrc", "bashrc"),
+        ("\u{FEFF}.env", "env"),
+        (". .env", "env"),
+        ("\u{202E}", "download"),
+        ("\u{200B}\u{202E}\u{2066}\u{FEFF}", "download"),
+    ] {
+        let cleaned = sanitize_download_filename(raw).unwrap_or_else(|err| {
+            panic!("expected safe sanitized output for '{raw:?}', got {err:?}")
+        });
+        assert_eq!(cleaned, expected, "unexpected sanitization for '{raw:?}'");
+        assert!(!cleaned.starts_with('.'));
+        assert!(!cleaned.ends_with('.'));
+        assert!(!cleaned.contains('/'));
+        assert!(!cleaned.contains('\\'));
+        assert!(!cleaned.contains(".."));
+        assert!(!cleaned.contains('\0'));
+        assert!(
+            !cleaned
+                .chars()
+                .any(|ch| bidi_and_zero_width_chars.contains(&ch)),
+            "sanitized filename '{cleaned:?}' still contains bidi/zero-width character"
+        );
+    }
+
+    // Bidi/zero-width/leading-dot smuggling of traversal, trailing dots, percent-encoding, or
+    // Windows reserved device names must still fail closed.
+    for smuggled in [
+        ".\u{202E}.",
+        ".\u{200B}.",
+        "trailing.\u{202E}",
+        "a%2\u{200B}fb.txt",
+        "%2e\u{202E}%2e",
+        "CO\u{200B}N.txt",
+        "\u{202E}NUL",
+        ".CON",
+        ".aux.txt",
+    ] {
+        assert!(
+            matches!(
+                sanitize_download_filename(smuggled),
+                Err(CoreError::ConfigError(_))
+            ),
+            "sanitize_download_filename must reject smuggled payload '{smuggled:?}'"
+        );
+        assert!(
+            matches!(
+                registry.register("https://example.org/dl", smuggled, None),
+                Err(CoreError::ConfigError(_))
+            ),
+            "DownloadRegistry must reject smuggled payload '{smuggled:?}'"
+        );
     }
 
     // 6. Registry remained empty after all rejected filenames, and redacts secrets on valid register + failure.

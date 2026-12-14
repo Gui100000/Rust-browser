@@ -7,8 +7,8 @@ use web_engine::BoaJsRuntime;
 use web_engine::{
     AriaRole, CompatibilityAnalyzer, CompatibilitySeverity, DisabledJsRuntime, DomDocument,
     EngineError, EngineNavigationPolicy, JsExecutionLimits, JsPageContext, JsRuntime,
-    NoopContentBlocker, PureRustWebEngine, TokenBudgetFilter, WebEngineBackend, WebFeatureCategory,
-    compute_layout, extract_semantic_graph_from_dom,
+    LayoutViewport, NoopContentBlocker, PureRustWebEngine, TokenBudgetFilter, WebEngineBackend,
+    WebFeatureCategory, compute_layout, compute_layout_with_scale, extract_semantic_graph_from_dom,
 };
 
 struct SplitMix64 {
@@ -498,4 +498,83 @@ fn integration_volatility_filter_stable_node_ids_and_mutation_journal_sync() {
         .modified
         .iter()
         .any(|n| n.id == NodeId(1) && n.children.contains(&NodeId(50))));
+}
+
+#[test]
+fn integration_web_engine_scale_metrics_and_200_percent_zoom() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://docs.rust-browser.dev/guide",
+        r#"<html><head><title>Guide</title></head><body>
+            <h1>Cross-Device Architecture</h1>
+            <p>Modern desktop browser shells decouple rendering pipelines from host window chrome so that high-DPI scaling and 200 percent accessibility text zoom never clip navigation controls or distort page layout.</p>
+            <button>Submit Feedback</button>
+        </body></html>"#,
+    );
+
+    let base_som = engine.capture_set_of_mark(1280, 800);
+    assert_eq!(base_som.items.len(), 1);
+    let base_btn = base_som.items[0].bounds;
+
+    engine.set_viewport_metrics(1280, 800, 2.0, 2.0);
+    assert_eq!(
+        engine.viewport_metrics(),
+        LayoutViewport::new(1280, 800, 2.0, 2.0)
+    );
+    let zoomed_som = engine.capture_set_of_mark(1280, 800);
+    assert_eq!(zoomed_som.items.len(), 1);
+    let zoomed_btn = zoomed_som.items[0].bounds;
+    assert!(zoomed_btn.height > base_btn.height);
+    assert!(zoomed_btn.width > base_btn.width);
+
+    // Coordinates are snapped to the 2.0x pixel grid.
+    for val in [
+        zoomed_btn.x,
+        zoomed_btn.y,
+        zoomed_btn.width,
+        zoomed_btn.height,
+    ] {
+        let scaled = val * 2.0;
+        assert!((scaled - scaled.round()).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn fuzz_compute_layout_with_scale_handles_arbitrary_dom_and_extreme_scales() {
+    let mut rng = SplitMix64::new(0x5CA1_E002_2026_0002);
+    let edge_scales = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -5.0,
+        0.0,
+        0.5,
+        1.0,
+        2.0,
+        3.0,
+        12.0,
+    ];
+
+    for _ in 0..100 {
+        let html = rng.gen_html_fragment(24);
+        let doc = DomDocument::parse_html(&html);
+        let width = rng.gen_range(1600) as u32;
+        let height = rng.gen_range(1200) as u32;
+        let scale_factor = edge_scales[rng.gen_range(edge_scales.len())];
+        let font_scale = edge_scales[rng.gen_range(edge_scales.len())];
+
+        let vp = LayoutViewport {
+            width,
+            height,
+            scale_factor,
+            font_scale,
+        };
+        let bounds = compute_layout_with_scale(&doc, vp);
+        for bbox in bounds.values() {
+            assert!(bbox.x.is_finite());
+            assert!(bbox.y.is_finite());
+            assert!(bbox.width.is_finite() && bbox.width >= 0.0);
+            assert!(bbox.height.is_finite() && bbox.height >= 0.0);
+        }
+    }
 }

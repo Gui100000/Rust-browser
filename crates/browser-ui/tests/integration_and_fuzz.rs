@@ -4,9 +4,10 @@ use browser_core::{
 };
 use browser_ui::{
     AccessibleRole, AgentAutonomyLevel, ArrowDirection, ChromeFocusTarget, FocusVisibleMode,
-    GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome, LayoutMode, LivePoliteness,
-    PointerButton, Rect, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind,
-    SafetyPromptModel, ShortcutAction, ShortcutBinding, SwipeDirection, UiCommand, UiShell,
+    GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome, LayoutMode,
+    LayoutScaleMetrics, LivePoliteness, PointerButton, Rect, ResponsiveLayout, SafeAreaInsets,
+    SafetyPromptActionKind, SafetyPromptModel, ShortcutAction, ShortcutBinding, SwipeDirection,
+    UiCommand, UiShell,
 };
 
 struct SplitMix64(u64);
@@ -528,5 +529,135 @@ fn fuzz_non_finite_and_extreme_coordinates_across_geometry_and_touch_routing() {
             },
             distance_px: x,
         });
+    }
+}
+
+#[test]
+fn integration_shell_200_percent_zoom_and_hidpi_relayout_flow() {
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1440, 900, 2.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let initial = shell.layout();
+    assert_eq!(initial.mode, LayoutMode::DesktopMultiPane);
+    assert_eq!(
+        initial.scale_metrics,
+        LayoutScaleMetrics {
+            scale_factor: 2.0,
+            font_scale: 1.0,
+            chrome_font_size_px: 14.0,
+            chrome_bar_height_px: 40,
+            min_touch_target_physical_px: 64,
+        }
+    );
+
+    // Enable 200% text zoom in settings without calling update_viewport.
+    let mut settings = shell.settings().clone();
+    settings.font_scale = 2.0;
+    shell.update_settings(settings);
+
+    let zoomed = shell.layout();
+    assert_eq!(zoomed.mode, LayoutMode::DesktopMultiPane);
+    assert_eq!(zoomed.min_touch_target_px, 64);
+    assert!((zoomed.scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
+    assert!((zoomed.scale_metrics.chrome_font_size_px - 28.0).abs() < f32::EPSILON);
+    assert_eq!(zoomed.scale_metrics.chrome_bar_height_px, zoomed.chrome_bar_rect.height);
+    assert!(zoomed.scale_metrics.chrome_bar_height_px > initial.scale_metrics.chrome_bar_height_px);
+    assert_eq!(zoomed.scale_metrics.min_touch_target_physical_px, 128);
+    assert!(zoomed.safe_area_rect.contains_rect(&zoomed.chrome_bar_rect));
+    assert!(zoomed.safe_area_rect.contains_rect(&zoomed.web_viewport_rect));
+    assert!(!zoomed.chrome_bar_rect.intersects(&zoomed.web_viewport_rect));
+
+    // Move to a 3x HiDPI display: logical zoom persists, physical target scales by 3x.
+    shell.update_viewport(ViewportSize::new(1440, 900, 3.0), SafeAreaInsets::default());
+    let hidpi_3x = shell.layout();
+    assert_eq!(hidpi_3x.min_touch_target_px, 64);
+    assert_eq!(hidpi_3x.scale_metrics.min_touch_target_physical_px, 192);
+}
+
+#[test]
+fn fuzz_responsive_layout_scale_metrics_and_non_overlapping_invariants() {
+    let mut rng = SplitMix64::new(0x5CA1_E001_2026_0001);
+    let edge_scales = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -10.0,
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        10.0,
+        50.0,
+    ];
+
+    for idx in 0..300 {
+        let width = if idx % 10 == 0 {
+            (rng.next_u64() % 16) as u32
+        } else {
+            ((rng.next_u64() % 2560) + 1) as u32
+        };
+        let height = if idx % 10 == 0 {
+            (rng.next_u64() % 16) as u32
+        } else {
+            ((rng.next_u64() % 1600) + 1) as u32
+        };
+        let scale_factor = edge_scales[rng.next_usize(edge_scales.len())];
+        let font_scale = edge_scales[rng.next_usize(edge_scales.len())];
+        let safe_area = SafeAreaInsets {
+            top: (rng.next_u64() % 120) as u32,
+            bottom: (rng.next_u64() % 120) as u32,
+            left: (rng.next_u64() % 80) as u32,
+            right: (rng.next_u64() % 80) as u32,
+        };
+
+        let layout = ResponsiveLayout::from_viewport_and_font_scale(
+            ViewportSize {
+                width,
+                height,
+                scale_factor,
+            },
+            safe_area,
+            None,
+            font_scale,
+        );
+
+        assert!(layout.scale_metrics.scale_factor.is_finite());
+        assert!((1.0..=10.0).contains(&layout.scale_metrics.scale_factor));
+        assert!(layout.scale_metrics.font_scale.is_finite());
+        assert!((0.5..=3.0).contains(&layout.scale_metrics.font_scale));
+        assert!(layout.scale_metrics.chrome_font_size_px.is_finite());
+        assert!(layout.min_touch_target_px >= 24);
+        assert_eq!(
+            layout.scale_metrics.chrome_bar_height_px,
+            layout.chrome_bar_rect.height
+        );
+
+        assert!(layout.safe_area_rect.contains_rect(&layout.chrome_bar_rect));
+        assert!(layout.safe_area_rect.contains_rect(&layout.web_viewport_rect));
+        assert!(layout.safe_area_rect.contains_rect(&layout.tab_sidebar_rect));
+        assert!(!layout.chrome_bar_rect.intersects(&layout.web_viewport_rect));
+        assert!(!layout.chrome_bar_rect.intersects(&layout.tab_sidebar_rect));
+        if layout.show_tab_sidebar {
+            assert!(!layout.tab_sidebar_rect.intersects(&layout.web_viewport_rect));
+        }
+
+        let controls = [
+            layout.tab_drawer_toggle_rect,
+            layout.address_bar_rect,
+            layout.handoff_switch_rect,
+            layout.emergency_stop_rect,
+            layout.settings_button_rect,
+        ];
+        for (i, ctrl) in controls.iter().enumerate() {
+            assert!(layout.chrome_bar_rect.contains_rect(ctrl));
+            for other in &controls[i + 1..] {
+                assert!(!ctrl.intersects(other));
+            }
+        }
     }
 }

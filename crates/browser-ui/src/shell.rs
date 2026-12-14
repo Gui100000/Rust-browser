@@ -136,6 +136,8 @@ pub trait UiShell: Send + Sync {
 /// ```
 #[derive(Debug, Clone)]
 pub struct HeadlessUiShell {
+    viewport: ViewportSize,
+    safe_area: SafeAreaInsets,
     layout: ResponsiveLayout,
     form_factor_override: Option<DeviceFormFactor>,
     tab_drawer_open: bool,
@@ -166,10 +168,13 @@ impl HeadlessUiShell {
         config: &BrowserConfig,
     ) -> Self {
         let form_factor_override = config.form_factor_override;
-        let layout = ResponsiveLayout::from_viewport_with_override(
+        let settings = GranularSettingsModel::from_config(config);
+        let safe_area = SafeAreaInsets::default();
+        let layout = ResponsiveLayout::from_viewport_and_font_scale(
             viewport,
-            SafeAreaInsets::default(),
+            safe_area,
             form_factor_override,
+            settings.sanitized_font_scale(),
         );
         let initial_focus = layout.focus_landmarks()[0];
         let url_bar = UrlBarModel {
@@ -178,6 +183,8 @@ impl HeadlessUiShell {
         };
 
         Self {
+            viewport,
+            safe_area,
             layout,
             form_factor_override,
             tab_drawer_open: false,
@@ -185,7 +192,7 @@ impl HeadlessUiShell {
                 initial_handoff,
                 1,
             ),
-            settings: GranularSettingsModel::from_config(config),
+            settings,
             emergency_stop_triggered: false,
             announcement_sequence: 1,
             tab_tree: TabTreeModel::default(),
@@ -194,6 +201,21 @@ impl HeadlessUiShell {
             active_safety_prompt: None,
             compatibility_notices: Vec::new(),
         }
+    }
+
+    /// Recomputes `self.layout` from the stored viewport, safe area, form-factor override,
+    /// and sanitized `font_scale`, reconciling tab drawer and focus state as needed.
+    fn recompute_layout(&mut self) {
+        self.layout = ResponsiveLayout::from_viewport_and_font_scale(
+            self.viewport,
+            self.safe_area,
+            self.form_factor_override,
+            self.settings.sanitized_font_scale(),
+        );
+        if self.layout.show_tab_sidebar {
+            self.tab_drawer_open = false;
+        }
+        self.reconcile_hidden_tab_focus();
     }
 
     /// Returns the explicit [`DeviceFormFactor`] override configured for this shell, if any.
@@ -839,15 +861,9 @@ impl HeadlessUiShell {
 
 impl UiShell for HeadlessUiShell {
     fn update_viewport(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
-        self.layout = ResponsiveLayout::from_viewport_with_override(
-            viewport,
-            safe_area,
-            self.form_factor_override,
-        );
-        if self.layout.show_tab_sidebar {
-            self.tab_drawer_open = false;
-        }
-        self.reconcile_hidden_tab_focus();
+        self.viewport = viewport;
+        self.safe_area = safe_area;
+        self.recompute_layout();
     }
 
     fn layout(&self) -> ResponsiveLayout {
@@ -877,6 +893,7 @@ impl UiShell for HeadlessUiShell {
     fn update_settings(&mut self, mut settings: GranularSettingsModel) {
         settings.font_scale = settings.sanitized_font_scale();
         self.settings = settings;
+        self.recompute_layout();
     }
 
     fn sync_tabs(&mut self, tabs: &[TabSummary]) {
@@ -1608,5 +1625,55 @@ mod tests {
             InputOutcome::Command(UiCommand::DismissSafetyPrompt)
         );
         assert!(shell.active_safety_prompt().is_none());
+    }
+
+    #[test]
+    fn from_config_and_update_settings_immediately_recompute_responsive_layout() {
+        let mut cfg = BrowserConfig::default();
+        cfg.accessibility.font_scale = 2.0;
+        cfg.form_factor_override = Some(DeviceFormFactor::Tablet);
+
+        let mut shell = HeadlessUiShell::from_config(
+            ViewportSize::new(1440, 900, 2.0),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+            &cfg,
+        );
+        assert_eq!(shell.layout().form_factor, DeviceFormFactor::Tablet);
+        assert!((shell.layout().scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
+        assert_eq!(shell.layout().min_touch_target_px, 88);
+        assert_eq!(shell.layout().scale_metrics.min_touch_target_physical_px, 176);
+
+        // Apply custom safe-area insets via update_viewport and verify font_scale is preserved.
+        let safe_area = SafeAreaInsets {
+            top: 24,
+            bottom: 20,
+            left: 8,
+            right: 8,
+        };
+        shell.update_viewport(ViewportSize::new(1280, 800, 3.0), safe_area);
+        assert_eq!(shell.layout().safe_area, safe_area);
+        assert!((shell.layout().scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
+        assert!((shell.layout().scale_metrics.scale_factor - 3.0).abs() < f32::EPSILON);
+        assert_eq!(shell.layout().scale_metrics.min_touch_target_physical_px, 264);
+
+        // Changing font_scale via update_settings must immediately relayout without calling update_viewport.
+        let mut updated_settings = shell.settings().clone();
+        updated_settings.font_scale = 1.0;
+        shell.update_settings(updated_settings);
+        assert_eq!(shell.layout().viewport, ViewportSize::new(1280, 800, 3.0));
+        assert_eq!(shell.layout().safe_area, safe_area);
+        assert_eq!(shell.layout().form_factor, DeviceFormFactor::Tablet);
+        assert!((shell.layout().scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(shell.layout().min_touch_target_px, 44);
+        assert_eq!(shell.layout().scale_metrics.min_touch_target_physical_px, 132);
+
+        // Non-finite font_scale in update_settings is sanitized to 1.0.
+        let mut invalid_settings = shell.settings().clone();
+        invalid_settings.font_scale = f32::NAN;
+        shell.update_settings(invalid_settings);
+        assert!((shell.settings().font_scale - 1.0).abs() < f32::EPSILON);
+        assert!((shell.layout().scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
     }
 }

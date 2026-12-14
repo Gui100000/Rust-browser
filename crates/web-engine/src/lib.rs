@@ -29,7 +29,7 @@ pub use dom::{
 #[cfg(feature = "js")]
 pub use js::BoaJsRuntime;
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
-pub use layout::{LayoutBoundsMap, compute_layout};
+pub use layout::{LayoutBoundsMap, LayoutViewport, compute_layout, compute_layout_with_scale};
 pub use semantic::{
     AriaLive, AriaRole, AriaStates, BoundingBox, DiffStats, NavigationLink, NodeId, NodeIdRegistry,
     SemanticDiff, SemanticGraph, SemanticNode, TokenBudgetFilter, VolatilityFilter,

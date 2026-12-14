@@ -6,32 +6,148 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 #[cfg(feature = "layout")]
 use crate::dom::CssDisplay;
 use crate::dom::{DomDocument, DomNodeData, DomNodeId, MAX_DOM_DEPTH};
 use crate::semantic::BoundingBox;
 
+/// Minimum interactive control height in logical CSS pixels (WCAG 2.2 SC 2.5.8).
+const WCAG_MIN_CONTROL_HEIGHT_PX: f32 = 24.0;
+
 /// Map from [`DomNodeId`] to absolute viewport-relative [`BoundingBox`].
 pub type LayoutBoundsMap = BTreeMap<DomNodeId, BoundingBox>;
 
-/// Computes layout bounding boxes for all visible elements in `doc` within `(viewport_width, viewport_height)`.
+/// Sanitizes a display pixel density scale factor to `[1.0, 10.0]`, replacing non-finite values with `1.0`.
+#[must_use]
+fn sanitize_scale_factor(scale_factor: f32) -> f32 {
+    if scale_factor.is_finite() {
+        scale_factor.clamp(1.0, 10.0)
+    } else {
+        1.0
+    }
+}
+
+/// Sanitizes a text zoom / accessibility font scale to `[0.5, 3.0]`, replacing non-finite values with `1.0`.
+#[must_use]
+fn sanitize_font_scale(font_scale: f32) -> f32 {
+    if font_scale.is_finite() {
+        font_scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
+/// Snaps a logical CSS coordinate to the physical pixel grid defined by `scale_factor`.
+#[must_use]
+fn snap_to_pixel_grid(value: f32, scale_factor: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    (value * scale_factor).round() / scale_factor
+}
+
+/// Snaps all coordinates of a [`BoundingBox`] to the physical pixel grid defined by `scale_factor`.
+#[must_use]
+fn snap_bounding_box(bbox: BoundingBox, scale_factor: f32) -> BoundingBox {
+    BoundingBox {
+        x: snap_to_pixel_grid(bbox.x, scale_factor),
+        y: snap_to_pixel_grid(bbox.y, scale_factor),
+        width: snap_to_pixel_grid(bbox.width, scale_factor).max(0.0),
+        height: snap_to_pixel_grid(bbox.height, scale_factor).max(0.0),
+    }
+}
+
+/// Standalone logical viewport dimensions and explicit scale metrics for [`compute_layout_with_scale`].
+///
+/// Kept independent of `browser-core` so `web-engine` builds remain completely standalone.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LayoutViewport {
+    /// Logical viewport width in CSS pixels (clamped to at least `1` by [`Self::new`]).
+    pub width: u32,
+    /// Logical viewport height in CSS pixels (clamped to at least `1` by [`Self::new`]).
+    pub height: u32,
+    /// Display pixel density scale factor (sanitized to `[1.0, 10.0]`).
+    pub scale_factor: f32,
+    /// Text zoom / accessibility font scaling factor (sanitized to `[0.5, 3.0]`).
+    pub font_scale: f32,
+}
+
+impl Default for LayoutViewport {
+    fn default() -> Self {
+        Self::new(1280, 720, 1.0, 1.0)
+    }
+}
+
+impl LayoutViewport {
+    /// Creates a new [`LayoutViewport`] with `width`/`height` clamped to at least `1`,
+    /// `scale_factor` sanitized to `[1.0, 10.0]`, and `font_scale` sanitized to `[0.5, 3.0]`.
+    #[must_use]
+    pub fn new(width: u32, height: u32, scale_factor: f32, font_scale: f32) -> Self {
+        Self {
+            width: width.max(1),
+            height: height.max(1),
+            scale_factor: sanitize_scale_factor(scale_factor),
+            font_scale: sanitize_font_scale(font_scale),
+        }
+    }
+
+    /// Creates a [`LayoutViewport`] from logical `(width, height)` with default `1.0` scale and font zoom.
+    #[must_use]
+    pub fn from_dimensions(width: u32, height: u32) -> Self {
+        Self::new(width, height, 1.0, 1.0)
+    }
+
+    /// Returns a sanitized copy of this viewport with all fields clamped to valid ranges.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self::new(self.width, self.height, self.scale_factor, self.font_scale)
+    }
+}
+
+/// Computes layout bounding boxes for all visible elements in `doc` within `(viewport_width, viewport_height)`
+/// using default `scale_factor = 1.0` and `font_scale = 1.0`.
 #[must_use]
 pub fn compute_layout(
     doc: &DomDocument,
     viewport_width: u32,
     viewport_height: u32,
 ) -> LayoutBoundsMap {
+    compute_layout_with_scale(
+        doc,
+        LayoutViewport::from_dimensions(viewport_width, viewport_height),
+    )
+}
+
+/// Computes layout bounding boxes for all visible elements in `doc` using explicit display DPI
+/// (`scale_factor`) and text zoom (`font_scale`) metrics.
+///
+/// Scales intrinsic character width, line height, heading heights, and interactive control
+/// dimensions by `font_scale` in both the `taffy` (`feature = "layout"`) and fallback layout
+/// engines, and snaps all output coordinates to the `scale_factor` physical pixel grid.
+#[must_use]
+pub fn compute_layout_with_scale(
+    doc: &DomDocument,
+    viewport: LayoutViewport,
+) -> LayoutBoundsMap {
+    let viewport = viewport.sanitized();
     #[cfg(feature = "layout")]
     {
-        compute_taffy_layout(doc, viewport_width as f32, viewport_height as f32)
+        compute_taffy_layout(doc, viewport)
     }
     #[cfg(not(feature = "layout"))]
     {
-        compute_fallback_layout(doc, viewport_width as f32, viewport_height as f32)
+        compute_fallback_layout(doc, viewport)
     }
 }
 
-fn intrinsic_size(doc: &DomDocument, node_id: DomNodeId, max_width: f32) -> (f32, f32) {
+fn intrinsic_size(
+    doc: &DomDocument,
+    node_id: DomNodeId,
+    max_width: f32,
+    font_scale: f32,
+) -> (f32, f32) {
     let Some(node) = doc.node(node_id) else {
         return (0.0, 0.0);
     };
@@ -40,10 +156,10 @@ fn intrinsic_size(doc: &DomDocument, node_id: DomNodeId, max_width: f32) -> (f32
         DomNodeData::Element(el) => match el.tag_name.as_str() {
             "button" | "a" => {
                 let chars = doc.collect_text(node_id).trim().chars().count().max(4) as f32;
-                (chars * 8.5 + 24.0).min(max_width)
+                (chars * (8.5 * font_scale) + (24.0 * font_scale)).min(max_width)
             }
-            "input" | "select" => 220.0_f32.min(max_width),
-            "textarea" => 320.0_f32.min(max_width),
+            "input" | "select" => (220.0 * font_scale).min(max_width),
+            "textarea" => (320.0 * font_scale).min(max_width),
             "img" => el
                 .attr("width")
                 .and_then(|v| v.parse::<f32>().ok())
@@ -56,19 +172,19 @@ fn intrinsic_size(doc: &DomDocument, node_id: DomNodeId, max_width: f32) -> (f32
 
     let default_h = style.height_px.unwrap_or_else(|| match &node.data {
         DomNodeData::Element(el) => match el.tag_name.as_str() {
-            "h1" => 40.0,
-            "h2" => 34.0,
-            "h3" | "h4" | "h5" | "h6" => 28.0,
-            "button" | "input" | "select" => 36.0,
-            "textarea" => 96.0,
-            "a" => 24.0,
+            "h1" => 40.0 * font_scale,
+            "h2" => 34.0 * font_scale,
+            "h3" | "h4" | "h5" | "h6" => 28.0 * font_scale,
+            "button" | "input" | "select" => (36.0 * font_scale).max(WCAG_MIN_CONTROL_HEIGHT_PX),
+            "textarea" => (96.0 * font_scale).max(WCAG_MIN_CONTROL_HEIGHT_PX),
+            "a" => (24.0 * font_scale).max(WCAG_MIN_CONTROL_HEIGHT_PX),
             "img" => el
                 .attr("height")
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(120.0),
             "pre" => {
                 let lines = doc.collect_text(node_id).lines().count().max(1) as f32;
-                lines * 20.0 + 16.0
+                lines * (20.0 * font_scale) + (16.0 * font_scale)
             }
             _ => {
                 let text = doc.collect_text(node_id);
@@ -76,9 +192,13 @@ fn intrinsic_size(doc: &DomDocument, node_id: DomNodeId, max_width: f32) -> (f32
                 if trimmed.is_empty() {
                     0.0
                 } else {
-                    let chars_per_line = (default_w / 8.0).max(16.0);
-                    let lines = (trimmed.chars().count() as f32 / chars_per_line).ceil().max(1.0);
-                    lines * 22.0
+                    let char_width = 8.0 * font_scale;
+                    let line_height = 22.0 * font_scale;
+                    let chars_per_line = (default_w / char_width).max(1.0);
+                    let lines = (trimmed.chars().count() as f32 / chars_per_line)
+                        .ceil()
+                        .max(1.0);
+                    lines * line_height
                 }
             }
         },
@@ -92,14 +212,14 @@ fn intrinsic_size(doc: &DomDocument, node_id: DomNodeId, max_width: f32) -> (f32
 const MAX_TAFFY_LAYOUT_DEPTH: usize = 64;
 
 #[cfg(feature = "layout")]
-fn compute_taffy_layout(
-    doc: &DomDocument,
-    viewport_width: f32,
-    viewport_height: f32,
-) -> LayoutBoundsMap {
+fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBoundsMap {
     use taffy::prelude::*;
 
+    let viewport_width = viewport.width as f32;
+    let viewport_height = viewport.height as f32;
+
     let mut taffy: TaffyTree<DomNodeId> = TaffyTree::new();
+    taffy.disable_rounding();
     let mut dom_to_taffy: Vec<Option<taffy::NodeId>> = vec![None; doc.nodes.len()];
 
     let body_id = doc.body_or_root();
@@ -113,7 +233,7 @@ fn compute_taffy_layout(
     let mut stack: Vec<(DomNodeId, usize)> = vec![(body_id, 0)];
     while let Some((dom_id, depth)) = stack.pop() {
         if depth > MAX_TAFFY_LAYOUT_DEPTH {
-            return compute_fallback_layout(doc, viewport_width, viewport_height);
+            return compute_fallback_layout(doc, viewport);
         }
         let Some(node) = doc.node(dom_id) else {
             continue;
@@ -169,7 +289,7 @@ fn compute_taffy_layout(
         };
 
         if child_taffy_ids.is_empty() {
-            let (w, h) = intrinsic_size(doc, dom_id, viewport_width);
+            let (w, h) = intrinsic_size(doc, dom_id, viewport_width, viewport.font_scale);
             style.size = Size {
                 width: Dimension::length(w),
                 height: Dimension::length(h),
@@ -212,12 +332,15 @@ fn compute_taffy_layout(
         if let Some(&dom_id) = taffy.get_node_context(tid) {
             bounds.insert(
                 dom_id,
-                BoundingBox {
-                    x,
-                    y,
-                    width: layout.size.width,
-                    height: layout.size.height,
-                },
+                snap_bounding_box(
+                    BoundingBox {
+                        x,
+                        y,
+                        width: layout.size.width,
+                        height: layout.size.height,
+                    },
+                    viewport.scale_factor,
+                ),
             );
         }
         if depth < MAX_DOM_DEPTH {
@@ -232,11 +355,7 @@ fn compute_taffy_layout(
     bounds
 }
 
-fn compute_fallback_layout(
-    doc: &DomDocument,
-    viewport_width: f32,
-    _viewport_height: f32,
-) -> LayoutBoundsMap {
+fn compute_fallback_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBoundsMap {
     enum FallbackFrame {
         Enter {
             dom_id: DomNodeId,
@@ -249,6 +368,7 @@ fn compute_fallback_layout(
         },
     }
 
+    let viewport_width = viewport.width as f32;
     let mut bounds = LayoutBoundsMap::new();
     let mut cursor_y = 0.0_f32;
     let body_id = doc.body_or_root();
@@ -289,15 +409,18 @@ fn compute_fallback_layout(
                         });
                     }
                 } else {
-                    let (w, h) = intrinsic_size(doc, dom_id, viewport_width);
+                    let (w, h) = intrinsic_size(doc, dom_id, viewport_width, viewport.font_scale);
                     bounds.insert(
                         dom_id,
-                        BoundingBox {
-                            x: 0.0,
-                            y: start_y,
-                            width: w,
-                            height: h,
-                        },
+                        snap_bounding_box(
+                            BoundingBox {
+                                x: 0.0,
+                                y: start_y,
+                                width: w,
+                                height: h,
+                            },
+                            viewport.scale_factor,
+                        ),
                     );
                     cursor_y += h;
                 }
@@ -307,15 +430,18 @@ fn compute_fallback_layout(
                 start_y,
                 width,
             } => {
-                let height = (cursor_y - start_y).max(24.0);
+                let height = (cursor_y - start_y).max(24.0 * viewport.font_scale);
                 bounds.insert(
                     dom_id,
-                    BoundingBox {
-                        x: 0.0,
-                        y: start_y,
-                        width,
-                        height,
-                    },
+                    snap_bounding_box(
+                        BoundingBox {
+                            x: 0.0,
+                            y: start_y,
+                            width,
+                            height,
+                        },
+                        viewport.scale_factor,
+                    ),
                 );
             }
         }
@@ -366,5 +492,124 @@ mod tests {
         let bounds = compute_layout(&doc, 1280, 720);
         assert!(bounds.contains_key(&doc.body_or_root()));
         assert!(bounds.len() <= MAX_DOM_DEPTH + 1);
+    }
+
+    #[test]
+    fn layout_viewport_clamps_dimensions_scale_factor_and_font_scale() {
+        let clamped_low = LayoutViewport::new(0, 0, -2.0, 0.1);
+        assert_eq!(clamped_low.width, 1);
+        assert_eq!(clamped_low.height, 1);
+        assert!((clamped_low.scale_factor - 1.0).abs() < f32::EPSILON);
+        assert!((clamped_low.font_scale - 0.5).abs() < f32::EPSILON);
+
+        let clamped_high = LayoutViewport::new(1920, 1080, 50.0, 10.0);
+        assert!((clamped_high.scale_factor - 10.0).abs() < f32::EPSILON);
+        assert!((clamped_high.font_scale - 3.0).abs() < f32::EPSILON);
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let vp = LayoutViewport::new(1280, 720, non_finite, non_finite);
+            assert!((vp.scale_factor - 1.0).abs() < f32::EPSILON);
+            assert!((vp.font_scale - 1.0).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn compute_layout_with_scale_increases_heading_button_and_wrapped_paragraph_heights_at_200_percent()
+    {
+        let html = r#"<html><body>
+            <h1>Cross-Device Architecture</h1>
+            <p>Modern desktop browser shells decouple rendering pipelines from host window chrome so that high-DPI scaling and 200 percent accessibility text zoom never clip navigation controls or distort page layout across displays.</p>
+            <button>Submit Feedback</button>
+            <a href="/docs">Documentation</a>
+        </body></html>"#;
+        let doc = DomDocument::parse_html(html);
+
+        let base = compute_layout_with_scale(&doc, LayoutViewport::new(640, 800, 1.0, 1.0));
+        let zoomed = compute_layout_with_scale(&doc, LayoutViewport::new(640, 800, 2.0, 2.0));
+        let shrunk = compute_layout_with_scale(&doc, LayoutViewport::new(640, 800, 1.0, 0.5));
+
+        let find_tag = |tag: &str| {
+            doc.nodes
+                .iter()
+                .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.tag_name == tag))
+                .expect("tag should exist")
+                .id
+        };
+
+        let h1_id = find_tag("h1");
+        let p_id = find_tag("p");
+        let btn_id = find_tag("button");
+        let link_id = find_tag("a");
+
+        assert!(zoomed[&h1_id].height > base[&h1_id].height);
+        assert!(zoomed[&p_id].height > base[&p_id].height * 2.0);
+        assert!(zoomed[&btn_id].height > base[&btn_id].height);
+        assert!(zoomed[&btn_id].width > base[&btn_id].width);
+        assert!(zoomed[&link_id].height > base[&link_id].height);
+
+        // Interactive controls maintain WCAG 2.2 SC 2.5.8 >= 24px height even at 0.5x zoom.
+        assert!(shrunk[&btn_id].height >= 24.0);
+        assert!(shrunk[&link_id].height >= 24.0);
+
+        // All output coordinates are snapped to the scale_factor pixel grid.
+        for bbox in zoomed.values() {
+            for val in [bbox.x, bbox.y, bbox.width, bbox.height] {
+                let scaled = val * 2.0;
+                assert!(
+                    (scaled - scaled.round()).abs() < 1e-4,
+                    "expected {val} to be snapped to 2.0x pixel grid"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "layout")]
+    #[test]
+    fn taffy_and_fallback_engines_have_scale_and_snapping_parity() {
+        let html = r#"<html><body>
+            <h1>Heading</h1>
+            <p>Long paragraph text that wraps across multiple lines when text zoom reaches two hundred percent on a narrow viewport.</p>
+            <button>Continue</button>
+            <a href="/next">Next Page</a>
+        </body></html>"#;
+        let doc = DomDocument::parse_html(html);
+
+        for vp in [
+            LayoutViewport::new(400, 800, 1.0, 1.0),
+            LayoutViewport::new(400, 800, 2.0, 2.0),
+            LayoutViewport::new(400, 800, 3.0, 1.5),
+        ] {
+            let taffy_bounds = compute_taffy_layout(&doc, vp);
+            let fallback_bounds = compute_fallback_layout(&doc, vp);
+
+            for tag in ["h1", "p", "button", "a"] {
+                let id = doc
+                    .nodes
+                    .iter()
+                    .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.tag_name == tag))
+                    .expect("tag should exist")
+                    .id;
+                let tb = taffy_bounds.get(&id).expect("taffy bounds");
+                let fb = fallback_bounds.get(&id).expect("fallback bounds");
+                assert!(
+                    (tb.width - fb.width).abs() < 1e-3,
+                    "width mismatch for <{tag}> at {vp:?}: taffy={} fallback={}",
+                    tb.width,
+                    fb.width
+                );
+                assert!(
+                    (tb.height - fb.height).abs() < 1e-3,
+                    "height mismatch for <{tag}> at {vp:?}: taffy={} fallback={}",
+                    tb.height,
+                    fb.height
+                );
+                assert!(
+                    (tb.y - fb.y).abs() < 1e-3,
+                    "y mismatch for <{tag}> at {vp:?}: taffy={} fallback={}",
+                    tb.y,
+                    fb.y
+                );
+            }
+        }
     }
 }

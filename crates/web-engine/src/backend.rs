@@ -15,7 +15,7 @@ use crate::diagnostics::{
 };
 use crate::dom::{DomDocument, MAX_DOM_DEPTH};
 use crate::js::{JsPageContext, JsRuntime};
-use crate::layout::compute_layout;
+use crate::layout::{LayoutViewport, compute_layout_with_scale};
 use crate::semantic::{
     AriaRole, BoundingBox, NodeId, NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode,
     extract_semantic_graph_from_dom,
@@ -912,6 +912,8 @@ pub struct PureRustWebEngine {
     url: String,
     viewport_width: u32,
     viewport_height: u32,
+    scale_factor: f32,
+    font_scale: f32,
     dom: DomDocument,
     graph: SemanticGraph,
     last_snapshot: Option<SemanticGraph>,
@@ -940,14 +942,17 @@ impl PureRustWebEngine {
         let js_runtime: Box<dyn JsRuntime> = Box::new(crate::js::DisabledJsRuntime);
 
         let dom = DomDocument::parse_html("<html><head><title>Blank</title></head><body></body></html>");
-        let bounds = compute_layout(&dom, 1280, 720);
+        let viewport = LayoutViewport::default();
+        let bounds = compute_layout_with_scale(&dom, viewport);
         let graph = extract_semantic_graph_from_dom("about:blank", &dom, &bounds);
         let node_id_registry = NodeIdRegistry::from_graph(&graph);
 
         Self {
             url: "about:blank".to_owned(),
-            viewport_width: 1280,
-            viewport_height: 720,
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
+            scale_factor: viewport.scale_factor,
+            font_scale: viewport.font_scale,
             dom,
             graph,
             last_snapshot: None,
@@ -989,14 +994,45 @@ impl PureRustWebEngine {
         self
     }
 
-    /// Updates the logical viewport dimensions and recomputes layout bounding boxes.
+    /// Returns the active [`LayoutViewport`] metrics (logical dimensions, display DPI scale
+    /// factor, and accessibility font scale).
+    #[must_use]
+    pub const fn viewport_metrics(&self) -> LayoutViewport {
+        LayoutViewport {
+            width: self.viewport_width,
+            height: self.viewport_height,
+            scale_factor: self.scale_factor,
+            font_scale: self.font_scale,
+        }
+    }
+
+    /// Updates the logical viewport dimensions while preserving the active display scale factor
+    /// and font scale, recomputing layout bounding boxes when dimensions change.
     pub fn set_viewport(&mut self, width: u32, height: u32) {
-        if self.viewport_width == width && self.viewport_height == height {
+        self.set_viewport_metrics(width, height, self.scale_factor, self.font_scale);
+    }
+
+    /// Updates the logical viewport dimensions, display pixel density `scale_factor`, and text
+    /// zoom `font_scale`, recomputing cached layout and Set-of-Mark bounds when any metric changes.
+    ///
+    /// Non-finite or out-of-range values are sanitized via [`LayoutViewport::new`] (`width`/`height >= 1`,
+    /// `scale_factor` in `[1.0, 10.0]`, and `font_scale` in `[0.5, 3.0]`).
+    pub fn set_viewport_metrics(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        font_scale: f32,
+    ) {
+        let next = LayoutViewport::new(width, height, scale_factor, font_scale);
+        if self.viewport_metrics() == next {
             return;
         }
-        self.viewport_width = width;
-        self.viewport_height = height;
-        let bounds = compute_layout(&self.dom, width, height);
+        self.viewport_width = next.width;
+        self.viewport_height = next.height;
+        self.scale_factor = next.scale_factor;
+        self.font_scale = next.font_scale;
+        let bounds = compute_layout_with_scale(&self.dom, next);
         self.graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
     }
 
@@ -1018,7 +1054,7 @@ impl PureRustWebEngine {
         self.url = url.to_owned();
         let dom = DomDocument::parse_html(html);
         let diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
-        let bounds = compute_layout(&dom, self.viewport_width, self.viewport_height);
+        let bounds = compute_layout_with_scale(&dom, self.viewport_metrics());
         let extracted = extract_semantic_graph_from_dom(url, &dom, &bounds);
         let graph = if same_url {
             self.node_id_registry.reconcile_graph(&extracted)
@@ -1152,7 +1188,13 @@ impl WebEngineBackend for PureRustWebEngine {
         if viewport_width == self.viewport_width && viewport_height == self.viewport_height {
             return build_set_of_mark_overlay(&self.graph, viewport_width, viewport_height);
         }
-        let bounds = compute_layout(&self.dom, viewport_width, viewport_height);
+        let target_viewport = LayoutViewport::new(
+            viewport_width,
+            viewport_height,
+            self.scale_factor,
+            self.font_scale,
+        );
+        let bounds = compute_layout_with_scale(&self.dom, target_viewport);
         let graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
         build_set_of_mark_overlay(&graph, viewport_width, viewport_height)
     }
@@ -2245,5 +2287,41 @@ mod tests {
                 .map(String::as_str),
             Some("true")
         );
+    }
+
+    #[test]
+    fn pure_rust_engine_set_viewport_metrics_recomputes_layout_and_set_of_mark_bounds() {
+        let mut engine = PureRustWebEngine::new();
+        assert_eq!(engine.viewport_metrics(), LayoutViewport::new(1280, 720, 1.0, 1.0));
+
+        engine.load_html(
+            "https://example.org/zoom",
+            r#"<html><body>
+                <h1>Zoom Test</h1>
+                <button>Submit</button>
+            </body></html>"#,
+        );
+        let som_1x = engine.capture_set_of_mark(1280, 720);
+        assert_eq!(som_1x.items.len(), 1);
+        let btn_1x = som_1x.items[0].bounds;
+
+        // Increasing scale_factor and font_scale with the same (width, height) must invalidate
+        // and recompute cached layout & Set-of-Mark bounds immediately.
+        engine.set_viewport_metrics(1280, 720, 2.0, 2.0);
+        assert_eq!(engine.viewport_metrics(), LayoutViewport::new(1280, 720, 2.0, 2.0));
+
+        let som_2x = engine.capture_set_of_mark(1280, 720);
+        assert_eq!(som_2x.items.len(), 1);
+        let btn_2x = som_2x.items[0].bounds;
+        assert!(btn_2x.height > btn_1x.height);
+        assert!(btn_2x.width > btn_1x.width);
+
+        // Calling backwards-compatible set_viewport preserves scale_factor and font_scale.
+        engine.set_viewport(800, 600);
+        assert_eq!(engine.viewport_metrics(), LayoutViewport::new(800, 600, 2.0, 2.0));
+
+        // Non-finite and out-of-range inputs are sanitized cleanly.
+        engine.set_viewport_metrics(0, 0, f32::NAN, f32::INFINITY);
+        assert_eq!(engine.viewport_metrics(), LayoutViewport::new(1, 1, 1.0, 1.0));
     }
 }

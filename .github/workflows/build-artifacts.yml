@@ -485,7 +485,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "8.10.2"
+          validate-wrappers: true
 
       - name: Ensure Android SDK 35, Build-Tools, and CMake are installed
         shell: bash
@@ -517,9 +517,10 @@ jobs:
 
       - name: Build Android APKs (debug-signed + unsigned release)
         shell: bash
+        working-directory: android
         run: |
           set -euo pipefail
-          gradle -p android --no-daemon assembleDebug assembleRelease
+          ./gradlew --no-daemon assembleDebug assembleRelease
 
       - name: Verify APK archive structure and aapt2 metadata
         shell: bash

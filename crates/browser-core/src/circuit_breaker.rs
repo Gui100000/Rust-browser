@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 /// Status returned after recording an agent action against the anti-loop circuit breaker.
@@ -22,10 +24,13 @@ pub trait AntiLoopCircuitBreaker: Send + Sync {
     fn is_tripped(&self) -> bool;
 }
 
-/// Default 3-action anti-loop circuit breaker tracking consecutive identical Merkle hashes.
+/// Default 3-action anti-loop circuit breaker tracking consecutive identical Merkle hashes
+/// and repeating 2-state oscillations (`A -> B -> A -> B`) via a bounded history window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleCircuitBreaker {
     max_consecutive_repeats: u32,
+    max_history: usize,
+    history: VecDeque<u64>,
     last_hash: Option<u64>,
     consecutive_repeats: u32,
     tripped: bool,
@@ -35,12 +40,30 @@ impl MerkleCircuitBreaker {
     /// Creates a new circuit breaker with the given threshold (minimum `1`, default `3`).
     #[must_use]
     pub fn new(max_consecutive_repeats: u32) -> Self {
+        let clamped = max_consecutive_repeats.max(1);
+        let max_history = (clamped as usize).saturating_add(1).max(4);
         Self {
-            max_consecutive_repeats: max_consecutive_repeats.max(1),
+            max_consecutive_repeats: clamped,
+            max_history,
+            history: VecDeque::with_capacity(max_history),
             last_hash: None,
             consecutive_repeats: 0,
             tripped: false,
         }
+    }
+
+    /// Returns `true` when the bounded history window forms a repeating 2-state oscillation
+    /// such as `A -> B -> A -> B` with `A != B`.
+    fn has_two_state_oscillation(&self) -> bool {
+        if self.history.len() < self.max_history || self.history.len() < 4 {
+            return false;
+        }
+        let first = self.history[0];
+        let second = self.history[1];
+        if first == second {
+            return false;
+        }
+        (2..self.history.len()).all(|idx| self.history[idx] == self.history[idx - 2])
     }
 }
 
@@ -58,31 +81,42 @@ impl AntiLoopCircuitBreaker for MerkleCircuitBreaker {
             };
         }
 
+        if self.history.len() == self.max_history {
+            self.history.pop_front();
+        }
+        self.history.push_back(state_hash);
+
         match self.last_hash {
             Some(prev) if prev == state_hash => {
                 self.consecutive_repeats += 1;
                 if self.consecutive_repeats >= self.max_consecutive_repeats {
                     self.tripped = true;
-                    CircuitBreakerStatus::Tripped {
+                    return CircuitBreakerStatus::Tripped {
                         consecutive_no_op_actions: self.consecutive_repeats,
-                    }
-                } else {
-                    CircuitBreakerStatus::Closed {
-                        consecutive_no_op_actions: self.consecutive_repeats,
-                    }
+                    };
                 }
             }
             _ => {
                 self.last_hash = Some(state_hash);
                 self.consecutive_repeats = 0;
-                CircuitBreakerStatus::Closed {
-                    consecutive_no_op_actions: 0,
-                }
             }
+        }
+
+        if self.has_two_state_oscillation() {
+            self.consecutive_repeats = self.max_consecutive_repeats;
+            self.tripped = true;
+            return CircuitBreakerStatus::Tripped {
+                consecutive_no_op_actions: self.consecutive_repeats,
+            };
+        }
+
+        CircuitBreakerStatus::Closed {
+            consecutive_no_op_actions: self.consecutive_repeats,
         }
     }
 
     fn reset(&mut self) {
+        self.history.clear();
         self.last_hash = None;
         self.consecutive_repeats = 0;
         self.tripped = false;
@@ -145,5 +179,100 @@ mod tests {
 
         breaker.reset();
         assert!(!breaker.is_tripped());
+    }
+
+    #[test]
+    fn trips_on_two_state_oscillation_and_ignores_single_backtrack() {
+        let mut breaker = MerkleCircuitBreaker::default();
+
+        // Single backtrack A -> B -> A -> C must stay closed
+        assert_eq!(
+            breaker.record_action_hash(0x11),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+        assert_eq!(
+            breaker.record_action_hash(0x22),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+        assert_eq!(
+            breaker.record_action_hash(0x11),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+        assert_eq!(
+            breaker.record_action_hash(0x33),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+        assert!(!breaker.is_tripped());
+
+        // Repeating 2-state oscillation after prefix: 0x33 -> 0x44 -> 0x33 -> 0x44 trips
+        assert_eq!(
+            breaker.record_action_hash(0x44),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+        assert_eq!(
+            breaker.record_action_hash(0x33),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+        assert_eq!(
+            breaker.record_action_hash(0x44),
+            CircuitBreakerStatus::Tripped {
+                consecutive_no_op_actions: 3
+            }
+        );
+        assert!(breaker.is_tripped());
+
+        // Reset clears history window so subsequent navigation starts clean
+        breaker.reset();
+        assert!(!breaker.is_tripped());
+        assert_eq!(
+            breaker.record_action_hash(0x33),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+        assert_eq!(
+            breaker.record_action_hash(0x44),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+        assert!(!breaker.is_tripped());
+    }
+
+    #[test]
+    fn trips_on_immediate_two_state_oscillation_a_b_a_b() {
+        let mut breaker = MerkleCircuitBreaker::default();
+
+        assert!(matches!(
+            breaker.record_action_hash(0xA1),
+            CircuitBreakerStatus::Closed { .. }
+        ));
+        assert!(matches!(
+            breaker.record_action_hash(0xB2),
+            CircuitBreakerStatus::Closed { .. }
+        ));
+        assert!(matches!(
+            breaker.record_action_hash(0xA1),
+            CircuitBreakerStatus::Closed { .. }
+        ));
+        assert_eq!(
+            breaker.record_action_hash(0xB2),
+            CircuitBreakerStatus::Tripped {
+                consecutive_no_op_actions: 3
+            }
+        );
+        assert!(breaker.is_tripped());
     }
 }

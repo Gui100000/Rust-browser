@@ -3,7 +3,14 @@
 //! Initializes [`browser_app::BrowserApp`] in [`browser_core::ExecutionMode::Gui`] by default,
 //! or in [`browser_core::ExecutionMode::Headless`] when `--headless` is passed, and prints a
 //! structured Phase 1 initialization summary.
+//!
+//! When compiled with `--features gui-wgpu` on desktop platforms and launched in
+//! [`browser_core::ExecutionMode::Gui`], constructs a persistent main-thread
+//! [`browser_ui::WgpuEguiUiHost`], drains initial [`browser_ui::HostBridgeState`] commands,
+//! and runs the single-use `winit` desktop event loop (unless `--dry-run` is passed or no
+//! desktop display server is available).
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::env;
@@ -11,24 +18,51 @@ use std::env;
 use browser_app::{AppHostTarget, BrowserApp};
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
 
+/// Parsed CLI options for the desktop `browser-app` binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CliOptions {
+    mode: ExecutionMode,
+    dry_run: bool,
+}
+
+impl CliOptions {
+    fn from_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut mode = ExecutionMode::Gui;
+        let mut dry_run = false;
+
+        for arg in args {
+            match arg.as_ref() {
+                "--headless" => mode = ExecutionMode::Headless,
+                "--dry-run" => dry_run = true,
+                _ => {}
+            }
+        }
+
+        Self { mode, dry_run }
+    }
+}
+
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    let mode = if args.iter().any(|arg| arg == "--headless") {
-        ExecutionMode::Headless
-    } else {
-        ExecutionMode::Gui
-    };
+    let options = CliOptions::from_args(env::args().skip(1));
+    let initial_viewport = ViewportSize::new(1440, 900, 1.0);
 
     let config = BrowserConfig {
-        execution_mode: mode,
+        execution_mode: options.mode,
         ..BrowserConfig::default()
     };
 
-    let app = BrowserApp::new(
-        AppHostTarget::Desktop,
-        config,
-        ViewportSize::new(1440, 900, 1.0),
-    );
+    #[cfg_attr(
+        not(all(
+            feature = "gui-wgpu",
+            not(any(target_os = "android", target_os = "ios"))
+        )),
+        allow(unused_mut)
+    )]
+    let mut app = BrowserApp::new(AppHostTarget::Desktop, config, initial_viewport);
     let summary = app.status_summary();
 
     println!(
@@ -40,4 +74,339 @@ fn main() {
         summary.desktop_profiles_enabled,
         summary.handoff_badge,
     );
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    if options.mode == ExecutionMode::Gui {
+        desktop_host::run_desktop_gui(&mut app, initial_viewport, options.dry_run);
+    }
+}
+
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+mod desktop_host {
+    use browser_app::BrowserApp;
+    use browser_core::{
+        ControlMode, ExecutionMode, HandoffState, TabManager, TrustLevel, ViewportSize,
+    };
+    use browser_ui::{
+        ChromeRenderAction, HeadlessUiShell, InputEvent, PreAuthDecisionCommand,
+        SafetyPromptActionKind, UiShell, WgpuEguiUiHost, WgpuHostConfig,
+    };
+
+    /// Drains all pending [`browser_ui::UiHostCommand`] items from `app` through `host`,
+    /// forwarding any emitted [`browser_ui::UiHostEvent`] back into `app`.
+    pub(crate) fn drain_bridge_commands(app: &mut BrowserApp, host: &mut WgpuEguiUiHost) -> usize {
+        let mut applied = 0;
+        for command in app.drain_host_commands() {
+            match host.apply_command(command) {
+                Ok(Some(event)) => {
+                    app.process_host_event(event);
+                    applied += 1;
+                }
+                Ok(None) => {
+                    applied += 1;
+                }
+                Err(err) => {
+                    eprintln!("Rust-browser host bridge command skipped: {err}");
+                }
+            }
+        }
+        applied
+    }
+
+    /// Translates a [`ChromeRenderAction`] emitted by `egui 0.38` chrome into [`BrowserApp`]
+    /// state mutations without panicking.
+    pub(crate) fn apply_chrome_action(app: &mut BrowserApp, action: &ChromeRenderAction) {
+        match action {
+            ChromeRenderAction::SelectTab(tab_id) => {
+                let _ = app.activate_tab(*tab_id);
+            }
+            ChromeRenderAction::RequestControlMode(mode) => {
+                if *mode == ControlMode::HeadlessGrounding {
+                    app.hot_swap_mode(ExecutionMode::Headless);
+                } else {
+                    app.orchestrator_mut().switch_control_mode(*mode);
+                    let handoff_state = app.orchestrator().handoff().state();
+                    app.ui_mut().sync_handoff(handoff_state);
+                }
+            }
+            ChromeRenderAction::EmergencyStop => {
+                let _ = app.handle_input_command(InputEvent::EmergencyStopHotkey);
+            }
+            ChromeRenderAction::ResolveSafetyPrompt { action, pre_auth } => {
+                if let Some(decision) = *pre_auth {
+                    let rationale = if matches!(decision, PreAuthDecisionCommand::Deny) {
+                        "denied via desktop GUI"
+                    } else {
+                        "approved via desktop GUI"
+                    };
+                    let _ =
+                        app.resolve_pre_auth_decision(decision, TrustLevel::UserDirect, rationale);
+                } else {
+                    match action {
+                        SafetyPromptActionKind::TakeManualControl => {
+                            if matches!(
+                                app.orchestrator().handoff().state(),
+                                HandoffState::WaitingForHuman { .. }
+                            ) {
+                                let _ = app
+                                    .orchestrator_mut()
+                                    .resume_from_human(Some(ControlMode::HumanGui));
+                            } else {
+                                app.orchestrator_mut()
+                                    .switch_control_mode(ControlMode::HumanGui);
+                            }
+                            app.reset_emergency_stop();
+                            app.ui_mut().dismiss_safety_prompt();
+                            let handoff_state = app.orchestrator().handoff().state();
+                            app.ui_mut().sync_handoff(handoff_state);
+                        }
+                        SafetyPromptActionKind::ResumeAgent => {
+                            if matches!(
+                                app.orchestrator().handoff().state(),
+                                HandoffState::WaitingForHuman { .. }
+                            ) {
+                                let _ = app.orchestrator_mut().resume_from_human(None);
+                            }
+                            app.reset_emergency_stop();
+                            app.ui_mut().dismiss_safety_prompt();
+                            let handoff_state = app.orchestrator().handoff().state();
+                            app.ui_mut().sync_handoff(handoff_state);
+                        }
+                        SafetyPromptActionKind::Approve
+                        | SafetyPromptActionKind::Deny
+                        | SafetyPromptActionKind::Dismiss => {
+                            app.ui_mut().dismiss_safety_prompt();
+                        }
+                    }
+                }
+            }
+            ChromeRenderAction::DismissSafetyPrompt => {
+                let _ = app.handle_input_command(InputEvent::DismissOverlay);
+            }
+        }
+    }
+
+    /// Synchronizes authoritative [`BrowserApp`] UI state onto the live [`HeadlessUiShell`]
+    /// owned by the desktop event loop without replacing its attached `AccessKitBridge`.
+    pub(crate) fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
+        shell.sync_tabs(&app.tabs().list_tabs());
+        shell.sync_handoff(app.orchestrator().handoff().state());
+        shell.sync_compatibility_notices(app.ui().compatibility_notices().to_vec());
+        shell.update_settings(app.settings().clone());
+
+        if !app.ui().emergency_stop_triggered() && shell.emergency_stop_triggered() {
+            shell.reset_emergency_stop();
+        }
+
+        match app.ui().active_safety_prompt().cloned() {
+            Some(prompt) => {
+                if shell.active_safety_prompt() != Some(&prompt) {
+                    shell.open_safety_prompt(prompt);
+                }
+            }
+            None => {
+                if shell.active_safety_prompt().is_some() {
+                    shell.dismiss_safety_prompt();
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when the current desktop environment appears to provide a display server.
+    ///
+    /// On headless Linux/BSD CI runners where neither `DISPLAY` nor `WAYLAND_DISPLAY` is set,
+    /// returns `false` so CLI startup can exit cleanly without blocking on X11/Wayland connection
+    /// errors.
+    fn has_desktop_display_server() -> bool {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            true
+        }
+    }
+
+    /// Initializes the persistent main-thread [`WgpuEguiUiHost`], drains initial host bridge
+    /// commands, and launches the desktop `winit` event loop when not in dry-run mode and a
+    /// display server is available.
+    pub(crate) fn run_desktop_gui(
+        app: &mut BrowserApp,
+        initial_viewport: ViewportSize,
+        dry_run: bool,
+    ) {
+        let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
+            initial_viewport,
+            ..WgpuHostConfig::default()
+        });
+        let _ = drain_bridge_commands(app, &mut host);
+
+        if dry_run || !has_desktop_display_server() {
+            return;
+        }
+
+        let mut live_shell = app.ui().clone();
+        if let Err(err) = host.run_desktop_event_loop(&mut live_shell, |shell, actions| {
+            for action in actions {
+                apply_chrome_action(app, action);
+            }
+            sync_shell_from_app(app, shell);
+        }) {
+            eprintln!("Rust-browser desktop GUI host exited without window: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_options_default_to_gui_without_dry_run() {
+        let opts = CliOptions::from_args(Vec::<&str>::new());
+        assert_eq!(opts.mode, ExecutionMode::Gui);
+        assert!(!opts.dry_run);
+    }
+
+    #[test]
+    fn cli_options_parse_headless_and_dry_run_flags() {
+        let headless = CliOptions::from_args(["--headless"]);
+        assert_eq!(headless.mode, ExecutionMode::Headless);
+        assert!(!headless.dry_run);
+
+        let dry_run = CliOptions::from_args(["--dry-run"]);
+        assert_eq!(dry_run.mode, ExecutionMode::Gui);
+        assert!(dry_run.dry_run);
+
+        let combined = CliOptions::from_args(["--unknown", "--headless", "--dry-run"]);
+        assert_eq!(combined.mode, ExecutionMode::Headless);
+        assert!(combined.dry_run);
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    #[test]
+    fn desktop_host_applies_all_chrome_render_actions_and_syncs_shell() {
+        use browser_app::PreAuthRequest;
+        use browser_core::{ActionSensitivity, ControlMode, HandoffState, TabManager, TrustLevel};
+        use browser_ui::{
+            ChromeRenderAction, PreAuthDecisionCommand, SafetyPromptActionKind, UiHost,
+            WgpuEguiUiHost, WgpuHostConfig,
+        };
+
+        let viewport = ViewportSize::new(1440, 900, 1.0);
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Gui,
+                ..BrowserConfig::default()
+            },
+            viewport,
+        );
+        let tab_two_result = app.open_tab("https://www.rust-lang.org");
+        assert!(tab_two_result.is_ok());
+        let Ok(tab_two) = tab_two_result else {
+            return;
+        };
+        let first_tab = app.tabs().list_tabs()[0].id;
+
+        let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
+            initial_viewport: viewport,
+            ..WgpuHostConfig::default()
+        });
+        assert!(desktop_host::drain_bridge_commands(&mut app, &mut host) >= 1);
+        assert!(host.attachment_state().is_attached());
+        assert!(app.surface_attachment_state().is_attached());
+
+        let mut live_shell = app.ui().clone();
+
+        // 1. SelectTab
+        desktop_host::apply_chrome_action(&mut app, &ChromeRenderAction::SelectTab(first_tab));
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
+        assert_eq!(app.tabs().active_tab().map(|tab| tab.id), Some(first_tab));
+        assert_ne!(first_tab, tab_two);
+
+        // 2. RequestControlMode -> AutonomousAgent
+        desktop_host::apply_chrome_action(
+            &mut app,
+            &ChromeRenderAction::RequestControlMode(ControlMode::AutonomousAgent),
+        );
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
+        assert_eq!(
+            app.orchestrator().handoff().state(),
+            HandoffState::Active {
+                mode: ControlMode::AutonomousAgent,
+            }
+        );
+
+        // 3. EmergencyStop
+        desktop_host::apply_chrome_action(&mut app, &ChromeRenderAction::EmergencyStop);
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
+        assert!(matches!(
+            app.orchestrator().handoff().state(),
+            HandoffState::WaitingForHuman { .. }
+        ));
+
+        // 4. ResolveSafetyPrompt (TakeManualControl)
+        desktop_host::apply_chrome_action(
+            &mut app,
+            &ChromeRenderAction::ResolveSafetyPrompt {
+                action: SafetyPromptActionKind::TakeManualControl,
+                pre_auth: None,
+            },
+        );
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
+        assert_eq!(
+            app.orchestrator().handoff().state(),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            }
+        );
+
+        // 5. ResolveSafetyPrompt (pre-auth AllowOnce) & DismissSafetyPrompt
+        let first_eval = app.evaluate_agent_action_pre_auth(PreAuthRequest::new(
+            "https://shop.example",
+            "form.submit",
+            ActionSensitivity::FormSubmission,
+            TrustLevel::ExternalToolOutput,
+            "Submit checkout form",
+        ));
+        assert!(first_eval.is_ok());
+        assert!(app.ui().active_safety_prompt().is_some());
+
+        desktop_host::apply_chrome_action(
+            &mut app,
+            &ChromeRenderAction::ResolveSafetyPrompt {
+                action: SafetyPromptActionKind::Approve,
+                pre_auth: Some(PreAuthDecisionCommand::AllowOnce),
+            },
+        );
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
+        assert!(app.ui().active_safety_prompt().is_none());
+        assert!(live_shell.active_safety_prompt().is_none());
+
+        let second_eval = app.evaluate_agent_action_pre_auth(PreAuthRequest::new(
+            "https://shop.example",
+            "payment.confirm",
+            ActionSensitivity::FormSubmission,
+            TrustLevel::ExternalToolOutput,
+            "Confirm payment",
+        ));
+        assert!(second_eval.is_ok());
+        assert!(app.ui().active_safety_prompt().is_some());
+
+        desktop_host::apply_chrome_action(&mut app, &ChromeRenderAction::DismissSafetyPrompt);
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
+        assert!(app.ui().active_safety_prompt().is_none());
+        assert!(live_shell.active_safety_prompt().is_none());
+    }
 }

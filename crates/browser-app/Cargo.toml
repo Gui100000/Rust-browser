@@ -25,6 +25,7 @@ pdf = ["file-normalizer/pdf"]
 search = ["file-normalizer/search"]
 ocr = ["file-normalizer/ocr"]
 accesskit = ["browser-ui/accesskit"]
+gui-wgpu = ["browser-ui/gui-wgpu"]
 
 [dependencies]
 agent-mcp.workspace = true

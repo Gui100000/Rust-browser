@@ -134,7 +134,10 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
 
     let mut cfg = BrowserConfig::default();
     shell.settings().apply_to_config(&mut cfg);
-    let rebuilt = GranularSettingsModel::from_config(&cfg);
+    let toml = cfg.to_toml().expect("config with shortcuts should serialize");
+    let reloaded_cfg =
+        BrowserConfig::from_toml(&toml).expect("config with shortcuts should deserialize");
+    let rebuilt = GranularSettingsModel::from_config(&reloaded_cfg);
     assert_eq!(rebuilt.adblock_enabled, shell.settings().adblock_enabled);
     assert_eq!(
         rebuilt.strict_taint_firewall,
@@ -143,6 +146,17 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
     assert_eq!(
         rebuilt.zero_token_sleep_enabled,
         shell.settings().zero_token_sleep_enabled
+    );
+    assert_eq!(rebuilt.shortcuts, shell.settings().shortcuts);
+    assert_eq!(rebuilt.shortcuts.resolve_combo("Ctrl+Alt+K"), None);
+    assert_eq!(rebuilt.shortcuts.resolve_combo("Cmd+Alt+K"), None);
+    assert_eq!(
+        rebuilt.shortcuts.resolve_combo("Cmd+B"),
+        Some(ShortcutAction::ToggleTabSidebar)
+    );
+    assert_eq!(
+        rebuilt.shortcuts.resolve_combo("Cmd+L"),
+        Some(ShortcutAction::FocusUrlBar)
     );
 }
 

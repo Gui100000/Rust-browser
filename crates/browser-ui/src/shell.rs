@@ -792,6 +792,70 @@ mod tests {
     }
 
     #[test]
+    fn cmd_and_meta_aliases_work_across_shell_shortcuts_and_respect_overrides() {
+        let mut shell = desktop_shell();
+
+        // Cmd+B and Meta+B focus the tab sidebar (ToggleTabSidebar).
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Cmd+B".to_owned()
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabTree
+            }
+        );
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Meta+B".to_owned()
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabTree
+            }
+        );
+
+        // Cmd+Shift+Escape triggers EmergencyStop.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Cmd+Shift+Escape".to_owned()
+            }),
+            InputOutcome::Command(UiCommand::EmergencyStop)
+        );
+        assert!(shell.emergency_stop_triggered());
+        shell.reset_emergency_stop();
+
+        // Disabling ToggleTabSidebar disables both Ctrl+B and Cmd+B / Meta+B.
+        shell
+            .settings_mut()
+            .disable_shortcut(ShortcutAction::ToggleTabSidebar);
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Cmd+B".to_owned()
+            }),
+            InputOutcome::Unhandled
+        );
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Meta+B".to_owned()
+            }),
+            InputOutcome::Unhandled
+        );
+
+        // Explicit Meta remap takes precedence over any Ctrl-to-Meta alias.
+        let mut override_shell = desktop_shell();
+        override_shell.settings_mut().remap_shortcut(
+            ShortcutAction::EmergencyStop,
+            ShortcutBinding::new("B", false, false, false, true),
+        );
+        assert_eq!(
+            override_shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Cmd+B".to_owned()
+            }),
+            InputOutcome::Command(UiCommand::EmergencyStop)
+        );
+        assert!(override_shell.emergency_stop_triggered());
+    }
+
+    #[test]
     fn safety_prompt_supports_keyboard_activation_and_escape_without_trap() {
         let mut shell = desktop_shell();
         assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);

@@ -1,7 +1,7 @@
 //! Granular user-facing settings model bridging `browser-ui` and [`browser_core::BrowserConfig`].
 
 pub use browser_core::AgentAutonomyLevel;
-use browser_core::BrowserConfig;
+use browser_core::{BrowserConfig, ShortcutBindingConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::input::{ShortcutAction, ShortcutBinding, ShortcutMap};
@@ -34,8 +34,30 @@ impl Default for GranularSettingsModel {
 
 impl GranularSettingsModel {
     /// Builds a UI settings model from a core [`BrowserConfig`].
+    ///
+    /// Starts from [`ShortcutMap::default`] and overlays any recognized entries present in
+    /// `config.shortcuts` so partial `[shortcuts]` tables preserve defaults for omitted actions.
     #[must_use]
     pub fn from_config(config: &BrowserConfig) -> Self {
+        let mut shortcuts = ShortcutMap::default();
+        for (action_key, binding_cfg) in &config.shortcuts {
+            if let Some(action) = ShortcutAction::from_config_key(action_key) {
+                if !binding_cfg.key.trim().is_empty() {
+                    shortcuts.remap(
+                        action,
+                        ShortcutBinding {
+                            key: binding_cfg.key.clone(),
+                            ctrl: binding_cfg.ctrl,
+                            alt: binding_cfg.alt,
+                            shift: binding_cfg.shift,
+                            meta: binding_cfg.meta,
+                            enabled: binding_cfg.enabled,
+                        },
+                    );
+                }
+            }
+        }
+
         Self {
             adblock_enabled: config.privacy.adblock_enabled,
             strict_taint_firewall: config.privacy.strict_taint_firewall,
@@ -43,7 +65,7 @@ impl GranularSettingsModel {
             autonomy_level: config.agent.autonomy_level,
             high_contrast_mode: config.accessibility.high_contrast_mode,
             font_scale: config.accessibility.clamped_font_scale(),
-            shortcuts: ShortcutMap::default(),
+            shortcuts,
         }
     }
 
@@ -55,6 +77,24 @@ impl GranularSettingsModel {
         config.agent.autonomy_level = self.autonomy_level;
         config.accessibility.high_contrast_mode = self.high_contrast_mode;
         config.accessibility.font_scale = self.sanitized_font_scale();
+        config.shortcuts = self
+            .shortcuts
+            .bindings
+            .iter()
+            .map(|(&action, binding)| {
+                (
+                    action.as_config_key().to_owned(),
+                    ShortcutBindingConfig {
+                        key: binding.key.clone(),
+                        ctrl: binding.ctrl,
+                        alt: binding.alt,
+                        shift: binding.shift,
+                        meta: binding.meta,
+                        enabled: binding.enabled,
+                    },
+                )
+            })
+            .collect();
     }
 
     /// Remaps a keyboard shortcut binding (WCAG 2.2 SC 2.1.4).
@@ -153,5 +193,85 @@ mod tests {
         out_of_range.font_scale = 0.1;
         out_of_range.apply_to_config(&mut cfg);
         assert!((cfg.accessibility.font_scale - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn shortcuts_round_trip_through_config_toml_preserves_remaps_and_disabled_entries() {
+        let mut cfg = BrowserConfig::default();
+        let mut ui = GranularSettingsModel::from_config(&cfg);
+        ui.remap_shortcut(
+            ShortcutAction::ToggleTabSidebar,
+            ShortcutBinding::new("T", false, false, false, true),
+        );
+        ui.disable_shortcut(ShortcutAction::EmergencyStop);
+        ui.apply_to_config(&mut cfg);
+
+        let toml = cfg.to_toml().expect("config with shortcuts should serialize");
+        let parsed_cfg =
+            BrowserConfig::from_toml(&toml).expect("config with shortcuts should deserialize");
+        let reloaded = GranularSettingsModel::from_config(&parsed_cfg);
+
+        assert_eq!(reloaded.shortcuts, ui.shortcuts);
+        assert_eq!(
+            reloaded.shortcuts.resolve_combo("Cmd+T"),
+            Some(ShortcutAction::ToggleTabSidebar)
+        );
+        assert_eq!(reloaded.shortcuts.resolve_combo("Ctrl+Shift+Escape"), None);
+        assert_eq!(reloaded.shortcuts.resolve_combo("Cmd+Shift+Escape"), None);
+        assert_eq!(
+            reloaded.shortcuts.resolve_combo("Cmd+L"),
+            Some(ShortcutAction::FocusUrlBar)
+        );
+    }
+
+    #[test]
+    fn partial_shortcuts_config_overlays_onto_defaults_without_dropping_omitted_actions() {
+        let partial_toml = r#"
+            execution_mode = "gui"
+            default_homepage = "about:blank"
+
+            [privacy]
+            adblock_enabled = true
+            strict_taint_firewall = true
+            send_do_not_track = true
+
+            [agent]
+            circuit_breaker_max_repeats = 3
+            zero_token_sleep_enabled = true
+            incremental_semantic_diff = true
+
+            [shortcuts.toggle_tab_sidebar]
+            key = "Y"
+            ctrl = true
+            enabled = true
+        "#;
+        let cfg = BrowserConfig::from_toml(partial_toml)
+            .expect("partial [shortcuts] TOML should parse");
+        let ui = GranularSettingsModel::from_config(&cfg);
+
+        // Overridden action reflects the TOML value (and inherits Cmd/Meta aliasing).
+        assert_eq!(
+            ui.shortcuts.resolve_combo("Ctrl+Y"),
+            Some(ShortcutAction::ToggleTabSidebar)
+        );
+        assert_eq!(
+            ui.shortcuts.resolve_combo("Cmd+Y"),
+            Some(ShortcutAction::ToggleTabSidebar)
+        );
+        assert_eq!(ui.shortcuts.resolve_combo("Ctrl+B"), None);
+
+        // Omitted actions retain their default bindings.
+        assert_eq!(
+            ui.shortcuts.resolve_combo("Ctrl+L"),
+            Some(ShortcutAction::FocusUrlBar)
+        );
+        assert_eq!(
+            ui.shortcuts.resolve_combo("Cmd+Shift+Escape"),
+            Some(ShortcutAction::EmergencyStop)
+        );
+        assert_eq!(
+            ui.shortcuts.resolve_combo("Escape"),
+            Some(ShortcutAction::DismissOverlay)
+        );
     }
 }

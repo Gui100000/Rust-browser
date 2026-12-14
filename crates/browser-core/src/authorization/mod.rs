@@ -31,7 +31,8 @@ mod tests;
 
 pub use self::messages::{
     AuthorizationRequest, HumanAuthorizationDecision, HumanAuthorizationResponse,
-    MAX_AUTH_MESSAGE_CHARS, sanitize_auth_message, sanitize_optional_auth_message,
+    MAX_AUTH_MESSAGE_CHARS, is_bidi_or_zero_width, sanitize_auth_message, sanitize_display_text,
+    sanitize_optional_auth_message,
 };
 pub use self::oauth_vault::{
     AgentOAuthCookieVault, AuthorizedCookieMetadata, CookieSameSite, MAX_COOKIE_IDENTIFIER_LEN,

@@ -2,7 +2,11 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::messages::sanitize_display_text;
 use crate::taint::{ActionSensitivity, TrustLevel};
+
+/// Maximum length in Unicode scalar values for sanitized `origin` and `action_kind` fields.
+const MAX_RISK_FIELD_CHARS: usize = 256;
 
 /// High-impact action keywords that add deterministic risk weight during scoring.
 const HIGH_IMPACT_ACTION_KEYWORDS: &[&str] = &[
@@ -115,8 +119,8 @@ pub fn assess_action_risk(
     sensitivity: ActionSensitivity,
     source_trust: TrustLevel,
 ) -> AuthorizationRiskAssessment {
-    let normalized_origin = origin.trim().to_owned();
-    let normalized_action = action_kind.trim().to_owned();
+    let normalized_origin = sanitize_display_text(origin, MAX_RISK_FIELD_CHARS);
+    let normalized_action = sanitize_display_text(action_kind, MAX_RISK_FIELD_CHARS);
     let mut score: u16 = 0;
     let mut reasons = Vec::new();
 

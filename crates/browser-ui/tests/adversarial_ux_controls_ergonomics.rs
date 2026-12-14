@@ -782,8 +782,12 @@ fn granular_pre_auth_decisions_edge_cases_and_risk_details_validation() {
         prompt.actions[2].pre_auth_decision,
         Some(PreAuthDecisionCommand::AllowTimes(1))
     );
-    // Blank action_summary falls back to explanatory description mentioning origin.
-    assert!(prompt.description.contains(&adversarial_assessment.origin));
+    // Blank action_summary falls back to explanatory description mentioning sanitized origin
+    // without NUL, ESC, or BiDi override characters.
+    assert!(prompt.description.contains("https://evil.bank.example"));
+    assert!(!prompt.description.contains('\0'));
+    assert!(!prompt.description.contains('\x1b'));
+    assert!(!prompt.description.contains('\u{202E}'));
 
     let details = prompt
         .pre_auth_details

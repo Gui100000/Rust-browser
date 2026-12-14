@@ -4,19 +4,26 @@
 //! authorization messages, a safe default focus target, assertive announcements, and safe
 //! Escape dismissal.
 
+mod layout;
 #[cfg(test)]
 mod tests;
 
 use browser_core::{
-    ActionRiskLevel, AuthorizationRiskAssessment, CoreError, DeviceFormFactor, GrantDuration,
-    HandoffReason, HumanAuthorizationDecision, HumanAuthorizationResponse, MAX_AUTH_MESSAGE_CHARS,
+    ActionRiskLevel, AuthorizationRiskAssessment, CoreError, GrantDuration, HandoffReason,
+    HumanAuthorizationDecision, HumanAuthorizationResponse, MAX_AUTH_MESSAGE_CHARS,
     PreAuthorizationDecision, TaintDecision, TrustLevel, default_ui_language,
-    sanitize_auth_message, sanitize_optional_auth_message,
+    is_bidi_or_zero_width, sanitize_auth_message, sanitize_display_text,
+    sanitize_optional_auth_message,
 };
 use serde::{Deserialize, Serialize};
 
+pub use self::layout::SafetyPromptLayout;
 use crate::accessibility::{AccessibleRole, StatusAnnouncement};
-use crate::layout::{Rect, ResponsiveLayout};
+
+/// Maximum display length for sanitized short identifiers (`origin`, `action_kind`, provenance).
+const MAX_PROMPT_IDENTIFIER_CHARS: usize = 256;
+/// Safe fallback reason used when a taint-approval reason becomes empty after sanitization.
+const DEFAULT_TAINT_REASON_FALLBACK: &str = "Untrusted action requires human approval";
 
 /// Granular human pre-authorization decision emitted when resolving an authorization prompt.
 ///
@@ -305,16 +312,6 @@ pub struct SafetyPromptModel {
     pub human_message_draft: String,
 }
 
-/// Deterministic screen-space bounds for an active [`SafetyPromptModel`] modal dialog
-/// and its ordered action buttons.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct SafetyPromptLayout {
-    /// Outer bounding rectangle of the modal dialog (bottom sheet on phone, centered modal on tablet/desktop).
-    pub dialog_rect: Rect,
-    /// Per-action button hit-test rectangles corresponding 1:1 with [`SafetyPromptModel::actions`].
-    pub action_rects: Vec<Rect>,
-}
-
 impl SafetyPromptModel {
     /// Builds a [`SafetyPromptModel`] from a [`TaintDecision::RequireHumanApproval`].
     ///
@@ -328,11 +325,18 @@ impl SafetyPromptModel {
             return None;
         };
 
-        let provenance = provenance.into();
-        let provenance_or_reason = if provenance.trim().is_empty() {
-            reason.clone()
+        let raw_reason = sanitize_display_text(reason, MAX_AUTH_MESSAGE_CHARS);
+        let clean_reason = if raw_reason.is_empty() {
+            DEFAULT_TAINT_REASON_FALLBACK.to_owned()
         } else {
-            format!("{reason} (provenance: {provenance})")
+            raw_reason
+        };
+        let clean_provenance =
+            sanitize_display_text(&provenance.into(), MAX_PROMPT_IDENTIFIER_CHARS);
+        let provenance_or_reason = if clean_provenance.is_empty() {
+            clean_reason.clone()
+        } else {
+            format!("{clean_reason} (provenance: {clean_provenance})")
         };
 
         let actions = vec![
@@ -358,11 +362,11 @@ impl SafetyPromptModel {
             description: "The taint firewall paused a sensitive action initiated from untrusted data. Review the provenance before approving or denying.".to_owned(),
             provenance_or_reason: provenance_or_reason.clone(),
             source: SafetyPromptSource::TaintApproval {
-                reason: reason.clone(),
-                provenance: if provenance.trim().is_empty() {
+                reason: clean_reason,
+                provenance: if clean_provenance.is_empty() {
                     None
                 } else {
-                    Some(provenance)
+                    Some(clean_provenance)
                 },
             },
             actions,
@@ -389,19 +393,48 @@ impl SafetyPromptModel {
         allow_times_count: u32,
     ) -> Self {
         let count = allow_times_count.max(1);
-        let action_summary = action_summary.into();
-        let taint_source = taint_source.filter(|s| !s.trim().is_empty());
-        let trust_score = 100_u8.saturating_sub(assessment.score);
+        let clean_origin = sanitize_display_text(&assessment.origin, MAX_PROMPT_IDENTIFIER_CHARS);
+        let clean_action_kind =
+            sanitize_display_text(&assessment.action_kind, MAX_PROMPT_IDENTIFIER_CHARS);
+        let clean_reasons: Vec<String> = assessment
+            .reasons
+            .iter()
+            .map(|r| sanitize_display_text(r, MAX_AUTH_MESSAGE_CHARS))
+            .filter(|r| !r.is_empty())
+            .collect();
+        let clean_assessment = AuthorizationRiskAssessment {
+            score: assessment.score,
+            level: assessment.level,
+            reasons: clean_reasons.clone(),
+            origin: clean_origin.clone(),
+            action_kind: clean_action_kind.clone(),
+            source_trust: assessment.source_trust,
+        };
+        let action_summary = sanitize_display_text(&action_summary.into(), MAX_AUTH_MESSAGE_CHARS);
+        let taint_source = taint_source
+            .map(|s| sanitize_display_text(&s, MAX_PROMPT_IDENTIFIER_CHARS))
+            .filter(|s| !s.is_empty());
+        let trust_score = 100_u8.saturating_sub(clean_assessment.score);
+        let display_origin = if clean_origin.is_empty() {
+            "unknown"
+        } else {
+            clean_origin.as_str()
+        };
+        let display_action = if clean_action_kind.is_empty() {
+            "unknown"
+        } else {
+            clean_action_kind.as_str()
+        };
         let taint_suffix = taint_source
             .as_deref()
             .map_or_else(String::new, |src| format!(" | taint: {src}"));
         let provenance_or_reason = format!(
             "Risk: {} ({}/100, trust {}/100) | origin: {} | action: {}{}",
-            assessment.level,
-            assessment.score,
+            clean_assessment.level,
+            clean_assessment.score,
             trust_score,
-            assessment.origin,
-            assessment.action_kind,
+            display_origin,
+            display_action,
             taint_suffix,
         );
 
@@ -445,27 +478,26 @@ impl SafetyPromptModel {
 
         let title = format!(
             "Authorize {} action ({} risk)",
-            assessment.action_kind, assessment.level
+            display_action, clean_assessment.level
         );
-        let description = if action_summary.trim().is_empty() {
+        let description = if action_summary.is_empty() {
             format!(
-                "Review risk and trust details for '{}' on '{}' before choosing a grant scope.",
-                assessment.action_kind, assessment.origin
+                "Review risk and trust details for '{display_action}' on '{display_origin}' before choosing a grant scope."
             )
         } else {
             action_summary.clone()
         };
 
         let details = PreAuthRiskDetails {
-            risk_level: assessment.level,
-            risk_score: assessment.score,
+            risk_level: clean_assessment.level,
+            risk_score: clean_assessment.score,
             trust_score,
-            source_trust: assessment.source_trust,
-            origin: assessment.origin.clone(),
-            action_kind: assessment.action_kind.clone(),
+            source_trust: clean_assessment.source_trust,
+            origin: clean_origin,
+            action_kind: clean_action_kind,
             action_summary: action_summary.clone(),
             taint_source: taint_source.clone(),
-            risk_reasons: assessment.reasons.clone(),
+            risk_reasons: clean_reasons,
             default_allow_times_count: count,
         };
 
@@ -475,7 +507,7 @@ impl SafetyPromptModel {
             description,
             provenance_or_reason: provenance_or_reason.clone(),
             source: SafetyPromptSource::PreAuthorization {
-                assessment: assessment.clone(),
+                assessment: clean_assessment,
                 action_summary,
                 taint_source,
             },
@@ -750,247 +782,4 @@ impl SafetyPromptModel {
     pub fn default_safe_action(&self) -> Option<&SafetyPromptAction> {
         self.actions.iter().find(|action| action.is_default_safe)
     }
-
-    /// Computes deterministic modal dialog and per-action button [`Rect`] bounds for `layout`.
-    ///
-    /// - On [`DeviceFormFactor::Phone`], docks a full-width bottom sheet above the bottom
-    ///   chrome bar (or bottom safe-area inset when vertical space is constrained) with
-    ///   stacked full-width action buttons enforcing `layout.min_touch_target_px`.
-    /// - On [`DeviceFormFactor::Tablet`] and [`DeviceFormFactor::Desktop`], centers a modal
-    ///   dialog within `layout.safe_area_rect` with action buttons enforcing
-    ///   `layout.min_touch_target_px`.
-    #[must_use]
-    pub fn compute_layout(&self, layout: &ResponsiveLayout) -> SafetyPromptLayout {
-        let safe = layout.safe_area_rect;
-        if safe.is_empty() {
-            return SafetyPromptLayout {
-                dialog_rect: Rect::default(),
-                action_rects: vec![Rect::default(); self.actions.len()],
-            };
-        }
-
-        let min_target = layout.min_touch_target_px.max(1);
-        let action_count = self.actions.len();
-        let action_count_u32 = u32::try_from(action_count).unwrap_or(u32::MAX);
-
-        match layout.form_factor {
-            DeviceFormFactor::Phone => {
-                // Dock bottom sheet directly above the bottom chrome bar when space permits,
-                // otherwise anchor to the bottom of the safe area.
-                let host = if !layout.web_viewport_rect.is_empty()
-                    && layout.web_viewport_rect.height >= min_target
-                {
-                    layout.web_viewport_rect
-                } else {
-                    safe
-                };
-
-                let pad_x = 16_u32.min(host.width / 8);
-                let inner_w = host.width.saturating_sub(pad_x.saturating_mul(2));
-                let btn_w = inner_w.max(min_target.min(host.width));
-                let btn_x = host.x.saturating_add(host.width.saturating_sub(btn_w) / 2);
-
-                let gap_y = if action_count > 1
-                    && host.height
-                        >= min_target
-                            .saturating_mul(action_count_u32)
-                            .saturating_add(12)
-                {
-                    12_u32
-                } else {
-                    0_u32
-                };
-                let total_gaps = if action_count_u32 > 1 {
-                    gap_y.saturating_mul(action_count_u32 - 1)
-                } else {
-                    0
-                };
-
-                let btn_h = host
-                    .height
-                    .saturating_sub(total_gaps)
-                    .checked_div(action_count_u32)
-                    .map_or(0, |max_each| min_target.min(max_each));
-                let buttons_total_h = btn_h
-                    .saturating_mul(action_count_u32)
-                    .saturating_add(total_gaps);
-
-                let pad_bottom = 16_u32.min(host.height.saturating_sub(buttons_total_h));
-                let header_h = 112_u32.min(
-                    host.height
-                        .saturating_sub(buttons_total_h)
-                        .saturating_sub(pad_bottom),
-                );
-                let dialog_h = header_h
-                    .saturating_add(buttons_total_h)
-                    .saturating_add(pad_bottom)
-                    .min(host.height);
-                let dialog_y = host.bottom().saturating_sub(dialog_h);
-                let dialog_rect = Rect::new(host.x, dialog_y, host.width, dialog_h);
-
-                let buttons_start_y = dialog_rect
-                    .bottom()
-                    .saturating_sub(pad_bottom)
-                    .saturating_sub(buttons_total_h);
-
-                let mut action_rects = Vec::with_capacity(action_count);
-                let mut cursor_y = buttons_start_y;
-                for _ in 0..action_count {
-                    action_rects.push(Rect::new(btn_x, cursor_y, btn_w, btn_h));
-                    cursor_y = cursor_y.saturating_add(btn_h).saturating_add(gap_y);
-                }
-
-                SafetyPromptLayout {
-                    dialog_rect,
-                    action_rects,
-                }
-            }
-            DeviceFormFactor::Tablet | DeviceFormFactor::Desktop => {
-                let preferred_w = 480_u32;
-                let dialog_w = preferred_w.min(safe.width);
-                let pad_x = 20_u32.min(dialog_w / 8);
-                let inner_w = dialog_w.saturating_sub(pad_x.saturating_mul(2));
-                let gap = 12_u32;
-
-                // Prefer horizontal button row when all buttons satisfy min_touch_target_px;
-                // fall back to vertical stacking on narrow viewports.
-                let row_gaps = if action_count_u32 > 1 {
-                    gap.saturating_mul(action_count_u32 - 1)
-                } else {
-                    0
-                };
-                let can_layout_row = action_count_u32 > 0
-                    && inner_w
-                        >= min_target
-                            .saturating_mul(action_count_u32)
-                            .saturating_add(row_gaps);
-
-                let (buttons_total_h, pad_bottom, action_layout_is_row) = if action_count_u32 == 0 {
-                    (0, 20_u32.min(safe.height), true)
-                } else if can_layout_row {
-                    let btn_h = min_target.min(safe.height);
-                    let pb = 20_u32.min(safe.height.saturating_sub(btn_h));
-                    (btn_h, pb, true)
-                } else {
-                    let gap_y = if action_count_u32 > 1
-                        && safe.height
-                            >= min_target
-                                .saturating_mul(action_count_u32)
-                                .saturating_add(row_gaps)
-                    {
-                        gap
-                    } else {
-                        0
-                    };
-                    let total_gaps = if action_count_u32 > 1 {
-                        gap_y.saturating_mul(action_count_u32 - 1)
-                    } else {
-                        0
-                    };
-                    let btn_h =
-                        min_target.min(safe.height.saturating_sub(total_gaps) / action_count_u32);
-                    let total_h = btn_h
-                        .saturating_mul(action_count_u32)
-                        .saturating_add(total_gaps);
-                    let pb = 16_u32.min(safe.height.saturating_sub(total_h));
-                    (total_h, pb, false)
-                };
-
-                let header_h = 120_u32.min(
-                    safe.height
-                        .saturating_sub(buttons_total_h)
-                        .saturating_sub(pad_bottom),
-                );
-                let dialog_h = header_h
-                    .saturating_add(buttons_total_h)
-                    .saturating_add(pad_bottom)
-                    .min(safe.height);
-                let dialog_x = safe
-                    .x
-                    .saturating_add(safe.width.saturating_sub(dialog_w) / 2);
-                let dialog_y = safe
-                    .y
-                    .saturating_add(safe.height.saturating_sub(dialog_h) / 2);
-                let dialog_rect = Rect::new(dialog_x, dialog_y, dialog_w, dialog_h);
-
-                let buttons_start_y = dialog_rect
-                    .bottom()
-                    .saturating_sub(pad_bottom)
-                    .saturating_sub(buttons_total_h);
-
-                let mut action_rects = Vec::with_capacity(action_count);
-                if let Some(btn_w_row) = inner_w
-                    .saturating_sub(row_gaps)
-                    .checked_div(action_count_u32)
-                {
-                    if action_layout_is_row {
-                        let btn_h = buttons_total_h;
-                        let mut cursor_x = dialog_rect.x.saturating_add(pad_x);
-                        for _ in 0..action_count {
-                            action_rects.push(Rect::new(
-                                cursor_x,
-                                buttons_start_y,
-                                btn_w_row,
-                                btn_h,
-                            ));
-                            cursor_x = cursor_x.saturating_add(btn_w_row).saturating_add(gap);
-                        }
-                    } else {
-                        let base_h = buttons_total_h.checked_div(action_count_u32).unwrap_or(0);
-                        let gap_y = action_count_u32
-                            .checked_sub(1)
-                            .and_then(|gaps| {
-                                buttons_total_h
-                                    .saturating_sub(base_h.saturating_mul(action_count_u32))
-                                    .checked_div(gaps)
-                            })
-                            .unwrap_or(0);
-                        let total_gaps = gap_y.saturating_mul(action_count_u32.saturating_sub(1));
-                        let btn_h = buttons_total_h
-                            .saturating_sub(total_gaps)
-                            .checked_div(action_count_u32)
-                            .unwrap_or(0);
-                        let btn_w = inner_w.max(min_target.min(dialog_rect.width));
-                        let btn_x = dialog_rect
-                            .x
-                            .saturating_add(dialog_rect.width.saturating_sub(btn_w) / 2);
-                        let mut cursor_y = buttons_start_y;
-                        for _ in 0..action_count {
-                            action_rects.push(Rect::new(btn_x, cursor_y, btn_w, btn_h));
-                            cursor_y = cursor_y.saturating_add(btn_h).saturating_add(gap_y);
-                        }
-                    }
-                }
-
-                SafetyPromptLayout {
-                    dialog_rect,
-                    action_rects,
-                }
-            }
-        }
-    }
-
-    /// Returns the index into [`Self::actions`] hit by logical point `(x, y)`, if any.
-    #[must_use]
-    pub fn hit_test_action(&self, layout: &ResponsiveLayout, x: f32, y: f32) -> Option<usize> {
-        let geom = self.compute_layout(layout);
-        geom.action_rects
-            .iter()
-            .position(|rect| rect.contains(x, y))
-    }
-}
-
-const fn is_bidi_or_zero_width(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{00AD}'
-            | '\u{200B}'..='\u{200D}'
-            | '\u{2060}'
-            | '\u{FEFF}'
-    )
 }

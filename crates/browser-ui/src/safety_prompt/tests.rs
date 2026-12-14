@@ -4,7 +4,7 @@ use browser_core::{
 };
 
 use super::*;
-use crate::layout::SafeAreaInsets;
+use crate::layout::{ResponsiveLayout, SafeAreaInsets};
 
 fn sample_taint_prompt() -> SafetyPromptModel {
     let decision = TaintDecision::RequireHumanApproval {
@@ -306,5 +306,161 @@ fn all_five_pre_auth_decisions_attach_human_message_and_map_to_core_response() {
             response.human_message(),
             Some("Use sandbox endpoint instead.")
         );
+    }
+}
+
+#[test]
+fn safety_prompt_strips_bidi_zero_width_and_newline_spoofing_in_pre_auth_and_taint() {
+    let assert_clean = |field_name: &str, value: &str| {
+        assert!(
+            !value.contains('\u{202E}'),
+            "{field_name} still contains U+202E"
+        );
+        assert!(
+            !value.contains('\u{200B}'),
+            "{field_name} still contains U+200B"
+        );
+        assert!(!value.contains('\n'), "{field_name} still contains newline");
+        assert!(
+            !value.chars().any(char::is_control),
+            "{field_name} still contains control chars"
+        );
+    };
+
+    // Direct unsanitized AuthorizationRiskAssessment with BiDi, zero-width, and newlines.
+    let raw_assessment = AuthorizationRiskAssessment {
+        origin: "\u{202E}https://evil.\u{200B}example.com".to_owned(),
+        action_kind: "form.\u{202E}submit\n".to_owned(),
+        score: 90,
+        level: ActionRiskLevel::Critical,
+        source_trust: TrustLevel::UntrustedWebContent,
+        reasons: vec![
+            "Spoofed\u{202E} reason\u{200B}\nline2".to_owned(),
+            "\u{202E}\u{200B}\n".to_owned(),
+        ],
+    };
+    let spoofed_summary = format!(
+        "Harmless\u{202E} summary\u{200B}{}hidden tail",
+        "\n".repeat(200)
+    );
+    let spoofed_taint = Some("dom:form#checkout\u{202E}\n".to_owned());
+
+    let pre_auth = SafetyPromptModel::from_pre_authorization(
+        &raw_assessment,
+        spoofed_summary,
+        spoofed_taint,
+        3,
+    );
+
+    assert_clean("pre_auth.title", &pre_auth.title);
+    assert_clean("pre_auth.description", &pre_auth.description);
+    assert_clean(
+        "pre_auth.provenance_or_reason",
+        &pre_auth.provenance_or_reason,
+    );
+    assert_clean(
+        "pre_auth.announcement.message",
+        &pre_auth.announcement.message,
+    );
+
+    let details = pre_auth
+        .pre_auth_details
+        .as_ref()
+        .expect("pre_auth_details present");
+    assert_eq!(details.origin, "https://evil.example.com");
+    assert_eq!(details.action_kind, "form.submit");
+    assert_eq!(details.action_summary, "Harmless summaryhidden tail");
+    assert_eq!(details.taint_source.as_deref(), Some("dom:form#checkout"));
+    assert_eq!(details.risk_reasons, vec!["Spoofed reasonline2"]);
+
+    match &pre_auth.source {
+        SafetyPromptSource::PreAuthorization {
+            assessment,
+            action_summary,
+            taint_source,
+        } => {
+            assert_eq!(assessment.origin, "https://evil.example.com");
+            assert_eq!(assessment.action_kind, "form.submit");
+            assert_eq!(assessment.reasons, vec!["Spoofed reasonline2"]);
+            assert_eq!(action_summary, "Harmless summaryhidden tail");
+            assert_eq!(taint_source.as_deref(), Some("dom:form#checkout"));
+        }
+        other => panic!("expected PreAuthorization source, got {other:?}"),
+    }
+
+    // Empty-after-sanitization optional fields fall back cleanly.
+    let empty_fields_prompt = SafetyPromptModel::from_pre_authorization(
+        &AuthorizationRiskAssessment {
+            origin: "\u{202E}\n".to_owned(),
+            action_kind: "\u{200B}\n".to_owned(),
+            score: 50,
+            level: ActionRiskLevel::Medium,
+            source_trust: TrustLevel::ExternalToolOutput,
+            reasons: vec!["\u{202E}\u{200B}".to_owned()],
+        },
+        "\u{202E}\u{200B}\n\n",
+        Some("\u{202E}\n".to_owned()),
+        1,
+    );
+    let empty_details = empty_fields_prompt
+        .pre_auth_details
+        .as_ref()
+        .expect("pre_auth_details present");
+    assert!(empty_details.taint_source.is_none());
+    assert!(empty_details.risk_reasons.is_empty());
+    assert!(
+        empty_fields_prompt
+            .description
+            .contains("Review risk and trust details")
+    );
+
+    // Taint decision constructor strips BiDi, zero-width, and 200 newlines.
+    let taint_decision = TaintDecision::RequireHumanApproval {
+        reason: format!("Untrusted\u{202E} click\u{200B}{}", "\n".repeat(200)),
+    };
+    let taint_prompt =
+        SafetyPromptModel::from_taint_decision(&taint_decision, "dom:button#pay\u{202E}\u{200B}\n")
+            .expect("taint prompt created");
+    assert_clean("taint.title", &taint_prompt.title);
+    assert_clean("taint.description", &taint_prompt.description);
+    assert_clean(
+        "taint.provenance_or_reason",
+        &taint_prompt.provenance_or_reason,
+    );
+    assert_clean(
+        "taint.announcement.message",
+        &taint_prompt.announcement.message,
+    );
+    assert_eq!(
+        taint_prompt.provenance_or_reason,
+        "Untrusted click (provenance: dom:button#pay)"
+    );
+    match &taint_prompt.source {
+        SafetyPromptSource::TaintApproval { reason, provenance } => {
+            assert_eq!(reason, "Untrusted click");
+            assert_eq!(provenance.as_deref(), Some("dom:button#pay"));
+        }
+        other => panic!("expected TaintApproval source, got {other:?}"),
+    }
+
+    // Empty-after-sanitization taint reason gets a safe non-empty fallback and provenance is None.
+    let empty_taint = SafetyPromptModel::from_taint_decision(
+        &TaintDecision::RequireHumanApproval {
+            reason: "\u{202E}\u{200B}\n".to_owned(),
+        },
+        "\u{202E}\n",
+    )
+    .expect("taint prompt created");
+    assert!(!empty_taint.provenance_or_reason.is_empty());
+    assert_clean(
+        "empty_taint.provenance_or_reason",
+        &empty_taint.provenance_or_reason,
+    );
+    match &empty_taint.source {
+        SafetyPromptSource::TaintApproval { reason, provenance } => {
+            assert!(!reason.is_empty());
+            assert!(provenance.is_none());
+        }
+        other => panic!("expected TaintApproval source, got {other:?}"),
     }
 }

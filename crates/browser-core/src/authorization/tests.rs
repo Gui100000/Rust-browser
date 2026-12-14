@@ -869,3 +869,68 @@ fn all_five_human_authorization_decisions_support_optional_human_message() {
         Err(CoreError::TaintBlocked(_))
     ));
 }
+
+#[test]
+fn sanitize_display_text_and_assess_action_risk_strip_bidi_zero_width_and_controls() {
+    assert!(is_bidi_or_zero_width('\u{202E}'));
+    assert!(is_bidi_or_zero_width('\u{200B}'));
+    assert!(!is_bidi_or_zero_width('a'));
+
+    let spoofed = format!(
+        "  \u{202E}https://trusted.example\u{200B}{}\r\t  ",
+        "\n".repeat(200)
+    );
+    let cleaned = sanitize_display_text(&spoofed, 256);
+    assert_eq!(cleaned, "https://trusted.example");
+    assert!(!cleaned.contains('\u{202E}'));
+    assert!(!cleaned.contains('\u{200B}'));
+    assert!(!cleaned.contains('\n'));
+    assert!(!cleaned.chars().any(char::is_control));
+
+    // Truncates cleanly on Unicode scalar value boundaries.
+    let multibyte = "🦀".repeat(300);
+    let truncated = sanitize_display_text(&multibyte, 256);
+    assert_eq!(truncated.chars().count(), 256);
+
+    // Control/BiDi-only input becomes empty.
+    assert_eq!(sanitize_display_text("\u{202E}\u{200B}\n\r\t   ", 64), "");
+
+    // assess_action_risk sanitizes origin & action_kind before scoring so http:// and high-impact
+    // keywords cannot be disguised with BiDi or zero-width characters.
+    let assessment = assess_action_risk(
+        "\u{202E}http://evil.\u{200B}example.com\n",
+        "pay\u{200B}ment.\u{202E}delete\n",
+        ActionSensitivity::FormSubmission,
+        TrustLevel::ExternalToolOutput,
+    );
+    assert_eq!(assessment.origin, "http://evil.example.com");
+    assert_eq!(assessment.action_kind, "payment.delete");
+    assert!(
+        assessment
+            .reasons
+            .iter()
+            .any(|r| r.contains("non-HTTPS remote origin"))
+    );
+    assert!(
+        assessment
+            .reasons
+            .iter()
+            .any(|r| r.contains("high-impact action keyword"))
+    );
+    // 45 (FormSubmission) + 15 (ExternalToolOutput) + 10 (non-HTTPS) + 10 (high-impact) = 80
+    assert_eq!(assessment.score, 80);
+
+    // BiDi-only origin/action_kind fails closed in PreAuthorizationStore.
+    let store = PreAuthorizationStore::new();
+    let denied = store
+        .evaluate_and_consume(
+            "\u{202E}\u{200B}\n",
+            "\u{202E}\n",
+            ActionSensitivity::ReadOnly,
+            TrustLevel::UserDirect,
+            None,
+            None,
+        )
+        .expect("eval ok");
+    assert!(matches!(denied, PreAuthorizationDecision::Denied { .. }));
+}

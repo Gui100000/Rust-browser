@@ -40,8 +40,11 @@ pub use diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
 };
 pub use dom::{
-    ComputedStyle, CssDisplay, CssRule, CssWhiteSpace, DomDocument, DomNode, DomNodeData,
-    DomNodeId, ElementData,
+    ComputedStyle, CssDisplay, CssRule, CssWhiteSpace, DEFAULT_ROOT_FONT_SIZE_PX, DomDocument,
+    DomNode, DomNodeData, DomNodeId, ElementData, MAX_MEDIA_CSS_BYTES, MAX_MEDIA_NESTING_DEPTH,
+    MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation, MediaQueryContext,
+    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, evaluate_media_query_list,
+    parse_stylesheet_for_media,
 };
 #[cfg(feature = "js")]
 pub use js::BoaJsRuntime;

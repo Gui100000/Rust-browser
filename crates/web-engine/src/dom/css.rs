@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::media::{MediaQueryContext, parse_stylesheet_rules_with_media};
 use super::{ComputedStyle, CssDisplay, CssRule, CssWhiteSpace, ElementData};
 
 #[derive(Debug, Clone)]
@@ -455,6 +456,16 @@ pub fn parse_css_rules(css: &str) -> Vec<CssRule> {
     rules
 }
 
+/// Parses CSS stylesheet text into [`CssRule`] entries while evaluating `@media` blocks
+/// against `media`.
+///
+/// Matching `@media` blocks participate in the returned rule list in exact CSS source order,
+/// while non-matching `@media` blocks and unsupported `@`-rules are skipped.
+#[must_use]
+pub fn parse_stylesheet_for_media(css: &str, media: &MediaQueryContext) -> Vec<CssRule> {
+    parse_stylesheet_rules_with_media(css, media)
+}
+
 /// Parses `prop: value; prop2: value2` declarations into lowercase property pairs.
 #[must_use]
 pub fn parse_css_declarations(decls: &str) -> Vec<(String, String)> {
@@ -511,7 +522,7 @@ fn unquote_attr_value(value: &str) -> &str {
     }
 }
 
-fn strip_css_comments(css: &str) -> String {
+pub(super) fn strip_css_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
     while let Some(start) = rest.find("/*") {

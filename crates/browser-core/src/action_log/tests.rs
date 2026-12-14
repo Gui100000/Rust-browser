@@ -709,3 +709,149 @@ fn delete_by_filter_supports_timestamp_and_tab_pruning() {
     assert_eq!(removed_tab, 2);
     assert!(store.is_empty());
 }
+
+#[test]
+fn record_discard_redacts_mutated_public_fields_and_exports_cleanly() {
+    let store = BrowserActionLogStore::new();
+    let mut entry = BrowserActionLogEntry::new(
+        ActionActorSegment::AiAgent,
+        "navigate",
+        "initial clean summary",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    )
+    .with_timestamp_ms(42_000);
+
+    // Mutate public fields directly after construction to inject raw secrets.
+    entry.summary = "Opened https://example.com?token=mutated_secret_tok".to_owned();
+    entry.target = Some("https://api.example.com?api_key=mutated_key_999".to_owned());
+    entry.actor_id = Some("agent Authorization: Bearer secret_bearer_token_abc".to_owned());
+    entry.session_id = Some("sess password=mutated_pw".to_owned());
+    entry.error_code = Some("ERR token=err_secret".to_owned());
+    entry.tags.push("tag:token=tag_secret".to_owned());
+
+    store.record_discard(entry);
+    assert_eq!(store.len(), 1);
+
+    let stored = store.get(1).expect("entry_id 1 should be assigned");
+    for secret in [
+        "mutated_secret_tok",
+        "mutated_key_999",
+        "secret_bearer_token_abc",
+        "mutated_pw",
+        "err_secret",
+        "tag_secret",
+    ] {
+        assert!(!stored.summary.contains(secret));
+        assert!(!stored.target.as_deref().unwrap_or("").contains(secret));
+        assert!(!stored.actor_id.as_deref().unwrap_or("").contains(secret));
+        assert!(!stored.session_id.as_deref().unwrap_or("").contains(secret));
+        assert!(!stored.error_code.as_deref().unwrap_or("").contains(secret));
+        assert!(stored.tags.iter().all(|t| !t.contains(secret)));
+    }
+
+    let json = store
+        .export_json(&ActionLogFilter::all())
+        .expect("export_json succeeds");
+    let ndjson = store
+        .export_ndjson(&ActionLogFilter::all())
+        .expect("export_ndjson succeeds");
+    assert!(!json.contains("mutated_secret_tok"));
+    assert!(!ndjson.contains("mutated_secret_tok"));
+    assert!(json.contains("token=[REDACTED]"));
+    assert!(ndjson.contains("token=[REDACTED]"));
+    assert!(!ndjson.contains("[REDACTED]]"));
+    assert_eq!(ndjson.lines().count(), 1);
+}
+
+#[test]
+fn query_with_total_matches_count_and_query_across_pagination_and_filters() {
+    let store = BrowserActionLogStore::new();
+    for i in 0..15u64 {
+        let segment = if i % 2 == 0 {
+            ActionActorSegment::AiAgent
+        } else {
+            ActionActorSegment::Human
+        };
+        let mut entry = BrowserActionLogEntry::new(
+            segment,
+            if i % 3 == 0 { "navigate" } else { "click" },
+            format!("Step {i} on Example.COM"),
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(1_000 + i)
+        .with_tab_id(i % 3);
+        if i % 2 == 0 {
+            entry = entry.with_tag("alpha");
+        }
+        store.record_discard(entry);
+    }
+
+    let filters = [
+        ActionLogFilter::all(),
+        ActionLogFilter::all().with_offset(3).with_limit(4),
+        ActionLogFilter::all().with_offset(0).with_limit(0),
+        ActionLogFilter::all().with_offset(100).with_limit(5),
+        ActionLogFilter::all()
+            .with_segment(ActionActorSegment::AiAgent)
+            .with_text_contains("example.com")
+            .with_offset(2)
+            .with_limit(3),
+        ActionLogFilter::all()
+            .with_tag("alpha")
+            .with_text_contains("NAVIGATE")
+            .with_offset(1),
+    ];
+
+    for filter in &filters {
+        let expected = (store.count(filter), store.query(filter));
+        let actual = store.query_with_total(filter);
+        assert_eq!(actual, expected, "mismatch for filter {filter:?}");
+    }
+}
+
+#[test]
+fn ascii_case_insensitive_text_filter_handles_mixed_case_empty_and_utf8() {
+    let entry = BrowserActionLogEntry::new(
+        ActionActorSegment::AiAgent,
+        "Navigate_URL",
+        "Loaded Café \u{1F680} RustBrowser",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    )
+    .with_target("https://Docs.RS/std")
+    .with_actor_id("Agent-Alpha")
+    .with_error_code("ERR_Timeout")
+    .with_tag("MixedCaseTag");
+
+    // Matches across every searchable field regardless of ASCII case.
+    for needle in [
+        "",
+        "navigate_url",
+        "DOCS.RS",
+        "rustbrowser",
+        "Café \u{1F680} RUST",
+        "agent-alpha",
+        "err_timeout",
+        "mixedcasetag",
+    ] {
+        let filter = ActionLogFilter::all().with_text_contains(needle);
+        assert!(
+            filter.matches(&entry),
+            "expected needle `{needle}` to match"
+        );
+    }
+
+    // Non-matching needles, including needles longer than any field.
+    for needle in [
+        "nonexistent",
+        "this_needle_is_much_longer_than_any_field_in_the_entry_0123456789_0123456789",
+    ] {
+        let filter = ActionLogFilter::all().with_text_contains(needle);
+        assert!(
+            !filter.matches(&entry),
+            "expected needle `{needle}` not to match"
+        );
+    }
+}

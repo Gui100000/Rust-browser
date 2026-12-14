@@ -213,5 +213,5 @@ pub(crate) fn record_mcp_action_log(
     if let Some(corr) = correlation_id {
         entry = entry.with_tag(format!("correlation:{corr}"));
     }
-    let _ = store.record(entry);
+    store.record_discard(entry);
 }

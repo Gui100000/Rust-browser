@@ -71,8 +71,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// ([`HandoffState::WaitingForHuman`]).
     #[must_use]
     pub fn drain_subscription_events(&self, filter: &SubscriptionFilter) -> Vec<SubscriptionEvent> {
-        // Snapshot per-tab Zero-Token Sleep eligibility before locking `core` so we never
-        // nest `registry` or `session.state` locks inside `core`.
+        // Snapshot per-tab Zero-Token Sleep eligibility before locking the leaf
+        // `subscription_events` mutex so we never nest locks.
         let tab_can_emit: BTreeMap<TabId, bool> = {
             let sessions: Vec<(TabId, Arc<AsyncTabSession<F::Engine>>)> = {
                 let reg = self.read_registry();
@@ -87,7 +87,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 .collect()
         };
 
-        self.write_core()
+        self.services
             .drain_subscription_events_with(filter, |tab_id| {
                 tab_can_emit.get(&tab_id).copied().unwrap_or(false)
             })
@@ -227,7 +227,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     ) -> Result<HandoffState, AgentError> {
         let session = self.tab_session(tab_id)?;
 
-        let (new_state, pending_corr_id, audit_outcome, summary) = {
+        let (new_state, pending_corr_id, audit_outcome, summary, resumed_event) = {
             let mut core = self.write_core();
             let mut state = session.lock_state();
             let pending_corr_id = state
@@ -303,15 +303,25 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             let post_graph = state.gov.last_graph.clone();
             drop(state);
 
-            core.complete_handoff_ticket_for_tab(
+            let resumed_event = core.complete_handoff_ticket_for_tab(
                 tab_id,
                 post_url,
                 &post_origin,
                 post_graph.as_deref(),
                 can_emit,
             );
-            (new_state, pending_corr_id, audit_outcome, summary)
+            (
+                new_state,
+                pending_corr_id,
+                audit_outcome,
+                summary,
+                resumed_event,
+            )
         };
+
+        if let Some(event) = resumed_event {
+            self.services.enqueue_subscription_event(event);
+        }
 
         self.services.record_audit(
             ActorIdentity::Human,

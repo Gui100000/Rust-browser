@@ -16,7 +16,8 @@
 //! Because [`BoxFuture`] requires `Send`, Rust enforces at compile time that no synchronous
 //! lock guard is ever held across an `.await`. When both the shared `core` lock and a per-tab
 //! `session.state` lock are needed, `core` is always acquired before `session.state` and never
-//! in reverse order.
+//! in reverse order. The `services.subscription_events` mutex is strictly a non-nested leaf lock
+//! and is never acquired while holding `core`, `registry`, or `session.state`.
 
 mod handoff;
 mod subsystems;

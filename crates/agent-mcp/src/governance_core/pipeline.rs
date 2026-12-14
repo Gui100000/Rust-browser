@@ -2,7 +2,7 @@ use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, LifecycleEvent, RightsDecision,
     TabId, TrustLevel, ValidatedUrl,
 };
-use file_normalizer::NormalizationInput;
+use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle};
 use serde_json::json;
 use web_engine::{CompatibilityDiagnostic, SemanticGraph, SetOfMarkOverlay};
 
@@ -104,10 +104,12 @@ impl GovernanceCore {
     }
 
     /// Commits post-I/O state transitions for an MCP `navigate` call (post-redirect rights check,
-    /// `OnDomReady` hook, circuit breaker, rollback checkpoint, subscription event, and audit).
+    /// `OnDomReady` hook, circuit breaker, rollback checkpoint, and audit). Returns an optional
+    /// [`SubscriptionEvent::SemanticDiffAvailable`] for the caller to enqueue into
+    /// [`GovernanceServices`] after releasing all `core` and per-tab locks.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_navigate(
-        &mut self,
+        &self,
         services: &GovernanceServices,
         prepared: &PreparedNavigate,
         tab_id: TabId,
@@ -120,7 +122,7 @@ impl GovernanceCore {
         actor: &ActorIdentity,
         trust: TrustLevel,
         correlation_id: Option<&str>,
-    ) -> GateOutcome<McpToolResponse> {
+    ) -> GateOutcome<(McpToolResponse, Option<SubscriptionEvent>)> {
         if current_url != prepared.validated_url.as_str()
             && let Err(error) = self.enforce_rights_policy(&current_url, prepared.mode, None)
         {
@@ -193,12 +195,8 @@ impl GovernanceCore {
                 root_hash,
                 pre_snapshot,
             );
-            if can_emit {
-                self.enqueue_subscription_event(SubscriptionEvent::SemanticDiffAvailable {
-                    tab_id,
-                    diff,
-                });
-            }
+            let subscription_event =
+                can_emit.then_some(SubscriptionEvent::SemanticDiffAvailable { tab_id, diff });
             services.record_audit(
                 actor.clone(),
                 trust,
@@ -208,19 +206,22 @@ impl GovernanceCore {
                 AuditOutcome::Allowed,
                 format!("mcp navigated to {current_url}"),
             );
-            GateOutcome::Proceed(McpToolResponse {
-                success: true,
-                payload: json!({
-                    "tab_id": tab_id,
-                    "url": current_url,
-                    "root_hash": root_hash,
-                    "changed": changed,
-                    "semantic_diff": semantic_diff_json,
-                    "truncated": truncated,
-                    "total_changed_nodes": total_changed_nodes,
-                    "compatibility_diagnostics": compatibility_diagnostics,
-                }),
-            })
+            GateOutcome::Proceed((
+                McpToolResponse {
+                    success: true,
+                    payload: json!({
+                        "tab_id": tab_id,
+                        "url": current_url,
+                        "root_hash": root_hash,
+                        "changed": changed,
+                        "semantic_diff": semantic_diff_json,
+                        "truncated": truncated,
+                        "total_changed_nodes": total_changed_nodes,
+                        "compatibility_diagnostics": compatibility_diagnostics,
+                    }),
+                },
+                subscription_event,
+            ))
         } else {
             let (current_root_hash, changed) =
                 tab_state.compute_root_hash_change(&new_origin, &current_graph);
@@ -289,16 +290,19 @@ impl GovernanceCore {
                 AuditOutcome::Allowed,
                 format!("mcp navigated to {current_url}"),
             );
-            GateOutcome::Proceed(McpToolResponse {
-                success: true,
-                payload: json!({
-                    "tab_id": tab_id,
-                    "url": current_url,
-                    "root_hash": current_root_hash,
-                    "changed": changed,
-                    "compatibility_diagnostics": compatibility_diagnostics,
-                }),
-            })
+            GateOutcome::Proceed((
+                McpToolResponse {
+                    success: true,
+                    payload: json!({
+                        "tab_id": tab_id,
+                        "url": current_url,
+                        "root_hash": current_root_hash,
+                        "changed": changed,
+                        "compatibility_diagnostics": compatibility_diagnostics,
+                    }),
+                },
+                None,
+            ))
         }
     }
 
@@ -639,6 +643,24 @@ impl GovernanceCore {
         })
     }
 
+    /// Normalizes a semantic graph into a [`NormalizedBundle`] outside of any governance or
+    /// per-tab state locks.
+    pub(crate) fn normalize_graph_for_ground(
+        normalizer: &dyn DocumentNormalizer,
+        current_url: &str,
+        current_graph: &SemanticGraph,
+    ) -> Option<NormalizedBundle> {
+        build_page_text_for_normalization(current_graph).and_then(|content| {
+            normalizer
+                .normalize(&NormalizationInput {
+                    source_uri: current_url.to_owned(),
+                    mime_type: "text/markdown".to_owned(),
+                    content,
+                })
+                .ok()
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_ground_navigation(
         &self,
@@ -650,6 +672,7 @@ impl GovernanceCore {
         can_emit: bool,
         current_url: String,
         current_graph: SemanticGraph,
+        mut normalized_bundle: Option<NormalizedBundle>,
         actor: &ActorIdentity,
         trust: TrustLevel,
         correlation_id: Option<&str>,
@@ -696,17 +719,6 @@ impl GovernanceCore {
                 trigger_handoff,
             };
         }
-
-        let mut normalized_bundle =
-            build_page_text_for_normalization(&current_graph).and_then(|content| {
-                self.normalizer
-                    .normalize(&NormalizationInput {
-                        source_uri: current_url.clone(),
-                        mime_type: "text/markdown".to_owned(),
-                        content,
-                    })
-                    .ok()
-            });
 
         let page_rights = normalized_bundle
             .as_ref()

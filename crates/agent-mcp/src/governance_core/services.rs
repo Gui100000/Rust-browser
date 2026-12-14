@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use browser_core::{
     ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind, AuditOutcome, AuditRecord,
@@ -14,11 +14,12 @@ use web_engine::{SemanticDiff, SemanticGraph};
 use crate::multi_agent_bridge::{HumanInspectionPolicy, MultiAgentBridge};
 use crate::protocol::{
     AgentError, ClientCapabilities, HandoffTicket, McpToolResponse, SubscriptionEvent,
+    SubscriptionFilter,
 };
 use crate::rollback::{ActionSnapshot, RollbackNotice, RollbackReceipt};
 use crate::session_handoff::SessionHandoffWorkspace;
 
-use super::extract_origin;
+use super::{MAX_SUBSCRIPTION_EVENTS, extract_origin};
 
 /// Immutable or interior-mutable governance services shared without requiring a write lock.
 pub(crate) struct GovernanceServices {
@@ -28,6 +29,7 @@ pub(crate) struct GovernanceServices {
     pub session_handoff_workspace: SessionHandoffWorkspace,
     pub action_log: BrowserActionLogStore,
     pub pre_auth_store: PreAuthorizationStore,
+    pub subscription_events: Mutex<VecDeque<SubscriptionEvent>>,
 }
 
 impl GovernanceServices {
@@ -44,7 +46,58 @@ impl GovernanceServices {
             session_handoff_workspace: SessionHandoffWorkspace::new(),
             action_log: BrowserActionLogStore::new(),
             pre_auth_store: PreAuthorizationStore::new(),
+            subscription_events: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub(crate) fn enqueue_subscription_event(&self, event: SubscriptionEvent) {
+        let mut queue = self
+            .subscription_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if queue.len() >= MAX_SUBSCRIPTION_EVENTS {
+            let _ = queue.pop_front();
+        }
+        queue.push_back(event);
+    }
+
+    pub(crate) fn clear_subscription_events(&self) {
+        self.subscription_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn clear_subscription_events_for_tab(&self, tab_id: TabId) {
+        self.subscription_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|event| event.tab_id() != tab_id);
+    }
+
+    pub(crate) fn drain_subscription_events_with<F>(
+        &self,
+        filter: &SubscriptionFilter,
+        mut can_emit_for_tab: F,
+    ) -> Vec<SubscriptionEvent>
+    where
+        F: FnMut(TabId) -> bool,
+    {
+        let mut queue = self
+            .subscription_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut matched = Vec::new();
+        let mut remaining = VecDeque::with_capacity(queue.len());
+        while let Some(event) = queue.pop_front() {
+            if can_emit_for_tab(event.tab_id()) && filter.matches(&event) {
+                matched.push(event);
+            } else {
+                remaining.push_back(event);
+            }
+        }
+        *queue = remaining;
+        matched
     }
 
     pub(crate) fn set_audit_sink<S: AuditSink + 'static>(&mut self, sink: S) {
@@ -404,7 +457,6 @@ pub(crate) struct GovernanceCore {
     pub completed_handoffs: BTreeMap<String, CompletedHandoffRecord>,
     pub completed_handoff_order: VecDeque<String>,
     pub next_handoff_id: u64,
-    pub subscription_events: VecDeque<SubscriptionEvent>,
 }
 
 #[cfg(test)]

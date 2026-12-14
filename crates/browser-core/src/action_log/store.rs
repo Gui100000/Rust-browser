@@ -146,17 +146,18 @@ impl BrowserActionLogStore {
     ///
     /// Assigns a monotonic `entry_id` when `entry.entry_id == 0`. Returns the stored,
     /// redacted entry.
-    pub fn record(&self, mut entry: BrowserActionLogEntry) -> BrowserActionLogEntry {
+    pub fn record(&self, entry: BrowserActionLogEntry) -> BrowserActionLogEntry {
+        let mut safe_entry = entry.redacted();
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
 
-        if entry.entry_id == 0 {
-            entry.entry_id = guard.next_entry_id;
+        if safe_entry.entry_id == 0 {
+            safe_entry.entry_id = guard.next_entry_id;
             guard.next_entry_id = guard.next_entry_id.saturating_add(1);
         } else {
-            guard.next_entry_id = guard.next_entry_id.max(entry.entry_id.saturating_add(1));
+            guard.next_entry_id = guard
+                .next_entry_id
+                .max(safe_entry.entry_id.saturating_add(1));
         }
-
-        let safe_entry = entry.redacted();
 
         if guard.max_entries > 0 {
             if guard.entries.len() == guard.max_entries {
@@ -166,6 +167,31 @@ impl BrowserActionLogStore {
         }
 
         safe_entry
+    }
+
+    /// Records a [`BrowserActionLogEntry`] after redacting all sensitive fields without
+    /// cloning the stored entry back to the caller.
+    ///
+    /// Assigns a monotonic `entry_id` when `entry.entry_id == 0`.
+    pub fn record_discard(&self, entry: BrowserActionLogEntry) {
+        let mut safe_entry = entry.redacted();
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+
+        if safe_entry.entry_id == 0 {
+            safe_entry.entry_id = guard.next_entry_id;
+            guard.next_entry_id = guard.next_entry_id.saturating_add(1);
+        } else {
+            guard.next_entry_id = guard
+                .next_entry_id
+                .max(safe_entry.entry_id.saturating_add(1));
+        }
+
+        if guard.max_entries > 0 {
+            if guard.entries.len() == guard.max_entries {
+                guard.entries.pop_front();
+            }
+            guard.entries.push_back(safe_entry);
+        }
     }
 
     /// Looks up a single entry by its `entry_id`.
@@ -211,6 +237,33 @@ impl BrowserActionLogStore {
             .iter()
             .filter(|entry| filter.matches(entry))
             .count()
+    }
+
+    /// Returns both the total count of entries matching `filter` (ignoring pagination) and
+    /// the paginated entries (`offset`/`limit`) in a single pass under one read lock.
+    #[must_use]
+    pub fn query_with_total(
+        &self,
+        filter: &ActionLogFilter,
+    ) -> (usize, Vec<BrowserActionLogEntry>) {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let mut total_matching = 0usize;
+        let mut page = match filter.limit {
+            Some(limit) => Vec::with_capacity(limit.min(guard.entries.len())),
+            None => Vec::new(),
+        };
+        for entry in &guard.entries {
+            if !filter.matches(entry) {
+                continue;
+            }
+            if total_matching >= filter.offset
+                && filter.limit.is_none_or(|limit| page.len() < limit)
+            {
+                page.push(entry.clone());
+            }
+            total_matching = total_matching.saturating_add(1);
+        }
+        (total_matching, page)
     }
 
     /// Deletes all entries whose `entry_id` appears in `ids`.
@@ -268,8 +321,7 @@ impl BrowserActionLogStore {
             if idx > 0 {
                 out.push(',');
             }
-            let safe = entry.clone().redacted();
-            push_entry_json(&mut out, &safe);
+            push_entry_json(&mut out, entry);
         }
         out.push_str("]}");
         Ok(out)
@@ -313,11 +365,14 @@ impl BrowserActionLogStore {
     /// Returns [`ActionLogError`] if serialization fails (infallible for valid in-memory entries).
     pub fn export_ndjson(&self, filter: &ActionLogFilter) -> Result<String, ActionLogError> {
         let entries = self.query(filter);
-        let lines: Vec<String> = entries
-            .iter()
-            .map(BrowserActionLogEntry::to_json_line)
-            .collect();
-        Ok(lines.join("\n"))
+        let mut out = String::with_capacity(entries.len().saturating_mul(256));
+        for (idx, entry) in entries.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            push_entry_json(&mut out, entry);
+        }
+        Ok(out)
     }
 
     /// Imports entries from newline-delimited JSON (NDJSON) using [`DEFAULT_MAX_IMPORT_ENTRIES`].
@@ -458,6 +513,10 @@ impl BrowserActionLogStore {
         entries: Vec<BrowserActionLogEntry>,
         mode: ImportMode,
     ) -> ImportReport {
+        let redacted_entries: Vec<BrowserActionLogEntry> = entries
+            .into_iter()
+            .map(BrowserActionLogEntry::redacted)
+            .collect();
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
 
         let replaced_count = match mode {
@@ -469,11 +528,10 @@ impl BrowserActionLogStore {
             }
         };
 
-        let imported_count = entries.len();
+        let imported_count = redacted_entries.len();
         let mut evicted_count = 0usize;
 
-        for entry in entries {
-            let mut safe = entry.redacted();
+        for mut safe in redacted_entries {
             safe.entry_id = guard.next_entry_id;
             guard.next_entry_id = guard.next_entry_id.saturating_add(1);
 

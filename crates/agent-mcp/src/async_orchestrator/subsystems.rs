@@ -623,7 +623,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             session
         };
 
-        self.write_core().clear_subscription_events_for_tab(tab_id);
+        self.services.clear_subscription_events_for_tab(tab_id);
 
         // Wake parked waiters strictly outside any registry lock.
         removed.handoff_gate.notify_closed();

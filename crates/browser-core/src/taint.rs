@@ -21,16 +21,30 @@ pub enum ActionSensitivity {
     ReadOnly,
     Navigation,
     FormSubmission,
+    LocalFileUpload,
     CredentialAccess,
     PaymentOrDestructive,
 }
 
-/// Wrapper attaching taint provenance to any value.
+/// Wrapper attaching immutable taint provenance to any value.
+///
+/// Fields are private so callers cannot mutate trust levels directly after construction:
+///
+/// ```compile_fail
+/// use browser_core::{TaintedValue, TrustLevel};
+///
+/// let mut tainted = TaintedValue::new("payload", TrustLevel::UntrustedWebContent, "dom:input#1");
+/// tainted.trust = TrustLevel::UserDirect;
+/// ```
+///
+/// Note: Deserializing `TaintedValue` via `serde` from untrusted JSON must not be used as a trust
+/// boundary; callers parsing untrusted input should construct
+/// `TaintedValue::new(..., TrustLevel::UntrustedWebContent, ...)` explicitly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintedValue<T> {
-    pub value: T,
-    pub trust: TrustLevel,
-    pub provenance: String,
+    value: T,
+    trust: TrustLevel,
+    provenance: String,
 }
 
 impl<T> TaintedValue<T> {
@@ -42,6 +56,30 @@ impl<T> TaintedValue<T> {
             trust,
             provenance: provenance.into(),
         }
+    }
+
+    /// Returns a shared reference to the wrapped value.
+    #[must_use]
+    pub const fn value(&self) -> &T {
+        &self.value
+    }
+
+    /// Returns the immutable [`TrustLevel`] associated with this value.
+    #[must_use]
+    pub const fn trust(&self) -> TrustLevel {
+        self.trust
+    }
+
+    /// Returns the provenance string describing where this value originated.
+    #[must_use]
+    pub fn provenance(&self) -> &str {
+        &self.provenance
+    }
+
+    /// Consumes the wrapper and returns the inner value.
+    #[must_use]
+    pub fn into_value(self) -> T {
+        self.value
     }
 }
 
@@ -59,10 +97,16 @@ pub trait TaintFirewall: Send + Sync {
     fn evaluate(&self, trust: TrustLevel, sensitivity: ActionSensitivity) -> TaintDecision;
 }
 
-/// Default pure-Rust taint firewall protecting credentials and destructive actions.
-#[derive(Debug, Clone, Copy, Default)]
+/// Default pure-Rust taint firewall protecting credentials, uploads, navigation, and destructive actions.
+#[derive(Debug, Clone, Copy)]
 pub struct DefaultTaintFirewall {
-    pub strict: bool,
+    strict: bool,
+}
+
+impl Default for DefaultTaintFirewall {
+    fn default() -> Self {
+        Self { strict: true }
+    }
 }
 
 impl DefaultTaintFirewall {
@@ -71,13 +115,30 @@ impl DefaultTaintFirewall {
     pub const fn new(strict: bool) -> Self {
         Self { strict }
     }
+
+    /// Returns whether the firewall was configured in strict mode.
+    #[must_use]
+    pub const fn is_strict(&self) -> bool {
+        self.strict
+    }
 }
 
 impl TaintFirewall for DefaultTaintFirewall {
     fn evaluate(&self, trust: TrustLevel, sensitivity: ActionSensitivity) -> TaintDecision {
         match (trust, sensitivity) {
-            (TrustLevel::TrustedSystem | TrustLevel::UserDirect, _) => TaintDecision::Allow,
-            (_, ActionSensitivity::ReadOnly) => TaintDecision::Allow,
+            (
+                TrustLevel::TrustedSystem | TrustLevel::UserDirect,
+                ActionSensitivity::ReadOnly
+                | ActionSensitivity::Navigation
+                | ActionSensitivity::FormSubmission
+                | ActionSensitivity::LocalFileUpload
+                | ActionSensitivity::CredentialAccess
+                | ActionSensitivity::PaymentOrDestructive,
+            ) => TaintDecision::Allow,
+            (
+                TrustLevel::UntrustedWebContent | TrustLevel::ExternalToolOutput,
+                ActionSensitivity::ReadOnly,
+            ) => TaintDecision::Allow,
             (
                 TrustLevel::UntrustedWebContent,
                 ActionSensitivity::CredentialAccess | ActionSensitivity::PaymentOrDestructive,
@@ -87,10 +148,17 @@ impl TaintFirewall for DefaultTaintFirewall {
             },
             (
                 TrustLevel::UntrustedWebContent | TrustLevel::ExternalToolOutput,
-                ActionSensitivity::FormSubmission,
-            ) if self.strict => TaintDecision::RequireHumanApproval {
-                reason: "strict taint firewall requires human approval for untrusted form input"
-                    .to_owned(),
+                ActionSensitivity::FormSubmission
+                | ActionSensitivity::LocalFileUpload
+                | ActionSensitivity::Navigation,
+            ) => TaintDecision::RequireHumanApproval {
+                reason: if self.strict {
+                    "strict taint firewall requires human approval for untrusted navigation, form submission, or local file upload"
+                        .to_owned()
+                } else {
+                    "taint firewall requires human approval for untrusted navigation, form submission, or local file upload"
+                        .to_owned()
+                },
             },
             (
                 TrustLevel::ExternalToolOutput,
@@ -99,7 +167,6 @@ impl TaintFirewall for DefaultTaintFirewall {
                 reason: "external tool output requires human confirmation for sensitive actions"
                     .to_owned(),
             },
-            _ => TaintDecision::Allow,
         }
     }
 }
@@ -114,16 +181,175 @@ mod tests {
         let tainted = TaintedValue::new("pay now", TrustLevel::UntrustedWebContent, "dom:p#1");
 
         assert!(matches!(
-            fw.evaluate(tainted.trust, ActionSensitivity::PaymentOrDestructive),
+            fw.evaluate(tainted.trust(), ActionSensitivity::PaymentOrDestructive),
             TaintDecision::Deny { .. }
         ));
         assert!(matches!(
-            fw.evaluate(tainted.trust, ActionSensitivity::FormSubmission),
+            fw.evaluate(tainted.trust(), ActionSensitivity::CredentialAccess),
+            TaintDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            fw.evaluate(tainted.trust(), ActionSensitivity::FormSubmission),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+        assert!(matches!(
+            fw.evaluate(tainted.trust(), ActionSensitivity::Navigation),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+        assert!(matches!(
+            fw.evaluate(tainted.trust(), ActionSensitivity::LocalFileUpload),
             TaintDecision::RequireHumanApproval { .. }
         ));
         assert_eq!(
             fw.evaluate(TrustLevel::UserDirect, ActionSensitivity::PaymentOrDestructive),
             TaintDecision::Allow
         );
+    }
+
+    #[test]
+    fn default_firewall_is_strict_and_fails_closed() {
+        let default_fw = DefaultTaintFirewall::default();
+        assert!(default_fw.is_strict());
+
+        assert!(!matches!(
+            default_fw.evaluate(
+                TrustLevel::UntrustedWebContent,
+                ActionSensitivity::FormSubmission,
+            ),
+            TaintDecision::Allow
+        ));
+        assert!(matches!(
+            default_fw.evaluate(
+                TrustLevel::UntrustedWebContent,
+                ActionSensitivity::Navigation,
+            ),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+        assert!(matches!(
+            default_fw.evaluate(
+                TrustLevel::UntrustedWebContent,
+                ActionSensitivity::LocalFileUpload,
+            ),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+        assert!(matches!(
+            default_fw.evaluate(
+                TrustLevel::ExternalToolOutput,
+                ActionSensitivity::LocalFileUpload,
+            ),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+        assert!(matches!(
+            default_fw.evaluate(
+                TrustLevel::UntrustedWebContent,
+                ActionSensitivity::CredentialAccess,
+            ),
+            TaintDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn non_strict_mode_still_requires_approval_for_untrusted_mutating_actions() {
+        let fw = DefaultTaintFirewall::new(false);
+        assert!(!fw.is_strict());
+
+        for trust in [
+            TrustLevel::UntrustedWebContent,
+            TrustLevel::ExternalToolOutput,
+        ] {
+            for sensitivity in [
+                ActionSensitivity::Navigation,
+                ActionSensitivity::FormSubmission,
+                ActionSensitivity::LocalFileUpload,
+            ] {
+                assert!(matches!(
+                    fw.evaluate(trust, sensitivity),
+                    TaintDecision::RequireHumanApproval { .. }
+                ));
+            }
+            assert_eq!(
+                fw.evaluate(trust, ActionSensitivity::ReadOnly),
+                TaintDecision::Allow
+            );
+        }
+
+        assert!(matches!(
+            fw.evaluate(
+                TrustLevel::UntrustedWebContent,
+                ActionSensitivity::CredentialAccess,
+            ),
+            TaintDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            fw.evaluate(
+                TrustLevel::UntrustedWebContent,
+                ActionSensitivity::PaymentOrDestructive,
+            ),
+            TaintDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            fw.evaluate(
+                TrustLevel::ExternalToolOutput,
+                ActionSensitivity::CredentialAccess,
+            ),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+        assert!(matches!(
+            fw.evaluate(
+                TrustLevel::ExternalToolOutput,
+                ActionSensitivity::PaymentOrDestructive,
+            ),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+    }
+
+    #[test]
+    fn trusted_and_readonly_actions_remain_allowed() {
+        let sensitivities = [
+            ActionSensitivity::ReadOnly,
+            ActionSensitivity::Navigation,
+            ActionSensitivity::FormSubmission,
+            ActionSensitivity::LocalFileUpload,
+            ActionSensitivity::CredentialAccess,
+            ActionSensitivity::PaymentOrDestructive,
+        ];
+
+        for fw in [
+            DefaultTaintFirewall::default(),
+            DefaultTaintFirewall::new(false),
+        ] {
+            for sensitivity in sensitivities {
+                assert_eq!(
+                    fw.evaluate(TrustLevel::TrustedSystem, sensitivity),
+                    TaintDecision::Allow
+                );
+                assert_eq!(
+                    fw.evaluate(TrustLevel::UserDirect, sensitivity),
+                    TaintDecision::Allow
+                );
+            }
+            assert_eq!(
+                fw.evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::ReadOnly),
+                TaintDecision::Allow
+            );
+            assert_eq!(
+                fw.evaluate(TrustLevel::ExternalToolOutput, ActionSensitivity::ReadOnly),
+                TaintDecision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn tainted_value_accessors_expose_immutable_metadata() {
+        let tainted = TaintedValue::new(
+            "https://evil.example/exfil".to_owned(),
+            TrustLevel::UntrustedWebContent,
+            "dom:a#link",
+        );
+
+        assert_eq!(tainted.value(), "https://evil.example/exfil");
+        assert_eq!(tainted.trust(), TrustLevel::UntrustedWebContent);
+        assert_eq!(tainted.provenance(), "dom:a#link");
+        assert_eq!(tainted.into_value(), "https://evil.example/exfil");
     }
 }

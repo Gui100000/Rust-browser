@@ -150,7 +150,7 @@ impl BrowserApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use browser_core::{ActionSensitivity, TaintDecision, TaintFirewall, TrustLevel};
+    use browser_core::{ActionSensitivity, TaintDecision, TaintFirewall, TaintedValue, TrustLevel};
 
     #[test]
     fn workspace_integration_hot_swap_and_cross_device_embedding() {
@@ -191,16 +191,76 @@ mod tests {
         );
 
         // Taint firewall integration
+        assert!(app.taint_firewall().is_strict());
+        let tainted_url = TaintedValue::new(
+            "https://untrusted.example/phish",
+            TrustLevel::UntrustedWebContent,
+            "dom:a#cta",
+        );
+        assert_eq!(tainted_url.value(), &"https://untrusted.example/phish");
+        assert_eq!(tainted_url.provenance(), "dom:a#cta");
         assert!(matches!(
             app.taint_firewall()
-                .evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::CredentialAccess),
+                .evaluate(tainted_url.trust(), ActionSensitivity::CredentialAccess),
             TaintDecision::Deny { .. }
         ));
+        assert!(matches!(
+            app.taint_firewall()
+                .evaluate(tainted_url.trust(), ActionSensitivity::Navigation),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+        assert!(matches!(
+            app.taint_firewall()
+                .evaluate(tainted_url.trust(), ActionSensitivity::LocalFileUpload),
+            TaintDecision::RequireHumanApproval { .. }
+        ));
+        assert_eq!(tainted_url.into_value(), "https://untrusted.example/phish");
 
         // Portable migration bundle integration
         let encoded = app
             .export_portable_bundle(&PortableMigrationBundle::default())
             .expect("portable bundle export should work across all host targets");
         assert!(encoded.contains("\"schema_version\": 1"));
+    }
+
+    #[test]
+    fn browser_app_taint_firewall_fails_closed_even_when_non_strict() {
+        let mut cfg = BrowserConfig::default();
+        cfg.privacy.strict_taint_firewall = false;
+
+        let app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            cfg,
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        assert!(!app.taint_firewall().is_strict());
+
+        for sensitivity in [
+            ActionSensitivity::Navigation,
+            ActionSensitivity::FormSubmission,
+            ActionSensitivity::LocalFileUpload,
+        ] {
+            assert!(matches!(
+                app.taint_firewall()
+                    .evaluate(TrustLevel::UntrustedWebContent, sensitivity),
+                TaintDecision::RequireHumanApproval { .. }
+            ));
+            assert!(matches!(
+                app.taint_firewall()
+                    .evaluate(TrustLevel::ExternalToolOutput, sensitivity),
+                TaintDecision::RequireHumanApproval { .. }
+            ));
+        }
+
+        assert_eq!(
+            app.taint_firewall()
+                .evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::ReadOnly),
+            TaintDecision::Allow
+        );
+        assert_eq!(
+            app.taint_firewall()
+                .evaluate(TrustLevel::UserDirect, ActionSensitivity::LocalFileUpload),
+            TaintDecision::Allow
+        );
     }
 }

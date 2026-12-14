@@ -440,3 +440,79 @@ fn desktop_accesskit_adapter_forwards_updates_when_attached_and_stops_when_detac
     assert_eq!(sink.len(), 3);
     assert_eq!(adapter.forwarded_count(), 3);
 }
+
+#[test]
+fn desktop_chrome_renders_translation_override_and_multi_agent_chat_controls() {
+    use crate::ai_inspector::BannedParticipantRecord;
+    use crate::wgpu_host::{ChromeDrawerInputState, render_desktop_chrome};
+
+    let mut shell = sample_desktop_shell();
+    shell
+        .set_agent_translation_override_language("fr")
+        .expect("fr");
+    shell.sync_multi_agent_banned_participants(vec![BannedParticipantRecord {
+        participant_id: "spammer-7".to_owned(),
+        reason: "Exceeded 1 msg/sec rate limit".to_owned(),
+    }]);
+    let _ = shell
+        .ai_inspector_mut()
+        .silence_chat_participant("verbose-llm", "Muted by operator");
+    shell.open_drawer(BrowserDrawerKind::AiInspector);
+
+    let ctx = egui::Context::default();
+    let mut drawer_state = ChromeDrawerInputState::default();
+    let mut render_result = None;
+    let mut output = ctx.run_ui(desktop_raw_input(1280.0, 800.0), |ui| {
+        render_result = Some(render_desktop_chrome(
+            ui,
+            &mut shell,
+            SurfaceAttachmentState::Detached,
+            None,
+            &mut drawer_state,
+        ));
+    });
+    output.textures_delta.clear();
+    let result = render_result.expect("chrome should render with AI Inspector drawer");
+    assert!(result.right_drawer_visible);
+    assert!(result.viewport_rect_points.is_some());
+
+    // Also render Settings drawer with Agent Translation Override controls.
+    drawer_state.settings_open = true;
+    let mut settings_result = None;
+    let mut output = ctx.run_ui(desktop_raw_input(1280.0, 800.0), |ui| {
+        settings_result = Some(render_desktop_chrome(
+            ui,
+            &mut shell,
+            SurfaceAttachmentState::Detached,
+            None,
+            &mut drawer_state,
+        ));
+    });
+    output.textures_delta.clear();
+    assert!(
+        settings_result
+            .expect("chrome should render with Settings drawer")
+            .right_drawer_visible
+    );
+
+    // Verify AccessKit adapter forwards the new collision-free nodes cleanly.
+    let sink = SharedRecordingSink::default();
+    let mut adapter = DesktopAccessKitAdapter::new();
+    let _ = adapter.attach_accessibility_adapter(&mut shell, Box::new(sink.clone()));
+    let tree = sink.snapshot().pop().expect("forwarded TreeUpdate");
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(id, _)| *id == AccessKitBridge::TRANSLATION_OVERRIDE_SECTION_NODE_ID)
+    );
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(id, _)| *id == AccessKitBridge::MULTI_AGENT_CHAT_POLICY_NODE_ID)
+    );
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(id, _)| *id == AccessKitBridge::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID)
+    );
+}

@@ -668,6 +668,11 @@ fn render_status_bar(
         };
         ui.colored_label(dot_color, "●");
         ui.weak(surface_label);
+        ui.separator();
+        ui.weak(format!(
+            "AI Translation: {}",
+            shell.translation_override().active_mode_badge()
+        ));
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let a11y_label = if shell.is_accessibility_attached() {

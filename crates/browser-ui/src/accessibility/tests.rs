@@ -56,6 +56,8 @@ fn recording_accessibility_bridge_captures_published_snapshots() {
         navigation_state: TabNavigationState::default(),
         active_drawer: None,
         tab_context: None,
+        translation_override: None,
+        multi_agent_chat: None,
     };
 
     let mut noop = NoopAccessibilityBridge;
@@ -122,6 +124,8 @@ fn accesskit_bridge_builds_deterministic_tree_update_with_roles_lang_and_focus()
         navigation_state: TabNavigationState::default(),
         active_drawer: None,
         tab_context: None,
+        translation_override: None,
+        multi_agent_chat: None,
     };
 
     let update_a = AccessKitBridge::build_tree_update(&snapshot);
@@ -221,6 +225,8 @@ fn accesskit_bridge_records_published_updates_and_handles_focus_fallbacks() {
         navigation_state: TabNavigationState::default(),
         active_drawer: None,
         tab_context: None,
+        translation_override: None,
+        multi_agent_chat: None,
     };
 
     bridge.publish(snapshot);
@@ -383,6 +389,8 @@ fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
         navigation_state: TabNavigationState::default(),
         active_drawer: None,
         tab_context: None,
+        translation_override: None,
+        multi_agent_chat: None,
     };
 
     let update = AccessKitBridge::build_tree_update(&snapshot);
@@ -420,4 +428,91 @@ fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
     assert!(disabled_node.is_disabled());
     assert_eq!(disabled_node.value(), Some("read-only"));
     assert!(!disabled_node.supports_action(accesskit::Action::Focus));
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_emits_collision_free_translation_override_and_multi_agent_chat_nodes() {
+    use browser_core::ViewportSize;
+
+    use crate::ai_inspector::BannedParticipantRecord;
+    use crate::browsing::BrowserDrawerKind;
+    use crate::shell::HeadlessUiShell;
+
+    // Verify all new NodeIds sit strictly above existing reserved ID 23 and below 1_000.
+    let new_ids = [
+        AccessKitBridge::TRANSLATION_OVERRIDE_SECTION_NODE_ID,
+        AccessKitBridge::TRANSLATION_OVERRIDE_MODE_NODE_ID,
+        AccessKitBridge::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
+        AccessKitBridge::MULTI_AGENT_CHAT_POLICY_NODE_ID,
+        AccessKitBridge::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID,
+    ];
+    for id in new_ids {
+        assert!(id.0 > AccessKitBridge::TAB_CONTEXT_SANDBOX_BADGE_NODE_ID.0);
+        assert!(id.0 < 1_000);
+        assert!(!AccessKitBridge::is_viewport_node_id(id));
+    }
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell
+        .set_agent_translation_override_language("pt-br")
+        .expect("pt-BR");
+    shell.sync_multi_agent_banned_participants(vec![BannedParticipantRecord {
+        participant_id: "spam-bot-9".to_owned(),
+        reason: "Exceeded 1 msg/sec limit".to_owned(),
+    }]);
+    let _ = shell
+        .ai_inspector_mut()
+        .silence_chat_participant("noisy-llm", "Too verbose");
+    shell.open_drawer(BrowserDrawerKind::AiInspector);
+
+    let snapshot = shell.accessibility_snapshot();
+    let update = AccessKitBridge::build_tree_update(&snapshot);
+    let by_id: BTreeMap<accesskit::NodeId, &accesskit::Node> =
+        update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+
+    // Ensure no duplicate NodeIds in the emitted update.
+    assert_eq!(by_id.len(), update.nodes.len());
+
+    let root = by_id[&AccessKitBridge::ROOT_NODE_ID];
+    assert!(
+        root.children()
+            .contains(&AccessKitBridge::TRANSLATION_OVERRIDE_SECTION_NODE_ID)
+    );
+    assert!(
+        root.children()
+            .contains(&AccessKitBridge::AI_INSPECTOR_PANEL_NODE_ID)
+    );
+
+    let tr_mode = by_id[&AccessKitBridge::TRANSLATION_OVERRIDE_MODE_NODE_ID];
+    assert_eq!(tr_mode.role(), accesskit::Role::Status);
+    assert_eq!(tr_mode.value(), Some("Custom Language (pt-BR)"));
+
+    let tr_input = by_id[&AccessKitBridge::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID];
+    assert_eq!(tr_input.role(), accesskit::Role::TextInput);
+    assert_eq!(tr_input.value(), Some("pt-BR"));
+
+    let chat_policy = by_id[&AccessKitBridge::MULTI_AGENT_CHAT_POLICY_NODE_ID];
+    assert_eq!(chat_policy.role(), accesskit::Role::Status);
+    assert!(
+        chat_policy
+            .value()
+            .expect("policy value")
+            .contains("10000-char cap")
+    );
+
+    let banned_node = by_id[&AccessKitBridge::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID];
+    assert_eq!(banned_node.role(), accesskit::Role::Status);
+    assert_eq!(banned_node.value(), Some("spam-bot-9"));
+    assert!(
+        banned_node
+            .description()
+            .expect("silenced description")
+            .contains("noisy-llm")
+    );
 }

@@ -2,10 +2,12 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ai_inspector::MultiAgentChatAccessibilitySummary;
 use crate::browsing::{BrowserDrawerKind, TabNavigationState};
 use crate::handoff_ui::HandoffSwitchState;
 use crate::safety_prompt::SafetyPromptModel;
 use crate::tab_context_ui::TabContextAccessibilitySummary;
+use crate::translation_ui::TranslationOverrideAccessibilitySummary;
 
 use super::{
     FocusState, StatusAnnouncement, TabTreeModel, UrlBarModel, ViewportAccessibilitySubtree,
@@ -45,6 +47,12 @@ pub struct AccessibilitySnapshot {
     /// Active per-tab Dual/Secondary Browser Context accessibility summary, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_context: Option<TabContextAccessibilitySummary>,
+    /// Active Agent Translation Override accessibility summary, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_override: Option<TranslationOverrideAccessibilitySummary>,
+    /// Active Multi-Agent Text Chat Controls accessibility summary, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_agent_chat: Option<MultiAgentChatAccessibilitySummary>,
 }
 
 /// Toolkit-agnostic observer interface receiving [`AccessibilitySnapshot`] updates on every

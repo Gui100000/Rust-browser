@@ -1158,3 +1158,114 @@ fn accessibility_adapter_attach_detach_and_resize_retranslates_viewport_bounds()
     assert_eq!(recorder.len(), 2);
     assert!(shell.viewport_accessibility().is_some());
 }
+
+#[test]
+fn shell_routes_translation_override_and_multi_agent_chat_moderation_commands() {
+    use browser_core::TrustLevel;
+
+    use crate::accessibility::RecordingAccessibilityBridge;
+    use crate::ai_inspector::{BannedParticipantRecord, ChatModerationAction};
+    use crate::input::ShellActionCommand;
+    use crate::translation_ui::{AgentTranslationOverrideMode, TranslationOverrideCommand};
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1440, 900, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let recorder = RecordingAccessibilityBridge::new();
+    shell.set_accessibility_bridge(Box::new(recorder.clone()));
+    shell.attach_accessibility_adapter();
+
+    // Default translation override is DefaultEnglish.
+    assert_eq!(
+        shell.translation_override().active_mode,
+        AgentTranslationOverrideMode::DefaultEnglish
+    );
+
+    // Switch to OriginalLanguage -> queues UserDirect command and publishes snapshot.
+    let orig = shell.set_agent_translation_override_original_language();
+    assert_eq!(
+        orig,
+        TranslationOverrideCommand::SetAgentTranslationOverride {
+            override_mode: AgentTranslationOverrideMode::OriginalLanguage,
+            intended_trust: TrustLevel::UserDirect,
+        }
+    );
+
+    // Invalid BCP-47 tag fails closed without queuing a command.
+    assert!(
+        shell
+            .set_agent_translation_override_language("bad tag")
+            .is_err()
+    );
+
+    // Valid BCP-47 tag canonicalizes and queues UserDirect command.
+    let custom = shell
+        .set_agent_translation_override_language("zh-hans")
+        .expect("zh-Hans");
+    assert_eq!(
+        custom,
+        TranslationOverrideCommand::SetAgentTranslationOverride {
+            override_mode: AgentTranslationOverrideMode::UserRequestedLanguage(
+                "zh-Hans".to_owned()
+            ),
+            intended_trust: TrustLevel::UserDirect,
+        }
+    );
+
+    // Sync banned participants and emit a UserDirect moderation command.
+    shell.sync_multi_agent_banned_participants(vec![BannedParticipantRecord {
+        participant_id: "spam-agent-1".to_owned(),
+        reason: "Rate limit violation".to_owned(),
+    }]);
+    let ban_cmd = shell
+        .ai_inspector_mut()
+        .ban_chat_participant("rogue-2", "Manual ban")
+        .expect("ban");
+    shell.push_chat_moderation_command(ban_cmd);
+
+    let drained = shell.drain_shell_commands();
+    assert_eq!(drained.len(), 3);
+    assert!(matches!(
+        &drained[0],
+        ShellActionCommand::TranslationOverride(
+            TranslationOverrideCommand::SetAgentTranslationOverride {
+                override_mode: AgentTranslationOverrideMode::OriginalLanguage,
+                intended_trust: TrustLevel::UserDirect,
+            }
+        )
+    ));
+    assert!(matches!(
+        &drained[1],
+        ShellActionCommand::TranslationOverride(
+            TranslationOverrideCommand::SetAgentTranslationOverride {
+                override_mode: AgentTranslationOverrideMode::UserRequestedLanguage(tag),
+                intended_trust: TrustLevel::UserDirect,
+            }
+        ) if tag == "zh-Hans"
+    ));
+    assert!(matches!(
+        &drained[2],
+        ShellActionCommand::MultiAgentChatModeration(cmd)
+            if cmd.participant_id == "rogue-2"
+                && cmd.action == ChatModerationAction::BanParticipant
+                && cmd.intended_trust == TrustLevel::UserDirect
+    ));
+
+    let latest = recorder.latest().expect("latest snapshot");
+    let tr = latest
+        .translation_override
+        .expect("translation_override summary");
+    assert_eq!(
+        tr.active_mode,
+        AgentTranslationOverrideMode::UserRequestedLanguage("zh-Hans".to_owned())
+    );
+    let chat = latest.multi_agent_chat.expect("multi_agent_chat summary");
+    assert!(
+        chat.banned_participant_ids
+            .contains(&"spam-agent-1".to_owned())
+    );
+    assert!(chat.banned_participant_ids.contains(&"rogue-2".to_owned()));
+}

@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::accessibility::ChromeFocusTarget;
 use crate::action_log_ui::ActionLogCommand;
-use crate::ai_inspector::AiInspectorCommand;
+use crate::ai_inspector::{AiInspectorCommand, ChatModerationCommand};
 use crate::browsing::BrowserControlCommand;
 use crate::safety_prompt::{
     PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptActionKind,
 };
 use crate::tab_context_ui::TabContextCommand;
+use crate::translation_ui::TranslationOverrideCommand;
 
 /// Mouse or stylus button identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +503,12 @@ pub enum ShellActionCommand {
     TabContext(TabContextCommand),
     /// Live AI Inspector or step-by-step rollback command.
     AiInspector(AiInspectorCommand),
+    /// Human-direct AI agent translation override command (`DefaultEnglish`, `OriginalLanguage`,
+    /// or validated BCP-47 `UserRequestedLanguage`).
+    TranslationOverride(TranslationOverrideCommand),
+    /// Human-direct Multi-Agent Text Chat Controls moderation command
+    /// (inspect, ban, unban, or silence participant).
+    MultiAgentChatModeration(ChatModerationCommand),
     /// Segmented Action Log deletion, export, or import command.
     ActionLog(Box<ActionLogCommand>),
 }

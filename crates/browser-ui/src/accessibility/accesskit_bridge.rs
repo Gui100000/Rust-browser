@@ -71,6 +71,17 @@ impl AccessKitBridge {
     pub const TAB_CONTEXT_MODE_BADGE_NODE_ID: accesskit::NodeId = accesskit::NodeId(22);
     /// Deterministic [`accesskit::NodeId`] for the un-bypassable Terminal Sandbox & HITL Gate status badge.
     pub const TAB_CONTEXT_SANDBOX_BADGE_NODE_ID: accesskit::NodeId = accesskit::NodeId(23);
+    /// Deterministic [`accesskit::NodeId`] for the Agent Translation Override controls region.
+    pub const TRANSLATION_OVERRIDE_SECTION_NODE_ID: accesskit::NodeId = accesskit::NodeId(24);
+    /// Deterministic [`accesskit::NodeId`] for the active Agent Translation Override mode status badge.
+    pub const TRANSLATION_OVERRIDE_MODE_NODE_ID: accesskit::NodeId = accesskit::NodeId(25);
+    /// Deterministic [`accesskit::NodeId`] for the custom BCP-47 language input field.
+    pub const TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID: accesskit::NodeId =
+        accesskit::NodeId(26);
+    /// Deterministic [`accesskit::NodeId`] for the Multi-Agent Text Chat Controls policy summary badge.
+    pub const MULTI_AGENT_CHAT_POLICY_NODE_ID: accesskit::NodeId = accesskit::NodeId(27);
+    /// Deterministic [`accesskit::NodeId`] for the permanently banned chat participants status node.
+    pub const MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID: accesskit::NodeId = accesskit::NodeId(28);
 
     /// Base offset for modal safety prompt action button node IDs.
     const SAFETY_PROMPT_ACTION_BASE: u64 = 1_000;
@@ -178,6 +189,9 @@ impl AccessKitBridge {
             .is_some_and(|ctx| ctx.panel_open)
         {
             root_children.push(Self::TAB_CONTEXT_PANEL_NODE_ID);
+        }
+        if snapshot.translation_override.is_some() {
+            root_children.push(Self::TRANSLATION_OVERRIDE_SECTION_NODE_ID);
         }
         if snapshot.safety_prompt.is_some() {
             root_children.push(Self::SAFETY_PROMPT_NODE_ID);
@@ -479,6 +493,37 @@ impl AccessKitBridge {
             let mut drawer_node = accesskit::Node::new(accesskit::Role::Region);
             drawer_node.set_label(drawer.accessible_name());
             drawer_node.set_language(snapshot.lang.clone());
+            if drawer == BrowserDrawerKind::AiInspector
+                && let Some(chat) = &snapshot.multi_agent_chat
+            {
+                let mut policy_node = accesskit::Node::new(accesskit::Role::Status);
+                policy_node.set_label("Multi-Agent Text Chat Policy");
+                policy_node.set_value(chat.policy_summary.clone());
+                policy_node.set_language(snapshot.lang.clone());
+                nodes.push((Self::MULTI_AGENT_CHAT_POLICY_NODE_ID, policy_node));
+
+                let mut banned_node = accesskit::Node::new(accesskit::Role::Status);
+                banned_node.set_label("Permanently Banned Chat Participants");
+                let banned_value = if chat.banned_participant_ids.is_empty() {
+                    "None".to_owned()
+                } else {
+                    chat.banned_participant_ids.join(", ")
+                };
+                banned_node.set_value(banned_value);
+                if !chat.silenced_participant_ids.is_empty() {
+                    banned_node.set_description(format!(
+                        "Silenced participants: {}",
+                        chat.silenced_participant_ids.join(", ")
+                    ));
+                }
+                banned_node.set_language(snapshot.lang.clone());
+                nodes.push((Self::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID, banned_node));
+
+                drawer_node.set_children(vec![
+                    Self::MULTI_AGENT_CHAT_POLICY_NODE_ID,
+                    Self::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID,
+                ]);
+            }
             nodes.push((Self::drawer_node_id(drawer), drawer_node));
         }
 
@@ -508,6 +553,41 @@ impl AccessKitBridge {
                 Self::TAB_CONTEXT_SANDBOX_BADGE_NODE_ID,
             ]);
             nodes.push((Self::TAB_CONTEXT_PANEL_NODE_ID, panel_node));
+        }
+
+        // 13. Agent Translation Override controls region, mode status, and BCP-47 input.
+        if let Some(tr) = &snapshot.translation_override {
+            let mut mode_node = accesskit::Node::new(accesskit::Role::Status);
+            mode_node.set_label("Agent Translation Override Mode");
+            mode_node.set_value(tr.mode_badge.clone());
+            mode_node.set_language(snapshot.lang.clone());
+            nodes.push((Self::TRANSLATION_OVERRIDE_MODE_NODE_ID, mode_node));
+
+            let mut lang_input_node = accesskit::Node::new(accesskit::Role::TextInput);
+            lang_input_node.set_label("Custom BCP-47 Agent Translation Language");
+            lang_input_node.set_value(tr.custom_language_draft.clone());
+            if let Some(err) = &tr.validation_error {
+                lang_input_node.set_description(format!("Validation error: {err}"));
+            } else {
+                lang_input_node.set_description(
+                    "Enter RFC 5646 BCP-47 language tag (e.g., fr, pt-BR, zh-Hans)",
+                );
+            }
+            lang_input_node.set_language(snapshot.lang.clone());
+            nodes.push((
+                Self::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
+                lang_input_node,
+            ));
+
+            let mut section_node = accesskit::Node::new(accesskit::Role::Region);
+            section_node.set_label("Agent Translation Override");
+            section_node.set_description(tr.mode_badge.clone());
+            section_node.set_language(snapshot.lang.clone());
+            section_node.set_children(vec![
+                Self::TRANSLATION_OVERRIDE_MODE_NODE_ID,
+                Self::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
+            ]);
+            nodes.push((Self::TRANSLATION_OVERRIDE_SECTION_NODE_ID, section_node));
         }
 
         let focus = Self::resolve_focus_node_id(snapshot, &known_tab_ids);

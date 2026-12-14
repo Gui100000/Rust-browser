@@ -10,6 +10,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_ABOUT_VERSION: "0.9.3"
+  CARGO_CYCLONEDX_VERSION: "0.5.10"
 
 jobs:
   build:
@@ -47,6 +49,140 @@ jobs:
       - name: Build browser-app release binary
         run: cargo build --release -p browser-app
 
+      - name: Install compliance tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked --version "$CARGO_ABOUT_VERSION" --features cli cargo-about
+          cargo install --locked --version "$CARGO_CYCLONEDX_VERSION" cargo-cyclonedx
+
+      - name: Generate third-party notices and SBOM
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          cargo about generate \
+            --locked \
+            --fail \
+            --config about.toml \
+            --manifest-path crates/browser-app/Cargo.toml \
+            --target "$TARGET" \
+            -o dist/THIRD_PARTY_LICENSES.txt \
+            about.hbs
+
+          cargo cyclonedx \
+            --manifest-path crates/browser-app/Cargo.toml \
+            --format json \
+            --spec-version 1.5 \
+            --describe binaries \
+            --target "$TARGET"
+
+          sbom_path="dist/rust-browser-${TAG}-${TARGET}.cdx.json"
+          mv crates/browser-app/browser-app_bin.cdx.json "$sbom_path"
+
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+
+          "$PYTHON" - "$TARGET" "$sbom_path" <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          import sys
+
+          target = sys.argv[1]
+          sbom_path = pathlib.Path(sys.argv[2])
+
+          # Validate generated CycloneDX JSON SBOM is well-formed and non-empty.
+          sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+          if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
+              raise SystemExit(f"Invalid or empty CycloneDX SBOM: {sbom_path}")
+
+          # Validate THIRD_PARTY_LICENSES.txt is non-empty.
+          licenses_path = pathlib.Path("dist/THIRD_PARTY_LICENSES.txt")
+          if not licenses_path.is_file() or licenses_path.stat().st_size == 0:
+              raise SystemExit(f"Missing or empty license notice file: {licenses_path}")
+
+          # Collect upstream NOTICE* files from non-dev third-party dependencies of browser-app.
+          meta = json.loads(
+              subprocess.check_output(
+                  [
+                      "cargo",
+                      "metadata",
+                      "--format-version",
+                      "1",
+                      "--locked",
+                      "--filter-platform",
+                      target,
+                  ],
+                  text=True,
+              )
+          )
+
+          packages = {p["id"]: p for p in meta["packages"]}
+          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+          root_ids = [p["id"] for p in meta["packages"] if p["name"] == "browser-app"]
+          if len(root_ids) != 1:
+              raise SystemExit(f"Expected 1 browser-app package, found {len(root_ids)}")
+
+          visited = set()
+          stack = list(root_ids)
+          while stack:
+              pid = stack.pop()
+              if pid in visited:
+                  continue
+              visited.add(pid)
+              node = nodes.get(pid)
+              if not node:
+                  continue
+              for dep in node.get("deps", []):
+                  kinds = dep.get("dep_kinds", [])
+                  if kinds and all(k.get("kind") == "dev" for k in kinds):
+                      continue
+                  stack.append(dep["pkg"])
+
+          sections = []
+          for pid in sorted(visited, key=lambda i: (packages[i]["name"], packages[i]["version"])):
+              pkg = packages[pid]
+              if pkg.get("source") is None:
+                  continue
+              pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
+              if not pkg_dir.is_dir():
+                  continue
+              notice_files = sorted(
+                  p for p in pkg_dir.iterdir()
+                  if p.is_file() and p.name.upper().startswith("NOTICE")
+              )
+              for notice in notice_files:
+                  text = notice.read_text(encoding="utf-8", errors="replace").strip()
+                  if text:
+                      sections.append(
+                          "================================================================================\n"
+                          f"Package: {pkg['name']} {pkg['version']} ({notice.name})\n"
+                          "--------------------------------------------------------------------------------\n"
+                          f"{text}\n"
+                      )
+
+          header = (
+              "THIRD-PARTY NOTICES\n"
+              "===================\n\n"
+              "This file collects upstream NOTICE files from third-party dependencies\n"
+              "included in Rust-browser (browser-app).\n\n"
+          )
+          body = (
+              "\n".join(sections)
+              if sections
+              else "No upstream NOTICE files were found in third-party dependencies.\n"
+          )
+          pathlib.Path("dist/NOTICE").write_text(header + body, encoding="utf-8")
+          PY
+
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -59,7 +195,7 @@ jobs:
           stage_dir="dist/rust-browser-${TAG}-${TARGET}"
           mkdir -p "$stage_dir"
           cp "target/release/${BIN_NAME}" "$stage_dir/"
-          cp LICENSE README.md "$stage_dir/"
+          cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
           tar -C dist -czf "dist/rust-browser-${TAG}-${TARGET}.tar.gz" "rust-browser-${TAG}-${TARGET}"
 
       - name: Package release archive (Windows)
@@ -74,14 +210,16 @@ jobs:
           $stageDir = "dist\rust-browser-$env:TAG-$env:TARGET"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target\release\$env:BIN_NAME" "$stageDir\"
-          Copy-Item "LICENSE", "README.md" "$stageDir\"
+          Copy-Item "LICENSE", "README.md", "dist\THIRD_PARTY_LICENSES.txt", "dist\NOTICE" "$stageDir\"
           Compress-Archive -Path $stageDir -DestinationPath "dist\rust-browser-$env:TAG-$env:TARGET.zip" -Force
 
-      - name: Upload release artifact
+      - name: Upload release artifact and SBOM
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
-          path: dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive_ext }}
+          path: |
+            dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive_ext }}
+            dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
 
   release:
     name: Create GitHub Release
@@ -99,10 +237,27 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256 checksums
+        shell: bash
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
+          shopt -s nullglob
+          archives=(*.tar.gz *.zip)
+          sboms=(*.cdx.json)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "ERROR: No platform release archives found in release-assets/" >&2
+            exit 1
+          fi
+          if [ "${#sboms[@]}" -eq 0 ]; then
+            echo "ERROR: No CycloneDX SBOM (.cdx.json) files found in release-assets/" >&2
+            exit 1
+          fi
+          if [ "${#archives[@]}" -ne "${#sboms[@]}" ]; then
+            echo "ERROR: Archive count (${#archives[@]}) does not match SBOM count (${#sboms[@]})" >&2
+            exit 1
+          fi
+          sha256sum "${archives[@]}" "${sboms[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release

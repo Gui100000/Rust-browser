@@ -1,0 +1,26 @@
+THIRD-PARTY SOFTWARE LICENSES
+=============================
+
+This distribution of Rust-browser (browser-app) incorporates third-party
+open-source Rust crates. The licenses for those components are summarized
+and reproduced below.
+
+License Overview
+----------------
+{{#each overview}}
+- {{{name}}} ({{{id}}}): {{count}} crate(s)
+{{/each}}
+
+================================================================================
+{{#each licenses}}
+
+License: {{{name}}} ({{{id}}})
+Crates:
+{{#each used_by}}
+  - {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+--------------------------------------------------------------------------------
+{{{text}}}
+================================================================================
+{{/each}}

@@ -77,6 +77,7 @@
 mod accessibility;
 mod handoff;
 mod lifecycle;
+mod media_and_metadata;
 mod navigation;
 mod string_ffi;
 mod tab_context;
@@ -97,6 +98,9 @@ pub use handoff::{
 pub use lifecycle::{
     browser_app_create, browser_app_destroy, browser_app_hot_swap_mode,
     browser_app_status_summary_json,
+};
+pub use media_and_metadata::{
+    browser_app_edit_captured_media_json, browser_app_inspect_file_metadata_json,
 };
 pub use navigation::{
     browser_app_active_tab_json, browser_app_close_tab, browser_app_navigate_tab,

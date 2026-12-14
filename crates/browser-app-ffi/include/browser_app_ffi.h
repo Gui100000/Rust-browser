@@ -1,6 +1,7 @@
 #ifndef BROWSER_APP_FFI_H
 #define BROWSER_APP_FFI_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -451,6 +452,39 @@ int32_t browser_app_set_media_preferences(
  */
 int32_t browser_app_status_summary_json(
     const BrowserAppHandle *handle,
+    char **out_json
+);
+
+/**
+ * Inspects arbitrary file bytes using FileMetadataInspector, updates the UI
+ * metadata inspector state (including extension-mismatch spoofing warnings and
+ * AccessibilitySnapshot), records redacted audit/action-log entries, and writes
+ * the FileMetadataReport UTF-8 JSON string into *out_json.
+ *
+ * file_name_utf8 and source_label_utf8 may be NULL. The caller must free
+ * *out_json with browser_app_string_free().
+ */
+int32_t browser_app_inspect_file_metadata_json(
+    BrowserAppHandle *handle,
+    const uint8_t *data_ptr,
+    size_t data_len,
+    const char *file_name_utf8,
+    const char *source_label_utf8,
+    char **out_json
+);
+
+/**
+ * Applies post-capture screenshot/video edits (zoom/crop, resize, video FPS
+ * retiming) and universal format export from a UTF-8 JSON request (referencing
+ * capture_id or payload_base64), writing the structured UTF-8 JSON result
+ * (including edited base64 payload or mobile fail-closed/desktop fallback
+ * diagnostic + attached FileMetadataReport) into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_edit_captured_media_json(
+    BrowserAppHandle *handle,
+    const char *request_json_utf8,
     char **out_json
 );
 

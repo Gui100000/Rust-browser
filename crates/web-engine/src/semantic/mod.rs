@@ -1,0 +1,724 @@
+//! AI-native DOM/ARIA semantic graph, canonical [`AriaStates`], quantized bounds hashing,
+//! deterministic recursive Merkle [`SemanticDiff`], and token-budgeted [`SemanticGraph::project_compact`]
+//! views.
+
+mod aria;
+mod diff;
+mod extract;
+mod registry;
+
+#[cfg(test)]
+mod tests;
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::dom::MAX_DOM_DEPTH;
+
+pub use self::aria::{
+    AriaLive, AriaRole, AriaStates, BoundingBox, DiffStats, NavigationLink, NodeId,
+    VolatilityFilter,
+};
+pub use self::diff::SemanticDiff;
+pub use self::extract::extract_semantic_graph_from_dom;
+pub use self::registry::NodeIdRegistry;
+
+/// Filter & token-budget policy for extracting compact LLM-ready views of a [`SemanticGraph`].
+#[derive(Debug, Clone, Default)]
+pub struct TokenBudgetFilter {
+    /// Approximate token cap (`~4 chars/token`); `None` means unbounded.
+    pub max_tokens: Option<usize>,
+    /// When `true`, retain only interactive controls and their ancestor path.
+    pub interactive_only: bool,
+    /// Optional whitelist of ARIA roles to retain.
+    pub allowed_roles: Option<Vec<AriaRole>>,
+    /// When `false`, strip non-essential attributes to save tokens.
+    pub include_attributes: bool,
+}
+
+impl TokenBudgetFilter {
+    /// Creates a filter capped at `max_tokens` approximate tokens.
+    #[must_use]
+    pub fn with_max_tokens(max_tokens: usize) -> Self {
+        Self {
+            max_tokens: Some(max_tokens),
+            interactive_only: false,
+            allowed_roles: None,
+            include_attributes: true,
+        }
+    }
+}
+
+/// Compact semantic node containing ARIA role, text, essential attributes, and children.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticNode {
+    /// Stable identifier of this node within its owning [`SemanticGraph`].
+    pub id: NodeId,
+    /// Canonical [`AriaRole`] inferred from HTML semantics or explicit `role` attributes.
+    pub role: AriaRole,
+    /// Accessible name, label, or preserved code text of this node.
+    pub text: String,
+    /// Essential HTML and canonical ARIA attributes retained for agents and accessibility.
+    pub attributes: BTreeMap<String, String>,
+    /// Ordered child [`NodeId`] references.
+    pub children: Vec<NodeId>,
+    /// Optional logical layout [`BoundingBox`] for Set-of-Mark visual grounding.
+    pub bounds: Option<BoundingBox>,
+}
+
+impl SemanticNode {
+    /// Creates a new [`SemanticNode`] with empty attributes, no children, and no bounds.
+    #[must_use]
+    pub fn new(id: NodeId, role: AriaRole, text: impl Into<String>) -> Self {
+        Self {
+            id,
+            role,
+            text: text.into(),
+            attributes: BTreeMap::new(),
+            children: Vec::new(),
+            bounds: None,
+        }
+    }
+
+    /// Attaches a layout [`BoundingBox`] to this node.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: BoundingBox) -> Self {
+        self.bounds = Some(bounds);
+        self
+    }
+
+    /// Applies typed [`AriaStates`] to this node's canonical ARIA attributes.
+    #[must_use]
+    pub fn with_aria_states(mut self, states: &AriaStates) -> Self {
+        self.set_aria_states(states);
+        self
+    }
+
+    /// Extracts typed [`AriaStates`] from this node's role and attributes.
+    #[must_use]
+    pub fn aria_states(&self) -> AriaStates {
+        AriaStates::from_attributes(&self.role, &self.attributes)
+    }
+
+    /// Updates this node's canonical ARIA state attributes from `states`, omitting default values.
+    pub fn set_aria_states(&mut self, states: &AriaStates) {
+        match states.checked {
+            Some(v) => {
+                self.attributes
+                    .insert("aria-checked".to_owned(), v.to_string());
+                self.attributes.remove("checked");
+            }
+            None => {
+                self.attributes.remove("aria-checked");
+                self.attributes.remove("checked");
+            }
+        }
+        match states.expanded {
+            Some(v) => {
+                self.attributes
+                    .insert("aria-expanded".to_owned(), v.to_string());
+            }
+            None => {
+                self.attributes.remove("aria-expanded");
+            }
+        }
+        if states.disabled {
+            self.attributes
+                .insert("aria-disabled".to_owned(), "true".to_owned());
+        } else {
+            self.attributes.remove("aria-disabled");
+            self.attributes.remove("disabled");
+        }
+        if states.focused {
+            self.attributes
+                .insert("aria-focused".to_owned(), "true".to_owned());
+        } else {
+            self.attributes.remove("aria-focused");
+            self.attributes.remove("focused");
+        }
+        match states.selected {
+            Some(v) => {
+                self.attributes
+                    .insert("aria-selected".to_owned(), v.to_string());
+            }
+            None => {
+                self.attributes.remove("aria-selected");
+            }
+        }
+        if states.required {
+            self.attributes
+                .insert("aria-required".to_owned(), "true".to_owned());
+        } else {
+            self.attributes.remove("aria-required");
+            self.attributes.remove("required");
+        }
+        if states.hidden {
+            self.attributes
+                .insert("aria-hidden".to_owned(), "true".to_owned());
+        } else {
+            self.attributes.remove("aria-hidden");
+            self.attributes.remove("hidden");
+        }
+        match states.level {
+            Some(lvl) => {
+                self.attributes
+                    .insert("aria-level".to_owned(), lvl.to_string());
+            }
+            None => {
+                self.attributes.remove("aria-level");
+            }
+        }
+        match &states.value {
+            Some(val) => {
+                self.attributes
+                    .insert("aria-valuenow".to_owned(), val.clone());
+            }
+            None => {
+                self.attributes.remove("aria-valuenow");
+                self.attributes.remove("value");
+            }
+        }
+        if !states.live.is_off() {
+            self.attributes
+                .insert("aria-live".to_owned(), states.live.as_str().to_owned());
+        } else {
+            self.attributes.remove("aria-live");
+        }
+    }
+
+    /// Returns `true` if this node is marked hidden via ARIA or HTML `hidden` state.
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.aria_states().hidden
+    }
+
+    /// Estimates the LLM token cost of serializing this node (~4 characters per token).
+    #[must_use]
+    pub fn estimated_tokens(&self) -> usize {
+        let mut chars = 24 + self.text.len() + self.children.len() * 4;
+        for (k, v) in &self.attributes {
+            chars += k.len() + v.len() + 4;
+        }
+        chars.div_ceil(4)
+    }
+}
+
+/// Semantic graph representation with deterministic pure-Rust recursive Merkle subtree hashing.
+///
+/// Prefer [`SemanticGraph::upsert_node`] and [`SemanticGraph::remove_node`] when mutating nodes so
+/// the internal per-node hash cache stays synchronized. After direct mutations to `nodes`, call
+/// [`SemanticGraph::rebuild_hash_cache`] to refresh cached hashes.
+///
+/// # Examples
+///
+/// ```rust
+/// use web_engine::{AriaRole, NodeId, SemanticGraph, SemanticNode};
+///
+/// let mut v1 = SemanticGraph::new("https://example.org", "Inbox");
+/// v1.upsert_node(SemanticNode::new(NodeId(1), AriaRole::Button, "Refresh"));
+///
+/// let mut v2 = v1.clone();
+/// v2.upsert_node(SemanticNode::new(NodeId(1), AriaRole::Button, "Refreshing..."));
+///
+/// let diff = v1.diff(&v2);
+/// assert!(!diff.is_empty());
+/// assert_eq!(diff.modified.len(), 1);
+/// assert_eq!(diff.modified[0].text, "Refreshing...");
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SemanticGraph {
+    /// Active page URL associated with this semantic snapshot.
+    pub url: String,
+    /// Document title associated with this semantic snapshot.
+    pub title: String,
+    /// Optional root [`NodeId`] of the extracted semantic tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<NodeId>,
+    /// Optional [`NodeId`] of the currently focused semantic node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_id: Option<NodeId>,
+    /// All semantic nodes in deterministic [`NodeId`] order.
+    pub nodes: BTreeMap<NodeId, SemanticNode>,
+    #[serde(skip)]
+    node_hashes: BTreeMap<NodeId, u64>,
+    #[serde(skip)]
+    subtree_hash_cache: BTreeMap<NodeId, u64>,
+    #[serde(skip)]
+    parent_links: BTreeMap<NodeId, NodeId>,
+    #[serde(skip)]
+    dirty_nodes: BTreeSet<NodeId>,
+}
+
+impl PartialEq for SemanticGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url
+            && self.title == other.title
+            && self.root_id == other.root_id
+            && self.focused_id == other.focused_id
+            && self.nodes == other.nodes
+    }
+}
+
+impl SemanticGraph {
+    /// Creates an empty [`SemanticGraph`] for a page.
+    #[must_use]
+    pub fn new(url: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            title: title.into(),
+            root_id: None,
+            focused_id: None,
+            nodes: BTreeMap::new(),
+            node_hashes: BTreeMap::new(),
+            subtree_hash_cache: BTreeMap::new(),
+            parent_links: BTreeMap::new(),
+            dirty_nodes: BTreeSet::new(),
+        }
+    }
+
+    /// Inserts or replaces a semantic node in the graph, updates parent links and its cached
+    /// content hash, and marks the node and its ancestor chain dirty for incremental Merkle hashing.
+    pub fn upsert_node(&mut self, node: SemanticNode) {
+        let id = node.id;
+        let hash = Self::node_hash(&node);
+        if let Some(old) = self.nodes.get(&id) {
+            for &old_child in &old.children {
+                if self.parent_links.get(&old_child) == Some(&id) {
+                    self.parent_links.remove(&old_child);
+                }
+            }
+        }
+        for &child_id in &node.children {
+            self.parent_links.insert(child_id, id);
+        }
+        self.nodes.insert(id, node);
+        self.node_hashes.insert(id, hash);
+        self.mark_dirty(id);
+    }
+
+    /// Removes a semantic node from the graph, clears its parent links, invalidates its cached
+    /// content hash, and marks its former parent chain dirty.
+    pub fn remove_node(&mut self, id: NodeId) -> Option<SemanticNode> {
+        let parent = self.parent_links.remove(&id);
+        self.node_hashes.remove(&id);
+        self.subtree_hash_cache.remove(&id);
+        self.dirty_nodes.remove(&id);
+        let removed = self.nodes.remove(&id);
+        if let Some(ref node) = removed {
+            for &child_id in &node.children {
+                if self.parent_links.get(&child_id) == Some(&id) {
+                    self.parent_links.remove(&child_id);
+                }
+            }
+        }
+        if let Some(parent_id) = parent {
+            self.mark_dirty(parent_id);
+        }
+        removed
+    }
+
+    /// Marks `id` and all of its ancestors dirty so only that ancestor chain is re-hashed on
+    /// [`Self::recompute_dirty_hashes`].
+    pub fn mark_dirty(&mut self, id: NodeId) {
+        let mut cursor = Some(id);
+        let mut steps = 0usize;
+        let mut visited = HashSet::new();
+        while let Some(curr) = cursor {
+            if steps > MAX_DOM_DEPTH || !visited.insert(curr) {
+                break;
+            }
+            if self.nodes.contains_key(&curr) {
+                self.dirty_nodes.insert(curr);
+                self.subtree_hash_cache.remove(&curr);
+            }
+            cursor = self.parent_links.get(&curr).copied();
+            steps += 1;
+        }
+    }
+
+    /// Returns `true` if `id` is currently marked dirty and awaiting subtree hash recomputation.
+    #[must_use]
+    pub fn is_dirty(&self, id: NodeId) -> bool {
+        self.dirty_nodes.contains(&id)
+    }
+
+    /// Returns the number of nodes currently marked dirty.
+    #[must_use]
+    pub fn dirty_len(&self) -> usize {
+        self.dirty_nodes.len()
+    }
+
+    /// Returns the parent [`NodeId`] of `id` from the maintained parent index, if known.
+    #[must_use]
+    pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        self.parent_links.get(&id).copied()
+    }
+
+    /// Recomputes cached subtree hashes exclusively for dirty nodes and their ancestors,
+    /// clearing the dirty set and returning the number of nodes re-hashed.
+    pub fn recompute_dirty_hashes(&mut self) -> usize {
+        if self.node_hashes.len() != self.nodes.len() {
+            self.rebuild_hash_cache();
+            return self.nodes.len();
+        }
+        if self.dirty_nodes.is_empty() && self.subtree_hash_cache.len() == self.nodes.len() {
+            return 0;
+        }
+
+        // Ensure any uncached nodes are also included in the dirty set.
+        if self.subtree_hash_cache.len() + self.dirty_nodes.len() < self.nodes.len() {
+            for &id in self.nodes.keys() {
+                if !self.subtree_hash_cache.contains_key(&id) {
+                    self.dirty_nodes.insert(id);
+                }
+            }
+        }
+
+        let dirty_targets: Vec<NodeId> = self.dirty_nodes.iter().copied().collect();
+        let mut computed = 0usize;
+        let mut visiting = HashSet::new();
+
+        for target in dirty_targets {
+            if !self.nodes.contains_key(&target) || self.subtree_hash_cache.contains_key(&target) {
+                continue;
+            }
+            computed += self.compute_subtree_hash_into_cache(target, &mut visiting);
+        }
+
+        self.dirty_nodes.clear();
+        computed
+    }
+
+    fn compute_subtree_hash_into_cache(
+        &mut self,
+        root_id: NodeId,
+        visiting: &mut HashSet<NodeId>,
+    ) -> usize {
+        enum Frame {
+            Enter { id: NodeId, depth: usize },
+            Exit { id: NodeId, descend: bool },
+        }
+
+        let mut stack = vec![Frame::Enter {
+            id: root_id,
+            depth: 0,
+        }];
+        let mut computed = 0usize;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter { id, depth } => {
+                    if self.subtree_hash_cache.contains_key(&id) {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(&id) else {
+                        continue;
+                    };
+                    if !visiting.insert(id) {
+                        continue;
+                    }
+                    let descend = depth < MAX_DOM_DEPTH;
+                    stack.push(Frame::Exit { id, descend });
+                    if descend {
+                        for &child_id in node.children.iter().rev() {
+                            if !self.subtree_hash_cache.contains_key(&child_id) {
+                                stack.push(Frame::Enter {
+                                    id: child_id,
+                                    depth: depth + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+                Frame::Exit { id, descend } => {
+                    let Some(node) = self.nodes.get(&id) else {
+                        visiting.remove(&id);
+                        continue;
+                    };
+                    let mut hash = self.cached_node_hash(id, node);
+                    if descend {
+                        for &child_id in &node.children {
+                            if let Some(&child_hash) = self.subtree_hash_cache.get(&child_id) {
+                                fnv_mix(&mut hash, &child_hash.to_le_bytes());
+                            } else if let Some(child_node) = self.nodes.get(&child_id) {
+                                fnv_mix(
+                                    &mut hash,
+                                    &self.cached_node_hash(child_id, child_node).to_le_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    visiting.remove(&id);
+                    self.subtree_hash_cache.insert(id, hash);
+                    computed += 1;
+                }
+            }
+        }
+        computed
+    }
+
+    /// Recomputes the internal per-node hash cache, parent links, and subtree hash cache from
+    /// `self.nodes`, clearing all dirty flags.
+    pub fn rebuild_hash_cache(&mut self) {
+        self.node_hashes = self
+            .nodes
+            .iter()
+            .map(|(&id, node)| (id, Self::node_hash(node)))
+            .collect();
+        self.parent_links = self.parent_map();
+        self.subtree_hash_cache.clear();
+        self.dirty_nodes.clear();
+        let mut visiting = HashSet::new();
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in ids {
+            if !self.subtree_hash_cache.contains_key(&id) {
+                let _ = self.compute_subtree_hash_into_cache(id, &mut visiting);
+            }
+        }
+    }
+
+    /// Reconciles `next`'s [`NodeId`] values against `self` using [`NodeIdRegistry`] so unchanged
+    /// and updated nodes preserve stable identifiers across re-extractions.
+    #[must_use]
+    pub fn reconcile_node_ids(&self, next: &Self) -> Self {
+        let mut registry = NodeIdRegistry::from_graph(self);
+        registry.reconcile_graph(next)
+    }
+
+    #[inline]
+    fn cached_node_hash(&self, id: NodeId, node: &SemanticNode) -> u64 {
+        if self.node_hashes.len() == self.nodes.len()
+            && let Some(&hash) = self.node_hashes.get(&id)
+        {
+            return hash;
+        }
+        Self::node_hash(node)
+    }
+
+    #[inline]
+    fn has_fresh_subtree_cache(&self) -> bool {
+        self.dirty_nodes.is_empty()
+            && self.node_hashes.len() == self.nodes.len()
+            && self.subtree_hash_cache.len() == self.nodes.len()
+    }
+
+    fn resolved_subtree_hashes(&self) -> Cow<'_, BTreeMap<NodeId, u64>> {
+        if self.has_fresh_subtree_cache() {
+            return Cow::Borrowed(&self.subtree_hash_cache);
+        }
+        Cow::Owned(self.subtree_hashes())
+    }
+
+    /// Returns a map from child [`NodeId`] to its parent [`NodeId`].
+    #[must_use]
+    pub fn parent_map(&self) -> BTreeMap<NodeId, NodeId> {
+        let mut parents = BTreeMap::new();
+        for (parent_id, node) in &self.nodes {
+            for &child_id in &node.children {
+                parents.insert(child_id, *parent_id);
+            }
+        }
+        parents
+    }
+
+    /// Extracts all navigation links (`role == Link` with an `href` attribute).
+    #[must_use]
+    pub fn navigation_links(&self) -> Vec<NavigationLink> {
+        self.nodes
+            .values()
+            .filter_map(|node| {
+                let href = node.attributes.get("href")?;
+                if node.role == AriaRole::Link || !href.is_empty() {
+                    Some(NavigationLink {
+                        node_id: node.id,
+                        href: href.clone(),
+                        text: node.text.clone(),
+                        rel: node.attributes.get("rel").cloned(),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Estimates the total LLM token cost of this full semantic graph.
+    #[must_use]
+    pub fn estimated_tokens(&self) -> usize {
+        let header = (self.url.len() + self.title.len() + 16).div_ceil(4);
+        header
+            + self
+                .nodes
+                .values()
+                .map(SemanticNode::estimated_tokens)
+                .sum::<usize>()
+    }
+
+    /// Produces a filtered / token-budgeted view of this [`SemanticGraph`] for LLM consumption.
+    #[must_use]
+    pub fn filtered_view(&self, filter: &TokenBudgetFilter) -> Self {
+        let mut view = Self::new(self.url.clone(), self.title.clone());
+        let mut used_tokens = (self.url.len() + self.title.len() + 16).div_ceil(4);
+
+        for (id, node) in &self.nodes {
+            if filter.interactive_only
+                && !node.role.is_interactive()
+                && node.role != AriaRole::Document
+            {
+                continue;
+            }
+            if let Some(ref allowed) = filter.allowed_roles
+                && !allowed.contains(&node.role)
+            {
+                continue;
+            }
+
+            let mut cloned = node.clone();
+            if !filter.include_attributes {
+                cloned.attributes.clear();
+            }
+
+            let cost = cloned.estimated_tokens();
+            if let Some(budget) = filter.max_tokens
+                && used_tokens + cost > budget
+                && !view.nodes.is_empty()
+            {
+                break;
+            }
+            used_tokens += cost;
+            view.nodes.insert(*id, cloned);
+        }
+
+        // Prune child pointers to nodes excluded by the filter/budget.
+        let retained: BTreeSet<NodeId> = view.nodes.keys().copied().collect();
+        for node in view.nodes.values_mut() {
+            node.children.retain(|cid| retained.contains(cid));
+        }
+
+        view.rebuild_hash_cache();
+        view
+    }
+
+    /// Projects a compact, token-budgeted [`SemanticGraph`] by omitting hidden nodes, stripping
+    /// default ARIA attributes, and pruning low-priority non-interactive subtrees when over
+    /// `budget_tokens`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use web_engine::{AriaRole, AriaStates, NodeId, SemanticGraph, SemanticNode};
+    ///
+    /// let mut graph = SemanticGraph::new("https://example.org", "Checkout");
+    /// graph.upsert_node(SemanticNode::new(NodeId(1), AriaRole::Button, "Pay Now"));
+    /// graph.upsert_node(
+    ///     SemanticNode::new(NodeId(2), AriaRole::Generic, "Hidden helper")
+    ///         .with_aria_states(&AriaStates { hidden: true, ..AriaStates::default() }),
+    /// );
+    ///
+    /// let compact = graph.project_compact(256);
+    /// assert!(compact.nodes.contains_key(&NodeId(1)));
+    /// assert!(!compact.nodes.contains_key(&NodeId(2)));
+    /// ```
+    #[must_use]
+    pub fn project_compact(&self, budget_tokens: usize) -> Self {
+        let mut view = Self::new(self.url.clone(), self.title.clone());
+        if budget_tokens == 0 {
+            return view;
+        }
+
+        let header_tokens = (self.url.len() + self.title.len() + 16).div_ceil(4);
+        let mut used_tokens = header_tokens;
+
+        // Rank visible nodes by semantic priority so interactive controls, live regions, and
+        // landmarks are retained before low-priority static/generic subtrees.
+        let mut candidates: Vec<(u8, NodeId, SemanticNode)> = self
+            .nodes
+            .values()
+            .filter(|node| !node.is_hidden())
+            .map(|node| {
+                let states = node.aria_states();
+                let is_focused = self.focused_id == Some(node.id) || states.focused;
+                let priority = if node.role == AriaRole::Document {
+                    0
+                } else if is_focused || node.role.is_live_region() || !states.live.is_off() {
+                    1
+                } else if node.role.is_interactive() {
+                    2
+                } else if node.role == AriaRole::Heading
+                    || node.role == AriaRole::Dialog
+                    || node.role.is_landmark()
+                {
+                    3
+                } else if node.role != AriaRole::Generic {
+                    4
+                } else {
+                    5
+                };
+                let mut compact_node = node.clone();
+                strip_default_aria_attrs(&mut compact_node.attributes);
+                (priority, node.id, compact_node)
+            })
+            .collect();
+
+        candidates.sort_by_key(|(priority, id, _)| (*priority, *id));
+
+        for (_, id, node) in candidates {
+            let cost = node.estimated_tokens();
+            if used_tokens.saturating_add(cost) > budget_tokens {
+                continue;
+            }
+            used_tokens += cost;
+            view.nodes.insert(id, node);
+        }
+
+        let retained: BTreeSet<NodeId> = view.nodes.keys().copied().collect();
+        for node in view.nodes.values_mut() {
+            node.children.retain(|cid| retained.contains(cid));
+        }
+        view.root_id = self.root_id.filter(|id| retained.contains(id));
+        view.focused_id = self.focused_id.filter(|id| retained.contains(id));
+        view.rebuild_hash_cache();
+        view
+    }
+}
+
+fn strip_default_aria_attrs(attrs: &mut BTreeMap<String, String>) {
+    attrs.retain(|k, v| {
+        let lower = v.trim().to_ascii_lowercase();
+        !matches!(
+            (k.as_str(), lower.as_str()),
+            ("aria-disabled", "false")
+                | ("aria-focused", "false")
+                | ("aria-required", "false")
+                | ("aria-hidden", "false")
+                | ("aria-live", "off")
+        )
+    });
+}
+
+fn quantize_px(v: f32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    v.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+}
+
+#[inline]
+fn mix_opt_bool(hash: &mut u64, value: Option<bool>) {
+    let tag = match value {
+        None => 0u8,
+        Some(false) => 1u8,
+        Some(true) => 2u8,
+    };
+    fnv_mix(hash, &[tag]);
+}
+
+#[inline]
+fn fnv_mix(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}

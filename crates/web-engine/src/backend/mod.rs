@@ -1,0 +1,570 @@
+//! Pure-Rust web engine backend traits ([`WebEngineBackend`], [`AsyncWebEngineBackend`],
+//! [`WebEngineFactory`]), concrete implementations ([`PureRustWebEngine`],
+//! [`AsyncPureRustWebEngine`], [`SyncToAsyncEngine`]), deterministic test doubles
+//! ([`MockWebEngine`], [`AsyncMockWebEngine`]), SSRF-hardened [`EngineNavigationPolicy`], and
+//! viewport-clipped [`SetOfMarkOverlay`] visual grounding.
+
+mod async_adapter;
+mod mock;
+mod policy;
+mod pure_rust;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::diagnostics::{CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory};
+use crate::dom::MAX_DOM_DEPTH;
+use crate::layout::LayoutViewport;
+use crate::recorder::{CaptureOutcome, RecordingError, ViewportRecorder};
+use crate::render::{CpuSoftwareRenderer, RenderedFrame, ScreenshotRenderer};
+use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticDiff, SemanticGraph, SemanticNode};
+
+pub use self::async_adapter::{
+    AsyncMockWebEngine, AsyncMockWebEngineFactory, AsyncPureRustWebEngine,
+    AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BoxFuture, SyncToAsyncEngine,
+    WebEngineFactory,
+};
+pub use self::mock::MockWebEngine;
+pub use self::policy::EngineNavigationPolicy;
+pub use self::pure_rust::PureRustWebEngine;
+
+/// Errors produced by a [`WebEngineBackend`] implementation.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    /// Navigation to a target URL was rejected by policy, blocked, or failed to load.
+    #[error("navigation failed for {url}: {reason}")]
+    NavigationFailed {
+        /// Target URL (or `"<redacted>"` when blocked by SSRF/navigation policy).
+        url: String,
+        /// Human-readable reason explaining why navigation failed.
+        reason: String,
+    },
+
+    /// A network or document request was blocked by an active content-blocking rule.
+    #[error("request blocked for {url} by rule {rule}")]
+    RequestBlocked {
+        /// Request URL that matched the blocking rule.
+        url: String,
+        /// Filter rule or identifier that blocked the request.
+        rule: String,
+    },
+
+    /// JavaScript evaluation failed due to a syntax error, runtime exception, limit breach, or disabled runtime.
+    #[error("script evaluation failed: {0}")]
+    ScriptError(String),
+
+    /// WebAssembly module validation or execution failed.
+    #[error("WebAssembly execution failed: {0}")]
+    WasmError(String),
+
+    /// Web page translation failed due to an invalid language tag, policy limit breach, or translator error.
+    #[error("translation failed: {0}")]
+    TranslationError(String),
+}
+
+/// Canonical error type alias for the `web-engine` crate.
+pub type WebEngineError = EngineError;
+
+/// Result of attempting to validate or execute a WebAssembly module via [`WebEngineBackend::execute_wasm`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmExecutionResult {
+    /// `true` when a Wasm runtime backend executed the module; `false` when only validated.
+    pub executed: bool,
+    /// Size of the validated WebAssembly binary in bytes.
+    pub module_size_bytes: usize,
+    /// Optional stringified output from module execution.
+    pub output: Option<String>,
+    /// Optional structured compatibility diagnostic emitted when no Wasm runtime is attached.
+    pub diagnostic: Option<CompatibilityDiagnostic>,
+}
+
+fn validate_wasm_magic(module_bytes: &[u8]) -> Result<(), EngineError> {
+    if module_bytes.len() < 4 || &module_bytes[..4] != b"\0asm" {
+        return Err(EngineError::WasmError(
+            "invalid WebAssembly module: missing \\0asm magic header".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn unsupported_wasm_diagnostic() -> CompatibilityDiagnostic {
+    CompatibilityDiagnostic {
+        category: WebFeatureCategory::WebAssembly,
+        severity: CompatibilitySeverity::Unsupported,
+        feature: "WebAssembly.instantiate".to_owned(),
+        message: "WebAssembly module validated (\\0asm), but no Pure-Rust Wasm runtime backend is attached yet."
+            .to_owned(),
+    }
+}
+
+fn push_diagnostic_dedup(
+    diagnostics: &mut Vec<CompatibilityDiagnostic>,
+    diag: CompatibilityDiagnostic,
+) {
+    if !diagnostics.iter().any(|d| {
+        d.category == diag.category && d.severity == diag.severity && d.feature == diag.feature
+    }) {
+        diagnostics.push(diag);
+    }
+}
+
+/// Single Set-of-Mark visual grounding label linking a numeric mark ID to a semantic node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetOfMarkItem {
+    /// 1-based sequential overlay badge index rendered for visual grounding.
+    pub mark_id: u32,
+    /// Stable [`NodeId`] of the corresponding node in the active [`SemanticGraph`].
+    pub node_id: NodeId,
+    /// Viewport-clipped logical bounding box of the interactive element.
+    pub bounds: BoundingBox,
+    /// Canonical [`AriaRole`] of the interactive element.
+    #[serde(default)]
+    pub role: AriaRole,
+    /// Accessible label or text content associated with the element.
+    #[serde(default)]
+    pub label: String,
+}
+
+/// Visual grounding overlay containing indexed, viewport-clipped bounding boxes for interactive elements.
+///
+/// # Examples
+///
+/// ```rust
+/// use web_engine::{AriaRole, PureRustWebEngine, WebEngineBackend};
+///
+/// let mut engine = PureRustWebEngine::new();
+/// engine.load_html(
+///     "https://example.org",
+///     r#"<html><body>
+///         <button style="width: 140px; height: 40px;">Continue</button>
+///         <a href="/docs">Docs</a>
+///     </body></html>"#,
+/// );
+///
+/// let overlay = engine.capture_set_of_mark(1280, 720);
+/// assert_eq!(overlay.viewport_width, 1280);
+/// assert_eq!(overlay.viewport_height, 720);
+/// assert_eq!(overlay.items.len(), 2);
+/// assert!(overlay.items.iter().any(|item| item.role == AriaRole::Button && item.label == "Continue"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SetOfMarkOverlay {
+    /// Logical viewport width in CSS pixels used when clipping mark boxes.
+    pub viewport_width: u32,
+    /// Logical viewport height in CSS pixels used when clipping mark boxes.
+    pub viewport_height: u32,
+    /// Ordered list of visible interactive [`SetOfMarkItem`] entries within the viewport.
+    pub items: Vec<SetOfMarkItem>,
+}
+
+/// Typed DOM/semantic mutation recorded during script execution or host updates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DomMutation {
+    /// Inserts a new [`SemanticNode`] under `parent_id` at an optional 0-based child `index`.
+    InsertNode {
+        /// Parent [`NodeId`], or `None` to insert as a top-level/root node.
+        parent_id: Option<NodeId>,
+        /// Optional insertion position in `parent.children` (appends if `None` or out of bounds).
+        index: Option<usize>,
+        /// New [`SemanticNode`] to insert.
+        node: SemanticNode,
+    },
+    /// Removes `node_id` (and its unreferenced descendants) and detaches it from its parent.
+    RemoveNode {
+        /// Identifier of the node to remove.
+        node_id: NodeId,
+    },
+    /// Sets or removes (`value: None`) an attribute on `node_id`.
+    SetAttribute {
+        /// Identifier of the target node.
+        node_id: NodeId,
+        /// Attribute name (e.g. `"aria-expanded"`, `"disabled"`, `"style"`).
+        name: String,
+        /// Attribute value, or `None` to remove the attribute.
+        value: Option<String>,
+    },
+    /// Replaces the accessible text content of `node_id`.
+    SetText {
+        /// Identifier of the target node.
+        node_id: NodeId,
+        /// Updated accessible text content.
+        text: String,
+    },
+    /// Moves an existing node `node_id` under `new_parent_id` at an optional 0-based `index`.
+    MoveNode {
+        /// Identifier of the node to move.
+        node_id: NodeId,
+        /// Destination parent [`NodeId`].
+        new_parent_id: NodeId,
+        /// Optional insertion position in `new_parent.children` (appends if `None` or out of bounds).
+        index: Option<usize>,
+    },
+}
+
+/// Synchronous mutation journal recording [`DomMutation`] entries for incremental [`SemanticGraph`] sync.
+pub trait MutationJournal: Send + Sync {
+    /// Appends a [`DomMutation`] to the pending journal queue.
+    fn record(&mut self, mutation: DomMutation);
+
+    /// Drains and returns all pending [`DomMutation`] entries in FIFO order.
+    fn drain(&mut self) -> Vec<DomMutation>;
+
+    /// Returns the number of pending unflushed mutations.
+    fn pending_len(&self) -> usize;
+
+    /// Returns `true` when no pending mutations are queued.
+    fn is_empty(&self) -> bool {
+        self.pending_len() == 0
+    }
+}
+
+/// Default in-memory FIFO [`MutationJournal`] implementation.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InMemoryMutationJournal {
+    entries: Vec<DomMutation>,
+}
+
+impl InMemoryMutationJournal {
+    /// Creates an empty [`InMemoryMutationJournal`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl MutationJournal for InMemoryMutationJournal {
+    fn record(&mut self, mutation: DomMutation) {
+        self.entries.push(mutation);
+    }
+
+    fn drain(&mut self) -> Vec<DomMutation> {
+        std::mem::take(&mut self.entries)
+    }
+
+    fn pending_len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl SemanticGraph {
+    /// Applies a single [`DomMutation`] directly to this [`SemanticGraph`], marking only affected
+    /// nodes and their ancestor chains dirty and recomputing those ancestor Merkle hashes.
+    ///
+    /// Returns `true` if the mutation modified the graph, or `false` if the target node was absent
+    /// or the move would create a cycle.
+    pub fn apply_mutation(&mut self, mutation: &DomMutation) -> bool {
+        let changed = self.apply_mutation_no_flush(mutation);
+        if changed {
+            let _ = self.recompute_dirty_hashes();
+        }
+        changed
+    }
+
+    /// Applies a batch of [`DomMutation`] entries in order and recomputes dirty ancestor Merkle
+    /// hashes once at the end, returning the number of mutations that modified the graph.
+    pub fn apply_mutations(&mut self, mutations: &[DomMutation]) -> usize {
+        let mut applied = 0usize;
+        for mutation in mutations {
+            if self.apply_mutation_no_flush(mutation) {
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            let _ = self.recompute_dirty_hashes();
+        }
+        applied
+    }
+
+    fn is_ancestor_of(&self, potential_ancestor: NodeId, target: NodeId) -> bool {
+        let mut cursor = Some(target);
+        let mut steps = 0usize;
+        let mut visited = HashSet::new();
+        while let Some(curr) = cursor {
+            if curr == potential_ancestor {
+                return true;
+            }
+            if steps > MAX_DOM_DEPTH || !visited.insert(curr) {
+                break;
+            }
+            cursor = self.parent_of(curr);
+            steps += 1;
+        }
+        false
+    }
+
+    fn apply_mutation_no_flush(&mut self, mutation: &DomMutation) -> bool {
+        match mutation {
+            DomMutation::InsertNode {
+                parent_id,
+                index,
+                node,
+            } => {
+                let inserted_id = node.id;
+                if let Some(pid) = parent_id
+                    && !self.nodes.contains_key(pid)
+                {
+                    return false;
+                }
+                self.upsert_node(node.clone());
+                if let Some(pid) = *parent_id {
+                    if let Some(mut parent) = self.nodes.get(&pid).cloned() {
+                        parent.children.retain(|&c| c != inserted_id);
+                        let pos = index
+                            .map(|i| i.min(parent.children.len()))
+                            .unwrap_or(parent.children.len());
+                        parent.children.insert(pos, inserted_id);
+                        self.upsert_node(parent);
+                    }
+                } else if self.root_id.is_none() {
+                    self.root_id = Some(inserted_id);
+                }
+                true
+            }
+            DomMutation::RemoveNode { node_id } => {
+                if !self.nodes.contains_key(node_id) {
+                    return false;
+                }
+                if let Some(pid) = self.parent_of(*node_id)
+                    && let Some(mut parent) = self.nodes.get(&pid).cloned()
+                {
+                    parent.children.retain(|&c| c != *node_id);
+                    self.upsert_node(parent);
+                }
+                let mut stack = vec![(*node_id, 0usize)];
+                let mut visited = HashSet::new();
+                while let Some((curr, depth)) = stack.pop() {
+                    if depth > MAX_DOM_DEPTH || !visited.insert(curr) {
+                        continue;
+                    }
+                    if let Some(removed) = self.remove_node(curr) {
+                        for child_id in removed.children {
+                            stack.push((child_id, depth + 1));
+                        }
+                    }
+                }
+                if self.root_id == Some(*node_id) {
+                    self.root_id = None;
+                }
+                if self.focused_id == Some(*node_id) {
+                    self.focused_id = None;
+                }
+                true
+            }
+            DomMutation::SetAttribute {
+                node_id,
+                name,
+                value,
+            } => {
+                let Some(mut node) = self.nodes.get(node_id).cloned() else {
+                    return false;
+                };
+                match value {
+                    Some(v) => {
+                        node.attributes.insert(name.clone(), v.clone());
+                    }
+                    None => {
+                        node.attributes.remove(name);
+                    }
+                }
+                self.upsert_node(node);
+                true
+            }
+            DomMutation::SetText { node_id, text } => {
+                let Some(mut node) = self.nodes.get(node_id).cloned() else {
+                    return false;
+                };
+                node.text = text.clone();
+                self.upsert_node(node);
+                true
+            }
+            DomMutation::MoveNode {
+                node_id,
+                new_parent_id,
+                index,
+            } => {
+                if !self.nodes.contains_key(node_id) || !self.nodes.contains_key(new_parent_id) {
+                    return false;
+                }
+                if node_id == new_parent_id || self.is_ancestor_of(*node_id, *new_parent_id) {
+                    return false;
+                }
+                if let Some(old_pid) = self.parent_of(*node_id)
+                    && old_pid != *new_parent_id
+                    && let Some(mut old_parent) = self.nodes.get(&old_pid).cloned()
+                {
+                    old_parent.children.retain(|&c| c != *node_id);
+                    self.upsert_node(old_parent);
+                }
+                if let Some(mut new_parent) = self.nodes.get(new_parent_id).cloned() {
+                    new_parent.children.retain(|&c| c != *node_id);
+                    let pos = index
+                        .map(|i| i.min(new_parent.children.len()))
+                        .unwrap_or(new_parent.children.len());
+                    new_parent.children.insert(pos, *node_id);
+                    self.upsert_node(new_parent);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Modular trait encapsulating concrete Pure-Rust web engines (`html5ever` + `taffy` + `boa_engine`).
+///
+/// # Examples
+///
+/// ```rust
+/// use web_engine::{PureRustWebEngine, WebEngineBackend};
+///
+/// let mut engine = PureRustWebEngine::new();
+/// engine.load_html(
+///     "https://example.org/app",
+///     r#"<html><head><title>Demo</title></head><body><button>Save</button></body></html>"#,
+/// );
+///
+/// // Synchronize initial snapshot and verify adblock toggle & Wasm magic validation.
+/// let initial_diff = engine.sync_mutations();
+/// assert!(!initial_diff.is_empty());
+///
+/// engine.set_adblock_enabled(false);
+/// assert!(!engine.adblock_enabled());
+///
+/// let wasm = engine.execute_wasm(b"\0asm\x01\x00\x00\x00").expect("valid wasm header");
+/// assert_eq!(wasm.executed, cfg!(feature = "wasmi"));
+/// assert_eq!(wasm.module_size_bytes, 8);
+/// ```
+pub trait WebEngineBackend: Send + Sync {
+    /// Navigates the active engine instance to `url`.
+    fn navigate(&mut self, url: &str) -> Result<(), EngineError>;
+
+    /// Returns the currently loaded URL.
+    fn current_url(&self) -> &str;
+
+    /// Extracts the current DOM/ARIA [`SemanticGraph`].
+    fn extract_semantic_graph(&self) -> SemanticGraph;
+
+    /// Evaluates a script snippet and returns a stringified result.
+    fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError>;
+
+    /// Generates a Set-of-Mark overlay for interactive elements within the current viewport.
+    fn capture_set_of_mark(&self, viewport_width: u32, viewport_height: u32) -> SetOfMarkOverlay;
+
+    /// Returns any structured compatibility diagnostics collected during page load.
+    fn diagnostics(&self) -> Vec<CompatibilityDiagnostic>;
+
+    /// Synchronizes pending DOM/layout mutations and returns an incremental [`SemanticDiff`].
+    fn sync_mutations(&mut self) -> SemanticDiff {
+        let current = self.extract_semantic_graph();
+        let empty = SemanticGraph::new(&current.url, &current.title);
+        empty.diff(&current)
+    }
+
+    /// Records a [`DomMutation`] into the backend's mutation journal for incremental playback.
+    fn record_mutation(&mut self, _mutation: DomMutation) {}
+
+    /// Applies a batch of [`DomMutation`] entries to the backend and returns the resulting
+    /// incremental [`SemanticDiff`].
+    fn apply_mutations(&mut self, mutations: Vec<DomMutation>) -> SemanticDiff {
+        for mutation in mutations {
+            self.record_mutation(mutation);
+        }
+        self.sync_mutations()
+    }
+
+    /// Enables or disables runtime adblock / content-blocking enforcement.
+    fn set_adblock_enabled(&mut self, _enabled: bool) {}
+
+    /// Returns whether runtime adblock / content-blocking is currently enabled.
+    fn adblock_enabled(&self) -> bool {
+        false
+    }
+
+    /// Validates and executes a WebAssembly binary module (`\0asm` magic header required).
+    fn execute_wasm(&mut self, module_bytes: &[u8]) -> Result<WasmExecutionResult, EngineError> {
+        validate_wasm_magic(module_bytes)?;
+        Ok(WasmExecutionResult {
+            executed: false,
+            module_size_bytes: module_bytes.len(),
+            output: None,
+            diagnostic: Some(unsupported_wasm_diagnostic()),
+        })
+    }
+
+    /// Renders the current viewport to a PNG [`RenderedFrame`] using the GPU-free
+    /// [`CpuSoftwareRenderer`], optionally overlaying Set-of-Mark visual grounding badges.
+    fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
+        let viewport = LayoutViewport::default();
+        let graph = self.extract_semantic_graph();
+        let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
+        CpuSoftwareRenderer::new().render_png(&graph, som.as_ref(), viewport)
+    }
+
+    /// Captures the current viewport as a video frame into an active [`ViewportRecorder`] at
+    /// `elapsed_ms` milliseconds since recording start.
+    fn record_viewport_frame_into(
+        &mut self,
+        recorder: &mut ViewportRecorder,
+        elapsed_ms: u64,
+    ) -> Result<CaptureOutcome, RecordingError> {
+        recorder.capture_frame(self, elapsed_ms)
+    }
+}
+
+fn build_set_of_mark_overlay(
+    graph: &SemanticGraph,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> SetOfMarkOverlay {
+    let mut items = Vec::new();
+    let mut mark_id = 1;
+    let vw = viewport_width as f32;
+    let vh = viewport_height as f32;
+
+    for node in graph.nodes.values() {
+        if !node.role.is_interactive() || node.is_hidden() {
+            continue;
+        }
+        let Some(bounds) = node.bounds else {
+            continue;
+        };
+        if !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width <= 0.0
+            || bounds.height <= 0.0
+        {
+            continue;
+        }
+        let x1 = bounds.x.max(0.0);
+        let y1 = bounds.y.max(0.0);
+        let x2 = (bounds.x + bounds.width).min(vw);
+        let y2 = (bounds.y + bounds.height).min(vh);
+        if x2 > x1 && y2 > y1 {
+            items.push(SetOfMarkItem {
+                mark_id,
+                node_id: node.id,
+                bounds: BoundingBox {
+                    x: x1,
+                    y: y1,
+                    width: x2 - x1,
+                    height: y2 - y1,
+                },
+                role: node.role.clone(),
+                label: node.text.clone(),
+            });
+            mark_id += 1;
+        }
+    }
+
+    SetOfMarkOverlay {
+        viewport_width,
+        viewport_height,
+        items,
+    }
+}

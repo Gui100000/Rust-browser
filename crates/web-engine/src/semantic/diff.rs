@@ -1,0 +1,680 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::dom::MAX_DOM_DEPTH;
+
+use super::{
+    DiffStats, NodeId, SemanticGraph, SemanticNode, VolatilityFilter, fnv_mix, mix_opt_bool,
+    quantize_px,
+};
+
+/// Incremental diff between two [`SemanticGraph`] snapshots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticDiff {
+    /// Deterministic Merkle root hash of the previous [`SemanticGraph`].
+    pub previous_root_hash: u64,
+    /// Deterministic Merkle root hash of the current [`SemanticGraph`].
+    pub current_root_hash: u64,
+    /// Nodes present in the current graph that were absent in the previous graph.
+    pub added: Vec<SemanticNode>,
+    /// Identifiers of nodes present in the previous graph that were removed.
+    pub removed: Vec<NodeId>,
+    /// Nodes whose content, [`super::AriaStates`], or quantized [`super::BoundingBox`] changed.
+    pub modified: Vec<SemanticNode>,
+}
+
+impl SemanticDiff {
+    /// Returns `true` when no semantic nodes changed between snapshots.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.modified.is_empty()
+    }
+
+    /// Estimates the serialized token count of this incremental diff.
+    #[must_use]
+    pub fn estimated_tokens(&self) -> usize {
+        let added_tokens: usize = self.added.iter().map(SemanticNode::estimated_tokens).sum();
+        let mod_tokens: usize = self
+            .modified
+            .iter()
+            .map(SemanticNode::estimated_tokens)
+            .sum();
+        let rem_tokens = self.removed.len() * 2;
+        8 + added_tokens + mod_tokens + rem_tokens
+    }
+
+    /// Computes percentage token reduction compared to transmitting the full `current_graph`.
+    #[must_use]
+    pub fn estimated_token_reduction_pct(&self, current_graph: &SemanticGraph) -> f32 {
+        let full = current_graph.estimated_tokens();
+        if full == 0 {
+            return 0.0;
+        }
+        let diff_tokens = self.estimated_tokens();
+        if diff_tokens >= full {
+            return 0.0;
+        }
+        ((full - diff_tokens) as f32 / full as f32) * 100.0
+    }
+}
+
+impl SemanticGraph {
+    /// Computes a deterministic pure-Rust FNV-1a 64-bit hash for a single node's own content,
+    /// incorporating typed [`super::AriaStates`] and quantized logical-pixel [`super::BoundingBox`] coordinates
+    /// so layout shifts and ARIA state mutations invalidate the Merkle hash while sub-pixel float
+    /// jitter is ignored.
+    #[must_use]
+    pub fn node_hash(node: &SemanticNode) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_mix(&mut hash, &node.id.0.to_le_bytes());
+        fnv_mix(&mut hash, node.role.as_str().as_bytes());
+        fnv_mix(&mut hash, node.text.as_bytes());
+        for (k, v) in &node.attributes {
+            fnv_mix(&mut hash, k.as_bytes());
+            fnv_mix(&mut hash, b"=");
+            fnv_mix(&mut hash, v.as_bytes());
+        }
+        let states = node.aria_states();
+        mix_opt_bool(&mut hash, states.checked);
+        mix_opt_bool(&mut hash, states.expanded);
+        fnv_mix(&mut hash, &[u8::from(states.disabled)]);
+        fnv_mix(&mut hash, &[u8::from(states.focused)]);
+        mix_opt_bool(&mut hash, states.selected);
+        fnv_mix(&mut hash, &[u8::from(states.required)]);
+        fnv_mix(&mut hash, &[u8::from(states.hidden)]);
+        match states.level {
+            Some(lvl) => fnv_mix(&mut hash, &[1, lvl]),
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        match &states.value {
+            Some(val) => {
+                fnv_mix(&mut hash, &[1]);
+                fnv_mix(&mut hash, val.as_bytes());
+            }
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        fnv_mix(&mut hash, states.live.as_str().as_bytes());
+        match node.bounds {
+            Some(b) => {
+                fnv_mix(&mut hash, &[1]);
+                fnv_mix(&mut hash, &quantize_px(b.x).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.y).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.width).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.height).to_le_bytes());
+            }
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        for child in &node.children {
+            fnv_mix(&mut hash, &child.0.to_le_bytes());
+        }
+        hash
+    }
+
+    /// Computes the recursive Merkle hash for the subtree rooted at `root_id`,
+    /// incorporating the node's content hash and the Merkle hashes of all descendant subtrees.
+    #[must_use]
+    pub fn subtree_hash(&self, root_id: NodeId) -> Option<u64> {
+        let mut cache = BTreeMap::new();
+        let mut visiting = HashSet::new();
+        self.compute_subtree_hash(root_id, &mut cache, &mut visiting)
+    }
+
+    /// Computes recursive Merkle hashes for every node in the graph.
+    #[must_use]
+    pub fn subtree_hashes(&self) -> BTreeMap<NodeId, u64> {
+        let mut cache = BTreeMap::new();
+        let mut visiting = HashSet::new();
+        for &id in self.nodes.keys() {
+            let _ = self.compute_subtree_hash(id, &mut cache, &mut visiting);
+        }
+        cache
+    }
+
+    fn compute_subtree_hash(
+        &self,
+        root_id: NodeId,
+        cache: &mut BTreeMap<NodeId, u64>,
+        visiting: &mut HashSet<NodeId>,
+    ) -> Option<u64> {
+        enum HashFrame {
+            Enter { id: NodeId, depth: usize },
+            Exit { id: NodeId, descend: bool },
+        }
+
+        if let Some(&cached) = cache.get(&root_id) {
+            return Some(cached);
+        }
+        if !self.nodes.contains_key(&root_id) {
+            return None;
+        }
+
+        let mut stack = vec![HashFrame::Enter {
+            id: root_id,
+            depth: 0,
+        }];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                HashFrame::Enter { id, depth } => {
+                    if cache.contains_key(&id) {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(&id) else {
+                        continue;
+                    };
+                    if !visiting.insert(id) {
+                        // Guard against cycles in malformed graphs.
+                        continue;
+                    }
+                    let descend = depth < MAX_DOM_DEPTH;
+                    stack.push(HashFrame::Exit { id, descend });
+                    if descend {
+                        for &child_id in node.children.iter().rev() {
+                            stack.push(HashFrame::Enter {
+                                id: child_id,
+                                depth: depth + 1,
+                            });
+                        }
+                    }
+                }
+                HashFrame::Exit { id, descend } => {
+                    let Some(node) = self.nodes.get(&id) else {
+                        visiting.remove(&id);
+                        continue;
+                    };
+                    let mut hash = self.cached_node_hash(id, node);
+                    if descend {
+                        for &child_id in &node.children {
+                            if let Some(&child_hash) = cache.get(&child_id) {
+                                fnv_mix(&mut hash, &child_hash.to_le_bytes());
+                            } else if let Some(child_node) = self.nodes.get(&child_id) {
+                                fnv_mix(
+                                    &mut hash,
+                                    &self.cached_node_hash(child_id, child_node).to_le_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    visiting.remove(&id);
+                    cache.insert(id, hash);
+                }
+            }
+        }
+
+        cache.get(&root_id).copied()
+    }
+
+    fn merkle_root_hash_from_subtrees(&self, subtree_hashes: &BTreeMap<NodeId, u64>) -> u64 {
+        let mut has_parent = HashSet::with_capacity(self.nodes.len());
+        for node in self.nodes.values() {
+            for &child_id in &node.children {
+                has_parent.insert(child_id);
+            }
+        }
+
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_mix(&mut hash, self.url.as_bytes());
+        fnv_mix(&mut hash, b"|");
+        fnv_mix(&mut hash, self.title.as_bytes());
+
+        // Mix root nodes (nodes without a parent in the graph) by their recursive Merkle subtree hashes.
+        let mut mixed_any = false;
+        for (&id, &sh) in subtree_hashes {
+            if !has_parent.contains(&id) {
+                fnv_mix(&mut hash, &id.0.to_le_bytes());
+                fnv_mix(&mut hash, &sh.to_le_bytes());
+                mixed_any = true;
+            }
+        }
+        if !mixed_any {
+            for (&id, &sh) in subtree_hashes {
+                fnv_mix(&mut hash, &id.0.to_le_bytes());
+                fnv_mix(&mut hash, &sh.to_le_bytes());
+            }
+        }
+        hash
+    }
+
+    /// Computes a deterministic Merkle root hash over the entire semantic graph.
+    #[must_use]
+    pub fn merkle_root_hash(&self) -> u64 {
+        let subtree_hashes = self.resolved_subtree_hashes();
+        self.merkle_root_hash_from_subtrees(subtree_hashes.as_ref())
+    }
+
+    /// Computes a volatility-filtered deterministic FNV-1a 64-bit Merkle stability root hash
+    /// using [`VolatilityFilter::default()`].
+    ///
+    /// Volatile attributes (`style`, `nonce`, `data-timestamp`, `data-request-id`, animation
+    /// classes) and volatile subtrees (`role="timer"`, `aria-live="polite"`, `<canvas>`) are
+    /// excluded so dynamic page noise cannot defeat anti-loop circuit breakers.
+    #[must_use]
+    pub fn stability_root_hash(&self) -> u64 {
+        self.stability_root_hash_with_filter(&VolatilityFilter::default())
+    }
+
+    /// Computes a volatility-filtered deterministic FNV-1a 64-bit Merkle stability root hash
+    /// using an explicit [`VolatilityFilter`].
+    #[must_use]
+    pub fn stability_root_hash_with_filter(&self, filter: &VolatilityFilter) -> u64 {
+        // Identify all volatile root nodes and their descendants so excluded subtrees are skipped
+        // completely (including from their parents' child lists).
+        let mut excluded = HashSet::new();
+        let mut mark_stack = Vec::new();
+        for (&id, node) in &self.nodes {
+            if filter.is_volatile_node(node) {
+                mark_stack.push((id, 0usize));
+            }
+        }
+        while let Some((id, depth)) = mark_stack.pop() {
+            if depth > MAX_DOM_DEPTH || !excluded.insert(id) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&id) {
+                for &child_id in &node.children {
+                    mark_stack.push((child_id, depth + 1));
+                }
+            }
+        }
+
+        let mut cache = BTreeMap::new();
+        let mut visiting = HashSet::new();
+        for &id in self.nodes.keys() {
+            if !excluded.contains(&id) {
+                let _ = self.compute_stability_subtree_hash(
+                    id,
+                    filter,
+                    &excluded,
+                    &mut cache,
+                    &mut visiting,
+                );
+            }
+        }
+
+        let mut has_parent = HashSet::with_capacity(self.nodes.len());
+        for (&id, node) in &self.nodes {
+            if excluded.contains(&id) {
+                continue;
+            }
+            for &child_id in &node.children {
+                if !excluded.contains(&child_id) {
+                    has_parent.insert(child_id);
+                }
+            }
+        }
+
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_mix(&mut hash, self.url.as_bytes());
+        fnv_mix(&mut hash, b"|");
+        fnv_mix(&mut hash, self.title.as_bytes());
+
+        let mut mixed_any = false;
+        for (&id, &sh) in &cache {
+            if !has_parent.contains(&id) {
+                fnv_mix(&mut hash, &id.0.to_le_bytes());
+                fnv_mix(&mut hash, &sh.to_le_bytes());
+                mixed_any = true;
+            }
+        }
+        if !mixed_any {
+            for (&id, &sh) in &cache {
+                fnv_mix(&mut hash, &id.0.to_le_bytes());
+                fnv_mix(&mut hash, &sh.to_le_bytes());
+            }
+        }
+        hash
+    }
+
+    fn stability_node_hash(
+        node: &SemanticNode,
+        filter: &VolatilityFilter,
+        excluded: &HashSet<NodeId>,
+    ) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_mix(&mut hash, &node.id.0.to_le_bytes());
+        fnv_mix(&mut hash, node.role.as_str().as_bytes());
+        fnv_mix(&mut hash, node.text.as_bytes());
+        for (k, v) in &node.attributes {
+            if filter.is_volatile_attribute(k) {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("class") && filter.exclude_animation_classes {
+                let filtered = filter.filter_class_value(v);
+                if !filtered.is_empty() {
+                    fnv_mix(&mut hash, k.as_bytes());
+                    fnv_mix(&mut hash, b"=");
+                    fnv_mix(&mut hash, filtered.as_bytes());
+                }
+                continue;
+            }
+            fnv_mix(&mut hash, k.as_bytes());
+            fnv_mix(&mut hash, b"=");
+            fnv_mix(&mut hash, v.as_bytes());
+        }
+        let states = node.aria_states();
+        mix_opt_bool(&mut hash, states.checked);
+        mix_opt_bool(&mut hash, states.expanded);
+        fnv_mix(&mut hash, &[u8::from(states.disabled)]);
+        fnv_mix(&mut hash, &[u8::from(states.focused)]);
+        mix_opt_bool(&mut hash, states.selected);
+        fnv_mix(&mut hash, &[u8::from(states.required)]);
+        fnv_mix(&mut hash, &[u8::from(states.hidden)]);
+        match states.level {
+            Some(lvl) => fnv_mix(&mut hash, &[1, lvl]),
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        match &states.value {
+            Some(val) => {
+                fnv_mix(&mut hash, &[1]);
+                fnv_mix(&mut hash, val.as_bytes());
+            }
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        fnv_mix(&mut hash, states.live.as_str().as_bytes());
+        match node.bounds {
+            Some(b) => {
+                fnv_mix(&mut hash, &[1]);
+                fnv_mix(&mut hash, &quantize_px(b.x).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.y).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.width).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.height).to_le_bytes());
+            }
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        for &child in &node.children {
+            if !excluded.contains(&child) {
+                fnv_mix(&mut hash, &child.0.to_le_bytes());
+            }
+        }
+        hash
+    }
+
+    fn compute_stability_subtree_hash(
+        &self,
+        root_id: NodeId,
+        filter: &VolatilityFilter,
+        excluded: &HashSet<NodeId>,
+        cache: &mut BTreeMap<NodeId, u64>,
+        visiting: &mut HashSet<NodeId>,
+    ) -> Option<u64> {
+        enum Frame {
+            Enter { id: NodeId, depth: usize },
+            Exit { id: NodeId, descend: bool },
+        }
+
+        if excluded.contains(&root_id) {
+            return None;
+        }
+        if let Some(&cached) = cache.get(&root_id) {
+            return Some(cached);
+        }
+        if !self.nodes.contains_key(&root_id) {
+            return None;
+        }
+
+        let mut stack = vec![Frame::Enter {
+            id: root_id,
+            depth: 0,
+        }];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter { id, depth } => {
+                    if excluded.contains(&id) || cache.contains_key(&id) {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(&id) else {
+                        continue;
+                    };
+                    if !visiting.insert(id) {
+                        continue;
+                    }
+                    let descend = depth < MAX_DOM_DEPTH;
+                    stack.push(Frame::Exit { id, descend });
+                    if descend {
+                        for &child_id in node.children.iter().rev() {
+                            if !excluded.contains(&child_id) {
+                                stack.push(Frame::Enter {
+                                    id: child_id,
+                                    depth: depth + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+                Frame::Exit { id, descend } => {
+                    let Some(node) = self.nodes.get(&id) else {
+                        visiting.remove(&id);
+                        continue;
+                    };
+                    let mut hash = Self::stability_node_hash(node, filter, excluded);
+                    if descend {
+                        for &child_id in &node.children {
+                            if excluded.contains(&child_id) {
+                                continue;
+                            }
+                            if let Some(&child_hash) = cache.get(&child_id) {
+                                fnv_mix(&mut hash, &child_hash.to_le_bytes());
+                            } else if let Some(child_node) = self.nodes.get(&child_id) {
+                                fnv_mix(
+                                    &mut hash,
+                                    &Self::stability_node_hash(child_node, filter, excluded)
+                                        .to_le_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    visiting.remove(&id);
+                    cache.insert(id, hash);
+                }
+            }
+        }
+
+        cache.get(&root_id).copied()
+    }
+
+    fn is_single_rooted_tree(&self) -> bool {
+        let Some(root) = self.root_id else {
+            return false;
+        };
+        self.nodes.contains_key(&root)
+            && self.node_hashes.len() == self.nodes.len()
+            && self.parent_links.len() + 1 == self.nodes.len()
+            && !self.parent_links.contains_key(&root)
+    }
+
+    /// Computes an incremental [`SemanticDiff`] from `self` (previous) to `next` (current),
+    /// walking top-down from `root_id` and pruning unchanged subtrees in O(1) using cached
+    /// Merkle subtree hashes.
+    #[must_use]
+    pub fn diff(&self, next: &Self) -> SemanticDiff {
+        self.diff_with_stats(next).0
+    }
+
+    /// Computes an incremental [`SemanticDiff`] alongside [`DiffStats`] reporting how many nodes
+    /// were visited and how many unchanged subtrees were pruned in O(1).
+    #[must_use]
+    pub fn diff_with_stats(&self, next: &Self) -> (SemanticDiff, DiffStats) {
+        let prev_subtrees = self.resolved_subtree_hashes();
+        let next_subtrees = next.resolved_subtree_hashes();
+        let prev_root_hash = self.merkle_root_hash_from_subtrees(prev_subtrees.as_ref());
+        let next_root_hash = next.merkle_root_hash_from_subtrees(next_subtrees.as_ref());
+
+        if prev_root_hash == next_root_hash && self.nodes.len() == next.nodes.len() {
+            let pruned = usize::from(!self.nodes.is_empty());
+            return (
+                SemanticDiff {
+                    previous_root_hash: prev_root_hash,
+                    current_root_hash: next_root_hash,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    modified: Vec::new(),
+                },
+                DiffStats {
+                    visited_nodes: 0,
+                    pruned_subtrees: pruned,
+                },
+            );
+        }
+
+        // Fast top-down tree diff when both graphs are valid single-rooted trees with the same root.
+        if self.is_single_rooted_tree()
+            && next.is_single_rooted_tree()
+            && self.root_id == next.root_id
+            && let Some(root) = self.root_id
+        {
+            let mut stats = DiffStats::default();
+            let mut added_ids = BTreeSet::new();
+            let mut removed_ids = BTreeSet::new();
+            let mut modified_ids = BTreeSet::new();
+            let mut visited = HashSet::new();
+            let mut stack = vec![(root, 0usize)];
+
+            while let Some((id, depth)) = stack.pop() {
+                if depth > MAX_DOM_DEPTH || !visited.insert(id) {
+                    continue;
+                }
+                let Some(prev_node) = self.nodes.get(&id) else {
+                    continue;
+                };
+                let Some(next_node) = next.nodes.get(&id) else {
+                    continue;
+                };
+                let prev_sh = prev_subtrees.get(&id).copied();
+                let next_sh = next_subtrees.get(&id).copied();
+                if prev_sh.is_some() && prev_sh == next_sh {
+                    stats.pruned_subtrees += 1;
+                    continue;
+                }
+
+                stats.visited_nodes += 1;
+                if self.cached_node_hash(id, prev_node) != next.cached_node_hash(id, next_node) {
+                    modified_ids.insert(id);
+                }
+
+                let prev_children: HashSet<NodeId> = prev_node.children.iter().copied().collect();
+                let next_children: HashSet<NodeId> = next_node.children.iter().copied().collect();
+
+                for &cid in &next_node.children {
+                    if prev_children.contains(&cid) {
+                        stack.push((cid, depth + 1));
+                    } else if self.nodes.contains_key(&cid) {
+                        // Moved existing node: inspect its subtree for modifications too.
+                        stack.push((cid, depth + 1));
+                    } else {
+                        self.collect_subtree_ids_not_in(next, cid, &mut added_ids, depth + 1);
+                    }
+                }
+
+                for &cid in &prev_node.children {
+                    if !next_children.contains(&cid) && !next.nodes.contains_key(&cid) {
+                        next.collect_subtree_ids_not_in(self, cid, &mut removed_ids, depth + 1);
+                    }
+                }
+            }
+
+            let added = added_ids
+                .into_iter()
+                .filter_map(|id| next.nodes.get(&id).cloned())
+                .collect();
+            let removed = removed_ids.into_iter().collect();
+            let modified = modified_ids
+                .into_iter()
+                .filter_map(|id| next.nodes.get(&id).cloned())
+                .collect();
+
+            return (
+                SemanticDiff {
+                    previous_root_hash: prev_root_hash,
+                    current_root_hash: next_root_hash,
+                    added,
+                    removed,
+                    modified,
+                },
+                stats,
+            );
+        }
+
+        // General fallback for forests, unrooted graphs, or graphs with direct `nodes` edits.
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut modified = Vec::new();
+        let mut stats = DiffStats::default();
+
+        let mut prev_iter = self.nodes.iter().zip(prev_subtrees.values()).peekable();
+        let mut next_iter = next.nodes.iter().zip(next_subtrees.values()).peekable();
+
+        while let (Some(&((prev_id, prev_node), prev_sh)), Some(&((next_id, next_node), next_sh))) =
+            (prev_iter.peek(), next_iter.peek())
+        {
+            match prev_id.cmp(next_id) {
+                Ordering::Less => {
+                    stats.visited_nodes += 1;
+                    removed.push(*prev_id);
+                    prev_iter.next();
+                }
+                Ordering::Greater => {
+                    stats.visited_nodes += 1;
+                    added.push(next_node.clone());
+                    next_iter.next();
+                }
+                Ordering::Equal => {
+                    if prev_sh == next_sh {
+                        stats.pruned_subtrees += 1;
+                    } else {
+                        stats.visited_nodes += 1;
+                        if self.cached_node_hash(*prev_id, prev_node)
+                            != next.cached_node_hash(*next_id, next_node)
+                        {
+                            modified.push(next_node.clone());
+                        }
+                    }
+                    prev_iter.next();
+                    next_iter.next();
+                }
+            }
+        }
+
+        for ((prev_id, _), _) in prev_iter {
+            stats.visited_nodes += 1;
+            removed.push(*prev_id);
+        }
+        for ((_, next_node), _) in next_iter {
+            stats.visited_nodes += 1;
+            added.push(next_node.clone());
+        }
+
+        (
+            SemanticDiff {
+                previous_root_hash: prev_root_hash,
+                current_root_hash: next_root_hash,
+                added,
+                removed,
+                modified,
+            },
+            stats,
+        )
+    }
+
+    fn collect_subtree_ids_not_in(
+        &self,
+        source: &Self,
+        root_id: NodeId,
+        out: &mut BTreeSet<NodeId>,
+        start_depth: usize,
+    ) {
+        let mut stack = vec![(root_id, start_depth)];
+        while let Some((id, depth)) = stack.pop() {
+            if depth > MAX_DOM_DEPTH || self.nodes.contains_key(&id) || !out.insert(id) {
+                continue;
+            }
+            if let Some(node) = source.nodes.get(&id) {
+                for &child_id in &node.children {
+                    stack.push((child_id, depth + 1));
+                }
+            }
+        }
+    }
+}

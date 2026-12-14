@@ -1,0 +1,799 @@
+use super::*;
+use crate::dom::{DomDocument, MAX_DOM_DEPTH};
+use crate::layout::compute_layout;
+
+fn sample_node(id: u64, role: AriaRole, text: &str) -> SemanticNode {
+    SemanticNode {
+        id: NodeId(id),
+        role,
+        text: text.to_owned(),
+        attributes: BTreeMap::new(),
+        children: Vec::new(),
+        bounds: Some(BoundingBox {
+            x: 0.0,
+            y: 0.0,
+            width: 120.0,
+            height: 32.0,
+        }),
+    }
+}
+
+#[test]
+fn merkle_diff_detects_added_modified_and_removed_nodes() {
+    let mut prev = SemanticGraph::new("https://example.org", "Example");
+    prev.upsert_node(sample_node(1, AriaRole::Heading, "Hello"));
+    prev.upsert_node(sample_node(2, AriaRole::Button, "Submit"));
+
+    let mut next = prev.clone();
+    next.upsert_node(sample_node(2, AriaRole::Button, "Submitted"));
+    next.upsert_node(sample_node(3, AriaRole::Paragraph, "Done"));
+    assert!(next.remove_node(NodeId(1)).is_some());
+
+    let diff = prev.diff(&next);
+    assert_ne!(diff.previous_root_hash, diff.current_root_hash);
+    assert_eq!(diff.previous_root_hash, prev.merkle_root_hash());
+    assert_eq!(diff.current_root_hash, next.merkle_root_hash());
+    assert_eq!(diff.removed, vec![NodeId(1)]);
+    assert_eq!(diff.modified.len(), 1);
+    assert_eq!(diff.modified[0].text, "Submitted");
+    assert_eq!(diff.added.len(), 1);
+    assert_eq!(diff.added[0].id, NodeId(3));
+}
+
+#[test]
+fn aria_role_as_hash_bytes_matches_debug_for_all_variants() {
+    let all_roles = [
+        AriaRole::Document,
+        AriaRole::Heading,
+        AriaRole::Paragraph,
+        AriaRole::Link,
+        AriaRole::Button,
+        AriaRole::TextBox,
+        AriaRole::CodeBlock,
+        AriaRole::Image,
+        AriaRole::Navigation,
+        AriaRole::Region,
+        AriaRole::Generic,
+        AriaRole::List,
+        AriaRole::ListItem,
+        AriaRole::CheckBox,
+        AriaRole::Radio,
+        AriaRole::ComboBox,
+        AriaRole::Table,
+        AriaRole::Row,
+        AriaRole::Cell,
+        AriaRole::Form,
+        AriaRole::Main,
+        AriaRole::Banner,
+        AriaRole::ContentInfo,
+        AriaRole::Search,
+        AriaRole::Article,
+        AriaRole::Dialog,
+        AriaRole::Alert,
+        AriaRole::Status,
+        AriaRole::Tab,
+        AriaRole::TabList,
+        AriaRole::TabPanel,
+    ];
+
+    for (idx, role) in all_roles.into_iter().enumerate() {
+        let debug_name = format!("{role:?}");
+        assert_eq!(role.as_str(), debug_name);
+        assert_eq!(role.as_hash_bytes(), debug_name.as_bytes());
+
+        let node = SemanticNode::new(NodeId(idx as u64 + 1), role.clone(), "Role parity");
+        assert_ne!(SemanticGraph::node_hash(&node), 0);
+    }
+}
+
+#[test]
+fn diff_preserves_ordering_cache_invalidation_and_uncached_fallback() {
+    let mut prev = SemanticGraph::new("https://example.org/app", "App");
+    prev.upsert_node(SemanticNode {
+        id: NodeId(1),
+        role: AriaRole::Document,
+        text: "App".to_owned(),
+        attributes: BTreeMap::new(),
+        children: vec![NodeId(2), NodeId(3), NodeId(4)],
+        bounds: None,
+    });
+    prev.upsert_node(sample_node(2, AriaRole::Heading, "Title"));
+    prev.upsert_node(sample_node(3, AriaRole::Button, "Old Action"));
+    prev.upsert_node(sample_node(4, AriaRole::Paragraph, "Keep"));
+
+    let mut next = prev.clone();
+    assert!(next.remove_node(NodeId(2)).is_some());
+    assert_eq!(next.node_hashes.len(), next.nodes.len());
+    assert!(!next.node_hashes.contains_key(&NodeId(2)));
+    next.upsert_node(sample_node(3, AriaRole::Button, "New Action"));
+    next.upsert_node(sample_node(5, AriaRole::Link, "Details"));
+    next.upsert_node(sample_node(6, AriaRole::Tab, "Settings"));
+
+    let cached_diff = prev.diff(&next);
+    assert_eq!(cached_diff.previous_root_hash, prev.merkle_root_hash());
+    assert_eq!(cached_diff.current_root_hash, next.merkle_root_hash());
+    assert_eq!(cached_diff.removed, vec![NodeId(2)]);
+    assert_eq!(
+        cached_diff
+            .modified
+            .iter()
+            .map(|n| n.id)
+            .collect::<Vec<_>>(),
+        vec![NodeId(3)]
+    );
+    assert_eq!(
+        cached_diff.added.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![NodeId(5), NodeId(6)]
+    );
+
+    // Simulate a deserialized graph whose `#[serde(skip)]` caches are empty.
+    let uncached_prev = SemanticGraph {
+        url: prev.url.clone(),
+        title: prev.title.clone(),
+        root_id: prev.root_id,
+        focused_id: prev.focused_id,
+        nodes: prev.nodes.clone(),
+        node_hashes: BTreeMap::new(),
+        subtree_hash_cache: BTreeMap::new(),
+        parent_links: BTreeMap::new(),
+        dirty_nodes: BTreeSet::new(),
+    };
+    let mut uncached_next = SemanticGraph {
+        url: next.url.clone(),
+        title: next.title.clone(),
+        root_id: next.root_id,
+        focused_id: next.focused_id,
+        nodes: next.nodes.clone(),
+        node_hashes: BTreeMap::new(),
+        subtree_hash_cache: BTreeMap::new(),
+        parent_links: BTreeMap::new(),
+        dirty_nodes: BTreeSet::new(),
+    };
+    assert_eq!(prev, uncached_prev);
+    assert_eq!(next, uncached_next);
+    assert_eq!(prev.merkle_root_hash(), uncached_prev.merkle_root_hash());
+    assert_eq!(next.merkle_root_hash(), uncached_next.merkle_root_hash());
+    assert_eq!(uncached_prev.diff(&uncached_next), cached_diff);
+
+    // Rebuild cache and confirm parity.
+    uncached_next.rebuild_hash_cache();
+    assert_eq!(uncached_next.node_hashes.len(), uncached_next.nodes.len());
+    assert_eq!(prev.diff(&uncached_next), cached_diff);
+
+    // Direct removal from `nodes` (bypassing `remove_node`) falls back safely.
+    let mut direct_removed = prev.clone();
+    direct_removed.nodes.remove(&NodeId(4));
+    let direct_diff = prev.diff(&direct_removed);
+    assert_eq!(direct_diff.removed, vec![NodeId(4)]);
+    assert_eq!(
+        direct_diff.current_root_hash,
+        direct_removed.merkle_root_hash()
+    );
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn serde_round_trip_preserves_equality_hashes_and_diffs() {
+    let mut prev = SemanticGraph::new("https://example.org/serde", "Serde");
+    prev.upsert_node(SemanticNode {
+        id: NodeId(1),
+        role: AriaRole::Document,
+        text: "Serde".to_owned(),
+        attributes: BTreeMap::new(),
+        children: vec![NodeId(2), NodeId(3)],
+        bounds: None,
+    });
+    prev.upsert_node(sample_node(2, AriaRole::Heading, "Section"));
+    prev.upsert_node(sample_node(3, AriaRole::Button, "Run"));
+
+    let mut next = prev.clone();
+    next.upsert_node(sample_node(3, AriaRole::Button, "Running"));
+    next.upsert_node(sample_node(4, AriaRole::Paragraph, "Status"));
+
+    let prev_json = serde_json::to_string(&prev).expect("serialize prev graph");
+    let next_json = serde_json::to_string(&next).expect("serialize next graph");
+    let prev_de: SemanticGraph = serde_json::from_str(&prev_json).expect("deserialize prev graph");
+    let next_de: SemanticGraph = serde_json::from_str(&next_json).expect("deserialize next graph");
+
+    assert!(prev_de.node_hashes.is_empty());
+    assert!(next_de.node_hashes.is_empty());
+    assert_eq!(prev, prev_de);
+    assert_eq!(next, next_de);
+    assert_eq!(prev.merkle_root_hash(), prev_de.merkle_root_hash());
+    assert_eq!(next.merkle_root_hash(), next_de.merkle_root_hash());
+    assert_eq!(prev.subtree_hashes(), prev_de.subtree_hashes());
+    assert_eq!(prev.diff(&next), prev_de.diff(&next_de));
+}
+
+#[test]
+fn merkle_diff_achieves_high_token_reduction_on_large_page() {
+    let mut prev = SemanticGraph::new("https://docs.example.org", "Docs");
+    let mut children = Vec::new();
+    for i in 2..=60 {
+        children.push(NodeId(i));
+        prev.upsert_node(sample_node(
+            i,
+            AriaRole::Paragraph,
+            &format!("Documentation paragraph number {i} with detailed technical content."),
+        ));
+    }
+    prev.upsert_node(SemanticNode {
+        id: NodeId(1),
+        role: AriaRole::Document,
+        text: "Docs".to_owned(),
+        attributes: BTreeMap::new(),
+        children,
+        bounds: None,
+    });
+
+    let mut next = prev.clone();
+    next.upsert_node(sample_node(
+        42,
+        AriaRole::Paragraph,
+        "Updated paragraph 42 after user click.",
+    ));
+
+    let diff = prev.diff(&next);
+    assert_eq!(diff.modified.len(), 1);
+    assert_eq!(diff.modified[0].id, NodeId(42));
+    let reduction = diff.estimated_token_reduction_pct(&next);
+    assert!(
+        reduction >= 85.0,
+        "expected >= 85% token reduction, got {reduction:.1}%"
+    );
+}
+
+#[test]
+fn extracts_aria_roles_links_attributes_and_respects_token_budget() {
+    let html = r#"<html><head><title>Portal</title></head><body>
+        <nav><a href="/home" rel="home">Home</a><a href="/docs">Docs</a></nav>
+        <main>
+            <h1>Welcome</h1>
+            <input type="email" placeholder="you@example.com" aria-label="Email Address" />
+            <button disabled="disabled">Save</button>
+            <div style="display:none"><button>Hidden Button</button></div>
+        </main>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let bounds = compute_layout(&doc, 1280, 720);
+    let graph = extract_semantic_graph_from_dom("https://portal.test", &doc, &bounds);
+
+    assert_eq!(graph.title, "Portal");
+    let links = graph.navigation_links();
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].href, "/home");
+
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|n| n.role == AriaRole::TextBox && n.text == "Email Address")
+    );
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|n| n.role == AriaRole::Button && n.attributes.contains_key("disabled"))
+    );
+    assert!(
+        !graph
+            .nodes
+            .values()
+            .any(|n| n.text.contains("Hidden Button"))
+    );
+
+    let interactive_only = graph.filtered_view(&TokenBudgetFilter {
+        max_tokens: Some(80),
+        interactive_only: true,
+        allowed_roles: None,
+        include_attributes: true,
+    });
+    assert!(interactive_only.nodes.len() < graph.nodes.len());
+}
+
+#[test]
+fn deeply_nested_html_and_semantic_graph_do_not_overflow_stack() {
+    let depth = 5000;
+    let mut html = String::with_capacity(depth * 17 + 64);
+    html.push_str("<html><body>");
+    for _ in 0..depth {
+        html.push_str("<section>");
+    }
+    html.push_str("<button>Deep</button>");
+    for _ in 0..depth {
+        html.push_str("</section>");
+    }
+    html.push_str("</body></html>");
+
+    let doc = DomDocument::parse_html(&html);
+    let bounds = compute_layout(&doc, 1280, 720);
+    let graph = extract_semantic_graph_from_dom("https://deep.test", &doc, &bounds);
+    assert!(!graph.nodes.is_empty());
+    assert!(graph.nodes.len() <= MAX_DOM_DEPTH + 1);
+    let _ = graph.merkle_root_hash();
+
+    // Also test a 5000-node deep semantic graph directly for compute_subtree_hash.
+    let mut deep_graph = SemanticGraph::new("https://deep-graph.test", "Deep");
+    for i in 1..=depth as u64 {
+        let children = if i < depth as u64 {
+            vec![NodeId(i + 1)]
+        } else {
+            Vec::new()
+        };
+        deep_graph.upsert_node(SemanticNode {
+            id: NodeId(i),
+            role: AriaRole::Region,
+            text: String::new(),
+            attributes: BTreeMap::new(),
+            children,
+            bounds: None,
+        });
+    }
+    let hashes = deep_graph.subtree_hashes();
+    assert_eq!(hashes.len(), depth);
+    assert_ne!(deep_graph.merkle_root_hash(), 0);
+}
+
+#[test]
+fn quantized_bounds_and_aria_states_update_merkle_hash_and_ignore_subpixel_jitter() {
+    let mut base = SemanticGraph::new("https://example.org/form", "Form");
+    let node = SemanticNode::new(NodeId(1), AriaRole::CheckBox, "Accept Terms")
+        .with_bounds(BoundingBox {
+            x: 10.1,
+            y: 20.2,
+            width: 100.3,
+            height: 24.4,
+        })
+        .with_aria_states(&AriaStates {
+            checked: Some(false),
+            required: true,
+            ..AriaStates::default()
+        });
+    base.upsert_node(node.clone());
+
+    // Sub-pixel jitter that rounds to the same whole logical pixels must NOT change hash.
+    let mut jittered = base.clone();
+    let mut jittered_node = node.clone();
+    jittered_node.bounds = Some(BoundingBox {
+        x: 10.4,
+        y: 19.8,
+        width: 99.6,
+        height: 24.1,
+    });
+    jittered.upsert_node(jittered_node);
+    assert_eq!(base.merkle_root_hash(), jittered.merkle_root_hash());
+    assert!(base.diff(&jittered).is_empty());
+
+    // A real >= 1px layout shift MUST change merkle_root_hash and populate SemanticDiff::modified.
+    let mut shifted = base.clone();
+    let mut shifted_node = node.clone();
+    shifted_node.bounds = Some(BoundingBox {
+        x: 12.0,
+        y: 20.0,
+        width: 100.0,
+        height: 24.0,
+    });
+    shifted.upsert_node(shifted_node);
+    assert_ne!(base.merkle_root_hash(), shifted.merkle_root_hash());
+    let shift_diff = base.diff(&shifted);
+    assert_eq!(shift_diff.modified.len(), 1);
+    assert_eq!(shift_diff.modified[0].id, NodeId(1));
+
+    // Mutating an ARIA state (checked: false -> true) MUST change merkle_root_hash and diff.
+    let mut toggled = base.clone();
+    let mut toggled_node = node;
+    toggled_node.set_aria_states(&AriaStates {
+        checked: Some(true),
+        required: true,
+        ..AriaStates::default()
+    });
+    toggled.upsert_node(toggled_node);
+    assert_ne!(base.merkle_root_hash(), toggled.merkle_root_hash());
+    let state_diff = base.diff(&toggled);
+    assert_eq!(state_diff.modified.len(), 1);
+    assert_eq!(state_diff.modified[0].aria_states().checked, Some(true));
+}
+
+#[test]
+fn expanded_aria_roles_and_live_regions_extract_from_html() {
+    let html = r#"<html><head><title>ARIA IR</title></head><body>
+        <header>Top Banner</header>
+        <search><input type="search" aria-label="Search Docs" /></search>
+        <main>
+            <h2>Section Heading</h2>
+            <div role="tablist">
+                <button role="tab" aria-selected="true">Overview</button>
+                <button role="tab" aria-selected="false">Settings</button>
+            </div>
+            <div role="tabpanel">Panel Content</div>
+            <table><tr><th>Name</th><td>Value</td></tr></table>
+            <div role="alert">Invalid email address</div>
+            <div role="status">Saved draft</div>
+            <input type="checkbox" checked="checked" aria-label="Subscribe" />
+        </main>
+        <footer>Site Footer</footer>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let bounds = compute_layout(&doc, 1280, 720);
+    let graph = extract_semantic_graph_from_dom("https://aria.example.org", &doc, &bounds);
+
+    assert!(graph.root_id.is_some());
+    assert!(graph.nodes.values().any(|n| n.role == AriaRole::Banner));
+    assert!(graph.nodes.values().any(|n| n.role == AriaRole::Search));
+    assert!(graph.nodes.values().any(|n| n.role == AriaRole::TabList));
+    assert!(graph.nodes.values().any(|n| n.role == AriaRole::TabPanel));
+    assert!(graph.nodes.values().any(|n| n.role == AriaRole::Row));
+    assert!(graph.nodes.values().any(|n| n.role == AriaRole::Cell));
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|n| n.role == AriaRole::ContentInfo)
+    );
+
+    let heading = graph
+        .nodes
+        .values()
+        .find(|n| n.role == AriaRole::Heading)
+        .expect("heading should exist");
+    assert_eq!(heading.aria_states().level, Some(2));
+
+    let alert = graph
+        .nodes
+        .values()
+        .find(|n| n.role == AriaRole::Alert)
+        .expect("alert node should exist");
+    assert_eq!(alert.text, "Invalid email address");
+    assert_eq!(alert.aria_states().live, AriaLive::Assertive);
+
+    let status = graph
+        .nodes
+        .values()
+        .find(|n| n.role == AriaRole::Status)
+        .expect("status node should exist");
+    assert_eq!(status.text, "Saved draft");
+    assert_eq!(status.aria_states().live, AriaLive::Polite);
+
+    let checkbox = graph
+        .nodes
+        .values()
+        .find(|n| n.role == AriaRole::CheckBox)
+        .expect("checkbox node should exist");
+    assert_eq!(checkbox.aria_states().checked, Some(true));
+    assert!(checkbox.role.is_interactive());
+}
+
+#[test]
+fn project_compact_prunes_low_priority_nodes_and_preserves_interactive_within_budget() {
+    let mut graph = SemanticGraph::new("https://example.org/compact", "Compact");
+    let mut children = Vec::new();
+    graph.upsert_node(SemanticNode::new(NodeId(2), AriaRole::Button, "Submit"));
+    children.push(NodeId(2));
+    graph.upsert_node(SemanticNode::new(
+        NodeId(3),
+        AriaRole::Alert,
+        "Error: required",
+    ));
+    children.push(NodeId(3));
+
+    for id in 4..=40 {
+        children.push(NodeId(id));
+        graph.upsert_node(SemanticNode::new(
+            NodeId(id),
+            AriaRole::Paragraph,
+            format!("Low priority boilerplate paragraph number {id} with extra filler text."),
+        ));
+    }
+
+    let mut hidden_btn = SemanticNode::new(NodeId(41), AriaRole::Button, "Hidden");
+    hidden_btn.set_aria_states(&AriaStates {
+        hidden: true,
+        ..AriaStates::default()
+    });
+    children.push(NodeId(41));
+    graph.upsert_node(hidden_btn);
+
+    let mut root = SemanticNode::new(NodeId(1), AriaRole::Document, "Compact");
+    root.children = children;
+    graph.root_id = Some(NodeId(1));
+    graph.upsert_node(root);
+
+    let budget = 80;
+    let compact = graph.project_compact(budget);
+    assert!(
+        compact.estimated_tokens() <= budget,
+        "projected tokens {} exceeded budget {budget}",
+        compact.estimated_tokens()
+    );
+    assert!(compact.nodes.len() < graph.nodes.len());
+    assert!(compact.nodes.contains_key(&NodeId(1)));
+    assert!(compact.nodes.contains_key(&NodeId(2)));
+    assert!(compact.nodes.contains_key(&NodeId(3)));
+    assert!(!compact.nodes.contains_key(&NodeId(41)));
+}
+
+#[test]
+fn dirty_flag_recomputes_only_ancestor_chain_and_diff_prunes_unchanged_siblings() {
+    // Build a 3-level tree:
+    // root (1) -> [branch_a (2), branch_b (3), branch_c (4)]
+    // Each branch has 10 leaves (branch_a: 10..20, branch_b: 20..30, branch_c: 30..40).
+    let mut prev = SemanticGraph::new("https://example.org/tree", "Tree");
+    let mut branch_a_children = Vec::new();
+    let mut branch_b_children = Vec::new();
+    let mut branch_c_children = Vec::new();
+
+    for i in 10..20 {
+        branch_a_children.push(NodeId(i));
+        prev.upsert_node(sample_node(i, AriaRole::Paragraph, &format!("A-{i}")));
+    }
+    for i in 20..30 {
+        branch_b_children.push(NodeId(i));
+        prev.upsert_node(sample_node(i, AriaRole::Paragraph, &format!("B-{i}")));
+    }
+    for i in 30..40 {
+        branch_c_children.push(NodeId(i));
+        prev.upsert_node(sample_node(i, AriaRole::Paragraph, &format!("C-{i}")));
+    }
+
+    let mut branch_a = sample_node(2, AriaRole::Region, "Branch A");
+    branch_a.children = branch_a_children;
+    let mut branch_b = sample_node(3, AriaRole::Region, "Branch B");
+    branch_b.children = branch_b_children;
+    let mut branch_c = sample_node(4, AriaRole::Region, "Branch C");
+    branch_c.children = branch_c_children;
+
+    let mut root = sample_node(1, AriaRole::Document, "Tree");
+    root.children = vec![NodeId(2), NodeId(3), NodeId(4)];
+
+    prev.upsert_node(branch_a);
+    prev.upsert_node(branch_b);
+    prev.upsert_node(branch_c);
+    prev.upsert_node(root);
+    prev.root_id = Some(NodeId(1));
+    prev.rebuild_hash_cache();
+    assert_eq!(prev.dirty_len(), 0);
+
+    // Mutate a single leaf under Branch B (NodeId(25)).
+    let mut next = prev.clone();
+    next.upsert_node(sample_node(25, AriaRole::Paragraph, "B-25 Updated"));
+
+    // Only leaf (25) -> parent (3) -> root (1) should be marked dirty.
+    assert!(next.is_dirty(NodeId(25)));
+    assert!(next.is_dirty(NodeId(3)));
+    assert!(next.is_dirty(NodeId(1)));
+    assert!(!next.is_dirty(NodeId(2)));
+    assert!(!next.is_dirty(NodeId(4)));
+    assert_eq!(next.dirty_len(), 3);
+
+    let recomputed = next.recompute_dirty_hashes();
+    assert_eq!(
+        recomputed, 3,
+        "only the 3-node ancestor chain should re-hash"
+    );
+    assert_eq!(next.dirty_len(), 0);
+
+    // Top-down diff must prune Branch A (2), Branch C (4), and the 9 unchanged leaves of Branch B.
+    let (diff, stats) = prev.diff_with_stats(&next);
+    assert_eq!(diff.modified.len(), 1);
+    assert_eq!(diff.modified[0].id, NodeId(25));
+    assert!(diff.added.is_empty());
+    assert!(diff.removed.is_empty());
+    assert_eq!(
+        stats.visited_nodes, 3,
+        "only root, branch_b, and leaf 25 should be visited"
+    );
+    assert_eq!(
+        stats.pruned_subtrees, 11,
+        "branch_a + branch_c + 9 unchanged leaves in branch_b should be pruned in O(1)"
+    );
+}
+
+#[test]
+fn volatility_filter_ignores_volatile_attributes_and_subtrees_in_stability_hash() {
+    let mut base = SemanticGraph::new("https://example.org/clock", "Live Clock");
+    let mut root = sample_node(1, AriaRole::Document, "Live Clock");
+    root.children = vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)];
+
+    let mut btn = sample_node(2, AriaRole::Button, "Checkout");
+    btn.attributes
+        .insert("style".to_owned(), "opacity: 1".to_owned());
+    btn.attributes
+        .insert("nonce".to_owned(), "abc123".to_owned());
+    btn.attributes
+        .insert("data-timestamp".to_owned(), "1700000001".to_owned());
+    btn.attributes
+        .insert("data-request-id".to_owned(), "req-1".to_owned());
+    btn.attributes
+        .insert("class".to_owned(), "btn primary animate-pulse".to_owned());
+
+    let mut timer = sample_node(3, AriaRole::Generic, "12:00:01");
+    timer
+        .attributes
+        .insert("role".to_owned(), "timer".to_owned());
+
+    let mut polite = sample_node(4, AriaRole::Generic, "3 viewers online");
+    polite
+        .attributes
+        .insert("aria-live".to_owned(), "polite".to_owned());
+
+    let mut canvas = sample_node(5, AriaRole::Generic, "frame-1");
+    canvas
+        .attributes
+        .insert("data-tag".to_owned(), "canvas".to_owned());
+
+    base.upsert_node(btn);
+    base.upsert_node(timer);
+    base.upsert_node(polite);
+    base.upsert_node(canvas);
+    base.upsert_node(root);
+    base.root_id = Some(NodeId(1));
+    base.rebuild_hash_cache();
+
+    // Mutate every volatile attribute and volatile subtree.
+    let mut ticked = base.clone();
+    let mut btn2 = ticked.nodes[&NodeId(2)].clone();
+    btn2.attributes
+        .insert("style".to_owned(), "opacity: 0.5".to_owned());
+    btn2.attributes
+        .insert("nonce".to_owned(), "xyz999".to_owned());
+    btn2.attributes
+        .insert("data-timestamp".to_owned(), "1700000099".to_owned());
+    btn2.attributes
+        .insert("data-request-id".to_owned(), "req-99".to_owned());
+    btn2.attributes
+        .insert("class".to_owned(), "btn primary animate-bounce".to_owned());
+    ticked.upsert_node(btn2);
+
+    let mut timer2 = ticked.nodes[&NodeId(3)].clone();
+    timer2.text = "12:00:02".to_owned();
+    ticked.upsert_node(timer2);
+
+    let mut polite2 = ticked.nodes[&NodeId(4)].clone();
+    polite2.text = "7 viewers online".to_owned();
+    ticked.upsert_node(polite2);
+
+    let mut canvas2 = ticked.nodes[&NodeId(5)].clone();
+    canvas2.text = "frame-42".to_owned();
+    ticked.upsert_node(canvas2);
+
+    // Raw Merkle hash MUST detect the changes, while stability_root_hash MUST stay identical.
+    assert_ne!(base.merkle_root_hash(), ticked.merkle_root_hash());
+    assert_eq!(base.stability_root_hash(), ticked.stability_root_hash());
+
+    // Real semantic change MUST change stability_root_hash.
+    let mut semantic_change = ticked.clone();
+    let mut btn3 = semantic_change.nodes[&NodeId(2)].clone();
+    btn3.text = "Order Placed".to_owned();
+    semantic_change.upsert_node(btn3);
+    assert_ne!(
+        base.stability_root_hash(),
+        semantic_change.stability_root_hash()
+    );
+
+    // Custom VolatilityFilter with empty exclusions behaves like full hashing.
+    let strict_filter = VolatilityFilter {
+        excluded_attributes: BTreeSet::new(),
+        excluded_roles: BTreeSet::new(),
+        excluded_tags: BTreeSet::new(),
+        exclude_polite_live_regions: false,
+        exclude_animation_classes: false,
+    };
+    assert_ne!(
+        base.stability_root_hash_with_filter(&strict_filter),
+        ticked.stability_root_hash_with_filter(&strict_filter)
+    );
+}
+
+#[test]
+fn node_id_registry_preserves_stable_ids_across_attribute_updates_insertions_and_replacements() {
+    let html_v1 = r#"<html><head><title>Tasks</title></head><body>
+        <main>
+            <ul>
+                <li id="task-a">Alpha</li>
+                <li data-testid="task-b">Beta</li>
+                <li>Gamma</li>
+            </ul>
+            <button id="save-btn">Save</button>
+        </main>
+    </body></html>"#;
+
+    let doc1 = DomDocument::parse_html(html_v1);
+    let bounds1 = compute_layout(&doc1, 1280, 720);
+    let g1 = extract_semantic_graph_from_dom("https://tasks.example", &doc1, &bounds1);
+    let mut registry = NodeIdRegistry::from_graph(&g1);
+
+    let id_a_v1 = g1
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("task-a"))
+        .expect("task-a should exist")
+        .id;
+    let id_b_v1 = g1
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("data-testid").map(String::as_str) == Some("task-b"))
+        .expect("task-b should exist")
+        .id;
+    let id_gamma_v1 = g1
+        .nodes
+        .values()
+        .find(|n| n.text == "Gamma")
+        .expect("Gamma should exist")
+        .id;
+    let id_btn_v1 = g1
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("save-btn"))
+        .expect("save-btn should exist")
+        .id;
+
+    // Prepend a new list item, replace task-a's text, update task-b's attribute, and disable save-btn.
+    let html_v2 = r#"<html><head><title>Tasks</title></head><body>
+        <main>
+            <ul>
+                <li>Prepended</li>
+                <li id="task-a">Alpha Edited</li>
+                <li data-testid="task-b" aria-selected="true">Beta</li>
+                <li>Gamma</li>
+            </ul>
+            <button id="save-btn" disabled="disabled">Save</button>
+        </main>
+    </body></html>"#;
+
+    let doc2 = DomDocument::parse_html(html_v2);
+    let bounds2 = compute_layout(&doc2, 1280, 720);
+    let extracted2 = extract_semantic_graph_from_dom("https://tasks.example", &doc2, &bounds2);
+    let g2 = registry.reconcile_graph(&extracted2);
+
+    let id_a_v2 = g2
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("task-a"))
+        .unwrap()
+        .id;
+    let id_b_v2 = g2
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("data-testid").map(String::as_str) == Some("task-b"))
+        .unwrap()
+        .id;
+    let id_gamma_v2 = g2.nodes.values().find(|n| n.text == "Gamma").unwrap().id;
+    let id_btn_v2 = g2
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("save-btn"))
+        .unwrap()
+        .id;
+    let id_prepended = g2
+        .nodes
+        .values()
+        .find(|n| n.text == "Prepended")
+        .unwrap()
+        .id;
+
+    assert_eq!(id_a_v1, id_a_v2, "HTML id must preserve NodeId");
+    assert_eq!(id_b_v1, id_b_v2, "data-testid must preserve NodeId");
+    assert_eq!(
+        id_gamma_v1, id_gamma_v2,
+        "unchanged sibling item must preserve NodeId after prepend"
+    );
+    assert_eq!(
+        id_btn_v1, id_btn_v2,
+        "attribute update must preserve NodeId"
+    );
+    assert!(
+        !g1.nodes.contains_key(&id_prepended),
+        "newly prepended node must receive a fresh monotonic NodeId"
+    );
+
+    let diff = g1.diff(&g2);
+    assert!(diff.added.iter().any(|n| n.id == id_prepended));
+    assert!(diff.modified.iter().any(|n| n.id == id_a_v1));
+    assert!(diff.modified.iter().any(|n| n.id == id_btn_v1));
+    assert!(
+        !diff.removed.contains(&id_gamma_v1),
+        "Gamma should not appear as removed"
+    );
+}

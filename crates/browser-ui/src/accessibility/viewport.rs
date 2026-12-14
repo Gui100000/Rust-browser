@@ -1,0 +1,423 @@
+use std::collections::BTreeMap;
+
+use browser_core::default_ui_language;
+use serde::{Deserialize, Serialize};
+
+use crate::layout::{Rect, ResponsiveLayout};
+
+use super::{LivePoliteness, default_scale_factor, sanitize_finite};
+
+/// Axis-aligned floating-point bounding box in logical CSS pixels for viewport accessibility nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ViewportBounds {
+    /// Horizontal origin in logical CSS pixels.
+    pub x: f32,
+    /// Vertical origin in logical CSS pixels.
+    pub y: f32,
+    /// Width in logical CSS pixels (non-negative when sanitized).
+    pub width: f32,
+    /// Height in logical CSS pixels (non-negative when sanitized).
+    pub height: f32,
+}
+
+impl ViewportBounds {
+    /// Creates a new [`ViewportBounds`], sanitizing non-finite values to `0.0` and clamping
+    /// `width`/`height` to non-negative values.
+    #[must_use]
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x: sanitize_finite(x),
+            y: sanitize_finite(y),
+            width: sanitize_finite(width).max(0.0),
+            height: sanitize_finite(height).max(0.0),
+        }
+    }
+
+    /// Translates viewport-relative CSS coordinates into logical window coordinates using
+    /// [`ResponsiveLayout::web_viewport_rect`] (which already incorporates [`crate::SafeAreaInsets`],
+    /// [`crate::ChromePlacement`], and sidebar geometry).
+    #[must_use]
+    pub fn translate_to_window(&self, layout: &ResponsiveLayout) -> Self {
+        let origin_x = layout.web_viewport_rect.x as f32;
+        let origin_y = layout.web_viewport_rect.y as f32;
+        Self::new(
+            origin_x + sanitize_finite(self.x),
+            origin_y + sanitize_finite(self.y),
+            self.width,
+            self.height,
+        )
+    }
+
+    /// Translates viewport-relative CSS coordinates into physical device-pixel window coordinates
+    /// by applying [`Self::translate_to_window`] and scaling by
+    /// [`ResponsiveLayout::scale_metrics`]'s `scale_factor`.
+    #[must_use]
+    pub fn to_physical_window_bounds(&self, layout: &ResponsiveLayout) -> Self {
+        let logical = self.translate_to_window(layout);
+        let scale = sanitize_finite(layout.scale_metrics.scale_factor).max(1.0);
+        Self::new(
+            logical.x * scale,
+            logical.y * scale,
+            logical.width * scale,
+            logical.height * scale,
+        )
+    }
+
+    /// Converts a logical [`Rect`] into [`ViewportBounds`].
+    #[must_use]
+    pub const fn from_layout_rect(rect: Rect) -> Self {
+        Self {
+            x: rect.x as f32,
+            y: rect.y as f32,
+            width: rect.width as f32,
+            height: rect.height as f32,
+        }
+    }
+
+    /// Converts these bounds into an [`accesskit::Rect`] (`x0..x1`, `y0..y1`).
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub fn to_accesskit_rect(&self) -> accesskit::Rect {
+        let x0 = f64::from(sanitize_finite(self.x));
+        let y0 = f64::from(sanitize_finite(self.y));
+        let w = f64::from(sanitize_finite(self.width).max(0.0));
+        let h = f64::from(sanitize_finite(self.height).max(0.0));
+        accesskit::Rect {
+            x0,
+            y0,
+            x1: x0 + w,
+            y1: y0 + h,
+        }
+    }
+}
+
+/// Engine-agnostic semantic role for projected web viewport accessibility nodes.
+///
+/// Mirrors ARIA/HTML5 roles without creating a Cargo dependency from `browser-ui` on `web-engine`,
+/// preserving the strict workspace DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportNodeRole {
+    /// Root web document container.
+    Document,
+    /// Section heading (`<h1>`–`<h6>`).
+    Heading,
+    /// Paragraph block.
+    Paragraph,
+    /// Interactive hyperlink.
+    Link,
+    /// Interactive push button.
+    Button,
+    /// Editable text input or textarea.
+    TextBox,
+    /// Source code block.
+    CodeBlock,
+    /// Graphical image.
+    Image,
+    /// Navigation landmark.
+    Navigation,
+    /// Generic landmark region.
+    Region,
+    /// Generic structural container.
+    #[default]
+    Generic,
+    /// Ordered or unordered list container.
+    List,
+    /// Item inside a list.
+    ListItem,
+    /// Checkable control (`checkbox` / `switch`).
+    CheckBox,
+    /// Mutually exclusive radio button.
+    Radio,
+    /// Dropdown or combo-box selection control.
+    ComboBox,
+    /// Tabular data container.
+    Table,
+    /// Row inside a table or grid.
+    Row,
+    /// Cell inside a table row.
+    Cell,
+    /// Form landmark container.
+    Form,
+    /// Primary content landmark (`<main>`).
+    Main,
+    /// Site-wide header landmark (`banner`).
+    Banner,
+    /// Site-wide footer landmark (`contentinfo`).
+    ContentInfo,
+    /// Search landmark.
+    Search,
+    /// Self-contained article composition.
+    Article,
+    /// Modal or non-modal dialog.
+    Dialog,
+    /// Assertive live alert region.
+    Alert,
+    /// Polite live status region.
+    Status,
+    /// Tab header within a tab list.
+    Tab,
+    /// Container of tab headers.
+    TabList,
+    /// Content panel associated with an active tab.
+    TabPanel,
+}
+
+impl ViewportNodeRole {
+    /// Returns `true` when this role represents an interactive control that can be activated.
+    #[must_use]
+    pub const fn is_interactive(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::Link
+                | Self::TextBox
+                | Self::CheckBox
+                | Self::Radio
+                | Self::ComboBox
+                | Self::Tab
+        )
+    }
+
+    /// Maps this [`ViewportNodeRole`] to its corresponding [`accesskit::Role`].
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub const fn to_accesskit_role(self) -> accesskit::Role {
+        match self {
+            Self::Document => accesskit::Role::Document,
+            Self::Heading => accesskit::Role::Heading,
+            Self::Paragraph => accesskit::Role::Paragraph,
+            Self::Link => accesskit::Role::Link,
+            Self::Button => accesskit::Role::Button,
+            Self::TextBox => accesskit::Role::TextInput,
+            Self::CodeBlock => accesskit::Role::Code,
+            Self::Image => accesskit::Role::Image,
+            Self::Navigation => accesskit::Role::Navigation,
+            Self::Region => accesskit::Role::Region,
+            Self::Generic => accesskit::Role::GenericContainer,
+            Self::List => accesskit::Role::List,
+            Self::ListItem => accesskit::Role::ListItem,
+            Self::CheckBox => accesskit::Role::CheckBox,
+            Self::Radio => accesskit::Role::RadioButton,
+            Self::ComboBox => accesskit::Role::ComboBox,
+            Self::Table => accesskit::Role::Table,
+            Self::Row => accesskit::Role::Row,
+            Self::Cell => accesskit::Role::Cell,
+            Self::Form => accesskit::Role::Form,
+            Self::Main => accesskit::Role::Main,
+            Self::Banner => accesskit::Role::Banner,
+            Self::ContentInfo => accesskit::Role::ContentInfo,
+            Self::Search => accesskit::Role::Search,
+            Self::Article => accesskit::Role::Article,
+            Self::Dialog => accesskit::Role::Dialog,
+            Self::Alert => accesskit::Role::Alert,
+            Self::Status => accesskit::Role::Status,
+            Self::Tab => accesskit::Role::Tab,
+            Self::TabList => accesskit::Role::TabList,
+            Self::TabPanel => accesskit::Role::TabPanel,
+        }
+    }
+}
+
+/// Pure-Rust projected accessibility node representing a single element inside the web viewport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportAccessibilityNode {
+    /// Engine-local stable node identifier (mapped into the disjoint viewport namespace).
+    pub id: u64,
+    /// Semantic role of the viewport element.
+    pub role: ViewportNodeRole,
+    /// Programmatically determinable accessible name / label (WCAG 2.2 SC 4.1.2).
+    pub name: String,
+    /// Optional current control value (e.g., text input value or `aria-valuenow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Ordered child viewport node identifiers.
+    #[serde(default)]
+    pub children: Vec<u64>,
+    /// Viewport-relative logical CSS bounding box before chrome/safe-area translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_bounds: Option<ViewportBounds>,
+    /// Window-coordinate logical bounding box translated via [`ResponsiveLayout`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<ViewportBounds>,
+    /// Whether this node can participate in sequential keyboard focus traversal.
+    #[serde(default)]
+    pub focusable: bool,
+    /// Whether this control is disabled (`aria-disabled` / `disabled`).
+    #[serde(default)]
+    pub disabled: bool,
+    /// Whether this node is hidden from assistive technologies (`aria-hidden` / `hidden`).
+    #[serde(default)]
+    pub hidden: bool,
+    /// Optional checked state for checkboxes, switches, or radio buttons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    /// Optional expanded state for collapsible controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    /// Optional selected state for tabs or options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    /// Optional heading or tree hierarchy level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<usize>,
+    /// Optional live-region politeness for viewport live regions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LivePoliteness>,
+    /// BCP 47 language tag for this node (WCAG 2.2 SC 3.1.1 / 3.1.2).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
+}
+
+impl ViewportAccessibilityNode {
+    /// Creates a new [`ViewportAccessibilityNode`] with default states and UI language.
+    #[must_use]
+    pub fn new(id: u64, role: ViewportNodeRole, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            role,
+            name: name.into(),
+            value: None,
+            children: Vec::new(),
+            viewport_bounds: None,
+            window_bounds: None,
+            focusable: role.is_interactive(),
+            disabled: false,
+            hidden: false,
+            checked: None,
+            expanded: None,
+            selected: None,
+            level: None,
+            live: match role {
+                ViewportNodeRole::Alert => Some(LivePoliteness::Assertive),
+                ViewportNodeRole::Status => Some(LivePoliteness::Polite),
+                _ => None,
+            },
+            lang: default_ui_language(),
+        }
+    }
+
+    /// Returns `true` if this node is eligible to receive keyboard focus.
+    #[must_use]
+    pub const fn can_receive_focus(&self) -> bool {
+        self.focusable && !self.disabled && !self.hidden
+    }
+}
+
+/// Projected web viewport accessibility subtree mounted under the shell's
+/// `WEB_VIEWPORT_NODE_ID` host landmark.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportAccessibilitySubtree {
+    /// Active page URL associated with this viewport subtree.
+    pub url: String,
+    /// Document title exposed as the accessible name of the viewport landmark.
+    pub title: String,
+    /// Top-level viewport node IDs attached directly beneath the viewport host node.
+    pub root_ids: Vec<u64>,
+    /// All projected viewport nodes keyed by engine-local `u64` identifier.
+    pub nodes: BTreeMap<u64, ViewportAccessibilityNode>,
+    /// Deterministic sequential keyboard focus order of focusable, enabled, visible viewport
+    /// node IDs (WCAG 2.2 SC 2.4.3).
+    pub focus_order: Vec<u64>,
+    /// Currently focused viewport node ID, if focus is inside the viewport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_node_id: Option<u64>,
+    /// Window-coordinate content rectangle of the web viewport (`ResponsiveLayout::web_viewport_rect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_rect: Option<Rect>,
+    /// Display scale factor active when [`ViewportAccessibilityNode::window_bounds`] were computed.
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: f32,
+    /// BCP 47 language tag for the viewport subtree.
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
+}
+
+impl Default for ViewportAccessibilitySubtree {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            title: String::new(),
+            root_ids: Vec::new(),
+            nodes: BTreeMap::new(),
+            focus_order: Vec::new(),
+            focused_node_id: None,
+            viewport_rect: None,
+            scale_factor: 1.0,
+            lang: default_ui_language(),
+        }
+    }
+}
+
+impl ViewportAccessibilitySubtree {
+    /// Recomputes window-coordinate bounding boxes for all nodes in this subtree from their
+    /// `viewport_bounds` using `layout.web_viewport_rect` and `layout.scale_metrics.scale_factor`.
+    pub fn translate_bounds(&mut self, layout: &ResponsiveLayout) {
+        self.viewport_rect = Some(layout.web_viewport_rect);
+        self.scale_factor = sanitize_finite(layout.scale_metrics.scale_factor).max(1.0);
+        for node in self.nodes.values_mut() {
+            node.window_bounds = node
+                .viewport_bounds
+                .map(|bounds| bounds.translate_to_window(layout));
+        }
+    }
+
+    /// Updates the BCP 47 `lang` tag on the subtree and all projected viewport nodes.
+    pub fn set_lang(&mut self, lang: impl Into<String>) {
+        let lang = lang.into();
+        for node in self.nodes.values_mut() {
+            node.lang.clone_from(&lang);
+        }
+        self.lang = lang;
+    }
+
+    /// Returns the first focusable viewport node ID in document order, if any.
+    #[must_use]
+    pub fn first_focusable(&self) -> Option<u64> {
+        self.focus_order
+            .iter()
+            .copied()
+            .find(|id| self.is_focusable(*id))
+    }
+
+    /// Returns the last focusable viewport node ID in document order, if any.
+    #[must_use]
+    pub fn last_focusable(&self) -> Option<u64> {
+        self.focus_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.is_focusable(*id))
+    }
+
+    /// Returns the next focusable viewport node ID after `current`, or `None` when `current` is
+    /// at the end of the viewport (signaling a forward boundary exit back to chrome).
+    #[must_use]
+    pub fn next_focusable(&self, current: u64) -> Option<u64> {
+        let pos = self.focus_order.iter().position(|&id| id == current)?;
+        self.focus_order[pos + 1..]
+            .iter()
+            .copied()
+            .find(|id| self.is_focusable(*id))
+    }
+
+    /// Returns the previous focusable viewport node ID before `current`, or `None` when `current`
+    /// is at the start of the viewport (signaling a backward boundary exit back to chrome).
+    #[must_use]
+    pub fn previous_focusable(&self, current: u64) -> Option<u64> {
+        let pos = self.focus_order.iter().position(|&id| id == current)?;
+        self.focus_order[..pos]
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.is_focusable(*id))
+    }
+
+    /// Returns `true` if `node_id` exists in this subtree and can receive keyboard focus.
+    #[must_use]
+    pub fn is_focusable(&self, node_id: u64) -> bool {
+        self.nodes
+            .get(&node_id)
+            .is_some_and(ViewportAccessibilityNode::can_receive_focus)
+    }
+}

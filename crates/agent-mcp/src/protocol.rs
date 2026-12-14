@@ -4,7 +4,7 @@ use browser_core::{CoreError, HandoffReason, TabId, TrustLevel};
 use file_normalizer::NormalizedBundle;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use web_engine::{EngineError, SemanticDiff, SetOfMarkOverlay};
+use web_engine::{CompatibilityDiagnostic, EngineError, SemanticDiff, SetOfMarkOverlay};
 
 const fn default_untrusted_trust_level() -> TrustLevel {
     TrustLevel::UntrustedWebContent
@@ -220,6 +220,9 @@ pub struct GroundingResponse {
     pub set_of_mark: Option<SetOfMarkOverlay>,
     /// Optional 4-channel [`NormalizedBundle`] produced from the extracted page text.
     pub normalized_bundle: Option<NormalizedBundle>,
+    /// Structured web platform compatibility diagnostics emitted by the engine for this page.
+    #[serde(default)]
+    pub compatibility_diagnostics: Vec<CompatibilityDiagnostic>,
 }
 
 /// Trait boundary for headless LLM web grounding endpoints.
@@ -278,5 +281,25 @@ mod tests {
             r#"{"url":"https://example.org","include_set_of_mark":false,"viewport_width":800,"viewport_height":600,"trust":"root"}"#,
         );
         assert!(ground_err.is_err());
+    }
+
+    #[test]
+    fn grounding_response_defaults_compatibility_diagnostics_when_omitted() {
+        let legacy_json = r#"{
+            "url": "https://example.org",
+            "semantic_diff": {
+                "previous_root_hash": 0,
+                "current_root_hash": 42,
+                "added": [],
+                "modified": [],
+                "removed": []
+            },
+            "set_of_mark": null,
+            "normalized_bundle": null
+        }"#;
+        let parsed: GroundingResponse = serde_json::from_str(legacy_json)
+            .expect("legacy GroundingResponse JSON without compatibility_diagnostics must deserialize");
+        assert_eq!(parsed.url, "https://example.org");
+        assert!(parsed.compatibility_diagnostics.is_empty());
     }
 }

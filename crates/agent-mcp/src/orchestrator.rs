@@ -12,7 +12,7 @@ use browser_core::{
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
-use web_engine::{SemanticDiff, SemanticGraph, WebEngineBackend};
+use web_engine::{CompatibilityDiagnostic, SemanticDiff, SemanticGraph, WebEngineBackend};
 
 use crate::protocol::{
     AgentError, CdpBridge, CdpCommand, CdpResponse, GroundingEndpoint, GroundingRequest,
@@ -537,6 +537,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         &self.navigation_policy
     }
 
+    /// Returns structured web platform compatibility diagnostics reported by the active engine.
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
+        self.engine.diagnostics()
+    }
+
     fn validate_navigation_url(&self, raw: &str) -> Result<ValidatedUrl, AgentError> {
         self.navigation_policy
             .validate_url(raw)
@@ -786,6 +792,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                     tab.last_origin = new_origin;
                     tab.last_graph = current;
                     tab.last_diff = Some(diff);
+                    let compatibility_diagnostics = self.engine.diagnostics();
                     Ok(McpToolResponse {
                         success: true,
                         payload: json!({
@@ -796,6 +803,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                             "semantic_diff": semantic_diff_json,
                             "truncated": truncated,
                             "total_changed_nodes": total_changed_nodes,
+                            "compatibility_diagnostics": compatibility_diagnostics,
                         }),
                     })
                 } else {
@@ -826,6 +834,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                     tab.last_origin = new_origin;
                     tab.last_graph = current;
                     tab.last_diff = None;
+                    let compatibility_diagnostics = self.engine.diagnostics();
                     Ok(McpToolResponse {
                         success: true,
                         payload: json!({
@@ -833,6 +842,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                             "url": current_url,
                             "root_hash": current_root_hash,
                             "changed": changed,
+                            "compatibility_diagnostics": compatibility_diagnostics,
                         }),
                     })
                 }
@@ -1168,11 +1178,14 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
             None
         };
 
+        let compatibility_diagnostics = self.engine.diagnostics();
+
         Ok(GroundingResponse {
             url: current_url,
             semantic_diff: diff,
             set_of_mark,
             normalized_bundle,
+            compatibility_diagnostics,
         })
     }
 }
@@ -2612,5 +2625,115 @@ mod tests {
             "https://[2001:db8::1]:8443"
         );
         assert_eq!(extract_origin("about:blank"), "about:blank");
+    }
+
+    #[test]
+    fn orchestrator_exposes_drm_diagnostics_in_accessor_mcp_navigate_and_grounding() {
+        use web_engine::{
+            CompatibilityDiagnostic, CompatibilitySeverity, PureRustWebEngine, WebFeatureCategory,
+        };
+
+        // 1. PureRustWebEngine populated with Widevine EME markup exposes DRM diagnostics via diagnostics().
+        let mut pure_engine = PureRustWebEngine::new();
+        pure_engine.load_html(
+            "https://stream.example/watch",
+            r#"<html><head><script>navigator.requestMediaKeySystemAccess("com.widevine.alpha", []);</script></head><body><main>Video</main></body></html>"#,
+        );
+        let pure_orch = SharedStateOrchestrator::new(pure_engine, ControlMode::AutonomousAgent);
+        let pure_diags = pure_orch.diagnostics();
+        assert!(pure_diags.iter().any(|d| {
+            d.category == WebFeatureCategory::ProprietaryDrm
+                && d.severity == CompatibilitySeverity::Unsupported
+                && d.feature == "com.widevine.alpha"
+        }));
+
+        // 2. MockWebEngine with a DRM diagnostic surfaces it in diagnostics(), MCP navigate (both diff modes), and ground().
+        let mut mock = MockWebEngine::new();
+        mock.push_diagnostic(CompatibilityDiagnostic {
+            category: WebFeatureCategory::ProprietaryDrm,
+            severity: CompatibilitySeverity::Unsupported,
+            feature: "com.widevine.alpha".to_owned(),
+            message: "Proprietary Widevine DRM key system is unsupported.".to_owned(),
+        });
+        let mut orch = SharedStateOrchestrator::new(mock, ControlMode::AutonomousAgent);
+        assert_eq!(orch.diagnostics().len(), 1);
+
+        // MCP navigate with include_diff = true
+        let nav_with_diff = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "navigate".to_owned(),
+                arguments: json!({ "url": "https://stream.example/video-1", "include_diff": true }),
+                trust: TrustLevel::UserDirect,
+                tab_id: None,
+            })
+            .expect("navigate with diff should succeed");
+        let diags_with_diff: Vec<CompatibilityDiagnostic> = serde_json::from_value(
+            nav_with_diff.payload["compatibility_diagnostics"].clone(),
+        )
+        .expect("compatibility_diagnostics should deserialize");
+        assert_eq!(diags_with_diff.len(), 1);
+        assert_eq!(
+            diags_with_diff[0].category,
+            WebFeatureCategory::ProprietaryDrm
+        );
+        assert_eq!(diags_with_diff[0].feature, "com.widevine.alpha");
+
+        // MCP navigate with include_diff = false
+        let nav_no_diff = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "navigate".to_owned(),
+                arguments: json!({ "url": "https://stream.example/video-2", "include_diff": false }),
+                trust: TrustLevel::UserDirect,
+                tab_id: None,
+            })
+            .expect("navigate without diff should succeed");
+        let diags_no_diff: Vec<CompatibilityDiagnostic> =
+            serde_json::from_value(nav_no_diff.payload["compatibility_diagnostics"].clone())
+                .expect("compatibility_diagnostics should deserialize when include_diff is false");
+        assert_eq!(diags_no_diff.len(), 1);
+        assert_eq!(diags_no_diff[0].feature, "com.widevine.alpha");
+
+        // GroundingEndpoint::ground populates GroundingResponse::compatibility_diagnostics
+        let grounded = orch
+            .ground(GroundingRequest {
+                url: "https://stream.example/video-3".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: None,
+            })
+            .expect("grounding should succeed");
+        assert_eq!(grounded.compatibility_diagnostics.len(), 1);
+        assert_eq!(
+            grounded.compatibility_diagnostics[0].category,
+            WebFeatureCategory::ProprietaryDrm
+        );
+
+        // 3. Clean page without DRM emits empty compatibility_diagnostics.
+        let mut clean_orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        assert!(clean_orch.diagnostics().is_empty());
+        let clean_nav = clean_orch
+            .handle_tool_call(McpToolCall::navigate(
+                "https://docs.example/plain",
+                TrustLevel::UserDirect,
+            ))
+            .expect("clean navigate should succeed");
+        assert_eq!(
+            clean_nav.payload["compatibility_diagnostics"],
+            json!([])
+        );
+        let clean_ground = clean_orch
+            .ground(GroundingRequest {
+                url: "https://docs.example/plain-2".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: None,
+            })
+            .expect("clean grounding should succeed");
+        assert!(clean_ground.compatibility_diagnostics.is_empty());
     }
 }

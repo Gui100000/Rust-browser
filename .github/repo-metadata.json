@@ -1,0 +1,18 @@
+{
+  "description": "100% Pure-Rust AI-native hybrid browser for Desktop, Tablet, and Phone with MCP/CDP orchestration, Zero-Token Sleep, and strict permissive licensing.",
+  "homepage": "https://gui100000.github.io/Rust-browser/",
+  "topics": [
+    "rust",
+    "pure-rust",
+    "browser",
+    "web-engine",
+    "ai-agent",
+    "mcp",
+    "cdp",
+    "llm-grounding",
+    "cross-platform",
+    "accessibility",
+    "wasm",
+    "security"
+  ]
+}

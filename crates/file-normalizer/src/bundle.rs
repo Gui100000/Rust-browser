@@ -219,7 +219,12 @@ impl FourChannelBundle {
 /// assert!(projected.raw.is_none());
 /// assert!(projected.semantic_graph.is_none());
 /// assert!(projected.markdown.is_some());
-/// assert_eq!(projected.code_blocks.as_ref().map(Vec::len), Some(1));
+/// assert!(projected.code_blocks.is_none());
+///
+/// let with_code = PlainTextNormalizer
+///     .normalize_projected(&input, ChannelSelection::llm_compact_with_code_blocks())
+///     .expect("projection with code blocks should succeed");
+/// assert_eq!(with_code.code_blocks.as_ref().map(Vec::len), Some(1));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelSelection {
@@ -254,9 +259,24 @@ impl ChannelSelection {
         }
     }
 
-    /// Selects a compact LLM grounding projection (`markdown` and `code_blocks` only).
+    /// Selects a compact LLM grounding projection (`markdown` only, omitting duplicate
+    /// structured `code_blocks` because fenced code blocks remain preserved verbatim inside
+    /// `markdown` with 100% indentation).
     #[must_use]
     pub const fn llm_compact() -> Self {
+        Self {
+            raw: false,
+            markdown: true,
+            semantic_graph: false,
+            code_blocks: false,
+            media_manifests: false,
+        }
+    }
+
+    /// Selects a compact LLM grounding projection with both `markdown` and structured
+    /// `code_blocks` for callers that explicitly need parsed [`CodeBlock`] entries.
+    #[must_use]
+    pub const fn llm_compact_with_code_blocks() -> Self {
         Self {
             raw: false,
             markdown: true,

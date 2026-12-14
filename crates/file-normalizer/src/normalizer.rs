@@ -612,8 +612,12 @@ mod tests {
             !obj.contains_key("semantic_graph"),
             "llm_compact JSON must omit `semantic_graph` key"
         );
+        assert!(
+            !obj.contains_key("code_blocks"),
+            "llm_compact JSON must omit duplicate `code_blocks` key"
+        );
         assert!(obj.contains_key("markdown"));
-        assert!(obj.contains_key("code_blocks"));
+        assert!(projected.code_blocks.is_none());
 
         let ratio = json.len() as f64 / input.content.len() as f64;
         assert!(
@@ -623,14 +627,65 @@ mod tests {
             input.content.len()
         );
 
-        let blocks = projected
+        let with_code = normalizer
+            .normalize_projected(&input, ChannelSelection::llm_compact_with_code_blocks())
+            .expect("projected normalization with code blocks should succeed");
+        let blocks = with_code
             .code_blocks
             .as_ref()
-            .expect("code_blocks should be present");
+            .expect("code_blocks should be present for llm_compact_with_code_blocks");
         assert_eq!(blocks.len(), 6);
         assert!(blocks[0].indentation_preserved);
         assert!(blocks[0].content.contains("        return idx * 2"));
         assert!(blocks[0].content.contains("\treturn 0"));
+    }
+
+    #[test]
+    fn projected_llm_compact_stays_under_1_5x_amplification_on_50_50_prose_and_code() {
+        let mut fixture = String::new();
+        for idx in 0..40 {
+            fixture.push_str(&format!(
+                "# Module {idx}\n\n\
+                 This section documents the Pure-Rust pipeline, taint provenance guarantees, and \
+                 deterministic normalization invariants for module {idx}.\n\n\
+                 ```rust\n\
+                 pub fn process_module_{idx}(items: &[u64]) -> u64 {{\n\
+                 \x20   let mut total = 0;\n\
+                 \x20   for &item in items {{\n\
+                 \x20       if item > 0 {{\n\
+                 \x20           total += item * 2;\n\
+                 \x20       }}\n\
+                 \x20   }}\n\
+                 \ttotal\n\
+                 }}\n\
+                 ```\n\n"
+            ));
+        }
+
+        let input = NormalizationInput {
+            source_uri: "https://example.org/bench/prose_and_code.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            content: fixture,
+        };
+        let projected = PlainTextNormalizer
+            .normalize_projected(&input, ChannelSelection::llm_compact())
+            .expect("llm_compact projection should succeed");
+        assert!(projected.code_blocks.is_none());
+        let markdown = projected
+            .markdown
+            .as_deref()
+            .expect("markdown channel should be present");
+        assert!(markdown.contains("            total += item * 2;"));
+        assert!(markdown.contains("\ttotal\n"));
+
+        let json = serde_json::to_string(&projected).expect("projected bundle should serialize");
+        let ratio = json.len() as f64 / input.content.len() as f64;
+        assert!(
+            ratio <= 1.5,
+            "expected llm_compact JSON amplification <= 1.5x on 50/50 prose+code, got {ratio:.3}x ({} / {} bytes)",
+            json.len(),
+            input.content.len()
+        );
     }
 
     #[test]

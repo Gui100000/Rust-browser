@@ -59,7 +59,7 @@ In memory, `NormalizedBundle` carries the four Layer 1 channel fields (`markdown
 - **Serialization Rule for Enrichment Fields:** `write_four_channel_dir` and `write_four_channel_dir_with_manifests` intentionally omit `raw`, `semantic_graph`, and `code_blocks` so the on-disk directory remains strictly 4-channel. If future tooling needs to persist enrichment metadata, it **must** write optional sidecar files without altering the names or schemas of the four canonical files.
 - **Channel Projection (`ChannelSelection` & `ProjectedNormalizedBundle`):**
   - Callers that transmit `NormalizedBundle` over IPC, MCP, or LLM grounding endpoints (such as `crates/agent-mcp`) should project only the required channels using `ChannelSelection` (`raw`, `markdown`, `semantic_graph`, `code_blocks`, `media_manifests`).
-  - `ChannelSelection::all()` (the `Default`) selects all fields; `ChannelSelection::llm_compact()` selects only `markdown` and `code_blocks`.
+  - `ChannelSelection::all()` (the `Default`) selects all fields; `ChannelSelection::llm_compact()` selects only `markdown` (since fenced code blocks are already preserved verbatim inside `markdown` with 100% indentation), while `ChannelSelection::llm_compact_with_code_blocks()` selects both `markdown` and structured `code_blocks` for callers that explicitly need parsed `CodeBlock` entries.
   - `NormalizedBundle::project(selection)` and `DocumentNormalizer::normalize_projected(input, selection)` return a `ProjectedNormalizedBundle` whose unselected fields are `None` and annotated with `#[serde(default, skip_serializing_if = "Option::is_none")]`, eliminating payload amplification and reducing LLM token consumption.
 
 ### Serializer Contract, Manifest Schemas & Deterministic Path Rules

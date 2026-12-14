@@ -41,6 +41,7 @@ exceptions = [
 # Encourage clean dependency trees and pure-Rust `default-features = false` hygiene.
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 # Deny known C/C++ FFI traps and non-Pure-Rust bindings.

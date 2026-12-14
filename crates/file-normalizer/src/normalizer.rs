@@ -10,6 +10,12 @@ use crate::bundle::{CodeBlock, CodeSourceStyle, NormalizedBundle, RawChannel};
 pub enum NormalizerError {
     #[error("unsupported MIME type: {0}")]
     UnsupportedMimeType(String),
+
+    #[error("document conversion failed: {0}")]
+    ConversionFailed(String),
+
+    #[error("BM25 search index error: {0}")]
+    SearchError(String),
 }
 
 /// Input payload passed to a [`DocumentNormalizer`].

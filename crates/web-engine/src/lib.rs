@@ -1,13 +1,35 @@
-//! Pure-Rust web engine abstraction (`WebEngineBackend`), DOM/ARIA semantic graph,
-//! deterministic Merkle diffing, Set-of-Mark overlays, and structured diagnostics.
-//!
-//! Concrete rendering/JS backends (`blitz`, `boa_engine`, `wasmtime`/`wasmi`) are
-//! wired behind [`WebEngineBackend`] in Phase 2+.
+//! Pure-Rust web engine abstraction (`WebEngineBackend`), `html5ever` DOM + CSS computed-style
+//! cascade, `taffy` layout engine, `boa_engine` JavaScript runtime, optional `adblock` filtering,
+//! DOM/ARIA semantic graph, recursive Merkle diffing, Set-of-Mark overlays, and structured
+//! compatibility diagnostics.
 
+pub mod adblock;
 pub mod backend;
 pub mod diagnostics;
+pub mod dom;
+pub mod js;
+pub mod layout;
 pub mod semantic;
 
-pub use backend::{EngineError, MockWebEngine, SetOfMarkItem, SetOfMarkOverlay, WebEngineBackend};
-pub use diagnostics::{CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory};
-pub use semantic::{AriaRole, BoundingBox, NodeId, SemanticDiff, SemanticGraph, SemanticNode};
+#[cfg(feature = "adblock")]
+pub use adblock::AdblockContentBlocker;
+pub use adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
+pub use backend::{
+    EngineError, MockWebEngine, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay,
+    WebEngineBackend,
+};
+pub use diagnostics::{
+    CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
+};
+pub use dom::{
+    ComputedStyle, CssDisplay, CssRule, CssWhiteSpace, DomDocument, DomNode, DomNodeData,
+    DomNodeId, ElementData,
+};
+#[cfg(feature = "js")]
+pub use js::BoaJsRuntime;
+pub use js::{DisabledJsRuntime, JsPageContext, JsRuntime};
+pub use layout::{LayoutBoundsMap, compute_layout};
+pub use semantic::{
+    AriaRole, BoundingBox, NavigationLink, NodeId, SemanticDiff, SemanticGraph, SemanticNode,
+    TokenBudgetFilter, extract_semantic_graph_from_dom,
+};

@@ -7,7 +7,19 @@ authors.workspace = true
 repository.workspace = true
 description = "4-channel document normalization bundle types (raw, markdown, semantic_graph, code_blocks) with 100% code indentation preservation."
 
+[features]
+default = ["documents", "pdf", "search", "ocr"]
+documents = ["dep:yolowdoc"]
+pdf = ["dep:yolowpdf"]
+search = ["dep:tantivy"]
+ocr = ["dep:ocrs"]
+
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 web-engine.workspace = true
+yolowdoc = { workspace = true, optional = true }
+yolowpdf = { workspace = true, optional = true }
+tantivy = { workspace = true, optional = true }
+ocrs = { workspace = true, optional = true }

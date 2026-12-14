@@ -1,3 +1,7 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use web_engine::SemanticGraph;
 
@@ -29,12 +33,85 @@ pub struct RawChannel {
     pub content: String,
 }
 
-/// Placeholder manifest entry for associated image/video/audio media channels.
+/// Lightweight manifest entry for associated image/video/audio media channels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaManifestEntry {
     pub uri: String,
     pub mime_type: String,
     pub alt_text: Option<String>,
+}
+
+/// Rich image manifest entry serialized into `images_manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageManifestEntry {
+    pub id: String,
+    pub uri: String,
+    pub local_path: Option<String>,
+    pub mime_type: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub alt_text: Option<String>,
+    pub ocr_text: Option<String>,
+}
+
+/// Rich video manifest entry serialized into `video_manifest.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoManifestEntry {
+    pub id: String,
+    pub uri: String,
+    pub local_path: Option<String>,
+    pub mime_type: String,
+    pub poster: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub keyframes: Vec<String>,
+}
+
+/// Rich audio manifest entry serialized into `audio_manifest.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioManifestEntry {
+    pub id: String,
+    pub uri: String,
+    pub local_path: Option<String>,
+    pub mime_type: String,
+    pub duration_secs: Option<f64>,
+    pub title: Option<String>,
+}
+
+/// Structured media manifests for the 4-channel bundle directory output.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct FourChannelManifests {
+    pub images: Vec<ImageManifestEntry>,
+    pub videos: Vec<VideoManifestEntry>,
+    pub audios: Vec<AudioManifestEntry>,
+}
+
+/// Paths created when writing a normalized document to a 4-channel output directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FourChannelBundleDir {
+    pub root_dir: PathBuf,
+    pub content_md_path: PathBuf,
+    pub images_manifest_path: PathBuf,
+    pub images_dir: PathBuf,
+    pub video_manifest_path: PathBuf,
+    pub video_dir: PathBuf,
+    pub audio_manifest_path: PathBuf,
+    pub audio_dir: PathBuf,
+}
+
+/// Complete 4-channel bundle pairing the core [`NormalizedBundle`] with rich media manifests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FourChannelBundle {
+    pub bundle: NormalizedBundle,
+    pub manifests: FourChannelManifests,
+}
+
+impl FourChannelBundle {
+    /// Writes all 4 channels (`content.md`, `images_manifest.json` + `images/`,
+    /// `video_manifest.json` + `video/`, `audio_manifest.json` + `audio/`) to `output_dir`.
+    pub fn write_to_dir(&self, output_dir: &Path) -> io::Result<FourChannelBundleDir> {
+        self.bundle
+            .write_four_channel_dir_with_manifests(output_dir, &self.manifests)
+    }
 }
 
 /// 4-channel normalized document bundle (`raw`, `markdown`, `semantic_graph`, `code_blocks`).
@@ -47,4 +124,107 @@ pub struct NormalizedBundle {
     pub images: Vec<MediaManifestEntry>,
     pub videos: Vec<MediaManifestEntry>,
     pub audios: Vec<MediaManifestEntry>,
+}
+
+impl NormalizedBundle {
+    /// Converts lightweight [`MediaManifestEntry`] lists into default [`FourChannelManifests`].
+    #[must_use]
+    pub fn default_manifests(&self) -> FourChannelManifests {
+        FourChannelManifests {
+            images: self
+                .images
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| ImageManifestEntry {
+                    id: format!("img_{}", idx + 1),
+                    uri: m.uri.clone(),
+                    local_path: None,
+                    mime_type: m.mime_type.clone(),
+                    width: None,
+                    height: None,
+                    alt_text: m.alt_text.clone(),
+                    ocr_text: None,
+                })
+                .collect(),
+            videos: self
+                .videos
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| VideoManifestEntry {
+                    id: format!("vid_{}", idx + 1),
+                    uri: m.uri.clone(),
+                    local_path: None,
+                    mime_type: m.mime_type.clone(),
+                    poster: None,
+                    duration_secs: None,
+                    keyframes: Vec::new(),
+                })
+                .collect(),
+            audios: self
+                .audios
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| AudioManifestEntry {
+                    id: format!("aud_{}", idx + 1),
+                    uri: m.uri.clone(),
+                    local_path: None,
+                    mime_type: m.mime_type.clone(),
+                    duration_secs: None,
+                    title: m.alt_text.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Writes the 4-channel directory layout to `output_dir` using default manifests derived from `self`.
+    pub fn write_four_channel_dir(&self, output_dir: &Path) -> io::Result<FourChannelBundleDir> {
+        let manifests = self.default_manifests();
+        self.write_four_channel_dir_with_manifests(output_dir, &manifests)
+    }
+
+    /// Writes the 4-channel directory layout (`content.md`, `images_manifest.json` + `images/`,
+    /// `video_manifest.json` + `video/`, `audio_manifest.json` + `audio/`) to `output_dir`.
+    pub fn write_four_channel_dir_with_manifests(
+        &self,
+        output_dir: &Path,
+        manifests: &FourChannelManifests,
+    ) -> io::Result<FourChannelBundleDir> {
+        let images_dir = output_dir.join("images");
+        let video_dir = output_dir.join("video");
+        let audio_dir = output_dir.join("audio");
+
+        fs::create_dir_all(&images_dir)?;
+        fs::create_dir_all(&video_dir)?;
+        fs::create_dir_all(&audio_dir)?;
+
+        let content_md_path = output_dir.join("content.md");
+        let images_manifest_path = output_dir.join("images_manifest.json");
+        let video_manifest_path = output_dir.join("video_manifest.json");
+        let audio_manifest_path = output_dir.join("audio_manifest.json");
+
+        fs::write(&content_md_path, &self.markdown)?;
+        fs::write(
+            &images_manifest_path,
+            serde_json::to_string_pretty(&manifests.images).map_err(io::Error::other)?,
+        )?;
+        fs::write(
+            &video_manifest_path,
+            serde_json::to_string_pretty(&manifests.videos).map_err(io::Error::other)?,
+        )?;
+        fs::write(
+            &audio_manifest_path,
+            serde_json::to_string_pretty(&manifests.audios).map_err(io::Error::other)?,
+        )?;
+
+        Ok(FourChannelBundleDir {
+            root_dir: output_dir.to_path_buf(),
+            content_md_path,
+            images_manifest_path,
+            images_dir,
+            video_manifest_path,
+            video_dir,
+            audio_manifest_path,
+            audio_dir,
+        })
+    }
 }

@@ -40,6 +40,7 @@
 //! assert_eq!(summary.handoff_badge, "Human Mode");
 //! ```
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 #[cfg(feature = "desktop-profiles")]
@@ -62,7 +63,7 @@ use browser_ui::{
 use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use serde::{Deserialize, Serialize};
-use web_engine::{MockWebEngine, WebFeatureCategory};
+use web_engine::{LayoutViewport, MockWebEngine, PureRustWebEngine, WebFeatureCategory};
 
 /// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.
 pub const DRM_NON_CIRCUMVENTION_DISCLOSURE: &str =
@@ -105,6 +106,7 @@ pub struct BrowserApp {
     config: BrowserConfig,
     tabs: InMemoryTabManager,
     orchestrator: SharedStateOrchestrator<MockWebEngine>,
+    web_engine: PureRustWebEngine,
     ui: HeadlessUiShell,
     taint_firewall: DefaultTaintFirewall,
     normalizer: PlainTextNormalizer,
@@ -161,11 +163,21 @@ impl BrowserApp {
         let mut ui = HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
         ui.sync_tabs(&tabs.list_tabs());
 
+        let initial_layout = ui.layout();
+        let mut web_engine = PureRustWebEngine::new();
+        web_engine.set_viewport_metrics(
+            initial_layout.viewport.width,
+            initial_layout.viewport.height,
+            initial_layout.scale_metrics.scale_factor,
+            config.accessibility.clamped_font_scale(),
+        );
+
         Self {
             host_target,
             config,
             tabs,
             orchestrator,
+            web_engine,
             ui,
             taint_firewall,
             normalizer: PlainTextNormalizer,
@@ -186,7 +198,12 @@ impl BrowserApp {
         self.ui.settings()
     }
 
-    /// Updates UI settings and synchronizes them back onto [`BrowserConfig`] and runtime subsystems.
+    /// Updates UI settings and synchronizes them back onto [`BrowserConfig`], [`HeadlessUiShell`],
+    /// and [`PureRustWebEngine`].
+    ///
+    /// Changing `font_scale` immediately recomputes [`Self::layout`] (`LayoutScaleMetrics`) and
+    /// forwards the sanitized zoom factor to [`PureRustWebEngine::set_viewport_metrics`] without
+    /// requiring a separate [`Self::handle_viewport_resize`] call.
     pub fn update_settings(&mut self, settings: GranularSettingsModel) {
         settings.apply_to_config(&mut self.config);
         self.taint_firewall = DefaultTaintFirewall::new(self.config.privacy.strict_taint_firewall);
@@ -195,6 +212,7 @@ impl BrowserApp {
                 self.config.privacy.strict_taint_firewall,
             ));
         self.ui.update_settings(settings);
+        self.sync_web_engine_viewport_metrics();
     }
 
     /// Forwards a UI [`InputEvent`] to [`HeadlessUiShell`], applies any returned
@@ -371,9 +389,53 @@ impl BrowserApp {
         self.ui.sync_handoff(self.orchestrator.handoff().state());
     }
 
-    /// Updates viewport dimensions and safe-area insets (e.g., window resize or mobile orientation change).
+    /// Returns a shared reference to the synchronized [`PureRustWebEngine`].
+    #[must_use]
+    pub const fn web_engine(&self) -> &PureRustWebEngine {
+        &self.web_engine
+    }
+
+    /// Returns a mutable reference to the synchronized [`PureRustWebEngine`].
+    pub fn web_engine_mut(&mut self) -> &mut PureRustWebEngine {
+        &mut self.web_engine
+    }
+
+    /// Returns the active [`LayoutViewport`] metrics (logical viewport size, display DPI
+    /// `scale_factor`, and accessibility `font_scale`) synchronized onto the web engine.
+    #[must_use]
+    pub const fn engine_viewport_metrics(&self) -> LayoutViewport {
+        self.web_engine.viewport_metrics()
+    }
+
+    /// Forwards this application's current logical viewport dimensions, display `scale_factor`,
+    /// and accessibility `font_scale` to an external [`PureRustWebEngine`] via
+    /// [`PureRustWebEngine::set_viewport_metrics`].
+    pub fn sync_web_engine_metrics(&self, engine: &mut PureRustWebEngine) {
+        let layout = self.ui.layout();
+        engine.set_viewport_metrics(
+            layout.viewport.width,
+            layout.viewport.height,
+            layout.scale_metrics.scale_factor,
+            layout.scale_metrics.font_scale,
+        );
+    }
+
+    fn sync_web_engine_viewport_metrics(&mut self) {
+        let layout = self.ui.layout();
+        self.web_engine.set_viewport_metrics(
+            layout.viewport.width,
+            layout.viewport.height,
+            layout.scale_metrics.scale_factor,
+            layout.scale_metrics.font_scale,
+        );
+    }
+
+    /// Updates viewport dimensions and safe-area insets (e.g., window resize or mobile orientation
+    /// change), forwarding the updated logical dimensions, `scale_factor`, and active `font_scale`
+    /// to both [`HeadlessUiShell`] and [`PureRustWebEngine`].
     pub fn handle_viewport_resize(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
         self.ui.update_viewport(viewport, safe_area);
+        self.sync_web_engine_viewport_metrics();
     }
 
     /// Opens a new tab in the shared session manager after validating `url` against the
@@ -1561,5 +1623,173 @@ mod tests {
             TabState::Ready
         );
         assert!(!app.ui().emergency_stop_triggered());
+    }
+
+    #[test]
+    fn update_settings_font_scale_immediately_updates_layout_and_web_engine_metrics() {
+        use web_engine::WebEngineBackend;
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 2.0),
+        );
+
+        let initial_layout = app.layout();
+        assert!((initial_layout.scale_metrics.scale_factor - 2.0).abs() < f32::EPSILON);
+        assert!((initial_layout.scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(initial_layout.min_touch_target_px, 32);
+        assert_eq!(initial_layout.scale_metrics.min_touch_target_physical_px, 64);
+
+        let initial_engine = app.engine_viewport_metrics();
+        assert_eq!(initial_engine, LayoutViewport::new(1440, 900, 2.0, 1.0));
+
+        // Load HTML into the synchronized web engine to verify live layout & Set-of-Mark scaling.
+        app.web_engine_mut().load_html(
+            "https://docs.rust-browser.dev/guide",
+            r#"<html><body>
+                <h1>Cross-Device Architecture</h1>
+                <p>High-DPI scaling and 200% accessibility text zoom preserve readable line wrapping.</p>
+                <button>Submit Feedback</button>
+            </body></html>"#,
+        );
+        let som_1x = app.web_engine().capture_set_of_mark(1440, 900);
+        assert_eq!(som_1x.items.len(), 1);
+        let button_height_1x = som_1x.items[0].bounds.height;
+
+        // Updating font_scale to 2.0 must immediately update UI scale metrics and web-engine layout
+        // without calling handle_viewport_resize.
+        let mut settings = app.settings().clone();
+        settings.font_scale = 2.0;
+        app.update_settings(settings);
+
+        let zoomed_layout = app.layout();
+        assert_eq!(zoomed_layout.mode, LayoutMode::DesktopMultiPane);
+        assert!((zoomed_layout.scale_metrics.scale_factor - 2.0).abs() < f32::EPSILON);
+        assert!((zoomed_layout.scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
+        assert!(
+            zoomed_layout.scale_metrics.chrome_font_size_px
+                > initial_layout.scale_metrics.chrome_font_size_px
+        );
+        assert!(
+            zoomed_layout.scale_metrics.chrome_bar_height_px
+                > initial_layout.scale_metrics.chrome_bar_height_px
+        );
+        assert_eq!(zoomed_layout.min_touch_target_px, 64);
+        assert_eq!(
+            zoomed_layout.scale_metrics.min_touch_target_physical_px,
+            128
+        );
+
+        let zoomed_engine = app.engine_viewport_metrics();
+        assert_eq!(zoomed_engine, LayoutViewport::new(1440, 900, 2.0, 2.0));
+
+        let som_2x = app.web_engine().capture_set_of_mark(1440, 900);
+        assert_eq!(som_2x.items.len(), 1);
+        assert!(
+            som_2x.items[0].bounds.height > button_height_1x,
+            "200% font_scale must enlarge interactive button height ({} -> {})",
+            button_height_1x,
+            som_2x.items[0].bounds.height
+        );
+    }
+
+    #[test]
+    fn handle_viewport_resize_scales_physical_touch_targets_and_engine_across_profiles() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        );
+
+        // Desktop at 1x, 2x, 3x
+        assert_eq!(app.layout().mode, LayoutMode::DesktopMultiPane);
+        assert_eq!(app.layout().min_touch_target_px, 32);
+        assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 32);
+
+        app.handle_viewport_resize(
+            ViewportSize::new(1440, 900, 2.0),
+            SafeAreaInsets::default(),
+        );
+        assert_eq!(app.layout().mode, LayoutMode::DesktopMultiPane);
+        assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 64);
+        assert_eq!(
+            app.engine_viewport_metrics(),
+            LayoutViewport::new(1440, 900, 2.0, 1.0)
+        );
+
+        app.handle_viewport_resize(
+            ViewportSize::new(1440, 900, 3.0),
+            SafeAreaInsets::default(),
+        );
+        assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 96);
+        assert_eq!(
+            app.engine_viewport_metrics(),
+            LayoutViewport::new(1440, 900, 3.0, 1.0)
+        );
+
+        // Tablet at 2x and 3x
+        app.handle_viewport_resize(
+            ViewportSize::new(820, 1180, 2.0),
+            SafeAreaInsets::default(),
+        );
+        assert_eq!(app.layout().mode, LayoutMode::TabletSplitView);
+        assert_eq!(app.layout().min_touch_target_px, 44);
+        assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 88);
+        assert_eq!(
+            app.engine_viewport_metrics(),
+            LayoutViewport::new(820, 1180, 2.0, 1.0)
+        );
+
+        app.handle_viewport_resize(
+            ViewportSize::new(820, 1180, 3.0),
+            SafeAreaInsets::default(),
+        );
+        assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 132);
+        assert_eq!(
+            app.engine_viewport_metrics(),
+            LayoutViewport::new(820, 1180, 3.0, 1.0)
+        );
+
+        // Phone at 2x and 3x
+        app.handle_viewport_resize(
+            ViewportSize::new(390, 844, 2.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        assert_eq!(app.layout().mode, LayoutMode::PhoneCompactSinglePane);
+        assert_eq!(app.layout().min_touch_target_px, 48);
+        assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 96);
+        assert_eq!(
+            app.engine_viewport_metrics(),
+            LayoutViewport::new(390, 844, 2.0, 1.0)
+        );
+
+        app.handle_viewport_resize(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 144);
+        assert_eq!(
+            app.engine_viewport_metrics(),
+            LayoutViewport::new(390, 844, 3.0, 1.0)
+        );
+
+        // External PureRustWebEngine synchronization helper matches active metrics.
+        let mut external_engine = PureRustWebEngine::new();
+        app.sync_web_engine_metrics(&mut external_engine);
+        assert_eq!(
+            external_engine.viewport_metrics(),
+            app.engine_viewport_metrics()
+        );
     }
 }

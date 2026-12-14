@@ -1559,6 +1559,7 @@ name = "file-normalizer"
 version = "0.1.0"
 dependencies = [
  "browser-core",
+ "miniz_oxide",
  "ocrs",
  "serde",
  "serde_json",
@@ -4644,6 +4645,7 @@ dependencies = [
  "adblock",
  "boa_engine",
  "html5ever",
+ "miniz_oxide",
  "serde",
  "serde_json",
  "taffy",

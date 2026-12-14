@@ -601,3 +601,164 @@ fn suspended_tab_2_engine_future_does_not_block_tab_1_or_registry() {
         other => panic!("expected Tab 2 navigation to finish, got {other:?}"),
     }
 }
+
+struct BarrierOnDomReadyHook {
+    barrier: Arc<std::sync::Barrier>,
+}
+
+impl browser_core::LifecycleHook for BarrierOnDomReadyHook {
+    fn name(&self) -> &'static str {
+        "barrier-on-dom-ready"
+    }
+
+    fn on_event(&self, event: &browser_core::LifecycleEvent) -> browser_core::HookDecision {
+        if matches!(event, browser_core::LifecycleEvent::OnDomReady { .. }) {
+            self.barrier.wait();
+        }
+        browser_core::HookDecision::Continue
+    }
+}
+
+#[test]
+fn concurrent_multi_tab_navigate_runs_commit_navigate_in_parallel_under_read_core() {
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let orch = Arc::new(AsyncSharedStateOrchestrator::new(
+        AsyncMockWebEngineFactory::new(),
+    ));
+    orch.register_hook(BarrierOnDomReadyHook { barrier });
+    orch.register_tab(TabId(1), StoragePartitionId("p1".to_owned()))
+        .expect("tab 1");
+    orch.register_tab(TabId(2), StoragePartitionId("p2".to_owned()))
+        .expect("tab 2");
+
+    // Both threads enter `commit_navigate` -> `OnDomReady` simultaneously.
+    // If `navigate` held `write_core()`, the 2-party barrier would deadlock.
+    let orch1 = Arc::clone(&orch);
+    let orch2 = Arc::clone(&orch);
+    let t1 = std::thread::spawn(move || {
+        poll_ready(
+            orch1.handle_tool_call(
+                McpToolCall::navigate("https://tab1.example.org", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(1)),
+            ),
+        )
+    });
+    let t2 = std::thread::spawn(move || {
+        poll_ready(
+            orch2.handle_tool_call(
+                McpToolCall::navigate("https://tab2.example.org", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(2)),
+            ),
+        )
+    });
+
+    let r1 = t1
+        .join()
+        .expect("tab 1 thread")
+        .expect("tab 1 navigate succeeds");
+    let r2 = t2
+        .join()
+        .expect("tab 2 thread")
+        .expect("tab 2 navigate succeeds");
+    assert!(r1.success);
+    assert!(r2.success);
+
+    let events = orch.drain_subscription_events(&crate::SubscriptionFilter::default());
+    assert_eq!(events.len(), 2);
+}
+
+struct BarrierNormalizer {
+    entered: Arc<std::sync::Barrier>,
+    release: Arc<std::sync::Barrier>,
+}
+
+impl file_normalizer::DocumentNormalizer for BarrierNormalizer {
+    fn supports_mime(&self, mime_type: &str) -> bool {
+        file_normalizer::PlainTextNormalizer.supports_mime(mime_type)
+    }
+
+    fn normalize(
+        &self,
+        input: &file_normalizer::NormalizationInput,
+    ) -> Result<file_normalizer::NormalizedBundle, file_normalizer::NormalizerError> {
+        self.entered.wait();
+        self.release.wait();
+        file_normalizer::PlainTextNormalizer.normalize(input)
+    }
+}
+
+#[test]
+fn grounding_runs_document_normalizer_with_zero_orchestrator_locks_held() {
+    let entered = Arc::new(std::sync::Barrier::new(3));
+    let release = Arc::new(std::sync::Barrier::new(3));
+    let orch = Arc::new(
+        AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new()).with_normalizer(
+            BarrierNormalizer {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        ),
+    );
+    orch.register_tab(TabId(1), StoragePartitionId("p1".to_owned()))
+        .expect("tab 1");
+    orch.register_tab(TabId(2), StoragePartitionId("p2".to_owned()))
+        .expect("tab 2");
+
+    let orch1 = Arc::clone(&orch);
+    let orch2 = Arc::clone(&orch);
+    let t1 = std::thread::spawn(move || {
+        poll_ready(orch1.ground(GroundingRequest {
+            url: "https://ground-tab1.example.org".to_owned(),
+            tab_id: Some(TabId(1)),
+            trust: TrustLevel::UserDirect,
+            include_set_of_mark: false,
+            viewport_width: 800,
+            viewport_height: 600,
+        }))
+    });
+    let t2 = std::thread::spawn(move || {
+        poll_ready(orch2.ground(GroundingRequest {
+            url: "https://ground-tab2.example.org".to_owned(),
+            tab_id: Some(TabId(2)),
+            trust: TrustLevel::UserDirect,
+            include_set_of_mark: false,
+            viewport_width: 800,
+            viewport_height: 600,
+        }))
+    });
+
+    // Wait until BOTH Tab 1 and Tab 2 are concurrently inside `DocumentNormalizer::normalize`.
+    entered.wait();
+
+    // While both tabs are actively inside `normalize()`, verify that neither `core` (write lock)
+    // nor either tab's `session.state` lock is held.
+    orch.set_client_capabilities(crate::ClientCapabilities {
+        supports_input_required: true,
+        ..crate::ClientCapabilities::default()
+    });
+    assert!(orch.client_capabilities().supports_input_required);
+    assert!(matches!(
+        orch.tab_handoff_state(TabId(1)),
+        Ok(HandoffState::Active { .. })
+    ));
+    assert!(matches!(
+        orch.tab_handoff_state(TabId(2)),
+        Ok(HandoffState::Active { .. })
+    ));
+
+    // Release both normalizer calls so grounding completes.
+    release.wait();
+
+    let r1 = t1
+        .join()
+        .expect("tab 1 thread")
+        .expect("tab 1 ground succeeds");
+    let r2 = t2
+        .join()
+        .expect("tab 2 thread")
+        .expect("tab 2 ground succeeds");
+    assert_eq!(r1.url, "https://ground-tab1.example.org");
+    assert_eq!(r2.url, "https://ground-tab2.example.org");
+    assert!(r1.normalized_bundle.is_some());
+    assert!(r2.normalized_bundle.is_some());
+}

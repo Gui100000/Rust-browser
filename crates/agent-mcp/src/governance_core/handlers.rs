@@ -142,8 +142,7 @@ pub(crate) fn execute_action_log_query(
     arguments: &serde_json::Value,
 ) -> Result<McpToolResponse, AgentError> {
     let filter = parse_action_log_filter(arguments)?;
-    let total_matching = store.count(&filter);
-    let entries = store.query(&filter);
+    let (total_matching, entries) = store.query_with_total(&filter);
     Ok(McpToolResponse {
         success: true,
         payload: json!({

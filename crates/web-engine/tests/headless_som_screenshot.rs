@@ -94,7 +94,8 @@ fn parse_and_verify_png(bytes: &[u8]) -> ParsedPng<'_> {
     assert!(saw_iend, "missing IEND chunk");
     assert_eq!(offset, bytes.len(), "trailing bytes after IEND");
 
-    // Verify RFC 1950 zlib header check bits and inflate stored blocks to verify Adler-32.
+    // Verify RFC 1950 zlib header check bits and inflate via miniz_oxide to verify Adler-32 and
+    // exact RGBA8 scanline length.
     assert!(idat_payload.len() >= 6, "IDAT zlib stream too short");
     let cmf = idat_payload[0];
     let flg = idat_payload[1];
@@ -105,49 +106,25 @@ fn parse_and_verify_png(bytes: &[u8]) -> ParsedPng<'_> {
         "invalid zlib header FCHECK"
     );
 
-    let mut zpos = 2usize;
-    let zend = idat_payload.len() - 4;
-    let mut inflated = Vec::new();
-    let mut saw_final = false;
-    while zpos < zend {
-        let header = idat_payload[zpos];
-        zpos += 1;
-        let is_final = (header & 0x01) != 0;
-        let btype = (header >> 1) & 0x03;
-        assert_eq!(btype, 0, "expected deflate stored block (BTYPE=00)");
-        assert!(zpos + 4 <= zend, "truncated stored block header");
-        let len = u16::from_le_bytes(idat_payload[zpos..zpos + 2].try_into().unwrap());
-        let nlen = u16::from_le_bytes(idat_payload[zpos + 2..zpos + 4].try_into().unwrap());
-        assert_eq!(len, !nlen, "invalid stored block NLEN complement");
-        zpos += 4;
-        let len_usize = usize::from(len);
-        assert!(zpos + len_usize <= zend, "truncated stored block data");
-        inflated.extend_from_slice(&idat_payload[zpos..zpos + len_usize]);
-        zpos += len_usize;
-        if is_final {
-            saw_final = true;
-            break;
-        }
-    }
-    assert!(saw_final, "missing final deflate block");
-    assert_eq!(zpos, zend, "unexpected trailing bytes before Adler-32");
-
-    let expected_adler = u32::from_be_bytes(idat_payload[zend..].try_into().unwrap());
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in &inflated {
-        s1 = (s1 + u32::from(b)) % 65_521;
-        s2 = (s2 + s1) % 65_521;
-    }
-    let actual_adler = (s2 << 16) | s1;
-    assert_eq!(actual_adler, expected_adler, "zlib Adler-32 mismatch");
-
-    let expected_scanline_bytes = (height as usize) * (1 + (width as usize) * 4);
+    let row_bytes = (width as usize) * 4;
+    let expected_scanline_bytes = (height as usize) * (1 + row_bytes);
+    let inflated = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+        &idat_payload,
+        expected_scanline_bytes,
+    )
+    .expect("IDAT zlib stream must inflate cleanly with valid Adler-32");
     assert_eq!(
         inflated.len(),
         expected_scanline_bytes,
         "inflated scanline byte count must match RGBA8 dimensions"
     );
+    for y in 0..(height as usize) {
+        let filter_byte = inflated[y * (1 + row_bytes)];
+        assert!(
+            filter_byte <= 4,
+            "invalid PNG scanline filter byte {filter_byte} on row {y}"
+        );
+    }
 
     ParsedPng {
         width,

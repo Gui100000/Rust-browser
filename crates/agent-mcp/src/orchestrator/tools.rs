@@ -353,7 +353,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         correlation_id,
                     )
                 };
-                self.unwrap_gate(commit_outcome)
+                let (resp, subscription_event) = self.unwrap_gate(commit_outcome)?;
+                if let Some(event) = subscription_event {
+                    self.services.enqueue_subscription_event(event);
+                }
+                Ok(resp)
             }
             "get_semantic_diff" => {
                 let prepared = GovernanceCore::prepare_get_semantic_diff(&call.arguments)?;
@@ -516,6 +520,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let current_url = self.engine.current_url().to_owned();
         let current_graph = self.engine.extract_semantic_graph();
 
+        let normalized_bundle = GovernanceCore::normalize_graph_for_ground(
+            &*self.core.normalizer,
+            &current_url,
+            &current_graph,
+        );
+
         let commit_outcome = {
             let tab = self
                 .tabs
@@ -530,6 +540,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 can_emit,
                 current_url,
                 current_graph,
+                normalized_bundle,
                 actor,
                 request.trust,
                 correlation_id,

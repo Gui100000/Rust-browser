@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use browser_core::{ActorIdentity, AuditEventKind, AuditOutcome, HandoffState, TabId, TrustLevel};
 use serde_json::json;
 use web_engine::{AsyncWebEngineBackend, WebEngineFactory};
@@ -361,7 +363,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 let compatibility_diagnostics = engine.diagnostics().await;
 
                 let commit_res = {
-                    let mut core = self.write_core();
+                    let core = self.read_core();
                     let mut state = session.lock_state();
                     let can_emit = state.handoff.can_emit_agent_updates();
                     let TabSessionState {
@@ -385,7 +387,12 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     )
                 };
                 match commit_res {
-                    GateOutcome::Proceed(resp) => Ok((target_tab, resp)),
+                    GateOutcome::Proceed((resp, subscription_event)) => {
+                        if let Some(event) = subscription_event {
+                            self.services.enqueue_subscription_event(event);
+                        }
+                        Ok((target_tab, resp))
+                    }
                     GateOutcome::Reject {
                         error,
                         trigger_handoff,
@@ -650,9 +657,9 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         let target_tab = session.tab_id;
         let mode = Self::check_tab_active_and_mode(&session)?;
 
-        let prepared = {
+        let (prepared, normalizer) = {
             let core = self.read_core();
-            core.prepare_ground(
+            let prepared = core.prepare_ground(
                 &self.services,
                 target_tab,
                 mode,
@@ -660,7 +667,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 &request,
                 actor,
                 correlation_id,
-            )
+            );
+            (prepared, Arc::clone(&core.normalizer))
         };
         let prepared = match prepared {
             GateOutcome::Proceed(p) => p,
@@ -683,6 +691,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             .unwrap_or_else(|| prepared.validated_url.as_str().to_owned());
         let current = engine.extract_semantic_graph().await;
 
+        // Run document normalization outside both `read_core()` and `session.lock_state()`.
+        let normalized_bundle =
+            GovernanceCore::normalize_graph_for_ground(&*normalizer, &current_url, &current);
+
         let committed = {
             let core = self.read_core();
             let mut state = session.lock_state();
@@ -701,6 +713,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 can_emit,
                 current_url,
                 current,
+                normalized_bundle,
                 actor,
                 request.trust,
                 correlation_id,

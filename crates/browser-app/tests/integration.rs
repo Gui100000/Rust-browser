@@ -388,3 +388,214 @@ fn browser_app_ingestion_enforces_uri_validation_and_mandatory_taint_provenance(
     assert_eq!(tainted_media.trust(), TrustLevel::UntrustedWebContent);
     assert_eq!(tainted_media.provenance(), "https://example.org/banner.png");
 }
+
+#[test]
+fn browser_app_end_to_end_touch_pointer_keyboard_and_form_factor_routing() {
+    use browser_core::{DeviceFormFactor, TabManager, TaintDecision};
+    use browser_ui::{
+        ChromeFocusTarget, ChromePlacement, InputEvent, InputOutcome, PointerButton,
+        SafetyPromptActionKind, SafetyPromptModel, SwipeDirection, UiCommand,
+    };
+
+    // 1. Form-factor override forces Phone layout on a 1440x900 desktop viewport and survives resize.
+    let mut phone_app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            default_homepage: "https://root.example".to_owned(),
+            form_factor_override: Some(DeviceFormFactor::Phone),
+            ..BrowserConfig::default()
+        },
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    assert_eq!(phone_app.layout().mode, LayoutMode::PhoneCompactSinglePane);
+    assert_eq!(
+        phone_app.layout().chrome_placement,
+        ChromePlacement::BottomReachableBar
+    );
+
+    phone_app.handle_viewport_resize(
+        ViewportSize::new(390, 844, 3.0),
+        SafeAreaInsets {
+            top: 47,
+            bottom: 34,
+            left: 0,
+            right: 0,
+        },
+    );
+    let phone_layout = phone_app.layout();
+    assert_eq!(phone_layout.mode, LayoutMode::PhoneCompactSinglePane);
+    assert_eq!(phone_layout.min_touch_target_px, 48);
+    assert!(phone_layout
+        .safe_area_rect
+        .contains_rect(&phone_layout.chrome_bar_rect));
+    assert!(phone_layout
+        .safe_area_rect
+        .contains_rect(&phone_layout.web_viewport_rect));
+    assert!(!phone_layout
+        .chrome_bar_rect
+        .intersects(&phone_layout.web_viewport_rect));
+
+    let root_tab = phone_app.tabs().active_tab().expect("root tab").id;
+    let child_tab = phone_app
+        .open_child_tab(root_tab, "https://child.example")
+        .expect("child tab");
+    assert_eq!(phone_app.ui().url_bar().value, "https://child.example");
+
+    // 2. TouchSwipe Right opens phone tab drawer; TouchTap on expand chevron collapses root_tab;
+    //    TouchTap on root tab row selects root_tab; TouchSwipe Left closes the drawer.
+    assert_eq!(
+        phone_app.handle_input_command(InputEvent::TouchSwipe {
+            direction: SwipeDirection::Right,
+            distance_px: 72.0,
+        }),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::TabTree,
+        }
+    );
+    assert!(phone_app.ui().is_tab_drawer_open());
+
+    let chevron_center = phone_app
+        .ui()
+        .tab_expand_toggle_rect(0)
+        .expect("root tab expand chevron")
+        .center();
+    assert_eq!(
+        phone_app.handle_input_command(InputEvent::TouchTap {
+            x: chevron_center.0,
+            y: chevron_center.1,
+            finger_id: 1,
+        }),
+        InputOutcome::Command(UiCommand::ToggleTabExpanded {
+            tab_id: root_tab,
+            expanded: false,
+        })
+    );
+    assert!(!phone_app.tabs().get_tab(root_tab).expect("root").expanded);
+    assert!(!phone_app.ui().tab_tree().node(child_tab).expect("child").visible);
+
+    let root_row = phone_app.ui().tab_row_rect(0).expect("root row");
+    // Tap to the right of the expand chevron to select the tab row itself.
+    let select_x = (root_row.right().saturating_sub(8)) as f32;
+    let select_y = root_row.center().1;
+    assert_eq!(
+        phone_app.handle_input_command(InputEvent::TouchTap {
+            x: select_x,
+            y: select_y,
+            finger_id: 1,
+        }),
+        InputOutcome::Command(UiCommand::SelectTab { tab_id: root_tab })
+    );
+    assert_eq!(phone_app.tabs().active_tab().expect("active").id, root_tab);
+    assert_eq!(phone_app.orchestrator().active_tab_id(), root_tab);
+    assert_eq!(phone_app.ui().url_bar().value, "https://root.example");
+
+    assert_eq!(
+        phone_app.handle_input_command(InputEvent::TouchSwipe {
+            direction: SwipeDirection::Left,
+            distance_px: 72.0,
+        }),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::WebViewport,
+        }
+    );
+    assert!(!phone_app.ui().is_tab_drawer_open());
+
+    // 3. TouchTap and TouchSwipe::Down on bottom-sheet SafetyPromptModel keep taint gates fail-closed.
+    let decision = TaintDecision::RequireHumanApproval {
+        reason: "untrusted form submission".to_owned(),
+    };
+    let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout")
+        .expect("prompt for RequireHumanApproval");
+    let prompt_geom = prompt.compute_layout(&phone_app.layout());
+    phone_app.ui_mut().open_safety_prompt(prompt);
+
+    let deny_center = prompt_geom.action_rects[0].center();
+    assert_eq!(
+        phone_app.handle_input_command(InputEvent::TouchTap {
+            x: deny_center.0,
+            y: deny_center.1,
+            finger_id: 1,
+        }),
+        InputOutcome::Command(UiCommand::ResolveSafetyPrompt {
+            action: SafetyPromptActionKind::Deny,
+        })
+    );
+    assert!(phone_app.ui().active_safety_prompt().is_none());
+
+    // Re-open and dismiss with downward swipe.
+    let prompt2 = SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout")
+        .expect("second prompt");
+    phone_app.ui_mut().open_safety_prompt(prompt2);
+    assert_eq!(
+        phone_app.handle_input_command(InputEvent::TouchSwipe {
+            direction: SwipeDirection::Down,
+            distance_px: 80.0,
+        }),
+        InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+    );
+    assert!(phone_app.ui().active_safety_prompt().is_none());
+
+    // 4. Desktop PointerClick on docked tab sidebar and EmergencyStop button, plus resize focus reconciliation.
+    let mut desktop_app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            default_homepage: "https://first.example".to_owned(),
+            ..BrowserConfig::default()
+        },
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    let first_tab = desktop_app.tabs().active_tab().expect("first").id;
+    let second_tab = desktop_app
+        .open_tab("https://second.example")
+        .expect("second");
+    assert_eq!(desktop_app.orchestrator().active_tab_id(), second_tab);
+
+    let first_row_center = desktop_app.ui().tab_row_rect(0).expect("first row").center();
+    assert_eq!(
+        desktop_app.handle_input_command(InputEvent::PointerClick {
+            x: first_row_center.0,
+            y: first_row_center.1,
+            button: PointerButton::Primary,
+        }),
+        InputOutcome::Command(UiCommand::SelectTab { tab_id: first_tab })
+    );
+    assert_eq!(desktop_app.tabs().active_tab().expect("active").id, first_tab);
+    assert_eq!(desktop_app.orchestrator().active_tab_id(), first_tab);
+    assert_eq!(desktop_app.ui().url_bar().value, "https://first.example");
+    assert_eq!(
+        desktop_app.ui().focus_state().active_target,
+        ChromeFocusTarget::TabItem(first_tab)
+    );
+
+    // Resizing desktop (focused on TabItem) down to phone reconciles focus to WebViewport.
+    desktop_app.handle_viewport_resize(
+        ViewportSize::new(390, 844, 3.0),
+        SafeAreaInsets::default(),
+    );
+    assert_eq!(
+        desktop_app.layout().mode,
+        LayoutMode::PhoneCompactSinglePane
+    );
+    assert_eq!(
+        desktop_app.ui().focus_state().active_target,
+        ChromeFocusTarget::WebViewport
+    );
+
+    // Clicking EmergencyStopButton via PointerClick triggers Zero-Token Sleep end-to-end.
+    let stop_center = desktop_app.layout().emergency_stop_rect.center();
+    assert_eq!(
+        desktop_app.handle_input_command(InputEvent::PointerClick {
+            x: stop_center.0,
+            y: stop_center.1,
+            button: PointerButton::Primary,
+        }),
+        InputOutcome::Command(UiCommand::EmergencyStop)
+    );
+    assert_eq!(
+        desktop_app.status_summary().handoff_badge,
+        "Waiting for Human (Zero-Token Sleep)"
+    );
+    assert!(!desktop_app.orchestrator().handoff().can_emit_agent_updates());
+}

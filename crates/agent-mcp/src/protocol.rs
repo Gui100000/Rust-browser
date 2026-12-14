@@ -399,6 +399,39 @@ impl McpToolCall {
         }
     }
 
+    /// Creates an MCP `run_wasi_tool` call targeting `module_id` with explicit [`TrustLevel`].
+    #[must_use]
+    pub fn run_wasi_tool(module_id: impl Into<String>, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "run_wasi_tool".to_owned(),
+            arguments: serde_json::json!({ "module_id": module_id.into() }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `run_terminal_command` call targeting `program` and `args` with explicit [`TrustLevel`].
+    #[must_use]
+    pub fn run_terminal_command(
+        program: impl Into<String>,
+        args: Vec<String>,
+        trust: TrustLevel,
+    ) -> Self {
+        Self {
+            tool_name: "run_terminal_command".to_owned(),
+            arguments: serde_json::json!({
+                "program": program.into(),
+                "args": args,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
     /// Targets this MCP tool call at a specific registered [`TabId`].
     #[must_use]
     pub const fn with_tab_id(mut self, tab_id: TabId) -> Self {

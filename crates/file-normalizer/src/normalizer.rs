@@ -1,4 +1,8 @@
+//! Core document normalization trait, input/error types, and Pure-Rust plain-text/Markdown
+//! normalizer.
+
 use std::collections::BTreeMap;
+use std::fmt;
 
 use thiserror::Error;
 use web_engine::{AriaRole, NodeId, SemanticGraph, SemanticNode};
@@ -11,25 +15,66 @@ use crate::bundle::{
 /// Errors returned during document normalization.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum NormalizerError {
+    /// The input MIME type is not supported by this normalizer.
     #[error("unsupported MIME type: {0}")]
     UnsupportedMimeType(String),
 
+    /// Document parsing, I/O, size-limit validation, or format conversion failed.
     #[error("document conversion failed: {0}")]
     ConversionFailed(String),
 
+    /// Local BM25 indexing or query execution failed.
     #[error("BM25 search index error: {0}")]
     SearchError(String),
 }
 
 /// Input payload passed to a [`DocumentNormalizer`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The [`fmt::Debug`] implementation intentionally summarizes `content` by byte length
+/// instead of dumping raw unbounded document payloads.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NormalizationInput {
+    /// Source URI or `file://` path identifying the document origin.
     pub source_uri: String,
+    /// Declared or inferred MIME type (e.g. `"text/markdown"`, `"text/html"`).
     pub mime_type: String,
+    /// Raw UTF-8 document text to normalize.
     pub content: String,
 }
 
+impl fmt::Debug for NormalizationInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NormalizationInput")
+            .field("source_uri", &self.source_uri)
+            .field("mime_type", &self.mime_type)
+            .field("content_bytes", &self.content.len())
+            .finish()
+    }
+}
+
 /// Trait boundary for Pure-Rust document normalizers (`yolowdoc`, `yolowpdf`, `ocrs` in Phase 2+).
+///
+/// # Examples
+///
+/// ```
+/// use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
+///
+/// fn normalize_any(
+///     normalizer: &dyn DocumentNormalizer,
+///     input: &NormalizationInput,
+/// ) -> usize {
+///     assert!(normalizer.supports_mime(&input.mime_type));
+///     normalizer.normalize(input).expect("should normalize").code_blocks.len()
+/// }
+///
+/// let input = NormalizationInput {
+///     source_uri: "file:///snippet.md".to_owned(),
+///     mime_type: "text/markdown".to_owned(),
+///     content: "```rust\nfn answer() -> u32 {\n    42\n}\n```\n".to_owned(),
+/// };
+///
+/// assert_eq!(normalize_any(&PlainTextNormalizer, &input), 1);
+/// ```
 pub trait DocumentNormalizer: Send + Sync {
     /// Returns `true` if this normalizer handles the given MIME type.
     fn supports_mime(&self, mime_type: &str) -> bool;
@@ -48,6 +93,26 @@ pub trait DocumentNormalizer: Send + Sync {
 }
 
 /// Pure-Rust plain-text & Markdown normalizer preserving 100% indentation in fenced code blocks.
+///
+/// # Examples
+///
+/// ```
+/// use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
+///
+/// let input = NormalizationInput {
+///     source_uri: "file:///example.md".to_owned(),
+///     mime_type: "text/markdown".to_owned(),
+///     content: "```python\ndef greet():\n    return \"hi\"\n```\n".to_owned(),
+/// };
+///
+/// let bundle = PlainTextNormalizer
+///     .normalize(&input)
+///     .expect("markdown should normalize");
+///
+/// assert_eq!(bundle.code_blocks.len(), 1);
+/// assert!(bundle.code_blocks[0].indentation_preserved);
+/// assert_eq!(bundle.code_blocks[0].content, "def greet():\n    return \"hi\"");
+/// ```
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlainTextNormalizer;
 

@@ -31,6 +31,33 @@ pub struct SlicedChunk {
 }
 
 /// Pure-Rust zero-dependency Okapi BM25 Markdown slicer using `std` collections only.
+///
+/// # Examples
+///
+/// ````
+/// use file_normalizer::Bm25Slicer;
+///
+/// let md = "\
+/// # Security
+///
+/// The taint firewall blocks untrusted prompt injection payloads.
+///
+/// ```python
+/// def check():
+///     return True
+/// ```
+///
+/// # Rendering
+///
+/// GPU frame pacing runs at 120Hz.
+/// ";
+///
+/// let slicer = Bm25Slicer::new();
+/// let chunks = slicer.slice(md, "taint firewall", 256);
+/// assert!(!chunks.is_empty());
+/// assert!(chunks[0].content.contains("taint firewall"));
+/// assert!(chunks.iter().map(|c| c.byte_len).sum::<usize>() <= 256);
+/// ````
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bm25Slicer {
     /// Term frequency saturation parameter (default: `1.2`).

@@ -17,6 +17,8 @@
 //!   tagged as untrusted (`untrusted_source = true`, `provenance`) to preserve the
 //!   anti-prompt-injection boundary.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use web_engine::dom::MAX_DOM_DEPTH;
 use web_engine::{DomDocument, DomNodeData, DomNodeId};
@@ -83,8 +85,11 @@ pub enum VideoDiagnosticCode {
 /// Structured compatibility or safety diagnostic recorded in [`VideoManifest::diagnostics`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoDiagnostic {
+    /// Machine-readable diagnostic classification.
     pub code: VideoDiagnosticCode,
+    /// Human-readable explanation of the diagnostic condition.
     pub message: String,
+    /// Optional codec identifier (FourCC or CodecID) related to this diagnostic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
 }
@@ -92,15 +97,21 @@ pub struct VideoDiagnostic {
 /// Metadata for a single video track extracted from a container header.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoTrackInfo {
+    /// Container-assigned numeric track identifier.
     pub track_id: u32,
+    /// Detected video codec identifier (e.g. `"avc1"`, `"V_VP9"`), if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
+    /// Coded video frame width in pixels, if present in container metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    /// Coded video frame height in pixels, if present in container metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Track duration in seconds, if present in container metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<f64>,
+    /// ISO 639 language tag for the track, if declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
 }
@@ -108,15 +119,21 @@ pub struct VideoTrackInfo {
 /// Metadata for an audio track demuxed from a video container (ready for Symphonia handoff).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoAudioTrackInfo {
+    /// Container-assigned numeric track identifier.
     pub track_id: u32,
+    /// Detected audio codec identifier (e.g. `"mp4a"`, `"A_OPUS"`), if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
+    /// Audio sample rate in Hertz, if present in container metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate_hz: Option<u32>,
+    /// Number of audio channels, if present in container metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<u16>,
+    /// Track duration in seconds, if present in container metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<f64>,
+    /// ISO 639 language tag for the track, if declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// Indicates whether this audio track can be handed off to an audio pipeline (e.g. Symphonia).
@@ -126,11 +143,15 @@ pub struct VideoAudioTrackInfo {
 /// Subtitle or caption track extracted from HTML `<track>` or container metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoCaptionTrack {
+    /// Track kind (e.g. `"subtitles"`, `"captions"`, `"descriptions"`).
     pub kind: String,
+    /// Optional BCP-47 language tag from the HTML `srclang` attribute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub srclang: Option<String>,
+    /// Optional human-readable label for the caption track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Optional source URI pointing to the external WebVTT/SRT file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub src: Option<String>,
     /// Cleaned plain text extracted from WebVTT or SRT cues for BM25 indexing.
@@ -144,31 +165,43 @@ pub struct VideoCaptionTrack {
 /// Sampled keyframe or poster image reference recorded in [`VideoManifest::keyframes`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoKeyframe {
+    /// Presentation timestamp of the keyframe in seconds (`0.0` for poster images).
     pub timestamp_secs: f64,
+    /// Optional URI or local filesystem path to the keyframe or poster image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Declared or inferred image MIME type (e.g. `"image/jpeg"`, `"image/png"`).
     pub mime_type: String,
+    /// Optional frame width in pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    /// Optional frame height in pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Optional textual description or caption for this keyframe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// `true` when this entry originated from the video's poster or cover image.
     pub is_poster: bool,
 }
 
 /// Candidate `<source>` URI and MIME type associated with an HTML `<video>` element.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoSourceCandidate {
+    /// Source URI declared on `<video src>` or `<source src>`.
     pub src: String,
+    /// Declared or inferred MIME type for this candidate source.
     pub mime_type: String,
 }
 
 /// Configurable resource limits enforced during video, caption, and poster extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoExtractionLimits {
+    /// Maximum raw container size in bytes inspected during header parsing.
     pub max_file_bytes: usize,
+    /// Maximum caption payload size in bytes before truncation.
     pub max_caption_bytes: usize,
+    /// Maximum poster image download size in bytes.
     pub max_poster_bytes: usize,
 }
 
@@ -222,29 +255,43 @@ impl VideoExtractionLimits {
 /// boundary when consumed by AI agents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoManifest {
+    /// Primary source URI or `file://` path of the video asset.
     pub source_uri: String,
+    /// Detected container or embedding format.
     pub container_format: VideoContainerFormat,
+    /// Declared or inferred video MIME type (e.g. `"video/mp4"`, `"video/webm"`).
     pub mime_type: String,
+    /// Total video duration in seconds, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<f64>,
+    /// Display or coded video width in pixels, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    /// Display or coded video height in pixels, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Poster image URI declared on HTML `<video poster="...">`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster_uri: Option<String>,
+    /// Optional local filesystem path where the poster image was persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster_local_path: Option<String>,
+    /// All candidate media sources discovered for this video.
     #[serde(default)]
     pub sources: Vec<VideoSourceCandidate>,
+    /// Demuxed video track metadata entries.
     #[serde(default)]
     pub video_tracks: Vec<VideoTrackInfo>,
+    /// Demuxed audio track metadata entries.
     #[serde(default)]
     pub audio_tracks: Vec<VideoAudioTrackInfo>,
+    /// Subtitle and caption tracks associated with this video.
     #[serde(default)]
     pub captions: Vec<VideoCaptionTrack>,
+    /// Sampled keyframes and poster references produced by [`VideoKeyframeExtractor`].
     #[serde(default)]
     pub keyframes: Vec<VideoKeyframe>,
+    /// Structured compatibility, DRM, and size-limit diagnostics.
     #[serde(default)]
     pub diagnostics: Vec<VideoDiagnostic>,
     /// Provenance label identifying extracted metadata and captions as untrusted content.
@@ -423,9 +470,38 @@ impl VideoKeyframeExtractor for MetadataOnlyKeyframeExtractor {
 
 /// Coordinator combining container header demuxing, HTML `<video>` extraction, caption parsing,
 /// and a pluggable [`VideoKeyframeExtractor`].
+///
+/// # Examples
+///
+/// ```
+/// use file_normalizer::VideoNormalizer;
+///
+/// let html = r#"
+///   <video poster="https://example.org/poster.jpg" width="1280" height="720">
+///     <source src="https://example.org/demo.mp4" type="video/mp4">
+///     <track kind="subtitles" srclang="en" label="English" src="https://example.org/en.vtt">
+///   </video>
+/// "#;
+///
+/// let manifests = VideoNormalizer::new()
+///     .normalize_html("https://example.org/watch", html)
+///     .expect("HTML video extraction should succeed");
+///
+/// assert_eq!(manifests.len(), 1);
+/// assert_eq!(manifests[0].source_uri, "https://example.org/demo.mp4");
+/// assert!(manifests[0].untrusted_source);
+/// ```
 pub struct VideoNormalizer {
     limits: VideoExtractionLimits,
     keyframe_extractor: Box<dyn VideoKeyframeExtractor>,
+}
+
+impl fmt::Debug for VideoNormalizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoNormalizer")
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for VideoNormalizer {
@@ -603,6 +679,23 @@ pub fn inspect_video_container(
 
 /// Extracts HTML `<video>` elements (`src`, `<source>`, `poster`, and `<track>`) into
 /// [`VideoManifest`] records.
+///
+/// # Examples
+///
+/// ```
+/// use file_normalizer::{VideoContainerFormat, VideoExtractionLimits, extract_html_videos};
+///
+/// let html = r#"<video src="https://example.org/clip.webm" poster="https://example.org/p.png"></video>"#;
+/// let manifests = extract_html_videos(
+///     "https://example.org/page",
+///     html,
+///     &VideoExtractionLimits::default(),
+/// );
+///
+/// assert_eq!(manifests.len(), 1);
+/// assert_eq!(manifests[0].container_format, VideoContainerFormat::HtmlEmbedded);
+/// assert_eq!(manifests[0].poster_uri.as_deref(), Some("https://example.org/p.png"));
+/// ```
 #[must_use]
 pub fn extract_html_videos(
     source_uri: &str,
@@ -749,6 +842,15 @@ pub fn extract_html_videos_from_dom(
 
 /// Extracts clean searchable plain text from WebVTT or SubRip (SRT) caption content,
 /// stripping headers, cue identifiers, timestamps, comment/style blocks, and inline markup tags.
+///
+/// # Examples
+///
+/// ```
+/// use file_normalizer::extract_caption_text;
+///
+/// let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<b>Hello</b> Pure-Rust browser!\n";
+/// assert_eq!(extract_caption_text(vtt), "Hello Pure-Rust browser!");
+/// ```
 #[must_use]
 pub fn extract_caption_text(raw: &str) -> String {
     let content = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);

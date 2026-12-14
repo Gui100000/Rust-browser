@@ -328,3 +328,41 @@ fn fuzz_html_and_universal_normalizers_no_panics() {
         let _ = universal.normalize_bytes("https://fuzz.example.org/raw", None, mime, &raw_bytes);
     }
 }
+
+#[test]
+fn debug_formatting_is_bounded_and_implemented_for_core_types() {
+    let secret_payload = "SENSITIVE_RAW_PAYLOAD_".repeat(512);
+    let input = NormalizationInput {
+        source_uri: "file:///large.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        content: secret_payload.clone(),
+    };
+
+    let input_dbg = format!("{input:?}");
+    assert!(input_dbg.contains("file:///large.txt"));
+    assert!(input_dbg.contains(&secret_payload.len().to_string()));
+    assert!(
+        !input_dbg.contains("SENSITIVE_RAW_PAYLOAD_"),
+        "NormalizationInput Debug must not dump raw content"
+    );
+
+    let bundle = PlainTextNormalizer
+        .normalize(&input)
+        .expect("plain text should normalize");
+    let raw_dbg = format!("{:?}", bundle.raw);
+    assert!(raw_dbg.contains("file:///large.txt"));
+    assert!(raw_dbg.contains(&secret_payload.len().to_string()));
+    assert!(
+        !raw_dbg.contains("SENSITIVE_RAW_PAYLOAD_"),
+        "RawChannel Debug must not dump raw content"
+    );
+
+    let index = Bm25ChunkIndex::new().expect("BM25 index should initialize");
+    let index_dbg = format!("{index:?}");
+    assert!(index_dbg.contains("Bm25ChunkIndex"));
+
+    let video = file_normalizer::VideoNormalizer::new();
+    let video_dbg = format!("{video:?}");
+    assert!(video_dbg.contains("VideoNormalizer"));
+}
+

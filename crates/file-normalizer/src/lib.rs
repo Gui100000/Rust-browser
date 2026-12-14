@@ -12,9 +12,14 @@
 //! - Optional Cargo features (`documents`, `pdf`, `ocr`, `search`) enable Pure-Rust converters
 //!   and local [`Bm25ChunkIndex`] search.
 
+#![warn(missing_docs)]
+
+/// Two-layer 4-channel bundle, channel projection, and on-disk manifest types.
 pub mod bundle;
 pub mod converters;
 pub mod html;
+/// Core [`DocumentNormalizer`] trait, [`NormalizationInput`], [`NormalizerError`], and
+/// [`PlainTextNormalizer`].
 pub mod normalizer;
 pub mod search;
 pub mod slicer;

@@ -4,6 +4,8 @@
 //! zero C/C++ `zstd-sys`) when the `search` feature is enabled, and provides a deterministic
 //! Pure-Rust BM25 fallback when built with `--no-default-features` for minimal/mobile targets.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::normalizer::{
@@ -13,20 +15,30 @@ use crate::normalizer::{
 /// Token-bounded slice of a normalized Markdown document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentChunk {
+    /// Deterministic identifier for this chunk (e.g. `"https://docs.test/arch#chunk_1"`).
     pub chunk_id: String,
+    /// Source URI of the document from which this chunk was sliced.
     pub source_uri: String,
+    /// Nearest enclosing Markdown heading at the time of slicing, if any.
     pub heading: Option<String>,
+    /// Chunk text (prose or an intact fenced code block).
     pub content: String,
+    /// `true` when this chunk represents an atomic fenced code block.
     pub is_code: bool,
+    /// Approximate token count used to bound chunk size.
     pub estimated_tokens: usize,
 }
 
 /// Ranked BM25 search result returned by [`Bm25ChunkIndex`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
+    /// Identifier of the matching [`DocumentChunk`].
     pub chunk_id: String,
+    /// Source URI of the document containing the matching chunk.
     pub source_uri: String,
+    /// BM25 relevance score (higher is more relevant).
     pub score: f32,
+    /// Matching chunk content.
     pub content: String,
 }
 
@@ -128,6 +140,22 @@ pub fn slice_markdown_into_chunks(
 }
 
 /// Local Pure-Rust BM25 full-text index over token-bounded [`DocumentChunk`]s.
+///
+/// # Examples
+///
+/// ```
+/// use file_normalizer::{Bm25ChunkIndex, slice_markdown_into_chunks};
+///
+/// let md = "# Security\n\nTaint firewall blocks prompt injection.\n\n# Layout\n\nTaffy flexbox layout.\n";
+/// let chunks = slice_markdown_into_chunks("https://docs.example.org/arch", md, 64);
+///
+/// let mut index = Bm25ChunkIndex::new().expect("index should initialize");
+/// index.index_chunks(&chunks).expect("chunks should index");
+///
+/// let hits = index.search("taint firewall", 1).expect("search should succeed");
+/// assert_eq!(hits.len(), 1);
+/// assert!(hits[0].content.contains("Taint firewall"));
+/// ```
 pub struct Bm25ChunkIndex {
     #[cfg(feature = "search")]
     writer: tantivy::IndexWriter,
@@ -143,6 +171,24 @@ pub struct Bm25ChunkIndex {
     content_field: tantivy::schema::Field,
     #[cfg(not(feature = "search"))]
     chunks: Vec<DocumentChunk>,
+}
+
+impl fmt::Debug for Bm25ChunkIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(feature = "search")]
+        {
+            f.debug_struct("Bm25ChunkIndex")
+                .field("backend", &"tantivy")
+                .finish_non_exhaustive()
+        }
+        #[cfg(not(feature = "search"))]
+        {
+            f.debug_struct("Bm25ChunkIndex")
+                .field("backend", &"fallback")
+                .field("chunk_count", &self.chunks.len())
+                .finish()
+        }
+    }
 }
 
 impl Bm25ChunkIndex {

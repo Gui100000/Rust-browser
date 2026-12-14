@@ -525,14 +525,21 @@ impl BrowserApp {
             .record_granular_video_frame(elapsed_ms)
     }
 
-    /// Stops the active granular video recording session and returns the finalized
+    /// Stops the active granular video recording session, stores non-empty recordings in the
+    /// bounded capture buffer registry (and loads them into
+    /// [`browser_ui::HeadlessUiShell::media_editor`]), and returns the finalized
     /// [`ViewportRecording`].
     ///
     /// # Errors
     /// Returns [`RecordingError`] if no recording session is active.
     pub fn stop_granular_video_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
-        self.orchestrator
+        let recording = self
+            .orchestrator
             .engine_mut()
-            .stop_granular_video_recording()
+            .stop_granular_video_recording()?;
+        if recording.frame_count > 0 && !recording.container_bytes.is_empty() {
+            let _ = self.register_viewport_recording(&recording);
+        }
+        Ok(recording)
     }
 }

@@ -215,9 +215,12 @@ impl BrowserApp {
     }
 
     /// Drains and applies queued [`ShellActionCommand::BrowserControl`],
-    /// [`ShellActionCommand::TabContext`], and [`ShellActionCommand::PreAuthDecisionWithMessage`]
-    /// commands emitted by [`HeadlessUiShell`], while preserving all other queued commands
-    /// (`PreAuthDecision`, `AiInspector`, `ActionLog`) in FIFO order.
+    /// [`ShellActionCommand::TabContext`], [`ShellActionCommand::PreAuthDecisionWithMessage`],
+    /// [`ShellActionCommand::PostCaptureMediaEdit`], [`ShellActionCommand::FileMetadataInspect`],
+    /// [`ShellActionCommand::TranslationOverride`], and
+    /// [`ShellActionCommand::MultiAgentChatModeration`] commands emitted by [`HeadlessUiShell`],
+    /// while preserving all other queued commands (`PreAuthDecision`, `AiInspector`, `ActionLog`)
+    /// in FIFO order.
     pub fn drain_and_apply_shell_commands(&mut self) {
         self.drain_and_apply_browser_control_commands();
         let queued = self.ui.drain_shell_commands();
@@ -242,6 +245,18 @@ impl BrowserApp {
                         TrustLevel::UserDirect,
                         &rationale,
                     );
+                }
+                ShellActionCommand::PostCaptureMediaEdit(media_cmd) => {
+                    self.handle_post_capture_media_edit_command(media_cmd);
+                }
+                ShellActionCommand::FileMetadataInspect(meta_cmd) => {
+                    self.handle_file_metadata_inspector_command(meta_cmd);
+                }
+                ShellActionCommand::TranslationOverride(trans_cmd) => {
+                    self.handle_translation_override_command(trans_cmd);
+                }
+                ShellActionCommand::MultiAgentChatModeration(mod_cmd) => {
+                    self.handle_chat_moderation_command(mod_cmd);
                 }
                 other => {
                     self.ui.push_shell_command(other);

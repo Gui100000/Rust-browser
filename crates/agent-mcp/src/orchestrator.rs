@@ -258,7 +258,7 @@ impl TabRuntimeState {
     fn new(url: String, graph: SemanticGraph, max_repeats: u32) -> Self {
         let origin = extract_origin(&url);
         let mut circuit_breaker = MerkleCircuitBreaker::new(max_repeats);
-        let _ = circuit_breaker.record_action_hash(graph.merkle_root_hash());
+        let _ = circuit_breaker.record_action_hash(graph.stability_root_hash());
         Self {
             last_url: url,
             last_origin: origin,
@@ -678,7 +678,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             tab.circuit_breaker.reset();
             let _ = tab
                 .circuit_breaker
-                .record_action_hash(tab.last_graph.merkle_root_hash());
+                .record_action_hash(tab.last_graph.stability_root_hash());
             tab.last_diff = None;
         }
         self.pending_elicitation = None;
@@ -779,7 +779,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                         },
                         target_tab,
                     )?;
-                    self.check_circuit_breaker(target_tab, diff.current_root_hash)?;
+                    self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
                     let (semantic_diff_json, truncated, total_changed_nodes) =
                         bounded_semantic_diff_json(&diff, max_diff_nodes);
                     let root_hash = diff.current_root_hash;
@@ -825,7 +825,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                         },
                         target_tab,
                     )?;
-                    self.check_circuit_breaker(target_tab, current_root_hash)?;
+                    self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
                     let tab = self
                         .tabs
                         .get_mut(&target_tab)
@@ -974,15 +974,19 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             }
             "noop_probe" => {
                 let engine_url = self.engine.current_url();
-                let root_hash = {
+                let (root_hash, stability_hash) = {
                     let tab = self.tabs.get(&target_tab).expect("resolved tab exists");
                     if tab.last_url == engine_url {
-                        self.engine.extract_semantic_graph().merkle_root_hash()
+                        let current = self.engine.extract_semantic_graph();
+                        (current.merkle_root_hash(), current.stability_root_hash())
                     } else {
-                        tab.last_graph.merkle_root_hash()
+                        (
+                            tab.last_graph.merkle_root_hash(),
+                            tab.last_graph.stability_root_hash(),
+                        )
                     }
                 };
-                self.check_circuit_breaker(target_tab, root_hash)?;
+                self.check_circuit_breaker(target_tab, stability_hash)?;
                 Ok(McpToolResponse {
                     success: true,
                     payload: json!({ "tab_id": target_tab, "root_hash": root_hash }),
@@ -1087,7 +1091,7 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
                     },
                     target_tab,
                 )?;
-                self.check_circuit_breaker(target_tab, root_hash)?;
+                self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
                 let tab = self
                     .tabs
                     .get_mut(&target_tab)
@@ -1148,7 +1152,7 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
             },
             target_tab,
         )?;
-        self.check_circuit_breaker(target_tab, diff.current_root_hash)?;
+        self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
 
         let normalized_bundle = build_page_text_for_normalization(&current).and_then(|content| {
             self.normalizer
@@ -2735,5 +2739,116 @@ mod tests {
             })
             .expect("clean grounding should succeed");
         assert!(clean_ground.compatibility_diagnostics.is_empty());
+    }
+
+    #[test]
+    fn circuit_breaker_trips_despite_ticking_volatile_nodes_and_resets_on_semantic_mutation() {
+        use web_engine::{AriaRole, DomMutation, NodeId, SemanticNode};
+
+        let mut mock = MockWebEngine::new();
+        mock.navigate("https://clock.example.org/app")
+            .expect("nav should succeed");
+
+        // Add a ticking timer node, a polite live region, and a volatile attribute on the button.
+        let mut graph = mock.extract_semantic_graph();
+        let mut root = graph.nodes[&NodeId(1)].clone();
+        root.children.push(NodeId(3));
+        root.children.push(NodeId(4));
+        graph.upsert_node(root);
+
+        let mut timer = SemanticNode::new(NodeId(3), AriaRole::Generic, "12:00:00");
+        timer.attributes.insert("role".to_owned(), "timer".to_owned());
+        graph.upsert_node(timer);
+
+        let mut polite = SemanticNode::new(NodeId(4), AriaRole::Generic, "Active users: 10");
+        polite
+            .attributes
+            .insert("aria-live".to_owned(), "polite".to_owned());
+        graph.upsert_node(polite);
+        graph.rebuild_hash_cache();
+        mock.set_graph(graph);
+
+        let mut orch = SharedStateOrchestrator::new(mock, ControlMode::AutonomousAgent);
+        let probe = McpToolCall {
+            tool_name: "noop_probe".to_owned(),
+            arguments: json!({}),
+            trust: TrustLevel::UserDirect,
+            tab_id: None,
+        };
+
+        // Tick 1: volatile timer + style + nonce + polite live region update (no semantic mutation).
+        let _ = orch.engine.apply_mutations(vec![
+            DomMutation::SetText {
+                node_id: NodeId(3),
+                text: "12:00:01".to_owned(),
+            },
+            DomMutation::SetText {
+                node_id: NodeId(4),
+                text: "Active users: 11".to_owned(),
+            },
+            DomMutation::SetAttribute {
+                node_id: NodeId(2),
+                name: "style".to_owned(),
+                value: Some("opacity: 0.9".to_owned()),
+            },
+            DomMutation::SetAttribute {
+                node_id: NodeId(2),
+                name: "nonce".to_owned(),
+                value: Some("nonce-1".to_owned()),
+            },
+        ]);
+        assert!(orch.handle_tool_call(probe.clone()).is_ok());
+
+        // Tick 2: volatile nodes tick again -> still same stability_root_hash (2 repeats).
+        let _ = orch.engine.apply_mutations(vec![
+            DomMutation::SetText {
+                node_id: NodeId(3),
+                text: "12:00:02".to_owned(),
+            },
+            DomMutation::SetAttribute {
+                node_id: NodeId(2),
+                name: "data-timestamp".to_owned(),
+                value: Some("1700000002".to_owned()),
+            },
+        ]);
+        assert!(orch.handle_tool_call(probe.clone()).is_ok());
+
+        // Tick 3: volatile nodes tick again -> 3rd identical stability_root_hash trips breaker!
+        let _ = orch.engine.apply_mutations(vec![
+            DomMutation::SetText {
+                node_id: NodeId(3),
+                text: "12:00:03".to_owned(),
+            },
+            DomMutation::SetAttribute {
+                node_id: NodeId(2),
+                name: "data-request-id".to_owned(),
+                value: Some("req-3".to_owned()),
+            },
+        ]);
+        let tripped = orch
+            .handle_tool_call(probe.clone())
+            .expect_err("3rd action with only volatile updates must trip circuit breaker");
+        assert_eq!(tripped, AgentError::CircuitBreakerTripped);
+        assert_eq!(
+            orch.pending_elicitation().map(|e| e.reason),
+            Some(HandoffReason::CircuitBreakerTripped)
+        );
+        assert!(!orch.handoff().can_emit_agent_updates());
+
+        // Resume from human and verify a real DomMutation resets the repeat counter.
+        orch.resume_from_human(None).expect("resume should succeed");
+        assert!(orch.handle_tool_call(probe.clone()).is_ok()); // 1 repeat
+        assert!(orch.handle_tool_call(probe.clone()).is_ok()); // 2 repeats
+
+        // Real semantic mutation resets the circuit breaker streak!
+        let _ = orch.engine.apply_mutations(vec![DomMutation::SetText {
+            node_id: NodeId(2),
+            text: "Submitted!".to_owned(),
+        }]);
+        assert!(
+            orch.handle_tool_call(probe.clone()).is_ok(),
+            "real semantic DomMutation must reset the 3-action circuit breaker"
+        );
+        assert!(orch.pending_elicitation().is_none());
     }
 }

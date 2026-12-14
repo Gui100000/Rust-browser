@@ -3,7 +3,7 @@
 //! When the `js` feature is disabled (e.g. minimal mobile builds), [`DisabledJsRuntime`]
 //! reports a clean [`EngineError::ScriptError`] without pulling in `boa_engine`.
 
-use crate::backend::EngineError;
+use crate::backend::{EngineError, MutationJournal};
 
 /// Deterministic execution limits enforced by [`JsRuntime`] implementations such as
 /// `BoaJsRuntime`.
@@ -61,6 +61,16 @@ pub struct JsPageContext {
 pub trait JsRuntime: Send + Sync {
     /// Evaluates a JavaScript snippet within the given page context and returns a stringified result.
     fn eval(&mut self, script: &str, page: &JsPageContext) -> Result<String, EngineError>;
+
+    /// Evaluates a JavaScript snippet and records any host-bound DOM mutations into `journal`.
+    fn eval_with_journal(
+        &mut self,
+        script: &str,
+        page: &JsPageContext,
+        _journal: &mut dyn MutationJournal,
+    ) -> Result<String, EngineError> {
+        self.eval(script, page)
+    }
 }
 
 /// Pure-Rust ECMAScript runtime powered by `boa_engine`.
@@ -94,9 +104,25 @@ impl BoaJsRuntime {
 #[cfg(feature = "js")]
 impl JsRuntime for BoaJsRuntime {
     fn eval(&mut self, script: &str, page: &JsPageContext) -> Result<String, EngineError> {
+        let mut noop = crate::backend::InMemoryMutationJournal::new();
+        self.eval_with_journal(script, page, &mut noop)
+    }
+
+    fn eval_with_journal(
+        &mut self,
+        script: &str,
+        page: &JsPageContext,
+        journal: &mut dyn MutationJournal,
+    ) -> Result<String, EngineError> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
         use boa_engine::object::ObjectInitializer;
         use boa_engine::property::Attribute;
-        use boa_engine::{Context, JsString, Source, js_string};
+        use boa_engine::{Context, JsArgs, JsString, JsValue, NativeFunction, Source, js_string};
+
+        use crate::backend::DomMutation;
+        use crate::semantic::NodeId;
 
         if script.len() > self.limits.max_script_bytes {
             return Err(EngineError::ScriptError(format!(
@@ -123,6 +149,50 @@ impl JsRuntime for BoaJsRuntime {
         runtime_limits.set_stack_size_limit(self.limits.stack_size_limit);
         runtime_limits.set_backtrace_limit(self.limits.backtrace_limit);
 
+        let recorded: Rc<RefCell<Vec<DomMutation>>> = Rc::new(RefCell::new(Vec::new()));
+        let set_text_queue = Rc::clone(&recorded);
+        // SAFETY: `set_text_queue` contains only plain Rust `DomMutation` values and holds no Boa
+        // GC-managed `Gc<T>` pointers, so no GC trace hook is required.
+        let set_text_fn = unsafe {
+            NativeFunction::from_closure(move |_this, args, ctx| {
+                let node_id = args.get_or_undefined(0).to_u32(ctx)?;
+                let text = args
+                    .get_or_undefined(1)
+                    .to_string(ctx)?
+                    .to_std_string_escaped();
+                set_text_queue.borrow_mut().push(DomMutation::SetText {
+                    node_id: NodeId(u64::from(node_id)),
+                    text,
+                });
+                Ok(JsValue::undefined())
+            })
+        };
+
+        let set_attr_queue = Rc::clone(&recorded);
+        // SAFETY: `set_attr_queue` contains only plain Rust `DomMutation` values and holds no Boa
+        // GC-managed `Gc<T>` pointers, so no GC trace hook is required.
+        let set_attr_fn = unsafe {
+            NativeFunction::from_closure(move |_this, args, ctx| {
+                let node_id = args.get_or_undefined(0).to_u32(ctx)?;
+                let name = args
+                    .get_or_undefined(1)
+                    .to_string(ctx)?
+                    .to_std_string_escaped();
+                let raw_val = args.get_or_undefined(2);
+                let value = if raw_val.is_null_or_undefined() {
+                    None
+                } else {
+                    Some(raw_val.to_string(ctx)?.to_std_string_escaped())
+                };
+                set_attr_queue.borrow_mut().push(DomMutation::SetAttribute {
+                    node_id: NodeId(u64::from(node_id)),
+                    name,
+                    value,
+                });
+                Ok(JsValue::undefined())
+            })
+        };
+
         // Expose minimal `location` and `document` globals natively without JS interpolation.
         let location = ObjectInitializer::new(&mut context)
             .property(
@@ -146,6 +216,8 @@ impl JsRuntime for BoaJsRuntime {
                 JsString::from(page.url.as_str()),
                 Attribute::all(),
             )
+            .function(set_text_fn, js_string!("setText"), 2)
+            .function(set_attr_fn, js_string!("setAttribute"), 3)
             .build();
         context
             .register_global_property(js_string!("document"), document, Attribute::all())
@@ -158,6 +230,11 @@ impl JsRuntime for BoaJsRuntime {
         let js_str = value
             .to_string(&mut context)
             .map_err(|e| EngineError::ScriptError(e.to_string()))?;
+
+        for mutation in recorded.borrow_mut().drain(..) {
+            journal.record(mutation);
+        }
+
         Ok(js_str.to_std_string_escaped())
     }
 }

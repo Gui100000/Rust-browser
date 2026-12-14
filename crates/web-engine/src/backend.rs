@@ -2,7 +2,7 @@
 //! ([`PureRustWebEngine`]), deterministic test double ([`MockWebEngine`]), SSRF-hardened
 //! [`EngineNavigationPolicy`], and viewport-clipped [`SetOfMarkOverlay`] visual grounding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,11 @@ use crate::adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
 use crate::diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
 };
-use crate::dom::DomDocument;
+use crate::dom::{DomDocument, MAX_DOM_DEPTH};
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::compute_layout;
 use crate::semantic::{
-    AriaRole, BoundingBox, NodeId, SemanticDiff, SemanticGraph, SemanticNode,
+    AriaRole, BoundingBox, NodeId, NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode,
     extract_semantic_graph_from_dom,
 };
 
@@ -570,6 +570,259 @@ pub struct SetOfMarkOverlay {
     pub items: Vec<SetOfMarkItem>,
 }
 
+/// Typed DOM/semantic mutation recorded during script execution or host updates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DomMutation {
+    /// Inserts a new [`SemanticNode`] under `parent_id` at an optional 0-based child `index`.
+    InsertNode {
+        /// Parent [`NodeId`], or `None` to insert as a top-level/root node.
+        parent_id: Option<NodeId>,
+        /// Optional insertion position in `parent.children` (appends if `None` or out of bounds).
+        index: Option<usize>,
+        /// New [`SemanticNode`] to insert.
+        node: SemanticNode,
+    },
+    /// Removes `node_id` (and its unreferenced descendants) and detaches it from its parent.
+    RemoveNode {
+        /// Identifier of the node to remove.
+        node_id: NodeId,
+    },
+    /// Sets or removes (`value: None`) an attribute on `node_id`.
+    SetAttribute {
+        /// Identifier of the target node.
+        node_id: NodeId,
+        /// Attribute name (e.g. `"aria-expanded"`, `"disabled"`, `"style"`).
+        name: String,
+        /// Attribute value, or `None` to remove the attribute.
+        value: Option<String>,
+    },
+    /// Replaces the accessible text content of `node_id`.
+    SetText {
+        /// Identifier of the target node.
+        node_id: NodeId,
+        /// Updated accessible text content.
+        text: String,
+    },
+    /// Moves an existing node `node_id` under `new_parent_id` at an optional 0-based `index`.
+    MoveNode {
+        /// Identifier of the node to move.
+        node_id: NodeId,
+        /// Destination parent [`NodeId`].
+        new_parent_id: NodeId,
+        /// Optional insertion position in `new_parent.children` (appends if `None` or out of bounds).
+        index: Option<usize>,
+    },
+}
+
+/// Synchronous mutation journal recording [`DomMutation`] entries for incremental [`SemanticGraph`] sync.
+pub trait MutationJournal: Send + Sync {
+    /// Appends a [`DomMutation`] to the pending journal queue.
+    fn record(&mut self, mutation: DomMutation);
+
+    /// Drains and returns all pending [`DomMutation`] entries in FIFO order.
+    fn drain(&mut self) -> Vec<DomMutation>;
+
+    /// Returns the number of pending unflushed mutations.
+    fn pending_len(&self) -> usize;
+
+    /// Returns `true` when no pending mutations are queued.
+    fn is_empty(&self) -> bool {
+        self.pending_len() == 0
+    }
+}
+
+/// Default in-memory FIFO [`MutationJournal`] implementation.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InMemoryMutationJournal {
+    entries: Vec<DomMutation>,
+}
+
+impl InMemoryMutationJournal {
+    /// Creates an empty [`InMemoryMutationJournal`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl MutationJournal for InMemoryMutationJournal {
+    fn record(&mut self, mutation: DomMutation) {
+        self.entries.push(mutation);
+    }
+
+    fn drain(&mut self) -> Vec<DomMutation> {
+        std::mem::take(&mut self.entries)
+    }
+
+    fn pending_len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl SemanticGraph {
+    /// Applies a single [`DomMutation`] directly to this [`SemanticGraph`], marking only affected
+    /// nodes and their ancestor chains dirty and recomputing those ancestor Merkle hashes.
+    ///
+    /// Returns `true` if the mutation modified the graph, or `false` if the target node was absent
+    /// or the move would create a cycle.
+    pub fn apply_mutation(&mut self, mutation: &DomMutation) -> bool {
+        let changed = self.apply_mutation_no_flush(mutation);
+        if changed {
+            let _ = self.recompute_dirty_hashes();
+        }
+        changed
+    }
+
+    /// Applies a batch of [`DomMutation`] entries in order and recomputes dirty ancestor Merkle
+    /// hashes once at the end, returning the number of mutations that modified the graph.
+    pub fn apply_mutations(&mut self, mutations: &[DomMutation]) -> usize {
+        let mut applied = 0usize;
+        for mutation in mutations {
+            if self.apply_mutation_no_flush(mutation) {
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            let _ = self.recompute_dirty_hashes();
+        }
+        applied
+    }
+
+    fn is_ancestor_of(&self, potential_ancestor: NodeId, target: NodeId) -> bool {
+        let mut cursor = Some(target);
+        let mut steps = 0usize;
+        let mut visited = HashSet::new();
+        while let Some(curr) = cursor {
+            if curr == potential_ancestor {
+                return true;
+            }
+            if steps > MAX_DOM_DEPTH || !visited.insert(curr) {
+                break;
+            }
+            cursor = self.parent_of(curr);
+            steps += 1;
+        }
+        false
+    }
+
+    fn apply_mutation_no_flush(&mut self, mutation: &DomMutation) -> bool {
+        match mutation {
+            DomMutation::InsertNode {
+                parent_id,
+                index,
+                node,
+            } => {
+                let inserted_id = node.id;
+                if let Some(pid) = parent_id {
+                    if !self.nodes.contains_key(pid) {
+                        return false;
+                    }
+                }
+                self.upsert_node(node.clone());
+                if let Some(pid) = *parent_id {
+                    if let Some(mut parent) = self.nodes.get(&pid).cloned() {
+                        parent.children.retain(|&c| c != inserted_id);
+                        let pos = index
+                            .map(|i| i.min(parent.children.len()))
+                            .unwrap_or(parent.children.len());
+                        parent.children.insert(pos, inserted_id);
+                        self.upsert_node(parent);
+                    }
+                } else if self.root_id.is_none() {
+                    self.root_id = Some(inserted_id);
+                }
+                true
+            }
+            DomMutation::RemoveNode { node_id } => {
+                if !self.nodes.contains_key(node_id) {
+                    return false;
+                }
+                if let Some(pid) = self.parent_of(*node_id) {
+                    if let Some(mut parent) = self.nodes.get(&pid).cloned() {
+                        parent.children.retain(|&c| c != *node_id);
+                        self.upsert_node(parent);
+                    }
+                }
+                let mut stack = vec![(*node_id, 0usize)];
+                let mut visited = HashSet::new();
+                while let Some((curr, depth)) = stack.pop() {
+                    if depth > MAX_DOM_DEPTH || !visited.insert(curr) {
+                        continue;
+                    }
+                    if let Some(removed) = self.remove_node(curr) {
+                        for child_id in removed.children {
+                            stack.push((child_id, depth + 1));
+                        }
+                    }
+                }
+                if self.root_id == Some(*node_id) {
+                    self.root_id = None;
+                }
+                if self.focused_id == Some(*node_id) {
+                    self.focused_id = None;
+                }
+                true
+            }
+            DomMutation::SetAttribute {
+                node_id,
+                name,
+                value,
+            } => {
+                let Some(mut node) = self.nodes.get(node_id).cloned() else {
+                    return false;
+                };
+                match value {
+                    Some(v) => {
+                        node.attributes.insert(name.clone(), v.clone());
+                    }
+                    None => {
+                        node.attributes.remove(name);
+                    }
+                }
+                self.upsert_node(node);
+                true
+            }
+            DomMutation::SetText { node_id, text } => {
+                let Some(mut node) = self.nodes.get(node_id).cloned() else {
+                    return false;
+                };
+                node.text = text.clone();
+                self.upsert_node(node);
+                true
+            }
+            DomMutation::MoveNode {
+                node_id,
+                new_parent_id,
+                index,
+            } => {
+                if !self.nodes.contains_key(node_id) || !self.nodes.contains_key(new_parent_id) {
+                    return false;
+                }
+                if node_id == new_parent_id || self.is_ancestor_of(*node_id, *new_parent_id) {
+                    return false;
+                }
+                if let Some(old_pid) = self.parent_of(*node_id) {
+                    if old_pid != *new_parent_id {
+                        if let Some(mut old_parent) = self.nodes.get(&old_pid).cloned() {
+                            old_parent.children.retain(|&c| c != *node_id);
+                            self.upsert_node(old_parent);
+                        }
+                    }
+                }
+                if let Some(mut new_parent) = self.nodes.get(new_parent_id).cloned() {
+                    new_parent.children.retain(|&c| c != *node_id);
+                    let pos = index
+                        .map(|i| i.min(new_parent.children.len()))
+                        .unwrap_or(new_parent.children.len());
+                    new_parent.children.insert(pos, *node_id);
+                    self.upsert_node(new_parent);
+                }
+                true
+            }
+        }
+    }
+}
+
 /// Modular trait encapsulating concrete Pure-Rust web engines (`html5ever` + `taffy` + `boa_engine`).
 ///
 /// # Examples
@@ -620,6 +873,18 @@ pub trait WebEngineBackend: Send + Sync {
         empty.diff(&current)
     }
 
+    /// Records a [`DomMutation`] into the backend's mutation journal for incremental playback.
+    fn record_mutation(&mut self, _mutation: DomMutation) {}
+
+    /// Applies a batch of [`DomMutation`] entries to the backend and returns the resulting
+    /// incremental [`SemanticDiff`].
+    fn apply_mutations(&mut self, mutations: Vec<DomMutation>) -> SemanticDiff {
+        for mutation in mutations {
+            self.record_mutation(mutation);
+        }
+        self.sync_mutations()
+    }
+
     /// Enables or disables runtime adblock / content-blocking enforcement.
     fn set_adblock_enabled(&mut self, _enabled: bool) {}
 
@@ -650,6 +915,8 @@ pub struct PureRustWebEngine {
     dom: DomDocument,
     graph: SemanticGraph,
     last_snapshot: Option<SemanticGraph>,
+    node_id_registry: NodeIdRegistry,
+    mutation_journal: InMemoryMutationJournal,
     diagnostics: Vec<CompatibilityDiagnostic>,
     js_runtime: Box<dyn JsRuntime>,
     content_blocker: Box<dyn ContentBlocker>,
@@ -675,6 +942,7 @@ impl PureRustWebEngine {
         let dom = DomDocument::parse_html("<html><head><title>Blank</title></head><body></body></html>");
         let bounds = compute_layout(&dom, 1280, 720);
         let graph = extract_semantic_graph_from_dom("about:blank", &dom, &bounds);
+        let node_id_registry = NodeIdRegistry::from_graph(&graph);
 
         Self {
             url: "about:blank".to_owned(),
@@ -683,6 +951,8 @@ impl PureRustWebEngine {
             dom,
             graph,
             last_snapshot: None,
+            node_id_registry,
+            mutation_journal: InMemoryMutationJournal::new(),
             diagnostics: Vec::new(),
             js_runtime,
             content_blocker: Box::new(NoopContentBlocker),
@@ -741,17 +1011,42 @@ impl PureRustWebEngine {
     }
 
     /// Loads raw HTML directly for `url`, updating DOM, computed styles, layout bounds,
-    /// semantic graph, and compatibility diagnostics.
+    /// semantic graph (reconciling stable [`NodeId`] values on same-URL updates), and
+    /// compatibility diagnostics.
     pub fn load_html(&mut self, url: &str, html: &str) {
+        let same_url = self.url == url;
         self.url = url.to_owned();
         let dom = DomDocument::parse_html(html);
         let diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
         let bounds = compute_layout(&dom, self.viewport_width, self.viewport_height);
-        let graph = extract_semantic_graph_from_dom(url, &dom, &bounds);
+        let extracted = extract_semantic_graph_from_dom(url, &dom, &bounds);
+        let graph = if same_url {
+            self.node_id_registry.reconcile_graph(&extracted)
+        } else {
+            self.node_id_registry = NodeIdRegistry::from_graph(&extracted);
+            extracted
+        };
 
         self.dom = dom;
         self.graph = graph;
+        let _ = self.mutation_journal.drain();
         self.diagnostics = diagnostics;
+    }
+
+    /// Flushes all pending [`DomMutation`] entries from the internal [`InMemoryMutationJournal`]
+    /// into the active [`SemanticGraph`] and recomputes dirty ancestor Merkle hashes.
+    pub fn flush_mutations(&mut self) -> usize {
+        let pending = self.mutation_journal.drain();
+        if pending.is_empty() {
+            return 0;
+        }
+        self.graph.apply_mutations(&pending)
+    }
+
+    /// Returns the number of unflushed [`DomMutation`] records currently in the journal.
+    #[must_use]
+    pub fn pending_mutations_len(&self) -> usize {
+        self.mutation_journal.pending_len()
     }
 
     /// Returns a reference to the parsed [`DomDocument`].
@@ -846,7 +1141,11 @@ impl WebEngineBackend for PureRustWebEngine {
                 self.diagnostics.push(diag);
             }
         }
-        self.js_runtime.eval(script, &ctx)
+        let result = self
+            .js_runtime
+            .eval_with_journal(script, &ctx, &mut self.mutation_journal)?;
+        let _ = self.flush_mutations();
+        Ok(result)
     }
 
     fn capture_set_of_mark(&self, viewport_width: u32, viewport_height: u32) -> SetOfMarkOverlay {
@@ -863,11 +1162,16 @@ impl WebEngineBackend for PureRustWebEngine {
     }
 
     fn sync_mutations(&mut self) -> SemanticDiff {
+        let _ = self.flush_mutations();
         let prev = self
             .last_snapshot
             .replace(self.graph.clone())
             .unwrap_or_else(|| SemanticGraph::new(&self.url, &self.graph.title));
         prev.diff(&self.graph)
+    }
+
+    fn record_mutation(&mut self, mutation: DomMutation) {
+        self.mutation_journal.record(mutation);
     }
 
     fn set_adblock_enabled(&mut self, enabled: bool) {
@@ -951,6 +1255,8 @@ pub struct MockWebEngine {
     url: String,
     graph: SemanticGraph,
     last_snapshot: Option<SemanticGraph>,
+    mutation_journal: InMemoryMutationJournal,
+    script_mutation_queue: Vec<Vec<DomMutation>>,
     diagnostics: Vec<CompatibilityDiagnostic>,
     adblock_enabled: bool,
     adblock_rules: Vec<String>,
@@ -971,11 +1277,34 @@ impl MockWebEngine {
             url: "about:blank".to_owned(),
             graph: SemanticGraph::new("about:blank", "Blank"),
             last_snapshot: None,
+            mutation_journal: InMemoryMutationJournal::new(),
+            script_mutation_queue: Vec::new(),
             diagnostics: Vec::new(),
             adblock_enabled: true,
             adblock_rules: Vec::new(),
             navigation_policy: EngineNavigationPolicy::default(),
         }
+    }
+
+    /// Queues a batch of [`DomMutation`] entries to be played back on the next
+    /// [`WebEngineBackend::evaluate_script`] invocation.
+    pub fn queue_script_mutations(&mut self, mutations: Vec<DomMutation>) {
+        self.script_mutation_queue.push(mutations);
+    }
+
+    /// Flushes all pending [`DomMutation`] entries from the internal journal into the mock graph.
+    pub fn flush_mutations(&mut self) -> usize {
+        let pending = self.mutation_journal.drain();
+        if pending.is_empty() {
+            return 0;
+        }
+        self.graph.apply_mutations(&pending)
+    }
+
+    /// Returns the number of unflushed [`DomMutation`] entries currently queued in the journal.
+    #[must_use]
+    pub fn pending_mutations_len(&self) -> usize {
+        self.mutation_journal.pending_len()
     }
 
     /// Configures whether adblock request filtering is enabled.
@@ -1057,7 +1386,10 @@ impl WebEngineBackend for MockWebEngine {
                 height: 40.0,
             }),
         });
+        graph.root_id = Some(NodeId(1));
+        graph.rebuild_hash_cache();
         self.graph = graph;
+        let _ = self.mutation_journal.drain();
         Ok(())
     }
 
@@ -1075,6 +1407,13 @@ impl WebEngineBackend for MockWebEngine {
                 "script cannot be empty".to_owned(),
             ));
         }
+        if !self.script_mutation_queue.is_empty() {
+            let batch = self.script_mutation_queue.remove(0);
+            for mutation in batch {
+                self.mutation_journal.record(mutation);
+            }
+        }
+        let _ = self.flush_mutations();
         Ok(format!("mock_eval({script})"))
     }
 
@@ -1087,11 +1426,16 @@ impl WebEngineBackend for MockWebEngine {
     }
 
     fn sync_mutations(&mut self) -> SemanticDiff {
+        let _ = self.flush_mutations();
         let prev = self
             .last_snapshot
             .replace(self.graph.clone())
             .unwrap_or_else(|| SemanticGraph::new(&self.url, &self.graph.title));
         prev.diff(&self.graph)
+    }
+
+    fn record_mutation(&mut self, mutation: DomMutation) {
+        self.mutation_journal.record(mutation);
     }
 
     fn set_adblock_enabled(&mut self, enabled: bool) {
@@ -1762,5 +2106,144 @@ mod tests {
             d.category == WebFeatureCategory::WebAssembly
                 && d.severity == CompatibilitySeverity::Unsupported
         }));
+    }
+
+    #[test]
+    fn mock_engine_evaluate_script_plays_back_dom_mutation_journal_and_emits_incremental_diff() {
+        let mut mock = MockWebEngine::new();
+        mock.navigate("https://app.example.org/form")
+            .expect("nav should succeed");
+        let _ = mock.sync_mutations(); // establish baseline snapshot
+
+        // Queue InsertNode, SetAttribute, SetText, and MoveNode via MutationJournal playback.
+        let mut feedback_panel = SemanticNode::new(NodeId(10), AriaRole::Region, "Feedback");
+        feedback_panel
+            .attributes
+            .insert("id".to_owned(), "feedback".to_owned());
+        let alert_node = SemanticNode::new(NodeId(11), AriaRole::Alert, "Saving...");
+
+        mock.queue_script_mutations(vec![
+            DomMutation::InsertNode {
+                parent_id: Some(NodeId(1)),
+                index: None,
+                node: feedback_panel,
+            },
+            DomMutation::InsertNode {
+                parent_id: Some(NodeId(10)),
+                index: None,
+                node: alert_node,
+            },
+            DomMutation::SetText {
+                node_id: NodeId(2),
+                text: "Submitting...".to_owned(),
+            },
+            DomMutation::SetAttribute {
+                node_id: NodeId(2),
+                name: "disabled".to_owned(),
+                value: Some("true".to_owned()),
+            },
+        ]);
+
+        let out = mock
+            .evaluate_script("submitForm()")
+            .expect("script eval should succeed");
+        assert!(out.contains("submitForm()"));
+        assert_eq!(mock.pending_mutations_len(), 0);
+
+        let diff1 = mock.sync_mutations();
+        assert_eq!(diff1.added.len(), 2);
+        assert!(diff1.added.iter().any(|n| n.id == NodeId(10)));
+        assert!(diff1.added.iter().any(|n| n.id == NodeId(11)));
+        assert!(diff1
+            .modified
+            .iter()
+            .any(|n| n.id == NodeId(2) && n.text == "Submitting..."));
+
+        // MoveNode and RemoveNode via apply_mutations.
+        let diff2 = mock.apply_mutations(vec![
+            DomMutation::MoveNode {
+                node_id: NodeId(11),
+                new_parent_id: NodeId(1),
+                index: Some(0),
+            },
+            DomMutation::RemoveNode {
+                node_id: NodeId(10),
+            },
+        ]);
+        assert_eq!(diff2.removed, vec![NodeId(10)]);
+        let graph = mock.extract_semantic_graph();
+        assert!(graph.nodes.contains_key(&NodeId(11)));
+        assert_eq!(graph.nodes[&NodeId(1)].children.first(), Some(&NodeId(11)));
+        assert!(!graph.nodes.contains_key(&NodeId(10)));
+    }
+
+    #[test]
+    fn pure_rust_engine_applies_mutation_journal_and_updates_ancestor_hashes() {
+        let mut engine = PureRustWebEngine::new();
+        engine.load_html(
+            "https://app.example.org/items",
+            "<html><head><title>Items</title></head><body><main><button id=\"go\">Go</button></main></body></html>",
+        );
+        let _ = engine.sync_mutations();
+
+        let btn_id = engine
+            .extract_semantic_graph()
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some("go"))
+            .expect("button should exist")
+            .id;
+
+        engine.record_mutation(DomMutation::SetText {
+            node_id: btn_id,
+            text: "Running".to_owned(),
+        });
+        assert_eq!(engine.pending_mutations_len(), 1);
+
+        let diff = engine.sync_mutations();
+        assert_eq!(engine.pending_mutations_len(), 0);
+        assert_eq!(diff.modified.len(), 1);
+        assert_eq!(diff.modified[0].id, btn_id);
+        assert_eq!(diff.modified[0].text, "Running");
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn pure_rust_engine_js_host_bindings_flush_mutations_into_semantic_graph() {
+        let mut engine = PureRustWebEngine::new();
+        engine.load_html(
+            "https://app.example.org/js-dom",
+            "<html><head><title>JS DOM</title></head><body><button id=\"cta\">Click</button></body></html>",
+        );
+        let _ = engine.sync_mutations();
+
+        let btn_id = engine
+            .extract_semantic_graph()
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some("cta"))
+            .expect("cta button should exist")
+            .id;
+
+        let script = format!(
+            "document.setText({}, 'Clicked'); document.setAttribute({}, 'aria-pressed', 'true'); 'ok'",
+            btn_id.0, btn_id.0
+        );
+        let res = engine
+            .evaluate_script(&script)
+            .expect("script with host bindings should succeed");
+        assert_eq!(res, "ok");
+
+        let diff = engine.sync_mutations();
+        assert_eq!(diff.modified.len(), 1);
+        assert_eq!(diff.modified[0].id, btn_id);
+        assert_eq!(diff.modified[0].text, "Clicked");
+        assert_eq!(
+            diff.modified[0]
+                .attributes
+                .get("aria-pressed")
+                .map(String::as_str),
+            Some("true")
+        );
     }
 }

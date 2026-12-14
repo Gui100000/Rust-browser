@@ -52,7 +52,9 @@ use browser_core::{
     LifecycleHook, SkillManifest, SkillRegistry, TabId, TabManager, TabState, TaintDecision,
     TaintFirewall, TrustLevel, ViewportSize,
 };
-use browser_migrator::{JsonPortableMigrator, PortableMigrationBundle, PortableMigrator};
+use browser_migrator::{
+    ExportSelection, JsonPortableMigrator, PortableMigrationBundle, PortableMigrator,
+};
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome,
     LayoutMode, SafeAreaInsets, UiCommand, UiShell,
@@ -419,6 +421,28 @@ impl BrowserApp {
         bundle: &PortableMigrationBundle,
     ) -> Result<String, browser_migrator::MigrationError> {
         self.migrator.export_bundle(bundle)
+    }
+
+    /// Exports an Argon2id + XChaCha20Poly1305 encrypted portable migration bundle with
+    /// selective category filtering safe for all targets (Desktop, Android, iOS).
+    pub fn export_encrypted_bundle(
+        &self,
+        bundle: &PortableMigrationBundle,
+        passphrase: &str,
+        selection: ExportSelection,
+    ) -> Result<String, browser_migrator::MigrationError> {
+        self.migrator
+            .export_encrypted_bundle(bundle, passphrase, selection)
+    }
+
+    /// Decrypts and validates an encrypted portable migration bundle safe for all targets
+    /// (Desktop, Android, iOS).
+    pub fn import_encrypted_bundle(
+        &self,
+        encoded: &str,
+        passphrase: &str,
+    ) -> Result<PortableMigrationBundle, browser_migrator::MigrationError> {
+        self.migrator.import_encrypted_bundle(encoded, passphrase)
     }
 
     /// Exposes the taint firewall for policy evaluation.
@@ -1136,5 +1160,49 @@ mod tests {
         assert_eq!(app.status_summary().unsupported_drm_notice_count, 0);
         assert!(app.ui().compatibility_notices().is_empty());
         assert_eq!(app.ui().announcement_sequence(), seq_after + 1);
+    }
+
+    #[test]
+    fn browser_app_encrypted_portable_bundle_round_trip_and_filtering() {
+        use browser_migrator::{MigrationError, PortableBookmark, PortableHistoryEntry};
+
+        let app = BrowserApp::new(
+            AppHostTarget::Android,
+            BrowserConfig::default(),
+            ViewportSize::new(390, 844, 3.0),
+        );
+
+        let mut bundle = PortableMigrationBundle::default();
+        bundle.bookmarks.push(PortableBookmark {
+            title: "Rust".to_owned(),
+            url: "https://www.rust-lang.org".to_owned(),
+            folder: Some("Dev".to_owned()),
+        });
+        bundle.history.push(PortableHistoryEntry {
+            url: "https://docs.rs".to_owned(),
+            title: "Docs.rs".to_owned(),
+            visit_count: 2,
+        });
+
+        let selection = ExportSelection {
+            include_bookmarks: true,
+            include_history: false,
+            include_settings: true,
+        };
+        let encoded = app
+            .export_encrypted_bundle(&bundle, "mobile-sync-passphrase", selection)
+            .expect("encrypted export via BrowserApp should succeed");
+        assert!(!encoded.contains("rust-lang.org"));
+
+        let decoded = app
+            .import_encrypted_bundle(&encoded, "mobile-sync-passphrase")
+            .expect("encrypted import via BrowserApp should succeed");
+        assert_eq!(decoded.bookmarks, bundle.bookmarks);
+        assert!(decoded.history.is_empty());
+
+        assert!(matches!(
+            app.import_encrypted_bundle(&encoded, "wrong-passphrase"),
+            Err(MigrationError::Decryption(_))
+        ));
     }
 }

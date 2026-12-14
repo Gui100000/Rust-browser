@@ -1,7 +1,8 @@
 use browser_core::{BrowserConfig, ExecutionMode};
 use browser_migrator::{
-    DESKTOP_PROFILES_ENABLED, JsonPortableMigrator, MigrationError, PortableBookmark,
-    PortableHistoryEntry, PortableMigrationBundle, PortableMigrator, PortableSettings,
+    DESKTOP_PROFILES_ENABLED, ExportSelection, JsonPortableMigrator, MigrationError,
+    PortableBookmark, PortableHistoryEntry, PortableMigrationBundle, PortableMigrator,
+    PortableSettings,
 };
 
 #[cfg(feature = "desktop-profiles")]
@@ -330,5 +331,121 @@ fn fuzz_portable_migrator_import_bundle_never_panics() {
             assert!(bundle.settings.config.privacy.strict_taint_firewall);
             assert!(bundle.settings.config.agent.zero_token_sleep_enabled);
         }
+    }
+}
+
+#[test]
+fn encrypted_portable_migrator_integration_round_trip_filtering_and_rejection() {
+    let migrator: &dyn PortableMigrator = &JsonPortableMigrator;
+    let cfg = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        default_homepage: "https://www.rust-lang.org".to_owned(),
+        ..BrowserConfig::default()
+    };
+
+    let bundle = PortableMigrationBundle {
+        schema_version: 1,
+        bookmarks: vec![PortableBookmark {
+            title: "Rust Lang".to_owned(),
+            url: "https://www.rust-lang.org".to_owned(),
+            folder: Some("Engineering".to_owned()),
+        }],
+        history: vec![PortableHistoryEntry {
+            url: "https://crates.io/".to_owned(),
+            title: "crates.io".to_owned(),
+            visit_count: 42,
+        }],
+        settings: PortableSettings { config: cfg },
+    };
+
+    let passphrase = "integration-test-passphrase";
+    let encoded = migrator
+        .export_encrypted_bundle(&bundle, passphrase, ExportSelection::default())
+        .expect("encrypted export should succeed");
+    assert!(!encoded.contains("rust-lang.org"));
+    assert!(!encoded.contains("crates.io"));
+
+    let decoded = migrator
+        .import_encrypted_bundle(&encoded, passphrase)
+        .expect("encrypted import should succeed");
+    assert_eq!(decoded, bundle);
+
+    // Wrong passphrase and empty passphrase must be rejected.
+    assert!(matches!(
+        migrator.import_encrypted_bundle(&encoded, "bad-passphrase"),
+        Err(MigrationError::Decryption(_))
+    ));
+    assert!(matches!(
+        migrator.import_encrypted_bundle(&encoded, ""),
+        Err(MigrationError::Decryption(_))
+    ));
+    assert!(matches!(
+        migrator.export_encrypted_bundle(&bundle, "", ExportSelection::default()),
+        Err(MigrationError::Decryption(_))
+    ));
+
+    // Tampered envelope must be rejected.
+    let tampered = encoded.replacen("\"version\": 1", "\"version\": 2", 1);
+    assert!(matches!(
+        migrator.import_encrypted_bundle(&tampered, passphrase),
+        Err(MigrationError::Decryption(_))
+    ));
+
+    // Category filtering: settings only.
+    let settings_only = ExportSelection {
+        include_bookmarks: false,
+        include_history: false,
+        include_settings: true,
+    };
+    let filtered_encoded = migrator
+        .export_encrypted_bundle(&bundle, passphrase, settings_only)
+        .expect("settings-only export should succeed");
+    let filtered_decoded = migrator
+        .import_encrypted_bundle(&filtered_encoded, passphrase)
+        .expect("settings-only import should succeed");
+    assert!(filtered_decoded.bookmarks.is_empty());
+    assert!(filtered_decoded.history.is_empty());
+    assert_eq!(filtered_decoded.settings, bundle.settings);
+
+    // Encrypted bundle containing a disallowed URL must fail validation without leaking the URL.
+    let mut unsafe_bundle = PortableMigrationBundle::default();
+    unsafe_bundle.bookmarks.push(PortableBookmark {
+        title: "Secret".to_owned(),
+        url: "http://169.254.169.254/latest/meta-data/?secret=xyz".to_owned(),
+        folder: None,
+    });
+    let unsafe_encoded = migrator
+        .export_encrypted_bundle(&unsafe_bundle, passphrase, ExportSelection::default())
+        .expect("export of raw bundle succeeds");
+    let err = migrator
+        .import_encrypted_bundle(&unsafe_encoded, passphrase)
+        .expect_err("unsafe bookmark inside encrypted bundle must be rejected on import");
+    let msg = err.to_string();
+    assert!(matches!(err, MigrationError::Validation(_)));
+    assert!(msg.contains("index 0"));
+    assert!(!msg.contains("169.254.169.254") && !msg.contains("secret=xyz"));
+}
+
+#[test]
+fn fuzz_encrypted_bundle_import_rejects_malformed_envelopes_without_panicking() {
+    let migrator = JsonPortableMigrator;
+    for malformed in [
+        "",
+        "{}",
+        "{not json",
+        r#"{"version":1,"kdf":"argon2id","kdf_memory_kib":0,"kdf_iterations":1,"kdf_parallelism":1,"cipher":"xchacha20poly1305","salt_b64":"","nonce_b64":"","ciphertext_b64":""}"#,
+        r#"{"version":1,"kdf":"pbkdf2","kdf_memory_kib":19456,"kdf_iterations":2,"kdf_parallelism":1,"cipher":"xchacha20poly1305","salt_b64":"AAAAAAAAAAAAAAAAAAAAAA==","nonce_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ciphertext_b64":"AAAAAAAAAAAAAAAAAAAAAA=="}"#,
+        r#"{"version":1,"kdf":"argon2id","kdf_memory_kib":19456,"kdf_iterations":2,"kdf_parallelism":1,"cipher":"aes-gcm","salt_b64":"AAAAAAAAAAAAAAAAAAAAAA==","nonce_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ciphertext_b64":"AAAAAAAAAAAAAAAAAAAAAA=="}"#,
+        r#"{"version":1,"kdf":"argon2id","kdf_memory_kib":19456,"kdf_iterations":2,"kdf_parallelism":1,"cipher":"xchacha20poly1305","salt_b64":"!!!","nonce_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ciphertext_b64":"AAAAAAAAAAAAAAAAAAAAAA=="}"#,
+        r#"{"version":1,"kdf":"argon2id","kdf_memory_kib":19456,"kdf_iterations":2,"kdf_parallelism":1,"cipher":"xchacha20poly1305","salt_b64":"AAAAAAAAAAAAAAAAAAAAAA==","nonce_b64":"AA==","ciphertext_b64":"AAAAAAAAAAAAAAAAAAAAAA=="}"#,
+        r#"{"version":1,"kdf":"argon2id","kdf_memory_kib":19456,"kdf_iterations":2,"kdf_parallelism":1,"cipher":"xchacha20poly1305","salt_b64":"AAAAAAAAAAAAAAAAAAAAAA==","nonce_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ciphertext_b64":"AA=="}"#,
+    ] {
+        assert!(
+            matches!(
+                migrator.import_encrypted_bundle(malformed, "passphrase"),
+                Err(MigrationError::Decryption(_))
+            ),
+            "expected malformed envelope to fail with Decryption error: {malformed}"
+        );
     }
 }

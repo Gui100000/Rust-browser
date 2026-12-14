@@ -1,0 +1,62 @@
+# Auto-label rules for actions/labeler@v7
+# Matches the 8-crate workspace layout in Cargo.toml plus repo-level areas.
+
+browser-core:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-core/**"
+
+web-engine:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/web-engine/**"
+
+file-normalizer:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/file-normalizer/**"
+
+agent-mcp:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/agent-mcp/**"
+
+browser-migrator:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-migrator/**"
+
+media-describer:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/media-describer/**"
+
+browser-ui:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-ui/**"
+
+browser-app:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-app/**"
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+
+docs:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "README.md"
+          - "**/*.md"
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "deny.toml"
+          - "crates/**/Cargo.toml"

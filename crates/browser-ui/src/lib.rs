@@ -74,7 +74,8 @@ pub mod settings;
 pub mod shell;
 
 pub use accessibility::{
-    AccessibleRole, ChromeFocusTarget, FocusState, FocusVisibleMode, LivePoliteness,
+    AccessibilityBridge, AccessibilitySnapshot, AccessibleRole, ChromeFocusTarget, FocusState,
+    FocusVisibleMode, LivePoliteness, NoopAccessibilityBridge, RecordingAccessibilityBridge,
     StatusAnnouncement, TabTreeModel, TabTreeNode, UrlBarModel,
 };
 pub use handoff_ui::HandoffSwitchState;

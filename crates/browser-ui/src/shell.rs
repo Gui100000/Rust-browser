@@ -1,10 +1,13 @@
 //! Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
 
+use std::fmt;
+
 use browser_core::{BrowserConfig, DeviceFormFactor, HandoffState, TabSummary, ViewportSize};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{
-    ChromeFocusTarget, FocusState, FocusVisibleMode, StatusAnnouncement, TabTreeModel, UrlBarModel,
+    AccessibilityBridge, AccessibilitySnapshot, ChromeFocusTarget, FocusState, FocusVisibleMode,
+    NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel,
 };
 use crate::handoff_ui::HandoffSwitchState;
 use crate::input::{
@@ -134,7 +137,6 @@ pub trait UiShell: Send + Sync {
 /// );
 /// assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
 /// ```
-#[derive(Debug, Clone)]
 pub struct HeadlessUiShell {
     viewport: ViewportSize,
     safe_area: SafeAreaInsets,
@@ -145,11 +147,62 @@ pub struct HeadlessUiShell {
     settings: GranularSettingsModel,
     emergency_stop_triggered: bool,
     announcement_sequence: u64,
+    latest_announcement: StatusAnnouncement,
     tab_tree: TabTreeModel,
     url_bar: UrlBarModel,
     focus_state: FocusState,
     active_safety_prompt: Option<SafetyPromptModel>,
     compatibility_notices: Vec<CompatibilityNotice>,
+    accessibility_bridge: Box<dyn AccessibilityBridge>,
+    bridge_publish_count: u64,
+}
+
+impl fmt::Debug for HeadlessUiShell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeadlessUiShell")
+            .field("viewport", &self.viewport)
+            .field("safe_area", &self.safe_area)
+            .field("layout", &self.layout)
+            .field("form_factor_override", &self.form_factor_override)
+            .field("tab_drawer_open", &self.tab_drawer_open)
+            .field("handoff_switch", &self.handoff_switch)
+            .field("settings", &self.settings)
+            .field("emergency_stop_triggered", &self.emergency_stop_triggered)
+            .field("announcement_sequence", &self.announcement_sequence)
+            .field("latest_announcement", &self.latest_announcement)
+            .field("tab_tree", &self.tab_tree)
+            .field("url_bar", &self.url_bar)
+            .field("focus_state", &self.focus_state)
+            .field("active_safety_prompt", &self.active_safety_prompt)
+            .field("compatibility_notices", &self.compatibility_notices)
+            .field("bridge_publish_count", &self.bridge_publish_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for HeadlessUiShell {
+    /// Clones shell state while attaching a fresh [`NoopAccessibilityBridge`] to the clone.
+    fn clone(&self) -> Self {
+        Self {
+            viewport: self.viewport,
+            safe_area: self.safe_area,
+            layout: self.layout,
+            form_factor_override: self.form_factor_override,
+            tab_drawer_open: self.tab_drawer_open,
+            handoff_switch: self.handoff_switch.clone(),
+            settings: self.settings.clone(),
+            emergency_stop_triggered: self.emergency_stop_triggered,
+            announcement_sequence: self.announcement_sequence,
+            latest_announcement: self.latest_announcement.clone(),
+            tab_tree: self.tab_tree.clone(),
+            url_bar: self.url_bar.clone(),
+            focus_state: self.focus_state.clone(),
+            active_safety_prompt: self.active_safety_prompt.clone(),
+            compatibility_notices: self.compatibility_notices.clone(),
+            accessibility_bridge: Box::new(NoopAccessibilityBridge),
+            bridge_publish_count: 0,
+        }
+    }
 }
 
 impl HeadlessUiShell {
@@ -168,7 +221,9 @@ impl HeadlessUiShell {
         config: &BrowserConfig,
     ) -> Self {
         let form_factor_override = config.form_factor_override;
-        let settings = GranularSettingsModel::from_config(config);
+        let mut settings = GranularSettingsModel::from_config(config);
+        settings.ui_language = settings.sanitized_ui_language();
+        let lang = settings.ui_language.clone();
         let safe_area = SafeAreaInsets::default();
         let layout = ResponsiveLayout::from_viewport_and_font_scale(
             viewport,
@@ -179,8 +234,14 @@ impl HeadlessUiShell {
         let initial_focus = layout.focus_landmarks()[0];
         let url_bar = UrlBarModel {
             is_focused: initial_focus == ChromeFocusTarget::UrlBar,
-            ..UrlBarModel::default()
+            ..UrlBarModel::default().with_lang(lang.clone())
         };
+        let handoff_switch = HandoffSwitchState::from_handoff_state_with_sequence_and_lang(
+            initial_handoff,
+            1,
+            lang.clone(),
+        );
+        let latest_announcement = handoff_switch.announcement.clone();
 
         Self {
             viewport,
@@ -188,24 +249,53 @@ impl HeadlessUiShell {
             layout,
             form_factor_override,
             tab_drawer_open: false,
-            handoff_switch: HandoffSwitchState::from_handoff_state_with_sequence(
-                initial_handoff,
-                1,
-            ),
+            handoff_switch,
             settings,
             emergency_stop_triggered: false,
             announcement_sequence: 1,
-            tab_tree: TabTreeModel::default(),
+            latest_announcement,
+            tab_tree: TabTreeModel::default().with_lang(lang),
             url_bar,
             focus_state: FocusState::new(initial_focus),
             active_safety_prompt: None,
             compatibility_notices: Vec::new(),
+            accessibility_bridge: Box::new(NoopAccessibilityBridge),
+            bridge_publish_count: 0,
         }
+    }
+
+    /// Installs an [`AccessibilityBridge`] observer that receives an [`AccessibilitySnapshot`]
+    /// on every accessibility-relevant UI transition.
+    pub fn set_accessibility_bridge(&mut self, bridge: Box<dyn AccessibilityBridge>) {
+        self.accessibility_bridge = bridge;
+    }
+
+    /// Captures a complete, toolkit-agnostic [`AccessibilitySnapshot`] of the current shell state.
+    #[must_use]
+    pub fn accessibility_snapshot(&self) -> AccessibilitySnapshot {
+        AccessibilitySnapshot {
+            lang: self.settings.sanitized_ui_language(),
+            prefers_reduced_motion: self.settings.prefers_reduced_motion,
+            focus: self.focus_state.clone(),
+            tab_tree: self.tab_tree.clone(),
+            url_bar: self.url_bar.clone(),
+            handoff_switch: self.handoff_switch.clone(),
+            safety_prompt: self.active_safety_prompt.clone(),
+            latest_announcement: self.latest_announcement.clone(),
+        }
+    }
+
+    fn publish_accessibility_snapshot(&mut self) {
+        let snapshot = self.accessibility_snapshot();
+        self.bridge_publish_count = self.bridge_publish_count.saturating_add(1);
+        self.accessibility_bridge.publish(snapshot);
     }
 
     /// Recomputes `self.layout` from the stored viewport, safe area, form-factor override,
     /// and sanitized `font_scale`, reconciling tab drawer and focus state as needed.
-    fn recompute_layout(&mut self) {
+    ///
+    /// Returns `true` if focus reconciliation altered [`Self::focus_state`].
+    fn recompute_layout(&mut self) -> bool {
         self.layout = ResponsiveLayout::from_viewport_and_font_scale(
             self.viewport,
             self.safe_area,
@@ -215,7 +305,7 @@ impl HeadlessUiShell {
         if self.layout.show_tab_sidebar {
             self.tab_drawer_open = false;
         }
-        self.reconcile_hidden_tab_focus();
+        self.reconcile_hidden_tab_focus()
     }
 
     /// Returns the explicit [`DeviceFormFactor`] override configured for this shell, if any.
@@ -240,8 +330,8 @@ impl HeadlessUiShell {
             return;
         }
         self.tab_drawer_open = open;
-        if !open {
-            self.reconcile_hidden_tab_focus();
+        if !open && self.reconcile_hidden_tab_focus() {
+            self.publish_accessibility_snapshot();
         }
     }
 
@@ -293,7 +383,8 @@ impl HeadlessUiShell {
         ))
     }
 
-    fn reconcile_hidden_tab_focus(&mut self) {
+    fn reconcile_hidden_tab_focus(&mut self) -> bool {
+        let before = self.focus_state.clone();
         if !self.layout.show_tab_sidebar && !self.tab_drawer_open {
             let fallback = self.layout.focus_landmarks()[0];
             if matches!(
@@ -311,6 +402,7 @@ impl HeadlessUiShell {
             }
         }
         self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
+        self.focus_state != before
     }
 
     /// Returns whether the emergency stop hotkey has been triggered since last reset.
@@ -329,8 +421,10 @@ impl HeadlessUiShell {
     /// Guarantees that if the currently focused tab is hidden by a collapsed ancestor or closed,
     /// keyboard focus falls back to the nearest visible ancestor or active tab.
     pub fn sync_tabs(&mut self, tabs: &[TabSummary]) {
-        self.tab_tree = TabTreeModel::from_tabs(tabs);
+        let lang = self.settings.sanitized_ui_language();
+        self.tab_tree = TabTreeModel::from_tabs_with_lang(tabs, lang.clone());
         let active_tab = tabs.iter().find(|tab| tab.active);
+        self.url_bar.lang = lang;
         self.url_bar.sync_from_active_tab(active_tab);
 
         if let ChromeFocusTarget::TabItem(focused_id) = self.focus_state.active_target {
@@ -354,6 +448,8 @@ impl HeadlessUiShell {
                     .move_to(fallback, self.focus_state.focus_visible);
             }
         }
+
+        self.publish_accessibility_snapshot();
     }
 
     /// Returns the accessible tree-tab model (WCAG 2.2 SC 1.3.1 & SC 4.1.2).
@@ -409,6 +505,7 @@ impl HeadlessUiShell {
 
         self.announcement_sequence = self.announcement_sequence.saturating_add(1);
         let sequence = self.announcement_sequence;
+        let lang = self.settings.sanitized_ui_language();
         self.compatibility_notices = notices
             .into_iter()
             .map(|mut notice| {
@@ -420,26 +517,43 @@ impl HeadlessUiShell {
                 } else {
                     notice.announcement.message
                 };
-                notice.announcement = StatusAnnouncement::polite(message, sequence);
+                notice.announcement =
+                    StatusAnnouncement::polite(message, sequence).with_lang(lang.clone());
                 notice
             })
             .collect();
+        if let Some(last) = self.compatibility_notices.last() {
+            self.latest_announcement = last.announcement.clone();
+        }
+        self.publish_accessibility_snapshot();
     }
 
     /// Opens a modal [`SafetyPromptModel`] and moves focus to its default safe action.
-    pub fn open_safety_prompt(&mut self, prompt: SafetyPromptModel) {
+    pub fn open_safety_prompt(&mut self, mut prompt: SafetyPromptModel) {
+        let lang = self.settings.sanitized_ui_language();
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        prompt.set_lang(lang);
+        prompt.announcement.sequence = self.announcement_sequence;
+        self.latest_announcement = prompt.announcement.clone();
         let initial_action = prompt.focused_action_index;
         self.active_safety_prompt = Some(prompt);
         self.url_bar.is_focused = false;
         self.focus_state
             .enter_overlay(ChromeFocusTarget::SafetyPromptAction(initial_action));
+        self.publish_accessibility_snapshot();
     }
 
     /// Dismisses the active [`SafetyPromptModel`] and restores focus to the prior landmark.
     pub fn dismiss_safety_prompt(&mut self) {
+        self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Keyboard);
+    }
+
+    fn dismiss_safety_prompt_with_focus_visible(&mut self, visible: FocusVisibleMode) {
         self.active_safety_prompt = None;
         self.focus_state.dismiss_overlay();
+        self.focus_state.focus_visible = visible;
         self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
+        self.publish_accessibility_snapshot();
     }
 
     /// Mutable access to [`GranularSettingsModel`] for remapping or disabling shortcuts.
@@ -449,7 +563,10 @@ impl HeadlessUiShell {
 
     /// Processes an [`InputEvent`] and returns a typed [`InputOutcome`].
     pub fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
-        match event {
+        let before_focus = self.focus_state.clone();
+        let before_publishes = self.bridge_publish_count;
+
+        let outcome = match event {
             InputEvent::EmergencyStopHotkey => {
                 self.emergency_stop_triggered = true;
                 InputOutcome::Command(UiCommand::EmergencyStop)
@@ -479,7 +596,13 @@ impl HeadlessUiShell {
                 self.focus_state.focus_visible = FocusVisibleMode::Pointer;
                 self.handle_touch_swipe(direction, distance_px)
             }
+        };
+
+        if self.focus_state != before_focus && self.bridge_publish_count == before_publishes {
+            self.publish_accessibility_snapshot();
         }
+
+        outcome
     }
 
     fn handle_point_activation(&mut self, x: f32, y: f32) -> InputOutcome {
@@ -496,14 +619,12 @@ impl HeadlessUiShell {
                 .position(|rect| rect.contains(x, y))
             {
                 if let Some(action) = prompt.actions.get(action_idx).map(|a| a.kind) {
-                    self.dismiss_safety_prompt();
-                    self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                    self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Pointer);
                     return InputOutcome::Command(UiCommand::ResolveSafetyPrompt { action });
                 }
             }
             if !geom.dialog_rect.contains(x, y) {
-                self.dismiss_safety_prompt();
-                self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Pointer);
                 return InputOutcome::Command(UiCommand::DismissSafetyPrompt);
             }
             return InputOutcome::Unhandled;
@@ -635,8 +756,7 @@ impl HeadlessUiShell {
 
         if self.active_safety_prompt.is_some() {
             if direction == SwipeDirection::Down {
-                self.dismiss_safety_prompt();
-                self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Pointer);
                 return InputOutcome::Command(UiCommand::DismissSafetyPrompt);
             }
             return InputOutcome::Unhandled;
@@ -863,7 +983,9 @@ impl UiShell for HeadlessUiShell {
     fn update_viewport(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
         self.viewport = viewport;
         self.safe_area = safe_area;
-        self.recompute_layout();
+        if self.recompute_layout() {
+            self.publish_accessibility_snapshot();
+        }
     }
 
     fn layout(&self) -> ResponsiveLayout {
@@ -871,11 +993,15 @@ impl UiShell for HeadlessUiShell {
     }
 
     fn sync_handoff(&mut self, state: HandoffState) {
+        let lang = self.settings.sanitized_ui_language();
         self.announcement_sequence = self.announcement_sequence.saturating_add(1);
-        self.handoff_switch = HandoffSwitchState::from_handoff_state_with_sequence(
+        self.handoff_switch = HandoffSwitchState::from_handoff_state_with_sequence_and_lang(
             state,
             self.announcement_sequence,
+            lang,
         );
+        self.latest_announcement = self.handoff_switch.announcement.clone();
+        self.publish_accessibility_snapshot();
     }
 
     fn handoff_switch(&self) -> &HandoffSwitchState {
@@ -892,8 +1018,21 @@ impl UiShell for HeadlessUiShell {
 
     fn update_settings(&mut self, mut settings: GranularSettingsModel) {
         settings.font_scale = settings.sanitized_font_scale();
+        settings.ui_language = settings.sanitized_ui_language();
+        let lang = settings.ui_language.clone();
         self.settings = settings;
-        self.recompute_layout();
+        self.tab_tree.set_lang(&lang);
+        self.url_bar.lang.clone_from(&lang);
+        self.handoff_switch.set_lang(&lang);
+        if let Some(prompt) = self.active_safety_prompt.as_mut() {
+            prompt.set_lang(&lang);
+        }
+        for notice in &mut self.compatibility_notices {
+            notice.announcement.lang.clone_from(&lang);
+        }
+        self.latest_announcement.lang.clone_from(&lang);
+        let _ = self.recompute_layout();
+        self.publish_accessibility_snapshot();
     }
 
     fn sync_tabs(&mut self, tabs: &[TabSummary]) {
@@ -1675,5 +1814,122 @@ mod tests {
         shell.update_settings(invalid_settings);
         assert!((shell.settings().font_scale - 1.0).abs() < f32::EPSILON);
         assert!((shell.layout().scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn accessibility_bridge_receives_snapshots_across_all_shell_transitions_and_propagates_lang() {
+        use crate::accessibility::RecordingAccessibilityBridge;
+
+        let mut cfg = BrowserConfig::default();
+        cfg.accessibility.prefers_reduced_motion = true;
+        cfg.accessibility.ui_language = "fr-FR".to_owned();
+
+        let mut shell = HeadlessUiShell::from_config(
+            ViewportSize::new(1440, 900, 1.0),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+            &cfg,
+        );
+        let initial_snapshot = shell.accessibility_snapshot();
+        assert_eq!(initial_snapshot.lang, "fr-FR");
+        assert!(initial_snapshot.prefers_reduced_motion);
+        assert_eq!(initial_snapshot.tab_tree.lang, "fr-FR");
+        assert_eq!(initial_snapshot.url_bar.lang, "fr-FR");
+        assert_eq!(initial_snapshot.handoff_switch.lang, "fr-FR");
+        assert_eq!(initial_snapshot.handoff_switch.announcement.lang, "fr-FR");
+        assert_eq!(initial_snapshot.latest_announcement.lang, "fr-FR");
+
+        let recorder = RecordingAccessibilityBridge::new();
+        shell.set_accessibility_bridge(Box::new(recorder.clone()));
+        assert!(recorder.is_empty());
+
+        // 1. sync_tabs emits snapshot with lang on tab_tree, nodes, and url_bar.
+        let mut tabs = InMemoryTabManager::new("a11y-bridge-session");
+        let root = tabs.create_tab("https://rust-lang.org").expect("root tab");
+        shell.sync_tabs(&tabs.list_tabs());
+        assert_eq!(recorder.len(), 1);
+        let snap_tabs = recorder.latest().expect("tabs snapshot");
+        assert_eq!(snap_tabs.tab_tree.lang, "fr-FR");
+        assert_eq!(
+            snap_tabs.tab_tree.node(root).expect("root node").lang,
+            "fr-FR"
+        );
+        assert_eq!(snap_tabs.url_bar.lang, "fr-FR");
+        assert_eq!(snap_tabs.url_bar.value, "https://rust-lang.org");
+
+        // 2. Focus transition emits snapshot.
+        shell.handle_input_command(InputEvent::FocusNext);
+        assert_eq!(recorder.len(), 2);
+        let snap_focus = recorder.latest().expect("focus snapshot");
+        assert_eq!(snap_focus.focus.active_target, ChromeFocusTarget::TabTree);
+
+        // 3. sync_handoff emits snapshot with updated announcement and lang.
+        shell.sync_handoff(HandoffState::WaitingForHuman {
+            reason: HandoffReason::ManualEmergencyStop,
+            previous_mode: ControlMode::AutonomousAgent,
+            token_emissions_suspended: true,
+        });
+        assert_eq!(recorder.len(), 3);
+        let snap_handoff = recorder.latest().expect("handoff snapshot");
+        assert!(snap_handoff.handoff_switch.waiting_for_human);
+        assert_eq!(snap_handoff.handoff_switch.lang, "fr-FR");
+        assert_eq!(
+            snap_handoff.latest_announcement.politeness,
+            LivePoliteness::Assertive
+        );
+        assert_eq!(snap_handoff.latest_announcement.lang, "fr-FR");
+
+        // 4. open_safety_prompt emits snapshot with prompt lang and overlay focus.
+        let decision = TaintDecision::RequireHumanApproval {
+            reason: "untrusted form submit".to_owned(),
+        };
+        let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout")
+            .expect("prompt");
+        shell.open_safety_prompt(prompt);
+        assert_eq!(recorder.len(), 4);
+        let snap_open = recorder.latest().expect("open prompt snapshot");
+        let active_prompt = snap_open.safety_prompt.expect("active safety prompt");
+        assert_eq!(active_prompt.lang, "fr-FR");
+        assert_eq!(active_prompt.announcement.lang, "fr-FR");
+        assert_eq!(
+            snap_open.focus.active_target,
+            ChromeFocusTarget::SafetyPromptAction(0)
+        );
+        assert_eq!(snap_open.latest_announcement.lang, "fr-FR");
+
+        // 5. update_settings propagates new ui_language and prefers_reduced_motion to all models.
+        let mut updated = shell.settings().clone();
+        updated.ui_language = "de-DE".to_owned();
+        updated.prefers_reduced_motion = false;
+        shell.update_settings(updated);
+        assert_eq!(recorder.len(), 5);
+        let snap_settings = recorder.latest().expect("settings snapshot");
+        assert_eq!(snap_settings.lang, "de-DE");
+        assert!(!snap_settings.prefers_reduced_motion);
+        assert_eq!(snap_settings.tab_tree.lang, "de-DE");
+        assert_eq!(
+            snap_settings.tab_tree.node(root).expect("root node").lang,
+            "de-DE"
+        );
+        assert_eq!(snap_settings.url_bar.lang, "de-DE");
+        assert_eq!(snap_settings.handoff_switch.lang, "de-DE");
+        assert_eq!(snap_settings.handoff_switch.announcement.lang, "de-DE");
+        assert_eq!(snap_settings.latest_announcement.lang, "de-DE");
+        assert_eq!(
+            snap_settings
+                .safety_prompt
+                .as_ref()
+                .expect("prompt still open")
+                .lang,
+            "de-DE"
+        );
+
+        // 6. dismiss_safety_prompt emits snapshot with cleared prompt and restored focus.
+        shell.dismiss_safety_prompt();
+        assert_eq!(recorder.len(), 6);
+        let snap_dismiss = recorder.latest().expect("dismiss snapshot");
+        assert!(snap_dismiss.safety_prompt.is_none());
+        assert_eq!(snap_dismiss.focus.active_target, ChromeFocusTarget::TabTree);
     }
 }

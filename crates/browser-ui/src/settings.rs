@@ -1,7 +1,9 @@
 //! Granular user-facing settings model bridging `browser-ui` and [`browser_core::BrowserConfig`].
 
 pub use browser_core::AgentAutonomyLevel;
-use browser_core::{BrowserConfig, ShortcutBindingConfig};
+use browser_core::{
+    default_ui_language, validate_bcp47_tag, BrowserConfig, ShortcutBindingConfig,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::input::{ShortcutAction, ShortcutBinding, ShortcutMap};
@@ -21,6 +23,12 @@ pub struct GranularSettingsModel {
     pub high_contrast_mode: bool,
     /// UI text scaling factor (sanitized into `[0.5, 3.0]` via [`Self::sanitized_font_scale`]).
     pub font_scale: f32,
+    /// Whether non-essential animations and motion should be reduced (WCAG 2.2 SC 2.3.3).
+    #[serde(default)]
+    pub prefers_reduced_motion: bool,
+    /// Active BCP 47 UI language tag for chrome and assistive technologies (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub ui_language: String,
     /// Configurable keyboard shortcut bindings (WCAG 2.2 SC 2.1.4).
     #[serde(default)]
     pub shortcuts: ShortcutMap,
@@ -65,6 +73,8 @@ impl GranularSettingsModel {
             autonomy_level: config.agent.autonomy_level,
             high_contrast_mode: config.accessibility.high_contrast_mode,
             font_scale: config.accessibility.clamped_font_scale(),
+            prefers_reduced_motion: config.accessibility.prefers_reduced_motion,
+            ui_language: config.accessibility.ui_language.clone(),
             shortcuts,
         }
     }
@@ -77,6 +87,8 @@ impl GranularSettingsModel {
         config.agent.autonomy_level = self.autonomy_level;
         config.accessibility.high_contrast_mode = self.high_contrast_mode;
         config.accessibility.font_scale = self.sanitized_font_scale();
+        config.accessibility.prefers_reduced_motion = self.prefers_reduced_motion;
+        config.accessibility.ui_language.clone_from(&self.ui_language);
         config.shortcuts = self
             .shortcuts
             .bindings
@@ -114,6 +126,16 @@ impl GranularSettingsModel {
             self.font_scale.clamp(0.5, 3.0)
         } else {
             1.0
+        }
+    }
+
+    /// Returns `ui_language` when it is a valid BCP 47 tag, falling back to `"en-US"` otherwise.
+    #[must_use]
+    pub fn sanitized_ui_language(&self) -> String {
+        if validate_bcp47_tag(&self.ui_language) {
+            self.ui_language.clone()
+        } else {
+            default_ui_language()
         }
     }
 }
@@ -161,6 +183,8 @@ mod tests {
             ui.autonomy_level = autonomy;
             ui.high_contrast_mode = true;
             ui.font_scale = 2.0;
+            ui.prefers_reduced_motion = true;
+            ui.ui_language = "fr-CA".to_owned();
             ui.apply_to_config(&mut cfg);
 
             let toml = cfg.to_toml().expect("config should serialize to TOML");
@@ -171,6 +195,27 @@ mod tests {
             assert_eq!(reloaded.autonomy_level, autonomy);
             assert!(reloaded.high_contrast_mode);
             assert!((reloaded.font_scale - 2.0).abs() < f32::EPSILON);
+            assert!(reloaded.prefers_reduced_motion);
+            assert_eq!(reloaded.ui_language, "fr-CA");
+        }
+    }
+
+    #[test]
+    fn sanitized_ui_language_falls_back_on_invalid_bcp47_tags() {
+        let mut settings = GranularSettingsModel::default();
+        assert_eq!(settings.ui_language, "en-US");
+        assert!(!settings.prefers_reduced_motion);
+
+        settings.ui_language = "es-419".to_owned();
+        assert_eq!(settings.sanitized_ui_language(), "es-419");
+
+        for invalid in ["", "en_US", "en--US", "e", "12-US"] {
+            settings.ui_language = invalid.to_owned();
+            assert_eq!(
+                settings.sanitized_ui_language(),
+                "en-US",
+                "expected invalid ui_language '{invalid}' to fall back to en-US"
+            );
         }
     }
 

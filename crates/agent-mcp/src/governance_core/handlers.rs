@@ -114,7 +114,7 @@ pub(crate) fn execute_handoff_delete(
     }
     let (handoff_id, clear_all) = parse_handoff_delete_arguments(arguments)?;
     if clear_all {
-        let removed = workspace.clear();
+        let removed = workspace.clear_with_trust(caller_trust)?;
         return Ok(McpToolResponse {
             success: true,
             payload: json!({
@@ -129,7 +129,7 @@ pub(crate) fn execute_handoff_delete(
             "handoff_workspace_delete requires `handoff_id` or `clear_all: true`".to_owned(),
         ));
     };
-    let deleted = workspace.delete_packet(&id);
+    let deleted = workspace.delete_packet_with_trust(&id, caller_trust)?;
     Ok(McpToolResponse {
         success: true,
         payload: json!({

@@ -73,6 +73,15 @@ pub struct StdioTransportConfig {
     /// down to [`TrustLevel::UserDirect`]).
     #[serde(default = "default_max_trust_level")]
     pub max_trust_level: TrustLevel,
+    /// Optional server-side bound [`ActorIdentity`] for this stdio transport connection.
+    ///
+    /// Defaults to `None` (unauthenticated wire callers fail closed to
+    /// [`ActorIdentity::AnonymousUntrusted`], except wire [`ActorIdentity::Human`] at
+    /// [`TrustLevel::UserDirect`]). When `Some`, wire-supplied `params.actor` descriptors are
+    /// ignored and the bound actor is stamped only when `effective_trust` satisfies its role
+    /// trust floor.
+    #[serde(default)]
+    pub bound_actor: Option<ActorIdentity>,
 }
 
 const fn default_max_trust_level() -> TrustLevel {
@@ -95,6 +104,7 @@ impl Default for StdioTransportConfig {
             framing: JsonRpcFraming::AutoDetect,
             protocol_version: DEFAULT_MCP_PROTOCOL_VERSION.to_owned(),
             max_trust_level: TrustLevel::UntrustedWebContent,
+            bound_actor: None,
         }
     }
 }
@@ -128,6 +138,19 @@ impl StdioTransportConfig {
     #[must_use]
     pub const fn effective_max_trust_level(&self) -> TrustLevel {
         clamp_wire_trust_ceiling(self.max_trust_level)
+    }
+
+    /// Binds a server-side [`ActorIdentity`] to this stdio transport connection.
+    ///
+    /// When set, wire-supplied `params.actor` descriptors are ignored (though malformed actor
+    /// JSON still fails with `-32602`) and the bound actor is stamped only if the request's
+    /// `effective_trust` meets the role trust floor (`UserDirect` for [`ActorIdentity::Human`],
+    /// `ExternalToolOutput` for [`ActorIdentity::AutonomousAgent`] and
+    /// [`ActorIdentity::HeadlessGrounding`]).
+    #[must_use]
+    pub fn with_bound_actor(mut self, actor: ActorIdentity) -> Self {
+        self.bound_actor = Some(actor);
+        self
     }
 }
 
@@ -354,14 +377,17 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
     }
 
     fn handle_tools_call(&mut self, request_id: Value, params: Option<&Value>) -> String {
-        let tool_call =
-            match parse_tools_call_params(params, self.config.effective_max_trust_level()) {
-                Ok(call) => call,
-                Err(message) => {
-                    self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                    return encode_jsonrpc_error(request_id, JSONRPC_INVALID_PARAMS, &message);
-                }
-            };
+        let tool_call = match parse_tools_call_params(
+            params,
+            self.config.effective_max_trust_level(),
+            self.config.bound_actor.as_ref(),
+        ) {
+            Ok(call) => call,
+            Err(message) => {
+                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
+                return encode_jsonrpc_error(request_id, JSONRPC_INVALID_PARAMS, &message);
+            }
+        };
 
         match self.server.call_tool_v2(tool_call) {
             Ok(outcome) => {
@@ -735,9 +761,36 @@ fn extract_client_capabilities(params: &Value) -> Option<ClientCapabilities> {
     }
 }
 
+const fn actor_meets_trust_floor(actor: &ActorIdentity, effective_trust: TrustLevel) -> bool {
+    match actor {
+        ActorIdentity::Human => effective_trust as u8 >= TrustLevel::UserDirect as u8,
+        ActorIdentity::AutonomousAgent { .. } | ActorIdentity::HeadlessGrounding { .. } => {
+            effective_trust as u8 >= TrustLevel::ExternalToolOutput as u8
+        }
+        ActorIdentity::AnonymousUntrusted => false,
+    }
+}
+
+fn resolve_stdio_actor(
+    bound_actor: Option<&ActorIdentity>,
+    wire_actor: Option<ActorIdentity>,
+    effective_trust: TrustLevel,
+) -> Option<ActorIdentity> {
+    if let Some(configured) = bound_actor {
+        return actor_meets_trust_floor(configured, effective_trust).then(|| configured.clone());
+    }
+    match wire_actor {
+        Some(ActorIdentity::Human) if effective_trust >= TrustLevel::UserDirect => {
+            Some(ActorIdentity::Human)
+        }
+        _ => None,
+    }
+}
+
 fn parse_tools_call_params(
     params: Option<&Value>,
     max_trust_level: TrustLevel,
+    bound_actor: Option<&ActorIdentity>,
 ) -> Result<McpToolCall, String> {
     let Some(obj) = params.and_then(Value::as_object) else {
         return Err("Invalid params: `params` must be a JSON object".to_owned());
@@ -776,18 +829,14 @@ fn parse_tools_call_params(
         }
     };
 
-    let actor = match obj.get("actor") {
+    let wire_actor = match obj.get("actor") {
         None | Some(Value::Null) => None,
-        Some(val) => {
-            let parsed = serde_json::from_value::<ActorIdentity>(val.clone())
-                .map_err(|_| "Invalid params: invalid `actor` descriptor".to_owned())?;
-            if matches!(parsed, ActorIdentity::Human) && effective_trust < TrustLevel::UserDirect {
-                None
-            } else {
-                Some(parsed)
-            }
-        }
+        Some(val) => Some(
+            serde_json::from_value::<ActorIdentity>(val.clone())
+                .map_err(|_| "Invalid params: invalid `actor` descriptor".to_owned())?,
+        ),
     };
+    let actor = resolve_stdio_actor(bound_actor, wire_actor, effective_trust);
 
     let correlation_id = match obj.get("correlation_id") {
         None | Some(Value::Null) => None,

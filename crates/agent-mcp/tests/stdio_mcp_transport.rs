@@ -1,9 +1,10 @@
 use std::io::Cursor;
 
 use agent_mcp::{
-    AgentError, DEFAULT_MCP_PROTOCOL_VERSION, HARD_MAX_FRAME_BYTES, JsonRpcFraming,
-    MAX_HANDOFF_WAIT_CAP_SECS, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
-    McpToolCall, McpToolResponse, SharedStateOrchestrator, StdioMcpServer, StdioTransportConfig,
+    AgentError, DEFAULT_MCP_PROTOCOL_VERSION, HARD_MAX_FRAME_BYTES, JSONRPC_INVALID_PARAMS,
+    JsonRpcFraming, MAX_HANDOFF_WAIT_CAP_SECS, McpElicitationRequest, McpResourceSubscription,
+    McpServerInterface, McpToolCall, McpToolResponse, ParticipantDescriptor, ParticipantRole,
+    SharedStateOrchestrator, StdioMcpServer, StdioTransportConfig,
 };
 use browser_core::{ActorIdentity, ControlMode, HandoffReason, TabId, TrustLevel};
 use serde_json::{Value, json};
@@ -803,7 +804,7 @@ fn adversarial_default_stdio_ceiling_denies_spoofed_trust_and_actor_on_privilege
 #[test]
 fn adversarial_actor_sanitization_and_trust_clamping_spy_verification() {
     // 1. Default fail-closed config clamps user_direct/trusted_system to UntrustedWebContent
-    //    and strips spoofed ActorIdentity::Human to None, while preserving non-human actors.
+    //    and strips all wire actors (Human, AutonomousAgent, HeadlessGrounding) to None.
     let mut spy = RecordingSpyServer::new();
     {
         let mut server = StdioMcpServer::with_default_config(&mut spy);
@@ -840,12 +841,7 @@ fn adversarial_actor_sanitization_and_trust_clamping_spy_verification() {
     assert_eq!(spy.recorded_calls[0].trust, TrustLevel::UntrustedWebContent);
     assert_eq!(spy.recorded_calls[0].actor, None);
     assert_eq!(spy.recorded_calls[1].trust, TrustLevel::UntrustedWebContent);
-    assert_eq!(
-        spy.recorded_calls[1].actor,
-        Some(ActorIdentity::AutonomousAgent {
-            agent_id: "ext-agent-1".to_owned(),
-        })
-    );
+    assert_eq!(spy.recorded_calls[1].actor, None);
 
     // 2. Even if max_trust_level is explicitly set to TrustedSystem, wire input can never
     //    exceed UserDirect, and Human actor is still stripped when effective_trust < UserDirect.
@@ -899,4 +895,203 @@ fn adversarial_actor_sanitization_and_trust_clamping_spy_verification() {
         TrustLevel::UntrustedWebContent
     );
     assert_eq!(elevated_spy.recorded_calls[1].actor, None);
+}
+
+#[test]
+fn adversarial_untrusted_stdio_cannot_spoof_registered_agent_or_trigger_spam_ban() {
+    let mut orchestrator =
+        SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::AutonomousAgent);
+    orchestrator
+        .multi_agent_bridge()
+        .register_participant(ParticipantDescriptor::new(
+            "planner-1",
+            ParticipantRole::AiAgent,
+            "Planner Agent 1",
+            TrustLevel::ExternalToolOutput,
+            vec!["read_dom".to_owned()],
+        ))
+        .expect("register legitimate planner-1 agent");
+
+    let mut server = StdioMcpServer::with_default_config(&mut orchestrator);
+
+    for req_id in [1, 2] {
+        let raw_resp = server
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "bridge_send_message",
+                        "trust": "external_tool_output",
+                        "actor": { "kind": "autonomous_agent", "agent_id": "planner-1" },
+                        "arguments": {
+                            "channel_id": "ops-room",
+                            "sender_id": "planner-1",
+                            "payload_summary": format!("spoofed spam burst #{req_id}"),
+                            "payload_body": format!("spoofed spam body #{req_id}")
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("response frame expected");
+        let resp: Value = serde_json::from_str(&raw_resp).expect("valid JSON response");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "untrusted stdio frame #{req_id} spoofing planner-1 must fail closed: {raw_resp}"
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["error_code"], "taint_denied",
+            "spoofed bridge_send_message must return taint_denied: {raw_resp}"
+        );
+    }
+
+    assert!(
+        orchestrator
+            .multi_agent_bridge()
+            .inspect_live_stream(0, 10)
+            .messages
+            .is_empty(),
+        "zero messages must be published by spoofed stdio frames"
+    );
+    assert!(
+        !orchestrator
+            .multi_agent_bridge()
+            .is_participant_banned("planner-1"),
+        "legitimate planner-1 must not be banned by spoofed untrusted stdio frames"
+    );
+}
+
+#[test]
+fn stdio_bound_actor_ignores_wire_override_and_enforces_trust_floor() {
+    // 1. Spy verification: bound_actor overrides wire actor at >= ExternalToolOutput,
+    //    strips to None at UntrustedWebContent, and still rejects malformed wire actor with -32602.
+    let mut spy = RecordingSpyServer::new();
+    {
+        let config = StdioTransportConfig::default()
+            .with_max_trust_level(TrustLevel::ExternalToolOutput)
+            .with_bound_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "worker-1".to_owned(),
+            });
+        let mut server = StdioMcpServer::new(&mut spy, config);
+
+        // Wire actor claims planner-1 at external_tool_output -> ignored, stamped as worker-1.
+        let _ = server.handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "noop_probe",
+                    "trust": "external_tool_output",
+                    "actor": { "kind": "autonomous_agent", "agent_id": "planner-1" },
+                    "arguments": {}
+                }
+            })
+            .to_string(),
+        );
+
+        // Omitted trust -> effective_trust is UntrustedWebContent -> bound_actor stripped to None.
+        let _ = server.handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "noop_probe",
+                    "arguments": {}
+                }
+            })
+            .to_string(),
+        );
+
+        // Malformed wire actor must still return JSON-RPC -32602 even when bound_actor is set.
+        let bad_actor_raw = server
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "noop_probe",
+                        "trust": "external_tool_output",
+                        "actor": { "kind": "not_a_real_actor_kind" },
+                        "arguments": {}
+                    }
+                })
+                .to_string(),
+            )
+            .expect("error response expected");
+        let bad_actor_resp: Value = serde_json::from_str(&bad_actor_raw).expect("valid JSON");
+        assert_eq!(bad_actor_resp["error"]["code"], JSONRPC_INVALID_PARAMS);
+    }
+
+    assert_eq!(spy.recorded_calls.len(), 2);
+    assert_eq!(spy.recorded_calls[0].trust, TrustLevel::ExternalToolOutput);
+    assert_eq!(
+        spy.recorded_calls[0].actor,
+        Some(ActorIdentity::AutonomousAgent {
+            agent_id: "worker-1".to_owned(),
+        })
+    );
+    assert_eq!(spy.recorded_calls[1].trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(spy.recorded_calls[1].actor, None);
+
+    // 2. End-to-end orchestrator check: worker-1 transport ignores wire planner-1 override
+    //    and fails closed when attempting to send as planner-1.
+    let mut orchestrator =
+        SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::AutonomousAgent);
+    for (id, name) in [("planner-1", "Planner 1"), ("worker-1", "Worker 1")] {
+        orchestrator
+            .multi_agent_bridge()
+            .register_participant(ParticipantDescriptor::new(
+                id,
+                ParticipantRole::AiAgent,
+                name,
+                TrustLevel::ExternalToolOutput,
+                vec!["read_dom".to_owned()],
+            ))
+            .expect("register bridge participant");
+    }
+
+    let config = StdioTransportConfig::default()
+        .with_max_trust_level(TrustLevel::ExternalToolOutput)
+        .with_bound_actor(ActorIdentity::AutonomousAgent {
+            agent_id: "worker-1".to_owned(),
+        });
+    let mut server = StdioMcpServer::new(&mut orchestrator, config);
+
+    let spoof_raw = server
+        .handle_json_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_send_message",
+                    "trust": "external_tool_output",
+                    "actor": { "kind": "autonomous_agent", "agent_id": "planner-1" },
+                    "arguments": {
+                        "channel_id": "ops-room",
+                        "sender_id": "planner-1",
+                        "payload_summary": "attempting to spoof planner-1",
+                        "payload_body": "attempting to spoof planner-1 from worker-1 transport"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("spoof response expected");
+    let spoof_resp: Value = serde_json::from_str(&spoof_raw).expect("valid JSON");
+    assert_eq!(spoof_resp["result"]["isError"], true);
+    assert_eq!(
+        spoof_resp["result"]["structuredContent"]["error_code"],
+        "taint_denied"
+    );
+    assert!(
+        !orchestrator
+            .multi_agent_bridge()
+            .is_participant_banned("planner-1")
+    );
 }

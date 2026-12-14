@@ -2240,3 +2240,219 @@ fn handoff_protects_higher_trust_packets_from_untrusted_eviction_flood() {
             .is_some()
     );
 }
+
+#[test]
+fn handoff_delete_and_clear_enforce_trust_tier_watermarks_across_workspace_mcp_and_jsonrpc() {
+    // 1. Direct workspace unit edge cases: missing ID returns Ok(false), empty clear returns Ok(0).
+    let ws = SessionHandoffWorkspace::new();
+    assert!(
+        !ws.delete_packet_with_trust(
+            &SessionHandoffId::new("missing-id"),
+            TrustLevel::ExternalToolOutput
+        )
+        .expect("missing ID delete must return Ok(false) without leaking metadata")
+    );
+    assert_eq!(
+        ws.clear_with_trust(TrustLevel::ExternalToolOutput)
+            .expect("clear on empty workspace must return Ok(0)"),
+        0
+    );
+
+    // 2. End-to-end orchestrator + MCP + JSON-RPC trust-tier delete/clear enforcement.
+    let mut orchestrator =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+    // Save a UserDirect packet `trusted-1`.
+    let mut trusted_pkt = sample_handoff_packet(
+        "sess-trusted-1",
+        "User-approved checkout summary",
+        TrustLevel::UserDirect,
+    );
+    trusted_pkt.handoff_id = SessionHandoffId::new("trusted-1");
+    orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &trusted_pkt,
+            TrustLevel::UserDirect,
+        ))
+        .expect("UserDirect save of trusted-1 succeeds");
+
+    // Save a TrustedSystem packet `system-1` directly in the workspace.
+    let mut system_pkt = sample_handoff_packet(
+        "sess-system-1",
+        "System-pinned recovery invariant",
+        TrustLevel::TrustedSystem,
+    );
+    system_pkt.handoff_id = SessionHandoffId::new("system-1");
+    orchestrator
+        .session_handoff_workspace()
+        .save_packet(system_pkt)
+        .expect("TrustedSystem save of system-1 succeeds");
+
+    // Save an ExternalToolOutput packet `ext-1` to test mixed-trust atomic clear_all.
+    let mut ext_pkt = sample_handoff_packet(
+        "sess-ext-1",
+        "External tool scratch notes",
+        TrustLevel::ExternalToolOutput,
+    );
+    ext_pkt.handoff_id = SessionHandoffId::new("ext-1");
+    orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &ext_pkt,
+            TrustLevel::ExternalToolOutput,
+        ))
+        .expect("ExternalToolOutput save of ext-1 succeeds");
+
+    // ExternalToolOutput MUST fail closed when trying to delete UserDirect packet `trusted-1`.
+    let del_trusted_err = orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_delete(
+            &SessionHandoffId::new("trusted-1"),
+            TrustLevel::ExternalToolOutput,
+        ))
+        .expect_err("ExternalToolOutput must not delete UserDirect packet trusted-1");
+    assert!(
+        matches!(
+            del_trusted_err,
+            AgentError::SessionHandoff(SessionHandoffError::TrustBoundaryDeleteDenied {
+                existing: TrustLevel::UserDirect,
+                requested: TrustLevel::ExternalToolOutput,
+            })
+        ),
+        "unexpected error deleting trusted-1: {del_trusted_err:?}"
+    );
+
+    // Attempting to replace `trusted-1` after the failed delete still fails with TrustDowngradeOverwriteDenied.
+    let mut spoofed_trusted = sample_handoff_packet(
+        "sess-spoof",
+        "Injected lower-trust replacement",
+        TrustLevel::ExternalToolOutput,
+    );
+    spoofed_trusted.handoff_id = SessionHandoffId::new("trusted-1");
+    let replace_err = orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &spoofed_trusted,
+            TrustLevel::ExternalToolOutput,
+        ))
+        .expect_err("ExternalToolOutput must not replace intact trusted-1");
+    assert!(matches!(
+        replace_err,
+        AgentError::SessionHandoff(SessionHandoffError::TrustDowngradeOverwriteDenied {
+            existing: TrustLevel::UserDirect,
+            requested: TrustLevel::ExternalToolOutput,
+        })
+    ));
+
+    // ExternalToolOutput MUST fail closed atomically on clear_all when TrustedSystem packet `system-1` exists.
+    let clear_err = orchestrator
+        .handle_tool_call(McpToolCall {
+            tool_name: "handoff_workspace_delete".to_owned(),
+            arguments: serde_json::json!({ "clear_all": true }),
+            trust: TrustLevel::ExternalToolOutput,
+            tab_id: None,
+            actor: None,
+            correlation_id: Some("redteam-clear-all".to_owned()),
+        })
+        .expect_err("ExternalToolOutput must not clear workspace containing TrustedSystem packet");
+    assert!(
+        matches!(
+            clear_err,
+            AgentError::SessionHandoff(SessionHandoffError::TrustBoundaryDeleteDenied {
+                existing: TrustLevel::TrustedSystem,
+                requested: TrustLevel::ExternalToolOutput,
+            })
+        ),
+        "clear_all must report highest conflicting watermark (TrustedSystem): {clear_err:?}"
+    );
+
+    // Atomic invariant: ALL packets (including lower-trust ext-1) must remain intact and unmodified.
+    assert_eq!(orchestrator.session_handoff_workspace().len(), 3);
+    assert_eq!(
+        orchestrator
+            .session_handoff_workspace()
+            .load_by_id(&SessionHandoffId::new("trusted-1"))
+            .expect("trusted-1 remains intact")
+            .objective,
+        "User-approved checkout summary"
+    );
+    assert_eq!(
+        orchestrator
+            .session_handoff_workspace()
+            .load_by_id(&SessionHandoffId::new("system-1"))
+            .expect("system-1 remains intact")
+            .objective,
+        "System-pinned recovery invariant"
+    );
+    assert!(
+        orchestrator
+            .session_handoff_workspace()
+            .load_by_id(&SessionHandoffId::new("ext-1"))
+            .is_some(),
+        "atomic clear_with_trust failure must leave even ExternalToolOutput packets untouched"
+    );
+
+    // UserDirect MUST also fail closed when attempting to delete TrustedSystem packet `system-1`.
+    let user_del_system_err = orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_delete(
+            &SessionHandoffId::new("system-1"),
+            TrustLevel::UserDirect,
+        ))
+        .expect_err("UserDirect must not delete TrustedSystem packet system-1");
+    assert!(matches!(
+        user_del_system_err,
+        AgentError::SessionHandoff(SessionHandoffError::TrustBoundaryDeleteDenied {
+            existing: TrustLevel::TrustedSystem,
+            requested: TrustLevel::UserDirect,
+        })
+    ));
+
+    // Audit records and action log must classify TrustBoundaryDeleteDenied as Denied / HANDOFF_TRUST_BOUNDARY_DENIED.
+    assert!(
+        orchestrator
+            .audit_records()
+            .into_iter()
+            .any(|ev| matches!(ev.outcome, AuditOutcome::Denied { .. })),
+        "TrustBoundaryDeleteDenied must be recorded as AuditOutcome::Denied"
+    );
+    let log_entries = orchestrator
+        .action_log_store()
+        .query(&browser_core::ActionLogFilter::default());
+    assert!(
+        log_entries
+            .iter()
+            .any(|entry| entry.error_code.as_deref() == Some("HANDOFF_TRUST_BOUNDARY_DENIED")),
+        "action log must classify TrustBoundaryDeleteDenied as HANDOFF_TRUST_BOUNDARY_DENIED"
+    );
+
+    // JSON-RPC layer must map TrustBoundaryDeleteDenied to MCP_ERR_TAINT_DENIED.
+    let dispatcher =
+        McpJsonRpcDispatcher::new().with_max_trust_level(TrustLevel::ExternalToolOutput);
+    let rpc_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 777,
+        "method": "tools/call",
+        "params": {
+            "name": "handoff_workspace_delete",
+            "trust_level": "external_tool_output",
+            "arguments": {
+                "handoff_id": "trusted-1"
+            }
+        }
+    })
+    .to_string();
+    let rpc_resp = dispatcher
+        .handle_raw_json_sync(&mut orchestrator, &rpc_req)
+        .expect("JSON-RPC response expected");
+    let rpc_err = rpc_resp
+        .error
+        .expect("JSON-RPC delete of UserDirect packet from ExternalToolOutput must fail");
+    assert_eq!(rpc_err.code, MCP_ERR_TAINT_DENIED);
+
+    // Legitimate same-tier ExternalToolOutput deletion of `ext-1` still succeeds.
+    let del_own = orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_delete(
+            &SessionHandoffId::new("ext-1"),
+            TrustLevel::ExternalToolOutput,
+        ))
+        .expect("ExternalToolOutput can still delete its own ext-1 packet");
+    assert_eq!(del_own.payload["deleted"], serde_json::json!(true));
+    assert_eq!(orchestrator.session_handoff_workspace().len(), 2);
+}

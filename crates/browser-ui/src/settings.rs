@@ -1,3 +1,5 @@
+//! Granular user-facing settings model bridging `browser-ui` and [`browser_core::BrowserConfig`].
+
 pub use browser_core::AgentAutonomyLevel;
 use browser_core::BrowserConfig;
 use serde::{Deserialize, Serialize};
@@ -7,12 +9,19 @@ use crate::input::{ShortcutAction, ShortcutBinding, ShortcutMap};
 /// Granular user-facing settings model bridging `browser-ui` and `browser-core`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GranularSettingsModel {
+    /// Whether built-in ad and tracker blocking is enabled.
     pub adblock_enabled: bool,
+    /// Whether the taint firewall operates in strict mode.
     pub strict_taint_firewall: bool,
+    /// Whether Zero-Token Sleep suspends agent emissions during human handoff.
     pub zero_token_sleep_enabled: bool,
+    /// Configured autonomous agent permission tier.
     pub autonomy_level: AgentAutonomyLevel,
+    /// Whether high-contrast visual styling is enabled for accessibility.
     pub high_contrast_mode: bool,
+    /// UI text scaling factor (sanitized into `[0.5, 3.0]` via [`Self::sanitized_font_scale`]).
     pub font_scale: f32,
+    /// Configurable keyboard shortcut bindings (WCAG 2.2 SC 2.1.4).
     #[serde(default)]
     pub shortcuts: ShortcutMap,
 }

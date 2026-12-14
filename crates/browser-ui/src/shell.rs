@@ -1,3 +1,5 @@
+//! Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
+
 use browser_core::{BrowserConfig, HandoffState, TabSummary, ViewportSize};
 
 use crate::accessibility::{
@@ -11,12 +13,19 @@ use crate::settings::GranularSettingsModel;
 
 /// Toolkit-agnostic UI shell boundary (`iced`/`egui` wired in Phase 4).
 pub trait UiShell: Send + Sync {
+    /// Recomputes the [`ResponsiveLayout`] after a viewport resize or safe-area change.
     fn update_viewport(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets);
+    /// Returns the current computed [`ResponsiveLayout`].
     fn layout(&self) -> ResponsiveLayout;
+    /// Synchronizes the UI handoff switch and live-region announcement from a core [`HandoffState`].
     fn sync_handoff(&mut self, state: HandoffState);
+    /// Returns the current [`HandoffSwitchState`] view model.
     fn handoff_switch(&self) -> &HandoffSwitchState;
+    /// Processes an [`InputEvent`] and returns `true` if the shell consumed it.
     fn handle_input(&mut self, event: InputEvent) -> bool;
+    /// Returns a shared reference to the active [`GranularSettingsModel`].
     fn settings(&self) -> &GranularSettingsModel;
+    /// Replaces the shell's [`GranularSettingsModel`], sanitizing bounded fields such as `font_scale`.
     fn update_settings(&mut self, settings: GranularSettingsModel);
 
     /// Synchronizes open tab metadata into the shell's accessible tree-tab and URL-bar models.
@@ -30,6 +39,36 @@ pub trait UiShell: Send + Sync {
 }
 
 /// Pure-Rust state-only UI shell suitable for Headless mode and Phase 1 testing.
+///
+/// # Example
+///
+/// ```rust
+/// use browser_core::{ControlMode, HandoffState, TaintDecision, ViewportSize};
+/// use browser_ui::{
+///     ChromeFocusTarget, HeadlessUiShell, InputEvent, InputOutcome, SafetyPromptModel, UiCommand,
+/// };
+///
+/// let mut shell = HeadlessUiShell::new(
+///     ViewportSize::new(1280, 800, 1.0),
+///     HandoffState::Active {
+///         mode: ControlMode::HumanGui,
+///     },
+/// );
+/// let decision = TaintDecision::RequireHumanApproval {
+///     reason: "untrusted form submission".to_owned(),
+/// };
+/// let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#pay").unwrap();
+/// shell.open_safety_prompt(prompt);
+/// assert_eq!(
+///     shell.focus_state().active_target,
+///     ChromeFocusTarget::SafetyPromptAction(0)
+/// );
+/// assert_eq!(
+///     shell.handle_input_command(InputEvent::DismissOverlay),
+///     InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+/// );
+/// assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+/// ```
 #[derive(Debug, Clone)]
 pub struct HeadlessUiShell {
     layout: ResponsiveLayout,

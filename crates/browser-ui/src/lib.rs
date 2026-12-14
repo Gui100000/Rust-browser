@@ -1,15 +1,76 @@
 //! Responsive, touch-and-desktop-ready UI architecture boundaries for PC, Tablet, and Phone.
 //!
 //! `browser-ui` is intentionally decoupled from concrete GUI frameworks (`iced`/`egui`) in
-//! Phase 1 so layout breakpoints, input abstractions, handoff controls, and settings models
-//! remain testable and portable across desktop and mobile targets.
+//! Phase 1 so layout breakpoints, input abstractions, handoff controls, accessibility models,
+//! and settings models remain testable and portable across desktop and mobile targets.
+//!
+//! # Example
+//!
+//! ```rust
+//! use browser_core::{ControlMode, HandoffState, InMemoryTabManager, TabManager, ViewportSize};
+//! use browser_ui::{
+//!     ChromeFocusTarget, HeadlessUiShell, InputEvent, InputOutcome, LayoutMode, SafeAreaInsets,
+//!     UiCommand, UiShell,
+//! };
+//!
+//! let mut tabs = InMemoryTabManager::new("doc-session");
+//! tabs.create_tab("https://www.rust-lang.org").unwrap();
+//!
+//! let mut shell = HeadlessUiShell::new(
+//!     ViewportSize::new(1440, 900, 1.0),
+//!     HandoffState::Active {
+//!         mode: ControlMode::HumanGui,
+//!     },
+//! );
+//! shell.sync_tabs(&tabs.list_tabs());
+//! assert_eq!(shell.layout().mode, LayoutMode::DesktopMultiPane);
+//! assert_eq!(shell.url_bar().value, "https://www.rust-lang.org");
+//! assert!(shell.url_bar().is_secure);
+//!
+//! // Keyboard focus navigation follows deterministic WCAG 2.2 landmark order.
+//! assert_eq!(
+//!     shell.handle_input_command(InputEvent::FocusNext),
+//!     InputOutcome::FocusChanged {
+//!         target: ChromeFocusTarget::TabTree,
+//!     }
+//! );
+//!
+//! // Emergency stop hotkey produces a typed command and latches the stop state.
+//! assert_eq!(
+//!     shell.handle_input_command(InputEvent::EmergencyStopHotkey),
+//!     InputOutcome::Command(UiCommand::EmergencyStop)
+//! );
+//! assert!(shell.emergency_stop_triggered());
+//!
+//! // Adapting to a compact phone viewport switches to bottom-reachable chrome.
+//! shell.update_viewport(
+//!     ViewportSize::new(390, 844, 3.0),
+//!     SafeAreaInsets {
+//!         top: 47,
+//!         bottom: 34,
+//!         left: 0,
+//!         right: 0,
+//!     },
+//! );
+//! assert_eq!(shell.layout().mode, LayoutMode::PhoneCompactSinglePane);
+//! assert!(!shell.layout().show_tab_sidebar);
+//! ```
 
+#![warn(missing_docs)]
+
+/// Toolkit-agnostic WCAG 2.2 accessibility roles, focus state, live announcements, and tab/URL models.
 pub mod accessibility;
+/// UI view model for the Human <-> AI Handoff switch and Emergency Stop status badge.
 pub mod handoff_ui;
+/// Unified pointer, touch, keyboard, and remappable shortcut input abstractions.
 pub mod input;
+/// Responsive PC, Tablet, and Phone layout breakpoints, safe-area clamping, and focus landmarks.
 pub mod layout;
+/// Accessible Human-in-the-Loop safety confirmation prompt models for taint and handoff gates.
 pub mod safety_prompt;
+/// Granular user-facing settings model bridging `browser-ui` and [`browser_core::BrowserConfig`].
 pub mod settings;
+/// Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
 pub mod shell;
 
 pub use accessibility::{

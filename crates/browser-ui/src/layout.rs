@@ -1,3 +1,5 @@
+//! Responsive PC, Tablet, and Phone layout breakpoints, safe-area clamping, and focus landmarks.
+
 use browser_core::{DeviceFormFactor, DeviceProfile, ViewportSize};
 use serde::{Deserialize, Serialize};
 
@@ -43,28 +45,41 @@ pub enum LayoutMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChromePlacement {
+    /// Traditional top-mounted address bar used on desktop and tablet viewports.
     TopAddressBar,
+    /// Thumb-reachable bottom address and navigation bar used on compact phone viewports.
     BottomReachableBar,
 }
 
 /// Safe-area insets for notches, rounded corners, and gesture navigation bars on mobile/tablet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SafeAreaInsets {
+    /// Top inset in logical pixels (e.g., status bar or display cutout).
     pub top: u32,
+    /// Bottom inset in logical pixels (e.g., home indicator or gesture bar).
     pub bottom: u32,
+    /// Left inset in logical pixels (e.g., landscape cutout or curved edge).
     pub left: u32,
+    /// Right inset in logical pixels (e.g., landscape cutout or curved edge).
     pub right: u32,
 }
 
 /// Computed responsive layout configuration for a given viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ResponsiveLayout {
+    /// Detected device form factor (`Desktop`, `Tablet`, or `Phone`).
     pub form_factor: DeviceFormFactor,
+    /// Active responsive layout mode derived from [`Self::form_factor`].
     pub mode: LayoutMode,
+    /// Ergonomic placement of primary navigation chrome.
     pub chrome_placement: ChromePlacement,
+    /// Whether the vertical tree-tab sidebar is persistently visible.
     pub show_tab_sidebar: bool,
+    /// Minimum interactive target dimension in logical pixels (satisfies WCAG 2.2 SC 2.5.8).
     pub min_touch_target_px: u32,
+    /// Safe-area insets clamped to fit strictly within the viewport dimensions.
     pub safe_area: SafeAreaInsets,
+    /// Deterministic sequential keyboard focus order across browser chrome landmarks.
     #[serde(default = "default_focus_landmarks")]
     pub focus_landmarks: [ChromeFocusTarget; 6],
 }

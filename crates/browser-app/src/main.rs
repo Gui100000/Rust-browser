@@ -1,3 +1,11 @@
+//! Thin desktop CLI entrypoint for `Gui100000/Rust-browser`.
+//!
+//! Initializes [`browser_app::BrowserApp`] in [`browser_core::ExecutionMode::Gui`] by default,
+//! or in [`browser_core::ExecutionMode::Headless`] when `--headless` is passed, and prints a
+//! structured Phase 1 initialization summary.
+
+#![warn(missing_docs)]
+
 use std::env;
 
 use browser_app::{AppHostTarget, BrowserApp};

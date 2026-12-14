@@ -2,6 +2,45 @@
 //!
 //! Exposes [`BrowserApp`] as a clean library boundary so desktop binaries (`src/main.rs`)
 //! and mobile host shells (Android/iOS) can embed the same Headless + GUI hybrid runtime.
+//!
+//! # Example
+//!
+//! ```rust
+//! use browser_app::{AppHostTarget, BrowserApp};
+//! use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
+//! use browser_ui::{LayoutMode, SafeAreaInsets};
+//!
+//! let config = BrowserConfig {
+//!     execution_mode: ExecutionMode::Headless,
+//!     ..BrowserConfig::default()
+//! };
+//! let mut app = BrowserApp::new(
+//!     AppHostTarget::Desktop,
+//!     config,
+//!     ViewportSize::new(1440, 900, 1.0),
+//! );
+//! assert_eq!(app.status_summary().execution_mode, ExecutionMode::Headless);
+//! assert_eq!(app.status_summary().active_tab_count, 1);
+//!
+//! // Open a validated tab and hot-swap to GUI mode without losing tab state.
+//! app.open_tab("https://www.rust-lang.org")
+//!     .expect("public https URL should open");
+//! app.hot_swap_mode(ExecutionMode::Gui);
+//!
+//! // Adapt viewport to a compact phone layout.
+//! app.handle_viewport_resize(
+//!     ViewportSize::new(390, 844, 3.0),
+//!     SafeAreaInsets::default(),
+//! );
+//!
+//! let summary = app.status_summary();
+//! assert_eq!(summary.execution_mode, ExecutionMode::Gui);
+//! assert_eq!(summary.layout_mode, LayoutMode::PhoneCompactSinglePane);
+//! assert_eq!(summary.active_tab_count, 2);
+//! assert_eq!(summary.handoff_badge, "Human Mode");
+//! ```
+
+#![warn(missing_docs)]
 
 #[cfg(feature = "desktop-profiles")]
 use std::path::Path;
@@ -27,19 +66,28 @@ use web_engine::MockWebEngine;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppHostTarget {
+    /// Native desktop host (Linux, macOS, or Windows).
     Desktop,
+    /// Mobile Android host shell embedding `browser-app` as a library.
     Android,
+    /// Mobile iOS host shell embedding `browser-app` as a library.
     Ios,
 }
 
 /// Summary snapshot of the running [`BrowserApp`] instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatusSummary {
+    /// Target host platform embedding this browser instance.
     pub host_target: AppHostTarget,
+    /// Current runtime execution mode (`Headless` or `Gui`).
     pub execution_mode: ExecutionMode,
+    /// Active responsive layout mode computed for the current viewport.
     pub layout_mode: LayoutMode,
+    /// Total number of open tabs in the shared session manager.
     pub active_tab_count: usize,
+    /// Whether optional desktop profile migration support is compiled in.
     pub desktop_profiles_enabled: bool,
+    /// Human-readable status badge reflecting the current handoff/control mode.
     pub handoff_badge: String,
 }
 

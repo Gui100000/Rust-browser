@@ -1,3 +1,5 @@
+//! Unified pointer, touch, keyboard, and remappable shortcut abstractions for `browser-ui`.
+
 use std::collections::BTreeMap;
 
 use browser_core::TabId;
@@ -10,8 +12,11 @@ use crate::safety_prompt::SafetyPromptActionKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PointerButton {
+    /// Primary (typically left) pointer button.
     Primary,
+    /// Secondary (typically right/context-menu) pointer button.
     Secondary,
+    /// Middle (scroll-wheel) pointer button.
     Middle,
 }
 
@@ -19,9 +24,13 @@ pub enum PointerButton {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SwipeDirection {
+    /// Horizontal swipe toward the left edge.
     Left,
+    /// Horizontal swipe toward the right edge.
     Right,
+    /// Vertical swipe toward the top edge.
     Up,
+    /// Vertical swipe toward the bottom edge.
     Down,
 }
 
@@ -29,9 +38,13 @@ pub enum SwipeDirection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArrowDirection {
+    /// Up arrow key.
     Up,
+    /// Down arrow key.
     Down,
+    /// Left arrow key.
     Left,
+    /// Right arrow key.
     Right,
 }
 
@@ -39,23 +52,37 @@ pub enum ArrowDirection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputEvent {
+    /// Mouse or stylus click at viewport coordinates.
     PointerClick {
+        /// Horizontal coordinate in logical pixels.
         x: f32,
+        /// Vertical coordinate in logical pixels.
         y: f32,
+        /// Pointer button that was clicked.
         button: PointerButton,
     },
+    /// Touch tap gesture at viewport coordinates.
     TouchTap {
+        /// Horizontal coordinate in logical pixels.
         x: f32,
+        /// Vertical coordinate in logical pixels.
         y: f32,
+        /// Platform touch-point identifier for multi-touch tracking.
         finger_id: u32,
     },
+    /// Directional touch swipe gesture.
     TouchSwipe {
+        /// Primary direction of the swipe gesture.
         direction: SwipeDirection,
+        /// Total swipe travel distance in logical pixels.
         distance_px: f32,
     },
+    /// Serialized keyboard shortcut combination (e.g., `"Ctrl+L"`, `"Cmd+L"`).
     KeyboardShortcut {
+        /// Human-readable modifier and key combination string.
         combo: String,
     },
+    /// Dedicated emergency-stop hotkey that immediately halts autonomous execution.
     EmergencyStopHotkey,
     /// Advances sequential keyboard focus to the next landmark or dialog control (`Tab`).
     FocusNext,
@@ -63,6 +90,7 @@ pub enum InputEvent {
     FocusPrevious,
     /// Directional arrow navigation within tree tabs or modal overlays.
     ArrowMove {
+        /// Arrow key direction.
         direction: ArrowDirection,
     },
     /// Activates the currently focused control (`Enter` or `Space`).
@@ -75,20 +103,30 @@ pub enum InputEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShortcutAction {
+    /// Moves keyboard focus to the URL / address bar.
     FocusUrlBar,
+    /// Triggers an immediate emergency stop of autonomous agent execution.
     EmergencyStop,
+    /// Focuses or toggles the vertical tree-tab sidebar landmark.
     ToggleTabSidebar,
+    /// Dismisses an active modal overlay or safety prompt.
     DismissOverlay,
 }
 
 /// Modifier-aware keyboard shortcut binding supporting remapping and disabling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutBinding {
+    /// Primary key name (case-insensitive, e.g., `"L"` or `"Escape"`).
     pub key: String,
+    /// Whether the `Ctrl` / `Control` modifier must be held.
     pub ctrl: bool,
+    /// Whether the `Alt` / `Option` modifier must be held.
     pub alt: bool,
+    /// Whether the `Shift` modifier must be held.
     pub shift: bool,
+    /// Whether the `Meta` / `Cmd` / `Super` modifier must be held.
     pub meta: bool,
+    /// Whether this shortcut binding is currently active.
     pub enabled: bool,
 }
 
@@ -158,6 +196,7 @@ impl ShortcutBinding {
 /// Configurable map of browser chrome keyboard shortcuts (WCAG 2.2 SC 2.1.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutMap {
+    /// Mapping from logical [`ShortcutAction`] values to their active or disabled [`ShortcutBinding`].
     pub bindings: BTreeMap<ShortcutAction, ShortcutBinding>,
 }
 
@@ -228,11 +267,28 @@ impl ShortcutMap {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum UiCommand {
+    /// Halts autonomous agent execution and enters Zero-Token Sleep.
     EmergencyStop,
+    /// Focuses the URL / address bar for keyboard entry.
     FocusUrlBar,
-    SelectTab { tab_id: TabId },
-    ToggleTabExpanded { tab_id: TabId, expanded: bool },
-    ResolveSafetyPrompt { action: SafetyPromptActionKind },
+    /// Activates the specified tab.
+    SelectTab {
+        /// Identifier of the tab to activate.
+        tab_id: TabId,
+    },
+    /// Expands or collapses a parent tab's child subtree.
+    ToggleTabExpanded {
+        /// Identifier of the parent tab whose branch is toggled.
+        tab_id: TabId,
+        /// Target expanded state (`true` to expand, `false` to collapse).
+        expanded: bool,
+    },
+    /// Resolves an active [`crate::SafetyPromptModel`] with the user's selected action.
+    ResolveSafetyPrompt {
+        /// Semantic action chosen in the safety prompt dialog.
+        action: SafetyPromptActionKind,
+    },
+    /// Dismisses an active [`crate::SafetyPromptModel`] without approving the gated action.
     DismissSafetyPrompt,
 }
 
@@ -240,8 +296,14 @@ pub enum UiCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum InputOutcome {
+    /// Event was not consumed by chrome navigation or shortcut handling.
     Unhandled,
-    FocusChanged { target: ChromeFocusTarget },
+    /// Event moved keyboard focus to a new chrome or overlay target.
+    FocusChanged {
+        /// Newly focused landmark or interactive control.
+        target: ChromeFocusTarget,
+    },
+    /// Event triggered a high-level [`UiCommand`] for the host application to execute.
     Command(UiCommand),
 }
 

@@ -1,0 +1,476 @@
+use browser_core::{
+    ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, CoreError, HandoffController,
+    HandoffReason, HandoffResolution, HandoffState, LifecycleEvent, TabId, TrustLevel,
+};
+#[cfg(doc)]
+use browser_core::{AuditSink, NavigationPolicy};
+use web_engine::{SemanticGraph, WebEngineBackend};
+
+use crate::governance_core::{
+    GateOutcome, HandoffTriggerRequest, audit_outcome_for_error, extract_origin,
+    validate_resource_uri_prefix,
+};
+use crate::protocol::{
+    AgentError, ClientCapabilities, HandoffTicket, McpElicitationRequest, SubscriptionEvent,
+    SubscriptionFilter,
+};
+
+use super::SharedStateOrchestrator;
+
+impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
+    pub(super) fn apply_handoff_trigger(&mut self, trigger: HandoffTriggerRequest) {
+        self.trigger_human_handoff_with_context(
+            trigger.tab_id,
+            trigger.reason,
+            &trigger.prompt,
+            trigger.actor,
+            trigger.correlation_id,
+        );
+    }
+
+    pub(super) fn unwrap_gate<T>(&mut self, outcome: GateOutcome<T>) -> Result<T, AgentError> {
+        match outcome {
+            GateOutcome::Proceed(val) => Ok(val),
+            GateOutcome::Reject {
+                error,
+                trigger_handoff,
+            } => {
+                if let Some(trigger) = trigger_handoff {
+                    self.apply_handoff_trigger(trigger);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Returns a shared reference to the [`HandoffController`].
+    #[must_use]
+    pub const fn handoff(&self) -> &HandoffController {
+        &self.handoff
+    }
+
+    /// Configures negotiated MCP `2026-07-28` [`ClientCapabilities`] for this session.
+    pub const fn set_client_capabilities(&mut self, capabilities: ClientCapabilities) {
+        self.core.client_capabilities = capabilities;
+    }
+
+    /// Returns the currently negotiated MCP `2026-07-28` [`ClientCapabilities`].
+    #[must_use]
+    pub const fn client_capabilities(&self) -> ClientCapabilities {
+        self.core.client_capabilities
+    }
+
+    /// Returns the currently active non-blocking [`HandoffTicket`] for `tab_id`, if any.
+    #[must_use]
+    pub fn active_handoff_ticket(&self, tab_id: TabId) -> Option<&HandoffTicket> {
+        self.core
+            .active_handoff_tickets
+            .get(&tab_id)
+            .map(|entry| &entry.ticket)
+    }
+
+    fn issue_handoff_ticket(
+        &mut self,
+        tab_id: TabId,
+        reason: HandoffReason,
+        local_ui_notice: &str,
+    ) -> HandoffTicket {
+        let (origin, graph) = self.tabs.get(&tab_id).map_or_else(
+            || (String::new(), SemanticGraph::default()),
+            |tab| (tab.gov.origin_str().to_owned(), tab.gov.graph_or_default()),
+        );
+        self.core
+            .issue_handoff_ticket(tab_id, reason, local_ui_notice, origin, graph)
+    }
+
+    pub(super) fn current_or_issued_ticket_for_waiting(
+        &mut self,
+        preferred_tab: TabId,
+    ) -> HandoffTicket {
+        if let Some(entry) = self.core.active_handoff_tickets.get(&preferred_tab) {
+            return entry.ticket.clone();
+        }
+        if let Some(entry) = self.core.active_handoff_tickets.values().next() {
+            return entry.ticket.clone();
+        }
+        let reason = match self.handoff.state() {
+            HandoffState::WaitingForHuman { reason, .. } => reason,
+            HandoffState::Active { .. } => HandoffReason::UserRequested,
+        };
+        let notice = self
+            .pending_elicitation
+            .as_ref()
+            .map_or("Human intervention required in local browser UI.", |req| {
+                req.prompt.as_str()
+            })
+            .to_owned();
+        self.issue_handoff_ticket(preferred_tab, reason, &notice)
+    }
+
+    /// Validates a [`SubscriptionFilter`] for MCP `2026-07-28` `subscriptions/listen`.
+    ///
+    /// Enforces the `browser://` URI prefix scheme, byte-length and character bounds, and
+    /// ensures any targeted [`TabId`] refers to a registered tab.
+    pub fn accepted_subscription_filter(
+        &self,
+        filter: &SubscriptionFilter,
+    ) -> Result<(), AgentError> {
+        if let Some(ref prefix) = filter.resource_uri_prefix {
+            validate_resource_uri_prefix(prefix)?;
+        }
+        if let Some(tab_id) = filter.tab_id
+            && !self.tabs.contains_key(&tab_id)
+        {
+            return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
+        }
+        Ok(())
+    }
+
+    /// Drains queued [`SubscriptionEvent`] values matching `filter` in FIFO order.
+    ///
+    /// Strictly enforces **Zero-Token Sleep**: while [`HandoffController::can_emit_agent_updates`]
+    /// is `false` (including [`HandoffState::WaitingForHuman`] and [`ControlMode::HumanGui`]),
+    /// this method unconditionally returns an empty `Vec` so zero screenshots, semantic graphs,
+    /// or DOM diffs leave the orchestrator.
+    pub fn drain_subscription_events(
+        &mut self,
+        filter: &SubscriptionFilter,
+    ) -> Vec<SubscriptionEvent> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Vec::new();
+        }
+        self.core.drain_subscription_events_with(filter, |_| true)
+    }
+
+    /// Navigates interactively on behalf of a human operator in [`ControlMode::HumanGui`]
+    /// (or during human intervention).
+    ///
+    /// Enforces [`NavigationPolicy`] (scheme/SSRF protection), but is never blocked by automated
+    /// crawler (`robots.txt`) or Text and Data Mining (`tdmrep.json`, `noai`) opt-outs.
+    pub fn navigate_human(
+        &mut self,
+        url: &str,
+        tab_id: Option<TabId>,
+    ) -> Result<String, AgentError> {
+        let target_tab = match self.resolve_tab_id(tab_id) {
+            Ok(tab) => tab,
+            Err(err) => {
+                self.services.record_audit(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    None,
+                    tab_id,
+                    AuditEventKind::Navigation,
+                    audit_outcome_for_error(&err),
+                    format!("human navigation to {url} failed tab resolution"),
+                );
+                return Err(err);
+            }
+        };
+        let validated = match self.core.validate_navigation_url(url) {
+            Ok(v) => v,
+            Err(err) => {
+                self.services.record_audit(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    None,
+                    Some(target_tab),
+                    AuditEventKind::Navigation,
+                    audit_outcome_for_error(&err),
+                    format!("human navigation blocked for {url}"),
+                );
+                return Err(err);
+            }
+        };
+        // Interactive human browsing in ControlMode::HumanGui is never blocked by crawler/TDM opt-outs.
+        let _ = self
+            .core
+            .evaluate_rights_for_url(validated.as_str(), ControlMode::HumanGui, None);
+        if let Err(err) = self.engine.navigate(validated.as_str()) {
+            let agent_err = AgentError::Engine(err);
+            self.services.record_audit(
+                ActorIdentity::Human,
+                TrustLevel::UserDirect,
+                None,
+                Some(target_tab),
+                AuditEventKind::Navigation,
+                audit_outcome_for_error(&agent_err),
+                format!("human navigation error for {}", validated.as_str()),
+            );
+            return Err(agent_err);
+        }
+        let current_url = self.engine.current_url().to_owned();
+        let new_origin = extract_origin(&current_url);
+        let current = self.engine.extract_semantic_graph();
+        let tab = self
+            .tabs
+            .get_mut(&target_tab)
+            .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+        let _ = tab
+            .gov
+            .commit_navigation(current_url.clone(), new_origin, current, None);
+        self.services.record_audit(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            None,
+            Some(target_tab),
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            format!("human navigated to {current_url}"),
+        );
+        Ok(current_url)
+    }
+
+    /// Transitions the active [`ControlMode`] and synchronizes MCP resource subscription pause flags.
+    ///
+    /// If the orchestrator is currently in `HandoffState::WaitingForHuman`, the waiting state and
+    /// pending elicitation are preserved so an active HITL gate cannot be bypassed without calling
+    /// [`Self::resume_from_human`].
+    pub fn switch_control_mode(&mut self, target: ControlMode) {
+        if self.handoff.switch_mode(target).is_ok() {
+            self.pending_elicitation = None;
+        }
+        let paused = !self.handoff.can_emit_agent_updates();
+        for sub in &mut self.subscriptions {
+            sub.paused_for_human = paused;
+        }
+    }
+
+    pub(super) fn trigger_human_handoff_with_context(
+        &mut self,
+        tab_id: TabId,
+        reason: HandoffReason,
+        prompt: &str,
+        actor: Option<ActorIdentity>,
+        correlation_id: Option<String>,
+    ) {
+        let entering_waiting =
+            !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+        if entering_waiting {
+            let _ = self.core.hook_bus.dispatch(&LifecycleEvent::OnHandoff {
+                tab_id,
+                reason,
+                prompt: prompt.to_owned(),
+            });
+        }
+        self.handoff.request_human_intervention(reason);
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            tab.handoff_gate.suspend();
+        }
+        self.core.hook_bus.set_paused(true);
+        self.core.subscription_events.clear();
+        for sub in &mut self.subscriptions {
+            sub.paused_for_human = true;
+        }
+        let _ = self.issue_handoff_ticket(tab_id, reason, prompt);
+        let audit_actor = actor.clone().unwrap_or_default();
+        self.services.record_audit(
+            audit_actor.clone(),
+            audit_actor.default_trust_level(),
+            correlation_id.as_deref(),
+            Some(tab_id),
+            AuditEventKind::HandoffTriggered,
+            AuditOutcome::HumanApprovalRequired,
+            format!("human handoff triggered ({reason:?}): {prompt}"),
+        );
+        self.pending_elicitation = Some(McpElicitationRequest {
+            tab_id,
+            reason,
+            prompt: prompt.to_owned(),
+            actor,
+            correlation_id,
+        });
+    }
+
+    /// Triggers human intervention (Zero-Token Sleep) and records an MCP elicitation request.
+    ///
+    /// Emits [`LifecycleEvent::OnHandoff`] once during the transition into
+    /// [`HandoffState::WaitingForHuman`], pauses the hook bus until [`Self::resume_from_human`]
+    /// or [`Self::resolve_handoff`] completes, and always records an immutable
+    /// [`AuditEventKind::HandoffTriggered`] entry on the non-pausable [`AuditSink`].
+    pub fn trigger_human_handoff(&mut self, tab_id: TabId, reason: HandoffReason, prompt: &str) {
+        self.trigger_human_handoff_with_context(tab_id, reason, prompt, None, None);
+    }
+
+    /// Immediately halts agent execution ("Stop Agent / Take Control"), transitions
+    /// [`HandoffController`] into [`HandoffState::WaitingForHuman`] with
+    /// [`HandoffReason::ManualEmergencyStop`], pauses active hooks and resource subscriptions,
+    /// records an MCP elicitation request, and always emits an [`AuditEventKind::EmergencyStop`]
+    /// compliance audit record.
+    pub fn emergency_stop(&mut self) {
+        let tab_id = self.active_tab_id;
+        let prompt = "Emergency stop activated by human operator; agent execution halted.";
+        let entering_waiting =
+            !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+        if entering_waiting {
+            let _ = self.core.hook_bus.dispatch(&LifecycleEvent::OnHandoff {
+                tab_id,
+                reason: HandoffReason::ManualEmergencyStop,
+                prompt: prompt.to_owned(),
+            });
+        }
+        self.handoff.emergency_stop();
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            tab.handoff_gate.suspend();
+        }
+        self.core.hook_bus.set_paused(true);
+        self.core.subscription_events.clear();
+        for sub in &mut self.subscriptions {
+            sub.paused_for_human = true;
+        }
+        let _ = self.issue_handoff_ticket(tab_id, HandoffReason::ManualEmergencyStop, prompt);
+        self.services.record_audit(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            None,
+            Some(tab_id),
+            AuditEventKind::EmergencyStop,
+            AuditOutcome::HumanApprovalRequired,
+            prompt,
+        );
+        self.pending_elicitation = Some(McpElicitationRequest {
+            tab_id,
+            reason: HandoffReason::ManualEmergencyStop,
+            prompt: prompt.to_owned(),
+            actor: Some(ActorIdentity::Human),
+            correlation_id: None,
+        });
+    }
+
+    /// Resolves a pending [`HandoffState::WaitingForHuman`] pause with an explicit
+    /// [`HandoffResolution`] (`Approved`, `Denied`, or `Cancelled`), resets per-tab circuit
+    /// breakers, unpauses hooks and subscriptions according to the resulting mode, and always
+    /// records an [`AuditEventKind::HandoffResolved`] entry on the non-pausable [`AuditSink`].
+    ///
+    /// When `override_mode` is `None`:
+    /// - [`HandoffResolution::Approved`] restores the `previous_mode` active prior to handoff.
+    /// - [`HandoffResolution::Denied`] and [`HandoffResolution::Cancelled`] default fail-closed
+    ///   to [`ControlMode::HumanGui`].
+    pub fn resolve_handoff(
+        &mut self,
+        resolution: HandoffResolution,
+        override_mode: Option<ControlMode>,
+    ) -> Result<ControlMode, AgentError> {
+        let (pending_tab_id, pending_corr_id) = match self.pending_elicitation.as_ref() {
+            Some(req) => (req.tab_id, req.correlation_id.clone()),
+            None => (self.active_tab_id, None),
+        };
+
+        let next_mode = match self.handoff.state() {
+            HandoffState::WaitingForHuman { previous_mode, .. } => {
+                match (&resolution, override_mode) {
+                    (_, Some(explicit)) => explicit,
+                    (HandoffResolution::Approved, None) => previous_mode,
+                    (HandoffResolution::Denied { .. } | HandoffResolution::Cancelled, None) => {
+                        ControlMode::HumanGui
+                    }
+                }
+            }
+            HandoffState::Active { .. } => {
+                let err = CoreError::InvalidTransition(
+                    "cannot resolve_handoff when not in WaitingForHuman state".to_owned(),
+                );
+                self.services.record_audit(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    pending_corr_id.as_deref(),
+                    Some(pending_tab_id),
+                    AuditEventKind::HandoffResolved,
+                    AuditOutcome::Error {
+                        message: err.to_string(),
+                    },
+                    format!("handoff resolution failed ({resolution:?}): {err}"),
+                );
+                return Err(AgentError::Core(err));
+            }
+        };
+
+        let audit_outcome = match &resolution {
+            HandoffResolution::Approved => AuditOutcome::Approved,
+            HandoffResolution::Denied { reason } => AuditOutcome::Denied {
+                reason: reason
+                    .clone()
+                    .unwrap_or_else(|| "human operator denied handoff".to_owned()),
+            },
+            HandoffResolution::Cancelled => AuditOutcome::Denied {
+                reason: "human operator cancelled handoff".to_owned(),
+            },
+        };
+        let summary = format!("human resolved handoff ({resolution:?}) -> {next_mode:?}");
+
+        self.handoff.resolve_from_human(resolution, next_mode)?;
+        self.services.record_audit(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            pending_corr_id.as_deref(),
+            Some(pending_tab_id),
+            AuditEventKind::HandoffResolved,
+            audit_outcome,
+            summary,
+        );
+
+        let active_id = self.active_tab_id;
+        let engine_url = self.engine.current_url().to_owned();
+        let engine_graph = self.engine.extract_semantic_graph();
+        for (&tab_id, tab) in &mut self.tabs {
+            if tab_id == active_id
+                && (tab.gov.url_str().is_empty() || tab.gov.url_str() == engine_url)
+            {
+                let _ = tab.gov.commit_navigation(
+                    engine_url.clone(),
+                    extract_origin(&engine_url),
+                    engine_graph.clone(),
+                    None,
+                );
+            }
+            tab.gov.reset_circuit_breaker();
+        }
+        self.pending_elicitation = None;
+        self.core.hook_bus.set_paused(false);
+        let can_emit = self.handoff.can_emit_agent_updates();
+        let paused = !can_emit;
+        for sub in &mut self.subscriptions {
+            sub.paused_for_human = paused;
+        }
+
+        let ticket_tabs: Vec<TabId> = self.core.active_handoff_tickets.keys().copied().collect();
+        for ticket_tab_id in ticket_tabs {
+            let (post_url, post_origin, post_graph) =
+                if let Some(tab) = self.tabs.get(&ticket_tab_id) {
+                    (
+                        tab.gov.url_str().to_owned(),
+                        tab.gov.origin_str().to_owned(),
+                        Some(tab.gov.graph_or_default()),
+                    )
+                } else {
+                    (String::new(), String::new(), None)
+                };
+            self.core.complete_handoff_ticket_for_tab(
+                ticket_tab_id,
+                post_url,
+                &post_origin,
+                post_graph.as_ref(),
+                can_emit,
+            );
+        }
+
+        for tab in self.tabs.values() {
+            if tab.handoff_gate.is_suspended() {
+                tab.handoff_gate.notify_resumed();
+            }
+        }
+
+        Ok(next_mode)
+    }
+
+    /// Resumes agent execution after human intervention with [`HandoffResolution::Approved`],
+    /// resets and re-seeds per-tab circuit breakers with each tab's current semantic graph root
+    /// hash, unpauses hooks and subscriptions, and records an [`AuditEventKind::HandoffResolved`]
+    /// audit entry.
+    pub fn resume_from_human(
+        &mut self,
+        override_mode: Option<ControlMode>,
+    ) -> Result<ControlMode, AgentError> {
+        self.resolve_handoff(HandoffResolution::Approved, override_mode)
+    }
+}

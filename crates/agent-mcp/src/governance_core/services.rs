@@ -1,0 +1,344 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use browser_core::{
+    ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind, AuditOutcome, AuditRecord,
+    AuditSink, BrowserActionLogStore, ControlMode, DeviceFormFactor, HandoffReason,
+    InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry, MerkleCircuitBreaker,
+    NavigationPolicy, PreAuthorizationStore, RightsPolicyEvaluator, SandboxExecutionPolicy, TabId,
+    TaintFirewall, TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
+};
+use file_normalizer::{DocumentNormalizer, NormalizedBundle};
+use web_engine::{SemanticDiff, SemanticGraph};
+
+use crate::multi_agent_bridge::{HumanInspectionPolicy, MultiAgentBridge};
+use crate::protocol::{
+    AgentError, ClientCapabilities, HandoffTicket, McpToolResponse, SubscriptionEvent,
+};
+use crate::rollback::{ActionSnapshot, RollbackNotice, RollbackReceipt};
+use crate::session_handoff::SessionHandoffWorkspace;
+
+use super::extract_origin;
+
+/// Immutable or interior-mutable governance services shared without requiring a write lock.
+pub(crate) struct GovernanceServices {
+    pub config: AgentConfig,
+    pub audit_sink: Arc<dyn AuditSink>,
+    pub multi_agent_bridge: MultiAgentBridge,
+    pub session_handoff_workspace: SessionHandoffWorkspace,
+    pub action_log: BrowserActionLogStore,
+    pub pre_auth_store: PreAuthorizationStore,
+}
+
+impl GovernanceServices {
+    pub(crate) fn new(config: AgentConfig) -> Self {
+        let audit_sink: Arc<dyn AuditSink> = Arc::new(InMemoryAuditSink::default());
+        let multi_agent_bridge = MultiAgentBridge::with_audit_sink(
+            HumanInspectionPolicy::default(),
+            Arc::clone(&audit_sink),
+        );
+        Self {
+            config,
+            audit_sink,
+            multi_agent_bridge,
+            session_handoff_workspace: SessionHandoffWorkspace::new(),
+            action_log: BrowserActionLogStore::new(),
+            pre_auth_store: PreAuthorizationStore::new(),
+        }
+    }
+
+    pub(crate) fn set_audit_sink<S: AuditSink + 'static>(&mut self, sink: S) {
+        self.set_audit_sink_arc(Arc::new(sink));
+    }
+
+    pub(crate) fn set_audit_sink_arc(&mut self, sink: Arc<dyn AuditSink>) {
+        self.multi_agent_bridge.set_audit_sink(Arc::clone(&sink));
+        self.audit_sink = sink;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_audit(
+        &self,
+        actor: ActorIdentity,
+        trust: TrustLevel,
+        correlation_id: Option<&str>,
+        tab_id: Option<TabId>,
+        event: AuditEventKind,
+        outcome: AuditOutcome,
+        summary: impl Into<String>,
+    ) {
+        let mut record = AuditRecord::new(actor, trust, event, outcome, summary);
+        if let Some(id) = correlation_id {
+            record = record.with_correlation_id(id);
+        }
+        if let Some(tab) = tab_id {
+            record = record.with_tab_id(tab);
+        }
+        self.audit_sink.record(record);
+    }
+}
+
+/// Per-tab semantic baseline, circuit breaker, and rollback notice state shared by both
+/// synchronous and asynchronous orchestrators.
+pub(crate) struct TabGovernanceState {
+    pub last_url: Option<String>,
+    pub last_origin: Option<String>,
+    pub last_graph: Option<SemanticGraph>,
+    pub last_diff: Option<SemanticDiff>,
+    pub circuit_breaker: MerkleCircuitBreaker,
+    pub pending_rollback_notice: Option<RollbackNotice>,
+}
+
+impl TabGovernanceState {
+    pub(crate) fn new_blank(max_repeats: u32) -> Self {
+        let mut circuit_breaker = MerkleCircuitBreaker::new(max_repeats);
+        let _ = circuit_breaker.record_action_hash(SemanticGraph::default().stability_root_hash());
+        Self {
+            last_url: None,
+            last_origin: None,
+            last_graph: None,
+            last_diff: None,
+            circuit_breaker,
+            pending_rollback_notice: None,
+        }
+    }
+
+    pub(crate) fn with_initial(url: String, graph: SemanticGraph, max_repeats: u32) -> Self {
+        let origin = extract_origin(&url);
+        let mut circuit_breaker = MerkleCircuitBreaker::new(max_repeats);
+        let _ = circuit_breaker.record_action_hash(graph.stability_root_hash());
+        Self {
+            last_url: if url.is_empty() { None } else { Some(url) },
+            last_origin: if origin.is_empty() {
+                None
+            } else {
+                Some(origin)
+            },
+            last_graph: Some(graph),
+            last_diff: None,
+            circuit_breaker,
+            pending_rollback_notice: None,
+        }
+    }
+
+    pub(crate) fn url_str(&self) -> &str {
+        self.last_url.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn origin_str(&self) -> &str {
+        self.last_origin.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn graph_or_default(&self) -> SemanticGraph {
+        self.last_graph.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn snapshot_current(&self) -> ActionSnapshot {
+        ActionSnapshot::from_graph(
+            self.last_url.clone().unwrap_or_default(),
+            self.last_origin.clone().unwrap_or_default(),
+            self.last_graph.clone().unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn compute_diff(&self, new_origin: &str, current: &SemanticGraph) -> SemanticDiff {
+        let reset_baseline = self.last_origin.as_deref() != Some(new_origin)
+            || self.last_origin.as_deref().is_none_or(str::is_empty);
+        if reset_baseline {
+            SemanticGraph::default().diff(current)
+        } else {
+            self.last_graph.as_ref().map_or_else(
+                || SemanticGraph::default().diff(current),
+                |g| g.diff(current),
+            )
+        }
+    }
+
+    pub(crate) fn compute_root_hash_change(
+        &self,
+        new_origin: &str,
+        current: &SemanticGraph,
+    ) -> (u64, bool) {
+        let reset_baseline = self.last_origin.as_deref() != Some(new_origin)
+            || self.last_origin.as_deref().is_none_or(str::is_empty);
+        let previous_root_hash = if reset_baseline {
+            SemanticGraph::default().merkle_root_hash()
+        } else {
+            self.last_graph.as_ref().map_or_else(
+                || SemanticGraph::default().merkle_root_hash(),
+                SemanticGraph::merkle_root_hash,
+            )
+        };
+        let current_root_hash = current.merkle_root_hash();
+        (current_root_hash, previous_root_hash != current_root_hash)
+    }
+
+    pub(crate) fn commit_navigation(
+        &mut self,
+        current_url: String,
+        new_origin: String,
+        current_graph: SemanticGraph,
+        diff: Option<SemanticDiff>,
+    ) -> ActionSnapshot {
+        let pre_snapshot = self.snapshot_current();
+        self.last_url = if current_url.is_empty() {
+            None
+        } else {
+            Some(current_url)
+        };
+        self.last_origin = if new_origin.is_empty() {
+            None
+        } else {
+            Some(new_origin)
+        };
+        self.last_graph = Some(current_graph);
+        self.last_diff = diff;
+        pre_snapshot
+    }
+
+    pub(crate) fn apply_rollback_receipt(&mut self, receipt: &RollbackReceipt) {
+        let restored_graph = receipt
+            .restored_snapshot
+            .semantic_graph
+            .clone()
+            .unwrap_or_else(|| SemanticGraph::new(&receipt.target_url, ""));
+        let restored_stability_hash = receipt.restored_snapshot.stability_root_hash;
+        let notice = RollbackNotice::from_receipt(receipt);
+
+        self.last_url = if receipt.target_url.is_empty() {
+            None
+        } else {
+            Some(receipt.target_url.clone())
+        };
+        self.last_origin = if receipt.restored_snapshot.origin.is_empty() {
+            None
+        } else {
+            Some(receipt.restored_snapshot.origin.clone())
+        };
+        self.last_graph = Some(restored_graph);
+        self.last_diff = None;
+        self.circuit_breaker.reset();
+        let _ = self
+            .circuit_breaker
+            .record_action_hash(restored_stability_hash);
+        self.pending_rollback_notice = Some(notice);
+    }
+
+    pub(crate) fn reset_circuit_breaker(&mut self) {
+        let seed_hash = self.last_graph.as_ref().map_or_else(
+            || SemanticGraph::default().stability_root_hash(),
+            SemanticGraph::stability_root_hash,
+        );
+        self.circuit_breaker.reset();
+        let _ = self.circuit_breaker.record_action_hash(seed_hash);
+        self.last_diff = None;
+    }
+}
+
+/// Internal active handoff ticket paired with the pre-handoff semantic baseline.
+pub(crate) struct ActiveHandoffEntry {
+    pub ticket: HandoffTicket,
+    pub pre_handoff_origin: String,
+    pub pre_handoff_graph: SemanticGraph,
+}
+
+/// Completed handoff record awaiting one-time `resume_handoff` correlation.
+pub(crate) struct CompletedHandoffRecord {
+    pub ticket: HandoffTicket,
+    pub url: String,
+    pub semantic_diff: Option<SemanticDiff>,
+}
+
+/// Instruction emitted by [`GovernanceCore`] when a policy gate, lifecycle hook, sandbox rule,
+/// or circuit breaker requires the orchestrator to transition into [`HandoffState::WaitingForHuman`].
+pub(crate) struct HandoffTriggerRequest {
+    pub tab_id: TabId,
+    pub reason: HandoffReason,
+    pub prompt: String,
+    pub actor: Option<ActorIdentity>,
+    pub correlation_id: Option<String>,
+}
+
+/// Result of a sans-I/O governance check that may either succeed, fail directly, or require a
+/// human handoff transition before returning an [`AgentError`].
+pub(crate) enum GateOutcome<T> {
+    Proceed(T),
+    Reject {
+        error: AgentError,
+        trigger_handoff: Option<HandoffTriggerRequest>,
+    },
+}
+
+/// Validated pre-I/O state for an MCP `navigate` call.
+pub(crate) struct PreparedNavigate {
+    pub validated_url: ValidatedUrl,
+    pub include_diff: bool,
+    pub max_diff_nodes: usize,
+    pub mode: ControlMode,
+}
+
+/// Validated pre-I/O state for an MCP `get_semantic_diff` call.
+pub(crate) struct PreparedSemanticDiff {
+    pub refresh: bool,
+    pub max_diff_nodes: usize,
+}
+
+/// Validated pre-I/O state for a CDP `Page.navigate` command.
+pub(crate) struct PreparedCdpNavigate {
+    pub command_id: u64,
+    pub validated_url: ValidatedUrl,
+    pub mode: ControlMode,
+}
+
+/// Validated pre-I/O state for a headless grounding request.
+pub(crate) struct PreparedGround {
+    pub validated_url: ValidatedUrl,
+    pub include_set_of_mark: bool,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub mode: ControlMode,
+}
+
+/// Post-navigation state computed during grounding before optional SoM/diagnostics capture.
+pub(crate) struct CommittedGroundNav {
+    pub current_url: String,
+    pub diff: SemanticDiff,
+    pub normalized_bundle: Option<NormalizedBundle>,
+}
+
+/// Outcome of executing a sans-I/O MCP tool through [`GovernanceCore`].
+pub(crate) enum SansIoToolOutcome {
+    /// Tool completed with a response.
+    Response(McpToolResponse),
+    /// Tool was rejected, optionally requesting a human handoff transition.
+    Reject {
+        error: AgentError,
+        trigger_handoff: Option<HandoffTriggerRequest>,
+    },
+    /// Tool requires engine I/O (`navigate`, `get_semantic_diff`, `noop_probe`) or tab-specific
+    /// orchestrator handling (`list_action_checkpoints`, `rollback_agent_steps`).
+    NeedsEngineOrTab,
+}
+
+/// Runtime-agnostic sans-I/O governance state shared by synchronous and asynchronous orchestrators.
+pub(crate) struct GovernanceCore {
+    pub taint_firewall: Arc<dyn TaintFirewall>,
+    pub navigation_policy: NavigationPolicy,
+    pub rights_evaluator: Arc<RightsPolicyEvaluator>,
+    pub normalizer: Arc<dyn DocumentNormalizer>,
+    pub hook_bus: InMemoryHookBus,
+    pub skill_registry: InMemorySkillRegistry,
+    pub skills_enabled: bool,
+    pub vault_config: VaultConfig,
+    pub device_form_factor: DeviceFormFactor,
+    pub sandbox_policy: SandboxExecutionPolicy,
+    pub wasi_sandbox: Arc<dyn WasiSandbox>,
+    pub custom_wasi_sandbox: bool,
+    pub terminal_backend: Arc<dyn TerminalBackend>,
+    pub client_capabilities: ClientCapabilities,
+    pub active_handoff_tickets: BTreeMap<TabId, ActiveHandoffEntry>,
+    pub completed_handoffs: BTreeMap<String, CompletedHandoffRecord>,
+    pub completed_handoff_order: VecDeque<String>,
+    pub next_handoff_id: u64,
+    pub subscription_events: VecDeque<SubscriptionEvent>,
+}

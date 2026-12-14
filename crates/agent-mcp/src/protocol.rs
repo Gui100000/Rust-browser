@@ -41,6 +41,14 @@ pub enum AgentError {
     #[error("navigation blocked by policy: {0}")]
     NavigationBlocked(String),
 
+    /// Target URL or normalized document was blocked by a publisher rights/TDM opt-out
+    /// (`robots.txt`, `tdmrep.json`, `X-Robots-Tag`, `TDM-Reservation`, or `<meta>` directives).
+    #[error("automated ingestion blocked by rights policy: {reason}")]
+    RightsOptOutBlocked {
+        /// Human-readable reason explaining which rights or TDM opt-out rule blocked the action.
+        reason: String,
+    },
+
     /// A registered [`browser_core::LifecycleHook`] blocked the action.
     #[error("lifecycle hook blocked action: {0}")]
     HookBlocked(String),

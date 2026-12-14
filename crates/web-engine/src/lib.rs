@@ -67,10 +67,11 @@ pub use semantic::{
     extract_semantic_graph_from_dom,
 };
 pub use translation::{
-    DEFAULT_MAX_TRANSLATION_BYTES, DEFAULT_MAX_TRANSLATION_SEGMENTS,
-    DEFAULT_TRANSLATION_CACHE_CAPACITY, DictionaryPageTranslator, PageTranslator,
-    PassthroughPageTranslator, TranslatedPageResult, TranslatedSegment, TranslationAudience,
-    TranslationPolicy, TranslationSegment, TranslationTargetLanguage, WebPageTranslationEngine,
+    AgentTranslationOverride, AuthorizedAgentTranslationOverride, DEFAULT_MAX_TRANSLATION_BYTES,
+    DEFAULT_MAX_TRANSLATION_SEGMENTS, DEFAULT_TRANSLATION_CACHE_CAPACITY, DictionaryPageTranslator,
+    PageTranslator, PassthroughPageTranslator, ResolvedTranslationTarget, TranslatedPageResult,
+    TranslatedSegment, TranslationAudience, TranslationOverrideProvenance, TranslationPolicy,
+    TranslationSegment, TranslationTargetLanguage, WebPageTranslationEngine,
     sanitize_untrusted_text,
 };
 #[cfg(feature = "wasmi")]

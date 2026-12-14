@@ -31,7 +31,10 @@ use serde::{Deserialize, Serialize};
 use crate::semantic::{NodeId, SemanticGraph};
 
 pub use self::engine::WebPageTranslationEngine;
-pub use self::language::TranslationTargetLanguage;
+pub use self::language::{
+    AgentTranslationOverride, AuthorizedAgentTranslationOverride, ResolvedTranslationTarget,
+    TranslationOverrideProvenance, TranslationTargetLanguage,
+};
 pub use self::text::sanitize_untrusted_text;
 pub use self::translator::{DictionaryPageTranslator, PageTranslator, PassthroughPageTranslator};
 
@@ -107,6 +110,74 @@ impl TranslationPolicy {
                 TranslationTargetLanguage::english()
             }
             TranslationAudience::Human | TranslationAudience::NonAgenticLlm => requested.clone(),
+        }
+    }
+
+    /// Resolves the effective [`ResolvedTranslationTarget`] for `audience`, `requested`,
+    /// `agent_override`, and `provenance`.
+    ///
+    /// - [`TranslationAudience::Human`] always honors `requested`.
+    /// - [`TranslationAudience::AiAgent`] defaults fail-closed to exact English (`"en"`).
+    ///   Only when `provenance == TranslationOverrideProvenance::ExplicitUserRequest` does it
+    ///   honor [`AgentTranslationOverride::OriginalLanguage`] or
+    ///   [`AgentTranslationOverride::UserRequestedLanguage`].
+    /// - [`TranslationAudience::NonAgenticLlm`] honors an explicit user-authorized override when
+    ///   `provenance == TranslationOverrideProvenance::ExplicitUserRequest`, and otherwise falls
+    ///   back to [`Self::resolve_target_language`].
+    #[must_use]
+    pub fn resolve_target_with_override(
+        &self,
+        audience: TranslationAudience,
+        requested: &TranslationTargetLanguage,
+        agent_override: &AgentTranslationOverride,
+        provenance: TranslationOverrideProvenance,
+    ) -> ResolvedTranslationTarget {
+        match audience {
+            TranslationAudience::Human => {
+                ResolvedTranslationTarget::TargetLanguage(requested.clone())
+            }
+            TranslationAudience::AiAgent => {
+                if provenance == TranslationOverrideProvenance::ExplicitUserRequest {
+                    match agent_override {
+                        AgentTranslationOverride::DefaultEnglish => {
+                            ResolvedTranslationTarget::TargetLanguage(
+                                TranslationTargetLanguage::english(),
+                            )
+                        }
+                        AgentTranslationOverride::OriginalLanguage => {
+                            ResolvedTranslationTarget::OriginalLanguage
+                        }
+                        AgentTranslationOverride::UserRequestedLanguage(lang) => {
+                            ResolvedTranslationTarget::TargetLanguage(lang.clone())
+                        }
+                    }
+                } else {
+                    ResolvedTranslationTarget::TargetLanguage(TranslationTargetLanguage::english())
+                }
+            }
+            TranslationAudience::NonAgenticLlm => {
+                if provenance == TranslationOverrideProvenance::ExplicitUserRequest
+                    && agent_override.is_custom_override()
+                {
+                    match agent_override {
+                        AgentTranslationOverride::DefaultEnglish => {
+                            ResolvedTranslationTarget::TargetLanguage(
+                                TranslationTargetLanguage::english(),
+                            )
+                        }
+                        AgentTranslationOverride::OriginalLanguage => {
+                            ResolvedTranslationTarget::OriginalLanguage
+                        }
+                        AgentTranslationOverride::UserRequestedLanguage(lang) => {
+                            ResolvedTranslationTarget::TargetLanguage(lang.clone())
+                        }
+                    }
+                } else {
+                    ResolvedTranslationTarget::TargetLanguage(
+                        self.resolve_target_language(audience, requested),
+                    )
+                }
+            }
         }
     }
 }

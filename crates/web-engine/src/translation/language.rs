@@ -216,6 +216,200 @@ impl AsRef<str> for TranslationTargetLanguage {
     }
 }
 
+/// Provenance indicating who requested an [`AgentTranslationOverride`].
+///
+/// Only [`Self::ExplicitUserRequest`] may relax the default English (`"en"`) policy for
+/// [`super::TranslationAudience::AiAgent`]. Untrusted web content ([`Self::UntrustedWebContent`])
+/// is strictly forbidden from self-overriding the agent's translation target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationOverrideProvenance {
+    /// Default fail-closed policy (no user override requested).
+    #[default]
+    PolicyDefault,
+    /// Explicitly requested and authorized by the human user.
+    ExplicitUserRequest,
+    /// Originated from untrusted web content (page DOM, script, meta tags, etc.).
+    /// Always rejected fail-closed when attempting a non-default override.
+    UntrustedWebContent,
+}
+
+/// Explicit user-requested override controlling how [`super::TranslationAudience::AiAgent`]
+/// receives web page text.
+///
+/// By default ([`Self::DefaultEnglish`]), AI agents always receive exact English (`"en"`).
+/// Only when paired with [`TranslationOverrideProvenance::ExplicitUserRequest`] may an AI agent
+/// view a page in its original source language ([`Self::OriginalLanguage`]) or translate into
+/// another validated RFC 5646 BCP-47 language ([`Self::UserRequestedLanguage`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "language", rename_all = "snake_case")]
+pub enum AgentTranslationOverride {
+    /// Default fail-closed policy: AI agents receive exact English (`"en"`).
+    #[default]
+    DefaultEnglish,
+    /// Explicitly requested by the user: allow the AI agent to view the site's original language
+    /// without translating (passthrough with untrusted text sanitization still enforced).
+    OriginalLanguage,
+    /// Explicitly requested by the user: translate the page for the AI agent into a validated
+    /// RFC 5646 BCP-47 target language (e.g. `"fr"`, `"ja"`, `"pt-BR"`).
+    UserRequestedLanguage(TranslationTargetLanguage),
+}
+
+impl AgentTranslationOverride {
+    /// Returns the default fail-closed English (`"en"`) override.
+    #[must_use]
+    pub const fn default_english() -> Self {
+        Self::DefaultEnglish
+    }
+
+    /// Returns an override requesting the site's original language (passthrough).
+    #[must_use]
+    pub const fn original_language() -> Self {
+        Self::OriginalLanguage
+    }
+
+    /// Parses and validates an RFC 5646 BCP-47 language tag into
+    /// [`Self::UserRequestedLanguage`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError::TranslationError`] if `raw_bcp47` is not a valid BCP-47 tag.
+    pub fn user_requested_language(raw_bcp47: &str) -> Result<Self, WebEngineError> {
+        let parsed = TranslationTargetLanguage::parse(raw_bcp47)?;
+        Ok(Self::UserRequestedLanguage(parsed))
+    }
+
+    /// Wraps an already-validated [`TranslationTargetLanguage`] as a user-requested override.
+    #[must_use]
+    pub const fn from_target_language(language: TranslationTargetLanguage) -> Self {
+        Self::UserRequestedLanguage(language)
+    }
+
+    /// Returns `true` when this override departs from the default English (`"en"`) target.
+    #[must_use]
+    pub const fn is_custom_override(&self) -> bool {
+        !matches!(self, Self::DefaultEnglish)
+    }
+
+    /// Validates `provenance` and produces an immutable [`AuthorizedAgentTranslationOverride`].
+    ///
+    /// - [`Self::DefaultEnglish`] is always allowed regardless of provenance.
+    /// - [`Self::OriginalLanguage`] and [`Self::UserRequestedLanguage`] require
+    ///   [`TranslationOverrideProvenance::ExplicitUserRequest`]; any other provenance
+    ///   (including [`TranslationOverrideProvenance::UntrustedWebContent`]) is rejected
+    ///   fail-closed with [`EngineError::TranslationError`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError::TranslationError`] if a non-default override is attempted without
+    /// [`TranslationOverrideProvenance::ExplicitUserRequest`].
+    pub fn authorize(
+        self,
+        provenance: TranslationOverrideProvenance,
+    ) -> Result<AuthorizedAgentTranslationOverride, WebEngineError> {
+        if self.is_custom_override()
+            && provenance != TranslationOverrideProvenance::ExplicitUserRequest
+        {
+            return Err(EngineError::TranslationError(
+                "agent translation override requires explicit user request provenance; untrusted or default provenance cannot override AI agent English default"
+                    .to_owned(),
+            ));
+        }
+        Ok(AuthorizedAgentTranslationOverride {
+            override_mode: self,
+            provenance,
+        })
+    }
+}
+
+/// Immutable, provenance-verified [`AgentTranslationOverride`] wrapper.
+///
+/// Fields are private so callers cannot forge an explicit user override after construction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AuthorizedAgentTranslationOverride {
+    override_mode: AgentTranslationOverride,
+    provenance: TranslationOverrideProvenance,
+}
+
+impl Default for AuthorizedAgentTranslationOverride {
+    fn default() -> Self {
+        Self::default_english()
+    }
+}
+
+impl AuthorizedAgentTranslationOverride {
+    /// Constructs the default fail-closed English (`"en"`) agent translation policy.
+    #[must_use]
+    pub const fn default_english() -> Self {
+        Self {
+            override_mode: AgentTranslationOverride::DefaultEnglish,
+            provenance: TranslationOverrideProvenance::PolicyDefault,
+        }
+    }
+
+    /// Constructs a user-authorized override allowing the AI agent to view the site's original
+    /// language (passthrough).
+    #[must_use]
+    pub const fn user_requested_original_language() -> Self {
+        Self {
+            override_mode: AgentTranslationOverride::OriginalLanguage,
+            provenance: TranslationOverrideProvenance::ExplicitUserRequest,
+        }
+    }
+
+    /// Constructs a user-authorized override translating the page for the AI agent into a
+    /// validated RFC 5646 BCP-47 language.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::TranslationError`] if `raw_bcp47` is not a valid BCP-47 tag.
+    pub fn user_requested_language(raw_bcp47: &str) -> Result<Self, WebEngineError> {
+        let override_mode = AgentTranslationOverride::user_requested_language(raw_bcp47)?;
+        Ok(Self {
+            override_mode,
+            provenance: TranslationOverrideProvenance::ExplicitUserRequest,
+        })
+    }
+
+    /// Returns the verified [`AgentTranslationOverride`].
+    #[must_use]
+    pub const fn override_mode(&self) -> &AgentTranslationOverride {
+        &self.override_mode
+    }
+
+    /// Returns the verified [`TranslationOverrideProvenance`].
+    #[must_use]
+    pub const fn provenance(&self) -> TranslationOverrideProvenance {
+        self.provenance
+    }
+}
+
+/// Effective target resolution after applying [`super::TranslationPolicy`], audience rules,
+/// and any user-authorized [`AgentTranslationOverride`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "language", rename_all = "snake_case")]
+pub enum ResolvedTranslationTarget {
+    /// Translate page segments into this validated RFC 5646 BCP-47 target language.
+    TargetLanguage(TranslationTargetLanguage),
+    /// Keep the page in its original source language (passthrough; no translation).
+    OriginalLanguage,
+}
+
+impl ResolvedTranslationTarget {
+    /// Returns an isolated, collision-free cache-key discriminator for this resolved target.
+    ///
+    /// Uses `"__original__:<hint>"` (not a valid BCP-47 tag, since `_` and `:` are rejected by
+    /// [`TranslationTargetLanguage::parse`]) so original-language passthrough entries can never
+    /// collide with translated target-language entries such as `"en"`, `"fr"`, or `"pt-BR"`.
+    #[must_use]
+    pub fn cache_key_tag(&self, sanitized_source_hint: Option<&str>) -> String {
+        match self {
+            Self::TargetLanguage(lang) => lang.as_str().to_owned(),
+            Self::OriginalLanguage => {
+                let hint = sanitized_source_hint.unwrap_or("auto");
+                format!("__original__:{hint}")
+            }
+        }
+    }
+}
+
 pub(super) fn resolve_source_language(
     segments: &[TranslationSegment],
     source_lang_hint: Option<&str>,

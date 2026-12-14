@@ -166,6 +166,99 @@ impl DomDocument {
         out
     }
 
+    /// Extracts full-page select-all text from the document body (or root) while preserving
+    /// 100% exact indentation, tabs, spaces, and line endings without collapsing or stripping
+    /// whitespace.
+    ///
+    /// Inserts a single `\n` boundary between adjacent block-level elements only when the
+    /// accumulated output does not already end with `\n`, leaving every text node and `<pre>` /
+    /// `<code>` block 100% verbatim.
+    #[must_use]
+    pub fn select_all_exact_text(&self) -> String {
+        let root = self.body_or_root();
+        let mut out = String::new();
+        self.collect_exact_copy_into(root, &mut out, false);
+        out
+    }
+
+    /// Extracts exact text for a selected DOM subtree (`node_id`) without collapsing or
+    /// stripping whitespace, returning `None` if `node_id` does not exist in this document.
+    #[must_use]
+    pub fn select_subtree_exact_text(&self, node_id: DomNodeId) -> Option<String> {
+        self.nodes.get(node_id)?;
+        let mut out = String::new();
+        let preserve_raw = self.nodes.get(node_id).is_some_and(is_raw_whitespace_node);
+        self.collect_exact_copy_into(node_id, &mut out, preserve_raw);
+        Some(out)
+    }
+
+    /// Extracts exact text across an ordered slice of selected DOM node IDs without collapsing
+    /// or stripping whitespace.
+    #[must_use]
+    pub fn select_range_exact_text(&self, node_ids: &[DomNodeId]) -> String {
+        let mut out = String::new();
+        for &node_id in node_ids {
+            if let Some(chunk) = self.select_subtree_exact_text(node_id) {
+                out.push_str(&chunk);
+            }
+        }
+        out
+    }
+
+    fn collect_exact_copy_into(&self, id: DomNodeId, out: &mut String, in_raw_pre: bool) {
+        enum Frame {
+            Enter(DomNodeId, usize, bool),
+            ExitBlock(bool),
+        }
+
+        let mut stack = vec![Frame::Enter(id, 0, in_raw_pre)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::ExitBlock(should_separate) => {
+                    if should_separate && !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                Frame::Enter(curr_id, depth, raw_pre) => {
+                    let Some(node) = self.nodes.get(curr_id) else {
+                        continue;
+                    };
+                    match &node.data {
+                        DomNodeData::Text(t) => out.push_str(t),
+                        DomNodeData::Element(el)
+                            if matches!(el.tag_name.as_str(), "script" | "style" | "noscript") => {}
+                        DomNodeData::Element(el) if el.tag_name == "br" => {
+                            out.push('\n');
+                        }
+                        DomNodeData::Element(el) => {
+                            let child_raw_pre = raw_pre || is_raw_whitespace_node(node);
+                            let is_block = !raw_pre && is_exact_copy_block_element(&el.tag_name);
+                            if is_block && !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            if depth < MAX_DOM_DEPTH {
+                                if is_block {
+                                    stack.push(Frame::ExitBlock(true));
+                                }
+                                for &child in node.children.iter().rev() {
+                                    stack.push(Frame::Enter(child, depth + 1, child_raw_pre));
+                                }
+                            }
+                        }
+                        DomNodeData::Document => {
+                            if depth < MAX_DOM_DEPTH {
+                                for &child in node.children.iter().rev() {
+                                    stack.push(Frame::Enter(child, depth + 1, raw_pre));
+                                }
+                            }
+                        }
+                        DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
     fn collect_text_into(&self, id: DomNodeId, out: &mut String) {
         let mut stack = vec![(id, 0usize)];
         while let Some((curr_id, depth)) = stack.pop() {
@@ -413,4 +506,53 @@ impl DomDocument {
         }
         true
     }
+}
+
+fn is_raw_whitespace_node(node: &DomNode) -> bool {
+    if node.computed_style.white_space.preserves_indentation() {
+        return true;
+    }
+    matches!(
+        &node.data,
+        DomNodeData::Element(el) if matches!(el.tag_name.as_str(), "pre" | "code" | "textarea")
+    )
+}
+
+fn is_exact_copy_block_element(tag_name: &str) -> bool {
+    matches!(
+        tag_name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "dd"
+            | "details"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "summary"
+            | "table"
+            | "tr"
+            | "ul"
+    )
 }

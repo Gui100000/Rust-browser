@@ -19,6 +19,9 @@ pub mod bundle;
 /// 100% Pure-Rust bidirectional media and file format conversion pipeline.
 pub mod converter;
 pub mod converters;
+/// Exact copy/selection extraction with 100% indentation preservation, explicit non-rendering
+/// character markers, and automatic untruncated artifact export above 10,000 characters.
+pub mod exact_copy;
 pub mod html;
 /// Core [`DocumentNormalizer`] trait, [`NormalizationInput`], [`NormalizerError`], and
 /// [`PlainTextNormalizer`].
@@ -49,6 +52,14 @@ pub use converters::YolowDocNormalizer;
 #[cfg(feature = "pdf")]
 pub use converters::YolowPdfNormalizer;
 pub use converters::{NoopOcrTranscriber, OcrTranscriber, UniversalNormalizer};
+pub use exact_copy::{
+    AgentCopyPayload, DEFAULT_EXPORT_PREVIEW_CHARS, ExactCopyDocument, ExactCopyExportConfig,
+    ExactCopyScope, ExactCopyStats, ExportedCopyArtifact, MAX_INLINE_AGENT_COPY_CHARS,
+    NonRenderingCharKind, NonRenderingCharSummary, annotate_non_rendering_chars,
+    annotate_non_rendering_chars_with_options, build_exact_copy, classify_non_rendering_char,
+    extract_exact_copy_from_dom, extract_exact_copy_from_html, prepare_agent_copy_payload,
+    prepare_agent_copy_payload_default,
+};
 pub use html::HtmlNormalizer;
 pub use normalizer::{
     DocumentNormalizer, NormalizationHeaders, NormalizationInput, NormalizerError,

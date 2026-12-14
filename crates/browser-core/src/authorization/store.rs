@@ -1,0 +1,496 @@
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use super::risk::{ActionRiskLevel, AuthorizationRiskAssessment, assess_action_risk};
+use crate::audit::current_utc_timestamp_ms;
+use crate::error::CoreError;
+use crate::taint::{ActionSensitivity, TrustLevel};
+
+// ============================================================================
+// 2. Granular Human Pre-Authorizations
+// ============================================================================
+
+/// Lifetime and usage budget of a human [`PreAuthorizationGrant`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GrantDuration {
+    /// Permits exactly one matching action, then expires immediately.
+    AllowOnce,
+    /// Permits up to `remaining` matching actions, decrementing on each use.
+    AllowTimes {
+        /// Number of permitted uses remaining.
+        remaining: u32,
+    },
+    /// Permits matching actions only while bound to the specified active `session_id`.
+    AllowForSession {
+        /// Session identifier this grant is scoped to.
+        session_id: String,
+    },
+    /// Permits matching actions until explicitly revoked by the human operator.
+    AllowPermanently,
+}
+
+impl GrantDuration {
+    /// Validates that the grant duration is well-formed at creation time.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        match self {
+            Self::AllowOnce | Self::AllowPermanently => Ok(()),
+            Self::AllowTimes { remaining } => {
+                if *remaining == 0 {
+                    return Err(CoreError::ConfigError(
+                        "AllowTimes grant must specify remaining >= 1".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::AllowForSession { session_id } => {
+                if session_id.trim().is_empty()
+                    || session_id
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(CoreError::ConfigError(
+                        "AllowForSession grant requires a non-empty session_id without whitespace or control characters"
+                            .to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Scope constraining which origin, action kind, and optional actor a [`PreAuthorizationGrant`]
+/// applies to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PreAuthorizationScope {
+    /// Normalized target origin or domain (e.g., `"https://api.example.com"` or `"example.com"`).
+    pub origin: String,
+    /// Action kind permitted by this scope (exact match or `"*"` wildcard).
+    pub action_kind: String,
+    /// Optional actor or audience identifier (e.g., `"planner-agent-1"`). When `Some`, only
+    /// requests presenting the matching actor are covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+impl PreAuthorizationScope {
+    /// Constructs and validates a [`PreAuthorizationScope`].
+    pub fn new(
+        origin: impl Into<String>,
+        action_kind: impl Into<String>,
+        actor: Option<String>,
+    ) -> Result<Self, CoreError> {
+        let origin = origin.into().trim().to_owned();
+        let action_kind = action_kind.into().trim().to_owned();
+        if origin.is_empty() || origin.chars().any(char::is_control) {
+            return Err(CoreError::ConfigError(
+                "pre-authorization scope origin must be non-empty and free of control characters"
+                    .to_owned(),
+            ));
+        }
+        if action_kind.is_empty() || action_kind.chars().any(char::is_control) {
+            return Err(CoreError::ConfigError(
+                "pre-authorization scope action_kind must be non-empty and free of control characters"
+                    .to_owned(),
+            ));
+        }
+        let normalized_actor = match actor {
+            Some(a) => {
+                let trimmed = a.trim().to_owned();
+                if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                    return Err(CoreError::ConfigError(
+                        "pre-authorization scope actor must be non-empty when specified".to_owned(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        Ok(Self {
+            origin,
+            action_kind,
+            actor: normalized_actor,
+        })
+    }
+
+    /// Returns `true` if this scope covers the requested `origin`, `action_kind`, and `actor`.
+    #[must_use]
+    pub fn matches(&self, origin: &str, action_kind: &str, actor: Option<&str>) -> bool {
+        let req_origin = origin.trim();
+        let req_action = action_kind.trim();
+        if req_origin.is_empty() || req_action.is_empty() {
+            return false;
+        }
+        if !self.origin.eq_ignore_ascii_case(req_origin) {
+            return false;
+        }
+        if self.action_kind != "*" && !self.action_kind.eq_ignore_ascii_case(req_action) {
+            return false;
+        }
+        if let Some(expected_actor) = &self.actor {
+            return actor.is_some_and(|actual| actual.trim() == expected_actor);
+        }
+        true
+    }
+}
+
+/// A human-approved pre-authorization grant stored in a [`PreAuthorizationStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreAuthorizationGrant {
+    /// Unique identifier for this grant (e.g., `"grant-1"`).
+    pub grant_id: String,
+    /// Origin, action kind, and optional actor covered by this grant.
+    pub scope: PreAuthorizationScope,
+    /// Usage lifetime / budget of this grant.
+    pub duration: GrantDuration,
+    /// Maximum [`ActionRiskLevel`] this grant is permitted to authorize.
+    pub max_risk_level: ActionRiskLevel,
+    /// Human operator rationale recorded at approval time.
+    pub human_rationale: String,
+    /// UTC creation timestamp in milliseconds since Unix epoch.
+    pub created_at_ms: u64,
+    /// Whether this grant has been explicitly revoked.
+    pub revoked: bool,
+    /// Number of times this grant has been consumed.
+    pub consumed_uses: u64,
+}
+
+impl PreAuthorizationGrant {
+    /// Returns `true` if this grant has neither been revoked nor exhausted its usage budget.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        if self.revoked {
+            return false;
+        }
+        match &self.duration {
+            GrantDuration::AllowOnce => self.consumed_uses == 0,
+            GrantDuration::AllowTimes { remaining } => *remaining > 0,
+            GrantDuration::AllowForSession { .. } | GrantDuration::AllowPermanently => true,
+        }
+    }
+}
+
+/// Fail-closed authorization outcome returned by [`PreAuthorizationStore::evaluate_and_consume`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum PreAuthorizationDecision {
+    /// Action matched an active human grant within its risk ceiling.
+    Allowed {
+        /// Identifier of the grant that authorized the action.
+        grant_id: String,
+        /// Remaining uses for finite grants (`Some(0)` after `AllowOnce` or final `AllowTimes`),
+        /// or `None` for session/permanent grants.
+        remaining_uses: Option<u32>,
+    },
+    /// No active grant matched; human-in-the-loop approval is required.
+    RequiresHumanApproval {
+        /// Deterministic risk assessment to display in the human approval prompt.
+        assessment: AuthorizationRiskAssessment,
+    },
+    /// Action was fail-closed denied (e.g., risk exceeded the grant ceiling or untrusted content
+    /// attempted privilege escalation).
+    Denied {
+        /// Human-readable reason explaining the denial.
+        reason: String,
+    },
+}
+
+/// Thread-safe in-memory store for granular human pre-authorization grants.
+///
+/// Enforces fail-closed invariants:
+/// - Only [`TrustLevel::UserDirect`] or [`TrustLevel::TrustedSystem`] may mint grants; attempts
+///   from [`TrustLevel::UntrustedWebContent`] or [`TrustLevel::ExternalToolOutput`] fail with
+///   [`CoreError::TaintBlocked`].
+/// - [`TrustLevel::UntrustedWebContent`] can never bypass credential/payment blocks or exceed a
+///   grant's human-approved [`ActionRiskLevel`] ceiling.
+/// - Finite grants (`AllowOnce`, `AllowTimes`) are atomically decremented under a write lock.
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::{
+///     ActionRiskLevel, ActionSensitivity, GrantDuration, PreAuthorizationDecision,
+///     PreAuthorizationScope, PreAuthorizationStore, TrustLevel,
+/// };
+///
+/// let store = PreAuthorizationStore::new();
+/// let scope = PreAuthorizationScope::new("https://api.example.com", "form.submit", None)
+///     .expect("valid scope");
+/// let grant = store
+///     .grant(
+///         TrustLevel::UserDirect,
+///         scope,
+///         GrantDuration::AllowOnce,
+///         ActionRiskLevel::High,
+///         "Allow single checkout form submission",
+///     )
+///     .expect("human grant succeeds");
+///
+/// let first = store
+///     .evaluate_and_consume(
+///         "https://api.example.com",
+///         "form.submit",
+///         ActionSensitivity::FormSubmission,
+///         TrustLevel::ExternalToolOutput,
+///         None,
+///         None,
+///     )
+///     .expect("evaluation succeeds");
+/// assert_eq!(
+///     first,
+///     PreAuthorizationDecision::Allowed {
+///         grant_id: grant.grant_id,
+///         remaining_uses: Some(0),
+///     }
+/// );
+///
+/// // Second invocation requires fresh human approval because AllowOnce is exhausted.
+/// let second = store
+///     .evaluate_and_consume(
+///         "https://api.example.com",
+///         "form.submit",
+///         ActionSensitivity::FormSubmission,
+///         TrustLevel::ExternalToolOutput,
+///         None,
+///         None,
+///     )
+///     .expect("evaluation succeeds");
+/// assert!(matches!(
+///     second,
+///     PreAuthorizationDecision::RequiresHumanApproval { .. }
+/// ));
+/// ```
+#[derive(Debug, Default)]
+pub struct PreAuthorizationStore {
+    grants: RwLock<Vec<PreAuthorizationGrant>>,
+    next_id: AtomicU64,
+}
+
+impl PreAuthorizationStore {
+    /// Creates an empty [`PreAuthorizationStore`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            grants: RwLock::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Mints and stores a new human-approved [`PreAuthorizationGrant`].
+    ///
+    /// Fails closed with [`CoreError::TaintBlocked`] if `approver_trust` is not
+    /// [`TrustLevel::UserDirect`] or [`TrustLevel::TrustedSystem`].
+    pub fn grant(
+        &self,
+        approver_trust: TrustLevel,
+        scope: PreAuthorizationScope,
+        duration: GrantDuration,
+        max_risk_level: ActionRiskLevel,
+        human_rationale: impl Into<String>,
+    ) -> Result<PreAuthorizationGrant, CoreError> {
+        if !matches!(
+            approver_trust,
+            TrustLevel::UserDirect | TrustLevel::TrustedSystem
+        ) {
+            return Err(CoreError::TaintBlocked(
+                "only direct human user or trusted system may mint pre-authorization grants"
+                    .to_owned(),
+            ));
+        }
+
+        // Re-validate scope in case fields were mutated directly after construction.
+        let validated_scope =
+            PreAuthorizationScope::new(scope.origin, scope.action_kind, scope.actor)?;
+        duration.validate()?;
+
+        let rationale = human_rationale.into().trim().to_owned();
+        if rationale.is_empty() {
+            return Err(CoreError::ConfigError(
+                "human_rationale must not be empty".to_owned(),
+            ));
+        }
+
+        let seq = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let grant = PreAuthorizationGrant {
+            grant_id: format!("grant-{seq}"),
+            scope: validated_scope,
+            duration,
+            max_risk_level,
+            human_rationale: rationale,
+            created_at_ms: current_utc_timestamp_ms(),
+            revoked: false,
+            consumed_uses: 0,
+        };
+
+        let mut guard = self.grants.write().map_err(|_| {
+            CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
+        })?;
+        guard.push(grant.clone());
+        Ok(grant)
+    }
+
+    /// Evaluates a candidate action against active grants, atomically consuming finite grants when
+    /// authorized.
+    pub fn evaluate_and_consume(
+        &self,
+        origin: &str,
+        action_kind: &str,
+        sensitivity: ActionSensitivity,
+        source_trust: TrustLevel,
+        actor: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<PreAuthorizationDecision, CoreError> {
+        let assessment = assess_action_risk(origin, action_kind, sensitivity, source_trust);
+
+        if assessment.origin.is_empty() || assessment.action_kind.is_empty() {
+            return Ok(PreAuthorizationDecision::Denied {
+                reason: "origin and action_kind must be non-empty".to_owned(),
+            });
+        }
+
+        // Fail-closed invariant matching DefaultTaintFirewall: untrusted web content can never
+        // trigger credential access or payment/destructive actions regardless of grants.
+        if source_trust == TrustLevel::UntrustedWebContent
+            && matches!(
+                sensitivity,
+                ActionSensitivity::CredentialAccess | ActionSensitivity::PaymentOrDestructive
+            )
+        {
+            return Ok(PreAuthorizationDecision::Denied {
+                reason:
+                    "untrusted web content cannot execute credential or payment/destructive actions"
+                        .to_owned(),
+            });
+        }
+
+        let mut guard = self.grants.write().map_err(|_| {
+            CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
+        })?;
+
+        let mut matched_scope_but_exceeded_ceiling = false;
+
+        for grant in guard.iter_mut() {
+            if !grant.is_active() {
+                continue;
+            }
+            if !grant.scope.matches(origin, action_kind, actor) {
+                continue;
+            }
+            if let GrantDuration::AllowForSession {
+                session_id: grant_session,
+            } = &grant.duration
+                && session_id != Some(grant_session.as_str())
+            {
+                continue;
+            }
+
+            if assessment.level > grant.max_risk_level {
+                matched_scope_but_exceeded_ceiling = true;
+                continue;
+            }
+
+            let remaining_uses = match &mut grant.duration {
+                GrantDuration::AllowOnce => {
+                    grant.consumed_uses += 1;
+                    Some(0)
+                }
+                GrantDuration::AllowTimes { remaining } => {
+                    *remaining = remaining.saturating_sub(1);
+                    grant.consumed_uses += 1;
+                    Some(*remaining)
+                }
+                GrantDuration::AllowForSession { .. } | GrantDuration::AllowPermanently => {
+                    grant.consumed_uses += 1;
+                    None
+                }
+            };
+
+            return Ok(PreAuthorizationDecision::Allowed {
+                grant_id: grant.grant_id.clone(),
+                remaining_uses,
+            });
+        }
+
+        if matched_scope_but_exceeded_ceiling {
+            return Ok(PreAuthorizationDecision::Denied {
+                reason: format!(
+                    "assessed risk level '{}' (score {}) exceeds the human-approved grant ceiling",
+                    assessment.level, assessment.score
+                ),
+            });
+        }
+
+        if source_trust == TrustLevel::UntrustedWebContent
+            && assessment.level >= ActionRiskLevel::High
+        {
+            return Ok(PreAuthorizationDecision::Denied {
+                reason: format!(
+                    "untrusted web content cannot escalate to '{}' risk (score {}) without a trusted grant",
+                    assessment.level, assessment.score
+                ),
+            });
+        }
+
+        Ok(PreAuthorizationDecision::RequiresHumanApproval { assessment })
+    }
+
+    /// Revokes a grant by `grant_id`, returning `Ok(true)` if an active grant was revoked.
+    pub fn revoke(&self, grant_id: &str) -> Result<bool, CoreError> {
+        let mut guard = self.grants.write().map_err(|_| {
+            CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
+        })?;
+        for grant in guard.iter_mut() {
+            if grant.grant_id == grant_id {
+                if grant.revoked {
+                    return Ok(false);
+                }
+                grant.revoked = true;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Revokes all active [`GrantDuration::AllowForSession`] grants bound to `session_id`,
+    /// returning the number of grants revoked.
+    pub fn revoke_session(&self, session_id: &str) -> Result<usize, CoreError> {
+        let mut guard = self.grants.write().map_err(|_| {
+            CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
+        })?;
+        let mut count = 0;
+        for grant in guard.iter_mut() {
+            if !grant.revoked
+                && matches!(
+                    &grant.duration,
+                    GrantDuration::AllowForSession { session_id: sid } if sid == session_id
+                )
+            {
+                grant.revoked = true;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Returns a cloned snapshot of all grants (active, exhausted, and revoked).
+    pub fn list_grants(&self) -> Result<Vec<PreAuthorizationGrant>, CoreError> {
+        let guard = self.grants.read().map_err(|_| {
+            CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
+        })?;
+        Ok(guard.clone())
+    }
+
+    /// Returns `Ok(true)` if `grant_id` exists in this store and is currently active (not revoked
+    /// and not exhausted).
+    pub fn is_grant_active(&self, grant_id: &str) -> Result<bool, CoreError> {
+        let guard = self.grants.read().map_err(|_| {
+            CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
+        })?;
+        Ok(guard
+            .iter()
+            .any(|g| g.grant_id == grant_id && g.is_active()))
+    }
+}

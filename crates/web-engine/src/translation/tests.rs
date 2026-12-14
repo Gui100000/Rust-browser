@@ -529,3 +529,222 @@ fn custom_translator_cannot_overwrite_non_translatable_segments() {
         "user_email_address"
     );
 }
+
+#[test]
+fn agent_override_defaults_to_english_and_rejects_untrusted_self_override() {
+    let engine = WebPageTranslationEngine::with_default_dictionary();
+    let italian_graph = sample_italian_graph();
+    let fr = TranslationTargetLanguage::parse("fr").expect("valid fr");
+
+    // 1. Default policy / DefaultEnglish keeps AI agents in exact English (`en`).
+    let default_override = AuthorizedAgentTranslationOverride::default_english();
+    let default_res = engine
+        .translate_graph_for_agent(&italian_graph, &default_override, Some("it"))
+        .expect("default agent translation should succeed");
+    assert_eq!(default_res.target_language, "en");
+    assert_eq!(default_res.audience, TranslationAudience::AiAgent);
+    assert_eq!(
+        default_res.translated_graph.nodes[&NodeId(1)].text,
+        "Welcome"
+    );
+
+    // 2. PolicyDefault provenance ignores custom overrides fail-closed in policy resolution.
+    let policy = TranslationPolicy::default();
+    assert_eq!(
+        policy.resolve_target_with_override(
+            TranslationAudience::AiAgent,
+            &fr,
+            &AgentTranslationOverride::OriginalLanguage,
+            TranslationOverrideProvenance::PolicyDefault,
+        ),
+        ResolvedTranslationTarget::TargetLanguage(TranslationTargetLanguage::english())
+    );
+    assert_eq!(
+        policy.resolve_target_with_override(
+            TranslationAudience::AiAgent,
+            &fr,
+            &AgentTranslationOverride::UserRequestedLanguage(fr.clone()),
+            TranslationOverrideProvenance::UntrustedWebContent,
+        ),
+        ResolvedTranslationTarget::TargetLanguage(TranslationTargetLanguage::english())
+    );
+
+    // 3. UntrustedWebContent provenance cannot authorize custom overrides.
+    assert!(
+        AgentTranslationOverride::OriginalLanguage
+            .authorize(TranslationOverrideProvenance::UntrustedWebContent)
+            .is_err()
+    );
+    assert!(
+        AgentTranslationOverride::UserRequestedLanguage(fr.clone())
+            .authorize(TranslationOverrideProvenance::UntrustedWebContent)
+            .is_err()
+    );
+    assert!(
+        AgentTranslationOverride::OriginalLanguage
+            .authorize(TranslationOverrideProvenance::PolicyDefault)
+            .is_err()
+    );
+
+    // 4. Engine fails closed when untrusted web content attempts to self-override AI agent target.
+    let untrusted_orig = engine.translate_graph_with_override(
+        &italian_graph,
+        TranslationAudience::AiAgent,
+        &fr,
+        &AgentTranslationOverride::OriginalLanguage,
+        TranslationOverrideProvenance::UntrustedWebContent,
+        Some("it"),
+    );
+    assert!(matches!(
+        untrusted_orig,
+        Err(EngineError::TranslationError(_))
+    ));
+
+    let untrusted_lang = engine.translate_graph_with_override(
+        &italian_graph,
+        TranslationAudience::AiAgent,
+        &fr,
+        &AgentTranslationOverride::UserRequestedLanguage(fr.clone()),
+        TranslationOverrideProvenance::UntrustedWebContent,
+        Some("it"),
+    );
+    assert!(matches!(
+        untrusted_lang,
+        Err(EngineError::TranslationError(_))
+    ));
+}
+
+#[test]
+fn agent_explicit_user_override_supports_original_language_passthrough() {
+    let calls_ref = Arc::new(AtomicUsize::new(0));
+    let engine = WebPageTranslationEngine::new(Box::new(ArcCountingTranslator {
+        inner: DictionaryPageTranslator::with_builtin_glossary(),
+        calls: Arc::clone(&calls_ref),
+    }));
+    let italian_graph = sample_italian_graph();
+
+    let orig_override = AuthorizedAgentTranslationOverride::user_requested_original_language();
+    let res = engine
+        .translate_graph_for_agent(&italian_graph, &orig_override, Some("it"))
+        .expect("explicit user original-language override should succeed");
+
+    assert_eq!(res.audience, TranslationAudience::AiAgent);
+    assert_eq!(res.source_language, "it");
+    assert_eq!(res.target_language, "it");
+    assert_eq!(res.translated_count, 0);
+    assert_eq!(res.preserved_verbatim_count, italian_graph.nodes.len());
+    assert_eq!(res.translated_graph.nodes[&NodeId(1)].text, "Benvenuto");
+    assert_eq!(res.translated_graph.nodes[&NodeId(2)].text, "Accedi");
+    // OriginalLanguage passthrough does not invoke translator translate_batch.
+    assert_eq!(calls_ref.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn agent_explicit_user_override_supports_validated_bcp47_and_rejects_invalid() {
+    let engine = WebPageTranslationEngine::with_default_dictionary();
+    let english_graph = {
+        let mut g = SemanticGraph::new("https://example.org", "Home");
+        g.upsert_node(SemanticNode::new(NodeId(1), AriaRole::Heading, "Welcome"));
+        g.upsert_node(SemanticNode::new(NodeId(2), AriaRole::Button, "Submit"));
+        g.rebuild_hash_cache();
+        g
+    };
+
+    for (raw_tag, canonical_tag, expected_heading, expected_button) in [
+        ("fr", "fr", "Bienvenue", "Envoyer"),
+        ("ja", "ja", "ようこそ", "送信"),
+        ("pt-br", "pt-BR", "Bem-vindo", "Enviar"),
+    ] {
+        let authorized = AuthorizedAgentTranslationOverride::user_requested_language(raw_tag)
+            .expect("valid BCP-47 tag should authorize");
+        let res = engine
+            .translate_graph_for_agent(&english_graph, &authorized, Some("en"))
+            .expect("agent translation with user BCP-47 override should succeed");
+
+        assert_eq!(res.audience, TranslationAudience::AiAgent);
+        assert_eq!(res.target_language, canonical_tag);
+        assert_eq!(
+            res.translated_graph.nodes[&NodeId(1)].text,
+            expected_heading
+        );
+        assert_eq!(res.translated_graph.nodes[&NodeId(2)].text, expected_button);
+    }
+
+    // Invalid BCP-47 tags are rejected fail-closed.
+    for invalid in ["", "en us", "fr\u{202E}", "english", "en-x", "ja_JP"] {
+        assert!(
+            AgentTranslationOverride::user_requested_language(invalid).is_err(),
+            "expected invalid tag {invalid:?} to fail"
+        );
+        assert!(
+            AuthorizedAgentTranslationOverride::user_requested_language(invalid).is_err(),
+            "expected invalid tag {invalid:?} to fail"
+        );
+    }
+}
+
+#[test]
+fn agent_override_cache_keys_are_isolated_across_en_original_and_bcp47() {
+    let calls_ref = Arc::new(AtomicUsize::new(0));
+    let engine = WebPageTranslationEngine::new(Box::new(ArcCountingTranslator {
+        inner: DictionaryPageTranslator::with_builtin_glossary(),
+        calls: Arc::clone(&calls_ref),
+    }))
+    .with_cache_capacity(8);
+
+    let english_graph = {
+        let mut g = SemanticGraph::new("https://example.org", "Home");
+        g.upsert_node(SemanticNode::new(NodeId(1), AriaRole::Heading, "Welcome"));
+        g.upsert_node(SemanticNode::new(NodeId(2), AriaRole::Button, "Sign in"));
+        g.rebuild_hash_cache();
+        g
+    };
+
+    // 1. Default English -> miss (1 translator call).
+    let en_override = AuthorizedAgentTranslationOverride::default_english();
+    let res_en = engine
+        .translate_graph_for_agent(&english_graph, &en_override, Some("en"))
+        .expect("en");
+    assert!(!res_en.cache_hit);
+    assert_eq!(res_en.target_language, "en");
+    assert_eq!(calls_ref.load(Ordering::SeqCst), 1);
+
+    // 2. OriginalLanguage -> distinct cache key (miss, 0 extra translator calls).
+    let orig_override = AuthorizedAgentTranslationOverride::user_requested_original_language();
+    let res_orig = engine
+        .translate_graph_for_agent(&english_graph, &orig_override, Some("en"))
+        .expect("original");
+    assert!(!res_orig.cache_hit);
+    assert_eq!(res_orig.translated_graph.nodes[&NodeId(1)].text, "Welcome");
+    assert_eq!(calls_ref.load(Ordering::SeqCst), 1);
+
+    // Second OriginalLanguage call -> cache hit!
+    let res_orig_hit = engine
+        .translate_graph_for_agent(&english_graph, &orig_override, Some("en"))
+        .expect("original hit");
+    assert!(res_orig_hit.cache_hit);
+
+    // 3. Explicit French override -> distinct cache key (miss, 2nd translator call).
+    let fr_override =
+        AuthorizedAgentTranslationOverride::user_requested_language("fr").expect("fr");
+    let res_fr = engine
+        .translate_graph_for_agent(&english_graph, &fr_override, Some("en"))
+        .expect("fr");
+    assert!(!res_fr.cache_hit);
+    assert_eq!(res_fr.target_language, "fr");
+    assert_eq!(res_fr.translated_graph.nodes[&NodeId(1)].text, "Bienvenue");
+    assert_eq!(calls_ref.load(Ordering::SeqCst), 2);
+
+    // 4. Default English again -> cache hit, unaffected by French or OriginalLanguage entries!
+    let res_en_hit = engine
+        .translate_graph_for_agent(&english_graph, &en_override, Some("en"))
+        .expect("en hit");
+    assert!(res_en_hit.cache_hit);
+    assert_eq!(res_en_hit.target_language, "en");
+    assert_eq!(
+        res_en_hit.translated_graph.nodes[&NodeId(1)].text,
+        "Welcome"
+    );
+    assert_eq!(calls_ref.load(Ordering::SeqCst), 2);
+    assert_eq!(engine.cache_len(), 3);
+}

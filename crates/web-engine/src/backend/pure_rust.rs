@@ -18,7 +18,8 @@ use crate::semantic::{
     NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_from_dom,
 };
 use crate::translation::{
-    TranslatedPageResult, TranslationAudience, TranslationTargetLanguage, WebPageTranslationEngine,
+    AgentTranslationOverride, TranslatedPageResult, TranslationAudience,
+    TranslationOverrideProvenance, TranslationTargetLanguage, WebPageTranslationEngine,
 };
 #[cfg(not(feature = "wasmi"))]
 use crate::wasm::ValidatingWasmRuntime;
@@ -513,6 +514,41 @@ impl PureRustWebEngine {
             requested_target_language,
             source_lang_hint,
         )
+    }
+
+    /// Translates the engine's current [`SemanticGraph`] via `translation_engine` with an
+    /// explicit [`AgentTranslationOverride`] and [`TranslationOverrideProvenance`].
+    pub fn translate_semantic_graph_with_override(
+        &self,
+        translation_engine: &WebPageTranslationEngine,
+        audience: TranslationAudience,
+        requested_target_language: &TranslationTargetLanguage,
+        agent_override: &AgentTranslationOverride,
+        provenance: TranslationOverrideProvenance,
+        source_lang_hint: Option<&str>,
+    ) -> Result<TranslatedPageResult, EngineError> {
+        translation_engine.translate_graph_with_override(
+            &self.graph,
+            audience,
+            requested_target_language,
+            agent_override,
+            provenance,
+            source_lang_hint,
+        )
+    }
+
+    /// Extracts full-page select-all text from the active DOM preserving 100% exact indentation,
+    /// tabs, spaces, and line endings.
+    #[must_use]
+    pub fn extract_select_all_exact_text(&self) -> String {
+        self.dom.select_all_exact_text()
+    }
+
+    /// Extracts exact text for a selected DOM subtree (`node_id`) from the active DOM preserving
+    /// 100% exact whitespace and indentation.
+    #[must_use]
+    pub fn extract_selection_exact_text(&self, node_id: crate::dom::DomNodeId) -> Option<String> {
+        self.dom.select_subtree_exact_text(node_id)
     }
 }
 

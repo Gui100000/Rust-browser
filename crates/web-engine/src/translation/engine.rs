@@ -4,11 +4,14 @@ use crate::backend::{EngineError, WebEngineError};
 use crate::semantic::{NodeId, SemanticGraph};
 
 use super::cache::{CachedTranslation, TranslationCache};
+use super::language::resolve_source_language;
 use super::text::{is_code_like_node, is_segment_translatable, sanitize_untrusted_text};
 use super::{
+    AgentTranslationOverride, AuthorizedAgentTranslationOverride,
     DEFAULT_TRANSLATION_CACHE_CAPACITY, DictionaryPageTranslator, PageTranslator,
-    TranslatedPageResult, TranslatedSegment, TranslationAudience, TranslationPolicy,
-    TranslationSegment, TranslationTargetLanguage,
+    ResolvedTranslationTarget, TranslatedPageResult, TranslatedSegment, TranslationAudience,
+    TranslationOverrideProvenance, TranslationPolicy, TranslationSegment,
+    TranslationTargetLanguage,
 };
 
 /// Pure-Rust SemanticGraph translation pipeline with audience-aware language enforcement,
@@ -97,11 +100,88 @@ impl WebPageTranslationEngine {
         requested_target_language: &TranslationTargetLanguage,
         source_lang_hint: Option<&str>,
     ) -> Result<TranslatedPageResult, WebEngineError> {
-        let resolved_target = self
-            .policy
-            .resolve_target_language(audience, requested_target_language);
+        self.translate_graph_with_override(
+            graph,
+            audience,
+            requested_target_language,
+            &AgentTranslationOverride::DefaultEnglish,
+            TranslationOverrideProvenance::PolicyDefault,
+            source_lang_hint,
+        )
+    }
+
+    /// Translates `graph` for [`TranslationAudience::AiAgent`] using a provenance-verified
+    /// [`AuthorizedAgentTranslationOverride`].
+    ///
+    /// - [`AuthorizedAgentTranslationOverride::default_english`] translates to exact English (`"en"`).
+    /// - [`AuthorizedAgentTranslationOverride::user_requested_original_language`] keeps the site's
+    ///   original language (passthrough with untrusted text sanitization and budget enforcement).
+    /// - [`AuthorizedAgentTranslationOverride::user_requested_language`] translates into the
+    ///   validated RFC 5646 BCP-47 language requested by the user.
+    pub fn translate_graph_for_agent(
+        &self,
+        graph: &SemanticGraph,
+        authorized_override: &AuthorizedAgentTranslationOverride,
+        source_lang_hint: Option<&str>,
+    ) -> Result<TranslatedPageResult, WebEngineError> {
+        let english = TranslationTargetLanguage::english();
+        self.translate_graph_with_override(
+            graph,
+            TranslationAudience::AiAgent,
+            &english,
+            authorized_override.override_mode(),
+            authorized_override.provenance(),
+            source_lang_hint,
+        )
+    }
+
+    /// Translates `graph` for `audience` with an explicit [`AgentTranslationOverride`] and
+    /// [`TranslationOverrideProvenance`], returning a [`TranslatedPageResult`] without mutating
+    /// `graph`.
+    ///
+    /// # Fail-Closed Security Guarantees
+    /// - If `audience` is [`TranslationAudience::AiAgent`] or [`TranslationAudience::NonAgenticLlm`]
+    ///   and a non-default `agent_override` is passed with
+    ///   [`TranslationOverrideProvenance::UntrustedWebContent`], this method fails closed with
+    ///   [`EngineError::TranslationError`] so untrusted web content can never self-override the
+    ///   agent's translation target.
+    /// - Without [`TranslationOverrideProvenance::ExplicitUserRequest`], AI agents always default
+    ///   to exact English (`"en"`).
+    /// - Cache keys are isolated per `(merkle_root_hash, resolved_target_cache_key)` so
+    ///   `OriginalLanguage` passthrough entries never collide with `"en"` or other BCP-47 targets.
+    pub fn translate_graph_with_override(
+        &self,
+        graph: &SemanticGraph,
+        audience: TranslationAudience,
+        requested_target_language: &TranslationTargetLanguage,
+        agent_override: &AgentTranslationOverride,
+        provenance: TranslationOverrideProvenance,
+        source_lang_hint: Option<&str>,
+    ) -> Result<TranslatedPageResult, WebEngineError> {
+        if matches!(
+            audience,
+            TranslationAudience::AiAgent | TranslationAudience::NonAgenticLlm
+        ) && agent_override.is_custom_override()
+            && provenance == TranslationOverrideProvenance::UntrustedWebContent
+        {
+            return Err(EngineError::TranslationError(
+                "untrusted web content cannot override AI agent translation target".to_owned(),
+            ));
+        }
+
+        let resolved_target = self.policy.resolve_target_with_override(
+            audience,
+            requested_target_language,
+            agent_override,
+            provenance,
+        );
+
+        let sanitized_hint = source_lang_hint
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && TranslationTargetLanguage::parse(h).is_ok());
+
         let root_hash = graph.merkle_root_hash();
-        let cache_key = (root_hash, resolved_target.as_str().to_owned());
+        let cache_key = (root_hash, resolved_target.cache_key_tag(sanitized_hint));
 
         if let Some(cached) = self.cache.lock().ok().and_then(|mut c| c.get(&cache_key)) {
             return Ok(TranslatedPageResult {
@@ -148,84 +228,106 @@ impl WebPageTranslationEngine {
             });
         }
 
-        let sanitized_hint = source_lang_hint
-            .map(str::trim)
-            .filter(|h| !h.is_empty() && TranslationTargetLanguage::parse(h).is_ok());
-
-        let raw_translated =
-            self.translator
-                .translate_batch(&segments, sanitized_hint, &resolved_target)?;
-
-        if raw_translated.len() != segments.len() {
-            return Err(EngineError::TranslationError(format!(
-                "translator returned {} segments, expected {}",
-                raw_translated.len(),
-                segments.len()
-            )));
-        }
-
         let mut translated_graph = graph.clone();
         let mut final_segments = Vec::with_capacity(segments.len());
         let mut translated_count = 0usize;
         let mut preserved_verbatim_count = 0usize;
 
-        let detected_source = raw_translated
-            .first()
-            .map(|s| s.source_language.clone())
-            .unwrap_or_else(|| {
-                sanitized_hint
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| "und".to_owned())
-            });
-
-        for (input, output) in segments.into_iter().zip(raw_translated) {
-            if output.node_id != input.node_id {
-                return Err(EngineError::TranslationError(format!(
-                    "translator returned mismatched node_id {} (expected {})",
-                    output.node_id, input.node_id
-                )));
+        let (detected_source, effective_target_lang) = match &resolved_target {
+            ResolvedTranslationTarget::OriginalLanguage => {
+                let detected = resolve_source_language(&segments, sanitized_hint, |sample| {
+                    self.translator.detect_language(sample)
+                });
+                for input in segments {
+                    if let Some(node) = translated_graph.nodes.get_mut(&NodeId(input.node_id)) {
+                        node.text = input.original_text.clone();
+                    }
+                    preserved_verbatim_count += 1;
+                    final_segments.push(TranslatedSegment {
+                        node_id: input.node_id,
+                        source_language: detected.clone(),
+                        target_language: detected.clone(),
+                        original_text: input.original_text.clone(),
+                        translated_text: input.original_text,
+                        preserved_verbatim: true,
+                    });
+                }
+                (detected.clone(), detected)
             }
+            ResolvedTranslationTarget::TargetLanguage(target_lang) => {
+                let raw_translated =
+                    self.translator
+                        .translate_batch(&segments, sanitized_hint, target_lang)?;
 
-            let preserve_ws = translated_graph
-                .nodes
-                .get(&NodeId(input.node_id))
-                .is_some_and(is_code_like_node);
+                if raw_translated.len() != segments.len() {
+                    return Err(EngineError::TranslationError(format!(
+                        "translator returned {} segments, expected {}",
+                        raw_translated.len(),
+                        segments.len()
+                    )));
+                }
 
-            // Enforce verbatim preservation even if a custom translator modified a non-translatable segment.
-            let (final_text, preserved_verbatim) = if !input.translatable
-                || output.preserved_verbatim
-            {
-                (input.original_text.clone(), true)
-            } else {
-                let sanitized_out = sanitize_untrusted_text(&output.translated_text, preserve_ws);
-                (sanitized_out, false)
-            };
+                let detected_source = raw_translated
+                    .first()
+                    .map(|s| s.source_language.clone())
+                    .unwrap_or_else(|| {
+                        sanitized_hint
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| "und".to_owned())
+                    });
 
-            if preserved_verbatim {
-                preserved_verbatim_count += 1;
-            } else {
-                translated_count += 1;
+                for (input, output) in segments.into_iter().zip(raw_translated) {
+                    if output.node_id != input.node_id {
+                        return Err(EngineError::TranslationError(format!(
+                            "translator returned mismatched node_id {} (expected {})",
+                            output.node_id, input.node_id
+                        )));
+                    }
+
+                    let preserve_ws = translated_graph
+                        .nodes
+                        .get(&NodeId(input.node_id))
+                        .is_some_and(is_code_like_node);
+
+                    // Enforce verbatim preservation even if a custom translator modified a non-translatable segment.
+                    let (final_text, preserved_verbatim) =
+                        if !input.translatable || output.preserved_verbatim {
+                            (input.original_text.clone(), true)
+                        } else {
+                            let sanitized_out =
+                                sanitize_untrusted_text(&output.translated_text, preserve_ws);
+                            (sanitized_out, false)
+                        };
+
+                    if preserved_verbatim {
+                        preserved_verbatim_count += 1;
+                    } else {
+                        translated_count += 1;
+                    }
+
+                    if let Some(node) = translated_graph.nodes.get_mut(&NodeId(input.node_id)) {
+                        node.text = final_text.clone();
+                    }
+
+                    final_segments.push(TranslatedSegment {
+                        node_id: input.node_id,
+                        source_language: output.source_language,
+                        target_language: target_lang.as_str().to_owned(),
+                        original_text: input.original_text,
+                        translated_text: final_text,
+                        preserved_verbatim,
+                    });
+                }
+
+                (detected_source, target_lang.as_str().to_owned())
             }
-
-            if let Some(node) = translated_graph.nodes.get_mut(&NodeId(input.node_id)) {
-                node.text = final_text.clone();
-            }
-
-            final_segments.push(TranslatedSegment {
-                node_id: input.node_id,
-                source_language: output.source_language,
-                target_language: resolved_target.as_str().to_owned(),
-                original_text: input.original_text,
-                translated_text: final_text,
-                preserved_verbatim,
-            });
-        }
+        };
 
         translated_graph.rebuild_hash_cache();
 
         let cached_payload = CachedTranslation {
             source_language: detected_source.clone(),
-            target_language: resolved_target.as_str().to_owned(),
+            target_language: effective_target_lang.clone(),
             translated_graph: translated_graph.clone(),
             segments: final_segments.clone(),
             translated_count,
@@ -238,7 +340,7 @@ impl WebPageTranslationEngine {
 
         Ok(TranslatedPageResult {
             source_language: detected_source,
-            target_language: resolved_target.as_str().to_owned(),
+            target_language: effective_target_lang,
             audience,
             translated_graph,
             segments: final_segments,

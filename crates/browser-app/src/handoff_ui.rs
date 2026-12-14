@@ -3,12 +3,12 @@
 
 use browser_core::{
     AccessibilityConfig, ControlMode, DefaultTaintFirewall, ExecutionMode, HandoffState,
-    TabManager, TabState, ViewportSize,
+    TabManager, TabState, TrustLevel, ViewportSize,
 };
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, HostBridgeState, InputEvent,
-    InputOutcome, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind, SurfaceAttachmentState,
-    UiCommand, UiHostCommand, UiHostEvent, UiShell,
+    InputOutcome, PreAuthDecisionCommand, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind,
+    ShellActionCommand, SurfaceAttachmentState, UiCommand, UiHostCommand, UiHostEvent, UiShell,
 };
 use web_engine::{
     LayoutViewport, MediaQueryContext, PreferredColorScheme, PreferredContrast,
@@ -141,6 +141,7 @@ impl BrowserApp {
                         let _ = self.orchestrator.set_active_tab(tab_id);
                         self.ui.sync_tabs(&self.tabs.list_tabs());
                         self.sync_active_tab_navigation_state();
+                        self.sync_active_tab_context_panel();
                     }
                 }
                 UiCommand::ToggleTabExpanded { tab_id, expanded } => {
@@ -209,8 +210,44 @@ impl BrowserApp {
                 | UiCommand::PerformViewportAccessibilityAction { .. } => {}
             }
         }
-        self.drain_and_apply_browser_control_commands();
+        self.drain_and_apply_shell_commands();
         outcome
+    }
+
+    /// Drains and applies queued [`ShellActionCommand::BrowserControl`],
+    /// [`ShellActionCommand::TabContext`], and [`ShellActionCommand::PreAuthDecisionWithMessage`]
+    /// commands emitted by [`HeadlessUiShell`], while preserving all other queued commands
+    /// (`PreAuthDecision`, `AiInspector`, `ActionLog`) in FIFO order.
+    pub fn drain_and_apply_shell_commands(&mut self) {
+        self.drain_and_apply_browser_control_commands();
+        let queued = self.ui.drain_shell_commands();
+        for cmd in queued {
+            match cmd {
+                ShellActionCommand::TabContext(tab_ctx_cmd) => {
+                    let _ = self.handle_tab_context_command(tab_ctx_cmd, TrustLevel::UserDirect);
+                }
+                ShellActionCommand::PreAuthDecisionWithMessage(payload) => {
+                    let default_rationale = match payload.decision {
+                        PreAuthDecisionCommand::Deny => "Denied via safety prompt",
+                        _ => "Approved via safety prompt",
+                    };
+                    let rationale = payload
+                        .human_message
+                        .as_deref()
+                        .filter(|msg| !msg.trim().is_empty())
+                        .unwrap_or(default_rationale)
+                        .to_owned();
+                    let _ = self.handle_pre_auth_decision_with_message(
+                        payload,
+                        TrustLevel::UserDirect,
+                        &rationale,
+                    );
+                }
+                other => {
+                    self.ui.push_shell_command(other);
+                }
+            }
+        }
     }
 
     /// Forwards a UI [`InputEvent`] to [`Self::handle_input_command`] and returns `true`

@@ -57,6 +57,7 @@ mod pre_auth;
 mod privacy_migration;
 mod sandbox_terminal;
 mod subsystems;
+mod tab_context;
 #[cfg(feature = "desktop-profiles")]
 mod terminal_runner;
 #[cfg(test)]
@@ -82,11 +83,12 @@ pub use accessibility_bridge::{
     map_aria_role_to_viewport_role, project_semantic_graph_to_viewport_subtree,
 };
 pub use action_log::ActionLogCommandOutcome;
+pub use agent_mcp::TabContextInspection;
 pub use ai_inspector::AiInspectorExecutionOutcome;
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
 pub use mcp_stdio::{default_mcp_stdio_config, parse_mcp_framing};
-pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome};
+pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome, PreAuthWithMessageResolutionOutcome};
 pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_capture};
 #[cfg(feature = "desktop-profiles")]
 pub use terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};

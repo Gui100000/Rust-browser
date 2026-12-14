@@ -229,6 +229,7 @@ impl BrowserApp {
             inspector_entry_seq: 0,
         };
         app.sync_active_tab_navigation_state();
+        app.sync_active_tab_context_panel();
         app
     }
 

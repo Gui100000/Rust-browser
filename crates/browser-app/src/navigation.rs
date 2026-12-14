@@ -14,6 +14,7 @@ impl BrowserApp {
         let _ = self.orchestrator.set_active_tab(tab_id);
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
         Ok(tab_id)
     }
 
@@ -30,6 +31,7 @@ impl BrowserApp {
         let _ = self.orchestrator.set_active_tab(tab_id);
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
         Ok(tab_id)
     }
 
@@ -40,6 +42,7 @@ impl BrowserApp {
         let _ = self.orchestrator.set_active_tab(id);
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
         Ok(())
     }
 
@@ -61,6 +64,7 @@ impl BrowserApp {
         }
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
         Ok(())
     }
 }

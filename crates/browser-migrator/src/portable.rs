@@ -1,4 +1,4 @@
-use browser_core::BrowserConfig;
+use browser_core::{BrowserConfig, config::validate_safe_url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -13,6 +13,9 @@ pub enum MigrationError {
 
     #[error("desktop profile not found: {0}")]
     ProfileNotFound(String),
+
+    #[error("validation error: {0}")]
+    Validation(String),
 }
 
 /// Cross-platform portable bookmark record.
@@ -81,6 +84,43 @@ impl PortableMigrator for JsonPortableMigrator {
         if bundle.schema_version != 1 {
             return Err(MigrationError::UnsupportedVersion(bundle.schema_version));
         }
+
+        bundle
+            .settings
+            .config
+            .validate()
+            .map_err(|err| MigrationError::Validation(err.to_string()))?;
+
+        if !bundle.settings.config.privacy.strict_taint_firewall {
+            return Err(MigrationError::Validation(
+                "migration bundle cannot disable strict_taint_firewall".to_owned(),
+            ));
+        }
+
+        if !bundle.settings.config.agent.zero_token_sleep_enabled {
+            return Err(MigrationError::Validation(
+                "migration bundle cannot disable zero_token_sleep_enabled".to_owned(),
+            ));
+        }
+
+        for bookmark in &bundle.bookmarks {
+            validate_safe_url(&bookmark.url).map_err(|err| {
+                MigrationError::Validation(format!(
+                    "disallowed bookmark URL '{}': {err}",
+                    bookmark.url
+                ))
+            })?;
+        }
+
+        for entry in &bundle.history {
+            validate_safe_url(&entry.url).map_err(|err| {
+                MigrationError::Validation(format!(
+                    "disallowed history URL '{}': {err}",
+                    entry.url
+                ))
+            })?;
+        }
+
         Ok(bundle)
     }
 }
@@ -111,5 +151,98 @@ mod tests {
             .import_bundle(&encoded)
             .expect("portable import should succeed");
         assert_eq!(decoded, bundle);
+    }
+
+    #[test]
+    fn import_bundle_rejects_security_downgrades_and_unbounded_circuit_breaker() {
+        let migrator = JsonPortableMigrator;
+
+        let mut no_taint = PortableMigrationBundle::default();
+        no_taint.settings.config.privacy.strict_taint_firewall = false;
+        let encoded = migrator.export_bundle(&no_taint).expect("export");
+        assert!(matches!(
+            migrator.import_bundle(&encoded),
+            Err(MigrationError::Validation(_))
+        ));
+
+        let mut no_sleep = PortableMigrationBundle::default();
+        no_sleep.settings.config.agent.zero_token_sleep_enabled = false;
+        let encoded = migrator.export_bundle(&no_sleep).expect("export");
+        assert!(matches!(
+            migrator.import_bundle(&encoded),
+            Err(MigrationError::Validation(_))
+        ));
+
+        for bad_repeats in [0, u32::MAX] {
+            let mut bad_cb = PortableMigrationBundle::default();
+            bad_cb.settings.config.agent.circuit_breaker_max_repeats = bad_repeats;
+            let encoded = migrator.export_bundle(&bad_cb).expect("export");
+            assert!(matches!(
+                migrator.import_bundle(&encoded),
+                Err(MigrationError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn import_bundle_rejects_unsafe_homepage_bookmark_and_history_urls() {
+        let migrator = JsonPortableMigrator;
+        let unsafe_urls = [
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "  file:///etc/passwd  ",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "http://localhost:8080/",
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://[::1]/",
+        ];
+
+        for bad_url in unsafe_urls {
+            let mut bad_homepage = PortableMigrationBundle::default();
+            bad_homepage.settings.config.default_homepage = bad_url.to_owned();
+            let encoded = migrator.export_bundle(&bad_homepage).expect("export");
+            assert!(
+                matches!(
+                    migrator.import_bundle(&encoded),
+                    Err(MigrationError::Validation(_))
+                ),
+                "expected homepage '{bad_url}' to be rejected"
+            );
+
+            let mut bad_bookmark = PortableMigrationBundle::default();
+            bad_bookmark.bookmarks.push(PortableBookmark {
+                title: "Bad".to_owned(),
+                url: bad_url.to_owned(),
+                folder: None,
+            });
+            let encoded = migrator.export_bundle(&bad_bookmark).expect("export");
+            assert!(
+                matches!(
+                    migrator.import_bundle(&encoded),
+                    Err(MigrationError::Validation(_))
+                ),
+                "expected bookmark '{bad_url}' to be rejected"
+            );
+
+            let mut bad_history = PortableMigrationBundle::default();
+            bad_history.history.push(PortableHistoryEntry {
+                url: bad_url.to_owned(),
+                title: "Bad".to_owned(),
+                visit_count: 1,
+            });
+            let encoded = migrator.export_bundle(&bad_history).expect("export");
+            assert!(
+                matches!(
+                    migrator.import_bundle(&encoded),
+                    Err(MigrationError::Validation(_))
+                ),
+                "expected history '{bad_url}' to be rejected"
+            );
+        }
     }
 }

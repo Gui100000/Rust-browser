@@ -702,3 +702,106 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
         );
     }
 }
+
+#[test]
+fn browser_app_scoped_erasure_session_rotation_and_audit_sink_end_to_end() {
+    use browser_core::{
+        ActionSensitivity, AuditEventKind, AuditOutcome, ClearBrowsingDataScope,
+        InMemoryAuditSink, TabManager, TaintDecision,
+    };
+
+    for target in [AppHostTarget::Desktop, AppHostTarget::Android, AppHostTarget::Ios] {
+        let mut cfg = BrowserConfig::default();
+        cfg.agent.hooks_enabled = false;
+        let mut app = BrowserApp::new(target, cfg, ViewportSize::new(1280, 800, 1.0))
+            .with_audit_sink(Box::new(InMemoryAuditSink::with_capacity(32)));
+
+        let tab1 = app.tabs().active_tab().expect("initial tab").id;
+        let tab2 = app
+            .open_tab("https://bank.example/dashboard")
+            .expect("second tab opens");
+        let old_session = app.tabs().session_id().clone();
+
+        // Sensitive action is audited and redacted even when hooks are disabled.
+        let decision = app.evaluate_sensitive_action(
+            "submit_payment",
+            ActionSensitivity::CredentialAccess,
+            TrustLevel::UntrustedWebContent,
+            "https://user:supersecret@bank.example/pay?token=tok_xyz",
+        );
+        assert!(matches!(decision, TaintDecision::Deny { .. }));
+
+        // Clear session data while keeping open tabs intact.
+        let receipt = app.clear_browsing_data(ClearBrowsingDataScope::session_only());
+        assert_eq!(receipt.tabs_closed, 0);
+        assert_eq!(receipt.partitions_reset, 2);
+        assert!(receipt.session_rotated);
+        assert_ne!(app.tabs().session_id(), &old_session);
+        assert_eq!(app.tabs().list_tabs().len(), 2);
+        assert_eq!(app.tabs().active_tab().expect("active tab").id, tab2);
+        assert_eq!(app.ui().url_bar().value, "https://bank.example/dashboard");
+
+        // Explicit session rotation advances the session ID again.
+        let rotated = app.rotate_session();
+        assert_ne!(&rotated, receipt.new_session_id.as_ref().expect("rotated"));
+        assert_eq!(app.tabs().session_id(), &rotated);
+
+        // Full erasure closes all tabs and clears UI/orchestrator tab state.
+        let full_receipt = app.clear_browsing_data(ClearBrowsingDataScope::all());
+        assert_eq!(full_receipt.tabs_closed, 2);
+        assert!(app.tabs().list_tabs().is_empty());
+        assert!(app.ui().tab_tree().visible_nodes().is_empty());
+        assert!(app.orchestrator_mut().set_active_tab(tab1).is_err());
+
+        let records = app.audit_sink().snapshot();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].event, AuditEventKind::SensitiveAction);
+        assert!(matches!(records[0].outcome, AuditOutcome::Denied { .. }));
+        assert!(!records[0].summary.contains("supersecret"));
+        assert!(!records[0].summary.contains("tok_xyz"));
+        assert_eq!(records[1].event, AuditEventKind::DataErased);
+        assert_eq!(records[2].event, AuditEventKind::DataErased);
+        assert_eq!(records[3].event, AuditEventKind::DataErased);
+    }
+}
+
+#[cfg(feature = "desktop-profiles")]
+#[test]
+fn browser_app_file_audit_sink_integration_writes_append_only_jsonl() {
+    use browser_app::FileAuditSink;
+    use browser_core::{ActionSensitivity, ClearBrowsingDataScope};
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "rust-browser-integration-audit-{}-{unique}.jsonl",
+        std::process::id()
+    ));
+
+    let sink = FileAuditSink::new(&path).expect("file audit sink should open");
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig::default(),
+        ViewportSize::new(1440, 900, 1.0),
+    )
+    .with_audit_sink(Box::new(sink));
+
+    let _ = app.evaluate_sensitive_action(
+        "upload_key",
+        ActionSensitivity::LocalFileUpload,
+        TrustLevel::UntrustedWebContent,
+        "https://alice:pw123@evil.example/upload?api_key=secret_api_key",
+    );
+    let _ = app.clear_browsing_data(ClearBrowsingDataScope::all());
+
+    let content = std::fs::read_to_string(&path).expect("audit log should exist");
+    assert_eq!(content.lines().count(), 2);
+    assert!(!content.contains("pw123"));
+    assert!(!content.contains("secret_api_key"));
+    assert!(content.contains("\"event\":\"sensitive_action\""));
+    assert!(content.contains("\"event\":\"data_erased\""));
+
+    let _ = std::fs::remove_file(&path);
+}

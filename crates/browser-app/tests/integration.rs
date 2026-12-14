@@ -599,3 +599,106 @@ fn browser_app_end_to_end_touch_pointer_keyboard_and_form_factor_routing() {
     );
     assert!(!desktop_app.orchestrator().handoff().can_emit_agent_updates());
 }
+
+#[test]
+fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
+    use web_engine::{LayoutViewport, WebEngineBackend};
+
+    // 1. Initial config with 200% font_scale and 2x HiDPI propagates immediately on BrowserApp::new.
+    let mut cfg = BrowserConfig::default();
+    cfg.accessibility.font_scale = 2.0;
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        cfg,
+        ViewportSize::new(1280, 800, 2.0),
+    );
+    assert_eq!(app.layout().mode, LayoutMode::DesktopMultiPane);
+    assert!((app.layout().scale_metrics.scale_factor - 2.0).abs() < f32::EPSILON);
+    assert!((app.layout().scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
+    assert_eq!(app.layout().min_touch_target_px, 64);
+    assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 128);
+    assert_eq!(
+        app.engine_viewport_metrics(),
+        LayoutViewport::new(1280, 800, 2.0, 2.0)
+    );
+
+    // 2. Non-finite / out-of-range inputs are sanitized at every entry point.
+    let mut bad_settings = app.settings().clone();
+    bad_settings.font_scale = f32::NAN;
+    app.update_settings(bad_settings);
+    assert!((app.layout().scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
+    assert_eq!(
+        app.engine_viewport_metrics(),
+        LayoutViewport::new(1280, 800, 2.0, 1.0)
+    );
+
+    app.handle_viewport_resize(
+        ViewportSize {
+            width: 1280,
+            height: 800,
+            scale_factor: f32::INFINITY,
+        },
+        SafeAreaInsets::default(),
+    );
+    assert!((app.layout().scale_metrics.scale_factor - 1.0).abs() < f32::EPSILON);
+    assert_eq!(
+        app.engine_viewport_metrics(),
+        LayoutViewport::new(1280, 800, 1.0, 1.0)
+    );
+
+    // 3. Load an article page and verify 200% font zoom via update_settings updates both UI and engine
+    //    without requiring handle_viewport_resize.
+    app.web_engine_mut().load_html(
+        "https://docs.rust-browser.dev/guide",
+        r#"<html><body>
+            <h1>Cross-Device Architecture</h1>
+            <p>Modern desktop browser shells decouple rendering pipelines from host window chrome so that high-DPI scaling and 200% accessibility text zoom never clip navigation controls or distort page layout.</p>
+            <button>Submit Feedback</button>
+        </body></html>"#,
+    );
+    let baseline_som = app.web_engine().capture_set_of_mark(1280, 800);
+    assert_eq!(baseline_som.items.len(), 1);
+    let baseline_btn_h = baseline_som.items[0].bounds.height;
+    let baseline_chrome_h = app.layout().scale_metrics.chrome_bar_height_px;
+    let baseline_chrome_font = app.layout().scale_metrics.chrome_font_size_px;
+
+    let mut zoom_settings = app.settings().clone();
+    zoom_settings.font_scale = 2.0;
+    app.update_settings(zoom_settings);
+
+    assert!(app.layout().scale_metrics.chrome_bar_height_px > baseline_chrome_h);
+    assert!(app.layout().scale_metrics.chrome_font_size_px > baseline_chrome_font);
+    assert_eq!(
+        app.engine_viewport_metrics(),
+        LayoutViewport::new(1280, 800, 1.0, 2.0)
+    );
+    let zoomed_som = app.web_engine().capture_set_of_mark(1280, 800);
+    assert_eq!(zoomed_som.items.len(), 1);
+    assert!(zoomed_som.items[0].bounds.height > baseline_btn_h);
+
+    // 4. Resize across Desktop, Tablet, and Phone at 2x and 3x DPI while preserving 200% font_scale.
+    for (width, height, scale, expected_mode, expected_logical, expected_physical) in [
+        (1440, 900, 2.0, LayoutMode::DesktopMultiPane, 64, 128),
+        (1440, 900, 3.0, LayoutMode::DesktopMultiPane, 64, 192),
+        (820, 1180, 2.0, LayoutMode::TabletSplitView, 88, 176),
+        (820, 1180, 3.0, LayoutMode::TabletSplitView, 88, 264),
+        (390, 844, 2.0, LayoutMode::PhoneCompactSinglePane, 96, 192),
+        (390, 844, 3.0, LayoutMode::PhoneCompactSinglePane, 96, 288),
+    ] {
+        app.handle_viewport_resize(
+            ViewportSize::new(width, height, scale),
+            SafeAreaInsets::default(),
+        );
+        let layout = app.layout();
+        assert_eq!(layout.mode, expected_mode);
+        assert_eq!(layout.min_touch_target_px, expected_logical);
+        assert_eq!(
+            layout.scale_metrics.min_touch_target_physical_px,
+            expected_physical
+        );
+        assert_eq!(
+            app.engine_viewport_metrics(),
+            LayoutViewport::new(width, height, scale, 2.0)
+        );
+    }
+}

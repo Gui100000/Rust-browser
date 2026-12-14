@@ -14,19 +14,23 @@
 | `600..1024` (`600..=1023`) | `DeviceFormFactor::Tablet` | `has_touch: true`, `has_pointer: true`, `has_hardware_keyboard: false`, `supports_multi_window: true` |
 | `>= 1024` | `DeviceFormFactor::Desktop` | `has_touch: false`, `has_pointer: true`, `has_hardware_keyboard: true`, `supports_multi_window: true` |
 
-`ViewportSize::new(width, height, scale_factor)` clamps `scale_factor` to a minimum of `1.0`, and `DeviceProfile::from_viewport(viewport)` combines `DeviceFormFactor`, `ViewportSize`, and `DeviceCapabilities`.
+`ViewportSize::new(width, height, scale_factor)` clamps logical dimensions to at least `1` and sanitizes display pixel density `scale_factor` to `[1.0, 10.0]` (replacing non-finite values with `1.0`), while `AccessibilityConfig::clamped_font_scale()` (`crates/browser-core/src/config.rs`) sanitizes text zoom `font_scale` to `[0.5, 3.0]` (supporting 200% text resize for WCAG 2.2 SC 1.4.4). `DeviceProfile::from_viewport(viewport)` combines `DeviceFormFactor`, `ViewportSize`, and `DeviceCapabilities`.
 
 ---
 
-## 2. Responsive UI Layout Adaptation (`crates/browser-ui/src/layout.rs`)
+## 2. Responsive UI Layout Adaptation & Scale Propagation (`crates/browser-ui` & `crates/web-engine`)
 
-`browser-ui::layout::ResponsiveLayout::from_viewport(viewport, safe_area)` maps each `DeviceFormFactor` to ergonomic layout, chrome placement, touch target minimums, and mobile `SafeAreaInsets` (notches, rounded corners, gesture bars):
+`browser-ui::layout::ResponsiveLayout::from_viewport_and_font_scale(viewport, safe_area, form_factor_override, font_scale)` (with `ResponsiveLayout::from_viewport` preserved as a `font_scale = 1.0` wrapper) maps each `DeviceFormFactor` to ergonomic layout, chrome placement, scaled touch targets, and mobile `SafeAreaInsets` (notches, rounded corners, gesture bars):
 
-| `DeviceFormFactor` | `LayoutMode` | `ChromePlacement` | `show_tab_sidebar` | `min_touch_target_px` |
-| --- | --- | --- | --- | --- |
-| `Desktop` | `LayoutMode::DesktopMultiPane` | `ChromePlacement::TopAddressBar` | `true` | `32` |
-| `Tablet` | `LayoutMode::TabletSplitView` | `ChromePlacement::TopAddressBar` | `true` | `44` |
-| `Phone` | `LayoutMode::PhoneCompactSinglePane` | `ChromePlacement::BottomReachableBar` | `false` | `48` |
+| `DeviceFormFactor` | `LayoutMode` | `ChromePlacement` | `show_tab_sidebar` | Base `min_touch_target_px` (`1.0x`) | `min_touch_target_physical_px` (`2.0x` / `3.0x`) |
+| --- | --- | --- | --- | --- | --- |
+| `Desktop` | `LayoutMode::DesktopMultiPane` | `ChromePlacement::TopAddressBar` | `true` | `32` | `64` / `96` |
+| `Tablet` | `LayoutMode::TabletSplitView` | `ChromePlacement::TopAddressBar` | `true` | `44` | `88` / `132` |
+| `Phone` | `LayoutMode::PhoneCompactSinglePane` | `ChromePlacement::BottomReachableBar` | `false` | `48` | `96` / `144` |
+
+- **UI Scale Metrics (`LayoutScaleMetrics`):** Every `ResponsiveLayout` carries explicit `scale_metrics` (`scale_factor` in `[1.0, 10.0]`, `font_scale` in `[0.5, 3.0]`, `chrome_font_size_px`, `chrome_bar_height_px`, and `min_touch_target_physical_px`). When `font_scale > 1.0` (including 200% WCAG 2.2 SC 1.4.4 text zoom), logical touch targets (always `>= 24` CSS px for WCAG 2.2 SC 2.5.8), chrome font size, and chrome bar height scale proportionally while keeping all chrome and content rectangles non-overlapping inside `safe_area_rect`. `min_touch_target_physical_px` multiplies the logical target size by `scale_factor`.
+- **Immediate Settings Relayout (`HeadlessUiShell`):** `HeadlessUiShell` retains the active `ViewportSize` and `SafeAreaInsets` so calling `HeadlessUiShell::update_settings` with a new `font_scale` immediately recomputes `ResponsiveLayout` and `LayoutScaleMetrics` without requiring a separate `update_viewport` call.
+- **Standalone Web-Engine Layout Scaling (`crates/web-engine`):** To keep `web-engine` decoupled from `browser-core`, `web-engine::layout` exposes standalone `LayoutViewport` (`width`, `height`, `scale_factor` in `[1.0, 10.0]`, `font_scale` in `[0.5, 3.0]`) and `compute_layout_with_scale(doc, viewport)` (preserving `compute_layout` as a `1.0x` wrapper). Both the `taffy` (`feature = "layout"`) and `--no-default-features` fallback layout engines scale intrinsic character width, line height, heading height, and interactive control sizes by `font_scale` and snap output coordinates to the `scale_factor` physical pixel grid. `PureRustWebEngine::set_viewport_metrics(width, height, scale_factor, font_scale)` (with `set_viewport` kept backwards compatible) updates cached layout bounds and Set-of-Mark coordinates whenever viewport dimensions, DPI, or text zoom change.
 
 `browser-ui::input::InputEvent` unifies pointer clicks, keyboard shortcuts, and touch/swipe gestures (`SwipeDirection`) so higher layers never assume a mouse or hardware keyboard.
 
@@ -36,9 +40,9 @@
 
 `browser-app` is structured as **both a library (`src/lib.rs`) and a thin desktop CLI binary (`src/main.rs`)**, paired with the panic-safe C-ABI bridge crate [`crates/browser-app-ffi`](../crates/browser-app-ffi/README.md):
 
-- **`BrowserApp` (`crates/browser-app`):** Owns the shared `BrowserConfig`, `InMemoryTabManager`, `SharedStateOrchestrator`, `HeadlessUiShell`, `DefaultTaintFirewall`, `PlainTextNormalizer`, `JsonPortableMigrator`, and `MetadataFallbackDescriber`.
+- **`BrowserApp` (`crates/browser-app`):** Owns the shared `BrowserConfig`, `InMemoryTabManager`, `SharedStateOrchestrator`, synchronized `PureRustWebEngine`, `HeadlessUiShell`, `DefaultTaintFirewall`, `PlainTextNormalizer`, `JsonPortableMigrator`, and `MetadataFallbackDescriber`.
 - **`AppHostTarget`:** Explicitly identifies the embedding host (`AppHostTarget::Desktop`, `AppHostTarget::Android`, `AppHostTarget::Ios`).
-- **Dynamic Viewport & Mode Adaptation:** Host shells call `BrowserApp::handle_viewport_resize(viewport, safe_area)` on window resize or mobile orientation changes, and `BrowserApp::hot_swap_mode(ExecutionMode)` to toggle between `ExecutionMode::Headless` and `ExecutionMode::Gui` without losing open tabs.
+- **Dynamic Viewport, Scale & Mode Adaptation:** `BrowserApp::new`, `BrowserApp::handle_viewport_resize(viewport, safe_area)`, and `BrowserApp::update_settings(settings)` propagate logical viewport dimensions, HiDPI `scale_factor` (`[1.0, 10.0]`), and accessibility `font_scale` (`[0.5, 3.0]`) to both `HeadlessUiShell` (`BrowserApp::layout().scale_metrics`) and `PureRustWebEngine` (`PureRustWebEngine::set_viewport_metrics`, inspectable via `BrowserApp::engine_viewport_metrics()` and forwardable to external engines via `BrowserApp::sync_web_engine_metrics()`). Host shells also call `BrowserApp::hot_swap_mode(ExecutionMode)` to toggle between `ExecutionMode::Headless` and `ExecutionMode::Gui` without losing open tabs.
 - **C-ABI FFI Bridge (`crates/browser-app-ffi`):** Compiles as `rlib`, `staticlib`, and `cdylib` with zero new third-party dependencies and ships a checked-in C99 header at [`crates/browser-app-ffi/include/browser_app_ffi.h`](../crates/browser-app-ffi/include/browser_app_ffi.h). Every `extern "C"` entrypoint validates pointers and enum discriminants, catches Rust panics via `std::panic::catch_unwind`, and returns explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`).
 - **Planned Mobile Host SDK Packaging (Phase 5):** Full Android (Kotlin/JNI AAR) and iOS (Swift/XCFramework) host shell packaging remains deferred to Phase 5 (`docs/roadmap.md`), building on top of `browser-app-ffi --no-default-features`.
 

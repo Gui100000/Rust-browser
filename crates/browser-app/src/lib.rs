@@ -84,9 +84,10 @@ use browser_migrator::{
     ExportSelection, JsonPortableMigrator, PortableMigrationBundle, PortableMigrator,
 };
 use browser_ui::{
-    CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome,
-    LayoutMode, LivePoliteness, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind,
-    UiCommand, UiShell, ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds,
+    CompatibilityNotice, GranularSettingsModel, GraphicsStackProfile, HeadlessUiShell,
+    HostBridgeState, InputEvent, InputOutcome, LayoutMode, LivePoliteness, ResponsiveLayout,
+    SafeAreaInsets, SafetyPromptActionKind, SurfaceAttachmentState, UiCommand, UiHostCommand,
+    UiHostEvent, UiShell, ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds,
     ViewportNodeRole,
 };
 use file_normalizer::converter::BidirectionalFormatConverter;
@@ -175,6 +176,7 @@ pub struct BrowserApp {
     downloads: DownloadRegistry,
     orchestrator: SharedStateOrchestrator<PureRustWebEngine>,
     ui: HeadlessUiShell,
+    host_bridge: HostBridgeState,
     wasi_limits: WasiResourceLimits,
     tls_provider_profile: TlsProviderProfile,
     migrator: JsonPortableMigrator,
@@ -306,6 +308,16 @@ impl BrowserApp {
         #[cfg(not(feature = "desktop-profiles"))]
         orchestrator.set_terminal_backend(DisabledTerminalBackend);
 
+        let preferred_stack = match host_target {
+            AppHostTarget::Desktop => GraphicsStackProfile::UnifiedWgpu30Egui,
+            AppHostTarget::Android | AppHostTarget::Ios => GraphicsStackProfile::MobileNativeHost,
+        };
+        let mut host_bridge = HostBridgeState::new(preferred_stack);
+        if config.execution_mode == ExecutionMode::Gui {
+            let _ =
+                host_bridge.request_mode_transition(ExecutionMode::Gui, initial_layout.viewport);
+        }
+
         let mut app = Self {
             host_target,
             config,
@@ -315,6 +327,7 @@ impl BrowserApp {
             downloads,
             orchestrator,
             ui,
+            host_bridge,
             wasi_limits: WasiResourceLimits::default(),
             tls_provider_profile: TlsProviderProfile::PureRustOfflineDefault,
             migrator: JsonPortableMigrator,
@@ -578,6 +591,10 @@ impl BrowserApp {
                                 self.orchestrator.switch_control_mode(ControlMode::HumanGui);
                             }
                             self.config.execution_mode = ExecutionMode::Gui;
+                            let _ = self.host_bridge.request_mode_transition(
+                                ExecutionMode::Gui,
+                                self.ui.layout().viewport,
+                            );
                             if let Some(active_tab) = self.tabs.active_tab()
                                 && active_tab.state == TabState::WaitingForHuman
                             {
@@ -672,6 +689,31 @@ impl BrowserApp {
         &mut self.ui
     }
 
+    /// Returns a shared reference to the thread-safe [`HostBridgeState`] bridging
+    /// [`BrowserApp`] to the main-thread [`browser_ui::UiHost`].
+    #[must_use]
+    pub const fn host_bridge(&self) -> &HostBridgeState {
+        &self.host_bridge
+    }
+
+    /// Drains all pending [`UiHostCommand`]s queued for the main-thread [`browser_ui::UiHost`]
+    /// in FIFO order.
+    pub fn drain_host_commands(&mut self) -> Vec<UiHostCommand> {
+        self.host_bridge.drain_commands()
+    }
+
+    /// Applies an incoming [`UiHostEvent`] lifecycle callback emitted by the main-thread
+    /// [`browser_ui::UiHost`], synchronizing [`SurfaceAttachmentState`] and transition counters.
+    pub fn process_host_event(&mut self, event: UiHostEvent) {
+        self.host_bridge.apply_event(event);
+    }
+
+    /// Returns the current [`SurfaceAttachmentState`] tracked by [`HostBridgeState`].
+    #[must_use]
+    pub const fn surface_attachment_state(&self) -> SurfaceAttachmentState {
+        self.host_bridge.attachment_state()
+    }
+
     /// Projects unsupported proprietary DRM diagnostics from the active engine into
     /// engine-agnostic [`CompatibilityNotice`] values with a non-circumvention disclosure
     /// and synchronizes them into [`HeadlessUiShell`].
@@ -712,12 +754,14 @@ impl BrowserApp {
     /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs
     /// or [`SemanticGraph`] state.
     ///
-    /// - Switching to [`ExecutionMode::Gui`] attaches the OS accessibility adapter, mounts the
-    ///   active viewport subtree under the shell's viewport host node, sets predictable initial
-    ///   keyboard focus (`layout.focus_landmarks()[0]`), and emits a live-region announcement for
-    ///   [`browser_ui::HandoffSwitchState`] (WCAG 2.2 SC 4.1.3).
-    /// - Switching to [`ExecutionMode::Headless`] updates handoff state and detaches the OS
-    ///   accessibility adapter while preserving open tabs and the web engine's [`SemanticGraph`].
+    /// - Switching to [`ExecutionMode::Gui`] enqueues [`UiHostCommand::AttachSurface`] in
+    ///   [`HostBridgeState`] with the current viewport geometry and DPI, attaches the OS
+    ///   accessibility adapter, mounts the active viewport subtree under the shell's viewport host
+    ///   node, sets predictable initial keyboard focus (`layout.focus_landmarks()[0]`), and emits a
+    ///   live-region announcement for [`browser_ui::HandoffSwitchState`] (WCAG 2.2 SC 4.1.3).
+    /// - Switching to [`ExecutionMode::Headless`] updates handoff state, detaches the OS
+    ///   accessibility adapter, and enqueues [`UiHostCommand::DetachSurface`] in
+    ///   [`HostBridgeState`] while preserving open tabs and the web engine's [`SemanticGraph`].
     pub fn hot_swap_mode(&mut self, next_mode: ExecutionMode) {
         self.config.execution_mode = next_mode;
         let target_control_mode = match next_mode {
@@ -725,8 +769,12 @@ impl BrowserApp {
             ExecutionMode::Gui => ControlMode::HumanGui,
         };
         self.orchestrator.switch_control_mode(target_control_mode);
+        let current_viewport = self.ui.layout().viewport;
         match next_mode {
             ExecutionMode::Gui => {
+                let _ = self
+                    .host_bridge
+                    .request_mode_transition(ExecutionMode::Gui, current_viewport);
                 self.ui.attach_accessibility_adapter();
                 let graph = self.orchestrator.engine().extract_semantic_graph();
                 if self.ui.viewport_accessibility().is_none()
@@ -741,6 +789,9 @@ impl BrowserApp {
             ExecutionMode::Headless => {
                 self.ui.sync_handoff(self.orchestrator.handoff().state());
                 self.ui.detach_accessibility_adapter();
+                let _ = self
+                    .host_bridge
+                    .request_mode_transition(ExecutionMode::Headless, current_viewport);
             }
         }
     }
@@ -788,14 +839,23 @@ impl BrowserApp {
 
     /// Updates viewport dimensions and safe-area insets (e.g., window resize or mobile orientation
     /// change), forwarding the updated logical dimensions, `scale_factor`, and active `font_scale`
-    /// to [`HeadlessUiShell`], [`SharedStateOrchestrator`], and [`PureRustWebEngine`].
+    /// to [`HeadlessUiShell`], [`SharedStateOrchestrator`], [`PureRustWebEngine`], and (when in
+    /// [`ExecutionMode::Gui`]) queuing [`UiHostCommand::UpdateViewport`] in [`HostBridgeState`].
     pub fn handle_viewport_resize(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
         self.ui.update_viewport(viewport, safe_area);
+        let updated_layout = self.ui.layout();
         self.orchestrator
-            .set_device_form_factor(self.ui.layout().form_factor);
+            .set_device_form_factor(updated_layout.form_factor);
         self.orchestrator
             .set_sandbox_policy(self.sandbox_execution_policy());
         self.sync_web_engine_viewport_metrics();
+        if self.config.execution_mode == ExecutionMode::Gui {
+            let _ = self
+                .host_bridge
+                .enqueue_command(UiHostCommand::UpdateViewport {
+                    viewport: updated_layout.viewport,
+                });
+        }
     }
 
     /// Opens a new tab in the shared session manager after validating `url` against the
@@ -4188,5 +4248,271 @@ mod tests {
         });
         assert_eq!(full_receipt.tabs_closed, 2);
         assert!(app.tabs().list_tabs().is_empty());
+    }
+
+    #[test]
+    fn host_bridge_selects_graphics_stack_profile_per_host_target() {
+        let desktop_app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        assert_eq!(
+            desktop_app.host_bridge().preferred_stack(),
+            GraphicsStackProfile::UnifiedWgpu30Egui
+        );
+
+        let android_tablet_app = BrowserApp::new(
+            AppHostTarget::Android,
+            BrowserConfig::default(),
+            ViewportSize::new(840, 1180, 2.0),
+        );
+        assert_eq!(
+            android_tablet_app.host_bridge().preferred_stack(),
+            GraphicsStackProfile::MobileNativeHost
+        );
+
+        let ios_phone_app = BrowserApp::new(
+            AppHostTarget::Ios,
+            BrowserConfig::default(),
+            ViewportSize::new(390, 844, 3.0),
+        );
+        assert_eq!(
+            ios_phone_app.host_bridge().preferred_stack(),
+            GraphicsStackProfile::MobileNativeHost
+        );
+    }
+
+    #[test]
+    fn initial_gui_startup_enqueues_attach_surface_and_headless_starts_empty() {
+        let mut gui_app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Gui,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 2.0),
+        );
+        assert_eq!(
+            gui_app.surface_attachment_state(),
+            SurfaceAttachmentState::Detached
+        );
+        let initial_commands = gui_app.drain_host_commands();
+        assert_eq!(
+            initial_commands,
+            vec![UiHostCommand::AttachSurface {
+                viewport: ViewportSize::new(1440, 900, 2.0),
+                stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+            }]
+        );
+        assert!(gui_app.drain_host_commands().is_empty());
+
+        let mut headless_app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        assert_eq!(
+            headless_app.surface_attachment_state(),
+            SurfaceAttachmentState::Detached
+        );
+        assert!(headless_app.drain_host_commands().is_empty());
+    }
+
+    #[test]
+    fn repeated_hot_swap_mode_cycles_enqueue_host_commands_and_preserve_event_loop_generation() {
+        use browser_ui::{HeadlessStubUiHost, UiHost};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 2.0),
+        );
+        let mut host = HeadlessStubUiHost::with_profile(GraphicsStackProfile::UnifiedWgpu30Egui);
+
+        assert_eq!(
+            app.surface_attachment_state(),
+            SurfaceAttachmentState::Detached
+        );
+        assert!(!app.ui().is_accessibility_attached());
+        assert!(app.drain_host_commands().is_empty());
+
+        for cycle in 1..=4_u64 {
+            // Headless -> Gui
+            app.hot_swap_mode(ExecutionMode::Gui);
+            assert!(app.ui().is_accessibility_attached());
+
+            let gui_commands = app.drain_host_commands();
+            assert_eq!(
+                gui_commands,
+                vec![UiHostCommand::AttachSurface {
+                    viewport: ViewportSize::new(1440, 900, 2.0),
+                    stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+                }]
+            );
+            for cmd in gui_commands {
+                if let Some(event) = host.apply_command(cmd).expect("attach command succeeds") {
+                    app.process_host_event(event);
+                }
+            }
+            assert_eq!(
+                app.surface_attachment_state(),
+                SurfaceAttachmentState::Attached {
+                    viewport: ViewportSize::new(1440, 900, 2.0),
+                    scale_factor: 2.0,
+                    stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+                }
+            );
+            assert_eq!(app.host_bridge().headless_to_gui_transitions(), cycle);
+            assert_eq!(host.event_loop_generation(), 1);
+
+            // Gui -> Headless
+            app.hot_swap_mode(ExecutionMode::Headless);
+            assert!(!app.ui().is_accessibility_attached());
+
+            let headless_commands = app.drain_host_commands();
+            assert_eq!(headless_commands, vec![UiHostCommand::DetachSurface]);
+            for cmd in headless_commands {
+                if let Some(event) = host.apply_command(cmd).expect("detach command succeeds") {
+                    app.process_host_event(event);
+                }
+            }
+            assert_eq!(
+                app.surface_attachment_state(),
+                SurfaceAttachmentState::Detached
+            );
+            assert_eq!(app.host_bridge().gui_to_headless_transitions(), cycle);
+            assert_eq!(host.event_loop_generation(), 1);
+        }
+
+        assert_eq!(host.attach_count(), 4);
+        assert_eq!(host.detach_count(), 4);
+        assert_eq!(host.event_loop_generation(), 1);
+        assert_eq!(host.attachment_state(), SurfaceAttachmentState::Detached);
+    }
+
+    #[test]
+    fn handle_viewport_resize_enqueues_update_viewport_with_accurate_geometry() {
+        use browser_ui::{HeadlessStubUiHost, ViewportOrientation};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Ios,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Gui,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(390, 844, 3.0),
+        );
+        let mut host = HeadlessStubUiHost::with_profile(GraphicsStackProfile::MobileNativeHost);
+
+        // Process initial AttachSurface command.
+        for cmd in app.drain_host_commands() {
+            if let Some(event) = host.apply_command(cmd).expect("initial attach succeeds") {
+                app.process_host_event(event);
+            }
+        }
+        assert!(app.surface_attachment_state().is_attached());
+
+        // Rotate to landscape with safe-area insets and updated DPR.
+        let resized_viewport = ViewportSize::new(844, 390, 2.0);
+        let safe_area = SafeAreaInsets {
+            top: 0,
+            bottom: 21,
+            left: 47,
+            right: 47,
+        };
+        app.handle_viewport_resize(resized_viewport, safe_area);
+        assert_eq!(app.layout().orientation, ViewportOrientation::Landscape);
+        assert_eq!(app.layout().viewport, resized_viewport);
+
+        let commands = app.drain_host_commands();
+        assert_eq!(
+            commands,
+            vec![UiHostCommand::UpdateViewport {
+                viewport: resized_viewport,
+            }]
+        );
+        for cmd in commands {
+            if let Some(event) = host
+                .apply_command(cmd)
+                .expect("update viewport command succeeds")
+            {
+                app.process_host_event(event);
+            }
+        }
+        assert_eq!(
+            app.surface_attachment_state()
+                .viewport()
+                .map(|vp| vp.scale_factor),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn process_host_event_synchronizes_surface_attachment_across_attach_detach_and_surface_lost() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1280, 720, 1.0),
+        );
+
+        let attached_viewport = ViewportSize::new(1280, 720, 1.5);
+        app.process_host_event(UiHostEvent::SurfaceAttached {
+            viewport: attached_viewport,
+            scale_factor: 1.5,
+            stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+        });
+        assert_eq!(
+            app.surface_attachment_state(),
+            SurfaceAttachmentState::Attached {
+                viewport: attached_viewport,
+                scale_factor: 1.5,
+                stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+            }
+        );
+        assert_eq!(app.host_bridge().headless_to_gui_transitions(), 1);
+
+        // Scale factor change and redraw events update bridge state cleanly.
+        app.process_host_event(UiHostEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        assert_eq!(
+            app.surface_attachment_state(),
+            SurfaceAttachmentState::Attached {
+                viewport: ViewportSize::new(1280, 720, 2.0),
+                scale_factor: 2.0,
+                stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+            }
+        );
+        app.process_host_event(UiHostEvent::RedrawRequested);
+        assert_eq!(app.host_bridge().redraw_requests_received(), 1);
+
+        // Simulate window close request and unexpected surface loss (SurfaceDetached).
+        app.process_host_event(UiHostEvent::WindowCloseRequested);
+        assert!(app.host_bridge().window_close_requested());
+        app.process_host_event(UiHostEvent::SurfaceDetached);
+        assert_eq!(
+            app.surface_attachment_state(),
+            SurfaceAttachmentState::Detached
+        );
+        assert_eq!(app.host_bridge().gui_to_headless_transitions(), 1);
+
+        // Hot-swapping back to GUI after surface loss re-enqueues AttachSurface cleanly.
+        app.hot_swap_mode(ExecutionMode::Gui);
+        let recovery_commands = app.drain_host_commands();
+        assert_eq!(
+            recovery_commands,
+            vec![UiHostCommand::AttachSurface {
+                viewport: ViewportSize::new(1280, 720, 1.0),
+                stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+            }]
+        );
     }
 }

@@ -23,6 +23,7 @@ body:
         - media-describer
         - browser-ui
         - browser-app
+        - browser-app-ffi
         - CI / Automation / Docs
         - New Crate / Cross-Cutting
     validations:

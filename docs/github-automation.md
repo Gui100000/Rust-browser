@@ -20,7 +20,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 ### 2. `pr-automation.yml` — PR Labeling, Hygiene & Auto-Merge
 Triggers on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `ready_for_review`).
 
-- **Auto-Label PR:** Applies labels based on `.github/labeler.yml` matching all 8 workspace crates (`browser-core`, `web-engine`, `file-normalizer`, `agent-mcp`, `browser-migrator`, `media-describer`, `browser-ui`, `browser-app`) plus `ci`, `docs`, and `dependencies`.
+- **Auto-Label PR:** Applies labels based on `.github/labeler.yml` matching all 9 workspace crates (`browser-core`, `web-engine`, `file-normalizer`, `agent-mcp`, `browser-migrator`, `media-describer`, `browser-ui`, `browser-app`, `browser-app-ffi`) plus `ci`, `docs`, and `dependencies`.
 - **PR Hygiene & Pure-Rust Check:** Ensures PRs have a descriptive title (at least 5 characters, no `WIP`/`TODO` prefix on non-draft PRs) and a non-empty description. When `Cargo.toml`, `Cargo.lock`, or `deny.toml` is modified, posts a single idempotent Pure-Rust & license governance checklist reminder.
 - **Auto-Merge Readiness:** Runs `gh pr merge --auto --squash` on non-draft same-repo PRs labeled `auto-merge` or authored by `@Gui100000`, `google-labs-stitch[bot]`, `dependabot[bot]`, `renovate[bot]`, or `github-actions[bot]`. Before enabling auto-merge, it inspects `mergeStateStatus`: when `BLOCKED`, `UNSTABLE`, or `BEHIND` (branch protection is gating the merge), it safely enables auto-merge; when `CLEAN` (e.g., branch protection required status checks are not yet configured on `main`), it verifies that all `ci.yml` check runs on the head commit have already completed with `success` before merging, otherwise logging a `::notice::` and exiting cleanly without merging prematurely. If repository-level auto-merge is not yet enabled, the workflow also logs a notice and exits cleanly without failing.
 
@@ -33,27 +33,50 @@ Triggered manually via **Actions -> PR Recovery -> Run workflow** (`workflow_dis
 | `action` | One of `reopen`, `update-branch`, `add-label`, or `enable-auto-merge`. |
 | `label` | Label name to apply when `action` is `add-label` (defaults to `auto-merge`). |
 
-### 4. `release.yml` — Tag-Triggered Cross-Platform Releases
+### 4. `docs.yml` — Docs CI & Rustdoc GitHub Pages Artifact
+Triggers on `push` to `main`, `pull_request` targeting `main`, and `workflow_dispatch`.
+
+- Verifies required root documentation, community health, compliance, ADR, and crate `README.md` files exist.
+- Verifies all internal Markdown links (including `llms.txt` relative links) resolve cleanly inside the repository.
+- Verifies `.gitignore` excludes `vendor_reference/`, `THIRD_PARTY_LICENSES.md` is fresh (`scripts/generate_third_party_licenses.py --check`), and `./scripts/check_docs_sync.sh` passes.
+- Builds workspace rustdoc with `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
+- On `push` to `main` (and `workflow_dispatch`), writes a clean `target/doc/index.html` redirect to `browser_app/index.html` and uploads `target/doc` via `actions/upload-pages-artifact@v3`. A guarded `deploy-pages` job on `push` to `main` checks whether GitHub Pages is configured for GitHub Actions (`build_type == "workflow"`) before invoking `actions/deploy-pages@v4`, so CI never fails if GitHub Pages is not yet enabled on the repository.
+
+### 5. `release.yml` — Tag-Triggered Cross-Platform Releases
 Triggers on version tags matching `v*` (e.g., `v0.1.0`).
 
-- Builds and tests the workspace across `ubuntu-latest` (`x86_64-unknown-linux-gnu`), `macos-latest` (`aarch64-apple-darwin`), and `windows-latest` (`x86_64-pc-windows-msvc`).
-- Packages `browser-app` (`browser-app.exe` on Windows) alongside `LICENSE` and `README.md`, generates `SHA256SUMS.txt`, and publishes a GitHub Release with auto-generated release notes.
+- Runs `cargo test --workspace` and builds both the `browser-app` release binary and the `browser-app-ffi` (`--no-default-features`) static and dynamic C-ABI libraries across **6 release targets**:
+
+| Runner | Target Triple | Archive | Binary | FFI Libraries (`ffi/lib/`) |
+| --- | --- | --- | --- | --- |
+| `ubuntu-latest` | `x86_64-unknown-linux-gnu` | `.tar.gz` | `browser-app` | `libbrowser_app_ffi.a`, `libbrowser_app_ffi.so` |
+| `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | `.tar.gz` | `browser-app` | `libbrowser_app_ffi.a`, `libbrowser_app_ffi.so` |
+| `macos-latest` | `aarch64-apple-darwin` | `.tar.gz` | `browser-app` | `libbrowser_app_ffi.a`, `libbrowser_app_ffi.dylib` |
+| `macos-latest` | `x86_64-apple-darwin` | `.tar.gz` | `browser-app` | `libbrowser_app_ffi.a`, `libbrowser_app_ffi.dylib` |
+| `windows-latest` | `x86_64-pc-windows-msvc` | `.zip` | `browser-app.exe` | `browser_app_ffi.lib`, `browser_app_ffi.dll` |
+| `windows-11-arm` | `aarch64-pc-windows-msvc` | `.zip` | `browser-app.exe` | `browser_app_ffi.lib`, `browser_app_ffi.dll` |
+
+- Packages each platform archive with `browser-app`, `ffi/include/browser_app_ffi.h`, the target's static & dynamic `browser-app-ffi` libraries under `ffi/lib/`, `LICENSE`, `README.md`, `THIRD_PARTY_LICENSES.txt` (generated via `cargo-about`), and aggregated upstream dependency `NOTICE` notices.
+- Generates and validates a per-target CycloneDX 1.5 JSON SBOM (`rust-browser-<tag>-<target>.cdx.json`) via `cargo-cyclonedx` alongside each platform archive.
+- Generates and verifies `SHA256SUMS.txt` covering all 6 release archives and all 6 CycloneDX SBOM files, then publishes a GitHub Release with categorized release notes (`gh release create --generate-notes` configured by `.github/release.yml`).
 
 ---
 
-## Repository Hygiene Files (`.github/`)
+## Repository Hygiene & Community Health Files
 
 - **`.github/dependabot.yml`** — Weekly dependency update PRs (Mondays at 09:00 UTC) for `cargo` and `github-actions`, labeled with `dependencies` and `auto-merge`.
-- **`.github/labeler.yml`** — Path-to-label rules consumed by `actions/labeler@v7`.
+- **`.github/labeler.yml`** — Path-to-label rules consumed by `actions/labeler@v7` across all 9 workspace crates plus `ci`, `docs`, and `dependencies`.
+- **`.github/release.yml`** — Categorized release-note configuration for `gh release create --generate-notes` aligned with `.github/labeler.yml` labels.
 - **`.github/PULL_REQUEST_TEMPLATE.md`** — PR checklist covering 100% Pure Rust compliance, `deny.toml`, cross-device `--no-default-features` checks, and tests.
-- **`.github/ISSUE_TEMPLATE/bug_report.yml`** & **`feature_request.yml`** — Structured GitHub Issue Forms scoped to the 8-crate workspace.
+- **`.github/ISSUE_TEMPLATE/config.yml`**, **`bug_report.yml`**, & **`feature_request.yml`** — Structured GitHub Issue Forms scoped to the 9-crate workspace with blank issues disabled and direct routing to private vulnerability reporting (`SECURITY.md`) and `SUPPORT.md`.
 - **`.github/CODEOWNERS`** — Routes review ownership to `@Gui100000`.
+- **Root community & discoverability files:** [`CODE_OF_CONDUCT.md`](../CODE_OF_CONDUCT.md) (Contributor Covenant v2.1), [`SUPPORT.md`](../SUPPORT.md), [`CHANGELOG.md`](../CHANGELOG.md), and [`llms.txt`](../llms.txt) (llmstxt.org index).
 
 ---
 
 ## One-Time GitHub Repository Settings
 
-To unlock full PR automation and auto-merge functionality, the repository owner (`@Gui100000`) should enable these settings once in the GitHub UI:
+To unlock full PR automation, auto-merge, and rustdoc publishing, the repository owner (`@Gui100000`) should enable these settings once in the GitHub UI:
 
 1. **Enable Auto-Merge:**
    - Navigate to **Settings -> General -> Pull Requests**
@@ -63,6 +86,20 @@ To unlock full PR automation and auto-merge functionality, the repository owner 
    - Select **Read and write permissions**
    - Check **Allow GitHub Actions to create and approve pull requests**
    - Click **Save**.
+3. **Enable GitHub Pages for Rustdoc Publishing:**
+   - Navigate to **Settings -> Pages -> Build and deployment**
+   - Set **Source** to **GitHub Actions**
+   - Once enabled, pushes to `main` automatically publish the workspace rustdoc site generated by `docs.yml` to `https://gui100000.github.io/Rust-browser/`.
+
+---
+
+## Recommended Repository Discovery Metadata
+
+To improve GitHub searchability and project onboarding, configure the repository **About** sidebar (gear icon on the main repository page) with the following metadata:
+
+- **Description:** `100% Pure-Rust AI-native hybrid browser for Desktop, Tablet, and Phone with MCP/CDP orchestration, Zero-Token Sleep, and strict permissive licensing.`
+- **Website (Homepage URL):** `https://gui100000.github.io/Rust-browser/` (once GitHub Pages is enabled for rustdoc)
+- **Topics:** `rust`, `pure-rust`, `browser`, `web-engine`, `ai-agent`, `mcp`, `cdp`, `llm-grounding`, `cross-platform`, `accessibility`, `wasm`, `wasi`, `security`, `privacy`
 
 ---
 

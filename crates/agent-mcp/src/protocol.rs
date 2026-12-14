@@ -32,6 +32,9 @@ pub enum AgentError {
     #[error("navigation blocked by policy: {0}")]
     NavigationBlocked(String),
 
+    #[error("lifecycle hook blocked action: {0}")]
+    HookBlocked(String),
+
     #[error("protocol error: {0}")]
     Protocol(String),
 }

@@ -53,6 +53,10 @@ impl Default for PrivacyConfig {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// AI agent orchestration and safety limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
@@ -62,6 +66,15 @@ pub struct AgentConfig {
     pub zero_token_sleep_enabled: bool,
     /// Enables incremental Merkle semantic diffing for token efficiency.
     pub incremental_semantic_diff: bool,
+    /// Enables native `SKILL.md` workflow discovery and invocation.
+    #[serde(default = "default_true")]
+    pub skills_enabled: bool,
+    /// Enables synchronous lifecycle hook dispatch on the in-memory hook bus.
+    #[serde(default = "default_true")]
+    pub hooks_enabled: bool,
+    /// Optional directories to scan for `SKILL.md` workflows on desktop targets.
+    #[serde(default)]
+    pub skill_directories: Vec<String>,
 }
 
 impl Default for AgentConfig {
@@ -70,6 +83,9 @@ impl Default for AgentConfig {
             circuit_breaker_max_repeats: 3,
             zero_token_sleep_enabled: true,
             incremental_semantic_diff: true,
+            skills_enabled: true,
+            hooks_enabled: true,
+            skill_directories: Vec::new(),
         }
     }
 }
@@ -318,5 +334,30 @@ mod tests {
         assert_eq!(parsed.navigation, NavigationPolicy::default());
         assert!(parsed.navigation.block_private_networks);
         assert!(parsed.navigation.allowed_file_roots.is_empty());
+        assert!(parsed.agent.skills_enabled);
+        assert!(parsed.agent.hooks_enabled);
+        assert!(parsed.agent.skill_directories.is_empty());
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_custom_skill_and_hook_config() {
+        let mut cfg = BrowserConfig::default();
+        cfg.agent.skills_enabled = false;
+        cfg.agent.hooks_enabled = false;
+        cfg.agent.skill_directories = vec![
+            "/opt/browser/skills".to_owned(),
+            "./local-skills".to_owned(),
+        ];
+
+        let serialized = cfg.to_toml().expect("config with custom skill/hook fields should serialize");
+        let parsed = BrowserConfig::from_toml(&serialized)
+            .expect("config with custom skill/hook fields should deserialize");
+        assert_eq!(parsed, cfg);
+        assert!(!parsed.agent.skills_enabled);
+        assert!(!parsed.agent.hooks_enabled);
+        assert_eq!(
+            parsed.agent.skill_directories,
+            vec!["/opt/browser/skills", "./local-skills"]
+        );
     }
 }

@@ -1,0 +1,335 @@
+//! UI shell, input command routing, host bridge lifecycle, Headless <-> GUI hot-swap,
+//! DRM compatibility notices, and viewport/engine metric synchronization for [`BrowserApp`].
+
+use browser_core::{
+    ControlMode, DefaultTaintFirewall, ExecutionMode, HandoffState, TabManager, TabState,
+    ViewportSize,
+};
+use browser_ui::{
+    CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, HostBridgeState, InputEvent,
+    InputOutcome, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind, SurfaceAttachmentState,
+    UiCommand, UiHostCommand, UiHostEvent, UiShell,
+};
+use web_engine::{LayoutViewport, PureRustWebEngine, WebEngineBackend, WebFeatureCategory};
+
+use crate::{BrowserApp, DRM_NON_CIRCUMVENTION_DISCLOSURE};
+
+impl BrowserApp {
+    /// Returns the active UI [`GranularSettingsModel`].
+    #[must_use]
+    pub fn settings(&self) -> &GranularSettingsModel {
+        self.ui.settings()
+    }
+
+    /// Updates UI settings and synchronizes them back onto [`browser_core::BrowserConfig`],
+    /// [`HeadlessUiShell`], and [`PureRustWebEngine`].
+    ///
+    /// Changing `font_scale` immediately recomputes [`Self::layout`] (`LayoutScaleMetrics`) and
+    /// forwards the sanitized zoom factor to [`PureRustWebEngine::set_viewport_metrics`] without
+    /// requiring a separate [`Self::handle_viewport_resize`] call.
+    pub fn update_settings(&mut self, settings: GranularSettingsModel) {
+        settings.apply_to_config(&mut self.config);
+        self.orchestrator
+            .set_taint_firewall(DefaultTaintFirewall::new(
+                self.config.privacy.strict_taint_firewall,
+            ));
+        self.ui.update_settings(settings);
+        self.orchestrator
+            .set_device_form_factor(self.ui.layout().form_factor);
+        self.orchestrator
+            .set_sandbox_policy(self.sandbox_execution_policy());
+        self.sync_web_engine_viewport_metrics();
+    }
+
+    /// Forwards a UI [`InputEvent`] to [`HeadlessUiShell`], applies any returned
+    /// [`UiCommand`] to [`browser_core::InMemoryTabManager`] and
+    /// [`agent_mcp::SharedStateOrchestrator`], re-synchronizes UI tab and handoff state, and
+    /// returns the typed [`InputOutcome`].
+    ///
+    /// - [`UiCommand::SelectTab`]: activates the tab in [`browser_core::InMemoryTabManager`] and
+    ///   sets it active in [`agent_mcp::SharedStateOrchestrator`] if registered, then re-syncs the
+    ///   UI tab tree and URL bar.
+    /// - [`UiCommand::ToggleTabExpanded`]: updates the tab's expanded state in
+    ///   [`browser_core::InMemoryTabManager`] and re-syncs the UI tab tree.
+    /// - [`UiCommand::EmergencyStop`][]: triggers
+    ///   [`agent_mcp::SharedStateOrchestrator::emergency_stop`], marks the active tab
+    ///   [`TabState::WaitingForHuman`], and re-syncs handoff and tab state.
+    /// - [`UiCommand::ResolveSafetyPrompt`] / [`UiCommand::DismissSafetyPrompt`]: applies
+    ///   explicit operator handoff choices (`TakeManualControl` / `ResumeAgent`) while keeping
+    ///   taint-firewall approval gates fail-closed, then re-syncs handoff and tab state.
+    pub fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
+        let outcome = self.ui.handle_input_command(event);
+        if let InputOutcome::Command(ref command) = outcome {
+            match *command {
+                UiCommand::EmergencyStop => {
+                    self.orchestrator.emergency_stop();
+                    if let Some(active_tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                        let _ = self
+                            .tabs
+                            .set_tab_state(active_tab_id, TabState::WaitingForHuman);
+                    }
+                    self.ui.sync_handoff(self.orchestrator.handoff().state());
+                    self.ui.sync_tabs(&self.tabs.list_tabs());
+                    self.sync_active_tab_navigation_state();
+                }
+                UiCommand::SelectTab { tab_id } => {
+                    if self.tabs.activate_tab(tab_id).is_ok() {
+                        let _ = self.orchestrator.set_active_tab(tab_id);
+                        self.ui.sync_tabs(&self.tabs.list_tabs());
+                        self.sync_active_tab_navigation_state();
+                    }
+                }
+                UiCommand::ToggleTabExpanded { tab_id, expanded } => {
+                    if self.tabs.set_tab_expanded(tab_id, expanded).is_ok() {
+                        self.ui.sync_tabs(&self.tabs.list_tabs());
+                    }
+                }
+                UiCommand::ResolveSafetyPrompt { action } => {
+                    match action {
+                        SafetyPromptActionKind::TakeManualControl => {
+                            if matches!(
+                                self.orchestrator.handoff().state(),
+                                HandoffState::WaitingForHuman { .. }
+                            ) {
+                                let _ = self
+                                    .orchestrator
+                                    .resume_from_human(Some(ControlMode::HumanGui));
+                            } else {
+                                self.orchestrator.switch_control_mode(ControlMode::HumanGui);
+                            }
+                            self.config.execution_mode = ExecutionMode::Gui;
+                            let _ = self.host_bridge.request_mode_transition(
+                                ExecutionMode::Gui,
+                                self.ui.layout().viewport,
+                            );
+                            if let Some(active_tab) = self.tabs.active_tab()
+                                && active_tab.state == TabState::WaitingForHuman
+                            {
+                                let active_id = active_tab.id;
+                                let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
+                            }
+                            self.ui.reset_emergency_stop();
+                        }
+                        SafetyPromptActionKind::ResumeAgent => {
+                            if matches!(
+                                self.orchestrator.handoff().state(),
+                                HandoffState::WaitingForHuman { .. }
+                            ) {
+                                let _ = self.orchestrator.resume_from_human(None);
+                            }
+                            if let Some(active_tab) = self.tabs.active_tab()
+                                && active_tab.state == TabState::WaitingForHuman
+                            {
+                                let active_id = active_tab.id;
+                                let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
+                            }
+                            self.ui.reset_emergency_stop();
+                        }
+                        SafetyPromptActionKind::Approve
+                        | SafetyPromptActionKind::Deny
+                        | SafetyPromptActionKind::Dismiss => {
+                            // Keep taint-firewall and HITL gates fail-closed; host callers inspect
+                            // the returned command to decide whether to retry a gated action.
+                        }
+                    }
+                    self.ui.sync_handoff(self.orchestrator.handoff().state());
+                    self.ui.sync_tabs(&self.tabs.list_tabs());
+                }
+                UiCommand::DismissSafetyPrompt => {
+                    self.pending_pre_auth = None;
+                    self.ui.sync_handoff(self.orchestrator.handoff().state());
+                    self.ui.sync_tabs(&self.tabs.list_tabs());
+                }
+                UiCommand::FocusUrlBar
+                | UiCommand::ActivateViewportNode { .. }
+                | UiCommand::PerformViewportAccessibilityAction { .. } => {}
+            }
+        }
+        self.drain_and_apply_browser_control_commands();
+        outcome
+    }
+
+    /// Forwards a UI [`InputEvent`] to [`Self::handle_input_command`] and returns `true`
+    /// if the event was consumed by chrome navigation, touch/pointer routing, or a [`UiCommand`].
+    pub fn handle_input(&mut self, event: InputEvent) -> bool {
+        !matches!(self.handle_input_command(event), InputOutcome::Unhandled)
+    }
+
+    /// Resets the latched emergency-stop flag on the UI shell.
+    pub fn reset_emergency_stop(&mut self) {
+        self.ui.reset_emergency_stop();
+    }
+
+    /// Returns the full computed [`ResponsiveLayout`] snapshot, including deterministic
+    /// chrome and content [`browser_ui::Rect`] bounds.
+    #[must_use]
+    pub fn layout(&self) -> ResponsiveLayout {
+        self.ui.layout()
+    }
+
+    /// Returns a shared reference to the [`HeadlessUiShell`].
+    #[must_use]
+    pub const fn ui(&self) -> &HeadlessUiShell {
+        &self.ui
+    }
+
+    /// Returns a mutable reference to the [`HeadlessUiShell`] for host shell integration
+    /// (such as presenting modal [`browser_ui::SafetyPromptModel`] dialogs).
+    pub fn ui_mut(&mut self) -> &mut HeadlessUiShell {
+        &mut self.ui
+    }
+
+    /// Returns a shared reference to the thread-safe [`HostBridgeState`] bridging
+    /// [`BrowserApp`] to the main-thread [`browser_ui::UiHost`].
+    #[must_use]
+    pub const fn host_bridge(&self) -> &HostBridgeState {
+        &self.host_bridge
+    }
+
+    /// Drains all pending [`UiHostCommand`]s queued for the main-thread [`browser_ui::UiHost`]
+    /// in FIFO order.
+    pub fn drain_host_commands(&mut self) -> Vec<UiHostCommand> {
+        self.host_bridge.drain_commands()
+    }
+
+    /// Applies an incoming [`UiHostEvent`] lifecycle callback emitted by the main-thread
+    /// [`browser_ui::UiHost`], synchronizing [`SurfaceAttachmentState`] and transition counters.
+    pub fn process_host_event(&mut self, event: UiHostEvent) {
+        self.host_bridge.apply_event(event);
+    }
+
+    /// Returns the current [`SurfaceAttachmentState`] tracked by [`HostBridgeState`].
+    #[must_use]
+    pub const fn surface_attachment_state(&self) -> SurfaceAttachmentState {
+        self.host_bridge.attachment_state()
+    }
+
+    /// Projects unsupported proprietary DRM diagnostics from the active engine into
+    /// engine-agnostic [`CompatibilityNotice`] values with a non-circumvention disclosure
+    /// and synchronizes them into [`HeadlessUiShell`].
+    pub fn sync_compatibility_notices(&mut self) {
+        let notices: Vec<CompatibilityNotice> = self
+            .orchestrator
+            .diagnostics()
+            .into_iter()
+            .filter(|diag| diag.category == WebFeatureCategory::ProprietaryDrm)
+            .map(|diag| {
+                CompatibilityNotice::new(
+                    diag.feature,
+                    diag.message,
+                    DRM_NON_CIRCUMVENTION_DISCLOSURE,
+                )
+            })
+            .collect();
+        self.ui.sync_compatibility_notices(notices);
+    }
+
+    /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs
+    /// or [`web_engine::SemanticGraph`] state.
+    ///
+    /// - Switching to [`ExecutionMode::Gui`] enqueues [`UiHostCommand::AttachSurface`] in
+    ///   [`HostBridgeState`] with the current viewport geometry and DPI, attaches the OS
+    ///   accessibility adapter, mounts the active viewport subtree under the shell's viewport host
+    ///   node, sets predictable initial keyboard focus (`layout.focus_landmarks()[0]`), and emits a
+    ///   live-region announcement for [`browser_ui::HandoffSwitchState`] (WCAG 2.2 SC 4.1.3).
+    /// - Switching to [`ExecutionMode::Headless`] updates handoff state, detaches the OS
+    ///   accessibility adapter, and enqueues [`UiHostCommand::DetachSurface`] in
+    ///   [`HostBridgeState`] while preserving open tabs and the web engine's
+    ///   [`web_engine::SemanticGraph`].
+    pub fn hot_swap_mode(&mut self, next_mode: ExecutionMode) {
+        self.config.execution_mode = next_mode;
+        let target_control_mode = match next_mode {
+            ExecutionMode::Headless => ControlMode::HeadlessGrounding,
+            ExecutionMode::Gui => ControlMode::HumanGui,
+        };
+        self.orchestrator.switch_control_mode(target_control_mode);
+        let current_viewport = self.ui.layout().viewport;
+        match next_mode {
+            ExecutionMode::Gui => {
+                let _ = self
+                    .host_bridge
+                    .request_mode_transition(ExecutionMode::Gui, current_viewport);
+                self.ui.attach_accessibility_adapter();
+                let graph = self.orchestrator.engine().extract_semantic_graph();
+                if self.ui.viewport_accessibility().is_none()
+                    || (!graph.nodes.is_empty() && graph.url != "about:blank")
+                {
+                    self.mount_semantic_graph_accessibility(&graph);
+                }
+                let initial_focus = self.ui.layout().focus_landmarks()[0];
+                self.ui.set_focus(initial_focus);
+                self.ui.sync_handoff(self.orchestrator.handoff().state());
+            }
+            ExecutionMode::Headless => {
+                self.ui.sync_handoff(self.orchestrator.handoff().state());
+                self.ui.detach_accessibility_adapter();
+                let _ = self
+                    .host_bridge
+                    .request_mode_transition(ExecutionMode::Headless, current_viewport);
+            }
+        }
+    }
+
+    /// Returns a shared reference to the synchronized [`PureRustWebEngine`].
+    #[must_use]
+    pub const fn web_engine(&self) -> &PureRustWebEngine {
+        self.orchestrator.engine()
+    }
+
+    /// Returns a mutable reference to the synchronized [`PureRustWebEngine`].
+    pub fn web_engine_mut(&mut self) -> &mut PureRustWebEngine {
+        self.orchestrator.engine_mut()
+    }
+
+    /// Returns the active [`LayoutViewport`] metrics (logical viewport size, display DPI
+    /// `scale_factor`, and accessibility `font_scale`) synchronized onto the web engine.
+    #[must_use]
+    pub const fn engine_viewport_metrics(&self) -> LayoutViewport {
+        self.orchestrator.engine().viewport_metrics()
+    }
+
+    /// Forwards this application's current logical viewport dimensions, display `scale_factor`,
+    /// and accessibility `font_scale` to an external [`PureRustWebEngine`] via
+    /// [`PureRustWebEngine::set_viewport_metrics`].
+    pub fn sync_web_engine_metrics(&self, engine: &mut PureRustWebEngine) {
+        let layout = self.ui.layout();
+        engine.set_viewport_metrics(
+            layout.viewport.width,
+            layout.viewport.height,
+            layout.scale_metrics.scale_factor,
+            layout.scale_metrics.font_scale,
+        );
+    }
+
+    pub(crate) fn sync_web_engine_viewport_metrics(&mut self) {
+        let layout = self.ui.layout();
+        self.orchestrator.engine_mut().set_viewport_metrics(
+            layout.viewport.width,
+            layout.viewport.height,
+            layout.scale_metrics.scale_factor,
+            layout.scale_metrics.font_scale,
+        );
+    }
+
+    /// Updates viewport dimensions and safe-area insets (e.g., window resize or mobile orientation
+    /// change), forwarding the updated logical dimensions, `scale_factor`, and active `font_scale`
+    /// to [`HeadlessUiShell`], [`agent_mcp::SharedStateOrchestrator`], [`PureRustWebEngine`], and
+    /// (when in [`ExecutionMode::Gui`]) queuing [`UiHostCommand::UpdateViewport`] in
+    /// [`HostBridgeState`].
+    pub fn handle_viewport_resize(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
+        self.ui.update_viewport(viewport, safe_area);
+        let updated_layout = self.ui.layout();
+        self.orchestrator
+            .set_device_form_factor(updated_layout.form_factor);
+        self.orchestrator
+            .set_sandbox_policy(self.sandbox_execution_policy());
+        self.sync_web_engine_viewport_metrics();
+        if self.config.execution_mode == ExecutionMode::Gui {
+            let _ = self
+                .host_bridge
+                .enqueue_command(UiHostCommand::UpdateViewport {
+                    viewport: updated_layout.viewport,
+                });
+        }
+    }
+}

@@ -65,9 +65,13 @@ impl BrowserApp {
         let mut tabs = InMemoryTabManager::new("default-session");
         tabs.create_tab(initial_url);
 
-        let orchestrator = SharedStateOrchestrator::new(MockWebEngine::new(), initial_control_mode);
-        let ui = HeadlessUiShell::new(viewport, orchestrator.handoff().state());
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
+        let orchestrator = SharedStateOrchestrator::with_taint_firewall(
+            MockWebEngine::new(),
+            initial_control_mode,
+            taint_firewall,
+        );
+        let ui = HeadlessUiShell::new(viewport, orchestrator.handoff().state());
 
         Self {
             host_target,
@@ -85,6 +89,11 @@ impl BrowserApp {
     /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs or session state.
     pub fn hot_swap_mode(&mut self, next_mode: ExecutionMode) {
         self.config.execution_mode = next_mode;
+        let target_control_mode = match next_mode {
+            ExecutionMode::Headless => ControlMode::HeadlessGrounding,
+            ExecutionMode::Gui => ControlMode::HumanGui,
+        };
+        self.orchestrator.switch_control_mode(target_control_mode);
         self.ui.sync_handoff(self.orchestrator.handoff().state());
     }
 
@@ -178,8 +187,10 @@ mod tests {
         // Hot-swap Headless -> GUI without dropping tab state
         app.open_tab("https://rust-lang.org");
         app.hot_swap_mode(ExecutionMode::Gui);
-        assert_eq!(app.status_summary().execution_mode, ExecutionMode::Gui);
-        assert_eq!(app.status_summary().active_tab_count, 2);
+        let after_gui = app.status_summary();
+        assert_eq!(after_gui.execution_mode, ExecutionMode::Gui);
+        assert_eq!(after_gui.handoff_badge, "Human Mode");
+        assert_eq!(after_gui.active_tab_count, 2);
 
         // Mobile viewport adaptation
         app.handle_viewport_resize(
@@ -308,5 +319,56 @@ mod tests {
         let tabs = app.tabs.list_tabs();
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].url, "https://www.rust-lang.org");
+    }
+
+    #[test]
+    fn hot_swap_mode_updates_handoff_badge_and_preserves_hitl_gate() {
+        use agent_mcp::{AgentError, GroundingEndpoint, GroundingRequest, McpServerInterface};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        assert_eq!(app.status_summary().handoff_badge, "Headless Grounding");
+        assert!(app.orchestrator.handoff().can_emit_agent_updates());
+
+        app.hot_swap_mode(ExecutionMode::Gui);
+        let after = app.status_summary();
+        assert_eq!(after.execution_mode, ExecutionMode::Gui);
+        assert_eq!(after.handoff_badge, "Human Mode");
+        assert!(!app.orchestrator.handoff().can_emit_agent_updates());
+
+        // Switching back to Headless re-enables agent emissions and updates badge
+        app.hot_swap_mode(ExecutionMode::Headless);
+        let back_to_headless = app.status_summary();
+        assert_eq!(back_to_headless.execution_mode, ExecutionMode::Headless);
+        assert_eq!(back_to_headless.handoff_badge, "Headless Grounding");
+        assert!(app.orchestrator.handoff().can_emit_agent_updates());
+
+        // Untrusted grounding request triggers HITL gate on the wired orchestrator
+        let err = app
+            .orchestrator
+            .ground(GroundingRequest {
+                url: "https://untrusted.invalid".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1440,
+                viewport_height: 900,
+                trust: TrustLevel::UntrustedWebContent,
+            })
+            .expect_err("wired orchestrator must gate untrusted navigation");
+        assert!(matches!(err, AgentError::HumanApprovalRequired(_)));
+        assert!(app.orchestrator.pending_elicitation().is_some());
+
+        // Hot-swapping mode while WaitingForHuman must not bypass the HITL gate
+        app.hot_swap_mode(ExecutionMode::Headless);
+        assert!(!app.orchestrator.handoff().can_emit_agent_updates());
+        assert_eq!(
+            app.status_summary().handoff_badge,
+            "Waiting for Human (Zero-Token Sleep)"
+        );
     }
 }

@@ -1,8 +1,12 @@
-use browser_core::{CoreError, HandoffReason, TabId};
+use browser_core::{CoreError, HandoffReason, TabId, TrustLevel};
 use file_normalizer::NormalizedBundle;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use web_engine::{EngineError, SemanticDiff, SetOfMarkOverlay};
+
+const fn default_untrusted_trust_level() -> TrustLevel {
+    TrustLevel::UntrustedWebContent
+}
 
 /// Errors produced by MCP, CDP, or headless grounding orchestration.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -18,6 +22,12 @@ pub enum AgentError {
 
     #[error("circuit breaker tripped after repeated non-mutating actions")]
     CircuitBreakerTripped,
+
+    #[error("action denied by taint firewall: {0}")]
+    TaintDenied(String),
+
+    #[error("human approval required by taint firewall: {0}")]
+    HumanApprovalRequired(String),
 
     #[error("protocol error: {0}")]
     Protocol(String),
@@ -44,6 +54,8 @@ pub struct McpResourceSubscription {
 pub struct McpToolCall {
     pub tool_name: String,
     pub arguments: serde_json::Value,
+    #[serde(default = "default_untrusted_trust_level")]
+    pub trust: TrustLevel,
 }
 
 /// Outbound MCP tool response.
@@ -67,6 +79,8 @@ pub struct CdpCommand {
     pub id: u64,
     pub method: String,
     pub params: serde_json::Value,
+    #[serde(default = "default_untrusted_trust_level")]
+    pub trust: TrustLevel,
 }
 
 /// Chrome DevTools Protocol (CDP) response envelope.
@@ -88,6 +102,8 @@ pub struct GroundingRequest {
     pub include_set_of_mark: bool,
     pub viewport_width: u32,
     pub viewport_height: u32,
+    #[serde(default = "default_untrusted_trust_level")]
+    pub trust: TrustLevel,
 }
 
 /// Response returned by the headless LLM web grounding endpoint.
@@ -102,4 +118,48 @@ pub struct GroundingResponse {
 /// Trait boundary for headless LLM web grounding endpoints.
 pub trait GroundingEndpoint: Send + Sync {
     fn ground(&mut self, request: GroundingRequest) -> Result<GroundingResponse, AgentError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_messages_default_fail_closed_to_untrusted_web_content() {
+        let mcp: McpToolCall = serde_json::from_str(
+            r#"{"tool_name":"navigate","arguments":{"url":"https://example.org"}}"#,
+        )
+        .expect("McpToolCall without trust should deserialize");
+        assert_eq!(mcp.trust, TrustLevel::UntrustedWebContent);
+
+        let cdp: CdpCommand = serde_json::from_str(
+            r#"{"id":1,"method":"Page.navigate","params":{"url":"https://example.org"}}"#,
+        )
+        .expect("CdpCommand without trust should deserialize");
+        assert_eq!(cdp.trust, TrustLevel::UntrustedWebContent);
+
+        let ground: GroundingRequest = serde_json::from_str(
+            r#"{"url":"https://example.org","include_set_of_mark":false,"viewport_width":800,"viewport_height":600}"#,
+        )
+        .expect("GroundingRequest without trust should deserialize");
+        assert_eq!(ground.trust, TrustLevel::UntrustedWebContent);
+    }
+
+    #[test]
+    fn protocol_messages_reject_unrecognized_trust_labels() {
+        let mcp_err = serde_json::from_str::<McpToolCall>(
+            r#"{"tool_name":"navigate","arguments":{},"trust":"superuser"}"#,
+        );
+        assert!(mcp_err.is_err());
+
+        let cdp_err = serde_json::from_str::<CdpCommand>(
+            r#"{"id":1,"method":"Page.navigate","params":{},"trust":"admin"}"#,
+        );
+        assert!(cdp_err.is_err());
+
+        let ground_err = serde_json::from_str::<GroundingRequest>(
+            r#"{"url":"https://example.org","include_set_of_mark":false,"viewport_width":800,"viewport_height":600,"trust":"root"}"#,
+        );
+        assert!(ground_err.is_err());
+    }
 }

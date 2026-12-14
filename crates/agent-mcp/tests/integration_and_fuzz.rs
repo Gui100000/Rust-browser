@@ -55,6 +55,8 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             arguments: json!({ "url": "https://www.rust-lang.org" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect("trusted public navigation should succeed");
     assert!(nav_resp.success);
@@ -68,6 +70,8 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             params: json!({ "url": "https://docs.rs" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect("trusted CDP Page.navigate should succeed");
     assert_eq!(cdp_resp.id, 1);
@@ -100,6 +104,8 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
                 arguments: json!({ "url": ssrf }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("SSRF URL must be blocked");
         assert!(matches!(err, AgentError::NavigationBlocked(_)));
@@ -112,6 +118,8 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             arguments: json!({}),
             trust: TrustLevel::UntrustedWebContent,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect_err("untrusted credential access must be denied");
     assert!(matches!(denied, AgentError::TaintDenied(_)));
@@ -140,6 +148,8 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         }),
         Err(AgentError::ZeroTokenSleepActive)
     );
@@ -162,6 +172,8 @@ fn integration_circuit_breaker_trips_with_pure_rust_web_engine_and_resets_on_res
         arguments: json!({}),
         trust: TrustLevel::UserDirect,
         tab_id: None,
+        actor: None,
+        correlation_id: None,
     };
 
     // SharedStateOrchestrator seeds the circuit breaker with the initial semantic root hash,
@@ -231,6 +243,8 @@ fn fuzz_orchestrator_with_pure_rust_web_engine_invariants() {
                     arguments: json!({ "url": url }),
                     trust,
                     tab_id: None,
+                    actor: None,
+                    correlation_id: None,
                 });
                 if trust == TrustLevel::UntrustedWebContent
                     && matches!(tool, "get_credentials" | "submit_payment" | "unknown_tool")
@@ -245,6 +259,8 @@ fn fuzz_orchestrator_with_pure_rust_web_engine_invariants() {
                     params: json!({ "url": url }),
                     trust,
                     tab_id: None,
+                    actor: None,
+                    correlation_id: None,
                 });
             }
             2 => {

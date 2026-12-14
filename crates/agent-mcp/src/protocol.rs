@@ -1,6 +1,6 @@
 //! Protocol error types, message envelopes, and trait boundaries for MCP, CDP, and grounding.
 
-use browser_core::{CoreError, HandoffReason, TabId, TrustLevel};
+use browser_core::{ActorIdentity, CoreError, HandoffReason, TabId, TrustLevel};
 use file_normalizer::NormalizedBundle;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -278,6 +278,21 @@ pub struct McpElicitationRequest {
     pub reason: HandoffReason,
     /// Human-readable prompt explaining what action is requested from the operator.
     pub prompt: String,
+    /// Optional [`ActorIdentity`] that triggered the handoff; defaults fail-closed to
+    /// [`ActorIdentity::AnonymousUntrusted`] when omitted.
+    #[serde(default)]
+    pub actor: Option<ActorIdentity>,
+    /// Optional correlation identifier linking this elicitation to the originating request.
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+}
+
+impl McpElicitationRequest {
+    /// Returns the explicit [`ActorIdentity`] or fails closed to [`ActorIdentity::AnonymousUntrusted`].
+    #[must_use]
+    pub fn effective_actor(&self) -> ActorIdentity {
+        self.actor.clone().unwrap_or_default()
+    }
 }
 
 /// MCP Resource Subscription descriptor for semantic diff updates.
@@ -304,6 +319,13 @@ pub struct McpToolCall {
     /// Optional target [`TabId`]; defaults to the orchestrator's active tab when `None`.
     #[serde(default)]
     pub tab_id: Option<TabId>,
+    /// Optional [`ActorIdentity`] initiating this tool call; defaults fail-closed to
+    /// [`ActorIdentity::AnonymousUntrusted`] when omitted.
+    #[serde(default)]
+    pub actor: Option<ActorIdentity>,
+    /// Optional correlation identifier for compliance audit tracing.
+    #[serde(default)]
+    pub correlation_id: Option<String>,
 }
 
 impl McpToolCall {
@@ -315,6 +337,8 @@ impl McpToolCall {
             arguments: serde_json::json!({ "url": url.into() }),
             trust,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         }
     }
 
@@ -326,6 +350,8 @@ impl McpToolCall {
             arguments: serde_json::json!({}),
             trust,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         }
     }
 
@@ -341,6 +367,8 @@ impl McpToolCall {
             arguments,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         }
     }
 
@@ -358,6 +386,8 @@ impl McpToolCall {
             }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         }
     }
 
@@ -366,6 +396,26 @@ impl McpToolCall {
     pub const fn with_tab_id(mut self, tab_id: TabId) -> Self {
         self.tab_id = Some(tab_id);
         self
+    }
+
+    /// Attaches an explicit [`ActorIdentity`] to this MCP tool call.
+    #[must_use]
+    pub fn with_actor(mut self, actor: ActorIdentity) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    /// Attaches an audit correlation identifier to this MCP tool call.
+    #[must_use]
+    pub fn with_correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
+        self.correlation_id = Some(correlation_id.into());
+        self
+    }
+
+    /// Returns the explicit [`ActorIdentity`] or fails closed to [`ActorIdentity::AnonymousUntrusted`].
+    #[must_use]
+    pub fn effective_actor(&self) -> ActorIdentity {
+        self.actor.clone().unwrap_or_default()
     }
 }
 
@@ -406,6 +456,13 @@ pub struct CdpCommand {
     /// Optional target [`TabId`]; defaults to the orchestrator's active tab when `None`.
     #[serde(default)]
     pub tab_id: Option<TabId>,
+    /// Optional [`ActorIdentity`] initiating this CDP command; defaults fail-closed to
+    /// [`ActorIdentity::AnonymousUntrusted`] when omitted.
+    #[serde(default)]
+    pub actor: Option<ActorIdentity>,
+    /// Optional correlation identifier for compliance audit tracing.
+    #[serde(default)]
+    pub correlation_id: Option<String>,
 }
 
 impl CdpCommand {
@@ -414,6 +471,26 @@ impl CdpCommand {
     pub const fn with_tab_id(mut self, tab_id: TabId) -> Self {
         self.tab_id = Some(tab_id);
         self
+    }
+
+    /// Attaches an explicit [`ActorIdentity`] to this CDP command.
+    #[must_use]
+    pub fn with_actor(mut self, actor: ActorIdentity) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    /// Attaches an audit correlation identifier to this CDP command.
+    #[must_use]
+    pub fn with_correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
+        self.correlation_id = Some(correlation_id.into());
+        self
+    }
+
+    /// Returns the explicit [`ActorIdentity`] or fails closed to [`ActorIdentity::AnonymousUntrusted`].
+    #[must_use]
+    pub fn effective_actor(&self) -> ActorIdentity {
+        self.actor.clone().unwrap_or_default()
     }
 }
 
@@ -457,6 +534,81 @@ impl GroundingRequest {
     pub const fn with_tab_id(mut self, tab_id: TabId) -> Self {
         self.tab_id = Some(tab_id);
         self
+    }
+
+    /// Wraps this grounding request with explicit audit attribution metadata.
+    #[must_use]
+    pub fn with_attribution(
+        self,
+        actor: Option<ActorIdentity>,
+        correlation_id: Option<String>,
+    ) -> AttributedGroundingRequest {
+        AttributedGroundingRequest {
+            request: self,
+            actor,
+            correlation_id,
+        }
+    }
+
+    /// Wraps this grounding request with an explicit [`ActorIdentity`].
+    #[must_use]
+    pub fn with_actor(self, actor: ActorIdentity) -> AttributedGroundingRequest {
+        AttributedGroundingRequest {
+            request: self,
+            actor: Some(actor),
+            correlation_id: None,
+        }
+    }
+
+    /// Wraps this grounding request with an audit correlation identifier.
+    #[must_use]
+    pub fn with_correlation_id(
+        self,
+        correlation_id: impl Into<String>,
+    ) -> AttributedGroundingRequest {
+        AttributedGroundingRequest {
+            request: self,
+            actor: None,
+            correlation_id: Some(correlation_id.into()),
+        }
+    }
+}
+
+/// [`GroundingRequest`] envelope carrying optional [`ActorIdentity`] and audit correlation ID
+/// while preserving backwards-compatible struct-literal construction on [`GroundingRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributedGroundingRequest {
+    /// Underlying headless grounding request parameters.
+    #[serde(flatten)]
+    pub request: GroundingRequest,
+    /// Optional [`ActorIdentity`] initiating this grounding request; defaults fail-closed to
+    /// [`ActorIdentity::AnonymousUntrusted`] when omitted.
+    #[serde(default)]
+    pub actor: Option<ActorIdentity>,
+    /// Optional correlation identifier for compliance audit tracing.
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+}
+
+impl AttributedGroundingRequest {
+    /// Attaches an explicit [`ActorIdentity`] to this attributed grounding request.
+    #[must_use]
+    pub fn with_actor(mut self, actor: ActorIdentity) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    /// Attaches an audit correlation identifier to this attributed grounding request.
+    #[must_use]
+    pub fn with_correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
+        self.correlation_id = Some(correlation_id.into());
+        self
+    }
+
+    /// Returns the explicit [`ActorIdentity`] or fails closed to [`ActorIdentity::AnonymousUntrusted`].
+    #[must_use]
+    pub fn effective_actor(&self) -> ActorIdentity {
+        self.actor.clone().unwrap_or_default()
     }
 }
 
@@ -514,6 +666,84 @@ mod tests {
         )
         .expect("GroundingRequest with tab_id should deserialize");
         assert_eq!(targeted.tab_id, Some(TabId(2)));
+
+        assert_eq!(mcp.actor, None);
+        assert_eq!(mcp.correlation_id, None);
+        assert_eq!(mcp.effective_actor(), ActorIdentity::AnonymousUntrusted);
+
+        assert_eq!(cdp.actor, None);
+        assert_eq!(cdp.correlation_id, None);
+        assert_eq!(cdp.effective_actor(), ActorIdentity::AnonymousUntrusted);
+
+        let attributed_ground: AttributedGroundingRequest = serde_json::from_str(
+            r#"{"url":"https://example.org","include_set_of_mark":false,"viewport_width":800,"viewport_height":600}"#,
+        )
+        .expect("AttributedGroundingRequest without actor/correlation_id should deserialize");
+        assert_eq!(attributed_ground.request.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(attributed_ground.actor, None);
+        assert_eq!(attributed_ground.correlation_id, None);
+        assert_eq!(
+            attributed_ground.effective_actor(),
+            ActorIdentity::AnonymousUntrusted
+        );
+
+        let elicitation: McpElicitationRequest = serde_json::from_str(
+            r#"{"tab_id":1,"reason":"captcha_detected","prompt":"Solve CAPTCHA"}"#,
+        )
+        .expect("McpElicitationRequest without actor/correlation_id should deserialize");
+        assert_eq!(elicitation.actor, None);
+        assert_eq!(elicitation.correlation_id, None);
+        assert_eq!(
+            elicitation.effective_actor(),
+            ActorIdentity::AnonymousUntrusted
+        );
+    }
+
+    #[test]
+    fn protocol_messages_preserve_explicit_actor_and_correlation_id_in_json() {
+        let mcp: McpToolCall = serde_json::from_str(
+            r#"{"tool_name":"navigate","arguments":{"url":"https://example.org"},"trust":"user_direct","actor":{"kind":"autonomous_agent","agent_id":"planner-1"},"correlation_id":"corr-mcp-1"}"#,
+        )
+        .expect("McpToolCall with actor and correlation_id should deserialize");
+        assert_eq!(
+            mcp.effective_actor(),
+            ActorIdentity::AutonomousAgent {
+                agent_id: "planner-1".to_owned(),
+            }
+        );
+        assert_eq!(mcp.correlation_id.as_deref(), Some("corr-mcp-1"));
+
+        let cdp: CdpCommand = serde_json::from_str(
+            r#"{"id":7,"method":"Page.navigate","params":{"url":"https://example.org"},"actor":{"kind":"autonomous_agent","agent_id":"cdp-agent"},"correlation_id":"corr-cdp-7"}"#,
+        )
+        .expect("CdpCommand with actor and correlation_id should deserialize");
+        assert_eq!(
+            cdp.effective_actor(),
+            ActorIdentity::AutonomousAgent {
+                agent_id: "cdp-agent".to_owned(),
+            }
+        );
+        assert_eq!(cdp.correlation_id.as_deref(), Some("corr-cdp-7"));
+
+        let ground: AttributedGroundingRequest = serde_json::from_str(
+            r#"{"url":"https://example.org","include_set_of_mark":true,"viewport_width":1024,"viewport_height":768,"actor":{"kind":"headless_grounding","client_id":"llm-1"},"correlation_id":"corr-g-1"}"#,
+        )
+        .expect("AttributedGroundingRequest with actor and correlation_id should deserialize");
+        assert_eq!(
+            ground.effective_actor(),
+            ActorIdentity::HeadlessGrounding {
+                client_id: "llm-1".to_owned(),
+            }
+        );
+        assert_eq!(ground.correlation_id.as_deref(), Some("corr-g-1"));
+
+        let bad_actor = serde_json::from_str::<McpToolCall>(
+            r#"{"tool_name":"navigate","arguments":{},"actor":{"kind":"superuser"}}"#,
+        );
+        assert!(
+            bad_actor.is_err(),
+            "unrecognized actor kind must be rejected fail-closed"
+        );
     }
 
     #[test]

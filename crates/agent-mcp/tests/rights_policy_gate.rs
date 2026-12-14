@@ -102,6 +102,8 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             params: json!({ "url": "https://news.example/subscriber-only/report" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect_err("robots.txt disallow must block CDP Page.navigate");
     assert!(matches!(cdp_err, AgentError::RightsOptOutBlocked { .. }));
@@ -134,6 +136,8 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             params: json!({ "url": "https://news.example/archive/2026-issue" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect_err("tdmrep.json reservation must block CDP Page.navigate");
     assert!(matches!(cdp_tdm, AgentError::RightsOptOutBlocked { .. }));
@@ -198,6 +202,8 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             params: json!({ "url": "https://news.example/open/allowed-story" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect("permitted URL should succeed via CDP");
     assert_eq!(cdp_ok.result["url"], "https://news.example/open/allowed-story");

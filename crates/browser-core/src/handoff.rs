@@ -1,3 +1,9 @@
+//! Triple-mode Human <-> AI handoff state machine and Zero-Token Sleep coordination.
+//!
+//! Coordinates transitions between [`ControlMode::HumanGui`], [`ControlMode::AutonomousAgent`],
+//! [`ControlMode::HeadlessGrounding`], and [`ControlMode::Collaborative`], ensuring agent
+//! emissions are unconditionally halted while in [`HandoffState::WaitingForHuman`].
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -20,11 +26,17 @@ pub enum ControlMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoffReason {
+    /// Page presented a CAPTCHA challenge requiring human completion.
     CaptchaDetected,
+    /// Site requested two-factor or multi-factor authentication.
     TwoFactorAuth,
+    /// Action involves a financial payment or checkout confirmation.
     PaymentConfirmation,
+    /// Anti-loop circuit breaker tripped after repeated non-mutating agent actions.
     CircuitBreakerTripped,
+    /// Human operator triggered the manual emergency stop ("Stop Agent / Take Control").
     ManualEmergencyStop,
+    /// Human operator explicitly requested control of the session.
     UserRequested,
 }
 
@@ -33,16 +45,45 @@ pub enum HandoffReason {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum HandoffState {
     /// Session is actively running in the specified [`ControlMode`].
-    Active { mode: ControlMode },
+    Active {
+        /// Currently active control mode.
+        mode: ControlMode,
+    },
     /// Session is paused awaiting human intervention under Zero-Token Sleep.
     WaitingForHuman {
+        /// Reason why human intervention was requested.
         reason: HandoffReason,
+        /// Active control mode before entering human intervention.
         previous_mode: ControlMode,
+        /// Whether token-consuming agent emissions are suspended while waiting.
         token_emissions_suspended: bool,
     },
 }
 
 /// State machine coordinating Human GUI, Autonomous Agent, and Headless Grounding handoffs.
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::{ControlMode, HandoffController, HandoffReason, HandoffState};
+///
+/// let mut controller = HandoffController::new(ControlMode::AutonomousAgent, true);
+/// assert!(controller.can_emit_agent_updates());
+///
+/// controller.request_human_intervention(HandoffReason::CaptchaDetected);
+/// assert!(!controller.can_emit_agent_updates());
+/// assert!(controller.switch_mode(ControlMode::AutonomousAgent).is_err());
+///
+/// let resumed = controller
+///     .resume_from_human(None)
+///     .expect("resuming from WaitingForHuman succeeds");
+/// assert_eq!(resumed, ControlMode::AutonomousAgent);
+/// assert_eq!(
+///     controller.state(),
+///     HandoffState::Active { mode: ControlMode::AutonomousAgent }
+/// );
+/// assert!(controller.can_emit_agent_updates());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffController {
     state: HandoffState,

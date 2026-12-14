@@ -1,3 +1,8 @@
+//! Platform-agnostic tab, session, and per-tab storage partition management.
+//!
+//! Provides the [`TabManager`] trait and pure in-memory [`InMemoryTabManager`] implementation
+//! enforcing [`NavigationPolicy`] validation on every tab creation and URL update.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -25,10 +30,15 @@ fn default_storage_partition() -> StoragePartitionId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TabState {
+    /// Tab is currently navigating or fetching resources.
     Loading,
+    /// Tab has finished loading and is ready for interaction.
     Ready,
+    /// Tab has been suspended to conserve memory or CPU resources.
     Suspended,
+    /// Tab is paused awaiting human intervention (e.g., CAPTCHA or payment approval).
     WaitingForHuman,
+    /// Tab encountered a navigation or rendering error with a diagnostic message.
     Error(String),
 }
 
@@ -39,23 +49,36 @@ const fn default_expanded() -> bool {
 /// Lightweight tab metadata shared between Human GUI, Autonomous Agent, and Headless Grounding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabSummary {
+    /// Unique identifier of the tab within its session.
     pub id: TabId,
+    /// Current validated URL loaded in the tab.
     pub url: String,
+    /// Display title of the tab (defaults to the URL until updated).
     pub title: String,
+    /// Current lifecycle state of the tab.
     pub state: TabState,
+    /// Whether this tab is the currently active tab in the session.
     pub active: bool,
+    /// Optional parent tab identifier when organized in a hierarchical tab tree.
     #[serde(default)]
     pub parent_id: Option<TabId>,
+    /// Whether child tabs under this tab are expanded in tree views.
     #[serde(default = "default_expanded")]
     pub expanded: bool,
+    /// Isolated storage and cookie-jar partition identifier assigned to this tab.
     #[serde(default = "default_storage_partition")]
     pub storage_partition: StoragePartitionId,
 }
 
 /// Platform-agnostic tab and session manager abstraction.
 pub trait TabManager: Send + Sync {
+    /// Returns the identifier of the shared session managed by this instance.
     fn session_id(&self) -> &SessionId;
+
+    /// Creates a new top-level tab at `initial_url`, activates it, and returns its [`TabId`].
     fn create_tab(&mut self, initial_url: impl Into<String>) -> Result<TabId, CoreError>;
+
+    /// Creates a child tab parented under `parent_id` at `url` and returns its [`TabId`].
     fn create_child_tab(
         &mut self,
         parent_id: TabId,
@@ -66,18 +89,34 @@ pub trait TabManager: Send + Sync {
         }
         self.create_tab(url)
     }
+
+    /// Sets whether child tabs under `tab_id` are expanded in hierarchical tab views.
     fn set_tab_expanded(&mut self, tab_id: TabId, _expanded: bool) -> Result<(), CoreError> {
         if self.get_tab(tab_id).is_none() {
             return Err(CoreError::TabNotFound(tab_id));
         }
         Ok(())
     }
+
+    /// Closes the tab identified by `id`, reparenting any direct child tabs.
     fn close_tab(&mut self, id: TabId) -> Result<(), CoreError>;
+
+    /// Marks the tab identified by `id` as the active tab in the session.
     fn activate_tab(&mut self, id: TabId) -> Result<(), CoreError>;
+
+    /// Validates and updates the URL of the tab identified by `id`.
     fn update_tab_url(&mut self, id: TabId, url: impl Into<String>) -> Result<(), CoreError>;
+
+    /// Updates the [`TabState`] of the tab identified by `id`.
     fn set_tab_state(&mut self, id: TabId, state: TabState) -> Result<(), CoreError>;
+
+    /// Returns metadata for the tab identified by `id`, if it exists.
     fn get_tab(&self, id: TabId) -> Option<&TabSummary>;
+
+    /// Returns metadata for the currently active tab, if any.
     fn active_tab(&self) -> Option<&TabSummary>;
+
+    /// Returns a snapshot list of all open tabs in deterministic order.
     fn list_tabs(&self) -> Vec<TabSummary>;
 }
 

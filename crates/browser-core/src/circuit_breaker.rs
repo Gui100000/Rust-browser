@@ -1,3 +1,8 @@
+//! Anti-loop circuit breaker abstractions for halting unproductive AI agent cycles.
+//!
+//! Tracks consecutive identical DOM/Semantic Graph Merkle root hashes as well as repeating
+//! 2-state oscillations (`A -> B -> A -> B`) via [`MerkleCircuitBreaker`].
+
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
@@ -7,9 +12,15 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum CircuitBreakerStatus {
     /// Normal operation; state mutated or repeat count is below the threshold.
-    Closed { consecutive_no_op_actions: u32 },
+    Closed {
+        /// Number of consecutive actions that did not mutate the observed state hash.
+        consecutive_no_op_actions: u32,
+    },
     /// Circuit breaker tripped after reaching the consecutive non-mutating action threshold.
-    Tripped { consecutive_no_op_actions: u32 },
+    Tripped {
+        /// Number of consecutive non-mutating actions recorded when the breaker tripped.
+        consecutive_no_op_actions: u32,
+    },
 }
 
 /// Interface for detecting and halting unproductive AI agent loops.
@@ -26,6 +37,34 @@ pub trait AntiLoopCircuitBreaker: Send + Sync {
 
 /// Default 3-action anti-loop circuit breaker tracking consecutive identical Merkle hashes
 /// and repeating 2-state oscillations (`A -> B -> A -> B`) via a bounded history window.
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::{AntiLoopCircuitBreaker, CircuitBreakerStatus, MerkleCircuitBreaker};
+///
+/// let mut breaker = MerkleCircuitBreaker::default();
+/// assert_eq!(
+///     breaker.record_action_hash(0xAA),
+///     CircuitBreakerStatus::Closed { consecutive_no_op_actions: 0 }
+/// );
+/// assert_eq!(
+///     breaker.record_action_hash(0xAA),
+///     CircuitBreakerStatus::Closed { consecutive_no_op_actions: 1 }
+/// );
+/// assert_eq!(
+///     breaker.record_action_hash(0xAA),
+///     CircuitBreakerStatus::Closed { consecutive_no_op_actions: 2 }
+/// );
+/// assert_eq!(
+///     breaker.record_action_hash(0xAA),
+///     CircuitBreakerStatus::Tripped { consecutive_no_op_actions: 3 }
+/// );
+/// assert!(breaker.is_tripped());
+///
+/// breaker.reset();
+/// assert!(!breaker.is_tripped());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleCircuitBreaker {
     max_consecutive_repeats: u32,

@@ -17,47 +17,71 @@ use crate::taint::{ActionSensitivity, TrustLevel};
 pub enum LifecycleEvent {
     /// Fired before navigating a tab or engine to a validated URL.
     OnNavigate {
+        /// Identifier of the tab being navigated.
         tab_id: TabId,
+        /// Target URL for the navigation request.
         url: String,
+        /// Provenance trust tier of the caller or data initiating navigation.
         trust: TrustLevel,
     },
     /// Fired after navigation completes and the semantic DOM graph is ready.
     OnDomReady {
+        /// Identifier of the tab whose DOM is ready.
         tab_id: TabId,
+        /// Final URL loaded in the tab.
         url: String,
+        /// Merkle root hash of the extracted semantic DOM graph.
         root_hash: u64,
     },
     /// Fired when a download action is requested.
     OnDownload {
+        /// Identifier of the tab initiating the download.
         tab_id: TabId,
+        /// Source URL of the download.
         url: String,
+        /// Optional suggested filename for the downloaded resource.
         filename: Option<String>,
+        /// Provenance trust tier of the download trigger.
         trust: TrustLevel,
     },
     /// Fired after a document has been normalized into a 4-channel bundle.
     On4ChannelNormalized {
+        /// Original source URI of the normalized document.
         source_uri: String,
+        /// Detected MIME type of the document.
         mime_type: String,
+        /// Byte length of the extracted Markdown channel.
         markdown_len: usize,
+        /// Number of extracted code blocks with preserved indentation.
         code_block_count: usize,
     },
     /// Fired once when the browser transitions into `WaitingForHuman` handoff state.
     OnHandoff {
+        /// Identifier of the tab requesting human intervention.
         tab_id: TabId,
+        /// Structured reason why control was handed off to the human operator.
         reason: HandoffReason,
+        /// Human-readable prompt explaining what action is needed.
         prompt: String,
     },
     /// Fired when the anti-loop circuit breaker trips after repeated non-mutating actions.
     OnCircuitBreakerTrip {
+        /// Identifier of the tab where the loop was detected.
         tab_id: TabId,
+        /// Repeated semantic DOM Merkle root hash observed at trip time.
         root_hash: u64,
+        /// Number of consecutive non-mutating actions recorded before tripping.
         consecutive_repeats: u32,
     },
     /// Fired when evaluating a sensitive action alongside the taint firewall.
     OnSensitiveAction {
+        /// Name or description of the sensitive action being evaluated.
         action: String,
+        /// Sensitivity tier of the action.
         sensitivity: ActionSensitivity,
+        /// Provenance trust tier of the data driving the action.
         trust: TrustLevel,
+        /// Human-readable provenance label describing where the input originated.
         provenance: String,
     },
 }
@@ -85,9 +109,15 @@ pub enum HookDecision {
     /// Permit execution to proceed to the next registered hook or operation.
     Continue,
     /// Immediately halt execution and reject the action with `reason`.
-    Block { reason: String },
+    Block {
+        /// Explanation for why the hook blocked the operation.
+        reason: String,
+    },
     /// Pause agent execution and escalate to human-in-the-loop approval with `reason`.
-    RequireHumanApproval { reason: String },
+    RequireHumanApproval {
+        /// Explanation for why human confirmation is required.
+        reason: String,
+    },
 }
 
 impl HookDecision {
@@ -118,6 +148,47 @@ pub trait LifecycleHook: Send + Sync {
 /// Short-circuits immediately on the first [`HookDecision::Block`] or
 /// [`HookDecision::RequireHumanApproval`]. Suppresses all dispatches when disabled
 /// or paused (e.g., under Zero-Token Sleep while waiting for human intervention).
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::{
+///     HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook, TabId, TrustLevel,
+/// };
+///
+/// struct BlockUntrustedNav;
+///
+/// impl LifecycleHook for BlockUntrustedNav {
+///     fn name(&self) -> &str {
+///         "block_untrusted_nav"
+///     }
+///
+///     fn on_event(&self, event: &LifecycleEvent) -> HookDecision {
+///         match event {
+///             LifecycleEvent::OnNavigate {
+///                 trust: TrustLevel::UntrustedWebContent,
+///                 ..
+///             } => HookDecision::Block {
+///                 reason: "untrusted navigation blocked".to_owned(),
+///             },
+///             _ => HookDecision::Continue,
+///         }
+///     }
+/// }
+///
+/// let mut bus = InMemoryHookBus::new();
+/// bus.register(BlockUntrustedNav);
+///
+/// let event = LifecycleEvent::OnNavigate {
+///     tab_id: TabId(1),
+///     url: "https://example.org".to_owned(),
+///     trust: TrustLevel::UntrustedWebContent,
+/// };
+/// assert!(bus.dispatch(&event).is_blocking());
+///
+/// bus.set_paused(true);
+/// assert_eq!(bus.dispatch(&event), HookDecision::Continue);
+/// ```
 pub struct InMemoryHookBus {
     hooks: Vec<Box<dyn LifecycleHook>>,
     enabled: bool,

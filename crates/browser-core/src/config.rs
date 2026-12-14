@@ -1,3 +1,9 @@
+//! TOML-serializable browser, privacy, accessibility, navigation, and agent configuration.
+//!
+//! Configuration validation enforces fail-closed security invariants such as safe homepage
+//! URLs, bounded circuit-breaker repeat thresholds, strict taint firewall enforcement, and
+//! Zero-Token Sleep.
+
 use serde::{Deserialize, Serialize};
 
 use crate::device::DeviceFormFactor;
@@ -38,8 +44,11 @@ pub enum ExecutionMode {
 /// Privacy and content-blocking configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivacyConfig {
+    /// Enables built-in tracker and advertisement blocking when supported by the web engine.
     pub adblock_enabled: bool,
+    /// Keeps the taint firewall in strict mode; cannot be disabled via configuration.
     pub strict_taint_firewall: bool,
+    /// Sends the `DNT: 1` (Do Not Track) preference header on outbound requests.
     pub send_do_not_track: bool,
 }
 
@@ -140,15 +149,39 @@ impl Default for AgentConfig {
 }
 
 /// Root TOML-serializable browser configuration.
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::{BrowserConfig, ExecutionMode};
+///
+/// let cfg = BrowserConfig {
+///     execution_mode: ExecutionMode::Headless,
+///     default_homepage: "https://example.org".to_owned(),
+///     ..BrowserConfig::default()
+/// };
+/// cfg.validate().expect("default public homepage is valid");
+///
+/// let serialized = cfg.to_toml().expect("config serializes to TOML");
+/// let parsed = BrowserConfig::from_toml(&serialized).expect("TOML parses and validates");
+/// assert_eq!(parsed, cfg);
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserConfig {
+    /// Runtime execution mode (`gui` or `headless`).
     pub execution_mode: ExecutionMode,
+    /// Default homepage URL opened for new sessions; must pass [`validate_safe_url`].
     pub default_homepage: String,
+    /// Optional explicit device form-factor override instead of inferring from viewport width.
     pub form_factor_override: Option<DeviceFormFactor>,
+    /// Privacy and taint-firewall policy settings.
     pub privacy: PrivacyConfig,
+    /// AI agent safety limits, autonomy tier, skills, and lifecycle hooks configuration.
     pub agent: AgentConfig,
+    /// WCAG 2.2 accessibility preferences such as high-contrast mode and text scaling.
     #[serde(default)]
     pub accessibility: AccessibilityConfig,
+    /// URL and SSRF navigation security policy applied to tabs and fetchers.
     #[serde(default)]
     pub navigation: NavigationPolicy,
 }

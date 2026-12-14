@@ -1,10 +1,16 @@
-//! Pure-Rust 4-channel document normalization bundle types, HTML/CSS code-indentation-preserving
-//! normalizer, Pure-Rust document/PDF/OCR converters (`yolowdoc`, `yolowpdf`, `ocrs`), and local
+//! Pure-Rust 4-channel document normalization (`raw`, `markdown`, `semantic_graph`, `code_blocks`),
+//! optional Pure-Rust document/PDF/OCR converters (`yolowdoc`, `yolowpdf`, `ocrs`), and local
 //! BM25 chunk indexing (`tantivy`).
 //!
-//! Ensures 100% code indentation preservation across `<pre>`, `<code>`, CSS
-//! `white-space: pre`/`pre-wrap`/`break-spaces`, and monospace web editors
-//! (GitHub, Monaco, CodeMirror, Google Colab).
+//! - [`PlainTextNormalizer`] handles `text/plain` and `text/markdown`, extracting fenced
+//!   Markdown code blocks ([`CodeSourceStyle::FencedMarkdown`]) with 100% indentation preservation.
+//! - [`HtmlNormalizer`] handles `text/html` and `application/xhtml+xml`, preserving 100% code
+//!   indentation across `<pre>` ([`CodeSourceStyle::PreTag`]), `<code>` ([`CodeSourceStyle::CodeTag`]),
+//!   CSS `white-space: pre`/`pre-wrap`/`break-spaces` ([`CodeSourceStyle::CssWhiteSpacePre`]), and
+//!   monospace web editors such as GitHub, Monaco, CodeMirror, and Google Colab
+//!   ([`CodeSourceStyle::MonospaceEditor`]).
+//! - Optional Cargo features (`documents`, `pdf`, `ocr`, `search`) enable Pure-Rust converters
+//!   and local [`Bm25ChunkIndex`] search.
 
 pub mod bundle;
 pub mod converters;

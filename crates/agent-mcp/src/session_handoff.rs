@@ -173,6 +173,26 @@ pub enum SessionHandoffError {
         requested: TrustLevel,
     },
 
+    /// Attempted to overwrite a higher-trust packet from a lower [`TrustLevel`].
+    #[error(
+        "trust boundary denied: cannot overwrite {existing:?} packet from lower-trust {requested:?}"
+    )]
+    TrustDowngradeOverwriteDenied {
+        /// Trust watermark of the existing stored packet.
+        existing: TrustLevel,
+        /// Lower trust watermark requested by the caller.
+        requested: TrustLevel,
+    },
+
+    /// Workspace is at capacity and all retained packets have a higher [`TrustLevel`] than the caller.
+    #[error(
+        "trust boundary denied: workspace full of packets more trusted than {requested:?}; refusing eviction"
+    )]
+    EvictionTrustBoundaryDenied {
+        /// Trust watermark of the packet that could not evict a higher-trust entry.
+        requested: TrustLevel,
+    },
+
     /// Requested [`SessionHandoffId`] was not found in the workspace.
     #[error("session handoff packet `{0}` not found")]
     PacketNotFound(SessionHandoffId),
@@ -755,9 +775,13 @@ impl SessionHandoffWorkspace {
     /// - Auto-assigns a monotonic [`SessionHandoffId`] (`handoff-{n}`) if `packet.handoff_id` is
     ///   empty.
     /// - Auto-stamps `created_at_ms` if `0`.
-    /// - Enforces strict taint monotonicity: overwriting an existing `handoff_id` with a higher
-    ///   `taint_watermark` fails closed with [`SessionHandoffError::TaintEscalationDenied`].
-    /// - Evicts the oldest packet when the workspace is at capacity.
+    /// - Enforces strict trust-tier integrity on overwrite: elevating `taint_watermark` fails closed
+    ///   with [`SessionHandoffError::TaintEscalationDenied`], and overwriting a higher-trust packet
+    ///   from a lower trust tier fails closed with
+    ///   [`SessionHandoffError::TrustDowngradeOverwriteDenied`].
+    /// - Evicts the oldest packet with `taint_watermark <= packet.taint_watermark` when at capacity,
+    ///   failing closed with [`SessionHandoffError::EvictionTrustBoundaryDenied`] if all stored
+    ///   packets have higher trust.
     pub fn save_packet(
         &self,
         mut packet: HandoffPacket,
@@ -826,8 +850,8 @@ impl SessionHandoffWorkspace {
             packet.created_at_ms = current_utc_timestamp_ms();
         }
 
-        // Strict taint monotonicity on overwrite: an existing packet ID can never have its
-        // taint watermark elevated to a higher trust tier.
+        // Strict trust-tier integrity on overwrite: an existing packet ID can neither have its
+        // taint watermark elevated nor be overwritten by a lower-trust caller.
         if let Some(existing_pos) = guard
             .packets
             .iter()
@@ -840,12 +864,25 @@ impl SessionHandoffWorkspace {
                     requested: packet.taint_watermark,
                 });
             }
+            if packet.taint_watermark < existing_watermark {
+                return Err(SessionHandoffError::TrustDowngradeOverwriteDenied {
+                    existing: existing_watermark,
+                    requested: packet.taint_watermark,
+                });
+            }
             guard.packets.remove(existing_pos);
         }
 
         let safe = packet.redacted();
         if guard.packets.len() >= guard.max_packets {
-            guard.packets.pop_front();
+            let evict_pos = guard
+                .packets
+                .iter()
+                .position(|existing| existing.taint_watermark <= safe.taint_watermark)
+                .ok_or(SessionHandoffError::EvictionTrustBoundaryDenied {
+                    requested: safe.taint_watermark,
+                })?;
+            guard.packets.remove(evict_pos);
         }
         guard.packets.push_back(safe.clone());
         Ok(safe)

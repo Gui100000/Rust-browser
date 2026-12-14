@@ -14,6 +14,7 @@ use web_engine::{WebEngineBackend, WebEngineFactory};
 use crate::async_orchestrator::AsyncSharedStateOrchestrator;
 use crate::handoff_gate::BoxFuture;
 use crate::orchestrator::SharedStateOrchestrator;
+use crate::session_handoff::SessionHandoffError;
 
 use super::{
     AgentError, AsyncMcpServerInterface, ClientCapabilities, McpServerInterface, McpToolCall,
@@ -194,6 +195,15 @@ impl JsonRpcError {
             AgentError::TaintDenied(reason) => Self::new(
                 MCP_ERR_TAINT_DENIED,
                 format!("Action denied by taint firewall: {reason}"),
+                Some(json!({ "kind": "taint_denied" })),
+            ),
+            AgentError::SessionHandoff(
+                err @ (SessionHandoffError::TaintEscalationDenied { .. }
+                | SessionHandoffError::TrustDowngradeOverwriteDenied { .. }
+                | SessionHandoffError::EvictionTrustBoundaryDenied { .. }),
+            ) => Self::new(
+                MCP_ERR_TAINT_DENIED,
+                err.to_string(),
                 Some(json!({ "kind": "taint_denied" })),
             ),
             AgentError::HumanApprovalRequired(reason) => Self::new(

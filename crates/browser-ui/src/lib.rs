@@ -83,6 +83,9 @@ pub mod settings;
 pub mod shell;
 /// Per-tab Dual/Secondary Browser Context controls, selective copy UI, and sandbox invariant badges.
 pub mod tab_context_ui;
+/// Human-facing AI agent translation override controls (`DefaultEnglish`, `OriginalLanguage`,
+/// and validated BCP-47 `UserRequestedLanguage`).
+pub mod translation_ui;
 /// Main-thread `wgpu 30` + `egui 0.38` + `winit 0.30` + `AccessKit 0.25` desktop [`UiHost`].
 #[cfg(feature = "gui-wgpu")]
 pub mod wgpu_host;
@@ -98,7 +101,10 @@ pub use accessibility::{
 pub use action_log_ui::{ActionLogCommand, ActionLogViewerModel};
 pub use ai_inspector::{
     AgentActivityEntry, AgentActivityKind, AgentCheckpointSummary, AiInspectorCommand,
-    AiInspectorModel,
+    AiInspectorModel, BannedParticipantRecord, ChatModerationAction, ChatModerationCommand,
+    MAX_CHAT_PARTICIPANT_ID_LEN, MULTI_AGENT_CHAT_MAX_MESSAGE_CHARS,
+    MULTI_AGENT_CHAT_MIN_INTERVAL_MS, MULTI_AGENT_CHAT_POLICY_SUMMARY,
+    MultiAgentChatAccessibilitySummary, MultiAgentChatPolicySummary,
 };
 pub use browsing::{
     BookmarkEntry, BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadItem,
@@ -130,6 +136,12 @@ pub use tab_context_ui::{
     SANDBOX_AND_HITL_INVARIANT_BADGE, TERMINAL_SANDBOX_INVARIANT_LABEL,
     TabContextAccessibilitySummary, TabContextCommand, TabContextPanelLayout, TabContextPanelModel,
     UNIFIED_SHARED_BADGE_LABEL,
+};
+pub use translation_ui::{
+    AgentTranslationOverrideMode, DEFAULT_ENGLISH_BADGE_LABEL, MAX_BCP47_TAG_LEN,
+    ORIGINAL_LANGUAGE_BADGE_LABEL, TranslationOverrideAccessibilitySummary,
+    TranslationOverrideCommand, TranslationOverrideLayout, TranslationOverrideModel,
+    validate_and_canonicalize_bcp47_tag,
 };
 #[cfg(feature = "gui-wgpu")]
 pub use wgpu_host::{

@@ -5,6 +5,10 @@ use browser_core::{ActionActorSegment, ActionLogFileFormat, AgentAutonomyLevel, 
 
 use crate::browsing::{BrowserDrawerKind, DownloadStatus};
 use crate::shell::{HeadlessUiShell, UiShell};
+use crate::translation_ui::AgentTranslationOverrideMode;
+
+/// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
+const MIN_DRAWER_TARGET_PX: f32 = 24.0;
 
 /// Persistent transient UI state for interactive inputs inside chrome drawers (e.g. rollback
 /// rationale and step count) that is not stored inside [`HeadlessUiShell`].
@@ -138,6 +142,74 @@ pub(crate) fn render_settings_drawer(
 
     if changed {
         shell.update_settings(settings);
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    render_translation_override_section(ui, shell);
+}
+
+/// Renders the Agent Translation Override controls (`DefaultEnglish`, `OriginalLanguage`, or
+/// validated BCP-47 `UserRequestedLanguage`) with >=24px WCAG 2.2 touch targets.
+pub(crate) fn render_translation_override_section(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
+    ui.strong("Agent Translation Override");
+    let active_mode = shell.translation_override().active_mode.clone();
+    ui.weak(format!(
+        "Active: {}",
+        shell.translation_override().active_mode_badge()
+    ));
+
+    ui.horizontal_wrapped(|ui| {
+        let is_default = matches!(active_mode, AgentTranslationOverrideMode::DefaultEnglish);
+        if ui
+            .add(
+                egui::Button::new("Default English (en)")
+                    .selected(is_default)
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .clicked()
+        {
+            let _ = shell.set_agent_translation_override_default_english();
+        }
+
+        let is_original = matches!(active_mode, AgentTranslationOverrideMode::OriginalLanguage);
+        if ui
+            .add(
+                egui::Button::new("Original Language")
+                    .selected(is_original)
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .clicked()
+        {
+            let _ = shell.set_agent_translation_override_original_language();
+        }
+    });
+
+    ui.horizontal(|ui| {
+        let mut draft = shell.translation_override().custom_language_draft.clone();
+        let edit_resp = ui.add_sized(
+            [
+                (ui.available_width() - 72.0).max(96.0),
+                MIN_DRAWER_TARGET_PX,
+            ],
+            egui::TextEdit::singleline(&mut draft).hint_text("BCP-47 (e.g. fr, pt-BR, zh-Hans)"),
+        );
+        if edit_resp.changed() {
+            shell
+                .translation_override_mut()
+                .set_custom_language_draft(draft);
+        }
+        if ui
+            .add(egui::Button::new("Apply").min_size(egui::vec2(60.0, MIN_DRAWER_TARGET_PX)))
+            .clicked()
+        {
+            let tag = shell.translation_override().custom_language_draft.clone();
+            let _ = shell.set_agent_translation_override_language(&tag);
+        }
+    });
+
+    if let Some(err) = shell.translation_override().last_error.clone() {
+        ui.colored_label(egui::Color32::from_rgb(0xb4, 0x23, 0x18), err);
     }
 }
 
@@ -438,6 +510,14 @@ fn render_ai_inspector_drawer(
 
     ui.add_space(8.0);
     ui.separator();
+    render_translation_override_section(ui, shell);
+
+    ui.add_space(8.0);
+    ui.separator();
+    render_multi_agent_chat_controls_section(ui, shell);
+
+    ui.add_space(8.0);
+    ui.separator();
     ui.label("Live Activity Stream");
     let stream = shell.ai_inspector().activity_stream.clone();
     let mut redact_id: Option<u64> = None;
@@ -460,6 +540,130 @@ fn render_ai_inspector_drawer(
         && let Some(cmd) = shell.ai_inspector_mut().redact_entry(entry_id)
     {
         shell.push_ai_inspector_command(cmd);
+    }
+}
+
+fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
+    ui.strong("Multi-Agent Text Chat Controls");
+    ui.weak(shell.ai_inspector().chat_policy_summary_label());
+
+    let banned = shell.ai_inspector().banned_participants.clone();
+    ui.add_space(4.0);
+    if banned.is_empty() {
+        ui.weak("Permanently banned participants: None");
+    } else {
+        ui.label(format!(
+            "Permanently banned participants ({}):",
+            banned.len()
+        ));
+        let mut unban_id: Option<String> = None;
+        for record in &banned {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&record.participant_id);
+                ui.weak(format!("— {}", record.reason));
+                if ui
+                    .add(
+                        egui::Button::new("Unban")
+                            .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                    )
+                    .clicked()
+                {
+                    unban_id = Some(record.participant_id.clone());
+                }
+            });
+        }
+        if let Some(id) = unban_id
+            && let Ok(cmd) = shell
+                .ai_inspector_mut()
+                .unban_chat_participant(&id, "Unbanned from desktop AI Inspector")
+        {
+            shell.push_chat_moderation_command(cmd);
+        }
+    }
+
+    let silenced = shell.ai_inspector().silenced_participants.clone();
+    if !silenced.is_empty() {
+        ui.weak(format!("Silenced participants: {}", silenced.join(", ")));
+    }
+
+    ui.add_space(4.0);
+    let mut participant_draft = shell.ai_inspector().moderation_participant_draft.clone();
+    if ui
+        .add_sized(
+            [ui.available_width(), MIN_DRAWER_TARGET_PX],
+            egui::TextEdit::singleline(&mut participant_draft)
+                .hint_text("Participant ID to moderate..."),
+        )
+        .changed()
+    {
+        shell.ai_inspector_mut().moderation_participant_draft = participant_draft;
+    }
+
+    let mut reason_draft = shell.ai_inspector().moderation_reason_draft.clone();
+    if ui
+        .add_sized(
+            [ui.available_width(), MIN_DRAWER_TARGET_PX],
+            egui::TextEdit::singleline(&mut reason_draft)
+                .hint_text("Optional moderation rationale..."),
+        )
+        .changed()
+    {
+        shell.ai_inspector_mut().moderation_reason_draft = reason_draft;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        let target = shell.ai_inspector().moderation_participant_draft.clone();
+        let reason = shell.ai_inspector().moderation_reason_draft.clone();
+        if ui
+            .add(
+                egui::Button::new("Inspect")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .clicked()
+            && let Ok(cmd) = shell.ai_inspector_mut().inspect_chat_participant(&target)
+        {
+            shell.push_chat_moderation_command(cmd);
+        }
+        if ui
+            .add(
+                egui::Button::new("Ban")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .clicked()
+            && let Ok(cmd) = shell
+                .ai_inspector_mut()
+                .ban_chat_participant(&target, reason.clone())
+        {
+            shell.push_chat_moderation_command(cmd);
+        }
+        if ui
+            .add(
+                egui::Button::new("Unban")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .clicked()
+            && let Ok(cmd) = shell
+                .ai_inspector_mut()
+                .unban_chat_participant(&target, reason.clone())
+        {
+            shell.push_chat_moderation_command(cmd);
+        }
+        if ui
+            .add(
+                egui::Button::new("Silence")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .clicked()
+            && let Ok(cmd) = shell
+                .ai_inspector_mut()
+                .silence_chat_participant(&target, reason)
+        {
+            shell.push_chat_moderation_command(cmd);
+        }
+    });
+
+    if let Some(err) = shell.ai_inspector().last_moderation_error.clone() {
+        ui.colored_label(egui::Color32::from_rgb(0xb4, 0x23, 0x18), err);
     }
 }
 

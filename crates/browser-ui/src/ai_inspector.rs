@@ -1,10 +1,187 @@
-//! Live AI Inspector, multi-agent bridge stream, and step-by-step rollback UI models.
+//! Live AI Inspector, multi-agent bridge stream, multi-agent text chat controls, and
+//! step-by-step rollback UI models.
 
-use browser_core::default_ui_language;
+use browser_core::{CoreError, TrustLevel, default_ui_language};
 use serde::{Deserialize, Serialize};
 
 /// Default maximum number of live activity entries retained in [`AiInspectorModel`].
 pub const DEFAULT_AI_INSPECTOR_MAX_ENTRIES: usize = 512;
+
+/// Maximum Unicode character length enforced per inter-agent chat message
+/// (matches `agent-mcp` `MAX_BRIDGE_CHAT_MESSAGE_CHARS`).
+pub const MULTI_AGENT_CHAT_MAX_MESSAGE_CHARS: usize = 10_000;
+
+/// Minimum interval in milliseconds enforced between consecutive messages from the same
+/// non-human participant (`1` message/second; matches `agent-mcp` `MIN_AGENT_MESSAGE_INTERVAL_MS`).
+pub const MULTI_AGENT_CHAT_MIN_INTERVAL_MS: u64 = 1_000;
+
+/// Maximum permitted byte length for a chat participant identifier.
+pub const MAX_CHAT_PARTICIPANT_ID_LEN: usize = 128;
+
+/// Default human-readable summary of the enforced Multi-Agent Text Chat Controls policy.
+pub const MULTI_AGENT_CHAT_POLICY_SUMMARY: &str =
+    "Text-only chat | 10,000-char cap | 1 msg/sec rate limit | Permanent spam ban";
+
+/// Active Multi-Agent Text Chat Controls policy summary surfaced in the Live AI Inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiAgentChatPolicySummary {
+    /// Whether inter-agent chat is strictly restricted to plain UTF-8 text (no binary/media).
+    #[serde(default = "default_true")]
+    pub text_only_enforced: bool,
+    /// Maximum Unicode character length per inter-agent message (`10,000` by default).
+    #[serde(default = "default_chat_max_message_chars")]
+    pub max_message_chars: usize,
+    /// Minimum interval in milliseconds between consecutive non-human messages (`1,000` ms = 1 msg/sec).
+    #[serde(default = "default_chat_min_interval_ms")]
+    pub min_message_interval_ms: u64,
+    /// Whether violating the rate limit automatically evicts and permanently bans the spammer.
+    #[serde(default = "default_true")]
+    pub permanent_spam_ban_enforced: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_chat_max_message_chars() -> usize {
+    MULTI_AGENT_CHAT_MAX_MESSAGE_CHARS
+}
+
+const fn default_chat_min_interval_ms() -> u64 {
+    MULTI_AGENT_CHAT_MIN_INTERVAL_MS
+}
+
+impl Default for MultiAgentChatPolicySummary {
+    fn default() -> Self {
+        Self {
+            text_only_enforced: true,
+            max_message_chars: MULTI_AGENT_CHAT_MAX_MESSAGE_CHARS,
+            min_message_interval_ms: MULTI_AGENT_CHAT_MIN_INTERVAL_MS,
+            permanent_spam_ban_enforced: true,
+        }
+    }
+}
+
+impl MultiAgentChatPolicySummary {
+    /// Returns a concise, screen-reader-friendly summary of the active chat policy.
+    #[must_use]
+    pub fn summary_label(&self) -> String {
+        let mode = if self.text_only_enforced {
+            "Text-only chat"
+        } else {
+            "Unrestricted chat"
+        };
+        let rate_str = if self.min_message_interval_ms == 1_000 {
+            "1 msg/sec rate limit".to_owned()
+        } else {
+            format!("{} ms min interval", self.min_message_interval_ms)
+        };
+        let ban_str = if self.permanent_spam_ban_enforced {
+            "Permanent spam ban"
+        } else {
+            "Spam ban disabled"
+        };
+        format!(
+            "{mode} | {}-char cap | {rate_str} | {ban_str}",
+            self.max_message_chars
+        )
+    }
+}
+
+/// Record of a participant permanently banned from multi-agent chat (for example, after violating
+/// the 1 msg/sec anti-spam rate limit or via human moderation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BannedParticipantRecord {
+    /// Unique identifier of the permanently banned participant.
+    pub participant_id: String,
+    /// Human-readable reason for the permanent ban.
+    pub reason: String,
+}
+
+/// Moderation action requested by a human operator on a multi-agent chat participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatModerationAction {
+    /// Inspects the participant's live chat history, rate-limit status, and ban metadata.
+    InspectParticipant,
+    /// Permanently bans and evicts the participant from multi-agent chat.
+    BanParticipant,
+    /// Revokes a participant's permanent chat ban (explicit human override).
+    UnbanParticipant,
+    /// Silences the participant's outbound chat messages without terminating the agent session.
+    SilenceParticipant,
+}
+
+/// Typed `UserDirect`-intended UI command emitted when the human operator moderates a
+/// multi-agent chat participant from the Live AI Inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatModerationCommand {
+    /// Validated identifier of the target participant.
+    pub participant_id: String,
+    /// Moderation action requested by the human operator.
+    pub action: ChatModerationAction,
+    /// Optional human-supplied moderation rationale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Provenance trust level intended by the human UI (`TrustLevel::UserDirect`).
+    pub intended_trust: TrustLevel,
+}
+
+/// Accessible summary of Multi-Agent Text Chat Controls surfaced in [`crate::AccessibilitySnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiAgentChatAccessibilitySummary {
+    /// Screen-reader-friendly summary of the enforced text-only chat policy.
+    pub policy_summary: String,
+    /// Whether inter-agent chat is strictly text-only.
+    pub text_only_enforced: bool,
+    /// Maximum Unicode character length per inter-agent message.
+    pub max_message_chars: usize,
+    /// Minimum interval in milliseconds between consecutive non-human messages.
+    pub min_message_interval_ms: u64,
+    /// Whether automatic permanent spam bans are enforced.
+    pub permanent_spam_ban_enforced: bool,
+    /// Sorted list of permanently banned participant IDs.
+    #[serde(default)]
+    pub banned_participant_ids: Vec<String>,
+    /// Sorted list of silenced participant IDs.
+    #[serde(default)]
+    pub silenced_participant_ids: Vec<String>,
+}
+
+const fn is_chat_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn validate_chat_participant_id(raw: &str) -> Result<String, CoreError> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || is_chat_bidi_or_format_char(c))
+    {
+        return Err(CoreError::ConfigError(
+            "participant ID must not contain control or bidi characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::ConfigError(
+            "participant ID cannot be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_CHAT_PARTICIPANT_ID_LEN {
+        return Err(CoreError::ConfigError(format!(
+            "participant ID exceeds maximum length of {MAX_CHAT_PARTICIPANT_ID_LEN} bytes"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
 
 /// Category of activity surfaced in the live AI Inspector stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -128,6 +305,24 @@ pub struct AiInspectorModel {
     /// Currently selected checkpoint ID, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_checkpoint_id: Option<u64>,
+    /// Active Multi-Agent Text Chat Controls policy summary.
+    #[serde(default)]
+    pub chat_policy: MultiAgentChatPolicySummary,
+    /// Permanently banned multi-agent chat participants (sorted by `participant_id`).
+    #[serde(default)]
+    pub banned_participants: Vec<BannedParticipantRecord>,
+    /// Silenced multi-agent chat participant IDs (sorted).
+    #[serde(default)]
+    pub silenced_participants: Vec<String>,
+    /// Draft participant ID for the chat moderation controls.
+    #[serde(default)]
+    pub moderation_participant_draft: String,
+    /// Draft human rationale for chat moderation actions (ban/unban/silence).
+    #[serde(default)]
+    pub moderation_reason_draft: String,
+    /// Most recent participant moderation validation error surfaced inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_moderation_error: Option<String>,
     /// BCP 47 language tag for assistive technologies (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
@@ -148,6 +343,12 @@ impl Default for AiInspectorModel {
             directive_draft: String::new(),
             selected_entry_id: None,
             selected_checkpoint_id: None,
+            chat_policy: MultiAgentChatPolicySummary::default(),
+            banned_participants: Vec::new(),
+            silenced_participants: Vec::new(),
+            moderation_participant_draft: String::new(),
+            moderation_reason_draft: String::new(),
+            last_moderation_error: None,
             lang: default_ui_language(),
         }
     }
@@ -301,6 +502,214 @@ impl AiInspectorModel {
             reason: normalized,
         })
     }
+
+    /// Returns the active Multi-Agent Text Chat Controls policy summary string.
+    #[must_use]
+    pub fn chat_policy_summary_label(&self) -> String {
+        self.chat_policy.summary_label()
+    }
+
+    /// Synchronizes permanently banned participant records from the multi-agent bridge,
+    /// deduplicating and sorting deterministically by `participant_id`.
+    pub fn sync_banned_participants(&mut self, mut banned: Vec<BannedParticipantRecord>) {
+        banned.sort_by(|a, b| a.participant_id.cmp(&b.participant_id));
+        banned.dedup_by(|a, b| a.participant_id == b.participant_id);
+        self.banned_participants = banned;
+    }
+
+    /// Convenience helper that synchronizes a list of permanently banned participant IDs
+    /// (such as from `LiveInspectionSnapshot::banned_participants`) with a default reason.
+    pub fn sync_banned_participant_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        let records = ids
+            .into_iter()
+            .filter_map(|id| validate_chat_participant_id(&id).ok())
+            .map(|participant_id| BannedParticipantRecord {
+                participant_id,
+                reason: "Permanently banned for violating 1 msg/sec anti-spam rate limit"
+                    .to_owned(),
+            })
+            .collect();
+        self.sync_banned_participants(records);
+    }
+
+    /// Returns `true` if `participant_id` is currently listed as permanently banned.
+    #[must_use]
+    pub fn is_participant_banned(&self, participant_id: &str) -> bool {
+        let trimmed = participant_id.trim();
+        self.banned_participants
+            .iter()
+            .any(|record| record.participant_id == trimmed)
+    }
+
+    /// Returns `true` if `participant_id` is currently listed as silenced.
+    #[must_use]
+    pub fn is_participant_silenced(&self, participant_id: &str) -> bool {
+        let trimmed = participant_id.trim();
+        self.silenced_participants.iter().any(|id| id == trimmed)
+    }
+
+    /// Builds a `UserDirect`-intended [`ChatModerationCommand`] to inspect `participant_id`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `participant_id` is empty, oversized, or contains
+    /// control/bidi characters.
+    pub fn inspect_chat_participant(
+        &mut self,
+        participant_id: &str,
+    ) -> Result<ChatModerationCommand, CoreError> {
+        match validate_chat_participant_id(participant_id) {
+            Ok(id) => {
+                self.last_moderation_error = None;
+                Ok(ChatModerationCommand {
+                    participant_id: id,
+                    action: ChatModerationAction::InspectParticipant,
+                    reason: None,
+                    intended_trust: TrustLevel::UserDirect,
+                })
+            }
+            Err(err) => {
+                self.last_moderation_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Permanently bans `participant_id` in the inspector model and emits a `UserDirect`-intended
+    /// [`ChatModerationCommand`] with [`ChatModerationAction::BanParticipant`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `participant_id` fails validation.
+    pub fn ban_chat_participant(
+        &mut self,
+        participant_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<ChatModerationCommand, CoreError> {
+        let id = match validate_chat_participant_id(participant_id) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.last_moderation_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let reason_raw = reason.into();
+        let normalized_reason = if reason_raw.trim().is_empty() {
+            "Permanently banned by human operator from AI Inspector".to_owned()
+        } else {
+            reason_raw.trim().to_owned()
+        };
+        if let Some(existing) = self
+            .banned_participants
+            .iter_mut()
+            .find(|r| r.participant_id == id)
+        {
+            existing.reason.clone_from(&normalized_reason);
+        } else {
+            self.banned_participants.push(BannedParticipantRecord {
+                participant_id: id.clone(),
+                reason: normalized_reason.clone(),
+            });
+            self.banned_participants
+                .sort_by(|a, b| a.participant_id.cmp(&b.participant_id));
+        }
+        self.last_moderation_error = None;
+        Ok(ChatModerationCommand {
+            participant_id: id,
+            action: ChatModerationAction::BanParticipant,
+            reason: Some(normalized_reason),
+            intended_trust: TrustLevel::UserDirect,
+        })
+    }
+
+    /// Removes `participant_id` from the banned list and emits a `UserDirect`-intended
+    /// [`ChatModerationCommand`] with [`ChatModerationAction::UnbanParticipant`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `participant_id` fails validation.
+    pub fn unban_chat_participant(
+        &mut self,
+        participant_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<ChatModerationCommand, CoreError> {
+        let id = match validate_chat_participant_id(participant_id) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.last_moderation_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let reason_raw = reason.into();
+        let normalized_reason = if reason_raw.trim().is_empty() {
+            "Unbanned by human operator from AI Inspector".to_owned()
+        } else {
+            reason_raw.trim().to_owned()
+        };
+        self.banned_participants.retain(|r| r.participant_id != id);
+        self.last_moderation_error = None;
+        Ok(ChatModerationCommand {
+            participant_id: id,
+            action: ChatModerationAction::UnbanParticipant,
+            reason: Some(normalized_reason),
+            intended_trust: TrustLevel::UserDirect,
+        })
+    }
+
+    /// Marks `participant_id` as silenced and emits a `UserDirect`-intended
+    /// [`ChatModerationCommand`] with [`ChatModerationAction::SilenceParticipant`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `participant_id` fails validation.
+    pub fn silence_chat_participant(
+        &mut self,
+        participant_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<ChatModerationCommand, CoreError> {
+        let id = match validate_chat_participant_id(participant_id) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.last_moderation_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let reason_raw = reason.into();
+        let normalized_reason = if reason_raw.trim().is_empty() {
+            "Silenced by human operator from AI Inspector".to_owned()
+        } else {
+            reason_raw.trim().to_owned()
+        };
+        if !self
+            .silenced_participants
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            self.silenced_participants.push(id.clone());
+            self.silenced_participants.sort();
+        }
+        self.last_moderation_error = None;
+        Ok(ChatModerationCommand {
+            participant_id: id,
+            action: ChatModerationAction::SilenceParticipant,
+            reason: Some(normalized_reason),
+            intended_trust: TrustLevel::UserDirect,
+        })
+    }
+
+    /// Builds an [`MultiAgentChatAccessibilitySummary`] for [`crate::AccessibilitySnapshot`].
+    #[must_use]
+    pub fn chat_controls_accessibility_summary(&self) -> MultiAgentChatAccessibilitySummary {
+        MultiAgentChatAccessibilitySummary {
+            policy_summary: self.chat_policy.summary_label(),
+            text_only_enforced: self.chat_policy.text_only_enforced,
+            max_message_chars: self.chat_policy.max_message_chars,
+            min_message_interval_ms: self.chat_policy.min_message_interval_ms,
+            permanent_spam_ban_enforced: self.chat_policy.permanent_spam_ban_enforced,
+            banned_participant_ids: self
+                .banned_participants
+                .iter()
+                .map(|r| r.participant_id.clone())
+                .collect(),
+            silenced_participant_ids: self.silenced_participants.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -387,5 +796,90 @@ mod tests {
         assert_eq!(inspector.restore_checkpoint(999, "missing"), None);
         assert_eq!(inspector.resume_agent(), AiInspectorCommand::ResumeAgent);
         assert!(!inspector.is_paused);
+    }
+
+    #[test]
+    fn multi_agent_chat_controls_surface_policy_banned_list_and_user_direct_moderation() {
+        let mut inspector = AiInspectorModel::default();
+        assert!(inspector.chat_policy.text_only_enforced);
+        assert_eq!(
+            inspector.chat_policy.max_message_chars,
+            MULTI_AGENT_CHAT_MAX_MESSAGE_CHARS
+        );
+        assert_eq!(
+            inspector.chat_policy.min_message_interval_ms,
+            MULTI_AGENT_CHAT_MIN_INTERVAL_MS
+        );
+        assert!(inspector.chat_policy.permanent_spam_ban_enforced);
+        assert!(
+            inspector
+                .chat_policy_summary_label()
+                .contains("10000-char cap")
+        );
+        assert!(
+            inspector
+                .chat_policy_summary_label()
+                .contains("1 msg/sec rate limit")
+        );
+        assert!(
+            inspector
+                .chat_policy_summary_label()
+                .contains("Permanent spam ban")
+        );
+
+        inspector.sync_banned_participant_ids(vec![
+            "spam-bot-2".to_owned(),
+            "spam-bot-1".to_owned(),
+            "spam-bot-1".to_owned(),
+        ]);
+        assert_eq!(inspector.banned_participants.len(), 2);
+        assert!(inspector.is_participant_banned("spam-bot-1"));
+        assert!(inspector.is_participant_banned("spam-bot-2"));
+
+        let inspect_cmd = inspector
+            .inspect_chat_participant("worker-1")
+            .expect("inspect");
+        assert_eq!(inspect_cmd.action, ChatModerationAction::InspectParticipant);
+        assert_eq!(inspect_cmd.intended_trust, TrustLevel::UserDirect);
+
+        let ban_cmd = inspector
+            .ban_chat_participant("rogue-agent", "Flooding channel")
+            .expect("ban");
+        assert_eq!(ban_cmd.action, ChatModerationAction::BanParticipant);
+        assert_eq!(ban_cmd.intended_trust, TrustLevel::UserDirect);
+        assert!(inspector.is_participant_banned("rogue-agent"));
+
+        let silence_cmd = inspector
+            .silence_chat_participant("chatty-llm", "Too verbose")
+            .expect("silence");
+        assert_eq!(silence_cmd.action, ChatModerationAction::SilenceParticipant);
+        assert_eq!(silence_cmd.intended_trust, TrustLevel::UserDirect);
+        assert!(inspector.is_participant_silenced("chatty-llm"));
+
+        let unban_cmd = inspector
+            .unban_chat_participant("spam-bot-1", "Verified fixed")
+            .expect("unban");
+        assert_eq!(unban_cmd.action, ChatModerationAction::UnbanParticipant);
+        assert_eq!(unban_cmd.intended_trust, TrustLevel::UserDirect);
+        assert!(!inspector.is_participant_banned("spam-bot-1"));
+
+        // Invalid participant IDs fail closed.
+        assert!(inspector.ban_chat_participant("   ", "empty").is_err());
+        assert!(
+            inspector
+                .ban_chat_participant("\u{202E}agent", "bidi")
+                .is_err()
+        );
+        assert!(inspector.last_moderation_error.is_some());
+
+        let summary = inspector.chat_controls_accessibility_summary();
+        assert_eq!(
+            summary.banned_participant_ids,
+            vec!["rogue-agent".to_owned(), "spam-bot-2".to_owned()]
+        );
+        assert_eq!(
+            summary.silenced_participant_ids,
+            vec!["chatty-llm".to_owned()]
+        );
     }
 }

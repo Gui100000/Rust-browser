@@ -15,6 +15,7 @@ use crate::layout::{ResponsiveLayout, SafeAreaInsets};
 use crate::safety_prompt::SafetyPromptModel;
 use crate::settings::GranularSettingsModel;
 use crate::tab_context_ui::TabContextPanelModel;
+use crate::translation_ui::TranslationOverrideModel;
 
 use super::{CompatibilityNotice, HeadlessUiShell};
 
@@ -68,6 +69,8 @@ impl HeadlessUiShell {
         action_log_viewer.lang.clone_from(&lang);
         let mut tab_context_panel = TabContextPanelModel::default();
         tab_context_panel.lang.clone_from(&lang);
+        let mut translation_override = TranslationOverrideModel::default();
+        translation_override.lang.clone_from(&lang);
 
         Self {
             viewport,
@@ -85,6 +88,7 @@ impl HeadlessUiShell {
             action_log_viewer,
             tab_context_panel,
             tab_context_panel_open: false,
+            translation_override,
             pending_shell_commands: Vec::new(),
             handoff_switch,
             settings,
@@ -200,6 +204,8 @@ impl HeadlessUiShell {
                 self.tab_context_panel
                     .accessibility_summary(self.tab_context_panel_open),
             ),
+            translation_override: Some(self.translation_override.accessibility_summary()),
+            multi_agent_chat: Some(self.ai_inspector.chat_controls_accessibility_summary()),
         }
     }
 

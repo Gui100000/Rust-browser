@@ -1,0 +1,173 @@
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use browser_core::TabId;
+use web_engine::WebEngineBackend;
+
+use crate::handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitGate};
+use crate::orchestrator::SharedStateOrchestrator;
+
+use super::{
+    AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface, CdpBridge,
+    CdpCommand, CdpResponse, GroundingEndpoint, GroundingRequest, GroundingResponse,
+    McpElicitationRequest, McpResourceSubscription, McpServerInterface, McpToolCall,
+    McpToolResponse,
+};
+
+/// Runtime-agnostic async adapter wrapping `Arc<std::sync::Mutex<SharedStateOrchestrator<E>>>`.
+///
+/// Implements [`AsyncMcpServerInterface`], [`AsyncCdpBridge`], and [`AsyncGroundingEndpoint`]
+/// using [`BoxFuture`] and awaits per-tab [`HandoffWaitGate`] handles without ever holding a
+/// [`MutexGuard`] across an `.await` point.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::task::{Context, Poll, Waker};
+/// use agent_mcp::{
+///     AsyncMcpServerInterface, McpToolCall, SharedStateOrchestrator, SyncOrchestratorAsyncAdapter,
+/// };
+/// use browser_core::{ControlMode, TrustLevel};
+/// use web_engine::MockWebEngine;
+///
+/// let adapter = SyncOrchestratorAsyncAdapter::from_orchestrator(
+///     SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent),
+/// );
+/// let mut fut = adapter.handle_tool_call(McpToolCall::navigate(
+///     "https://www.rust-lang.org",
+///     TrustLevel::UserDirect,
+/// ));
+/// let mut cx = Context::from_waker(Waker::noop());
+/// match fut.as_mut().poll(&mut cx) {
+///     Poll::Ready(Ok(resp)) => assert!(resp.success),
+///     other => panic!("expected Ready(Ok(_)), got {other:?}"),
+/// }
+/// ```
+pub struct SyncOrchestratorAsyncAdapter<E: WebEngineBackend> {
+    orchestrator: Arc<Mutex<SharedStateOrchestrator<E>>>,
+}
+
+impl<E: WebEngineBackend> Clone for SyncOrchestratorAsyncAdapter<E> {
+    fn clone(&self) -> Self {
+        Self {
+            orchestrator: Arc::clone(&self.orchestrator),
+        }
+    }
+}
+
+impl<E: WebEngineBackend> fmt::Debug for SyncOrchestratorAsyncAdapter<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncOrchestratorAsyncAdapter")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E: WebEngineBackend> SyncOrchestratorAsyncAdapter<E> {
+    /// Wraps an existing `Arc<Mutex<SharedStateOrchestrator<E>>>` behind async protocol traits.
+    #[must_use]
+    pub const fn new(orchestrator: Arc<Mutex<SharedStateOrchestrator<E>>>) -> Self {
+        Self { orchestrator }
+    }
+
+    /// Wraps a [`SharedStateOrchestrator`] in a fresh `Arc<Mutex<_>>` async adapter.
+    #[must_use]
+    pub fn from_orchestrator(orchestrator: SharedStateOrchestrator<E>) -> Self {
+        Self::new(Arc::new(Mutex::new(orchestrator)))
+    }
+
+    /// Returns a shared reference to the underlying `Arc<Mutex<SharedStateOrchestrator<E>>>`.
+    #[must_use]
+    pub const fn orchestrator(&self) -> &Arc<Mutex<SharedStateOrchestrator<E>>> {
+        &self.orchestrator
+    }
+
+    fn lock_orchestrator(&self) -> Result<MutexGuard<'_, SharedStateOrchestrator<E>>, AgentError> {
+        self.orchestrator
+            .lock()
+            .map_err(|_| AgentError::Protocol("orchestrator state lock poisoned".to_owned()))
+    }
+
+    /// Retrieves the per-tab [`HandoffWaitGate`] handle for `tab_id` without holding the
+    /// orchestrator mutex after returning.
+    pub fn tab_handoff_gate(&self, tab_id: TabId) -> Result<Arc<HandoffWaitGate>, AgentError> {
+        let guard = self.lock_orchestrator()?;
+        guard.tab_handoff_gate(tab_id)
+    }
+
+    /// Awaits handoff resolution (or tab closure) for `tab_id` via its [`HandoffWaitGate`]
+    /// with zero polling and without holding the orchestrator mutex across `.await`.
+    pub fn wait_for_handoff_resolution(
+        &self,
+        tab_id: TabId,
+    ) -> BoxFuture<'_, Result<HandoffGateEvent, AgentError>> {
+        Box::pin(async move {
+            let gate = {
+                let guard = self.lock_orchestrator()?;
+                guard.tab_handoff_gate(tab_id)?
+            };
+            Ok(gate.wait_until_resumed().await)
+        })
+    }
+}
+
+impl<E: WebEngineBackend> AsyncMcpServerInterface for SyncOrchestratorAsyncAdapter<E> {
+    fn handle_tool_call(
+        &self,
+        call: McpToolCall,
+    ) -> BoxFuture<'_, Result<McpToolResponse, AgentError>> {
+        Box::pin(async move {
+            let mut guard = self.lock_orchestrator()?;
+            guard.handle_tool_call(call)
+        })
+    }
+
+    fn subscribe_resource<'a>(
+        &'a self,
+        resource_uri: &'a str,
+    ) -> BoxFuture<'a, Result<McpResourceSubscription, AgentError>> {
+        Box::pin(async move {
+            let mut guard = self.lock_orchestrator()?;
+            guard.subscribe_resource(resource_uri)
+        })
+    }
+
+    fn unsubscribe_resource<'a>(
+        &'a self,
+        subscription_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        Box::pin(async move {
+            let mut guard = self.lock_orchestrator()?;
+            guard.unsubscribe_resource(subscription_id)
+        })
+    }
+
+    fn pending_elicitation(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<McpElicitationRequest>, AgentError>> {
+        Box::pin(async move {
+            let guard = self.lock_orchestrator()?;
+            Ok(guard.pending_elicitation().cloned())
+        })
+    }
+}
+
+impl<E: WebEngineBackend> AsyncCdpBridge for SyncOrchestratorAsyncAdapter<E> {
+    fn send_command(&self, command: CdpCommand) -> BoxFuture<'_, Result<CdpResponse, AgentError>> {
+        Box::pin(async move {
+            let mut guard = self.lock_orchestrator()?;
+            guard.dispatch_cdp(command)
+        })
+    }
+}
+
+impl<E: WebEngineBackend> AsyncGroundingEndpoint for SyncOrchestratorAsyncAdapter<E> {
+    fn ground(
+        &self,
+        request: GroundingRequest,
+    ) -> BoxFuture<'_, Result<GroundingResponse, AgentError>> {
+        Box::pin(async move {
+            let mut guard = self.lock_orchestrator()?;
+            guard.ground(request)
+        })
+    }
+}

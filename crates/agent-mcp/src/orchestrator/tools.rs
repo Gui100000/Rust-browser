@@ -1,0 +1,702 @@
+use browser_core::{
+    ActorIdentity, AuditEventKind, AuditOutcome, CoreError, HandoffState, TrustLevel,
+};
+use serde_json::json;
+use web_engine::WebEngineBackend;
+
+use crate::governance_core::{
+    GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome, attach_rollback_notice,
+    audit_outcome_for_error, classify_mcp_tool, parse_rollback_arguments, record_mcp_action_log,
+    try_execute_privileged_mcp_tool, validate_resource_uri,
+};
+use crate::protocol::{
+    AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, GroundingEndpoint,
+    GroundingRequest, GroundingResponse, McpElicitationRequest, McpResourceSubscription,
+    McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse,
+};
+
+use super::SharedStateOrchestrator;
+
+impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
+    /// Dispatches an inbound [`McpToolCall`] using the non-blocking MCP `2026-07-28`
+    /// [`McpToolOutcome`] contract.
+    ///
+    /// - Supports built-in `handoff_status` (with `wait_secs` strictly capped to `<= 25` seconds)
+    ///   and `resume_handoff` (correlating `handoff_id` + opaque `request_state` after human
+    ///   completion and returning the post-handoff semantic diff tagged untrusted).
+    /// - Never blocks on server-to-client `elicit` calls: when [`HandoffState::WaitingForHuman`]
+    ///   is active or triggered (circuit breaker trip, taint `HumanApprovalRequired`, or active
+    ///   handoff), immediately returns [`McpToolOutcome::InputRequired`] (if
+    ///   `supports_input_required == true`) or [`McpToolOutcome::WaitingForHumanFallback`]
+    ///   (for minimal clients).
+    pub fn call_tool_v2(&mut self, call: McpToolCall) -> Result<McpToolOutcome, AgentError> {
+        let actor = call.effective_actor();
+        let trust = call.trust;
+        let correlation_id = call.correlation_id.clone();
+        let tool_name = call.tool_name.clone();
+        let requested_tab = call.tab_id;
+        let is_waiting = matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+
+        match call.tool_name.as_str() {
+            "handoff_status" => {
+                let result = self.resolve_tab_id(call.tab_id).and_then(|target_tab| {
+                    self.core
+                        .handle_handoff_status(target_tab, is_waiting, &call.arguments)
+                });
+                let outcome = match &result {
+                    Ok(_) => AuditOutcome::Allowed,
+                    Err(err) => audit_outcome_for_error(err),
+                };
+                self.services.record_audit(
+                    actor,
+                    trust,
+                    correlation_id.as_deref(),
+                    requested_tab.or(Some(self.active_tab_id)),
+                    AuditEventKind::McpToolCall,
+                    outcome,
+                    "mcp v2 tool `handoff_status`",
+                );
+                return result;
+            }
+            "resume_handoff" => {
+                let can_emit = self.handoff.can_emit_agent_updates();
+                let result = self
+                    .core
+                    .handle_resume_handoff(is_waiting, can_emit, &call.arguments);
+                let outcome = match &result {
+                    Ok(McpToolOutcome::Complete(_)) => AuditOutcome::Allowed,
+                    Ok(
+                        McpToolOutcome::InputRequired { .. }
+                        | McpToolOutcome::WaitingForHumanFallback { .. },
+                    ) => AuditOutcome::HumanApprovalRequired,
+                    Err(err) => audit_outcome_for_error(err),
+                };
+                self.services.record_audit(
+                    actor,
+                    trust,
+                    correlation_id.as_deref(),
+                    requested_tab.or(Some(self.active_tab_id)),
+                    AuditEventKind::McpToolCall,
+                    outcome,
+                    "mcp v2 tool `resume_handoff`",
+                );
+                return result;
+            }
+            _ => {}
+        }
+
+        let target_tab = match self.resolve_tab_id(call.tab_id) {
+            Ok(tab) => tab,
+            Err(err) => {
+                self.services.record_audit(
+                    actor,
+                    trust,
+                    correlation_id.as_deref(),
+                    requested_tab,
+                    AuditEventKind::McpToolCall,
+                    audit_outcome_for_error(&err),
+                    format!("mcp v2 tool `{tool_name}` failed tab resolution"),
+                );
+                return Err(err);
+            }
+        };
+
+        if is_waiting {
+            let ticket = self.current_or_issued_ticket_for_waiting(target_tab);
+            self.services.record_audit(
+                actor,
+                trust,
+                correlation_id.as_deref(),
+                Some(target_tab),
+                AuditEventKind::McpToolCall,
+                AuditOutcome::HumanApprovalRequired,
+                format!(
+                    "mcp v2 tool `{tool_name}` paused under WaitingForHuman (ticket={})",
+                    ticket.handoff_id
+                ),
+            );
+            return Ok(self.core.build_handoff_outcome(ticket));
+        }
+
+        match self.handle_tool_call(call) {
+            Ok(response) => Ok(McpToolOutcome::Complete(response)),
+            Err(AgentError::CircuitBreakerTripped | AgentError::HumanApprovalRequired(_)) => {
+                let ticket = self.current_or_issued_ticket_for_waiting(target_tab);
+                Ok(self.core.build_handoff_outcome(ticket))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Executes a headless grounding request with explicit audit attribution metadata.
+    pub fn ground_with_attribution(
+        &mut self,
+        request: GroundingRequest,
+        actor: Option<ActorIdentity>,
+        correlation_id: Option<String>,
+    ) -> Result<GroundingResponse, AgentError> {
+        let effective_actor = actor.unwrap_or_default();
+        let trust = request.trust;
+        let requested_tab = request.tab_id;
+        let requested_url = request.url.clone();
+        let result = self.ground_inner(request, &effective_actor, correlation_id.as_deref());
+        let outcome = match &result {
+            Ok(_) => AuditOutcome::Allowed,
+            Err(err) => audit_outcome_for_error(err),
+        };
+        let summary = match &result {
+            Ok(resp) => format!("grounding completed for {}", resp.url),
+            Err(_) => format!("grounding failed for {requested_url}"),
+        };
+        self.services.record_audit(
+            effective_actor,
+            trust,
+            correlation_id.as_deref(),
+            requested_tab.or(Some(self.active_tab_id)),
+            AuditEventKind::GroundingRequest,
+            outcome,
+            summary,
+        );
+        result
+    }
+
+    /// Executes an [`AttributedGroundingRequest`] carrying explicit actor and correlation metadata.
+    pub fn ground_attributed(
+        &mut self,
+        request: AttributedGroundingRequest,
+    ) -> Result<GroundingResponse, AgentError> {
+        self.ground_with_attribution(request.request, request.actor, request.correlation_id)
+    }
+
+    fn handle_tool_call_inner(
+        &mut self,
+        call: McpToolCall,
+        actor: &ActorIdentity,
+        correlation_id: Option<&str>,
+    ) -> Result<McpToolResponse, AgentError> {
+        if call.tool_name.as_str() == "handoff_status" {
+            let target_tab = self.resolve_tab_id(call.tab_id)?;
+            let is_waiting = matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+            return match self
+                .core
+                .handle_handoff_status(target_tab, is_waiting, &call.arguments)?
+            {
+                McpToolOutcome::Complete(resp) => Ok(resp),
+                McpToolOutcome::InputRequired { ticket, .. }
+                | McpToolOutcome::WaitingForHumanFallback { ticket } => {
+                    Err(AgentError::HumanApprovalRequired(ticket.local_ui_notice))
+                }
+            };
+        }
+
+        if call.tool_name.as_str() == "resume_handoff" {
+            let is_waiting = matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+            let can_emit = self.handoff.can_emit_agent_updates();
+            return match self
+                .core
+                .handle_resume_handoff(is_waiting, can_emit, &call.arguments)?
+            {
+                McpToolOutcome::Complete(resp) => Ok(resp),
+                McpToolOutcome::InputRequired { ticket, .. }
+                | McpToolOutcome::WaitingForHumanFallback { ticket } => {
+                    Err(AgentError::HumanApprovalRequired(ticket.local_ui_notice))
+                }
+            };
+        }
+
+        if call.tool_name.as_str() == "rollback_agent_steps" {
+            let target_tab = self.resolve_tab_id(call.tab_id)?;
+            if call.trust != TrustLevel::UserDirect {
+                let deny_reason =
+                    "untrusted or non-human caller cannot trigger action rollback".to_owned();
+                self.services.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: deny_reason.clone(),
+                    },
+                    format!(
+                        "denied MCP rollback_agent_steps on tab {}: trust {:?}",
+                        target_tab.0, call.trust
+                    ),
+                );
+                return Err(AgentError::TaintDenied(deny_reason));
+            }
+            let (target, reason) = parse_rollback_arguments(&call.arguments)?;
+            let receipt = self.execute_rollback_inner(
+                target_tab,
+                target,
+                &reason,
+                call.trust,
+                actor.clone(),
+                correlation_id,
+            )?;
+            return Ok(McpToolResponse {
+                success: true,
+                payload: json!({
+                    "tab_id": target_tab,
+                    "receipt": receipt,
+                }),
+            });
+        }
+
+        if let Some(privileged_result) = try_execute_privileged_mcp_tool(
+            &self.services,
+            call.tab_id.or(Some(self.active_tab_id)),
+            &call,
+            actor,
+            correlation_id,
+        ) {
+            return privileged_result;
+        }
+
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+
+        let target_tab = self.resolve_tab_id(call.tab_id)?;
+        let can_emit = self.handoff.can_emit_agent_updates();
+        let mode = self.current_control_mode();
+
+        let validated_nav_url = if matches!(call.tool_name.as_str(), "navigate" | "download") {
+            if let Some(url) = call
+                .arguments
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some(self.core.validate_navigation_url(url)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let sensitivity = classify_mcp_tool(call.tool_name.as_str());
+        if call.tool_name.as_str() != "run_terminal_command" {
+            let taint_outcome = self.core.evaluate_taint_policy(
+                &self.services,
+                call.trust,
+                sensitivity,
+                target_tab,
+                actor,
+                correlation_id,
+            );
+            self.unwrap_gate(taint_outcome)?;
+        }
+
+        match self.core.execute_sans_io_mcp_tool(
+            &self.services,
+            target_tab,
+            can_emit,
+            validated_nav_url.clone(),
+            &call,
+            actor,
+            correlation_id,
+        ) {
+            SansIoToolOutcome::Response(resp) => return Ok(resp),
+            SansIoToolOutcome::Reject {
+                error,
+                trigger_handoff,
+            } => {
+                if let Some(trigger) = trigger_handoff {
+                    self.apply_handoff_trigger(trigger);
+                }
+                return Err(error);
+            }
+            SansIoToolOutcome::NeedsEngineOrTab => {}
+        }
+
+        match call.tool_name.as_str() {
+            "navigate" => {
+                let prep_outcome = self.core.prepare_navigate(
+                    &self.services,
+                    target_tab,
+                    mode,
+                    can_emit,
+                    validated_nav_url,
+                    &call.arguments,
+                    call.trust,
+                    actor,
+                    correlation_id,
+                );
+                let prepared = self.unwrap_gate(prep_outcome)?;
+
+                self.engine.navigate(prepared.validated_url.as_str())?;
+                let current_url = self.engine.current_url().to_owned();
+                let current_graph = self.engine.extract_semantic_graph();
+                let compatibility_diagnostics = self.engine.diagnostics();
+
+                let commit_outcome = {
+                    let tab = self
+                        .tabs
+                        .get_mut(&target_tab)
+                        .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+                    self.core.commit_navigate(
+                        &self.services,
+                        &prepared,
+                        target_tab,
+                        &mut tab.gov,
+                        &mut self.rollback_journal,
+                        can_emit,
+                        current_url,
+                        current_graph,
+                        compatibility_diagnostics,
+                        actor,
+                        call.trust,
+                        correlation_id,
+                    )
+                };
+                self.unwrap_gate(commit_outcome)
+            }
+            "get_semantic_diff" => {
+                let prepared = GovernanceCore::prepare_get_semantic_diff(&call.arguments)?;
+                let engine_url = self.engine.current_url().to_owned();
+                let tab = self
+                    .tabs
+                    .get_mut(&target_tab)
+                    .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+                let extracted = if prepared.refresh || tab.gov.last_diff.is_none() {
+                    if tab.gov.url_str() == engine_url {
+                        Some(self.engine.extract_semantic_graph())
+                    } else {
+                        Some(tab.gov.graph_or_default())
+                    }
+                } else {
+                    None
+                };
+                Ok(GovernanceCore::commit_get_semantic_diff(
+                    target_tab,
+                    &mut tab.gov,
+                    extracted,
+                    &prepared,
+                ))
+            }
+            "list_action_checkpoints" => {
+                let checkpoints = self.rollback_journal.peek_history(target_tab);
+                let pending_notice = self
+                    .tabs
+                    .get(&target_tab)
+                    .and_then(|t| t.gov.pending_rollback_notice.as_ref());
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({
+                        "tab_id": target_tab,
+                        "checkpoints": checkpoints,
+                        "pending_rollback_notice": pending_notice,
+                    }),
+                })
+            }
+            "noop_probe" => {
+                let engine_url = self.engine.current_url();
+                let (root_hash, stability_hash) = {
+                    let tab = self
+                        .tabs
+                        .get(&target_tab)
+                        .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+                    if tab.gov.url_str() == engine_url {
+                        let current = self.engine.extract_semantic_graph();
+                        (current.merkle_root_hash(), current.stability_root_hash())
+                    } else {
+                        let g = tab.gov.graph_or_default();
+                        (g.merkle_root_hash(), g.stability_root_hash())
+                    }
+                };
+                let cb_outcome = {
+                    let tab = self
+                        .tabs
+                        .get_mut(&target_tab)
+                        .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+                    self.core.record_circuit_breaker(
+                        &self.services,
+                        target_tab,
+                        &mut tab.gov,
+                        stability_hash,
+                        actor,
+                        call.trust,
+                        correlation_id,
+                    )
+                };
+                self.unwrap_gate(cb_outcome)?;
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({ "tab_id": target_tab, "root_hash": root_hash }),
+                })
+            }
+            other => Err(AgentError::Protocol(format!("unknown MCP tool: {other}"))),
+        }
+    }
+
+    fn dispatch_cdp_inner(
+        &mut self,
+        command: CdpCommand,
+        actor: &ActorIdentity,
+        correlation_id: Option<&str>,
+    ) -> Result<CdpResponse, AgentError> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+
+        let target_tab = self.resolve_tab_id(command.tab_id)?;
+        let can_emit = self.handoff.can_emit_agent_updates();
+        let mode = self.current_control_mode();
+
+        let prep_outcome = self.core.prepare_cdp(
+            &self.services,
+            target_tab,
+            mode,
+            can_emit,
+            &command,
+            actor,
+            correlation_id,
+        );
+        let prepared = self.unwrap_gate(prep_outcome)?;
+
+        self.engine.navigate(prepared.validated_url.as_str())?;
+        let current_url = self.engine.current_url().to_owned();
+        let current_graph = self.engine.extract_semantic_graph();
+
+        let commit_outcome = {
+            let tab = self
+                .tabs
+                .get_mut(&target_tab)
+                .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+            self.core.commit_cdp_navigate(
+                &self.services,
+                &prepared,
+                target_tab,
+                &mut tab.gov,
+                &mut self.rollback_journal,
+                can_emit,
+                current_url,
+                current_graph,
+                actor,
+                command.trust,
+                correlation_id,
+            )
+        };
+        self.unwrap_gate(commit_outcome)
+    }
+
+    fn ground_inner(
+        &mut self,
+        request: GroundingRequest,
+        actor: &ActorIdentity,
+        correlation_id: Option<&str>,
+    ) -> Result<GroundingResponse, AgentError> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+
+        let target_tab = self.resolve_tab_id(request.tab_id)?;
+        let can_emit = self.handoff.can_emit_agent_updates();
+        let mode = self.current_control_mode();
+
+        let prep_outcome = self.core.prepare_ground(
+            &self.services,
+            target_tab,
+            mode,
+            can_emit,
+            &request,
+            actor,
+            correlation_id,
+        );
+        let prepared = self.unwrap_gate(prep_outcome)?;
+
+        self.engine.navigate(prepared.validated_url.as_str())?;
+        let current_url = self.engine.current_url().to_owned();
+        let current_graph = self.engine.extract_semantic_graph();
+
+        let commit_outcome = {
+            let tab = self
+                .tabs
+                .get_mut(&target_tab)
+                .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+            self.core.commit_ground_navigation(
+                &self.services,
+                &prepared,
+                target_tab,
+                &mut tab.gov,
+                &mut self.rollback_journal,
+                can_emit,
+                current_url,
+                current_graph,
+                actor,
+                request.trust,
+                correlation_id,
+            )
+        };
+        let committed = self.unwrap_gate(commit_outcome)?;
+
+        let set_of_mark = if prepared.include_set_of_mark {
+            Some(
+                self.engine
+                    .capture_set_of_mark(prepared.viewport_width, prepared.viewport_height),
+            )
+        } else {
+            None
+        };
+        let compatibility_diagnostics = self.engine.diagnostics();
+
+        Ok(GovernanceCore::finalize_ground(
+            &self.services,
+            target_tab,
+            committed,
+            set_of_mark,
+            compatibility_diagnostics,
+            actor,
+            request.trust,
+            correlation_id,
+        ))
+    }
+}
+
+impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
+    fn handle_tool_call(&mut self, call: McpToolCall) -> Result<McpToolResponse, AgentError> {
+        let actor = call.effective_actor();
+        let trust = call.trust;
+        let correlation_id = call.correlation_id.clone();
+        let tool_name = call.tool_name.clone();
+        let requested_tab = call.tab_id;
+        let url_hint = call
+            .arguments
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        let mut result = self.handle_tool_call_inner(call, &actor, correlation_id.as_deref());
+        let resolved_tab = requested_tab.unwrap_or(self.active_tab_id);
+        if let Ok(ref mut response) = result
+            && !matches!(
+                tool_name.as_str(),
+                "rollback_agent_steps" | "list_action_checkpoints"
+            )
+            && let Some(tab) = self.tabs.get_mut(&resolved_tab)
+            && let Some(notice) = tab.gov.pending_rollback_notice.take()
+        {
+            attach_rollback_notice(response, &notice);
+        }
+        let outcome = match &result {
+            Ok(_) => AuditOutcome::Allowed,
+            Err(err) => audit_outcome_for_error(err),
+        };
+        let summary = match url_hint.as_deref() {
+            Some(url) => format!("mcp tool `{tool_name}` ({url})"),
+            None => format!("mcp tool `{tool_name}`"),
+        };
+        let audit_tab = requested_tab.or(Some(self.active_tab_id));
+        record_mcp_action_log(
+            &self.services.action_log,
+            &actor,
+            self.current_control_mode(),
+            trust,
+            audit_tab,
+            &tool_name,
+            url_hint.as_deref(),
+            summary.clone(),
+            correlation_id.as_deref(),
+            result.as_ref().err(),
+        );
+        self.services.record_audit(
+            actor,
+            trust,
+            correlation_id.as_deref(),
+            audit_tab,
+            AuditEventKind::McpToolCall,
+            outcome,
+            summary,
+        );
+        result
+    }
+
+    fn subscribe_resource(
+        &mut self,
+        resource_uri: &str,
+    ) -> Result<McpResourceSubscription, AgentError> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+        validate_resource_uri(resource_uri)?;
+        if let Some(existing) = self
+            .subscriptions
+            .iter()
+            .find(|sub| sub.resource_uri == resource_uri)
+        {
+            return Ok(existing.clone());
+        }
+        if self.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            return Err(AgentError::Protocol(format!(
+                "maximum active MCP resource subscriptions ({MAX_SUBSCRIPTIONS}) reached"
+            )));
+        }
+
+        let id = self.next_subscription_id;
+        self.next_subscription_id = self
+            .next_subscription_id
+            .checked_add(1)
+            .ok_or_else(|| AgentError::Protocol("subscription ID counter exhausted".to_owned()))?;
+
+        let sub = McpResourceSubscription {
+            subscription_id: format!("sub-{id}"),
+            resource_uri: resource_uri.to_owned(),
+            paused_for_human: false,
+        };
+        self.subscriptions.push(sub.clone());
+        Ok(sub)
+    }
+
+    fn unsubscribe_resource(&mut self, subscription_id: &str) -> Result<bool, AgentError> {
+        let before = self.subscriptions.len();
+        self.subscriptions
+            .retain(|sub| sub.subscription_id != subscription_id);
+        Ok(self.subscriptions.len() < before)
+    }
+
+    fn pending_elicitation(&self) -> Option<&McpElicitationRequest> {
+        self.pending_elicitation.as_ref()
+    }
+}
+
+impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
+    fn dispatch_cdp(&mut self, command: CdpCommand) -> Result<CdpResponse, AgentError> {
+        let actor = command.effective_actor();
+        let trust = command.trust;
+        let correlation_id = command.correlation_id.clone();
+        let method = command.method.clone();
+        let requested_tab = command.tab_id;
+        let url_hint = command
+            .params
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        let result = self.dispatch_cdp_inner(command, &actor, correlation_id.as_deref());
+        let outcome = match &result {
+            Ok(_) => AuditOutcome::Allowed,
+            Err(err) => audit_outcome_for_error(err),
+        };
+        let summary = match url_hint {
+            Some(url) => format!("cdp `{method}` ({url})"),
+            None => format!("cdp `{method}`"),
+        };
+        self.services.record_audit(
+            actor,
+            trust,
+            correlation_id.as_deref(),
+            requested_tab.or(Some(self.active_tab_id)),
+            AuditEventKind::CdpCommand,
+            outcome,
+            summary,
+        );
+        result
+    }
+}
+
+impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
+    fn ground(&mut self, request: GroundingRequest) -> Result<GroundingResponse, AgentError> {
+        self.ground_with_attribution(request, None, None)
+    }
+}

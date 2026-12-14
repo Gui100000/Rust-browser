@@ -1,0 +1,68 @@
+//! Runtime-agnostic, sans-I/O governance core shared by [`crate::SharedStateOrchestrator`]
+//! and [`crate::AsyncSharedStateOrchestrator`].
+//!
+//! All policy evaluation, AI disclosure resolution, lifecycle hook dispatch, `SKILL.md`
+//! registry lookup, MCP `2026-07-28` handoff ticket and subscription event ledgers,
+//! taint-firewall gating, rights evaluation, WASI/terminal sandbox mediation, semantic diff
+//! computation, and anti-loop circuit-breaker transitions live here so sync and async
+//! orchestrators share a single source of truth with zero duplicated pipelines.
+
+mod audit;
+mod core;
+mod dispatch;
+mod handlers;
+mod parsing;
+mod pipeline;
+mod policy;
+mod services;
+
+pub(crate) use audit::{audit_outcome_for_error, record_mcp_action_log};
+pub(crate) use handlers::{
+    execute_action_log_analyze, execute_action_log_export, execute_action_log_query,
+    execute_handoff_delete, execute_handoff_list, execute_handoff_load, execute_handoff_save,
+    execute_pre_auth_check, try_execute_privileged_mcp_tool,
+};
+pub(crate) use parsing::{
+    ActionLogDeleteTarget, PreAuthRevokeTarget, RollbackTarget, parse_action_log_analyze_arguments,
+    parse_action_log_delete_arguments, parse_action_log_export_arguments, parse_action_log_filter,
+    parse_bridge_inspect_arguments, parse_bridge_intervene_arguments,
+    parse_bridge_register_arguments, parse_bridge_send_arguments, parse_capped_wait_secs,
+    parse_handoff_delete_arguments, parse_handoff_list_arguments, parse_handoff_load_arguments,
+    parse_handoff_save_arguments, parse_max_diff_nodes, parse_optional_bool,
+    parse_pre_auth_check_arguments, parse_pre_auth_grant_arguments,
+    parse_pre_auth_revoke_arguments, parse_rollback_arguments, parse_terminal_command_arguments,
+    parse_wasi_tool_arguments,
+};
+pub(crate) use policy::{
+    attach_rollback_notice, bounded_semantic_diff_json, build_page_text_for_normalization,
+    classify_cdp_method, classify_grounding_request, classify_mcp_tool, extract_origin,
+    handoff_reason_slug, redacted_terminal_command_summary, validate_resource_uri,
+    validate_resource_uri_prefix,
+};
+pub(crate) use services::{
+    ActiveHandoffEntry, CommittedGroundNav, CompletedHandoffRecord, GateOutcome, GovernanceCore,
+    GovernanceServices, HandoffTriggerRequest, PreparedCdpNavigate, PreparedGround,
+    PreparedNavigate, PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
+};
+
+/// Maximum number of concurrent active MCP resource subscriptions per orchestrator.
+pub const MAX_SUBSCRIPTIONS: usize = 64;
+
+/// Maximum number of tracked active or recently completed non-blocking handoff tickets.
+pub const MAX_ACTIVE_HANDOFF_TICKETS: usize = 64;
+
+/// Maximum number of queued `subscriptions/listen` events retained in memory.
+pub const MAX_SUBSCRIPTION_EVENTS: usize = 256;
+
+/// Maximum byte length allowed for an MCP resource URI.
+pub const MAX_RESOURCE_URI_LEN: usize = 256;
+
+/// Default maximum number of changed nodes emitted in an MCP `semantic_diff` payload.
+pub const DEFAULT_MAX_DIFF_NODES: usize = 256;
+
+/// Hard upper bound on changed nodes emitted in an MCP `semantic_diff` payload.
+pub const HARD_MAX_DIFF_NODES: usize = 2048;
+
+pub(super) const ALLOWED_RESOURCE_SCHEME: &str = "browser://";
+
+pub(super) const DEFAULT_AGENT_DISCLOSURE_NAME: &str = "RustBrowserAgent";

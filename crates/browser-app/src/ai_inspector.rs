@@ -122,7 +122,7 @@ impl BrowserApp {
         if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
             audit = audit.with_tab_id(tab_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         let mut entry = BrowserActionLogEntry::new(
             participant_role_to_log_segment(role),
@@ -310,7 +310,7 @@ impl BrowserApp {
         if let Some(tab_id) = active_tab_id {
             audit = audit.with_tab_id(tab_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         let mut entry = BrowserActionLogEntry::new(
             ActionActorSegment::Human,
@@ -711,7 +711,7 @@ impl BrowserApp {
             summary.clone(),
         )
         .with_tab_id(tab_id);
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         let entry = BrowserActionLogEntry::new(
             ActionActorSegment::Human,
@@ -744,7 +744,7 @@ impl BrowserApp {
             summary.clone(),
         )
         .with_tab_id(tab_id);
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         let entry = BrowserActionLogEntry::new(
             ActionActorSegment::Human,
@@ -780,7 +780,7 @@ impl BrowserApp {
         if let Some(id) = tab_id {
             audit = audit.with_tab_id(id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         let mut entry = BrowserActionLogEntry::new(
             ActionActorSegment::AiAgent,

@@ -12,8 +12,7 @@ use browser_core::authorization::{
 };
 use browser_core::{
     ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, CoreError,
-    TabManager, TaintDecision, TaintFirewall, TrustLevel, VaultAccessOutcome,
-    redact_sensitive_text,
+    TabManager, TaintDecision, TrustLevel, VaultAccessOutcome, redact_sensitive_text,
 };
 use browser_ui::safety_prompt::{PreAuthDecisionCommand, PreAuthRiskDetails, SafetyPromptModel};
 use serde::{Deserialize, Serialize};
@@ -138,7 +137,8 @@ impl BrowserApp {
         }
 
         match self
-            .taint_firewall
+            .orchestrator
+            .taint_firewall()
             .evaluate(trust, ActionSensitivity::CredentialAccess)
         {
             TaintDecision::Allow => op(&self.oauth_cookie_vault).map(VaultAccessOutcome::Allowed),
@@ -315,7 +315,7 @@ impl BrowserApp {
                 if let Some(tab_id) = active_tab_id {
                     audit = audit.with_tab_id(tab_id);
                 }
-                self.audit_sink.record(audit);
+                self.orchestrator.audit_sink().record(audit);
 
                 let mut entry = BrowserActionLogEntry::new(
                     log_segment,
@@ -363,7 +363,7 @@ impl BrowserApp {
                 if let Some(tab_id) = active_tab_id {
                     audit = audit.with_tab_id(tab_id);
                 }
-                self.audit_sink.record(audit);
+                self.orchestrator.audit_sink().record(audit);
 
                 let mut entry = BrowserActionLogEntry::new(
                     log_segment,
@@ -401,7 +401,7 @@ impl BrowserApp {
                 if let Some(tab_id) = active_tab_id {
                     audit = audit.with_tab_id(tab_id);
                 }
-                self.audit_sink.record(audit);
+                self.orchestrator.audit_sink().record(audit);
 
                 let mut entry = BrowserActionLogEntry::new(
                     log_segment,
@@ -465,7 +465,7 @@ impl BrowserApp {
             if let Some(tab_id) = active_tab_id {
                 audit = audit.with_tab_id(tab_id);
             }
-            self.audit_sink.record(audit);
+            self.orchestrator.audit_sink().record(audit);
 
             let mut entry = BrowserActionLogEntry::new(
                 ActionActorSegment::AiAgent,
@@ -520,7 +520,7 @@ impl BrowserApp {
                 if let Some(tab_id) = active_tab_id {
                     audit = audit.with_tab_id(tab_id);
                 }
-                self.audit_sink.record(audit);
+                self.orchestrator.audit_sink().record(audit);
 
                 let mut entry = BrowserActionLogEntry::new(
                     ActionActorSegment::Human,
@@ -571,7 +571,7 @@ impl BrowserApp {
                 if let Some(tab_id) = active_tab_id {
                     audit = audit.with_tab_id(tab_id);
                 }
-                self.audit_sink.record(audit);
+                self.orchestrator.audit_sink().record(audit);
 
                 let mut entry = BrowserActionLogEntry::new(
                     ActionActorSegment::Human,
@@ -620,7 +620,7 @@ impl BrowserApp {
         if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
             audit = audit.with_tab_id(tab_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         let mut entry = BrowserActionLogEntry::new(
             ActionActorSegment::Human,

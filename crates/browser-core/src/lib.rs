@@ -11,6 +11,7 @@
 pub mod action_log;
 pub mod audit;
 pub mod authorization;
+pub mod browsing;
 pub mod builtin_skills;
 pub mod circuit_breaker;
 pub mod config;
@@ -46,6 +47,12 @@ pub use authorization::{
     PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope, PreAuthorizationStore,
     SecretCookieValue, SecretOAuthClientSecret, TaintGuardedOAuthAccess, ZeroizingOAuthCookieVault,
     assess_action_risk, validate_oauth_redirect_uri,
+};
+pub use browsing::{
+    BookmarkEntry, BookmarkId, BookmarkStore, BrowsingHistoryEntry, BrowsingHistoryStore,
+    DEFAULT_BOOKMARK_CAPACITY, DEFAULT_DOWNLOAD_CAPACITY, DEFAULT_HISTORY_CAPACITY, DownloadId,
+    DownloadItem, DownloadRegistry, DownloadState, HistoryEntryId, MAX_DOWNLOAD_FILENAME_LEN,
+    redact_url_query_secrets, sanitize_download_filename,
 };
 pub use builtin_skills::{
     MODERN_WEB_GUIDANCE_AGENT_NAME, MODERN_WEB_GUIDANCE_AGENT_SKILL_MD,
@@ -87,8 +94,9 @@ pub use skills::{
     parse_skill_markdown, parse_skill_markdown_with_trust,
 };
 pub use tab::{
-    ClearBrowsingDataScope, ErasureReceipt, InMemoryTabManager, SessionId, StoragePartitionId,
-    TabId, TabManager, TabState, TabSummary,
+    ClearBrowsingDataScope, DEFAULT_MAX_TAB_HISTORY_ENTRIES, ErasureReceipt, InMemoryTabManager,
+    SessionId, StoragePartitionId, TabHistoryEntry, TabHistorySnapshot, TabId, TabManager,
+    TabState, TabSummary,
 };
 pub use taint::{
     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,

@@ -1,0 +1,278 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use browser_core::{
+    ActionSensitivity, AntiLoopCircuitBreaker, BrowserConfig, CircuitBreakerStatus, ControlMode,
+    CoreError, DefaultTaintFirewall, DeviceFormFactor, DeviceProfile, ExecutionMode,
+    HandoffController, HandoffReason, HandoffState, InMemoryTabManager, MerkleCircuitBreaker,
+    NavigationPolicy, TabManager, TabState, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,
+    UrlPolicy, ViewportSize,
+};
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        (self.next_u64() as usize) % upper
+    }
+
+    fn gen_ascii_string(&mut self, max_len: usize) -> String {
+        const ALPHABET: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/?#[]@!$&'()*+,;=-._~%\\ \t\r\n\0";
+        let len = self.gen_range(max_len + 1);
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            let b = ALPHABET[self.gen_range(ALPHABET.len())];
+            out.push(b as char);
+        }
+        out
+    }
+}
+
+#[test]
+fn integration_config_tabs_handoff_and_device_profiles() {
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        default_homepage: "https://www.rust-lang.org".to_owned(),
+        form_factor_override: Some(DeviceFormFactor::Tablet),
+        ..BrowserConfig::default()
+    };
+    let toml_text = config.to_toml().expect("config should serialize");
+    let parsed = BrowserConfig::from_toml(&toml_text).expect("config should round-trip");
+    assert_eq!(parsed, config);
+
+    let mut tabs =
+        InMemoryTabManager::new("integration-session").with_navigation_policy(parsed.navigation);
+    let root = tabs
+        .create_tab(&parsed.default_homepage)
+        .expect("validated homepage should open");
+    let child = tabs
+        .create_child_tab(root, "https://docs.rs/browser-core")
+        .expect("child tab should open");
+    tabs.set_tab_state(child, TabState::WaitingForHuman)
+        .expect("tab state update should succeed");
+    assert_eq!(
+        tabs.get_tab(child).expect("child exists").state,
+        TabState::WaitingForHuman
+    );
+    tabs.set_tab_expanded(root, false)
+        .expect("collapse should succeed");
+    assert!(!tabs.get_tab(root).expect("root exists").expanded);
+    tabs.close_tab(root).expect("closing root should reparent");
+    assert_eq!(tabs.get_tab(child).expect("child exists").parent_id, None);
+    assert_eq!(tabs.active_tab().map(|t| t.id), Some(child));
+
+    let mut handoff = HandoffController::new(ControlMode::HeadlessGrounding, true);
+    assert!(handoff.can_emit_agent_updates());
+    handoff.request_human_intervention(HandoffReason::TwoFactorAuth);
+    assert!(!handoff.can_emit_agent_updates());
+    assert!(matches!(
+        handoff.switch_mode(ControlMode::AutonomousAgent),
+        Err(CoreError::InvalidTransition(_))
+    ));
+    let resumed = handoff
+        .resume_from_human(Some(ControlMode::Collaborative))
+        .expect("resume should exit WaitingForHuman");
+    assert_eq!(resumed, ControlMode::Collaborative);
+    assert_eq!(
+        handoff.state(),
+        HandoffState::Active {
+            mode: ControlMode::Collaborative
+        }
+    );
+
+    let phone = DeviceProfile::from_viewport(ViewportSize::new(390, 844, 3.0));
+    let tablet = DeviceProfile::from_viewport(ViewportSize::new(768, 1024, 2.0));
+    let desktop = DeviceProfile::from_viewport(ViewportSize::new(1440, 900, 1.0));
+    assert_eq!(phone.form_factor, DeviceFormFactor::Phone);
+    assert_eq!(tablet.form_factor, DeviceFormFactor::Tablet);
+    assert_eq!(desktop.form_factor, DeviceFormFactor::Desktop);
+}
+
+#[test]
+fn integration_url_policy_trait_validates_urls_and_resolved_ips() {
+    let policy: Box<dyn UrlPolicy> = Box::new(NavigationPolicy::default());
+    let validated = policy
+        .validate_url("  https://example.org/docs?q=1  ")
+        .expect("public https URL should validate");
+    assert_eq!(validated.as_str(), "https://example.org/docs?q=1");
+    assert!(
+        policy
+            .validate_resolved_ip(&IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
+            .is_ok()
+    );
+    assert!(matches!(
+        policy.validate_resolved_ip(&IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),
+        Err(CoreError::NavigationBlocked(_))
+    ));
+    assert!(matches!(
+        policy.validate_resolved_ip(&IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        Err(CoreError::NavigationBlocked(_))
+    ));
+}
+
+#[test]
+fn fuzz_merkle_circuit_breaker_invariants() {
+    let mut rng = SplitMix64::new(0xC1BC_0001_5EED_CAFE);
+    for threshold in 0..=6u32 {
+        let effective = threshold.max(1);
+        let mut breaker = MerkleCircuitBreaker::new(threshold);
+        let mut expected_last: Option<u64> = None;
+        let mut expected_repeats: u32 = 0;
+        let mut expected_tripped = false;
+
+        for step in 0usize..300 {
+            if step.is_multiple_of(47) && expected_tripped {
+                breaker.reset();
+                expected_last = None;
+                expected_repeats = 0;
+                expected_tripped = false;
+                assert!(!breaker.is_tripped());
+            }
+
+            // Pick from a small pool so repeats occur frequently alongside random hashes.
+            let hash = if rng.gen_range(4) == 0 {
+                rng.next_u64()
+            } else {
+                (rng.next_u64() % 3) + 1
+            };
+
+            let status = breaker.record_action_hash(hash);
+            if expected_tripped {
+                assert_eq!(
+                    status,
+                    CircuitBreakerStatus::Tripped {
+                        consecutive_no_op_actions: expected_repeats
+                    }
+                );
+                assert!(breaker.is_tripped());
+                continue;
+            }
+
+            if expected_last == Some(hash) {
+                expected_repeats += 1;
+                if expected_repeats >= effective {
+                    expected_tripped = true;
+                    assert_eq!(
+                        status,
+                        CircuitBreakerStatus::Tripped {
+                            consecutive_no_op_actions: expected_repeats
+                        }
+                    );
+                } else {
+                    assert_eq!(
+                        status,
+                        CircuitBreakerStatus::Closed {
+                            consecutive_no_op_actions: expected_repeats
+                        }
+                    );
+                }
+            } else {
+                expected_last = Some(hash);
+                expected_repeats = 0;
+                assert_eq!(
+                    status,
+                    CircuitBreakerStatus::Closed {
+                        consecutive_no_op_actions: 0
+                    }
+                );
+            }
+            assert_eq!(breaker.is_tripped(), expected_tripped);
+        }
+    }
+}
+
+#[test]
+fn fuzz_default_taint_firewall_fail_closed_invariants() {
+    let mut rng = SplitMix64::new(0x7A1A_7000_DEAD_BEEF);
+    let trusts = [
+        TrustLevel::UntrustedWebContent,
+        TrustLevel::ExternalToolOutput,
+        TrustLevel::UserDirect,
+        TrustLevel::TrustedSystem,
+    ];
+    let sensitivities = [
+        ActionSensitivity::ReadOnly,
+        ActionSensitivity::Navigation,
+        ActionSensitivity::FormSubmission,
+        ActionSensitivity::LocalFileUpload,
+        ActionSensitivity::CredentialAccess,
+        ActionSensitivity::PaymentOrDestructive,
+    ];
+
+    for _ in 0..1_000 {
+        let strict = (rng.next_u64() & 1) == 0;
+        let fw = DefaultTaintFirewall::new(strict);
+        let trust = trusts[rng.gen_range(trusts.len())];
+        let sensitivity = sensitivities[rng.gen_range(sensitivities.len())];
+        let provenance = rng.gen_ascii_string(24);
+        let wrapped = TaintedValue::new(rng.next_u64(), trust, provenance.clone());
+        assert_eq!(wrapped.trust(), trust);
+        assert_eq!(wrapped.provenance(), provenance);
+
+        let decision = fw.evaluate(wrapped.trust(), sensitivity);
+        match (trust, sensitivity) {
+            (TrustLevel::TrustedSystem | TrustLevel::UserDirect, _)
+            | (_, ActionSensitivity::ReadOnly) => {
+                assert_eq!(decision, TaintDecision::Allow);
+            }
+            (
+                TrustLevel::UntrustedWebContent,
+                ActionSensitivity::CredentialAccess | ActionSensitivity::PaymentOrDestructive,
+            ) => {
+                assert!(matches!(decision, TaintDecision::Deny { .. }));
+            }
+            (TrustLevel::UntrustedWebContent | TrustLevel::ExternalToolOutput, _) => {
+                assert!(matches!(
+                    decision,
+                    TaintDecision::RequireHumanApproval { .. }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_navigation_policy_and_config_toml_no_panics() {
+    let mut rng = SplitMix64::new(0x4A71_9011_C100_0001);
+    let policy = NavigationPolicy::default();
+    let prefixes = [
+        "",
+        "http://",
+        "https://",
+        "file://",
+        "javascript:",
+        "data:text/html,",
+        "http://[::1]",
+        "http://127.0.0.1:",
+        "https://user:secret-token@",
+        "about:",
+    ];
+
+    for _ in 0..600 {
+        let prefix = prefixes[rng.gen_range(prefixes.len())];
+        let suffix = rng.gen_ascii_string(48);
+        let candidate = format!("{prefix}{suffix}");
+        let res = policy.validate_url(&candidate);
+        if let Err(err) = res {
+            let msg = err.to_string();
+            assert!(!msg.contains("secret-token"));
+        }
+
+        let random_toml = rng.gen_ascii_string(96);
+        let _ = BrowserConfig::from_toml(&random_toml);
+    }
+}

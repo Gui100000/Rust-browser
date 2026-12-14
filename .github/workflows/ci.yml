@@ -23,9 +23,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
-    name: Workspace Check & Test
-    runs-on: ubuntu-latest
+  workspace-matrix:
+    name: Workspace Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -42,11 +49,84 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-      - name: Test web-engine with adblock feature
-        run: cargo test -p web-engine --features adblock
+  no-default-features-matrix:
+    name: Minimal Build (${{ matrix.crate }} --no-default-features)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate:
+          - browser-core
+          - web-engine
+          - file-normalizer
+          - agent-mcp
+          - browser-migrator
+          - media-describer
+          - browser-ui
+          - browser-app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-  clippy:
-    name: Clippy Lint
+      - name: Install Rust stable toolchain with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check, test, and lint ${{ matrix.crate }} (--no-default-features)
+        run: |
+          cargo check -p ${{ matrix.crate }} --no-default-features
+          cargo test -p ${{ matrix.crate }} --no-default-features
+          cargo clippy -p ${{ matrix.crate }} --no-default-features --all-targets -- -D warnings
+
+  single-feature-matrix:
+    name: Feature Matrix (${{ matrix.crate }} / ${{ matrix.feature }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: web-engine
+            feature: js
+          - crate: web-engine
+            feature: layout
+          - crate: web-engine
+            feature: adblock
+          - crate: file-normalizer
+            feature: documents
+          - crate: file-normalizer
+            feature: pdf
+          - crate: file-normalizer
+            feature: search
+          - crate: file-normalizer
+            feature: ocr
+          - crate: browser-migrator
+            feature: desktop-profiles
+          - crate: browser-app
+            feature: desktop-profiles
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check, test, and lint ${{ matrix.crate }} (--features ${{ matrix.feature }})
+        run: |
+          cargo check -p ${{ matrix.crate }} --no-default-features --features ${{ matrix.feature }}
+          cargo test -p ${{ matrix.crate }} --no-default-features --features ${{ matrix.feature }}
+          cargo clippy -p ${{ matrix.crate }} --no-default-features --features ${{ matrix.feature }} --all-targets -- -D warnings
+
+  all-features-and-clippy:
+    name: Workspace All-Features Test & Clippy
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -60,11 +140,17 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Clippy across workspace
+      - name: Run Clippy across workspace (default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-  cross-device:
-    name: Cross-Device Portable Checks
+      - name: Run Clippy across workspace (all features)
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+      - name: Test workspace (all features)
+        run: cargo test --workspace --all-features
+
+  minimal-dependency-graph:
+    name: Verify Minimal Dependency Graphs (--no-default-features)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -75,31 +161,6 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Check & test browser-migrator (portable / no-default-features)
-        run: |
-          cargo check -p browser-migrator --no-default-features
-          cargo test -p browser-migrator --no-default-features
-
-      - name: Check & test web-engine (minimal / no-default-features)
-        run: |
-          cargo check -p web-engine --no-default-features
-          cargo test -p web-engine --no-default-features
-
-      - name: Check & test file-normalizer (minimal / no-default-features)
-        run: |
-          cargo check -p file-normalizer --no-default-features
-          cargo test -p file-normalizer --no-default-features
-
-      - name: Check & test agent-mcp (minimal / no-default-features)
-        run: |
-          cargo check -p agent-mcp --no-default-features
-          cargo test -p agent-mcp --no-default-features
-
-      - name: Check & test browser-app (mobile-embeddable / no-default-features)
-        run: |
-          cargo check -p browser-app --no-default-features
-          cargo test -p browser-app --no-default-features
 
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |

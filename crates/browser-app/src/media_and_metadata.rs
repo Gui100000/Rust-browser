@@ -5,29 +5,17 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use agent_mcp::AgentError;
-use browser_core::action_log::{
-    ActionActorSegment, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
-};
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, DeviceFormFactor, TabManager,
-    TrustLevel, redact_sensitive_text,
+    ActorIdentity, DeviceFormFactor, TabManager, TrustLevel, redact_sensitive_text,
 };
-use browser_ui::ai_inspector::{
-    BannedParticipantRecord, ChatModerationAction, ChatModerationCommand,
-};
-use browser_ui::media_editor_ui::{
-    LoadedMediaCaptureSummary, MediaCaptureKind, MediaExportFormatOption, MediaResizeModeOption,
-    PostCaptureMediaEditCommand,
-};
+use browser_ui::media_editor_ui::{LoadedMediaCaptureSummary, MediaCaptureKind};
 use browser_ui::metadata_inspector_ui::{
-    FileMetadataInspectorCommand, InspectedFileSummary, MetadataPropertyEntry,
-    SanitizedEmbeddedMetadataEntry,
+    InspectedFileSummary, MetadataPropertyEntry, SanitizedEmbeddedMetadataEntry,
 };
-use browser_ui::translation_ui::{AgentTranslationOverrideMode, TranslationOverrideCommand};
 use file_normalizer::{
-    ConversionRoute, DeviceClass, FileMetadataReport, FocalAnchor, FpsAdjustment, MediaEditRequest,
+    ConversionRoute, DeviceClass, FileMetadataReport, FpsAdjustment, MediaEditRequest,
     MediaEditResult, MediaFormat, MediaMetadata, MediaProperties, MetadataInspectionConfig,
-    ResampleFilter, ResizeMode, ResizeSpec, ZoomAdjustment,
+    ResampleFilter, ResizeSpec, ZoomAdjustment,
 };
 use web_engine::capture::{CaptureError, GranularScreenshotRequest, GranularScreenshotResult};
 use web_engine::recorder::{VideoContainerFormat, ViewportRecording};
@@ -292,11 +280,13 @@ pub fn project_metadata_report_to_ui_summary(
         .embedded_metadata
         .iter()
         .map(|entry| {
+            let redacted_val = redact_sensitive_text(&entry.value);
+            let was_redacted = entry.redacted || redacted_val != entry.value;
             SanitizedEmbeddedMetadataEntry::new(
                 &entry.key,
-                &entry.value,
+                &redacted_val,
                 &entry.source,
-                entry.redacted,
+                was_redacted,
             )
         })
         .collect();
@@ -315,28 +305,6 @@ pub fn project_metadata_report_to_ui_summary(
         embedded_metadata,
     }
     .sanitized()
-}
-
-const fn map_ui_resize_mode(mode: MediaResizeModeOption) -> ResizeMode {
-    match mode {
-        MediaResizeModeOption::Exact => ResizeMode::Exact,
-        MediaResizeModeOption::FitWithin => ResizeMode::FitWithin,
-        MediaResizeModeOption::Cover => ResizeMode::Cover,
-    }
-}
-
-fn map_ui_export_format(option: MediaExportFormatOption) -> MediaFormat {
-    match option {
-        MediaExportFormatOption::Png => MediaFormat::Png,
-        MediaExportFormatOption::Ppm => MediaFormat::Ppm,
-        MediaExportFormatOption::RawRgba => MediaFormat::RawRgba,
-        MediaExportFormatOption::AviPng => MediaFormat::AviPng,
-        MediaExportFormatOption::PngFrameSequence => MediaFormat::PngFrameSequence,
-        MediaExportFormatOption::Jpeg => MediaFormat::ExternalMedia("jpg".to_owned()),
-        MediaExportFormatOption::Webp => MediaFormat::ExternalMedia("webp".to_owned()),
-        MediaExportFormatOption::Mp4 => MediaFormat::ExternalMedia("mp4".to_owned()),
-        MediaExportFormatOption::Webm => MediaFormat::ExternalMedia("webm".to_owned()),
-    }
 }
 
 impl BrowserApp {
@@ -519,6 +487,7 @@ impl BrowserApp {
                     editor.validation_error = None;
                     editor.last_export_status = Some(status_label);
                 }
+                self.last_media_edit_result = Some(result.clone());
                 let export_name = format!("export.{}", result.metadata_report.canonical_extension);
                 let summary = project_metadata_report_to_ui_summary(
                     &result.metadata_report,
@@ -671,232 +640,5 @@ impl BrowserApp {
                 Err(err)
             }
         }
-    }
-
-    /// Executes a [`PostCaptureMediaEditCommand`] emitted by [`browser_ui::HeadlessUiShell`].
-    pub(crate) fn handle_post_capture_media_edit_command(
-        &mut self,
-        command: PostCaptureMediaEditCommand,
-    ) {
-        match command {
-            PostCaptureMediaEditCommand::ApplyAndExport {
-                capture_id,
-                zoom_factor,
-                focal_x,
-                focal_y,
-                target_width,
-                target_height,
-                resize_mode,
-                target_fps,
-                export_format,
-                intended_trust,
-            } => {
-                let zoom = ((zoom_factor - 1.0).abs() > f32::EPSILON).then(|| {
-                    ZoomAdjustment::zoom(
-                        zoom_factor,
-                        FocalAnchor::Normalized {
-                            x: focal_x,
-                            y: focal_y,
-                        },
-                    )
-                });
-                let resize = Some(ResizeSpec::new(
-                    target_width,
-                    target_height,
-                    map_ui_resize_mode(resize_mode),
-                ));
-                let fps_adjustment = target_fps.map(FpsAdjustment::new);
-                let target_fmt = map_ui_export_format(export_format);
-                let caller_trust = intended_trust.min(TrustLevel::UserDirect);
-                let _ = self.export_captured_media(
-                    &capture_id,
-                    zoom,
-                    resize,
-                    fps_adjustment,
-                    ResampleFilter::Bilinear,
-                    target_fmt,
-                    ActorIdentity::Human,
-                    caller_trust,
-                );
-            }
-            PostCaptureMediaEditCommand::ResetEdits { capture_id } => {
-                if let Some(summary) = self
-                    .capture_buffers
-                    .get(&capture_id)
-                    .map(CapturedMediaRecord::to_ui_summary)
-                {
-                    self.ui.load_media_capture(summary);
-                }
-            }
-        }
-    }
-
-    /// Executes a [`FileMetadataInspectorCommand`] emitted by [`browser_ui::HeadlessUiShell`].
-    pub(crate) fn handle_file_metadata_inspector_command(
-        &mut self,
-        command: FileMetadataInspectorCommand,
-    ) {
-        match command {
-            FileMetadataInspectorCommand::InspectFile {
-                file_ref,
-                intended_trust,
-            } => {
-                let trimmed = file_ref.trim();
-                if let Some(record) = self.capture_buffers.get(trimmed).cloned() {
-                    let file_name =
-                        format!("{}.{}", record.capture_id, record.source_format.extension());
-                    let caller_trust = intended_trust.min(TrustLevel::UserDirect);
-                    let _ = self.inspect_file_metadata(
-                        &record.bytes,
-                        Some(&file_name),
-                        Some(&record.provenance),
-                        ActorIdentity::Human,
-                        caller_trust,
-                    );
-                } else {
-                    self.ui.metadata_inspector_mut().last_error = Some(format!(
-                        "file reference '{}' is not loaded in the in-memory capture buffer",
-                        redact_sensitive_text(trimmed)
-                    ));
-                }
-            }
-            FileMetadataInspectorCommand::ClearInspection => {
-                let inspector = self.ui.metadata_inspector_mut();
-                inspector.active_file = None;
-                inspector.last_error = None;
-            }
-        }
-    }
-
-    /// Executes a [`TranslationOverrideCommand`] emitted by [`browser_ui::HeadlessUiShell`].
-    pub(crate) fn handle_translation_override_command(
-        &mut self,
-        command: TranslationOverrideCommand,
-    ) {
-        let (mode, trust) = match command {
-            TranslationOverrideCommand::SetAgentTranslationOverride {
-                override_mode,
-                intended_trust,
-            } => {
-                if intended_trust < TrustLevel::UserDirect {
-                    self.ui.translation_override_mut().last_error = Some(
-                        "translation override requires UserDirect human provenance".to_owned(),
-                    );
-                    return;
-                }
-                (override_mode, TrustLevel::UserDirect)
-            }
-            TranslationOverrideCommand::ResetToDefaultEnglish => (
-                AgentTranslationOverrideMode::DefaultEnglish,
-                TrustLevel::UserDirect,
-            ),
-        };
-        let badge = mode.badge_label();
-        self.ui.sync_agent_translation_override(mode);
-        let summary = format!("agent translation override updated: {badge}");
-        let mut audit = AuditRecord::new(
-            ActorIdentity::Human,
-            trust,
-            AuditEventKind::SensitiveAction,
-            AuditOutcome::Allowed,
-            summary.clone(),
-        );
-        if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
-            audit = audit.with_tab_id(tab_id);
-        }
-        self.orchestrator.audit_sink().record(audit);
-        let mut log_entry = BrowserActionLogEntry::new(
-            ActionActorSegment::Human,
-            "translation.override",
-            summary,
-            ActionSeverity::Info,
-            ActionOutcome::Succeeded,
-        )
-        .with_session_id(self.tabs.session_id().0.clone())
-        .with_trust_level(trust)
-        .with_tag("translation_override");
-        if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
-            log_entry = log_entry.with_tab_id(tab_id.0);
-        }
-        self.record_action_log(log_entry);
-    }
-
-    /// Executes a [`ChatModerationCommand`] emitted by [`browser_ui::HeadlessUiShell`].
-    pub(crate) fn handle_chat_moderation_command(&mut self, command: ChatModerationCommand) {
-        if command.intended_trust < TrustLevel::UserDirect {
-            return;
-        }
-        let participant_id = redact_sensitive_text(command.participant_id.trim());
-        if participant_id.is_empty() {
-            return;
-        }
-        let reason = command
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(redact_sensitive_text)
-            .unwrap_or_else(|| "Moderated by human operator".to_owned());
-
-        match command.action {
-            ChatModerationAction::InspectParticipant => {}
-            ChatModerationAction::BanParticipant => {
-                let mut banned = self.ui.ai_inspector().banned_participants.clone();
-                if !banned.iter().any(|r| r.participant_id == participant_id) {
-                    banned.push(BannedParticipantRecord {
-                        participant_id: participant_id.clone(),
-                        reason: reason.clone(),
-                    });
-                }
-                self.ui.sync_multi_agent_banned_participants(banned);
-            }
-            ChatModerationAction::UnbanParticipant => {
-                let mut banned = self.ui.ai_inspector().banned_participants.clone();
-                banned.retain(|r| r.participant_id != participant_id);
-                self.ui.sync_multi_agent_banned_participants(banned);
-            }
-            ChatModerationAction::SilenceParticipant => {
-                let inspector = self.ui.ai_inspector_mut();
-                if !inspector
-                    .silenced_participants
-                    .iter()
-                    .any(|id| id == &participant_id)
-                {
-                    inspector.silenced_participants.push(participant_id.clone());
-                    inspector.silenced_participants.sort();
-                }
-            }
-        }
-
-        let summary = format!(
-            "multi_agent_chat moderation action={:?} participant={participant_id} reason={reason}",
-            command.action
-        );
-        let mut audit = AuditRecord::new(
-            ActorIdentity::Human,
-            TrustLevel::UserDirect,
-            AuditEventKind::SensitiveAction,
-            AuditOutcome::Allowed,
-            summary.clone(),
-        );
-        if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
-            audit = audit.with_tab_id(tab_id);
-        }
-        self.orchestrator.audit_sink().record(audit);
-        let mut log_entry = BrowserActionLogEntry::new(
-            ActionActorSegment::Human,
-            "multi_agent_chat.moderate",
-            summary,
-            ActionSeverity::Info,
-            ActionOutcome::Succeeded,
-        )
-        .with_session_id(self.tabs.session_id().0.clone())
-        .with_target(&participant_id)
-        .with_trust_level(TrustLevel::UserDirect)
-        .with_tag("multi_agent_chat");
-        if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
-            log_entry = log_entry.with_tab_id(tab_id.0);
-        }
-        self.record_action_log(log_entry);
     }
 }

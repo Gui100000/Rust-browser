@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 pub mod audit;
+pub mod authorization;
 pub mod builtin_skills;
 pub mod circuit_breaker;
 pub mod config;
@@ -28,6 +29,12 @@ pub use audit::{
     ActorIdentity, AgentDisclosure, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
     DEFAULT_AUDIT_SINK_CAPACITY, InMemoryAuditSink, MAX_DEBUG_SUMMARY_CHARS,
     current_utc_timestamp_ms, redact_sensitive_text,
+};
+pub use authorization::{
+    AgentOAuthCookieJar, AuthorizationRiskAssessment, AuthorizedAgentCookie,
+    AuthorizedCookieParams, CookieSameSite, MAX_AUTH_IDENTIFIER_LEN, OAuthClientConfig,
+    OAuthClientMetadata, PersistentPreAuthorizationSnapshot, PreAuthorizationDecision,
+    PreAuthorizationRule, PreAuthorizationScope, PreAuthorizationStore, RiskLevel, TrustScore,
 };
 pub use builtin_skills::{
     MODERN_WEB_GUIDANCE_AGENT_NAME, MODERN_WEB_GUIDANCE_AGENT_SKILL_MD,

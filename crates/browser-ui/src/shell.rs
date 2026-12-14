@@ -427,7 +427,9 @@ mod tests {
     #[test]
     fn syncs_tab_tree_depth_roles_names_and_url_bar() {
         let mut tabs = InMemoryTabManager::new("session-a11y");
-        let root = tabs.create_tab("https://rust-lang.org");
+        let root = tabs
+            .create_tab("https://rust-lang.org")
+            .expect("root tab created");
         let child = tabs
             .create_child_tab(root, "https://doc.rust-lang.org/std/")
             .expect("child tab created");
@@ -474,7 +476,9 @@ mod tests {
     #[test]
     fn collapsing_ancestor_moves_keyboard_focus_to_collapsed_visible_ancestor() {
         let mut tabs = InMemoryTabManager::new("session-collapse");
-        let root = tabs.create_tab("https://root.example");
+        let root = tabs
+            .create_tab("https://root.example")
+            .expect("root tab created");
         let child = tabs
             .create_child_tab(root, "https://child.example")
             .expect("child created");
@@ -531,7 +535,9 @@ mod tests {
     #[test]
     fn keyboard_shortcuts_tree_navigation_and_unhandled_events() {
         let mut tabs = InMemoryTabManager::new("session-keys");
-        let root = tabs.create_tab("https://rust-lang.org");
+        let root = tabs
+            .create_tab("https://rust-lang.org")
+            .expect("root tab created");
         let child = tabs
             .create_child_tab(root, "https://docs.rs")
             .expect("child created");
@@ -699,7 +705,8 @@ mod tests {
     #[test]
     fn phone_compact_layout_retains_tab_tree_and_url_bar_models() {
         let mut tabs = InMemoryTabManager::new("session-phone");
-        tabs.create_tab("https://mobile.example");
+        tabs.create_tab("https://mobile.example")
+            .expect("mobile tab created");
 
         let mut shell = desktop_shell();
         shell.sync_tabs(&tabs.list_tabs());

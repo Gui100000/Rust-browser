@@ -15,8 +15,8 @@ pub mod semantic;
 pub use adblock::AdblockContentBlocker;
 pub use adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
 pub use backend::{
-    EngineError, MockWebEngine, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay,
-    WebEngineBackend,
+    EngineError, EngineNavigationPolicy, MockWebEngine, PureRustWebEngine, SetOfMarkItem,
+    SetOfMarkOverlay, WebEngineBackend,
 };
 pub use diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,

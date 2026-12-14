@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -21,6 +23,298 @@ pub enum EngineError {
 
     #[error("script evaluation failed: {0}")]
     ScriptError(String),
+}
+
+/// Self-contained Pure-Rust engine-level URL and SSRF navigation policy.
+///
+/// Enforces scheme allowlists (`http://`, `https://`, and exact `about:blank` by default),
+/// blocks private/loopback/metadata/CGNAT/ULA/IPv4-mapped-IPv6 targets, and optionally allows
+/// canonicalized `file://` paths contained within explicitly allowlisted directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineNavigationPolicy {
+    /// Whether exact `about:blank` navigation is permitted.
+    pub allow_about_blank: bool,
+    /// Blocks loopback, RFC1918, link-local/metadata, CGNAT, ULA, and IPv4-mapped IPv6 targets.
+    pub block_private_networks: bool,
+    /// Optional explicit allowlisted local directories for `file://` navigation (empty by default).
+    pub allowed_file_roots: Vec<PathBuf>,
+}
+
+impl Default for EngineNavigationPolicy {
+    fn default() -> Self {
+        Self {
+            allow_about_blank: true,
+            block_private_networks: true,
+            allowed_file_roots: Vec::new(),
+        }
+    }
+}
+
+enum ValidatedTarget {
+    AboutBlank,
+    Network(String),
+    LocalFile { url: String, canonical_path: PathBuf },
+}
+
+impl EngineNavigationPolicy {
+    /// Configures explicit allowlisted local directories for `file://` navigation.
+    #[must_use]
+    pub fn with_allowed_file_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_file_roots = roots;
+        self
+    }
+
+    /// Validates a resolved socket [`IpAddr`] against private/loopback/link-local/metadata ranges.
+    pub fn validate_resolved_ip(&self, ip: &IpAddr) -> Result<(), EngineError> {
+        if !self.block_private_networks {
+            return Ok(());
+        }
+        let forbidden = match ip {
+            IpAddr::V4(v4) => is_forbidden_ipv4(*v4),
+            IpAddr::V6(v6) => is_forbidden_ipv6(*v6),
+        };
+        if forbidden {
+            return Err(EngineError::NavigationFailed {
+                url: "<redacted>".to_owned(),
+                reason: "URL targets a forbidden private, loopback, or link-local IP address"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn blocked(reason: &str) -> EngineError {
+        EngineError::NavigationFailed {
+            url: "<redacted>".to_owned(),
+            reason: reason.to_owned(),
+        }
+    }
+
+    fn validate_url(&self, raw: &str) -> Result<ValidatedTarget, EngineError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Self::blocked("URL cannot be empty"));
+        }
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(Self::blocked(
+                "URL must not contain control characters or whitespace",
+            ));
+        }
+
+        if trimmed.eq_ignore_ascii_case("about:blank") {
+            if self.allow_about_blank {
+                return Ok(ValidatedTarget::AboutBlank);
+            }
+            return Err(Self::blocked("about:blank navigation is disabled by policy"));
+        }
+
+        let Some((scheme_raw, after_scheme)) = trimmed.split_once(':') else {
+            return Err(Self::blocked("URL is missing a scheme"));
+        };
+        let scheme = scheme_raw.to_ascii_lowercase();
+
+        if scheme == "file" {
+            return self.validate_file_url(after_scheme);
+        }
+
+        if scheme != "http" && scheme != "https" {
+            return Err(Self::blocked("URL uses a disallowed scheme"));
+        }
+
+        let Some(rest) = after_scheme.strip_prefix("//") else {
+            return Err(Self::blocked("URL is missing authority separator"));
+        };
+
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if authority.is_empty() {
+            return Err(Self::blocked("URL is missing a host"));
+        }
+        if authority.contains('\\') {
+            return Err(Self::blocked("URL authority contains invalid characters"));
+        }
+        if authority.contains('@') {
+            return Err(Self::blocked("URL authority must not contain userinfo"));
+        }
+
+        if let Some(after_open) = authority.strip_prefix('[') {
+            let Some((ipv6_str, remainder)) = after_open.split_once(']') else {
+                return Err(Self::blocked("URL has an unterminated IPv6 literal"));
+            };
+            if !remainder.is_empty() {
+                let Some(port_str) = remainder.strip_prefix(':') else {
+                    return Err(Self::blocked(
+                        "URL has an invalid IPv6 host/port separator",
+                    ));
+                };
+                if port_str.is_empty()
+                    || !port_str.bytes().all(|b| b.is_ascii_digit())
+                    || port_str.parse::<u16>().is_err()
+                {
+                    return Err(Self::blocked("URL has an invalid port"));
+                }
+            }
+            if ipv6_str.contains('%') {
+                return Err(Self::blocked("URL uses a zone-scoped IPv6 address"));
+            }
+            let ip = ipv6_str
+                .parse::<Ipv6Addr>()
+                .map_err(|_| Self::blocked("URL has an invalid IPv6 address"))?;
+            self.validate_resolved_ip(&IpAddr::V6(ip))?;
+            return Ok(ValidatedTarget::Network(trimmed.to_owned()));
+        }
+
+        let host = match authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                if port_str.is_empty()
+                    || !port_str.bytes().all(|b| b.is_ascii_digit())
+                    || port_str.parse::<u16>().is_err()
+                {
+                    return Err(Self::blocked(
+                        "URL has an invalid port or unbracketed IPv6 host",
+                    ));
+                }
+                h
+            }
+            None => authority,
+        };
+
+        if host.is_empty() || host.contains([':', '[', ']', '%']) {
+            return Err(Self::blocked("URL has an invalid host"));
+        }
+
+        let normalized = host.to_ascii_lowercase();
+        let normalized = normalized.trim_end_matches('.');
+        if normalized.is_empty() {
+            return Err(Self::blocked("URL has an empty host"));
+        }
+
+        if self.block_private_networks && is_forbidden_hostname(normalized) {
+            return Err(Self::blocked(
+                "URL targets a forbidden internal or loopback hostname",
+            ));
+        }
+
+        if let Ok(ipv4) = normalized.parse::<Ipv4Addr>() {
+            self.validate_resolved_ip(&IpAddr::V4(ipv4))?;
+            return Ok(ValidatedTarget::Network(trimmed.to_owned()));
+        }
+
+        if normalized.split('.').any(str::is_empty) {
+            return Err(Self::blocked("URL contains an empty domain label"));
+        }
+
+        if normalized
+            .rsplit('.')
+            .next()
+            .is_some_and(|last_label| last_label.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+        {
+            return Err(Self::blocked("URL uses a non-canonical numeric host"));
+        }
+
+        Ok(ValidatedTarget::Network(trimmed.to_owned()))
+    }
+
+    fn validate_file_url(&self, after_scheme: &str) -> Result<ValidatedTarget, EngineError> {
+        if self.allowed_file_roots.is_empty() {
+            return Err(Self::blocked("file:// navigation is disabled by policy"));
+        }
+        let Some(path_part) = after_scheme.strip_prefix("//") else {
+            return Err(Self::blocked(
+                "file:// URL must use standard file:///path syntax",
+            ));
+        };
+        if !path_part.starts_with('/') {
+            return Err(Self::blocked("file:// URL must not specify a remote host"));
+        }
+        if path_part.contains(['?', '#', '\\', '\0']) {
+            return Err(Self::blocked("file:// URL contains invalid path characters"));
+        }
+
+        let canonical_path = std::fs::canonicalize(Path::new(path_part))
+            .map_err(|_| Self::blocked("file:// target does not exist or cannot be canonicalized"))?;
+
+        let contained = self.allowed_file_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .is_ok_and(|canonical_root| canonical_path.starts_with(&canonical_root))
+        });
+
+        if !contained {
+            return Err(Self::blocked(
+                "file:// target escapes allowlisted directories",
+            ));
+        }
+
+        let url = format!("file://{}", canonical_path.display());
+        Ok(ValidatedTarget::LocalFile {
+            url,
+            canonical_path,
+        })
+    }
+}
+
+fn is_forbidden_hostname(normalized: &str) -> bool {
+    normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized == "local"
+        || normalized.ends_with(".local")
+        || normalized == "internal"
+        || normalized.ends_with(".internal")
+        || normalized == "ip6-localhost"
+        || normalized == "ip6-loopback"
+}
+
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_reserved = octets[0] >= 240;
+
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_this_network
+        || is_cgnat
+        || is_reserved
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    let first_segment = ip.segments()[0];
+    let is_unique_local = (first_segment & 0xfe00) == 0xfc00;
+    let is_link_local = (first_segment & 0xffc0) == 0xfe80;
+
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    if let Some(v4) = ip.to_ipv4() {
+        return is_forbidden_ipv4(v4);
+    }
+
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+}
+
+/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent DOM injection when
+/// interpolating untrusted text into fallback HTML markup.
+fn escape_html(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#x27;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 /// Single Set-of-Mark visual grounding label linking a numeric mark ID to a semantic node.
@@ -77,6 +371,7 @@ pub struct PureRustWebEngine {
     diagnostics: Vec<CompatibilityDiagnostic>,
     js_runtime: Box<dyn JsRuntime>,
     content_blocker: Box<dyn ContentBlocker>,
+    navigation_policy: EngineNavigationPolicy,
 }
 
 impl Default for PureRustWebEngine {
@@ -108,7 +403,15 @@ impl PureRustWebEngine {
             diagnostics: Vec::new(),
             js_runtime,
             content_blocker: Box::new(NoopContentBlocker),
+            navigation_policy: EngineNavigationPolicy::default(),
         }
+    }
+
+    /// Configures the engine-level [`EngineNavigationPolicy`].
+    #[must_use]
+    pub fn with_navigation_policy(mut self, policy: EngineNavigationPolicy) -> Self {
+        self.navigation_policy = policy;
+        self
     }
 
     /// Configures a custom [`ContentBlocker`] (e.g., `AdblockContentBlocker` when `adblock` feature is enabled).
@@ -171,58 +474,54 @@ impl PureRustWebEngine {
 
 impl WebEngineBackend for PureRustWebEngine {
     fn navigate(&mut self, url: &str) -> Result<(), EngineError> {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return Err(EngineError::NavigationFailed {
-                url: url.to_owned(),
-                reason: "URL cannot be empty".to_owned(),
-            });
-        }
+        let target = self.navigation_policy.validate_url(url)?;
 
-        let decision = self
-            .content_blocker
-            .check_request(trimmed, &self.url, "document");
-        if decision.blocked {
-            return Err(EngineError::NavigationFailed {
-                url: trimmed.to_owned(),
-                reason: format!(
-                    "blocked by content blocker ({})",
-                    decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
-                ),
-            });
-        }
-
-        if trimmed == "about:blank" {
-            self.load_html(
-                "about:blank",
-                "<html><head><title>Blank</title></head><body></body></html>",
-            );
-            return Ok(());
-        }
-
-        if let Some(html_payload) = trimmed.strip_prefix("data:text/html,") {
-            self.load_html(trimmed, html_payload);
-            return Ok(());
-        }
-
-        if let Some(file_path) = trimmed.strip_prefix("file://") {
-            let content = std::fs::read_to_string(file_path).map_err(|e| {
-                EngineError::NavigationFailed {
-                    url: trimmed.to_owned(),
-                    reason: format!("failed to read local file: {e}"),
+        match target {
+            ValidatedTarget::AboutBlank => {
+                self.load_html(
+                    "about:blank",
+                    "<html><head><title>Blank</title></head><body></body></html>",
+                );
+                Ok(())
+            }
+            ValidatedTarget::LocalFile {
+                url: canonical_url,
+                canonical_path,
+            } => {
+                let content = std::fs::read_to_string(&canonical_path).map_err(|e| {
+                    EngineError::NavigationFailed {
+                        url: "<redacted>".to_owned(),
+                        reason: format!("failed to read local file: {e}"),
+                    }
+                })?;
+                self.load_html(&canonical_url, &content);
+                Ok(())
+            }
+            ValidatedTarget::Network(validated_url) => {
+                let decision =
+                    self.content_blocker
+                        .check_request(&validated_url, &self.url, "document");
+                if decision.blocked {
+                    return Err(EngineError::NavigationFailed {
+                        url: validated_url,
+                        reason: format!(
+                            "blocked by content blocker ({})",
+                            decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
+                        ),
+                    });
                 }
-            })?;
-            self.load_html(trimmed, &content);
-            return Ok(());
-        }
 
-        // For remote URLs when no network fetcher is injected yet, initialize a minimal
-        // document shell at `url` so callers can subsequently feed fetched HTML via `load_html`.
-        let fallback_html = format!(
-            "<html><head><title>Page: {trimmed}</title></head><body><main><h1>{trimmed}</h1></main></body></html>"
-        );
-        self.load_html(trimmed, &fallback_html);
-        Ok(())
+                // For remote URLs when no network fetcher is injected yet, initialize a minimal
+                // document shell at `url` with HTML-escaped text so untrusted URLs cannot inject
+                // DOM elements into `SemanticGraph`.
+                let escaped = escape_html(&validated_url);
+                let fallback_html = format!(
+                    "<html><head><title>Page: {escaped}</title></head><body><main><h1>{escaped}</h1></main></body></html>"
+                );
+                self.load_html(&validated_url, &fallback_html);
+                Ok(())
+            }
+        }
     }
 
     fn current_url(&self) -> &str {
@@ -306,6 +605,7 @@ pub struct MockWebEngine {
     url: String,
     graph: SemanticGraph,
     diagnostics: Vec<CompatibilityDiagnostic>,
+    navigation_policy: EngineNavigationPolicy,
 }
 
 impl Default for MockWebEngine {
@@ -322,7 +622,15 @@ impl MockWebEngine {
             url: "about:blank".to_owned(),
             graph: SemanticGraph::new("about:blank", "Blank"),
             diagnostics: Vec::new(),
+            navigation_policy: EngineNavigationPolicy::default(),
         }
+    }
+
+    /// Configures the engine-level [`EngineNavigationPolicy`].
+    #[must_use]
+    pub fn with_navigation_policy(mut self, policy: EngineNavigationPolicy) -> Self {
+        self.navigation_policy = policy;
+        self
     }
 
     /// Replaces the current mock semantic graph (useful for deterministic testing).
@@ -339,18 +647,16 @@ impl MockWebEngine {
 
 impl WebEngineBackend for MockWebEngine {
     fn navigate(&mut self, url: &str) -> Result<(), EngineError> {
-        if url.trim().is_empty() {
-            return Err(EngineError::NavigationFailed {
-                url: url.to_owned(),
-                reason: "URL cannot be empty".to_owned(),
-            });
-        }
-        self.url = url.to_owned();
-        let mut graph = SemanticGraph::new(url, format!("Page: {url}"));
+        let validated_url = match self.navigation_policy.validate_url(url)? {
+            ValidatedTarget::AboutBlank => "about:blank".to_owned(),
+            ValidatedTarget::Network(u) | ValidatedTarget::LocalFile { url: u, .. } => u,
+        };
+        self.url = validated_url.clone();
+        let mut graph = SemanticGraph::new(validated_url.clone(), format!("Page: {validated_url}"));
         graph.upsert_node(SemanticNode {
             id: NodeId(1),
             role: AriaRole::Document,
-            text: format!("Loaded {url}"),
+            text: format!("Loaded {validated_url}"),
             attributes: BTreeMap::new(),
             children: vec![NodeId(2)],
             bounds: Some(BoundingBox {
@@ -528,5 +834,128 @@ mod tests {
             PureRustWebEngine::new().with_js_runtime(Box::new(crate::js::DisabledJsRuntime));
         let err = engine.evaluate_script("1 + 1").unwrap_err();
         assert!(matches!(err, EngineError::ScriptError(_)));
+    }
+
+    #[test]
+    fn engines_block_ssrf_and_dangerous_schemes_without_mutating_state() {
+        let mut pure = PureRustWebEngine::new();
+        let mut mock = MockWebEngine::new();
+
+        let forbidden_urls = [
+            "http://169.254.169.254/ssrf-marker",
+            "http://127.0.0.1:1/ssrf-marker",
+            "http://[::1]/ssrf-marker",
+            "http://[::ffff:127.0.0.1]/ssrf-marker",
+            "http://10.0.0.1/ssrf-marker",
+            "http://172.16.0.1/ssrf-marker",
+            "http://192.168.1.1/ssrf-marker",
+            "http://localhost/admin",
+            "http://service.local/",
+            "http://metadata.google.internal/",
+            "file:///tmp/ssrf-marker",
+            "javascript:void(0)",
+            "data:text/html,<button>Injected</button>",
+            "http://example.com@127.0.0.1/",
+        ];
+
+        for bad_url in forbidden_urls {
+            assert!(
+                matches!(pure.navigate(bad_url), Err(EngineError::NavigationFailed { .. })),
+                "PureRustWebEngine::navigate must reject '{bad_url}'"
+            );
+            assert_eq!(pure.current_url(), "about:blank");
+
+            assert!(
+                matches!(mock.navigate(bad_url), Err(EngineError::NavigationFailed { .. })),
+                "MockWebEngine::navigate must reject '{bad_url}'"
+            );
+            assert_eq!(mock.current_url(), "about:blank");
+        }
+    }
+
+    #[test]
+    fn pure_rust_engine_escapes_html_in_fallback_markup_preventing_dom_injection() {
+        let mut engine = PureRustWebEngine::new();
+        let payload_url =
+            "https://example.org/?q=<button>Injected</button><script>alert(1)</script>&a=\"b\"'c'";
+        engine
+            .navigate(payload_url)
+            .expect("public https URL should navigate");
+
+        let graph = engine.extract_semantic_graph();
+        assert!(
+            !graph.nodes.values().any(|n| n.role == AriaRole::Button),
+            "HTML-bearing URL must not inject interactive Button nodes into SemanticGraph"
+        );
+        assert!(
+            graph.title.contains("<button>Injected</button>"),
+            "escaped text should decode as plain title text, got: {}",
+            graph.title
+        );
+        let som = engine.capture_set_of_mark(1280, 720);
+        assert!(
+            som.items.is_empty(),
+            "no injected interactive Set-of-Mark items should appear"
+        );
+    }
+
+    #[test]
+    fn pure_rust_engine_enforces_canonical_file_root_containment_when_enabled() {
+        let base = std::env::temp_dir().join(format!(
+            "rust_browser_engine_file_root_test_{}",
+            std::process::id()
+        ));
+        let allowed_dir = base.join("allowed");
+        let outside_dir = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&allowed_dir).expect("create allowed dir");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        let allowed_file = allowed_dir.join("page.html");
+        let outside_file = outside_dir.join("secret.html");
+        std::fs::write(
+            &allowed_file,
+            "<html><head><title>Local OK</title></head><body><h1>Safe Local</h1></body></html>",
+        )
+        .expect("write allowed file");
+        std::fs::write(&outside_file, "<html><body>TOP SECRET</body></html>")
+            .expect("write outside file");
+
+        let policy =
+            EngineNavigationPolicy::default().with_allowed_file_roots(vec![allowed_dir.clone()]);
+        let mut engine = PureRustWebEngine::new().with_navigation_policy(policy);
+
+        // Allowed file inside root loads cleanly
+        let ok_url = format!("file://{}", allowed_file.display());
+        engine
+            .navigate(&ok_url)
+            .expect("allowlisted local file should load");
+        assert_eq!(engine.extract_semantic_graph().title, "Local OK");
+
+        // Path traversal escaping root is blocked
+        let traversal_url = format!(
+            "file://{}/../outside/secret.html",
+            allowed_dir.display()
+        );
+        assert!(matches!(
+            engine.navigate(&traversal_url),
+            Err(EngineError::NavigationFailed { .. })
+        ));
+        assert_eq!(engine.extract_semantic_graph().title, "Local OK");
+
+        // Symlink escaping root is blocked
+        #[cfg(unix)]
+        {
+            let link_path = allowed_dir.join("escape.html");
+            std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
+            let symlink_url = format!("file://{}", link_path.display());
+            assert!(matches!(
+                engine.navigate(&symlink_url),
+                Err(EngineError::NavigationFailed { .. })
+            ));
+            assert_eq!(engine.extract_semantic_graph().title, "Local OK");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

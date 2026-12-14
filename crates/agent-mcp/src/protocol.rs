@@ -29,6 +29,9 @@ pub enum AgentError {
     #[error("human approval required by taint firewall: {0}")]
     HumanApprovalRequired(String),
 
+    #[error("navigation blocked by policy: {0}")]
+    NavigationBlocked(String),
+
     #[error("protocol error: {0}")]
     Protocol(String),
 }

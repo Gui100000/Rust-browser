@@ -56,20 +56,21 @@ impl BrowserApp {
             ExecutionMode::Headless => ControlMode::HeadlessGrounding,
             ExecutionMode::Gui => ControlMode::HumanGui,
         };
-        let initial_url =
-            if browser_core::config::validate_safe_url(&config.default_homepage).is_ok() {
-                config.default_homepage.trim().to_owned()
-            } else {
-                "about:blank".to_owned()
-            };
-        let mut tabs = InMemoryTabManager::new("default-session");
-        tabs.create_tab(initial_url);
+        let initial_url = match config.navigation.validate_url(&config.default_homepage) {
+            Ok(validated) => validated.into_inner(),
+            Err(_) => "about:blank".to_owned(),
+        };
+        let mut tabs = InMemoryTabManager::new("default-session")
+            .with_navigation_policy(config.navigation.clone());
+        tabs.create_tab(initial_url)
+            .expect("validated initial homepage or about:blank should open");
 
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
-        let orchestrator = SharedStateOrchestrator::with_taint_firewall(
+        let orchestrator = SharedStateOrchestrator::with_policies(
             MockWebEngine::new(),
             initial_control_mode,
             taint_firewall,
+            config.navigation.clone(),
         );
         let ui = HeadlessUiShell::new(viewport, orchestrator.handoff().state());
 
@@ -102,8 +103,9 @@ impl BrowserApp {
         self.ui.update_viewport(viewport, safe_area);
     }
 
-    /// Opens a new tab in the shared session manager.
-    pub fn open_tab(&mut self, url: impl Into<String>) -> TabId {
+    /// Opens a new tab in the shared session manager after validating `url` against the
+    /// configured [`browser_core::NavigationPolicy`].
+    pub fn open_tab(&mut self, url: impl Into<String>) -> Result<TabId, CoreError> {
         self.tabs.create_tab(url)
     }
 
@@ -185,7 +187,8 @@ mod tests {
         assert_eq!(initial.active_tab_count, 1);
 
         // Hot-swap Headless -> GUI without dropping tab state
-        app.open_tab("https://rust-lang.org");
+        app.open_tab("https://rust-lang.org")
+            .expect("public https URL should open");
         app.hot_swap_mode(ExecutionMode::Gui);
         let after_gui = app.status_summary();
         assert_eq!(after_gui.execution_mode, ExecutionMode::Gui);
@@ -370,5 +373,35 @@ mod tests {
             app.status_summary().handoff_badge,
             "Waiting for Human (Zero-Token Sleep)"
         );
+    }
+
+    #[test]
+    fn open_tab_rejects_ssrf_and_dangerous_schemes_without_adding_tabs() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        assert_eq!(app.status_summary().active_tab_count, 1);
+
+        for bad_url in [
+            "http://169.254.169.254/ssrf-marker",
+            "http://127.0.0.1:1/ssrf-marker",
+            "http://[::1]/ssrf-marker",
+            "http://[::ffff:127.0.0.1]/ssrf-marker",
+            "http://10.0.0.1/ssrf-marker",
+            "http://192.168.1.1/ssrf-marker",
+            "http://localhost/admin",
+            "file:///tmp/ssrf-marker",
+            "javascript:void(0)",
+            "data:text/html,test",
+        ] {
+            assert!(
+                matches!(app.open_tab(bad_url), Err(CoreError::NavigationBlocked(_))),
+                "BrowserApp::open_tab must reject '{bad_url}'"
+            );
+        }
+
+        assert_eq!(app.status_summary().active_tab_count, 1);
     }
 }

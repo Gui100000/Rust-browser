@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::url_policy::NavigationPolicy;
 
 /// Unique identifier for a browser tab within a shared session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -44,7 +45,7 @@ pub struct TabSummary {
 /// Platform-agnostic tab and session manager abstraction.
 pub trait TabManager: Send + Sync {
     fn session_id(&self) -> &SessionId;
-    fn create_tab(&mut self, initial_url: impl Into<String>) -> TabId;
+    fn create_tab(&mut self, initial_url: impl Into<String>) -> Result<TabId, CoreError>;
     fn create_child_tab(
         &mut self,
         parent_id: TabId,
@@ -53,7 +54,7 @@ pub trait TabManager: Send + Sync {
         if self.get_tab(parent_id).is_none() {
             return Err(CoreError::TabNotFound(parent_id));
         }
-        Ok(self.create_tab(url))
+        self.create_tab(url)
     }
     fn set_tab_expanded(&mut self, tab_id: TabId, _expanded: bool) -> Result<(), CoreError> {
         if self.get_tab(tab_id).is_none() {
@@ -77,6 +78,7 @@ pub struct InMemoryTabManager {
     next_id: u64,
     active_tab_id: Option<TabId>,
     tabs: BTreeMap<TabId, TabSummary>,
+    navigation_policy: NavigationPolicy,
 }
 
 impl InMemoryTabManager {
@@ -88,10 +90,32 @@ impl InMemoryTabManager {
             next_id: 1,
             active_tab_id: None,
             tabs: BTreeMap::new(),
+            navigation_policy: NavigationPolicy::default(),
         }
     }
 
-    fn insert_tab(&mut self, parent_id: Option<TabId>, initial_url: impl Into<String>) -> TabId {
+    /// Configures the [`NavigationPolicy`] enforced on tab creation and URL updates.
+    #[must_use]
+    pub fn with_navigation_policy(mut self, policy: NavigationPolicy) -> Self {
+        self.navigation_policy = policy;
+        self
+    }
+
+    /// Returns a shared reference to the active [`NavigationPolicy`].
+    #[must_use]
+    pub const fn navigation_policy(&self) -> &NavigationPolicy {
+        &self.navigation_policy
+    }
+
+    fn insert_tab(
+        &mut self,
+        parent_id: Option<TabId>,
+        initial_url: impl Into<String>,
+    ) -> Result<TabId, CoreError> {
+        let raw_url = initial_url.into();
+        let validated = self.navigation_policy.validate_url(&raw_url)?;
+        let url = validated.into_inner();
+
         let id = TabId(self.next_id);
         self.next_id += 1;
 
@@ -99,7 +123,6 @@ impl InMemoryTabManager {
             tab.active = false;
         }
 
-        let url = initial_url.into();
         let summary = TabSummary {
             id,
             title: url.clone(),
@@ -111,7 +134,7 @@ impl InMemoryTabManager {
         };
         self.tabs.insert(id, summary);
         self.active_tab_id = Some(id);
-        id
+        Ok(id)
     }
 }
 
@@ -120,7 +143,7 @@ impl TabManager for InMemoryTabManager {
         &self.session_id
     }
 
-    fn create_tab(&mut self, initial_url: impl Into<String>) -> TabId {
+    fn create_tab(&mut self, initial_url: impl Into<String>) -> Result<TabId, CoreError> {
         self.insert_tab(None, initial_url)
     }
 
@@ -132,7 +155,7 @@ impl TabManager for InMemoryTabManager {
         if !self.tabs.contains_key(&parent_id) {
             return Err(CoreError::TabNotFound(parent_id));
         }
-        Ok(self.insert_tab(Some(parent_id), url))
+        self.insert_tab(Some(parent_id), url)
     }
 
     fn set_tab_expanded(&mut self, tab_id: TabId, expanded: bool) -> Result<(), CoreError> {
@@ -174,8 +197,10 @@ impl TabManager for InMemoryTabManager {
     }
 
     fn update_tab_url(&mut self, id: TabId, url: impl Into<String>) -> Result<(), CoreError> {
+        let raw_url = url.into();
+        let validated = self.navigation_policy.validate_url(&raw_url)?;
         let tab = self.tabs.get_mut(&id).ok_or(CoreError::TabNotFound(id))?;
-        tab.url = url.into();
+        tab.url = validated.into_inner();
         Ok(())
     }
 
@@ -205,8 +230,12 @@ mod tests {
     #[test]
     fn creates_activates_and_closes_tabs() {
         let mut manager = InMemoryTabManager::new("session-1");
-        let t1 = manager.create_tab("https://rust-lang.org");
-        let t2 = manager.create_tab("https://docs.rs");
+        let t1 = manager
+            .create_tab("https://rust-lang.org")
+            .expect("tab 1 should be created");
+        let t2 = manager
+            .create_tab("https://docs.rs")
+            .expect("tab 2 should be created");
 
         assert_eq!(manager.active_tab().map(|t| t.id), Some(t2));
         manager.activate_tab(t1).expect("tab 1 should activate");
@@ -220,7 +249,9 @@ mod tests {
     #[test]
     fn creates_child_tabs_and_toggles_expanded_state() {
         let mut manager = InMemoryTabManager::new("session-tree");
-        let root = manager.create_tab("https://rust-lang.org");
+        let root = manager
+            .create_tab("https://rust-lang.org")
+            .expect("root tab should be created");
         let child = manager
             .create_child_tab(root, "https://doc.rust-lang.org")
             .expect("child tab should be created under existing root");
@@ -263,7 +294,9 @@ mod tests {
     #[test]
     fn closing_parent_tab_reparents_direct_children_without_orphans() {
         let mut manager = InMemoryTabManager::new("session-reparent");
-        let root = manager.create_tab("https://root.example");
+        let root = manager
+            .create_tab("https://root.example")
+            .expect("root tab should be created");
         let middle = manager
             .create_child_tab(root, "https://middle.example")
             .expect("middle child created");
@@ -311,5 +344,57 @@ mod tests {
         assert_eq!(summary.id, TabId(7));
         assert_eq!(summary.parent_id, None);
         assert!(summary.expanded);
+    }
+
+    #[test]
+    fn tab_manager_rejects_ssrf_and_dangerous_schemes_without_mutating_state() {
+        let mut manager = InMemoryTabManager::new("session-ssrf");
+        let tab_id = manager
+            .create_tab("about:blank")
+            .expect("about:blank should be allowed");
+
+        let forbidden_urls = [
+            "http://169.254.169.254/ssrf-marker",
+            "http://127.0.0.1:1/ssrf-marker",
+            "http://[::1]/ssrf-marker",
+            "http://[::ffff:127.0.0.1]/ssrf-marker",
+            "http://10.0.0.1/ssrf-marker",
+            "http://192.168.1.1/ssrf-marker",
+            "http://localhost/admin",
+            "file:///tmp/ssrf-marker",
+            "javascript:void(0)",
+            "data:text/html,test",
+        ];
+
+        for bad_url in forbidden_urls {
+            assert!(
+                matches!(
+                    manager.create_tab(bad_url),
+                    Err(CoreError::NavigationBlocked(_))
+                ),
+                "create_tab must reject '{bad_url}'"
+            );
+            assert!(
+                matches!(
+                    manager.create_child_tab(tab_id, bad_url),
+                    Err(CoreError::NavigationBlocked(_))
+                ),
+                "create_child_tab must reject '{bad_url}'"
+            );
+            assert!(
+                matches!(
+                    manager.update_tab_url(tab_id, bad_url),
+                    Err(CoreError::NavigationBlocked(_))
+                ),
+                "update_tab_url must reject '{bad_url}'"
+            );
+        }
+
+        // State must remain completely unchanged
+        assert_eq!(manager.list_tabs().len(), 1);
+        assert_eq!(
+            manager.get_tab(tab_id).expect("tab exists").url,
+            "about:blank"
+        );
     }
 }

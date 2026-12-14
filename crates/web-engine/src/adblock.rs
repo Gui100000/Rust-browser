@@ -24,6 +24,16 @@ impl BlockDecision {
             exception: None,
         }
     }
+
+    /// Returns a fail-closed block decision with an explanatory reason.
+    #[must_use]
+    pub fn block(reason: impl Into<String>) -> Self {
+        Self {
+            blocked: true,
+            matched_filter: Some(reason.into()),
+            exception: None,
+        }
+    }
 }
 
 /// Modular content-blocking trait for network requests.
@@ -81,10 +91,10 @@ impl ContentBlocker for AdblockContentBlocker {
         let Ok(request) =
             adblock::request::Request::new(request_url, source_url, request_type, "GET")
         else {
-            return BlockDecision::allow();
+            return BlockDecision::block("fail-closed: invalid request URL");
         };
         let Ok(engine) = self.engine.lock() else {
-            return BlockDecision::allow();
+            return BlockDecision::block("fail-closed: content blocker lock poisoned");
         };
         let result = engine.check_network_request(&request);
         BlockDecision {
@@ -115,5 +125,22 @@ mod tests {
             "script",
         );
         assert!(!allowed.blocked);
+    }
+
+    #[test]
+    fn adblock_engine_fails_closed_on_malformed_request_urls() {
+        let blocker = AdblockContentBlocker::from_filter_list("||ads.example.com^\n");
+        for malformed in ["", "not-a-valid-url", "://missing-scheme", "http://"] {
+            let decision = blocker.check_request(
+                malformed,
+                "https://news.example.org/article",
+                "document",
+            );
+            assert!(
+                decision.blocked,
+                "expected malformed URL '{malformed}' to fail closed as blocked"
+            );
+            assert!(decision.matched_filter.is_some());
+        }
     }
 }

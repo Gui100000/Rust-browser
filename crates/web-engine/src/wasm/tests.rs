@@ -42,8 +42,20 @@ fn wasm_execution_limits_defaults_and_clamping() {
     assert_eq!(defaults.max_module_bytes, 4 * 1024 * 1024);
     assert_eq!(defaults.max_fuel, 1_000_000);
     assert_eq!(defaults.max_memory_bytes, 16 * 1024 * 1024);
+    assert_eq!(
+        defaults.max_table_elements,
+        WasmExecutionLimits::DEFAULT_MAX_TABLE_ELEMENTS
+    );
+    assert_eq!(defaults.max_tables, WasmExecutionLimits::DEFAULT_MAX_TABLES);
+    assert_eq!(
+        defaults.max_memories,
+        WasmExecutionLimits::DEFAULT_MAX_MEMORIES
+    );
 
-    let too_low = WasmExecutionLimits::new(0, 0, 0);
+    let too_low = WasmExecutionLimits::new(0, 0, 0)
+        .with_max_table_elements(0)
+        .with_max_tables(0)
+        .with_max_memories(0);
     assert_eq!(
         too_low.max_module_bytes,
         WasmExecutionLimits::MIN_MODULE_BYTES
@@ -53,8 +65,17 @@ fn wasm_execution_limits_defaults_and_clamping() {
         too_low.max_memory_bytes,
         WasmExecutionLimits::MIN_MEMORY_BYTES
     );
+    assert_eq!(
+        too_low.max_table_elements,
+        WasmExecutionLimits::MIN_TABLE_ELEMENTS
+    );
+    assert_eq!(too_low.max_tables, WasmExecutionLimits::MIN_TABLES);
+    assert_eq!(too_low.max_memories, WasmExecutionLimits::MIN_MEMORIES);
 
-    let too_high = WasmExecutionLimits::new(usize::MAX, u64::MAX, usize::MAX);
+    let too_high = WasmExecutionLimits::new(usize::MAX, u64::MAX, usize::MAX)
+        .with_max_table_elements(usize::MAX)
+        .with_max_tables(usize::MAX)
+        .with_max_memories(usize::MAX);
     assert_eq!(
         too_high.max_module_bytes,
         WasmExecutionLimits::MAX_MODULE_BYTES_CAP
@@ -64,14 +85,26 @@ fn wasm_execution_limits_defaults_and_clamping() {
         too_high.max_memory_bytes,
         WasmExecutionLimits::MAX_MEMORY_BYTES_CAP
     );
+    assert_eq!(
+        too_high.max_table_elements,
+        WasmExecutionLimits::MAX_TABLE_ELEMENTS_CAP
+    );
+    assert_eq!(too_high.max_tables, WasmExecutionLimits::MAX_TABLES_CAP);
+    assert_eq!(too_high.max_memories, WasmExecutionLimits::MAX_MEMORIES_CAP);
 
     let customized = WasmExecutionLimits::default()
         .with_max_module_bytes(1024)
         .with_max_fuel(50_000)
-        .with_max_memory_bytes(128 * 1024);
+        .with_max_memory_bytes(128 * 1024)
+        .with_max_table_elements(2_048)
+        .with_max_tables(4)
+        .with_max_memories(2);
     assert_eq!(customized.max_module_bytes, 1024);
     assert_eq!(customized.max_fuel, 50_000);
     assert_eq!(customized.max_memory_bytes, 128 * 1024);
+    assert_eq!(customized.max_table_elements, 2_048);
+    assert_eq!(customized.max_tables, 4);
+    assert_eq!(customized.max_memories, 2);
 }
 
 #[test]
@@ -353,5 +386,66 @@ mod wasmi_tests {
                 && d.message.contains("wasi:cli/stdout")
                 && d.message.contains("wasi:io/streams")
         }));
+    }
+
+    #[test]
+    fn aggregate_store_limiter_rolls_back_failed_grows_and_prevents_overflow() {
+        use wasmi::ResourceLimiter as _;
+
+        use super::runtime::{
+            AggregateStoreLimiter, DEFAULT_MAX_INSTANCES, TABLE_ELEMENT_HOST_BYTES,
+        };
+
+        let limits = WasmExecutionLimits::default()
+            .with_max_memory_bytes(128 * 1024)
+            .with_max_table_elements(1_000)
+            .with_max_tables(3)
+            .with_max_memories(4);
+        let mut limiter = AggregateStoreLimiter::from_limits(&limits);
+
+        // Hard entity caps instead of wasmi's 10_000 defaults.
+        assert_eq!(limiter.instances(), DEFAULT_MAX_INSTANCES);
+        assert_eq!(limiter.tables(), 3);
+        assert_eq!(limiter.memories(), 4);
+
+        // Approved memory grow is accounted, then rolled back on memory_grow_failed.
+        assert!(
+            limiter
+                .memory_growing(0, 64 * 1024, None)
+                .expect("valid memory grow should not error")
+        );
+        assert_eq!(limiter.allocated_bytes(), 64 * 1024);
+        limiter
+            .memory_grow_failed(&wasmi::errors::MemoryError::OutOfSystemMemory)
+            .expect("rollback must succeed");
+        assert_eq!(limiter.allocated_bytes(), 0);
+
+        // Approved table grow is accounted, then rolled back on table_grow_failed.
+        assert!(
+            limiter
+                .table_growing(0, 500, None)
+                .expect("valid table grow should not error")
+        );
+        assert_eq!(limiter.allocated_table_elements(), 500);
+        assert_eq!(limiter.allocated_bytes(), 500 * TABLE_ELEMENT_HOST_BYTES);
+        limiter
+            .table_grow_failed(&wasmi::errors::TableError::GrowOutOfBounds)
+            .expect("table rollback must succeed");
+        assert_eq!(limiter.allocated_table_elements(), 0);
+        assert_eq!(limiter.allocated_bytes(), 0);
+
+        // Checked arithmetic rejects usize::MAX without wrapping or panicking.
+        assert!(
+            !limiter
+                .memory_growing(0, usize::MAX, None)
+                .expect("overflowing memory grow must return Ok(false)")
+        );
+        assert!(
+            !limiter
+                .table_growing(0, usize::MAX, None)
+                .expect("overflowing table grow must return Ok(false)")
+        );
+        assert_eq!(limiter.allocated_bytes(), 0);
+        assert_eq!(limiter.allocated_table_elements(), 0);
     }
 }

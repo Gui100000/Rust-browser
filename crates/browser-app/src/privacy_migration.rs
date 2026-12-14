@@ -6,9 +6,8 @@ use std::path::Path;
 
 use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, ClearBrowsingDataScope, CoreError,
-    DownloadId, DownloadItem as CoreDownloadItem, ErasureReceipt, HistoryEntryId, InMemoryHookBus,
-    InMemorySkillRegistry, LifecycleEvent, LifecycleHook, SessionId, SkillManifest, SkillRegistry,
-    TabId, TabManager, TrustLevel,
+    ErasureReceipt, InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook,
+    SessionId, SkillManifest, SkillRegistry, TabId, TabManager, TrustLevel,
 };
 use browser_migrator::{ExportSelection, PortableMigrationBundle, PortableMigrator};
 use file_normalizer::{NormalizationInput, NormalizedBundle};
@@ -96,33 +95,6 @@ impl BrowserApp {
         self.orchestrator.audit_sink().record(audit);
 
         receipt
-    }
-
-    /// Removes a single browsing history entry by [`HistoryEntryId`] and synchronizes the
-    /// History drawer model.
-    pub fn remove_history_entry(&mut self, id: HistoryEntryId) -> bool {
-        let removed = self.browsing_history.delete_entry(id);
-        if removed {
-            self.sync_history_drawer();
-        }
-        removed
-    }
-
-    /// Clears all entries from [`Self::browsing_history_store`] and synchronizes the History
-    /// drawer model.
-    pub fn clear_browsing_history(&mut self) -> usize {
-        let removed = self.browsing_history.clear();
-        self.sync_history_drawer();
-        removed
-    }
-
-    /// Removes a tracked download by [`DownloadId`] and synchronizes the Downloads drawer model.
-    pub fn remove_download(&mut self, id: DownloadId) -> Option<CoreDownloadItem> {
-        let removed = self.downloads.remove(id);
-        if removed.is_some() {
-            self.sync_downloads_drawer();
-        }
-        removed
     }
 
     /// Rotates the shared [`SessionId`] in [`browser_core::InMemoryTabManager`], keeps

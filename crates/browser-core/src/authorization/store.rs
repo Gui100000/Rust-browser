@@ -210,8 +210,8 @@ pub enum PreAuthorizationDecision {
 /// - Only [`TrustLevel::UserDirect`] or [`TrustLevel::TrustedSystem`] may mint grants; attempts
 ///   from [`TrustLevel::UntrustedWebContent`] or [`TrustLevel::ExternalToolOutput`] fail with
 ///   [`CoreError::TaintBlocked`].
-/// - [`TrustLevel::UntrustedWebContent`] can never bypass credential/payment blocks or exceed a
-///   grant's human-approved [`ActionRiskLevel`] ceiling.
+/// - [`TrustLevel::UntrustedWebContent`] is unconditionally denied before grant lookup so it can
+///   never match or consume any pre-authorization grant regardless of claimed sensitivity.
 /// - Finite grants (`AllowOnce`, `AllowTimes`) are atomically decremented under a write lock.
 ///
 /// # Examples
@@ -443,18 +443,12 @@ impl PreAuthorizationStore {
             });
         }
 
-        // Fail-closed invariant matching DefaultTaintFirewall: untrusted web content can never
-        // trigger credential access or payment/destructive actions regardless of grants.
-        if source_trust == TrustLevel::UntrustedWebContent
-            && matches!(
-                sensitivity,
-                ActionSensitivity::CredentialAccess | ActionSensitivity::PaymentOrDestructive
-            )
-        {
+        // Fail-closed invariant: untrusted web content can never match or consume
+        // pre-authorization grants regardless of claimed sensitivity.
+        if source_trust == TrustLevel::UntrustedWebContent {
             return Ok(PreAuthorizationDecision::Denied {
-                reason:
-                    "untrusted web content cannot execute credential or payment/destructive actions"
-                        .to_owned(),
+                reason: "untrusted web content cannot match or consume pre-authorization grants"
+                    .to_owned(),
             });
         }
 
@@ -510,17 +504,6 @@ impl PreAuthorizationStore {
             return Ok(PreAuthorizationDecision::Denied {
                 reason: format!(
                     "assessed risk level '{}' (score {}) exceeds the human-approved grant ceiling",
-                    assessment.level, assessment.score
-                ),
-            });
-        }
-
-        if source_trust == TrustLevel::UntrustedWebContent
-            && assessment.level >= ActionRiskLevel::High
-        {
-            return Ok(PreAuthorizationDecision::Denied {
-                reason: format!(
-                    "untrusted web content cannot escalate to '{}' risk (score {}) without a trusted grant",
                     assessment.level, assessment.score
                 ),
             });

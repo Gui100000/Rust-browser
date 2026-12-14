@@ -215,14 +215,93 @@ pub(crate) fn execute_action_log_delete(
 }
 
 pub(crate) fn execute_pre_auth_check(
-    store: &PreAuthorizationStore,
+    services: &GovernanceServices,
+    tab_id: TabId,
     arguments: &serde_json::Value,
+    caller_actor: &ActorIdentity,
     caller_trust: TrustLevel,
+    correlation_id: Option<&str>,
 ) -> Result<McpToolResponse, AgentError> {
     let req = parse_pre_auth_check_arguments(arguments)?;
+
+    let (identity_violation, effective_actor): (Option<String>, Option<&str>) = match caller_actor {
+        ActorIdentity::AnonymousUntrusted => {
+            if let Some(ref claimed) = req.actor {
+                (
+                    Some(format!(
+                        "anonymous untrusted actor cannot check pre-authorization as `{}`",
+                        redact_sensitive_text(claimed)
+                    )),
+                    None,
+                )
+            } else {
+                (None, None)
+            }
+        }
+        ActorIdentity::Human => {
+            if caller_trust != TrustLevel::UserDirect {
+                (
+                    Some(format!(
+                        "human actor requires TrustLevel::UserDirect for pre_auth_check (got {caller_trust:?})"
+                    )),
+                    None,
+                )
+            } else {
+                (None, req.actor.as_deref())
+            }
+        }
+        ActorIdentity::AutonomousAgent { agent_id } => {
+            if let Some(ref claimed) = req.actor
+                && claimed != agent_id
+            {
+                (
+                    Some(format!(
+                        "autonomous agent `{}` cannot spoof pre_auth_check actor `{}`",
+                        redact_sensitive_text(agent_id),
+                        redact_sensitive_text(claimed)
+                    )),
+                    None,
+                )
+            } else {
+                (None, Some(agent_id.as_str()))
+            }
+        }
+        ActorIdentity::HeadlessGrounding { client_id } => {
+            if let Some(ref claimed) = req.actor
+                && claimed != client_id
+            {
+                (
+                    Some(format!(
+                        "headless grounding client `{}` cannot spoof pre_auth_check actor `{}`",
+                        redact_sensitive_text(client_id),
+                        redact_sensitive_text(claimed)
+                    )),
+                    None,
+                )
+            } else {
+                (None, Some(client_id.as_str()))
+            }
+        }
+    };
+
+    if let Some(reason) = identity_violation {
+        services.record_audit(
+            caller_actor.clone(),
+            caller_trust,
+            correlation_id,
+            Some(tab_id),
+            AuditEventKind::TaintDecision,
+            AuditOutcome::Denied {
+                reason: reason.clone(),
+            },
+            format!("pre_auth_check actor identity denied: {reason}"),
+        );
+        return Err(AgentError::TaintDenied(reason));
+    }
+
     let mut auth_req =
         AuthorizationRequest::new(&req.origin, &req.action_kind, req.sensitivity, caller_trust);
-    if let Some(ref actor) = req.actor {
+    if let Some(actor) = effective_actor {
         auth_req = auth_req.with_actor(actor);
     }
     if let Some(ref session_id) = req.session_id {
@@ -231,18 +310,23 @@ pub(crate) fn execute_pre_auth_check(
     if let Some(ref agent_msg) = req.agent_message {
         auth_req = auth_req.with_agent_message(agent_msg)?;
     }
+    let store = &services.pre_auth_store;
     let decision = store.evaluate_request(&auth_req)?;
-    let human_message = match &decision {
-        PreAuthorizationDecision::Allowed { grant_id, .. } => {
-            store.list_grants().ok().and_then(|grants| {
-                grants
-                    .into_iter()
-                    .find(|g| g.grant_id == *grant_id)
-                    .and_then(|g| g.human_message)
-            })
+    let human_message = if caller_trust == TrustLevel::UntrustedWebContent {
+        None
+    } else {
+        match &decision {
+            PreAuthorizationDecision::Allowed { grant_id, .. } => {
+                store.list_grants().ok().and_then(|grants| {
+                    grants
+                        .into_iter()
+                        .find(|g| g.grant_id == *grant_id)
+                        .and_then(|g| g.human_message)
+                })
+            }
+            PreAuthorizationDecision::RequiresHumanApproval { .. }
+            | PreAuthorizationDecision::Denied { .. } => None,
         }
-        PreAuthorizationDecision::RequiresHumanApproval { .. }
-        | PreAuthorizationDecision::Denied { .. } => None,
     };
     Ok(McpToolResponse {
         success: true,

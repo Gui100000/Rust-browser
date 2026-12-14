@@ -613,6 +613,59 @@ fn desktop_chrome_renders_media_editor_and_metadata_inspector_drawers_and_access
 }
 
 #[test]
+fn should_dispatch_frame_actions_triggers_for_chrome_actions_or_pending_shell_commands() {
+    use super::{ChromeRenderResult, should_dispatch_frame_actions};
+
+    let mut shell = sample_desktop_shell();
+    let empty_result = ChromeRenderResult::default();
+    assert!(!should_dispatch_frame_actions(&empty_result, &shell));
+
+    // Only ChromeRenderAction present -> must dispatch
+    let action_only_result = ChromeRenderResult {
+        actions: vec![ChromeRenderAction::ClearHistory],
+        ..ChromeRenderResult::default()
+    };
+    assert!(should_dispatch_frame_actions(&action_only_result, &shell));
+
+    // Only pending ShellActionCommand present (e.g., from right-hand drawer) -> must dispatch
+    let _ = shell
+        .set_agent_translation_override_language("es")
+        .expect("valid BCP-47 language");
+    assert!(!shell.pending_shell_commands().is_empty());
+    assert!(should_dispatch_frame_actions(&empty_result, &shell));
+
+    // Draining commands clears the trigger when actions are empty
+    let _ = shell.drain_shell_commands();
+    assert!(!should_dispatch_frame_actions(&empty_result, &shell));
+}
+
+#[test]
+fn desktop_chrome_surfaces_polite_status_announcement_without_panicking() {
+    use crate::wgpu_host::{ChromeDrawerInputState, render_desktop_chrome};
+
+    let mut shell = sample_desktop_shell();
+    shell.announce_polite_status("Desktop action 'desktop.navigate' failed: blocked URL");
+    assert_eq!(
+        shell.latest_announcement().message,
+        "Desktop action 'desktop.navigate' failed: blocked URL"
+    );
+
+    let ctx = egui::Context::default();
+    let mut drawer_state = ChromeDrawerInputState::default();
+    let mut output = ctx.run_ui(desktop_raw_input(1280.0, 800.0), |ui| {
+        let _ = render_desktop_chrome(
+            ui,
+            &mut shell,
+            SurfaceAttachmentState::Detached,
+            None,
+            &mut drawer_state,
+        );
+    });
+    output.textures_delta.clear();
+    assert!(!output.shapes.is_empty());
+}
+
+#[test]
 fn desktop_chrome_renders_assertive_status_announcement_and_supports_extended_actions() {
     use crate::accessibility::LivePoliteness;
     use crate::wgpu_host::{ChromeDrawerInputState, render_desktop_chrome};
@@ -653,7 +706,8 @@ fn desktop_chrome_renders_assertive_status_announcement_and_supports_extended_ac
         ChromeRenderAction::RemoveHistoryEntry(9),
         ChromeRenderAction::ClearHistory,
         ChromeRenderAction::RemoveDownload(11),
+        ChromeRenderAction::SelectRecentInspectedFile(0),
     ];
-    assert_eq!(actions.len(), 5);
+    assert_eq!(actions.len(), 6);
     assert_eq!(actions[3], ChromeRenderAction::ClearHistory);
 }

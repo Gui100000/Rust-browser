@@ -218,73 +218,14 @@ fn main() -> ExitCode {
         not(any(target_os = "android", target_os = "ios"))
     ))]
     if options.mode == ExecutionMode::Gui {
-        return desktop_host::run_desktop_gui(&mut app, initial_viewport, options.dry_run);
+        return browser_app::desktop_host::run_desktop_gui(
+            &mut app,
+            initial_viewport,
+            options.dry_run,
+        );
     }
 
     ExitCode::SUCCESS
-}
-
-#[cfg(all(
-    feature = "gui-wgpu",
-    not(any(target_os = "android", target_os = "ios"))
-))]
-mod desktop_host {
-    use std::process::ExitCode;
-
-    use browser_app::BrowserApp;
-    use browser_app::desktop_dispatch::{drain_bridge_commands, process_desktop_frame};
-    use browser_core::ViewportSize;
-    use browser_ui::{WgpuEguiUiHost, WgpuHostConfig};
-
-    /// Returns `true` when the current desktop environment appears to provide a display server.
-    fn has_desktop_display_server() -> bool {
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
-        }
-        #[cfg(not(all(unix, not(target_os = "macos"))))]
-        {
-            true
-        }
-    }
-
-    /// Initializes the persistent main-thread [`WgpuEguiUiHost`], drains initial host bridge
-    /// commands, and launches the desktop `winit` event loop when not in dry-run mode and a
-    /// display server is available.
-    pub(crate) fn run_desktop_gui(
-        app: &mut BrowserApp,
-        initial_viewport: ViewportSize,
-        dry_run: bool,
-    ) -> ExitCode {
-        let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
-            initial_viewport,
-            ..WgpuHostConfig::default()
-        });
-        let _ = drain_bridge_commands(app, &mut host);
-
-        if dry_run {
-            return ExitCode::SUCCESS;
-        }
-
-        if !has_desktop_display_server() {
-            eprintln!(
-                "Rust-browser desktop GUI could not open a window: no desktop display server was detected (DISPLAY and WAYLAND_DISPLAY are unset).\n\
-                 Start inside a graphical session, pass --headless for Headless Grounding mode, or pass --dry-run to validate startup."
-            );
-            return ExitCode::FAILURE;
-        }
-
-        let mut live_shell = app.ui().clone();
-        match host.run_desktop_event_loop(&mut live_shell, |shell, actions| {
-            process_desktop_frame(app, shell, actions);
-        }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("Rust-browser desktop GUI host exited without window: {err}");
-                ExitCode::FAILURE
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -443,7 +384,7 @@ mod tests {
     #[test]
     fn desktop_host_applies_all_chrome_render_actions_and_syncs_shell() {
         use browser_app::PreAuthRequest;
-        use browser_app::desktop_dispatch::{
+        use browser_app::desktop_host::{
             apply_chrome_action, drain_bridge_commands, sync_shell_from_app,
         };
         use browser_core::{ActionSensitivity, ControlMode, HandoffState, TabManager, TrustLevel};
@@ -479,11 +420,7 @@ mod tests {
         let mut live_shell = app.ui().clone();
 
         // 1. SelectTab
-        apply_chrome_action(
-            &mut app,
-            &mut live_shell,
-            &ChromeRenderAction::SelectTab(first_tab),
-        );
+        apply_chrome_action(&mut app, &ChromeRenderAction::SelectTab(first_tab));
         sync_shell_from_app(&app, &mut live_shell);
         assert_eq!(app.tabs().active_tab().map(|tab| tab.id), Some(first_tab));
         assert_ne!(first_tab, tab_two);
@@ -491,7 +428,6 @@ mod tests {
         // 2. RequestControlMode -> AutonomousAgent
         apply_chrome_action(
             &mut app,
-            &mut live_shell,
             &ChromeRenderAction::RequestControlMode(ControlMode::AutonomousAgent),
         );
         sync_shell_from_app(&app, &mut live_shell);
@@ -503,11 +439,7 @@ mod tests {
         );
 
         // 3. EmergencyStop
-        apply_chrome_action(
-            &mut app,
-            &mut live_shell,
-            &ChromeRenderAction::EmergencyStop,
-        );
+        apply_chrome_action(&mut app, &ChromeRenderAction::EmergencyStop);
         sync_shell_from_app(&app, &mut live_shell);
         assert!(matches!(
             app.orchestrator().handoff().state(),
@@ -517,7 +449,6 @@ mod tests {
         // 4. ResolveSafetyPrompt (TakeManualControl)
         apply_chrome_action(
             &mut app,
-            &mut live_shell,
             &ChromeRenderAction::ResolveSafetyPrompt {
                 action: SafetyPromptActionKind::TakeManualControl,
                 pre_auth: None,
@@ -544,7 +475,6 @@ mod tests {
 
         apply_chrome_action(
             &mut app,
-            &mut live_shell,
             &ChromeRenderAction::ResolveSafetyPrompt {
                 action: SafetyPromptActionKind::Approve,
                 pre_auth: Some(PreAuthDecisionCommand::AllowOnce),
@@ -564,11 +494,7 @@ mod tests {
         assert!(second_eval.is_ok());
         assert!(app.ui().active_safety_prompt().is_some());
 
-        apply_chrome_action(
-            &mut app,
-            &mut live_shell,
-            &ChromeRenderAction::DismissSafetyPrompt,
-        );
+        apply_chrome_action(&mut app, &ChromeRenderAction::DismissSafetyPrompt);
         sync_shell_from_app(&app, &mut live_shell);
         assert!(app.ui().active_safety_prompt().is_none());
         assert!(live_shell.active_safety_prompt().is_none());

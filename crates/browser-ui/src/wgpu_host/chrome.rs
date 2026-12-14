@@ -64,16 +64,18 @@ pub enum ChromeRenderAction {
     },
     /// Operator dismissed an active [`crate::SafetyPromptModel`] via Escape.
     DismissSafetyPrompt,
-    /// Operator updated one or more browser settings in the Settings drawer.
+    /// Operator updated one or more controls in the Settings drawer.
     UpdateSettings(Box<GranularSettingsModel>),
-    /// Operator removed a bookmark by numeric ID from the Bookmarks drawer.
+    /// Operator removed a bookmark entry by ID in the Bookmarks drawer.
     RemoveBookmark(u64),
-    /// Operator removed a browsing history entry by numeric ID from the History drawer.
+    /// Operator removed a browsing history entry by ID in the History drawer.
     RemoveHistoryEntry(u64),
-    /// Operator cleared all browsing history entries from the History drawer.
+    /// Operator cleared browsing history in the History drawer.
     ClearHistory,
-    /// Operator removed a tracked download by numeric ID from the Downloads drawer.
+    /// Operator removed a download item by ID in the Downloads drawer.
     RemoveDownload(u64),
+    /// Operator selected a recently inspected file in the File Metadata Inspector drawer.
+    SelectRecentInspectedFile(usize),
 }
 
 /// Summary returned after rendering one desktop chrome frame in `egui 0.38`.
@@ -735,13 +737,15 @@ fn render_status_bar(
             "AI Translation: {}",
             shell.translation_override().active_mode_badge()
         ));
-
         let announcement = shell.latest_announcement();
-        if !announcement.message.is_empty()
-            && announcement.politeness == LivePoliteness::Assertive
-        {
+        let status_msg = announcement.message.trim();
+        if !status_msg.is_empty() {
             ui.separator();
-            ui.colored_label(COLOR_EMERGENCY_CRIMSON, &announcement.message);
+            if announcement.politeness == LivePoliteness::Assertive {
+                ui.colored_label(COLOR_EMERGENCY_CRIMSON, status_msg);
+            } else {
+                ui.weak(status_msg);
+            }
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

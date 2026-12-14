@@ -52,11 +52,11 @@ Rust-browser is currently in pre-release development (**Phases 1–2 implemented
 
 ## 4. Automated Supply-Chain & Security Controls
 
-Every pull request and push to `main` is verified in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml):
+Every pull request and push to `main` is verified in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml), and daily scheduled scans run in [`.github/workflows/security-watch.yml`](./.github/workflows/security-watch.yml) (`06:00 UTC` + `workflow_dispatch`):
 
-- **`cargo-deny` (`deny.toml`):** Enforces zero C/C++ `-sys` build/library traps, permissive licensing, isolated `MPL-2.0` exceptions, and `crates.io-index`-only dependency sources.
-- **`cargo-audit`:** Scans `Cargo.lock` against the RustSec Advisory Database.
-- **Compliance & License Freshness Gate:** Verifies [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md), compliance documentation presence, and `PrivacyConfig::default()` alignment.
+- **`cargo-deny` (`deny.toml` — `cargo deny check advisories licenses bans sources`):** Denies RustSec security vulnerabilities, yanked crates, and transitive `unmaintained` crates (with explicit reason-documented transitive `unmaintained` exceptions and upstream upgrade triggers tracked for `rustls-rustcrypto`, `accesskit_unix`/`atspi`/`keyring` -> `zbus 6.0.0+`, and `egui-wgpu` -> `wgpu 31.0.1+`), enforces zero C/C++ `-sys` build/library traps, permissive licensing, isolated `MPL-2.0` exceptions, and `crates.io-index`-only dependency sources.
+- **`cargo-audit`:** Independent second layer scanning `Cargo.lock` against the RustSec Advisory Database on every PR, push to `main`, and daily scheduled run.
+- **Compliance, License Freshness & CI Parity Gate:** Verifies [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md), compliance documentation presence, `PrivacyConfig::default()` alignment, and `scripts/audit_repo_state.py --self-test` opt-in feature/minimal-graph parity.
 
 ---
 

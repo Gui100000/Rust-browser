@@ -10,7 +10,7 @@ use crate::media_editor_ui::{
 };
 use crate::metadata_inspector_ui::EXTENSION_MISMATCH_WARNING_BADGE;
 use crate::shell::HeadlessUiShell;
-use crate::wgpu_host::chrome::ChromeRenderResult;
+use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
 use crate::wgpu_host::drawers::ChromeDrawerInputState;
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
@@ -233,7 +233,7 @@ pub(crate) fn render_metadata_inspector_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
     drawer_state: &mut ChromeDrawerInputState,
-    _result: &mut ChromeRenderResult,
+    result: &mut ChromeRenderResult,
 ) {
     ui.horizontal(|ui| {
         ui.heading("File Metadata Inspector");
@@ -368,6 +368,9 @@ pub(crate) fn render_metadata_inspector_drawer(
             }
             if let Some(idx) = select_idx {
                 let _ = shell.metadata_inspector_mut().select_recent_file(idx);
+                result
+                    .actions
+                    .push(ChromeRenderAction::SelectRecentInspectedFile(idx));
             }
         }
     });

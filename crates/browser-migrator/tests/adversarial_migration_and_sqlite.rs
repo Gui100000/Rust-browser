@@ -34,9 +34,10 @@
 use browser_core::{BrowserConfig, ExecutionMode};
 use browser_migrator::{
     DESKTOP_PROFILES_ENABLED, ExportSelection, JsonPortableMigrator, MAX_BTREE_DEPTH,
-    MAX_PORTABLE_BUNDLE_BYTES, MAX_RECORD_PAYLOAD_BYTES, MigrationError, PortableBookmark,
-    PortableHistoryEntry, PortableMigrationBundle, PortableMigrator, PortableSettings,
-    SQLITE_HEADER_LEN, SQLITE_HEADER_MAGIC, SqliteReader, SqliteValue, TextEncoding, decode_varint,
+    MAX_PORTABLE_BUNDLE_BYTES, MAX_RECORD_COLUMNS, MAX_RECORD_PAYLOAD_BYTES,
+    MAX_TABLE_DECODED_BYTES, MigrationError, PortableBookmark, PortableHistoryEntry,
+    PortableMigrationBundle, PortableMigrator, PortableSettings, SQLITE_HEADER_LEN,
+    SQLITE_HEADER_MAGIC, SqliteReader, SqliteValue, TextEncoding, decode_varint,
     export_bookmarks_csv, export_bookmarks_html, export_history_csv, import_bookmarks_csv,
     import_bookmarks_html, import_history_csv,
 };
@@ -1018,6 +1019,275 @@ fn sqlite_overflow_chains_reject_truncation_oob_and_cycles() {
             reader.read_table_rows("ov_oob"),
             Err(MigrationError::Validation(_))
         ));
+    }
+}
+
+#[test]
+fn sqlite_memory_amplification_aliased_cells_shared_overflow_and_budgets_rejected() {
+    // Helper to build a raw leaf cell (no overflow) from rowid + record values.
+    let make_local_cell = |rowid: u64, values: &[SqliteValue]| -> Vec<u8> {
+        let payload = encode_record(values, TextEncoding::Utf8);
+        let mut cell = Vec::new();
+        encode_varint(payload.len() as u64, &mut cell);
+        encode_varint(rowid, &mut cell);
+        cell.extend_from_slice(&payload);
+        cell
+    };
+
+    // (a) 8,192-byte synthetic SQLite 3 DB with 1,000 aliased cell pointers referencing
+    //     one 3,000-byte BLOB cell must return Err(MigrationError::Validation(_)).
+    {
+        let mut db = AdversarialSqliteDb::new(8_192, TextEncoding::Utf8);
+        let blob_cell = make_local_cell(1, &[SqliteValue::Blob(vec![0x42u8; 3_000])]);
+        let cell_offset = 8_192 - blob_cell.len();
+        let cell_count: u16 = 1_000;
+
+        let page = &mut db.pages[0];
+        let hdr = SQLITE_HEADER_LEN;
+        page[hdr] = 0x0D; // leaf table B-tree
+        page[hdr + 1..hdr + 3].copy_from_slice(&0u16.to_be_bytes());
+        page[hdr + 3..hdr + 5].copy_from_slice(&cell_count.to_be_bytes());
+        page[hdr + 5..hdr + 7].copy_from_slice(&(cell_offset as u16).to_be_bytes());
+        page[hdr + 7] = 0;
+
+        let ptr_start = hdr + 8;
+        for i in 0..usize::from(cell_count) {
+            let ptr_pos = ptr_start + i * 2;
+            page[ptr_pos..ptr_pos + 2].copy_from_slice(&(cell_offset as u16).to_be_bytes());
+        }
+        page[cell_offset..cell_offset + blob_cell.len()].copy_from_slice(&blob_cell);
+
+        let bytes = db.into_bytes();
+        assert_eq!(bytes.len(), 8_192);
+        let reader = SqliteReader::open_bytes(&bytes).expect("header valid");
+        assert!(matches!(
+            reader.read_table_rows_by_rootpage(1),
+            Err(MigrationError::Validation(_))
+        ));
+    }
+
+    // (b) Partially overlapping leaf cell spans (forward & reverse pointer order) and
+    //     duplicate interior page cell offsets must return Err(MigrationError::Validation(_)).
+    {
+        // Build a cell whose payload contains a valid embedded inner cell at offset +20.
+        let inner_cell = make_local_cell(2, &[SqliteValue::Int(7)]);
+        let mut outer_blob = vec![0xAAu8; 40];
+        // Embed inner_cell bytes inside outer_blob so both offsets decode as valid records.
+        let embed_pos = 16;
+        outer_blob[embed_pos..embed_pos + inner_cell.len()].copy_from_slice(&inner_cell);
+        let outer_cell = make_local_cell(1, &[SqliteValue::Blob(outer_blob)]);
+        // Find exact byte offset of inner_cell within outer_cell.
+        let inner_rel = outer_cell
+            .windows(inner_cell.len())
+            .position(|w| w == inner_cell.as_slice())
+            .expect("inner cell embedded in outer cell");
+        assert!(inner_rel > 0);
+
+        for reverse in [false, true] {
+            let mut db = AdversarialSqliteDb::new(4_096, TextEncoding::Utf8);
+            let outer_offset = 3_000usize;
+            let inner_offset = outer_offset + inner_rel;
+            let ptrs = if reverse {
+                [inner_offset as u16, outer_offset as u16]
+            } else {
+                [outer_offset as u16, inner_offset as u16]
+            };
+
+            let page = &mut db.pages[0];
+            let hdr = SQLITE_HEADER_LEN;
+            page[hdr] = 0x0D;
+            page[hdr + 3..hdr + 5].copy_from_slice(&2u16.to_be_bytes());
+            page[hdr + 5..hdr + 7].copy_from_slice(&(outer_offset as u16).to_be_bytes());
+            page[hdr + 8..hdr + 10].copy_from_slice(&ptrs[0].to_be_bytes());
+            page[hdr + 10..hdr + 12].copy_from_slice(&ptrs[1].to_be_bytes());
+            page[outer_offset..outer_offset + outer_cell.len()].copy_from_slice(&outer_cell);
+
+            let bytes = db.into_bytes();
+            let reader = SqliteReader::open_bytes(&bytes).expect("header valid");
+            assert!(
+                matches!(
+                    reader.read_table_rows_by_rootpage(1),
+                    Err(MigrationError::Validation(_))
+                ),
+                "overlapping leaf cells (reverse={reverse}) must be rejected"
+            );
+        }
+
+        // Duplicate cell offsets on an interior B-tree page.
+        let mut db = AdversarialSqliteDb::new(512, TextEncoding::Utf8);
+        let leaf_a = db.alloc_page();
+        let leaf_b = db.alloc_page();
+        db.write_leaf_table_page(leaf_a, &[(1, vec![SqliteValue::Int(1)])]);
+        db.write_leaf_table_page(leaf_b, &[(2, vec![SqliteValue::Int(2)])]);
+        db.write_interior_table_page(1, &[(leaf_a, 1), (leaf_a, 2)], leaf_b);
+        // Overwrite second interior cell pointer to alias the first interior cell offset.
+        let ptr_start = SQLITE_HEADER_LEN + 12;
+        let first_ptr = [db.pages[0][ptr_start], db.pages[0][ptr_start + 1]];
+        db.pages[0][ptr_start + 2..ptr_start + 4].copy_from_slice(&first_ptr);
+
+        let bytes = db.into_bytes();
+        let reader = SqliteReader::open_bytes(&bytes).expect("header valid");
+        assert!(matches!(
+            reader.read_table_rows_by_rootpage(1),
+            Err(MigrationError::Validation(_))
+        ));
+    }
+
+    // (c) Shared overflow page chains across distinct disjoint leaf cells must be rejected.
+    {
+        let mut db = AdversarialSqliteDb::new(512, TextEncoding::Utf8);
+        let payload = encode_record(&[SqliteValue::Blob(vec![0x55u8; 700])], TextEncoding::Utf8);
+        let u = db.usable_size();
+        let x = u - 35;
+        let m = ((u - 12) * 32 / 255) - 23;
+        assert!(payload.len() > x);
+        let k = m + ((payload.len() - m) % (u - 4));
+        let local_len = if k <= x { k } else { m };
+        let shared_ov_page = db.write_overflow_chain(&payload[local_len..]);
+
+        let build_ov_cell = |rowid: u64| -> Vec<u8> {
+            let mut cell = Vec::new();
+            encode_varint(payload.len() as u64, &mut cell);
+            encode_varint(rowid, &mut cell);
+            cell.extend_from_slice(&payload[..local_len]);
+            cell.extend_from_slice(&shared_ov_page.to_be_bytes());
+            cell
+        };
+        let cell1 = build_ov_cell(1);
+        let cell2 = build_ov_cell(2);
+        // Both cells are completely disjoint on page 1, but share `shared_ov_page`.
+        db.write_raw_leaf_cells(1, &[cell1, cell2]);
+
+        let bytes = db.into_bytes();
+        let reader = SqliteReader::open_bytes(&bytes).expect("header valid");
+        assert!(matches!(
+            reader.read_table_rows_by_rootpage(1),
+            Err(MigrationError::Validation(_))
+        ));
+    }
+
+    // (d) Inflated payload_len (<= MAX_RECORD_PAYLOAD_BYTES, >> DB size) on a small DB
+    //     must return Err(MigrationError::Validation(_)) without allocating payload_len bytes.
+    {
+        let mut db = AdversarialSqliteDb::new(512, TextEncoding::Utf8);
+        let mut cell = Vec::new();
+        encode_varint(MAX_RECORD_PAYLOAD_BYTES as u64, &mut cell);
+        encode_varint(1, &mut cell);
+        cell.extend_from_slice(&[0u8; 40]);
+        db.write_raw_leaf_cells(1, &[cell]);
+
+        let bytes = db.into_bytes();
+        assert_eq!(bytes.len(), 512);
+        let reader = SqliteReader::open_bytes(&bytes).expect("header valid");
+        assert!(matches!(
+            reader.read_table_rows_by_rootpage(1),
+            Err(MigrationError::Validation(_))
+        ));
+    }
+
+    // (e) Records exceeding MAX_RECORD_COLUMNS or cumulative MAX_TABLE_DECODED_BYTES.
+    {
+        // Exactly MAX_RECORD_COLUMNS (2,000) NULL columns must parse cleanly.
+        let mut ok_db = AdversarialSqliteDb::new(4_096, TextEncoding::Utf8);
+        let max_cols = vec![SqliteValue::Null; MAX_RECORD_COLUMNS];
+        ok_db.write_leaf_table_page(1, &[(1, max_cols)]);
+        let ok_bytes = ok_db.into_bytes();
+        let ok_reader = SqliteReader::open_bytes(&ok_bytes).expect("header valid");
+        let rows = ok_reader
+            .read_table_rows_by_rootpage(1)
+            .expect("MAX_RECORD_COLUMNS columns should succeed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values.len(), MAX_RECORD_COLUMNS);
+
+        // MAX_RECORD_COLUMNS + 1 columns must fail with Validation.
+        let mut too_many_cols_db = AdversarialSqliteDb::new(4_096, TextEncoding::Utf8);
+        let over_cols = vec![SqliteValue::Null; MAX_RECORD_COLUMNS + 1];
+        too_many_cols_db.write_leaf_table_page(1, &[(1, over_cols)]);
+        let over_bytes = too_many_cols_db.into_bytes();
+        let over_reader = SqliteReader::open_bytes(&over_bytes).expect("header valid");
+        assert!(matches!(
+            over_reader.read_table_rows_by_rootpage(1),
+            Err(MigrationError::Validation(_))
+        ));
+
+        // Cumulative decoded bytes exceeding MAX_TABLE_DECODED_BYTES via 1-byte NULL columns
+        // (~32x memory amplification per column) in a ~2.3 MiB database must fail with
+        // PayloadTooLarge before unbounded memory growth.
+        let mut budget_db = AdversarialSqliteDb::new(65_536, TextEncoding::Utf8);
+        let null_row = vec![SqliteValue::Null; MAX_RECORD_COLUMNS];
+        let bytes_per_row = MAX_RECORD_COLUMNS * std::mem::size_of::<SqliteValue>();
+        let rows_needed = (MAX_TABLE_DECODED_BYTES / bytes_per_row) + 2;
+        let rows_per_page = 30usize; // ~60 KiB per 64 KiB page
+        let leaf_count = rows_needed.div_ceil(rows_per_page);
+
+        let mut leaf_pages = Vec::with_capacity(leaf_count);
+        let mut next_rowid = 1i64;
+        for _ in 0..leaf_count {
+            let pg = budget_db.alloc_page();
+            let mut page_rows = Vec::with_capacity(rows_per_page);
+            for _ in 0..rows_per_page {
+                page_rows.push((next_rowid, null_row.clone()));
+                next_rowid += 1;
+            }
+            budget_db.write_leaf_table_page(pg, &page_rows);
+            leaf_pages.push((pg, next_rowid - 1));
+        }
+        let (right_most, _) = leaf_pages.pop().expect("at least one leaf page");
+        budget_db.write_interior_table_page(1, &leaf_pages, right_most);
+
+        let budget_bytes = budget_db.into_bytes();
+        let budget_reader = SqliteReader::open_bytes(&budget_bytes).expect("header valid");
+        assert!(matches!(
+            budget_reader.read_table_rows_by_rootpage(1),
+            Err(MigrationError::PayloadTooLarge {
+                max_bytes: MAX_TABLE_DECODED_BYTES,
+                ..
+            })
+        ));
+    }
+
+    // (f) Valid non-monotonic disjoint cell pointers (including adjacent spans) parse cleanly.
+    {
+        let mut db = AdversarialSqliteDb::new(4_096, TextEncoding::Utf8);
+        let c1 = make_local_cell(1, &[SqliteValue::Text("first".to_owned())]);
+        let c2 = make_local_cell(2, &[SqliteValue::Text("second".to_owned())]);
+        let c3 = make_local_cell(3, &[SqliteValue::Text("third".to_owned())]);
+        let c4 = make_local_cell(4, &[SqliteValue::Text("fourth".to_owned())]);
+
+        let off1 = 3_000usize;
+        let off2 = 1_000usize;
+        let off3 = 2_000usize;
+        let off4 = off2 + c2.len(); // immediately adjacent to c2: [off2..off4) and [off4..off4+c4.len())
+
+        let page = &mut db.pages[0];
+        let hdr = SQLITE_HEADER_LEN;
+        page[hdr] = 0x0D;
+        page[hdr + 3..hdr + 5].copy_from_slice(&4u16.to_be_bytes());
+        page[hdr + 5..hdr + 7].copy_from_slice(&(off2 as u16).to_be_bytes());
+
+        for (i, off) in [off1, off2, off3, off4].iter().enumerate() {
+            let ptr_pos = hdr + 8 + i * 2;
+            page[ptr_pos..ptr_pos + 2].copy_from_slice(&(*off as u16).to_be_bytes());
+        }
+        page[off1..off1 + c1.len()].copy_from_slice(&c1);
+        page[off2..off2 + c2.len()].copy_from_slice(&c2);
+        page[off3..off3 + c3.len()].copy_from_slice(&c3);
+        page[off4..off4 + c4.len()].copy_from_slice(&c4);
+
+        let bytes = db.into_bytes();
+        let reader = SqliteReader::open_bytes(&bytes).expect("header valid");
+        let rows = reader
+            .read_table_rows_by_rootpage(1)
+            .expect("non-monotonic disjoint cells must parse cleanly");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].rowid, 1);
+        assert_eq!(rows[0].values[0].as_text(), Some("first"));
+        assert_eq!(rows[1].rowid, 2);
+        assert_eq!(rows[1].values[0].as_text(), Some("second"));
+        assert_eq!(rows[2].rowid, 3);
+        assert_eq!(rows[2].values[0].as_text(), Some("third"));
+        assert_eq!(rows[3].rowid, 4);
+        assert_eq!(rows[3].values[0].as_text(), Some("fourth"));
     }
 }
 

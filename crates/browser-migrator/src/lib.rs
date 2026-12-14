@@ -34,10 +34,11 @@ pub use portable::{
     PortableMigrationBundle, PortableMigrator, PortableSettings,
 };
 pub use sqlite_reader::{
-    MAX_BTREE_DEPTH, MAX_OVERFLOW_PAGES, MAX_RECORD_PAYLOAD_BYTES, MAX_SQLITE_DB_BYTES,
-    MAX_TABLE_ROWS, SQLITE_HEADER_LEN, SQLITE_HEADER_MAGIC, SqliteHeader, SqliteReader, SqliteRow,
-    SqliteSchemaEntry, SqliteValue, TextEncoding, WAL_FORMAT_VERSION, WAL_FRAME_HEADER_LEN,
-    WAL_HEADER_LEN, WAL_MAGIC_BE, WAL_MAGIC_LE, decode_varint,
+    MAX_BTREE_DEPTH, MAX_OVERFLOW_PAGES, MAX_RECORD_COLUMNS, MAX_RECORD_PAYLOAD_BYTES,
+    MAX_SQLITE_DB_BYTES, MAX_TABLE_DECODED_BYTES, MAX_TABLE_ROWS, SQLITE_HEADER_LEN,
+    SQLITE_HEADER_MAGIC, SqliteHeader, SqliteReader, SqliteRow, SqliteSchemaEntry, SqliteValue,
+    TextEncoding, WAL_FORMAT_VERSION, WAL_FRAME_HEADER_LEN, WAL_HEADER_LEN, WAL_MAGIC_BE,
+    WAL_MAGIC_LE, decode_varint,
 };
 
 #[cfg(feature = "desktop-profiles")]

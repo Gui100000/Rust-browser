@@ -165,6 +165,12 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "pre_auth_check"
         | "tab_context_inspect"
         | "get_agent_translation_override"
+        // Inline exact_copy_text reads remain ReadOnly; disk exports
+        // (`char_count > max_inline_chars`) for `caller_trust < TrustLevel::UserDirect`
+        // are escalated to `ActionSensitivity::LocalFileUpload` via
+        // `GovernanceCore::evaluate_taint_policy` before any filesystem write, and
+        // `export_dir` overrides are restricted to `UserDirect` confined to the
+        // configured export root.
         | "exact_copy_text"
         | "edit_captured_media"
         | "export_captured_media"

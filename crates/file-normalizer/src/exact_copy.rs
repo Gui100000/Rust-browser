@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use web_engine::{DomDocument, DomNodeId};
@@ -433,18 +433,31 @@ pub fn prepare_agent_copy_payload(
         return Ok(AgentCopyPayload::Inline(doc));
     }
 
+    if export_dir
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(NormalizerError::ConversionFailed(format!(
+            "refusing to export exact-copy artifacts to path with parent traversal '{}'",
+            export_dir.display()
+        )));
+    }
+
+    reject_symlink_path(export_dir)?;
     fs::create_dir_all(export_dir).map_err(|err| {
         NormalizerError::ConversionFailed(format!(
             "failed to create exact-copy export directory '{}': {err}",
             export_dir.display()
         ))
     })?;
+    reject_symlink_path(export_dir)?;
 
     let safe_prefix = sanitize_artifact_prefix(&config.artifact_prefix);
     let short_hash = &doc.stats.sha256[..16.min(doc.stats.sha256.len())];
     let base_name = format!("{safe_prefix}_{short_hash}");
 
     let raw_artifact_path = export_dir.join(format!("{base_name}_raw.txt"));
+    reject_symlink_path(&raw_artifact_path)?;
     fs::write(&raw_artifact_path, doc.raw_text.as_bytes()).map_err(|err| {
         NormalizerError::ConversionFailed(format!(
             "failed to write exact-copy raw artifact '{}': {err}",
@@ -454,6 +467,7 @@ pub fn prepare_agent_copy_payload(
 
     let marked_artifact_path = if config.include_marked_artifact {
         let path = export_dir.join(format!("{base_name}_marked.txt"));
+        reject_symlink_path(&path)?;
         fs::write(&path, doc.marked_text.as_bytes()).map_err(|err| {
             NormalizerError::ConversionFailed(format!(
                 "failed to write exact-copy marked artifact '{}': {err}",
@@ -488,6 +502,7 @@ pub fn prepare_agent_copy_payload(
             "failed to serialize exact-copy metadata JSON: {err}"
         ))
     })?;
+    reject_symlink_path(&metadata_artifact_path)?;
     fs::write(&metadata_artifact_path, meta_json.as_bytes()).map_err(|err| {
         NormalizerError::ConversionFailed(format!(
             "failed to write exact-copy metadata artifact '{}': {err}",
@@ -496,6 +511,23 @@ pub fn prepare_agent_copy_payload(
     })?;
 
     Ok(AgentCopyPayload::ExportedArtifact(artifact))
+}
+
+fn reject_symlink_path(path: &Path) -> Result<(), NormalizerError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(NormalizerError::ConversionFailed(format!(
+                "refusing to write exact-copy artifact through symlink '{}'",
+                path.display()
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(NormalizerError::ConversionFailed(format!(
+            "failed to inspect exact-copy path '{}': {err}",
+            path.display()
+        ))),
+    }
 }
 
 fn compute_exact_copy_stats(raw: &str) -> ExactCopyStats {

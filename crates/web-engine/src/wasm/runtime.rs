@@ -14,8 +14,9 @@ use super::{
 /// 100% Pure-Rust, MIT/Apache-2.0, zero-JIT, iOS W^X-safe [`WasmRuntime`] backed by `wasmi`.
 ///
 /// Enforces deterministic [`WasmExecutionLimits`] (`max_module_bytes`, instruction fuel metering
-/// via `wasmi` fuel APIs, and linear memory allocation caps via `wasmi::StoreLimits`) so untrusted
-/// Core WebAssembly modules cannot infinite-loop or exhaust host memory.
+/// via `wasmi` fuel APIs, and aggregate linear-memory + table allocation caps via a custom
+/// `wasmi::ResourceLimiter`) so untrusted Core WebAssembly modules cannot infinite-loop or
+/// exhaust host memory via multi-memory or oversized tables.
 ///
 /// WASI Preview 2 Component Model binaries and Core modules importing `wasi:*` namespaces are
 /// detected cleanly and degrade gracefully by emitting structured [`CompatibilityDiagnostic`]
@@ -23,6 +24,181 @@ use super::{
 #[cfg(feature = "wasmi")]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasmiRuntime;
+
+/// Conservative host-memory byte cost charged per WebAssembly table element slot.
+#[cfg(feature = "wasmi")]
+pub(super) const TABLE_ELEMENT_HOST_BYTES: usize = 16;
+
+/// Hard default cap on WebAssembly instances per store.
+#[cfg(feature = "wasmi")]
+pub(super) const DEFAULT_MAX_INSTANCES: usize = 1;
+
+/// Pure-Rust aggregate `wasmi::ResourceLimiter` enforcing combined host-byte budgets across all
+/// linear memories and all tables, aggregate table element caps, and hard entity count limits.
+#[cfg(feature = "wasmi")]
+#[derive(Debug, Clone)]
+pub(super) struct AggregateStoreLimiter {
+    max_memory_bytes: usize,
+    max_table_elements: usize,
+    max_tables: usize,
+    max_memories: usize,
+    max_instances: usize,
+    allocated_bytes: usize,
+    allocated_table_elements: usize,
+    pending_memory_bytes: usize,
+    pending_table_bytes: usize,
+    pending_table_elements: usize,
+}
+
+#[cfg(feature = "wasmi")]
+impl AggregateStoreLimiter {
+    /// Creates an [`AggregateStoreLimiter`] from [`WasmExecutionLimits`], clamping ceilings so
+    /// even direct struct field mutation cannot exceed hard safety caps.
+    pub(super) const fn from_limits(limits: &WasmExecutionLimits) -> Self {
+        Self {
+            max_memory_bytes: min_usize(
+                limits.max_memory_bytes,
+                WasmExecutionLimits::MAX_MEMORY_BYTES_CAP,
+            ),
+            max_table_elements: min_usize(
+                limits.max_table_elements,
+                WasmExecutionLimits::MAX_TABLE_ELEMENTS_CAP,
+            ),
+            max_tables: min_usize(limits.max_tables, WasmExecutionLimits::MAX_TABLES_CAP),
+            max_memories: min_usize(limits.max_memories, WasmExecutionLimits::MAX_MEMORIES_CAP),
+            max_instances: DEFAULT_MAX_INSTANCES,
+            allocated_bytes: 0,
+            allocated_table_elements: 0,
+            pending_memory_bytes: 0,
+            pending_table_bytes: 0,
+            pending_table_elements: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) const fn allocated_table_elements(&self) -> usize {
+        self.allocated_table_elements
+    }
+}
+
+#[cfg(feature = "wasmi")]
+const fn min_usize(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+#[cfg(feature = "wasmi")]
+impl wasmi::ResourceLimiter for AggregateStoreLimiter {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, wasmi::errors::LimiterError> {
+        self.pending_memory_bytes = 0;
+
+        if let Some(max) = maximum
+            && desired > max
+        {
+            return Ok(false);
+        }
+
+        let delta_bytes = desired.saturating_sub(current);
+        let Some(new_total_bytes) = self.allocated_bytes.checked_add(delta_bytes) else {
+            return Ok(false);
+        };
+        if new_total_bytes > self.max_memory_bytes {
+            return Ok(false);
+        }
+
+        self.allocated_bytes = new_total_bytes;
+        self.pending_memory_bytes = delta_bytes;
+        Ok(true)
+    }
+
+    fn memory_grow_failed(
+        &mut self,
+        _error: &wasmi::errors::MemoryError,
+    ) -> Result<(), wasmi::errors::LimiterError> {
+        self.allocated_bytes = self
+            .allocated_bytes
+            .saturating_sub(self.pending_memory_bytes);
+        self.pending_memory_bytes = 0;
+        Ok(())
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, wasmi::errors::LimiterError> {
+        self.pending_table_bytes = 0;
+        self.pending_table_elements = 0;
+
+        if let Some(max) = maximum
+            && desired > max
+        {
+            return Ok(false);
+        }
+
+        let delta_elements = desired.saturating_sub(current);
+        let Some(new_total_elements) = self.allocated_table_elements.checked_add(delta_elements)
+        else {
+            return Ok(false);
+        };
+        if new_total_elements > self.max_table_elements {
+            return Ok(false);
+        }
+
+        let Some(delta_bytes) = delta_elements.checked_mul(TABLE_ELEMENT_HOST_BYTES) else {
+            return Ok(false);
+        };
+        let Some(new_total_bytes) = self.allocated_bytes.checked_add(delta_bytes) else {
+            return Ok(false);
+        };
+        if new_total_bytes > self.max_memory_bytes {
+            return Ok(false);
+        }
+
+        self.allocated_table_elements = new_total_elements;
+        self.allocated_bytes = new_total_bytes;
+        self.pending_table_elements = delta_elements;
+        self.pending_table_bytes = delta_bytes;
+        Ok(true)
+    }
+
+    fn table_grow_failed(
+        &mut self,
+        _error: &wasmi::errors::TableError,
+    ) -> Result<(), wasmi::errors::LimiterError> {
+        self.allocated_bytes = self
+            .allocated_bytes
+            .saturating_sub(self.pending_table_bytes);
+        self.allocated_table_elements = self
+            .allocated_table_elements
+            .saturating_sub(self.pending_table_elements);
+        self.pending_table_bytes = 0;
+        self.pending_table_elements = 0;
+        Ok(())
+    }
+
+    fn instances(&self) -> usize {
+        self.max_instances
+    }
+
+    fn tables(&self) -> usize {
+        self.max_tables
+    }
+
+    fn memories(&self) -> usize {
+        self.max_memories
+    }
+}
 
 #[cfg(feature = "wasmi")]
 impl WasmiRuntime {
@@ -112,16 +288,14 @@ impl WasmRuntime for WasmiRuntime {
             });
         }
 
-        let store_limits = wasmi::StoreLimitsBuilder::new()
-            .memory_size(limits.max_memory_bytes)
-            .build();
-        let mut store = wasmi::Store::new(&engine, store_limits);
+        let limiter = AggregateStoreLimiter::from_limits(limits);
+        let mut store = wasmi::Store::new(&engine, limiter);
         store.limiter(|state| state);
         store.set_fuel(limits.max_fuel).map_err(|err| {
             EngineError::WasmError(format!("failed to configure wasmi fuel budget: {err}"))
         })?;
 
-        let linker = wasmi::Linker::<wasmi::StoreLimits>::new(&engine);
+        let linker = wasmi::Linker::<AggregateStoreLimiter>::new(&engine);
         let instance = linker
             .instantiate_and_start(&mut store, &module)
             .map_err(|err| EngineError::WasmError(format!("wasmi instantiation failed: {err}")))?;
@@ -153,9 +327,9 @@ impl WasmRuntime for WasmiRuntime {
 }
 
 #[cfg(feature = "wasmi")]
-fn find_zero_arg_entrypoint(
+fn find_zero_arg_entrypoint<T>(
     instance: &wasmi::Instance,
-    store: &wasmi::Store<wasmi::StoreLimits>,
+    store: &wasmi::Store<T>,
 ) -> Option<wasmi::Func> {
     for name in ["_start", "main", "run"] {
         if let Some(wasmi::Extern::Func(func)) = instance.get_export(store, name)

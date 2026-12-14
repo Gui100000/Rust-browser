@@ -668,3 +668,202 @@ fn async_orchestrator_handoff_workspace_action_log_and_pre_auth_mcp_wiring() {
     .expect_err("non-UserDirect async action_log_delete must fail");
     assert!(matches!(del_denied, AgentError::TaintDenied(_)));
 }
+
+#[test]
+fn pre_auth_check_blocks_untrusted_and_cross_agent_actor_spoofing_and_message_leaks() {
+    let mut orchestrator =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+    let scoped = PreAuthorizationScope::new(
+        "https://checkout.example.com",
+        "checkout.submit",
+        Some("checkout-agent".to_owned()),
+    )
+    .expect("valid scoped pre-auth");
+    let scoped_grant = orchestrator
+        .pre_authorization_store()
+        .grant_with_message(
+            TrustLevel::UserDirect,
+            scoped,
+            GrantDuration::AllowOnce,
+            ActionRiskLevel::High,
+            "One-time checkout approval",
+            Some("private test directive"),
+        )
+        .expect("scoped grant ok");
+
+    // 1. UntrustedWebContent + AnonymousUntrusted claiming actor="checkout-agent"
+    //    must fail closed with TaintDenied, leave grant active, and never disclose human_message.
+    let untrusted_spoof_err = orchestrator
+        .handle_tool_call(
+            McpToolCall::pre_auth_check(
+                "https://checkout.example.com",
+                "checkout.submit",
+                ActionSensitivity::ReadOnly,
+                Some("checkout-agent".to_owned()),
+                None,
+                TrustLevel::UntrustedWebContent,
+            )
+            .with_actor(ActorIdentity::AnonymousUntrusted),
+        )
+        .expect_err("UntrustedWebContent spoofing actor must be denied");
+    assert!(
+        matches!(untrusted_spoof_err, AgentError::TaintDenied(_)),
+        "expected TaintDenied, got {untrusted_spoof_err:?}"
+    );
+    assert!(
+        !untrusted_spoof_err
+            .to_string()
+            .contains("private test directive")
+    );
+    assert!(
+        orchestrator
+            .pre_authorization_store()
+            .is_grant_active(&scoped_grant.grant_id)
+            .expect("active check"),
+        "scoped AllowOnce grant must stay active after untrusted spoofing attempt"
+    );
+
+    // 2. Cross-agent actor spoofing at ExternalToolOutput must fail closed with TaintDenied,
+    //    leave grant active, and never disclose human_message.
+    let cross_agent_err = orchestrator
+        .handle_tool_call(
+            McpToolCall::pre_auth_check(
+                "https://checkout.example.com",
+                "checkout.submit",
+                ActionSensitivity::ReadOnly,
+                Some("checkout-agent".to_owned()),
+                None,
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "rogue-agent".to_owned(),
+            }),
+        )
+        .expect_err("cross-agent actor spoofing must be denied");
+    assert!(
+        matches!(cross_agent_err, AgentError::TaintDenied(_)),
+        "expected TaintDenied, got {cross_agent_err:?}"
+    );
+    assert!(
+        !cross_agent_err
+            .to_string()
+            .contains("private test directive")
+    );
+    assert!(
+        orchestrator
+            .pre_authorization_store()
+            .is_grant_active(&scoped_grant.grant_id)
+            .expect("active check"),
+        "scoped AllowOnce grant must stay active after cross-agent spoofing attempt"
+    );
+
+    // 3. Human actor with non-UserDirect trust must fail closed with TaintDenied.
+    let spoofed_human_err = orchestrator
+        .handle_tool_call(
+            McpToolCall::pre_auth_check(
+                "https://checkout.example.com",
+                "checkout.submit",
+                ActionSensitivity::ReadOnly,
+                Some("checkout-agent".to_owned()),
+                None,
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::Human),
+        )
+        .expect_err("Human actor without UserDirect trust must be denied");
+    assert!(matches!(spoofed_human_err, AgentError::TaintDenied(_)));
+    assert!(
+        orchestrator
+            .pre_authorization_store()
+            .is_grant_active(&scoped_grant.grant_id)
+            .expect("active check")
+    );
+
+    // 4. UntrustedWebContent + AnonymousUntrusted probing a wildcard-actor grant with no actor
+    //    field must return Denied, human_message: null, and leave the grant unconsumed.
+    let wildcard_scope =
+        PreAuthorizationScope::new("https://wildcard.example.com", "read.summary", None)
+            .expect("valid wildcard scope");
+    let wildcard_grant = orchestrator
+        .pre_authorization_store()
+        .grant_with_message(
+            TrustLevel::UserDirect,
+            wildcard_scope,
+            GrantDuration::AllowOnce,
+            ActionRiskLevel::High,
+            "One-time wildcard approval",
+            Some("private test directive"),
+        )
+        .expect("wildcard grant ok");
+
+    let wildcard_probe = orchestrator
+        .handle_tool_call(
+            McpToolCall::pre_auth_check(
+                "https://wildcard.example.com",
+                "read.summary",
+                ActionSensitivity::ReadOnly,
+                None,
+                None,
+                TrustLevel::UntrustedWebContent,
+            )
+            .with_actor(ActorIdentity::AnonymousUntrusted),
+        )
+        .expect("omitted-actor UntrustedWebContent probe returns non-error Denied decision");
+    let probe_decision: PreAuthorizationDecision =
+        serde_json::from_value(wildcard_probe.payload["decision"].clone()).expect("valid decision");
+    assert!(
+        matches!(probe_decision, PreAuthorizationDecision::Denied { .. }),
+        "expected Denied for UntrustedWebContent wildcard probe, got {probe_decision:?}"
+    );
+    assert!(wildcard_probe.payload["human_message"].is_null());
+    assert!(
+        !wildcard_probe
+            .payload
+            .to_string()
+            .contains("private test directive")
+    );
+    assert!(
+        orchestrator
+            .pre_authorization_store()
+            .is_grant_active(&wildcard_grant.grant_id)
+            .expect("active check"),
+        "wildcard AllowOnce grant must stay active after UntrustedWebContent probe"
+    );
+
+    // 5. Legitimate AutonomousAgent caller still consumes its scoped grant and receives human_message.
+    let legit_resp = orchestrator
+        .handle_tool_call(
+            McpToolCall::pre_auth_check(
+                "https://checkout.example.com",
+                "checkout.submit",
+                ActionSensitivity::ReadOnly,
+                None,
+                None,
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "checkout-agent".to_owned(),
+            }),
+        )
+        .expect("legitimate checkout-agent pre_auth_check succeeds");
+    let legit_decision: PreAuthorizationDecision =
+        serde_json::from_value(legit_resp.payload["decision"].clone()).expect("valid decision");
+    assert_eq!(
+        legit_decision,
+        PreAuthorizationDecision::Allowed {
+            grant_id: scoped_grant.grant_id.clone(),
+            remaining_uses: Some(0),
+        }
+    );
+    assert_eq!(
+        legit_resp.payload["human_message"],
+        serde_json::json!("private test directive")
+    );
+    assert!(
+        !orchestrator
+            .pre_authorization_store()
+            .is_grant_active(&scoped_grant.grant_id)
+            .expect("active check")
+    );
+}

@@ -303,12 +303,11 @@ fn cli_gui_without_display_server_exits_with_failure_and_guidance() {
 
 #[test]
 fn desktop_dispatch_drains_all_chrome_and_drawer_commands_surfaces_errors_and_preserves_accesskit() {
-    use browser_app::desktop_dispatch::{process_desktop_frame, sync_shell_from_app};
+    use browser_app::desktop_host::{process_desktop_frame, sync_shell_from_app};
     use browser_core::{ActionLogFileFormat, AgentAutonomyLevel, TabManager};
     use browser_ui::{
-        ActionLogCommand, AgentTranslationOverrideMode, AiInspectorCommand,
-        ChromeRenderAction, GranularSettingsModel, LivePoliteness, MediaCaptureKind,
-        LoadedMediaCaptureSummary, UiShell,
+        ActionLogCommand, AgentTranslationOverrideMode, AiInspectorCommand, ChromeRenderAction,
+        GranularSettingsModel, LoadedMediaCaptureSummary, MediaCaptureKind, UiShell,
     };
 
     let viewport = ViewportSize::new(1440, 900, 1.0);
@@ -447,10 +446,9 @@ fn desktop_dispatch_drains_all_chrome_and_drawer_commands_surfaces_errors_and_pr
     let _ = live_shell.navigate_to_url("http://127.0.0.1/admin?token=super_secret_token_42");
     process_desktop_frame(&mut app, &mut live_shell, &[]);
     let announcement = live_shell.latest_announcement();
-    assert_eq!(announcement.politeness, LivePoliteness::Assertive);
     assert!(
-        announcement.message.contains("Navigation error"),
-        "expected Navigation error announcement, got: {}",
+        announcement.message.contains("desktop.browser_control"),
+        "expected redacted desktop error announcement, got: {}",
         announcement.message
     );
     assert!(!announcement.message.contains("super_secret_token_42"));

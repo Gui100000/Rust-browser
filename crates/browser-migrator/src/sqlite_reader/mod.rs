@@ -55,9 +55,23 @@ pub const MAX_RECORD_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum permitted rows extracted from a single table scan.
 pub const MAX_TABLE_ROWS: usize = 1_000_000;
 
+/// Maximum cumulative decoded bytes permitted across a single table scan (64 MiB).
+pub const MAX_TABLE_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum permitted columns in a single decoded SQLite record.
+pub const MAX_RECORD_COLUMNS: usize = 2_000;
+
 const PAGE_TYPE_INTERIOR_TABLE: u8 = 0x05;
 const PAGE_TYPE_LEAF_TABLE: u8 = 0x0D;
 const MIN_USABLE_PAGE_SIZE: usize = 480;
+
+/// Shared traversal state enforced across an entire table B-tree scan.
+#[derive(Debug, Default)]
+pub(super) struct TableScanState {
+    pub(super) visited_pages: HashSet<u32>,
+    pub(super) visited_overflow_pages: HashSet<u32>,
+    pub(super) decoded_bytes: usize,
+}
 
 /// Read-only Pure-Rust SQLite 3 database reader operating over an in-memory byte slice.
 ///
@@ -265,8 +279,8 @@ impl<'a> SqliteReader<'a> {
         rootpage: u32,
     ) -> Result<Vec<SqliteRow>, MigrationError> {
         let mut rows = Vec::new();
-        let mut visited_pages = HashSet::new();
-        self.walk_table_btree(rootpage, 0, &mut visited_pages, &mut rows)?;
+        let mut state = TableScanState::default();
+        self.walk_table_btree(rootpage, 0, &mut state, &mut rows)?;
         Ok(rows)
     }
 

@@ -163,6 +163,7 @@ pub unsafe extern "C" fn browser_app_close_tab(handle: *mut BrowserAppHandle, ta
         match handle_ref.app.close_tab(TabId(tab_id)) {
             Ok(()) => {
                 handle_ref.tab_url_overrides.remove(&TabId(tab_id));
+                handle_ref.tab_translation_overrides.remove(&TabId(tab_id));
                 handle_ref.sync_ui_tabs_with_overrides();
                 FfiStatus::Ok
             }

@@ -8,8 +8,9 @@ use browser_app::{
 };
 use browser_core::{
     ActionRiskLevel, ControlMode, CoreError, ExecutionMode, HandoffState, PreAuthorizationStore,
-    TabId, TabManager, TabSummary,
+    TabContextMode, TabId, TabManager, TabSummary,
 };
+use browser_ui::safety_prompt::PreAuthDecisionCommand;
 use browser_ui::{PointerButton, SwipeDirection};
 
 /// Host target constant for [`AppHostTarget::Desktop`].
@@ -95,6 +96,30 @@ pub const BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE: u32 = 0;
 /// Preferred reduced motion constant for [`PreferredReducedMotion::Reduce`].
 pub const BROWSER_APP_REDUCED_MOTION_REDUCE: u32 = 1;
 
+/// Per-tab context mode constant for [`TabContextMode::DualIsolated`] (default ON).
+pub const BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED: u32 = 0;
+/// Per-tab context mode constant for [`TabContextMode::UnifiedShared`] (explicit human opt-in).
+pub const BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED: u32 = 1;
+
+/// Selective Human -> Agent copy kind constant for [`browser_core::SelectiveCopyItem::Setting`].
+pub const BROWSER_APP_SELECTIVE_COPY_SETTING: u32 = 0;
+/// Selective Human -> Agent copy kind constant for
+/// [`browser_core::SelectiveCopyItem::CookiePartitionEntry`].
+pub const BROWSER_APP_SELECTIVE_COPY_COOKIE: u32 = 1;
+/// Selective Human -> Agent copy kind constant for
+/// [`browser_core::SelectiveCopyItem::OAuthHandleRef`].
+pub const BROWSER_APP_SELECTIVE_COPY_OAUTH_HANDLE: u32 = 2;
+/// Selective Human -> Agent copy kind constant for
+/// [`browser_core::SelectiveCopyItem::StorageEntry`].
+pub const BROWSER_APP_SELECTIVE_COPY_STORAGE: u32 = 3;
+
+/// Agent translation override mode constant for default fail-closed English (`"en"`).
+pub const BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH: u32 = 0;
+/// Agent translation override mode constant for explicit user-requested original source language.
+pub const BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE: u32 = 1;
+/// Agent translation override mode constant for explicit user-requested BCP-47 target language.
+pub const BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED: u32 = 2;
+
 /// Explicit integer status codes returned by all `browser_app_*` C-ABI functions.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +144,18 @@ pub enum FfiStatus {
     Panic = 255,
 }
 
+/// Per-tab agent translation override state stored on [`BrowserAppHandle`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum FfiAgentTranslationOverride {
+    /// Default fail-closed policy: AI agents receive exact English (`"en"`).
+    #[default]
+    DefaultEnglish,
+    /// Explicit user request: allow the AI agent to view the page's original source language.
+    OriginalLanguage,
+    /// Explicit user request: translate for the AI agent into a validated canonical BCP-47 tag.
+    UserRequestedLanguage(String),
+}
+
 /// Opaque handle owning a heap-allocated [`BrowserApp`] instance across the C-ABI boundary.
 ///
 /// Native host shells must treat this type as opaque and manage its lifetime exclusively
@@ -127,6 +164,7 @@ pub enum FfiStatus {
 pub struct BrowserAppHandle {
     pub(crate) app: BrowserApp,
     pub(crate) tab_url_overrides: BTreeMap<TabId, String>,
+    pub(crate) tab_translation_overrides: BTreeMap<TabId, FfiAgentTranslationOverride>,
     pub(crate) orientation: u32,
     pub(crate) preauth_store: PreAuthorizationStore,
 }
@@ -231,6 +269,48 @@ pub(crate) fn decode_reduced_motion(raw: u32) -> Result<PreferredReducedMotion, 
     match raw {
         BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE => Ok(PreferredReducedMotion::NoPreference),
         BROWSER_APP_REDUCED_MOTION_REDUCE => Ok(PreferredReducedMotion::Reduce),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_tab_context_mode(raw: u32) -> Result<TabContextMode, FfiStatus> {
+    match raw {
+        BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED => Ok(TabContextMode::DualIsolated),
+        BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED => Ok(TabContextMode::UnifiedShared),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) const fn encode_tab_context_mode(mode: TabContextMode) -> u32 {
+    match mode {
+        TabContextMode::DualIsolated => BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED,
+        TabContextMode::UnifiedShared => BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED,
+    }
+}
+
+pub(crate) fn decode_preauth_decision_command(
+    decision: u32,
+    allow_times_count: u32,
+) -> Result<(PreAuthDecisionCommand, &'static str), FfiStatus> {
+    match decision {
+        BROWSER_APP_PREAUTH_DENY => Ok((PreAuthDecisionCommand::Deny, "deny")),
+        BROWSER_APP_PREAUTH_ALLOW_ONCE => Ok((PreAuthDecisionCommand::AllowOnce, "allow_once")),
+        BROWSER_APP_PREAUTH_ALLOW_TIMES => {
+            if allow_times_count == 0 {
+                return Err(FfiStatus::InvalidArgument);
+            }
+            Ok((
+                PreAuthDecisionCommand::AllowTimes(allow_times_count),
+                "allow_times",
+            ))
+        }
+        BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION => {
+            Ok((PreAuthDecisionCommand::AllowForSession, "allow_for_session"))
+        }
+        BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY => Ok((
+            PreAuthDecisionCommand::AllowPermanently,
+            "allow_permanently",
+        )),
         _ => Err(FfiStatus::InvalidArgument),
     }
 }

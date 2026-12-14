@@ -72,6 +72,21 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE ((uint32_t)0)
 #define BROWSER_APP_REDUCED_MOTION_REDUCE        ((uint32_t)1)
 
+/* Per-tab dual/secondary browser context mode discriminants */
+#define BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED  ((uint32_t)0)
+#define BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED ((uint32_t)1)
+
+/* Selective Human -> Agent copy item kind discriminants */
+#define BROWSER_APP_SELECTIVE_COPY_SETTING      ((uint32_t)0)
+#define BROWSER_APP_SELECTIVE_COPY_COOKIE       ((uint32_t)1)
+#define BROWSER_APP_SELECTIVE_COPY_OAUTH_HANDLE ((uint32_t)2)
+#define BROWSER_APP_SELECTIVE_COPY_STORAGE      ((uint32_t)3)
+
+/* Active-tab agent translation override discriminants */
+#define BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH   ((uint32_t)0)
+#define BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE ((uint32_t)1)
+#define BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED    ((uint32_t)2)
+
 /* Explicit integer status codes */
 #define BROWSER_APP_FFI_OK                     ((int32_t)0)
 #define BROWSER_APP_FFI_ERR_NULL_POINTER       ((int32_t)1)
@@ -303,6 +318,103 @@ int32_t browser_app_submit_preauth_decision(
     uint32_t max_risk_level,
     const char *rationale_utf8,
     char **out_result_json
+);
+
+/**
+ * Submits a granular human safety/pre-authorization decision
+ * (BROWSER_APP_PREAUTH_*) paired with an optional bidirectional Human -> Agent
+ * UTF-8 message (human_message_utf8, NULL to omit; capped at 1,000 Unicode
+ * scalar values after bidi/zero-width/control sanitization).
+ *
+ * Writes the JSON result into *out_result_json. The caller must free
+ * *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_submit_preauth_decision_with_message(
+    BrowserAppHandle *handle,
+    const char *origin_utf8,
+    const char *action_kind_utf8,
+    uint32_t decision,
+    uint32_t allow_times_count,
+    uint32_t max_risk_level,
+    const char *rationale_utf8,
+    const char *human_message_utf8,
+    char **out_result_json
+);
+
+/**
+ * Queries the active tab's TabContextMode
+ * (BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED default ON vs
+ * BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED) and writes it into *out_mode.
+ */
+int32_t browser_app_active_tab_context_mode(
+    const BrowserAppHandle *handle,
+    uint32_t *out_mode
+);
+
+/**
+ * Serializes a redacted, metadata-only TabContextInspection summary for the
+ * currently active tab as a UTF-8 JSON string into *out_json (safe for mobile
+ * UI display; never exposes raw secrets).
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_tab_context_summary_json(
+    const BrowserAppHandle *handle,
+    char **out_json
+);
+
+/**
+ * Sets the TabContextMode for tab_id under UserDirect provenance.
+ * Switching to BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED requires a non-null,
+ * non-empty UTF-8 risk_ack_utf8 string; switching to
+ * BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED accepts NULL for risk_ack_utf8.
+ */
+int32_t browser_app_set_tab_context_mode(
+    BrowserAppHandle *handle,
+    uint64_t tab_id,
+    uint32_t mode,
+    const char *risk_ack_utf8
+);
+
+/**
+ * Selectively copies a single Human -> Agent item (BROWSER_APP_SELECTIVE_COPY_*)
+ * into tab_id's isolated agent context under UserDirect provenance and writes
+ * the redacted SelectiveCopyRecord JSON into *out_record_json.
+ *
+ * The caller must free *out_record_json with browser_app_string_free().
+ */
+int32_t browser_app_selective_copy_to_agent(
+    BrowserAppHandle *handle,
+    uint64_t tab_id,
+    uint32_t item_kind,
+    const char *field1_utf8,
+    const char *field2_utf8,
+    const char *field3_utf8,
+    char **out_record_json
+);
+
+/**
+ * Sets the active tab's AgentTranslationOverride
+ * (BROWSER_APP_TRANSLATION_OVERRIDE_*). When mode is
+ * BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, bcp47_lang_utf8 must be a
+ * non-null, valid RFC 5646 BCP-47 language tag.
+ */
+int32_t browser_app_set_agent_translation_override(
+    BrowserAppHandle *handle,
+    uint32_t mode,
+    const char *bcp47_lang_utf8
+);
+
+/**
+ * Queries the active tab's AgentTranslationOverride, writing the mode
+ * discriminant into *out_mode and a structured JSON snapshot into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_get_agent_translation_override_json(
+    const BrowserAppHandle *handle,
+    uint32_t *out_mode,
+    char **out_json
 );
 
 /**

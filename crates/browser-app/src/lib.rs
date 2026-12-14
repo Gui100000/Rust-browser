@@ -45,23 +45,31 @@
 
 #[cfg(feature = "desktop-profiles")]
 mod audit_file;
+pub mod tls_policy;
 
 use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "desktop-profiles")]
 use std::path::Path;
 
 use agent_mcp::SharedStateOrchestrator;
+#[cfg(feature = "desktop-profiles")]
+use browser_core::{DeviceFormFactor, PolicyCheckingTerminalBackend};
 use browser_core::{
-    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
-    BrowserConfig, ClearBrowsingDataScope, ControlMode, CoreError, DefaultTaintFirewall,
-    ErasureReceipt, ExecutionMode, HandoffState, HookDecision, InMemoryAuditSink, InMemoryHookBus,
-    InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent, LifecycleHook, SessionId,
-    SkillManifest, SkillRegistry, TabId, TabManager, TabState, TaintDecision, TaintFirewall,
-    TrustLevel, ViewportSize,
+    mint_terminal_approval_from_human, redact_sensitive_text, ActionSensitivity, ActorIdentity,
+    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, BrowserConfig, ClearBrowsingDataScope,
+    ControlMode, CoreError, DefaultTaintFirewall, DisabledTerminalBackend, ErasureReceipt,
+    ExecutionMode, HandoffReason, HandoffResolution, HandoffState, HookDecision, InMemoryAuditSink,
+    InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent, LifecycleHook,
+    PolicyCheckingWasiSandbox, SandboxDecision, SandboxExecutionPolicy, SessionId, SkillManifest,
+    SkillRegistry, TabId, TabManager, TabState, TaintDecision, TaintFirewall,
+    TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
+    TrustLevel, ViewportSize, WasiExecutionRequest, WasiExecutionResult, WasiResourceLimits,
+    WasiSandbox,
 };
 
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
+pub use tls_policy::TlsProviderProfile;
 use browser_migrator::{
     ExportSelection, JsonPortableMigrator, PortableMigrationBundle, PortableMigrator,
 };
@@ -114,6 +122,32 @@ pub struct AppStatusSummary {
     pub unsupported_drm_notice_count: usize,
 }
 
+/// Deterministic zero-I/O desktop reference [`TerminalBackend`] used by default on
+/// [`AppHostTarget::Desktop`] when the `desktop-profiles` feature is enabled.
+///
+/// Always verifies the non-forgeable [`TerminalApprovalToken`] before returning a bounded
+/// exit-0 result without spawning arbitrary host OS processes.
+#[cfg(feature = "desktop-profiles")]
+#[derive(Debug, Default, Clone, Copy)]
+struct NoopDesktopTerminalBackend;
+
+#[cfg(feature = "desktop-profiles")]
+impl TerminalBackend for NoopDesktopTerminalBackend {
+    fn execute_command(
+        &self,
+        request: &TerminalCommandRequest,
+        approval: &TerminalApprovalToken,
+    ) -> Result<TerminalCommandResult, CoreError> {
+        approval.verify(approval.tab_id(), request)?;
+        Ok(TerminalCommandResult::with_bounded_output(
+            String::new(),
+            String::new(),
+            0,
+            request.max_output_bytes,
+        ))
+    }
+}
+
 /// Unified hybrid browser application supporting Headless <-> GUI hot-swap and cross-device embedding.
 pub struct BrowserApp {
     host_target: AppHostTarget,
@@ -124,6 +158,10 @@ pub struct BrowserApp {
     ui: HeadlessUiShell,
     taint_firewall: DefaultTaintFirewall,
     audit_sink: Box<dyn AuditSink>,
+    wasi_sandbox: Box<dyn WasiSandbox>,
+    wasi_limits: WasiResourceLimits,
+    terminal_backend: Box<dyn TerminalBackend>,
+    tls_provider_profile: TlsProviderProfile,
     normalizer: PlainTextNormalizer,
     migrator: JsonPortableMigrator,
     media_describer: MetadataFallbackDescriber,
@@ -187,6 +225,27 @@ impl BrowserApp {
             config.accessibility.clamped_font_scale(),
         );
 
+        let desktop_terminal_enabled =
+            cfg!(feature = "desktop-profiles") && host_target == AppHostTarget::Desktop;
+        let sandbox_policy = SandboxExecutionPolicy::new(config.privacy.strict_taint_firewall)
+            .with_desktop_terminal(desktop_terminal_enabled);
+        let wasi_sandbox: Box<dyn WasiSandbox> = Box::new(PolicyCheckingWasiSandbox::with_noop(
+            initial_layout.form_factor,
+            sandbox_policy,
+        ));
+        #[cfg(feature = "desktop-profiles")]
+        let terminal_backend: Box<dyn TerminalBackend> = if host_target == AppHostTarget::Desktop {
+            Box::new(PolicyCheckingTerminalBackend::new(
+                DeviceFormFactor::Desktop,
+                sandbox_policy,
+                NoopDesktopTerminalBackend,
+            ))
+        } else {
+            Box::new(DisabledTerminalBackend)
+        };
+        #[cfg(not(feature = "desktop-profiles"))]
+        let terminal_backend: Box<dyn TerminalBackend> = Box::new(DisabledTerminalBackend);
+
         Self {
             host_target,
             config,
@@ -196,6 +255,10 @@ impl BrowserApp {
             ui,
             taint_firewall,
             audit_sink: Box::new(InMemoryAuditSink::new()),
+            wasi_sandbox,
+            wasi_limits: WasiResourceLimits::default(),
+            terminal_backend,
+            tls_provider_profile: TlsProviderProfile::PureRustOfflineDefault,
             normalizer: PlainTextNormalizer,
             migrator: JsonPortableMigrator,
             media_describer: MetadataFallbackDescriber,
@@ -208,6 +271,73 @@ impl BrowserApp {
     pub fn with_audit_sink(mut self, audit_sink: Box<dyn AuditSink>) -> Self {
         self.audit_sink = audit_sink;
         self
+    }
+
+    /// Configures a custom Pure-Rust [`WasiSandbox`] backend (defaulting to
+    /// [`PolicyCheckingWasiSandbox`]).
+    #[must_use]
+    pub fn with_wasi_sandbox(mut self, wasi_sandbox: Box<dyn WasiSandbox>) -> Self {
+        self.wasi_sandbox = wasi_sandbox;
+        self
+    }
+
+    /// Configures the [`WasiResourceLimits`] enforced for [`Self::run_wasi_tool`].
+    #[must_use]
+    pub fn with_wasi_limits(mut self, limits: WasiResourceLimits) -> Self {
+        self.wasi_limits = limits;
+        self
+    }
+
+    /// Configures a custom [`TerminalBackend`] implementation (defaulting to
+    /// `PolicyCheckingTerminalBackend` on Desktop with `desktop-profiles` enabled, or
+    /// [`DisabledTerminalBackend`] on Android/iOS and `--no-default-features` builds).
+    ///
+    /// Note that [`Self::run_terminal_command`] and [`Self::request_terminal_approval`] still
+    /// unconditionally enforce host target, feature gate, form factor, taint, and human
+    /// approval invariants before delegating to the backend.
+    #[must_use]
+    pub fn with_terminal_backend(mut self, terminal_backend: Box<dyn TerminalBackend>) -> Self {
+        self.terminal_backend = terminal_backend;
+        self
+    }
+
+    /// Overrides the reported [`TlsProviderProfile`] for policy inspection and testing
+    /// (defaults to [`TlsProviderProfile::PureRustOfflineDefault`]).
+    #[must_use]
+    pub const fn with_tls_provider_profile(mut self, profile: TlsProviderProfile) -> Self {
+        self.tls_provider_profile = profile;
+        self
+    }
+
+    /// Returns the configured [`WasiResourceLimits`] applied to [`Self::run_wasi_tool`].
+    #[must_use]
+    pub const fn wasi_limits(&self) -> &WasiResourceLimits {
+        &self.wasi_limits
+    }
+
+    /// Returns the active Pure-Rust [`TlsProviderProfile`] (defaults to
+    /// [`TlsProviderProfile::PureRustOfflineDefault`]).
+    #[must_use]
+    pub const fn tls_provider_profile(&self) -> TlsProviderProfile {
+        self.tls_provider_profile
+    }
+
+    /// Returns a human- and log-readable diagnostic describing the active TLS crypto provider
+    /// policy, Pure-Rust compliance, post-quantum `X25519MLKEM768` support, and `deny.toml`
+    /// ban alignment.
+    #[must_use]
+    pub fn tls_policy_diagnostic(&self) -> String {
+        self.tls_provider_profile.diagnostic()
+    }
+
+    /// Returns the active [`SandboxExecutionPolicy`] derived from [`BrowserConfig`],
+    /// [`AppHostTarget`], and the compile-time `desktop-profiles` feature flag.
+    #[must_use]
+    pub const fn sandbox_execution_policy(&self) -> SandboxExecutionPolicy {
+        let desktop_terminal_enabled =
+            cfg!(feature = "desktop-profiles") && matches!(self.host_target, AppHostTarget::Desktop);
+        SandboxExecutionPolicy::new(self.config.privacy.strict_taint_firewall)
+            .with_desktop_terminal(desktop_terminal_enabled)
     }
 
     /// Returns a shared reference to the configured compliance [`AuditSink`].
@@ -728,6 +858,435 @@ impl BrowserApp {
         self.audit_sink.record(audit);
 
         final_decision
+    }
+
+    /// Executes a WASI module inside the configured [`WasiSandbox`] while enforcing
+    /// [`SandboxExecutionPolicy`] across Desktop, Tablet, and Phone form factors and recording
+    /// a redacted [`AuditRecord`] to the non-pausable [`AuditSink`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `request` or [`Self::wasi_limits`] fail validation,
+    /// [`CoreError::WaitingForHuman`] if untrusted web content requests virtual directory mounts,
+    /// or [`CoreError::TaintBlocked`] if policy denies execution or fuel limits are exceeded.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use browser_app::{AppHostTarget, BrowserApp};
+    /// use browser_core::{BrowserConfig, TrustLevel, ViewportSize, WasiExecutionRequest};
+    ///
+    /// let mut app = BrowserApp::new(
+    ///     AppHostTarget::Ios,
+    ///     BrowserConfig::default(),
+    ///     ViewportSize::new(390, 844, 3.0),
+    /// );
+    /// let req = WasiExecutionRequest::new("markdown-helper", TrustLevel::ExternalToolOutput);
+    /// let result = app.run_wasi_tool(req).expect("WASI runs on Phone/iOS");
+    /// assert_eq!(result.exit_code, 0);
+    /// ```
+    pub fn run_wasi_tool(
+        &mut self,
+        request: WasiExecutionRequest,
+    ) -> Result<WasiExecutionResult, CoreError> {
+        let form_factor = self.ui.layout().form_factor;
+        let policy = self.sandbox_execution_policy();
+        let actor = self.actor_for_trust(request.trust);
+        let active_tab_id = self.tabs.active_tab().map(|tab| tab.id);
+        let module_id = request.module_id.clone();
+
+        let evaluation = policy.evaluate_wasi(form_factor, &request, &self.wasi_limits);
+        let result = match evaluation {
+            Ok(SandboxDecision::Allow) => {
+                self.wasi_sandbox.execute_wasi(&request, &self.wasi_limits)
+            }
+            Ok(SandboxDecision::RequireHumanApproval { .. }) => Err(CoreError::WaitingForHuman),
+            Ok(SandboxDecision::Deny { reason }) => Err(CoreError::TaintBlocked(reason)),
+            Err(err) => Err(err),
+        };
+
+        let (outcome, summary) = match &result {
+            Ok(res) => (
+                AuditOutcome::Allowed,
+                format!(
+                    "wasi_tool module_id={module_id} host={:?} form_factor={:?} exit_code={} fuel_consumed={}",
+                    self.host_target, form_factor, res.exit_code, res.fuel_consumed
+                ),
+            ),
+            Err(CoreError::WaitingForHuman) => (
+                AuditOutcome::HumanApprovalRequired,
+                format!(
+                    "wasi_tool module_id={module_id} host={:?} form_factor={:?} awaiting human approval",
+                    self.host_target, form_factor
+                ),
+            ),
+            Err(CoreError::TaintBlocked(reason)) => (
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "wasi_tool module_id={module_id} host={:?} form_factor={:?} denied",
+                    self.host_target, form_factor
+                ),
+            ),
+            Err(err) => (
+                AuditOutcome::Error {
+                    message: err.to_string(),
+                },
+                format!(
+                    "wasi_tool module_id={module_id} host={:?} form_factor={:?} error",
+                    self.host_target, form_factor
+                ),
+            ),
+        };
+
+        let mut audit = AuditRecord::new(
+            actor,
+            request.trust,
+            AuditEventKind::SensitiveAction,
+            outcome,
+            summary,
+        );
+        if let Some(tab_id) = active_tab_id {
+            audit = audit.with_tab_id(tab_id);
+        }
+        self.audit_sink.record(audit);
+
+        result
+    }
+
+    /// Evaluates desktop terminal policy for `request` and, when permitted on Desktop,
+    /// transitions [`SharedStateOrchestrator`] into [`HandoffState::WaitingForHuman`]
+    /// (Zero-Token Sleep) so the human operator can approve or deny execution before minting a
+    /// [`TerminalApprovalToken`].
+    ///
+    /// Unconditionally denies execution on:
+    /// - [`AppHostTarget::Android`] and [`AppHostTarget::Ios`] (directing callers to `WasiSandbox`),
+    /// - `--no-default-features` builds without `desktop-profiles` (directing callers to `WasiSandbox`),
+    /// - [`browser_core::DeviceFormFactor::Tablet`] and [`browser_core::DeviceFormFactor::Phone`]
+    ///   (directing callers to `WasiSandbox`), and
+    /// - [`TrustLevel::UntrustedWebContent`].
+    ///
+    /// Always records a redacted [`AuditRecord`] to the non-pausable [`AuditSink`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `request` fails validation, or
+    /// [`CoreError::TaintBlocked`] if host target, feature gate, form factor, or trust level
+    /// unconditionally denies terminal execution.
+    pub fn request_terminal_approval(
+        &mut self,
+        tab_id: TabId,
+        request: &TerminalCommandRequest,
+    ) -> Result<(), CoreError> {
+        let actor = self.actor_for_trust(request.trust);
+        if let Err(err) = request.validate() {
+            let audit = AuditRecord::new(
+                actor,
+                request.trust,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Error {
+                    message: err.to_string(),
+                },
+                format!(
+                    "terminal_approval_request invalid program={} host={:?}",
+                    request.program, self.host_target
+                ),
+            )
+            .with_tab_id(tab_id);
+            self.audit_sink.record(audit);
+            return Err(err);
+        }
+
+        if let Err(reason) = self.check_terminal_boundary_allowed(request) {
+            let audit = AuditRecord::new(
+                actor,
+                request.trust,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "terminal_approval_request denied program={} host={:?} form_factor={:?}",
+                    request.program,
+                    self.host_target,
+                    self.ui.layout().form_factor
+                ),
+            )
+            .with_tab_id(tab_id);
+            self.audit_sink.record(audit);
+            return Err(CoreError::TaintBlocked(reason));
+        }
+
+        let redacted_args: Vec<String> = request
+            .args
+            .iter()
+            .map(|arg| redact_sensitive_text(arg))
+            .collect();
+        let command_hash = request.normalized_command_hash();
+        let prompt = format!(
+            "Approve desktop terminal command `{}` args={redacted_args:?} (hash=0x{command_hash:016x}, env_vars={})?",
+            request.program,
+            request.env.len()
+        );
+
+        self.orchestrator
+            .trigger_human_handoff(tab_id, HandoffReason::UserRequested, &prompt);
+        let _ = self.tabs.set_tab_state(tab_id, TabState::WaitingForHuman);
+        self.ui.sync_handoff(self.orchestrator.handoff().state());
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+
+        let audit = AuditRecord::new(
+            actor,
+            request.trust,
+            AuditEventKind::HandoffTriggered,
+            AuditOutcome::HumanApprovalRequired,
+            format!(
+                "terminal_approval_requested program={} args={redacted_args:?} hash=0x{command_hash:016x}",
+                request.program
+            ),
+        )
+        .with_tab_id(tab_id);
+        self.audit_sink.record(audit);
+
+        Ok(())
+    }
+
+    /// Resolves a pending human terminal approval decision with `resolution`, synchronizing
+    /// [`SharedStateOrchestrator`] and [`HeadlessUiShell`], recording a non-pausable redacted
+    /// [`AuditEventKind::HandoffResolved`] record, and minting a non-forgeable
+    /// [`TerminalApprovalToken`] via [`mint_terminal_approval_from_human`] only when
+    /// `resolution` is [`HandoffResolution::Approved`] and all boundary checks pass.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `request` fails validation, or
+    /// [`CoreError::TaintBlocked`] if policy denies terminal execution or `resolution` is not
+    /// [`HandoffResolution::Approved`].
+    pub fn resolve_terminal_approval(
+        &mut self,
+        resolution: HandoffResolution,
+        tab_id: TabId,
+        request: &TerminalCommandRequest,
+    ) -> Result<TerminalApprovalToken, CoreError> {
+        if matches!(
+            self.orchestrator.handoff().state(),
+            HandoffState::WaitingForHuman { .. }
+        ) {
+            let _ = self.orchestrator.resolve_handoff(resolution.clone(), None);
+            let _ = self.tabs.set_tab_state(tab_id, TabState::Ready);
+            self.ui.sync_handoff(self.orchestrator.handoff().state());
+            self.ui.sync_tabs(&self.tabs.list_tabs());
+        }
+
+        request.validate()?;
+        if let Err(reason) = self.check_terminal_boundary_allowed(request) {
+            let audit = AuditRecord::new(
+                ActorIdentity::Human,
+                request.trust,
+                AuditEventKind::HandoffResolved,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "terminal_approval_resolved denied program={} host={:?} form_factor={:?}",
+                    request.program,
+                    self.host_target,
+                    self.ui.layout().form_factor
+                ),
+            )
+            .with_tab_id(tab_id);
+            self.audit_sink.record(audit);
+            return Err(CoreError::TaintBlocked(reason));
+        }
+
+        let minted = mint_terminal_approval_from_human(&resolution, tab_id, request);
+        let outcome = match &minted {
+            Ok(_) => AuditOutcome::Allowed,
+            Err(CoreError::TaintBlocked(reason)) => AuditOutcome::Denied {
+                reason: reason.clone(),
+            },
+            Err(err) => AuditOutcome::Error {
+                message: err.to_string(),
+            },
+        };
+        let audit = AuditRecord::new(
+            ActorIdentity::Human,
+            request.trust,
+            AuditEventKind::HandoffResolved,
+            outcome,
+            format!(
+                "terminal_approval_resolved program={} hash=0x{:016x} approved={}",
+                request.program,
+                request.normalized_command_hash(),
+                minted.is_ok()
+            ),
+        )
+        .with_tab_id(tab_id);
+        self.audit_sink.record(audit);
+
+        minted
+    }
+
+    /// Executes a desktop-gated native terminal command through [`TerminalBackend`] after
+    /// enforcing host target, compile-time feature gate, form factor, taint isolation, and a
+    /// non-forgeable [`TerminalApprovalToken`] minted from [`HandoffResolution::Approved`].
+    ///
+    /// - Unconditionally denies [`AppHostTarget::Android`] / [`AppHostTarget::Ios`],
+    ///   `--no-default-features` builds without `desktop-profiles`, and
+    ///   [`browser_core::DeviceFormFactor::Tablet`] / [`browser_core::DeviceFormFactor::Phone`]
+    ///   (directing callers to `WasiSandbox`).
+    /// - Unconditionally denies [`TrustLevel::UntrustedWebContent`].
+    /// - When `approval` is `None` on a permitted Desktop target, enters
+    ///   [`HandoffState::WaitingForHuman`] via [`Self::request_terminal_approval`] and returns
+    ///   [`CoreError::WaitingForHuman`].
+    /// - Always logs a redacted [`AuditRecord`] to the non-pausable [`AuditSink`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `request` is invalid, [`CoreError::WaitingForHuman`]
+    /// if `approval` is `None`, or [`CoreError::TaintBlocked`] if policy denies execution or
+    /// `approval` fails verification.
+    pub fn run_terminal_command(
+        &mut self,
+        request: TerminalCommandRequest,
+        approval: Option<TerminalApprovalToken>,
+    ) -> Result<TerminalCommandResult, CoreError> {
+        let actor = self.actor_for_trust(request.trust);
+        let active_tab_id = self.tabs.active_tab().map(|tab| tab.id);
+
+        if let Err(err) = request.validate() {
+            let mut audit = AuditRecord::new(
+                actor,
+                request.trust,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Error {
+                    message: err.to_string(),
+                },
+                format!(
+                    "terminal_command invalid program={} host={:?}",
+                    request.program, self.host_target
+                ),
+            );
+            if let Some(tab_id) = active_tab_id {
+                audit = audit.with_tab_id(tab_id);
+            }
+            self.audit_sink.record(audit);
+            return Err(err);
+        }
+
+        if let Err(reason) = self.check_terminal_boundary_allowed(&request) {
+            let mut audit = AuditRecord::new(
+                actor,
+                request.trust,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "terminal_command denied program={} host={:?} form_factor={:?}",
+                    request.program,
+                    self.host_target,
+                    self.ui.layout().form_factor
+                ),
+            );
+            if let Some(tab_id) = active_tab_id {
+                audit = audit.with_tab_id(tab_id);
+            }
+            self.audit_sink.record(audit);
+            return Err(CoreError::TaintBlocked(reason));
+        }
+
+        let Some(token) = approval else {
+            let handoff_tab_id = active_tab_id.unwrap_or(TabId(1));
+            self.request_terminal_approval(handoff_tab_id, &request)?;
+            return Err(CoreError::WaitingForHuman);
+        };
+
+        let token_tab_id = token.tab_id();
+        let command_hash = request.normalized_command_hash();
+        let redacted_args: Vec<String> = request
+            .args
+            .iter()
+            .map(|arg| redact_sensitive_text(arg))
+            .collect();
+
+        let result = token
+            .verify(token_tab_id, &request)
+            .and_then(|()| self.terminal_backend.execute_command(&request, &token));
+
+        let (outcome, summary) = match &result {
+            Ok(res) => (
+                AuditOutcome::Allowed,
+                format!(
+                    "terminal_command program={} args={redacted_args:?} hash=0x{command_hash:016x} exit_code={} truncated={}",
+                    request.program, res.exit_code, res.truncated
+                ),
+            ),
+            Err(CoreError::TaintBlocked(reason)) => (
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "terminal_command denied program={} args={redacted_args:?} hash=0x{command_hash:016x}",
+                    request.program
+                ),
+            ),
+            Err(CoreError::WaitingForHuman) => (
+                AuditOutcome::HumanApprovalRequired,
+                format!(
+                    "terminal_command awaiting_human program={} hash=0x{command_hash:016x}",
+                    request.program
+                ),
+            ),
+            Err(err) => (
+                AuditOutcome::Error {
+                    message: err.to_string(),
+                },
+                format!(
+                    "terminal_command error program={} hash=0x{command_hash:016x}",
+                    request.program
+                ),
+            ),
+        };
+
+        let audit = AuditRecord::new(
+            actor,
+            request.trust,
+            AuditEventKind::SensitiveAction,
+            outcome,
+            summary,
+        )
+        .with_tab_id(token_tab_id);
+        self.audit_sink.record(audit);
+
+        result
+    }
+
+    fn check_terminal_boundary_allowed(
+        &self,
+        request: &TerminalCommandRequest,
+    ) -> Result<(), String> {
+        match self.host_target {
+            AppHostTarget::Android | AppHostTarget::Ios => {
+                return Err(
+                    "native terminal execution is unconditionally denied on Android and iOS targets; use WasiSandbox instead"
+                        .to_owned(),
+                );
+            }
+            AppHostTarget::Desktop => {}
+        }
+
+        if !cfg!(feature = "desktop-profiles") {
+            return Err(
+                "native terminal execution is disabled when desktop-profiles is not enabled; use WasiSandbox instead"
+                    .to_owned(),
+            );
+        }
+
+        let form_factor = self.ui.layout().form_factor;
+        let policy = self.sandbox_execution_policy();
+        match policy.evaluate_terminal(form_factor, request) {
+            Ok(SandboxDecision::Deny { reason }) => Err(reason),
+            Ok(SandboxDecision::Allow | SandboxDecision::RequireHumanApproval { .. }) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     fn actor_for_trust(&self, trust: TrustLevel) -> ActorIdentity {
@@ -2686,5 +3245,246 @@ mod tests {
         assert_eq!(bounds.y0, expected_y0);
         assert_eq!(bounds.x1, expected_x0 + 240.0);
         assert_eq!(bounds.y1, expected_y0 + 40.0);
+    }
+
+    #[test]
+    fn wasi_sandbox_runs_across_desktop_android_and_ios_and_records_redacted_audit() {
+        for (target, viewport) in [
+            (AppHostTarget::Desktop, ViewportSize::new(1440, 900, 1.0)),
+            (AppHostTarget::Android, ViewportSize::new(840, 1180, 2.0)),
+            (AppHostTarget::Ios, ViewportSize::new(390, 844, 3.0)),
+        ] {
+            let mut app = BrowserApp::new(target, BrowserConfig::default(), viewport);
+            let mut req = WasiExecutionRequest::new("html-cleaner", TrustLevel::ExternalToolOutput);
+            req.env
+                .insert("API_KEY".to_owned(), "sk-secret-wasi-env-token".to_owned());
+
+            let res = app
+                .run_wasi_tool(req)
+                .expect("WASI sandbox must execute on Desktop, Tablet, and Phone");
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.fuel_consumed, 1);
+
+            let records = app.audit_sink().snapshot();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+            assert!(!records[0].summary.contains("sk-secret-wasi-env-token"));
+            assert!(records[0].summary.contains("html-cleaner"));
+        }
+
+        // Untrusted web content requesting virtual directory mounts pauses for human approval.
+        let mut phone_app = BrowserApp::new(
+            AppHostTarget::Ios,
+            BrowserConfig::default(),
+            ViewportSize::new(390, 844, 3.0),
+        )
+        .with_wasi_limits(
+            WasiResourceLimits::new(10_000, 1024 * 1024, 1_000, vec!["/workspace".to_owned()])
+                .expect("valid WASI limits"),
+        );
+        let untrusted_wasi =
+            WasiExecutionRequest::new("untrusted-guest", TrustLevel::UntrustedWebContent);
+        assert_eq!(
+            phone_app.run_wasi_tool(untrusted_wasi),
+            Err(CoreError::WaitingForHuman)
+        );
+        let phone_records = phone_app.audit_sink().snapshot();
+        assert_eq!(
+            phone_records.last().map(|r| &r.outcome),
+            Some(&AuditOutcome::HumanApprovalRequired)
+        );
+    }
+
+    #[test]
+    fn terminal_command_unconditionally_denied_on_android_ios_tablet_phone_and_untrusted() {
+        let valid_req = TerminalCommandRequest::new(
+            "git",
+            vec!["status".to_owned()],
+            TrustLevel::UserDirect,
+        );
+
+        // Android and iOS targets must unconditionally deny terminal commands and direct to WasiSandbox.
+        for (target, viewport) in [
+            (AppHostTarget::Android, ViewportSize::new(840, 1180, 2.0)),
+            (AppHostTarget::Ios, ViewportSize::new(390, 844, 3.0)),
+        ] {
+            let mut app = BrowserApp::new(target, BrowserConfig::default(), viewport);
+            let tab_id = app.tabs().active_tab().expect("initial tab").id;
+            let token = mint_terminal_approval_from_human(
+                &HandoffResolution::Approved,
+                tab_id,
+                &valid_req,
+            )
+            .expect("token minting succeeds in isolation");
+
+            let req_err = app
+                .request_terminal_approval(tab_id, &valid_req)
+                .expect_err("mobile target must deny terminal approval");
+            assert!(
+                matches!(req_err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")),
+                "unexpected error: {req_err:?}"
+            );
+
+            let run_err = app
+                .run_terminal_command(valid_req.clone(), Some(token))
+                .expect_err("mobile target must deny terminal execution even with token");
+            assert!(
+                matches!(run_err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")),
+                "unexpected error: {run_err:?}"
+            );
+            assert!(app.audit_sink().snapshot().len() >= 2);
+        }
+
+        // Desktop host resized to Tablet or Phone form factor must also unconditionally deny.
+        for viewport in [
+            ViewportSize::new(840, 1180, 2.0),
+            ViewportSize::new(390, 844, 3.0),
+        ] {
+            let mut app = BrowserApp::new(AppHostTarget::Desktop, BrowserConfig::default(), viewport);
+            let tab_id = app.tabs().active_tab().expect("initial tab").id;
+            let err = app
+                .run_terminal_command(valid_req.clone(), None)
+                .expect_err("Tablet/Phone form factor must deny terminal execution");
+            assert!(
+                matches!(err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")),
+                "unexpected error: {err:?}"
+            );
+            assert!(app
+                .request_terminal_approval(tab_id, &valid_req)
+                .is_err());
+        }
+
+        // UntrustedWebContent must be unconditionally denied even on Desktop with strict=false.
+        let mut non_strict_cfg = BrowserConfig::default();
+        non_strict_cfg.privacy.strict_taint_firewall = false;
+        let mut desktop_app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            non_strict_cfg,
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let tab_id = desktop_app.tabs().active_tab().expect("initial tab").id;
+        let untrusted_req = TerminalCommandRequest::new(
+            "sh",
+            vec!["-c".to_owned(), "whoami".to_owned()],
+            TrustLevel::UntrustedWebContent,
+        );
+        assert!(matches!(
+            desktop_app.request_terminal_approval(tab_id, &untrusted_req),
+            Err(CoreError::TaintBlocked(_))
+        ));
+        assert!(matches!(
+            desktop_app.run_terminal_command(untrusted_req, None),
+            Err(CoreError::TaintBlocked(_))
+        ));
+    }
+
+    #[test]
+    fn desktop_terminal_enforces_human_approval_token_and_feature_gate() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let tab_id = app.tabs().active_tab().expect("initial tab").id;
+        let mut req = TerminalCommandRequest::new(
+            "cargo",
+            vec![
+                "test".to_owned(),
+                "--token".to_owned(),
+                "Authorization: Bearer super-secret-terminal-token".to_owned(),
+            ],
+            TrustLevel::ExternalToolOutput,
+        );
+        req.env
+            .insert("SECRET_KEY".to_owned(), "top-secret-env-val".to_owned());
+
+        #[cfg(feature = "desktop-profiles")]
+        {
+            // Calling run_terminal_command without an approval token enters WaitingForHuman.
+            let missing_approval = app
+                .run_terminal_command(req.clone(), None)
+                .expect_err("missing approval token must pause for human approval");
+            assert_eq!(missing_approval, CoreError::WaitingForHuman);
+            assert!(matches!(
+                app.orchestrator().handoff().state(),
+                HandoffState::WaitingForHuman { .. }
+            ));
+            assert!(!app.orchestrator().handoff().can_emit_agent_updates());
+
+            // Denied handoff must never mint a token.
+            assert!(matches!(
+                app.resolve_terminal_approval(
+                    HandoffResolution::Denied {
+                        reason: Some("rejected".to_owned()),
+                    },
+                    tab_id,
+                    &req,
+                ),
+                Err(CoreError::TaintBlocked(_))
+            ));
+
+            // Request approval again, approve via HandoffResolution::Approved, and execute.
+            app.request_terminal_approval(tab_id, &req)
+                .expect("desktop terminal approval request should enter WaitingForHuman");
+            let token = app
+                .resolve_terminal_approval(HandoffResolution::Approved, tab_id, &req)
+                .expect("human approval should mint TerminalApprovalToken");
+            assert!(token.is_human_approved());
+            assert_eq!(token.tab_id(), tab_id);
+
+            let result = app
+                .run_terminal_command(req.clone(), Some(token))
+                .expect("approved desktop terminal command should succeed");
+            assert_eq!(result.exit_code, 0);
+
+            // Verify non-pausable audit log recorded events and redacted secrets.
+            let records = app.audit_sink().snapshot();
+            assert!(records.len() >= 4);
+            for rec in &records {
+                assert!(!rec.summary.contains("super-secret-terminal-token"));
+                assert!(!rec.summary.contains("top-secret-env-val"));
+            }
+            assert_eq!(records.last().map(|r| &r.outcome), Some(&AuditOutcome::Allowed));
+        }
+
+        #[cfg(not(feature = "desktop-profiles"))]
+        {
+            // --no-default-features builds must unconditionally deny desktop terminal execution.
+            let token = mint_terminal_approval_from_human(
+                &HandoffResolution::Approved,
+                tab_id,
+                &req,
+            )
+            .expect("minting token in core succeeds");
+            let err = app
+                .run_terminal_command(req, Some(token))
+                .expect_err("--no-default-features must deny terminal execution");
+            assert!(matches!(err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")));
+        }
+    }
+
+    #[test]
+    fn browser_app_defaults_to_pure_rust_offline_tls_profile() {
+        let app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        assert_eq!(
+            app.tls_provider_profile(),
+            TlsProviderProfile::PureRustOfflineDefault
+        );
+        assert!(app.tls_provider_profile().is_pure_rust());
+        assert!(!app.tls_provider_profile().supports_post_quantum_x25519mlkem768());
+        assert!(app.tls_provider_profile().is_production_release_allowed());
+        let diag = app.tls_policy_diagnostic();
+        assert!(diag.contains("pure-rust-offline-default"));
+        assert!(diag.contains("aws-lc-sys"));
+        assert!(diag.contains("ring"));
+        assert!(diag.contains("openssl-sys"));
+        assert!(diag.contains("native-tls"));
     }
 }

@@ -894,3 +894,154 @@ fn browser_app_headless_ui_shell_accesskit_bridge_emits_tree_updates() {
     assert_eq!(live_node.language(), Some("es-ES"));
 }
 
+#[test]
+fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
+    use browser_app::TlsProviderProfile;
+    use browser_core::{
+        mint_terminal_approval_from_human, AuditOutcome, HandoffResolution, TabManager,
+        TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
+        WasiExecutionRequest,
+    };
+
+    struct CapturingTerminalBackend;
+
+    impl TerminalBackend for CapturingTerminalBackend {
+        fn execute_command(
+            &self,
+            request: &TerminalCommandRequest,
+            approval: &TerminalApprovalToken,
+        ) -> Result<TerminalCommandResult, CoreError> {
+            approval.verify(approval.tab_id(), request)?;
+            Ok(TerminalCommandResult::with_bounded_output(
+                format!("executed {}", request.program),
+                String::new(),
+                0,
+                request.max_output_bytes,
+            ))
+        }
+    }
+
+    // 1. Cross-device WASI execution succeeds on Desktop, Android, and iOS.
+    for (target, viewport) in [
+        (AppHostTarget::Desktop, ViewportSize::new(1440, 900, 1.0)),
+        (AppHostTarget::Android, ViewportSize::new(840, 1180, 2.0)),
+        (AppHostTarget::Ios, ViewportSize::new(390, 844, 3.0)),
+    ] {
+        let mut app = BrowserApp::new(target, BrowserConfig::default(), viewport);
+        let res = app
+            .run_wasi_tool(WasiExecutionRequest::new(
+                "table-extractor",
+                TrustLevel::ExternalToolOutput,
+            ))
+            .expect("WASI must run across all host targets and form factors");
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(
+            app.tls_provider_profile(),
+            TlsProviderProfile::PureRustOfflineDefault
+        );
+        assert!(app.tls_policy_diagnostic().contains("pure-rust-offline-default"));
+    }
+
+    // 2. Desktop terminal requires explicit human approval token bound to exact command hash.
+    let mut desktop = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        },
+        ViewportSize::new(1440, 900, 1.0),
+    )
+    .with_terminal_backend(Box::new(CapturingTerminalBackend));
+    let tab_id = desktop.tabs().active_tab().expect("active tab").id;
+    let cmd = TerminalCommandRequest::new(
+        "cargo",
+        vec!["check".to_owned(), "--workspace".to_owned()],
+        TrustLevel::ExternalToolOutput,
+    );
+
+    #[cfg(feature = "desktop-profiles")]
+    {
+        desktop
+            .request_terminal_approval(tab_id, &cmd)
+            .expect("desktop approval request should succeed");
+        assert!(matches!(
+            desktop.orchestrator().handoff().state(),
+            HandoffState::WaitingForHuman { .. }
+        ));
+
+        // Token minted for a different command must be rejected.
+        let other_cmd = TerminalCommandRequest::new(
+            "cargo",
+            vec!["clean".to_owned()],
+            TrustLevel::ExternalToolOutput,
+        );
+        let mismatched_token = mint_terminal_approval_from_human(
+            &HandoffResolution::Approved,
+            tab_id,
+            &other_cmd,
+        )
+        .expect("token minting succeeds");
+        assert!(matches!(
+            desktop.run_terminal_command(cmd.clone(), Some(mismatched_token)),
+            Err(CoreError::TaintBlocked(_))
+        ));
+
+        // Token minted via HandoffResolution::Approved for the exact command executes cleanly.
+        let valid_token = desktop
+            .resolve_terminal_approval(HandoffResolution::Approved, tab_id, &cmd)
+            .expect("approved resolution mints token");
+        let out = desktop
+            .run_terminal_command(cmd.clone(), Some(valid_token))
+            .expect("approved desktop terminal command executes");
+        assert_eq!(out.stdout, "executed cargo");
+        assert_eq!(out.exit_code, 0);
+        let desktop_records = desktop.audit_sink().snapshot();
+        assert_eq!(
+            desktop_records.last().map(|r| &r.outcome),
+            Some(&AuditOutcome::Allowed)
+        );
+
+        // Resizing Desktop window to Phone form factor immediately denies terminal execution.
+        desktop.handle_viewport_resize(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets::default(),
+        );
+        let phone_err = desktop
+            .run_terminal_command(cmd, None)
+            .expect_err("Phone form factor must deny terminal execution");
+        assert!(matches!(phone_err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")));
+    }
+
+    #[cfg(not(feature = "desktop-profiles"))]
+    {
+        let token = mint_terminal_approval_from_human(&HandoffResolution::Approved, tab_id, &cmd)
+            .expect("core token minting succeeds");
+        let err = desktop
+            .run_terminal_command(cmd, Some(token))
+            .expect_err("--no-default-features must deny terminal execution");
+        assert!(matches!(err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")));
+        let records = desktop.audit_sink().snapshot();
+        assert!(matches!(
+            records.last().map(|r| &r.outcome),
+            Some(AuditOutcome::Denied { .. })
+        ));
+    }
+
+    // 3. TLS policy diagnostics across all profiles.
+    let exp = desktop.with_tls_provider_profile(TlsProviderProfile::PureRustRustCryptoExperimental);
+    assert!(exp.tls_provider_profile().is_pure_rust());
+    assert!(!exp.tls_provider_profile().is_production_release_allowed());
+    assert!(exp
+        .tls_policy_diagnostic()
+        .contains("pure-rust-rustcrypto-experimental"));
+
+    let pq = exp.with_tls_provider_profile(TlsProviderProfile::AuditedPostQuantumExternal);
+    assert!(!pq.tls_provider_profile().is_pure_rust());
+    assert!(pq.tls_provider_profile().supports_post_quantum_x25519mlkem768());
+    assert!(!pq.tls_provider_profile().is_production_release_allowed());
+    assert!(pq
+        .tls_policy_diagnostic()
+        .contains("audited-post-quantum-external"));
+}
+
+

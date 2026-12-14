@@ -50,6 +50,8 @@
 
 /// Runtime-agnostic asynchronous per-tab orchestrator for MCP, CDP, and headless grounding.
 pub mod async_orchestrator;
+/// Runtime-agnostic sans-I/O governance core shared by synchronous and asynchronous orchestrators.
+pub(crate) mod governance_core;
 /// Runtime-agnostic, cancellation-safe, zero-polling handoff wait gate and `BoxFuture` alias.
 pub mod handoff_gate;
 /// Safe multi-agent and agent-to-non-agentic-LLM collaboration bridge with real-time human inspection.

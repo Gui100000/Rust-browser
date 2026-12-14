@@ -39,6 +39,20 @@ impl HtmlNormalizer {
         })
     }
 
+    /// Extracts rich [`crate::video::VideoManifest`] entries (including `src`, `<source>`,
+    /// `poster`, and `<track>` subtitle metadata) from an HTML [`NormalizationInput`].
+    pub fn extract_video_manifests(
+        &self,
+        input: &NormalizationInput,
+    ) -> Result<Vec<crate::video::VideoManifest>, NormalizerError> {
+        if !self.supports_mime(&input.mime_type) {
+            return Err(NormalizerError::UnsupportedMimeType(
+                input.mime_type.clone(),
+            ));
+        }
+        crate::video::VideoNormalizer::new().normalize_html(&input.source_uri, &input.content)
+    }
+
     fn normalize_internal(
         &self,
         input: &NormalizationInput,

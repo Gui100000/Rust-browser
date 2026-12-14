@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Deterministic third-party license notice generator and verifier.
 
-Uses `cargo metadata --format-version 1 --all-features --locked` and `deny.toml`
-with stdlib-only Python 3 (zero new Cargo dependencies) to generate or verify
-`THIRD_PARTY_LICENSES.md` at the repository root.
+Uses `cargo metadata --format-version 1 --all-features --locked`, `cargo tree`
+across `[graph].targets` from `deny.toml`, and stdlib-only Python 3 (zero new
+Cargo dependencies) to generate or verify `THIRD_PARTY_LICENSES.md` at the
+repository root.
 
 Usage:
     python3 scripts/generate_third_party_licenses.py          # write THIRD_PARTY_LICENSES.md
@@ -57,6 +58,73 @@ def load_cargo_metadata(repo_root: Path) -> dict[str, Any]:
     return json.loads(proc.stdout)
 
 
+def load_graph_targets(deny_toml_path: Path) -> list[str]:
+    """Extract target triples from `[graph].targets` in `deny.toml`, falling back to `["all"]`."""
+    if not deny_toml_path.is_file():
+        return ["all"]
+    data = tomllib.loads(deny_toml_path.read_text(encoding="utf-8"))
+    raw_targets = data.get("graph", {}).get("targets", [])
+    targets: list[str] = []
+    if isinstance(raw_targets, list):
+        for entry in raw_targets:
+            if isinstance(entry, str) and entry.strip():
+                targets.append(entry.strip())
+            elif isinstance(entry, dict):
+                triple = entry.get("triple")
+                if isinstance(triple, str) and triple.strip():
+                    targets.append(triple.strip())
+    return targets or ["all"]
+
+
+def parse_cargo_tree_packages(output: str) -> set[tuple[str, str]]:
+    """Parse `cargo tree --prefix none --format "{p}"` stdout into `(name, version)` pairs."""
+    packages: set[tuple[str, str]] = set()
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = parts[0].strip()
+        raw_version = parts[1].strip()
+        if not name or not raw_version.startswith("v"):
+            continue
+        version = raw_version[1:]
+        if version:
+            packages.add((name, version))
+    return packages
+
+
+def load_active_package_keys(repo_root: Path, targets: list[str]) -> set[tuple[str, str]]:
+    """Run `cargo tree` for each configured target and union active `(name, version)` pairs."""
+    active_packages: set[tuple[str, str]] = set()
+    for target in targets:
+        cmd = [
+            "cargo",
+            "tree",
+            "--workspace",
+            "--all-features",
+            "--locked",
+            "--target",
+            target,
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ]
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"`{' '.join(cmd)}` failed with exit code {proc.returncode}:\n{proc.stderr.strip()}"
+            )
+        active_packages.update(parse_cargo_tree_packages(proc.stdout))
+    return active_packages
+
+
 def load_mpl_exceptions(deny_toml_path: Path) -> list[str]:
     """Extract crates listed under `[licenses.exceptions]` for `MPL-2.0` in `deny.toml`."""
     if not deny_toml_path.is_file():
@@ -72,8 +140,11 @@ def load_mpl_exceptions(deny_toml_path: Path) -> list[str]:
     return sorted(set(mpl_crates))
 
 
-def extract_third_party_packages(metadata: dict[str, Any]) -> list[dict[str, str]]:
-    """Return sorted third-party package records excluding workspace members."""
+def extract_third_party_packages(
+    metadata: dict[str, Any],
+    active_packages: set[tuple[str, str]],
+) -> list[dict[str, str]]:
+    """Return sorted active third-party package records excluding workspace members."""
     workspace_members = set(metadata.get("workspace_members", []))
     seen: set[tuple[str, str]] = set()
     packages: list[dict[str, str]] = []
@@ -84,7 +155,7 @@ def extract_third_party_packages(metadata: dict[str, Any]) -> list[dict[str, str
         name = str(pkg.get("name", "")).strip()
         version = str(pkg.get("version", "")).strip()
         key = (name, version)
-        if not name or key in seen:
+        if not name or key not in active_packages or key in seen:
             continue
         seen.add(key)
 
@@ -130,12 +201,12 @@ def render_markdown(packages: list[dict[str, str]], mpl_exceptions: list[str]) -
         "  Verify freshness: python3 scripts/generate_third_party_licenses.py --check",
         "-->",
         "",
-        "This file lists all third-party Rust crates resolved in `Cargo.lock` across all workspace features for **Rust-browser** (`Gui100000/Rust-browser`).",
+        "This file lists all active third-party Rust crates resolved across `deny.toml` targets (`[graph].targets`) and all workspace features for **Rust-browser** (`Gui100000/Rust-browser`).",
         "",
         "- **Project License:** MIT ([`LICENSE`](./LICENSE))",
         "- **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)",
         f"- **Total Third-Party Crates:** `{len(packages)}`",
-        "- **Generator Script:** [`scripts/generate_third_party_licenses.py`](./scripts/generate_third_party_licenses.py) (deterministic `cargo metadata --format-version 1 --all-features --locked`)",
+        "- **Generator Script:** [`scripts/generate_third_party_licenses.py`](./scripts/generate_third_party_licenses.py) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)",
         "",
         "---",
         "",
@@ -232,7 +303,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     metadata = load_cargo_metadata(REPO_ROOT)
-    packages = extract_third_party_packages(metadata)
+    targets = load_graph_targets(DENY_TOML_PATH)
+    active_packages = load_active_package_keys(REPO_ROOT, targets)
+    packages = extract_third_party_packages(metadata, active_packages)
     mpl_exceptions = load_mpl_exceptions(DENY_TOML_PATH)
     rendered = render_markdown(packages, mpl_exceptions)
 

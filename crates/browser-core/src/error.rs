@@ -28,4 +28,12 @@ pub enum CoreError {
     /// Navigation target was rejected by the URL/SSRF security policy.
     #[error("navigation blocked by policy: {0}")]
     NavigationBlocked(String),
+
+    /// Failed to parse a `SKILL.md` manifest or frontmatter block.
+    #[error("skill parse error: {0}")]
+    SkillParseError(String),
+
+    /// Action was blocked by a registered lifecycle hook.
+    #[error("lifecycle hook blocked action: {0}")]
+    HookBlocked(String),
 }

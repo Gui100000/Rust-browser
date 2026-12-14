@@ -1,7 +1,9 @@
 use browser_core::{
     ActionSensitivity, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode, CoreError,
-    DefaultTaintFirewall, HandoffController, HandoffReason, MerkleCircuitBreaker, NavigationPolicy,
-    TabId, TaintDecision, TaintFirewall, TrustLevel, ValidatedUrl,
+    DefaultTaintFirewall, HandoffController, HandoffReason, HandoffState, HookDecision,
+    InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook, MerkleCircuitBreaker,
+    NavigationPolicy, SkillManifest, SkillRegistry, TabId, TaintDecision, TaintFirewall,
+    TrustLevel, ValidatedUrl,
 };
 use serde_json::json;
 use web_engine::{SemanticGraph, WebEngineBackend};
@@ -56,10 +58,11 @@ fn validate_resource_uri(resource_uri: &str) -> Result<(), AgentError> {
 /// [`ActionSensitivity::PaymentOrDestructive`] for unrecognized tools.
 fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
     match tool_name {
-        "noop_probe" | "read_dom" | "extract_semantic_graph" | "get_url" | "screenshot" => {
-            ActionSensitivity::ReadOnly
+        "noop_probe" | "read_dom" | "extract_semantic_graph" | "get_url" | "screenshot"
+        | "list_skills" | "get_skill" => ActionSensitivity::ReadOnly,
+        "navigate" | "go_back" | "go_forward" | "reload" | "download" => {
+            ActionSensitivity::Navigation
         }
-        "navigate" | "go_back" | "go_forward" | "reload" => ActionSensitivity::Navigation,
         "submit_form" | "click_submit" | "fill_form" | "type_text" => {
             ActionSensitivity::FormSubmission
         }
@@ -114,6 +117,9 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     taint_firewall: Box<dyn TaintFirewall>,
     navigation_policy: NavigationPolicy,
     circuit_breaker: MerkleCircuitBreaker,
+    hook_bus: InMemoryHookBus,
+    skill_registry: InMemorySkillRegistry,
+    skills_enabled: bool,
     last_graph: SemanticGraph,
     subscriptions: Vec<McpResourceSubscription>,
     next_subscription_id: u64,
@@ -164,6 +170,9 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             taint_firewall: Box::new(taint_firewall),
             navigation_policy,
             circuit_breaker: MerkleCircuitBreaker::default(),
+            hook_bus: InMemoryHookBus::new(),
+            skill_registry: InMemorySkillRegistry::new(),
+            skills_enabled: true,
             last_graph: initial_graph,
             subscriptions: Vec::new(),
             next_subscription_id: 1,
@@ -176,6 +185,65 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     pub fn with_navigation_policy(mut self, policy: NavigationPolicy) -> Self {
         self.navigation_policy = policy;
         self
+    }
+
+    /// Overrides the configured [`InMemoryHookBus`].
+    #[must_use]
+    pub fn with_hook_bus(mut self, hook_bus: InMemoryHookBus) -> Self {
+        self.hook_bus = hook_bus;
+        self
+    }
+
+    /// Overrides the configured [`InMemorySkillRegistry`].
+    #[must_use]
+    pub fn with_skill_registry(mut self, skill_registry: InMemorySkillRegistry) -> Self {
+        self.skill_registry = skill_registry;
+        self
+    }
+
+    /// Enables or disables MCP `list_skills` / `get_skill` invocation.
+    #[must_use]
+    pub const fn with_skills_enabled(mut self, enabled: bool) -> Self {
+        self.skills_enabled = enabled;
+        self
+    }
+
+    /// Returns a shared reference to the [`InMemoryHookBus`].
+    #[must_use]
+    pub const fn hook_bus(&self) -> &InMemoryHookBus {
+        &self.hook_bus
+    }
+
+    /// Returns a mutable reference to the [`InMemoryHookBus`].
+    pub fn hook_bus_mut(&mut self) -> &mut InMemoryHookBus {
+        &mut self.hook_bus
+    }
+
+    /// Registers a [`LifecycleHook`] on the orchestrator's hook bus.
+    pub fn register_hook<H: LifecycleHook + 'static>(&mut self, hook: H) {
+        self.hook_bus.register(hook);
+    }
+
+    /// Returns a shared reference to the [`InMemorySkillRegistry`].
+    #[must_use]
+    pub const fn skill_registry(&self) -> &InMemorySkillRegistry {
+        &self.skill_registry
+    }
+
+    /// Returns a mutable reference to the [`InMemorySkillRegistry`].
+    pub fn skill_registry_mut(&mut self) -> &mut InMemorySkillRegistry {
+        &mut self.skill_registry
+    }
+
+    /// Parses and registers a `SKILL.md` workflow in the orchestrator's skill registry.
+    pub fn register_skill_markdown(
+        &mut self,
+        markdown: &str,
+        trust: TrustLevel,
+    ) -> Result<SkillManifest, AgentError> {
+        self.skill_registry
+            .register_markdown(markdown, trust)
+            .map_err(AgentError::Core)
     }
 
     /// Returns a shared reference to the [`HandoffController`].
@@ -245,9 +313,36 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         }
     }
 
+    /// Dispatches an agent-facing lifecycle event on the hook bus and enforces blocking or HITL decisions.
+    fn dispatch_hook(&mut self, event: LifecycleEvent, tab_id: TabId) -> Result<(), AgentError> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+        match self.hook_bus.dispatch(&event) {
+            HookDecision::Continue => Ok(()),
+            HookDecision::Block { reason } => Err(AgentError::HookBlocked(reason)),
+            HookDecision::RequireHumanApproval { reason } => {
+                self.trigger_human_handoff(tab_id, HandoffReason::UserRequested, &reason);
+                Err(AgentError::HumanApprovalRequired(reason))
+            }
+        }
+    }
+
     /// Triggers human intervention (Zero-Token Sleep) and records an MCP elicitation request.
+    ///
+    /// Emits [`LifecycleEvent::OnHandoff`] once during the transition into
+    /// [`HandoffState::WaitingForHuman`], then pauses the hook bus until [`Self::resume_from_human`] completes.
     pub fn trigger_human_handoff(&mut self, tab_id: TabId, reason: HandoffReason, prompt: &str) {
+        let entering_waiting = !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+        if entering_waiting {
+            let _ = self.hook_bus.dispatch(&LifecycleEvent::OnHandoff {
+                tab_id,
+                reason,
+                prompt: prompt.to_owned(),
+            });
+        }
         self.handoff.request_human_intervention(reason);
+        self.hook_bus.set_paused(true);
         for sub in &mut self.subscriptions {
             sub.paused_for_human = true;
         }
@@ -266,6 +361,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let mode = self.handoff.resume_from_human(override_mode)?;
         self.circuit_breaker.reset();
         self.pending_elicitation = None;
+        self.hook_bus.set_paused(false);
         for sub in &mut self.subscriptions {
             sub.paused_for_human = false;
         }
@@ -275,7 +371,15 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     /// Records the latest semantic graph root hash against the anti-loop circuit breaker.
     fn check_circuit_breaker(&mut self, root_hash: u64) -> Result<(), AgentError> {
         let status = self.circuit_breaker.record_action_hash(root_hash);
-        if matches!(status, CircuitBreakerStatus::Tripped { .. }) {
+        if let CircuitBreakerStatus::Tripped {
+            consecutive_no_op_actions,
+        } = status
+        {
+            let _ = self.hook_bus.dispatch(&LifecycleEvent::OnCircuitBreakerTrip {
+                tab_id: TabId(1),
+                root_hash,
+                consecutive_repeats: consecutive_no_op_actions,
+            });
             self.trigger_human_handoff(
                 TabId(1),
                 HandoffReason::CircuitBreakerTripped,
@@ -293,7 +397,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
 
-        let validated_nav_url = if call.tool_name == "navigate" {
+        let validated_nav_url = if matches!(call.tool_name.as_str(), "navigate" | "download") {
             if let Some(url) = call.arguments.get("url").and_then(serde_json::Value::as_str) {
                 Some(self.validate_navigation_url(url)?)
             } else {
@@ -311,9 +415,25 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                 let validated = validated_nav_url.ok_or_else(|| {
                     AgentError::Protocol("navigate requires string argument `url`".to_owned())
                 })?;
+                self.dispatch_hook(
+                    LifecycleEvent::OnNavigate {
+                        tab_id: TabId(1),
+                        url: validated.as_str().to_owned(),
+                        trust: call.trust,
+                    },
+                    TabId(1),
+                )?;
                 self.engine.navigate(validated.as_str())?;
                 let current = self.engine.extract_semantic_graph();
                 let diff = self.last_graph.diff(&current);
+                self.dispatch_hook(
+                    LifecycleEvent::OnDomReady {
+                        tab_id: TabId(1),
+                        url: self.engine.current_url().to_owned(),
+                        root_hash: diff.current_root_hash,
+                    },
+                    TabId(1),
+                )?;
                 self.check_circuit_breaker(diff.current_root_hash)?;
                 self.last_graph = current;
                 Ok(McpToolResponse {
@@ -322,6 +442,86 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                         "url": self.engine.current_url(),
                         "root_hash": diff.current_root_hash,
                         "changed": !diff.is_empty(),
+                    }),
+                })
+            }
+            "download" => {
+                let validated = validated_nav_url.ok_or_else(|| {
+                    AgentError::Protocol("download requires string argument `url`".to_owned())
+                })?;
+                let filename = call
+                    .arguments
+                    .get("filename")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                self.dispatch_hook(
+                    LifecycleEvent::OnDownload {
+                        tab_id: TabId(1),
+                        url: validated.as_str().to_owned(),
+                        filename: filename.clone(),
+                        trust: call.trust,
+                    },
+                    TabId(1),
+                )?;
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({
+                        "url": validated.as_str(),
+                        "filename": filename,
+                        "status": "accepted",
+                    }),
+                })
+            }
+            "list_skills" => {
+                if !self.skills_enabled {
+                    return Err(AgentError::Protocol(
+                        "skills are disabled by configuration".to_owned(),
+                    ));
+                }
+                let skills: Vec<serde_json::Value> = self
+                    .skill_registry
+                    .list()
+                    .into_iter()
+                    .map(|skill| {
+                        json!({
+                            "name": skill.name,
+                            "description": skill.description,
+                            "triggers": skill.triggers,
+                            "tags": skill.tags,
+                            "trust": skill.trust,
+                        })
+                    })
+                    .collect();
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({ "skills": skills }),
+                })
+            }
+            "get_skill" => {
+                if !self.skills_enabled {
+                    return Err(AgentError::Protocol(
+                        "skills are disabled by configuration".to_owned(),
+                    ));
+                }
+                let name = call
+                    .arguments
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        AgentError::Protocol("get_skill requires string argument `name`".to_owned())
+                    })?;
+                let skill = self.skill_registry.get(name).ok_or_else(|| {
+                    AgentError::Protocol(format!("skill `{name}` not found"))
+                })?;
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({
+                        "name": skill.name,
+                        "description": skill.description,
+                        "triggers": skill.triggers,
+                        "tags": skill.tags,
+                        "body": skill.body,
+                        "trust": skill.trust,
                     }),
                 })
             }
@@ -403,9 +603,25 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
                 let validated = validated_nav_url.ok_or_else(|| {
                     AgentError::Protocol("Page.navigate requires `url`".to_owned())
                 })?;
+                self.dispatch_hook(
+                    LifecycleEvent::OnNavigate {
+                        tab_id: TabId(1),
+                        url: validated.as_str().to_owned(),
+                        trust: command.trust,
+                    },
+                    TabId(1),
+                )?;
                 self.engine.navigate(validated.as_str())?;
                 let current = self.engine.extract_semantic_graph();
                 let root_hash = current.merkle_root_hash();
+                self.dispatch_hook(
+                    LifecycleEvent::OnDomReady {
+                        tab_id: TabId(1),
+                        url: self.engine.current_url().to_owned(),
+                        root_hash,
+                    },
+                    TabId(1),
+                )?;
                 self.check_circuit_breaker(root_hash)?;
                 self.last_graph = current;
                 Ok(CdpResponse {
@@ -431,9 +647,25 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
         let sensitivity = classify_grounding_request(&request);
         self.enforce_taint_policy(request.trust, sensitivity, TabId(1))?;
 
+        self.dispatch_hook(
+            LifecycleEvent::OnNavigate {
+                tab_id: TabId(1),
+                url: validated.as_str().to_owned(),
+                trust: request.trust,
+            },
+            TabId(1),
+        )?;
         self.engine.navigate(validated.as_str())?;
         let current = self.engine.extract_semantic_graph();
         let diff = self.last_graph.diff(&current);
+        self.dispatch_hook(
+            LifecycleEvent::OnDomReady {
+                tab_id: TabId(1),
+                url: self.engine.current_url().to_owned(),
+                root_hash: diff.current_root_hash,
+            },
+            TabId(1),
+        )?;
         self.check_circuit_breaker(diff.current_root_hash)?;
         self.last_graph = current;
 
@@ -1058,5 +1290,278 @@ mod tests {
         assert_eq!(orch.engine.current_url(), initial_url);
         assert!(orch.pending_elicitation().is_none());
         assert!(orch.handoff().can_emit_agent_updates());
+    }
+
+    #[test]
+    fn lifecycle_hooks_fire_for_navigate_dom_ready_download_handoff_and_circuit_breaker() {
+        use std::sync::{Arc, Mutex};
+
+        struct EventRecorder {
+            events: Arc<Mutex<Vec<LifecycleEvent>>>,
+        }
+
+        impl LifecycleHook for EventRecorder {
+            fn name(&self) -> &str {
+                "event-recorder"
+            }
+
+            fn on_event(&self, event: &LifecycleEvent) -> HookDecision {
+                self.events
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .push(event.clone());
+                HookDecision::Continue
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        orch.register_hook(EventRecorder {
+            events: Arc::clone(&events),
+        });
+
+        // 1. MCP navigate -> OnNavigate + OnDomReady
+        orch.handle_tool_call(McpToolCall {
+            tool_name: "navigate".to_owned(),
+            arguments: json!({ "url": "https://example.org/page1" }),
+            trust: TrustLevel::UserDirect,
+        })
+        .expect("MCP navigate should succeed");
+
+        // 2. CDP Page.navigate -> OnNavigate + OnDomReady
+        orch.dispatch_cdp(CdpCommand {
+            id: 1,
+            method: "Page.navigate".to_owned(),
+            params: json!({ "url": "https://example.org/page2" }),
+            trust: TrustLevel::UserDirect,
+        })
+        .expect("CDP Page.navigate should succeed");
+
+        // 3. Grounding -> OnNavigate + OnDomReady
+        orch.ground(GroundingRequest {
+            url: "https://example.org/page3".to_owned(),
+            include_set_of_mark: false,
+            viewport_width: 1280,
+            viewport_height: 720,
+            trust: TrustLevel::UserDirect,
+        })
+        .expect("grounding should succeed");
+
+        // 4. MCP download -> OnDownload
+        let dl_resp = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "download".to_owned(),
+                arguments: json!({
+                    "url": "https://example.org/report.pdf",
+                    "filename": "report.pdf"
+                }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect("MCP download should succeed");
+        assert!(dl_resp.success);
+        assert_eq!(dl_resp.payload["filename"], "report.pdf");
+
+        // 5. Circuit breaker trip -> OnCircuitBreakerTrip + OnHandoff (once)
+        let probe = McpToolCall {
+            tool_name: "noop_probe".to_owned(),
+            arguments: json!({}),
+            trust: TrustLevel::UserDirect,
+        };
+        assert!(orch.handle_tool_call(probe.clone()).is_ok());
+        assert!(orch.handle_tool_call(probe.clone()).is_ok());
+        let tripped = orch
+            .handle_tool_call(probe)
+            .expect_err("3rd repeat after page3 must trip circuit breaker");
+        assert_eq!(tripped, AgentError::CircuitBreakerTripped);
+
+        // Zero-Token Sleep now active: repeated trigger_human_handoff and direct bus dispatch emit zero hooks
+        let count_at_handoff = events.lock().expect("mutex").len();
+        orch.trigger_human_handoff(TabId(1), HandoffReason::UserRequested, "duplicate handoff");
+        assert_eq!(
+            orch.hook_bus().dispatch(&LifecycleEvent::OnNavigate {
+                tab_id: TabId(1),
+                url: "https://example.org/ignored".to_owned(),
+                trust: TrustLevel::UserDirect,
+            }),
+            HookDecision::Continue
+        );
+        assert_eq!(
+            events.lock().expect("mutex").len(),
+            count_at_handoff,
+            "zero hooks may fire while WaitingForHuman / Zero-Token Sleep is active"
+        );
+
+        let recorded = events.lock().expect("mutex").clone();
+        let kinds: Vec<&str> = recorded.iter().map(LifecycleEvent::kind_name).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "on_navigate",
+                "on_dom_ready",
+                "on_navigate",
+                "on_dom_ready",
+                "on_navigate",
+                "on_dom_ready",
+                "on_download",
+                "on_circuit_breaker_trip",
+                "on_handoff",
+            ]
+        );
+        assert!(matches!(
+            &recorded[6],
+            LifecycleEvent::OnDownload {
+                url,
+                filename: Some(name),
+                ..
+            } if url == "https://example.org/report.pdf" && name == "report.pdf"
+        ));
+        assert!(matches!(
+            &recorded[7],
+            LifecycleEvent::OnCircuitBreakerTrip {
+                consecutive_repeats: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &recorded[8],
+            LifecycleEvent::OnHandoff {
+                reason: HandoffReason::CircuitBreakerTripped,
+                ..
+            }
+        ));
+
+        // After resume_from_human, hook bus resumes dispatching
+        orch.resume_from_human(None).expect("resume should succeed");
+        assert!(!orch.hook_bus().is_paused());
+        orch.handle_tool_call(McpToolCall {
+            tool_name: "navigate".to_owned(),
+            arguments: json!({ "url": "https://example.org/resumed" }),
+            trust: TrustLevel::UserDirect,
+        })
+        .expect("navigate after resume should succeed");
+        assert_eq!(events.lock().expect("mutex").len(), count_at_handoff + 2);
+    }
+
+    #[test]
+    fn blocking_and_hitl_hooks_gate_navigation_and_download() {
+        struct BlockDomainHook;
+        impl LifecycleHook for BlockDomainHook {
+            fn name(&self) -> &str {
+                "block-domain"
+            }
+
+            fn on_event(&self, event: &LifecycleEvent) -> HookDecision {
+                match event {
+                    LifecycleEvent::OnNavigate { url, .. } if url.contains("blocked.example") => {
+                        HookDecision::Block {
+                            reason: "domain blocked by hook".to_owned(),
+                        }
+                    }
+                    LifecycleEvent::OnDownload { url, .. } if url.ends_with(".exe") => {
+                        HookDecision::RequireHumanApproval {
+                            reason: "executable download requires approval".to_owned(),
+                        }
+                    }
+                    _ => HookDecision::Continue,
+                }
+            }
+        }
+
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        orch.register_hook(BlockDomainHook);
+
+        let nav_err = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "navigate".to_owned(),
+                arguments: json!({ "url": "https://blocked.example/secret" }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect_err("blocking hook must prevent navigation");
+        assert_eq!(
+            nav_err,
+            AgentError::HookBlocked("domain blocked by hook".to_owned())
+        );
+        assert_eq!(orch.engine.current_url(), "about:blank");
+
+        let dl_err = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "download".to_owned(),
+                arguments: json!({ "url": "https://example.org/setup.exe" }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect_err("HITL hook must pause and require human approval");
+        assert_eq!(
+            dl_err,
+            AgentError::HumanApprovalRequired("executable download requires approval".to_owned())
+        );
+        assert!(orch.pending_elicitation().is_some());
+        assert!(!orch.handoff().can_emit_agent_updates());
+    }
+
+    #[test]
+    fn mcp_list_skills_and_get_skill_work_and_respect_zero_token_sleep() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        orch.register_skill_markdown(
+            "---\nname: extract-invoice\ndescription: Extract invoice totals\ntriggers: [on_dom_ready]\ntags: [finance, ocr]\n---\n\n# Invoice Steps\n1. Read totals.",
+            TrustLevel::TrustedSystem,
+        )
+        .expect("valid skill should register");
+
+        let list_resp = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "list_skills".to_owned(),
+                arguments: json!({}),
+                trust: TrustLevel::UntrustedWebContent,
+            })
+            .expect("list_skills is ReadOnly and should succeed");
+        assert!(list_resp.success);
+        let skills = list_resp.payload["skills"]
+            .as_array()
+            .expect("skills array expected");
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0]["name"], "extract-invoice");
+        assert_eq!(skills[0]["description"], "Extract invoice totals");
+
+        let get_resp = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "get_skill".to_owned(),
+                arguments: json!({ "name": "extract-invoice" }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect("get_skill should return registered skill");
+        assert!(get_resp.success);
+        assert_eq!(get_resp.payload["name"], "extract-invoice");
+        assert_eq!(get_resp.payload["body"], "# Invoice Steps\n1. Read totals.");
+
+        let missing = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "get_skill".to_owned(),
+                arguments: json!({ "name": "does-not-exist" }),
+                trust: TrustLevel::UserDirect,
+            })
+            .expect_err("unknown skill must return Protocol error");
+        assert!(matches!(missing, AgentError::Protocol(_)));
+
+        // Zero-Token Sleep blocks list_skills and get_skill while WaitingForHuman
+        orch.trigger_human_handoff(TabId(1), HandoffReason::CaptchaDetected, "Solve CAPTCHA");
+        assert_eq!(
+            orch.handle_tool_call(McpToolCall {
+                tool_name: "list_skills".to_owned(),
+                arguments: json!({}),
+                trust: TrustLevel::UserDirect,
+            }),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+        assert_eq!(
+            orch.handle_tool_call(McpToolCall {
+                tool_name: "get_skill".to_owned(),
+                arguments: json!({ "name": "extract-invoice" }),
+                trust: TrustLevel::UserDirect,
+            }),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
     }
 }

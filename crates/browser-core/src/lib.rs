@@ -9,6 +9,8 @@ pub mod config;
 pub mod device;
 pub mod error;
 pub mod handoff;
+pub mod hooks;
+pub mod skills;
 pub mod tab;
 pub mod taint;
 pub mod url_policy;
@@ -18,6 +20,11 @@ pub use config::{AgentConfig, BrowserConfig, ExecutionMode, PrivacyConfig};
 pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
 pub use error::CoreError;
 pub use handoff::{ControlMode, HandoffController, HandoffReason, HandoffState};
+pub use hooks::{HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook};
+pub use skills::{
+    parse_skill_markdown, parse_skill_markdown_with_trust, InMemorySkillRegistry, SkillManifest,
+    SkillRegistry,
+};
 pub use tab::{InMemoryTabManager, SessionId, TabId, TabManager, TabState, TabSummary};
 pub use taint::{
     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,

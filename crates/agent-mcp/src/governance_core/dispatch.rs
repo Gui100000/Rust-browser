@@ -11,11 +11,11 @@ use crate::protocol::{AgentError, McpToolCall, McpToolResponse};
 use super::{
     GateOutcome, GovernanceCore, GovernanceServices, HandoffTriggerRequest, SansIoToolOutcome,
     audit_outcome_for_error, execute_action_log_analyze, execute_action_log_export,
-    execute_action_log_query, execute_handoff_delete, execute_handoff_list, execute_handoff_load,
-    execute_handoff_save, execute_pre_auth_check, execute_tab_context_inspect,
-    parse_bridge_inspect_arguments, parse_bridge_register_arguments, parse_bridge_send_arguments,
-    parse_optional_auth_message_arg, parse_terminal_command_arguments, parse_wasi_tool_arguments,
-    redacted_terminal_command_summary,
+    execute_action_log_query, execute_exact_copy_text, execute_get_agent_translation_override,
+    execute_handoff_delete, execute_handoff_list, execute_handoff_load, execute_handoff_save,
+    execute_pre_auth_check, execute_tab_context_inspect, parse_bridge_inspect_arguments,
+    parse_bridge_register_arguments, parse_bridge_send_arguments, parse_optional_auth_message_arg,
+    parse_terminal_command_arguments, parse_wasi_tool_arguments, redacted_terminal_command_summary,
 };
 
 impl GovernanceCore {
@@ -633,6 +633,23 @@ impl GovernanceCore {
                 }
             }
             "tab_context_inspect" => match execute_tab_context_inspect(services, tab_id) {
+                Ok(resp) => SansIoToolOutcome::Response(resp),
+                Err(error) => SansIoToolOutcome::Reject {
+                    error,
+                    trigger_handoff: None,
+                },
+            },
+            "get_agent_translation_override" => SansIoToolOutcome::Response(
+                execute_get_agent_translation_override(services, tab_id),
+            ),
+            "exact_copy_text" => match execute_exact_copy_text(
+                services,
+                tab_id,
+                &call.arguments,
+                actor,
+                call.trust,
+                correlation_id,
+            ) {
                 Ok(resp) => SansIoToolOutcome::Response(resp),
                 Err(error) => SansIoToolOutcome::Reject {
                     error,

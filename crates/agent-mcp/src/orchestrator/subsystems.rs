@@ -163,6 +163,8 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             .services
             .tab_context_registry
             .remove_tab_context(tab_id);
+        self.services
+            .clear_agent_translation_override_for_tab(tab_id);
         if self.active_tab_id == tab_id
             && let Some(&next_id) = self.tabs.keys().next()
         {

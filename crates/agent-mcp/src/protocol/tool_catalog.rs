@@ -289,5 +289,36 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
             json!({ "item": { "type": "object" } }),
             &["item"],
         ),
+        tool_def(
+            "set_agent_translation_override",
+            "Set or reset a per-tab AI agent translation override (default_english, original_language, or validated RFC 5646 BCP-47 user_requested_language; strictly requires UserDirect provenance).",
+            json!({
+                "mode": { "type": "string", "enum": ["default_english", "original_language", "user_requested_language"] },
+                "language": { "type": "string" }
+            }),
+            &["mode"],
+        ),
+        tool_def(
+            "get_agent_translation_override",
+            "Inspect the active per-tab AI agent translation override and provenance (defaults fail-closed to exact English `en`).",
+            json!({}),
+            &[],
+        ),
+        tool_def(
+            "exact_copy_text",
+            "Extract or copy text/HTML with 100% whitespace and indentation preservation, explicit non-rendering/invisible/bidi character markers, and automatic untruncated artifact export above 10,000 characters.",
+            json!({
+                "raw_text": { "type": "string" },
+                "html": { "type": "string" },
+                "scope": { "type": "string", "enum": ["selection", "code_block", "full_page_select_all"] },
+                "source_uri": { "type": "string" },
+                "export_dir": { "type": "string" },
+                "include_marked_artifact": { "type": "boolean" },
+                "max_inline_chars": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                "preview_chars": { "type": "integer", "minimum": 0 },
+                "artifact_prefix": { "type": "string" }
+            }),
+            &[],
+        ),
     ]
 }

@@ -662,6 +662,7 @@ pub fn render_handoff_packet_markdown(packet: &HandoffPacket) -> String {
 #[derive(Debug)]
 struct WorkspaceState {
     packets: VecDeque<HandoffPacket>,
+    registered_artifacts: VecDeque<HandoffArtifactRef>,
     max_packets: usize,
     next_seq: u64,
 }
@@ -717,6 +718,7 @@ impl SessionHandoffWorkspace {
         Self {
             state: RwLock::new(WorkspaceState {
                 packets: VecDeque::with_capacity(bounded.min(DEFAULT_MAX_HANDOFF_PACKETS)),
+                registered_artifacts: VecDeque::new(),
                 max_packets: bounded,
                 next_seq: 1,
             }),
@@ -911,6 +913,31 @@ impl SessionHandoffWorkspace {
         let removed = guard.packets.len();
         guard.packets.clear();
         removed
+    }
+
+    /// Registers a redacted [`HandoffArtifactRef`] (such as an auto-exported `> 10,000`-char
+    /// exact-copy artifact) in this workspace's bounded artifact ledger (capped at
+    /// [`MAX_HANDOFF_ARTIFACTS`]).
+    pub fn register_artifact(&self, artifact: HandoffArtifactRef) -> HandoffArtifactRef {
+        let safe = artifact.redacted();
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.registered_artifacts.len() >= MAX_HANDOFF_ARTIFACTS {
+            guard.registered_artifacts.pop_front();
+        }
+        guard.registered_artifacts.push_back(safe.clone());
+        safe
+    }
+
+    /// Lists all workspace-registered [`HandoffArtifactRef`] entries in newest-first order.
+    #[must_use]
+    pub fn registered_artifacts(&self) -> Vec<HandoffArtifactRef> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .registered_artifacts
+            .iter()
+            .rev()
+            .map(HandoffArtifactRef::redacted)
+            .collect()
     }
 
     /// Renders `packet` into a redacted, `SKILL.md`-compatible Markdown handoff brief with an

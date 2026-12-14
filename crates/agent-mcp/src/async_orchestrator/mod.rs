@@ -26,6 +26,7 @@ mod tab_context;
 mod tests;
 mod tools;
 mod traits;
+mod translation_and_copy;
 
 use std::collections::BTreeMap;
 use std::fmt;

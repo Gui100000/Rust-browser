@@ -5,6 +5,8 @@ use browser_core::{
     ActionRiskLevel, HumanAuthorizationResponse, PreAuthorizationScope, SelectiveCopyItem,
     TabContextMode, TrustLevel,
 };
+use file_normalizer::exact_copy::ExactCopyScope;
+use web_engine::AgentTranslationOverride;
 
 use super::McpToolCall;
 
@@ -105,6 +107,71 @@ impl McpToolCall {
                 "max_risk_level": max_risk_level,
                 "human_rationale": human_rationale.into(),
                 "response": response,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `set_agent_translation_override` call setting or resetting a tab's
+    /// [`AgentTranslationOverride`] (strictly requires [`TrustLevel::UserDirect`]).
+    #[must_use]
+    pub fn set_agent_translation_override(
+        override_mode: &AgentTranslationOverride,
+        trust: TrustLevel,
+    ) -> Self {
+        let arguments = match override_mode {
+            AgentTranslationOverride::DefaultEnglish => {
+                serde_json::json!({ "mode": "default_english" })
+            }
+            AgentTranslationOverride::OriginalLanguage => {
+                serde_json::json!({ "mode": "original_language" })
+            }
+            AgentTranslationOverride::UserRequestedLanguage(lang) => serde_json::json!({
+                "mode": "user_requested_language",
+                "language": lang.as_str(),
+            }),
+        };
+        Self {
+            tool_name: "set_agent_translation_override".to_owned(),
+            arguments,
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `get_agent_translation_override` call inspecting the active per-tab AI agent
+    /// translation override and provenance.
+    #[must_use]
+    pub fn get_agent_translation_override(trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "get_agent_translation_override".to_owned(),
+            arguments: serde_json::json!({}),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `exact_copy_text` call preserving 100% exact whitespace/indentation,
+    /// annotating non-rendering characters, and automatically exporting untruncated artifacts
+    /// when content exceeds 10,000 characters.
+    #[must_use]
+    pub fn exact_copy_text(
+        raw_text: impl Into<String>,
+        scope: ExactCopyScope,
+        trust: TrustLevel,
+    ) -> Self {
+        Self {
+            tool_name: "exact_copy_text".to_owned(),
+            arguments: serde_json::json!({
+                "raw_text": raw_text.into(),
+                "scope": scope,
             }),
             trust,
             tab_id: None,

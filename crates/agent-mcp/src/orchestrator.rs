@@ -161,6 +161,9 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
                         AgentError::Protocol("Page.navigate requires `url`".to_owned())
                     })?;
                 self.engine.navigate(url)?;
+                let current = self.engine.extract_semantic_graph();
+                self.check_circuit_breaker(&current)?;
+                self.last_graph = current;
                 Ok(CdpResponse {
                     id: command.id,
                     result: json!({ "frameId": "main", "url": self.engine.current_url() }),
@@ -180,6 +183,7 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
         }
         self.engine.navigate(&request.url)?;
         let current = self.engine.extract_semantic_graph();
+        self.check_circuit_breaker(&current)?;
         let diff = self.last_graph.diff(&current);
         self.last_graph = current;
 
@@ -252,5 +256,65 @@ mod tests {
             .expect_err("3rd consecutive identical hash must trip breaker");
         assert_eq!(tripped, AgentError::CircuitBreakerTripped);
         assert!(orch.pending_elicitation().is_some());
+    }
+
+    #[test]
+    fn cdp_navigate_trips_circuit_breaker_and_requests_human_handoff() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        for id in 1..=3 {
+            let cmd = CdpCommand {
+                id,
+                method: "Page.navigate".to_owned(),
+                params: json!({ "url": "https://example.org" }),
+            };
+            assert!(orch.dispatch_cdp(cmd).is_ok());
+        }
+
+        let tripped = orch
+            .dispatch_cdp(CdpCommand {
+                id: 4,
+                method: "Page.navigate".to_owned(),
+                params: json!({ "url": "https://example.org" }),
+            })
+            .expect_err("4th consecutive identical Page.navigate call must trip breaker");
+        assert_eq!(tripped, AgentError::CircuitBreakerTripped);
+        assert_eq!(
+            orch.pending_elicitation().map(|req| req.reason),
+            Some(HandoffReason::CircuitBreakerTripped)
+        );
+        assert!(!orch.handoff().can_emit_agent_updates());
+    }
+
+    #[test]
+    fn grounding_trips_circuit_breaker_and_requests_human_handoff() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        for _ in 1..=3 {
+            let req = GroundingRequest {
+                url: "https://example.org".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+            };
+            assert!(orch.ground(req).is_ok());
+        }
+
+        let tripped = orch
+            .ground(GroundingRequest {
+                url: "https://example.org".to_owned(),
+                include_set_of_mark: true,
+                viewport_width: 1280,
+                viewport_height: 720,
+            })
+            .expect_err("4th consecutive identical ground call must trip breaker");
+        assert_eq!(tripped, AgentError::CircuitBreakerTripped);
+        assert_eq!(
+            orch.pending_elicitation().map(|req| req.reason),
+            Some(HandoffReason::CircuitBreakerTripped)
+        );
+        assert!(!orch.handoff().can_emit_agent_updates());
     }
 }

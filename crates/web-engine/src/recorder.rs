@@ -13,13 +13,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::backend::{EngineError, WebEngineBackend};
+use crate::capture::GranularScreenshotResult;
 use crate::render::RenderedFrame;
 
 /// Minimum supported target frame rate (frames per second).
 pub const MIN_RECORDING_FPS: u8 = 1;
 
 /// Maximum supported target frame rate (frames per second).
-pub const MAX_RECORDING_FPS: u8 = 30;
+pub const MAX_RECORDING_FPS: u8 = 60;
 
 /// Default target frame rate (frames per second).
 pub const DEFAULT_RECORDING_FPS: u8 = 10;
@@ -91,7 +92,7 @@ impl VideoContainerFormat {
 /// Configuration and hard resource budgets for a [`ViewportRecorder`] session.
 ///
 /// Use [`VideoRecordingConfig::sanitized`] (automatically applied by [`ViewportRecorder::start`])
-/// to clamp `fps` to `1..=30`, `max_frames` to `1..=HARD_MAX_RECORDING_FRAMES`, `max_duration_ms`
+/// to clamp `fps` to `1..=60`, `max_frames` to `1..=HARD_MAX_RECORDING_FRAMES`, `max_duration_ms`
 /// to `>= 1`, and `max_bytes` to `<= HARD_MAX_RECORDING_BYTES`.
 ///
 /// # Examples
@@ -113,7 +114,7 @@ impl VideoContainerFormat {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoRecordingConfig {
-    /// Target frame rate in frames per second (clamped to `1..=30`).
+    /// Target frame rate in frames per second (clamped to `1..=60`).
     pub fps: u8,
     /// Hard cap on unique stored frames to prevent out-of-memory allocations.
     pub max_frames: usize,
@@ -703,6 +704,23 @@ impl ViewportRecorder {
             frame_index,
             frame_bytes,
         })
+    }
+
+    /// Records a [`GranularScreenshotResult`] (already resolved for device profile, orientation,
+    /// aspect ratio, quality, crop, and zoom) at `elapsed_ms`.
+    pub fn capture_granular_screenshot(
+        &mut self,
+        source_url: &str,
+        semantic_root_hash: u64,
+        screenshot: GranularScreenshotResult,
+        elapsed_ms: u64,
+    ) -> Result<CaptureOutcome, RecordingError> {
+        self.capture_rendered_frame(
+            source_url,
+            semantic_root_hash,
+            screenshot.to_rendered_frame(),
+            elapsed_ms,
+        )
     }
 
     /// Finalizes the active recording session, encodes the deterministic container bytes, and

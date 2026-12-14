@@ -52,6 +52,7 @@ mod bootstrap;
 mod browsing;
 mod handoff_ui;
 mod mcp_stdio;
+mod media_and_metadata;
 mod media_editor;
 mod metadata_inspector;
 mod navigation;
@@ -78,7 +79,7 @@ use browser_core::{
 use browser_migrator::JsonPortableMigrator;
 use browser_ui::{HeadlessUiShell, HostBridgeState, LayoutMode};
 use file_normalizer::converter::BidirectionalFormatConverter;
-use file_normalizer::{FileMetadataInspector, MediaEditResult, PostCaptureMediaEditor};
+use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor};
 use media_describer::MetadataFallbackDescriber;
 use pre_auth::PendingPreAuthRequest;
 use serde::{Deserialize, Serialize};
@@ -89,15 +90,23 @@ pub use accessibility_bridge::{
     map_aria_role_to_viewport_role, project_semantic_graph_to_viewport_subtree,
 };
 pub use action_log::ActionLogCommandOutcome;
-pub use agent_mcp::TabContextInspection;
+pub use agent_mcp::{AgentError, TabContextInspection, decode_base64_bounded, encode_base64};
 pub use ai_inspector::AiInspectorExecutionOutcome;
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
-pub use mcp_stdio::{default_mcp_stdio_config, parse_mcp_framing};
-pub use media_editor::{MAX_STORED_MEDIA_CAPTURES, MediaEditorCommandOutcome};
-pub use metadata_inspector::{
-    MAX_INSPECTABLE_FILES, MetadataInspectorCommandOutcome, project_metadata_report_to_ui_summary,
+pub use file_normalizer::{
+    ConversionRoute, CropRect, DeviceClass, FileMetadataReport, FocalAnchor, FpsAdjustment,
+    MAX_CONVERSION_INPUT_BYTES, MediaEditRequest, MediaEditResult, MediaFormat, MediaMetadata,
+    MediaProperties, MetadataInspectionConfig, ResampleFilter, ResizeMode, ResizeSpec,
+    ZoomAdjustment,
 };
+pub use mcp_stdio::{default_mcp_stdio_config, parse_mcp_framing};
+pub use media_and_metadata::{
+    CapturedMediaRecord, MAX_CACHED_CAPTURE_TOTAL_BYTES, MAX_CACHED_CAPTURES,
+    project_metadata_report_to_ui_summary,
+};
+pub use media_editor::{MAX_STORED_MEDIA_CAPTURES, MediaEditorCommandOutcome};
+pub use metadata_inspector::{MAX_INSPECTABLE_FILES, MetadataInspectorCommandOutcome};
 pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome, PreAuthWithMessageResolutionOutcome};
 pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_capture};
 #[cfg(feature = "desktop-profiles")]
@@ -170,4 +179,5 @@ pub struct BrowserApp {
     manually_banned_chat_participants: BTreeMap<String, String>,
     silenced_chat_participants: BTreeSet<String>,
     inspector_entry_seq: u64,
+    capture_buffers: media_and_metadata::CaptureBufferRegistry,
 }

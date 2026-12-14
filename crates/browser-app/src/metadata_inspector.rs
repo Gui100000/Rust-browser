@@ -15,13 +15,10 @@ use browser_core::action_log::{
 use browser_core::{
     AuditEventKind, AuditOutcome, AuditRecord, TabId, TabManager, TrustLevel, redact_sensitive_text,
 };
-use browser_ui::{
-    FileMetadataInspectorCommand, InspectedFileSummary, MAX_UI_EMBEDDED_METADATA_ENTRIES,
-    MAX_UI_METADATA_PROPERTIES, MetadataPropertyEntry, SanitizedEmbeddedMetadataEntry,
-};
+use browser_ui::FileMetadataInspectorCommand;
 use file_normalizer::{
     FileMetadataInspector, FileMetadataReport, MAX_CONVERSION_INPUT_BYTES, MediaFormat,
-    MediaMetadata, MediaProperties, MetadataInspectionConfig,
+    MediaMetadata, MetadataInspectionConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,178 +49,6 @@ pub enum MetadataInspectorCommandOutcome {
     },
     /// Active inspection was cleared from [`browser_ui::FileMetadataInspectorModel`].
     Cleared,
-}
-
-/// Projects a Pure-Rust [`FileMetadataReport`] into a bounded, sanitized, toolkit-agnostic
-/// [`InspectedFileSummary`] suitable for [`browser_ui::FileMetadataInspectorModel`] and AccessKit.
-#[must_use]
-pub fn project_metadata_report_to_ui_summary(
-    file_name: &str,
-    report: &FileMetadataReport,
-) -> InspectedFileSummary {
-    let detected_format = report
-        .detected_format
-        .as_ref()
-        .map_or_else(|| "unknown".to_owned(), |fmt| fmt.extension().to_owned());
-
-    let mut properties = Vec::new();
-    match &report.properties {
-        MediaProperties::Image(img) => {
-            if let (Some(w), Some(h)) = (img.width, img.height) {
-                properties.push(MetadataPropertyEntry::new("Resolution", format!("{w}x{h}")));
-            }
-            if let Some(model) = &img.color_model {
-                properties.push(MetadataPropertyEntry::new("Color Model", model));
-            }
-            if let Some(depth) = img.bit_depth {
-                properties.push(MetadataPropertyEntry::new(
-                    "Bit Depth",
-                    format!("{depth} bit"),
-                ));
-            }
-            if let Some(alpha) = img.has_alpha {
-                properties.push(MetadataPropertyEntry::new(
-                    "Alpha Channel",
-                    if alpha { "Yes" } else { "No" },
-                ));
-            }
-            if let Some(frames) = img.frame_count {
-                properties.push(MetadataPropertyEntry::new("Frames", frames.to_string()));
-            }
-            properties.push(MetadataPropertyEntry::new(
-                "Format Detail",
-                &img.format_detail,
-            ));
-        }
-        MediaProperties::Video(vid) => {
-            if let (Some(w), Some(h)) = (vid.width, vid.height) {
-                properties.push(MetadataPropertyEntry::new("Resolution", format!("{w}x{h}")));
-            }
-            if let Some(fps) = vid.fps {
-                properties.push(MetadataPropertyEntry::new(
-                    "Frame Rate",
-                    format!("{fps} fps"),
-                ));
-            }
-            if let Some(frames) = vid.frame_count {
-                properties.push(MetadataPropertyEntry::new("Frames", frames.to_string()));
-            }
-            if let Some(dur) = vid.estimated_duration_ms {
-                properties.push(MetadataPropertyEntry::new(
-                    "Estimated Duration",
-                    format!("{dur} ms"),
-                ));
-            }
-            properties.push(MetadataPropertyEntry::new("Container", &vid.container));
-            if let Some(codec) = &vid.codec {
-                properties.push(MetadataPropertyEntry::new("Codec", codec));
-            }
-            if let Some(has_audio) = vid.has_audio {
-                properties.push(MetadataPropertyEntry::new(
-                    "Audio Track",
-                    if has_audio { "Yes" } else { "No" },
-                ));
-            }
-        }
-        MediaProperties::Audio(aud) => {
-            if let Some(sr) = aud.sample_rate {
-                properties.push(MetadataPropertyEntry::new(
-                    "Sample Rate",
-                    format!("{sr} Hz"),
-                ));
-            }
-            if let Some(ch) = aud.channels {
-                properties.push(MetadataPropertyEntry::new("Channels", ch.to_string()));
-            }
-            if let Some(bps) = aud.bits_per_sample {
-                properties.push(MetadataPropertyEntry::new(
-                    "Bits Per Sample",
-                    format!("{bps} bit"),
-                ));
-            }
-            if let Some(dur) = aud.estimated_duration_ms {
-                properties.push(MetadataPropertyEntry::new(
-                    "Estimated Duration",
-                    format!("{dur} ms"),
-                ));
-            }
-            properties.push(MetadataPropertyEntry::new("Container", &aud.container));
-            if let Some(codec) = &aud.codec {
-                properties.push(MetadataPropertyEntry::new("Codec", codec));
-            }
-        }
-        MediaProperties::Document(doc) => {
-            properties.push(MetadataPropertyEntry::new(
-                "UTF-8 Valid",
-                if doc.is_valid_utf8 { "Yes" } else { "No" },
-            ));
-            if let Some(lines) = doc.line_count {
-                properties.push(MetadataPropertyEntry::new("Lines", lines.to_string()));
-            }
-            if let Some(words) = doc.word_count {
-                properties.push(MetadataPropertyEntry::new("Words", words.to_string()));
-            }
-            if let Some(chars) = doc.char_count {
-                properties.push(MetadataPropertyEntry::new("Characters", chars.to_string()));
-            }
-            if let Some(records) = doc.estimated_records {
-                properties.push(MetadataPropertyEntry::new("Records", records.to_string()));
-            }
-            if let Some(pages) = doc.estimated_pages {
-                properties.push(MetadataPropertyEntry::new("Pages", pages.to_string()));
-            }
-            properties.push(MetadataPropertyEntry::new(
-                "Format Detail",
-                &doc.format_detail,
-            ));
-        }
-        MediaProperties::Archive(arch) => {
-            properties.push(MetadataPropertyEntry::new("Container", &arch.container));
-            if let Some(entries) = arch.entry_count {
-                properties.push(MetadataPropertyEntry::new("Entries", entries.to_string()));
-            }
-            if let Some(uncompressed) = arch.estimated_uncompressed_bytes {
-                properties.push(MetadataPropertyEntry::new(
-                    "Estimated Uncompressed Bytes",
-                    uncompressed.to_string(),
-                ));
-            }
-        }
-        MediaProperties::Unknown => {}
-    }
-    properties.truncate(MAX_UI_METADATA_PROPERTIES);
-
-    let embedded_metadata = report
-        .embedded_metadata
-        .iter()
-        .take(MAX_UI_EMBEDDED_METADATA_ENTRIES)
-        .map(|entry| {
-            let redacted_val = redact_sensitive_text(&entry.value);
-            let was_redacted = entry.redacted || redacted_val != entry.value;
-            SanitizedEmbeddedMetadataEntry::new(
-                &entry.key,
-                &redacted_val,
-                &entry.source,
-                was_redacted,
-            )
-        })
-        .collect();
-
-    let byte_size = u64::try_from(report.byte_size).unwrap_or(u64::MAX);
-    InspectedFileSummary {
-        file_name: redact_sensitive_text(file_name),
-        detected_format,
-        canonical_extension: report.canonical_extension.clone(),
-        mime_type: report.mime_type.clone(),
-        extension_mismatch: report.extension_mismatch,
-        byte_size,
-        sha256_hex: report.sha256_hex.clone(),
-        trust_level: report.trust,
-        provenance_label: redact_sensitive_text(&report.provenance),
-        properties,
-        embedded_metadata,
-    }
-    .sanitized()
 }
 
 fn has_parent_dir_traversal(path: &Path) -> bool {
@@ -275,14 +100,14 @@ impl BrowserApp {
     ///
     /// # Errors
     /// Returns [`AgentError::Protocol`] if `bytes` exceeds [`MAX_CONVERSION_INPUT_BYTES`].
-    pub fn inspect_file_metadata(
+    pub fn inspect_file_metadata_bytes(
         &mut self,
         bytes: &[u8],
         filename_hint: Option<&str>,
         trust: TrustLevel,
         provenance: impl Into<String>,
     ) -> Result<FileMetadataReport, AgentError> {
-        self.inspect_file_metadata_with_config(
+        self.inspect_file_metadata_bytes_with_config(
             bytes,
             None,
             filename_hint,
@@ -300,7 +125,7 @@ impl BrowserApp {
     /// # Errors
     /// Returns [`AgentError::Protocol`] if `bytes` exceeds [`MAX_CONVERSION_INPUT_BYTES`].
     #[allow(clippy::too_many_arguments)]
-    pub fn inspect_file_metadata_with_config(
+    pub fn inspect_file_metadata_bytes_with_config(
         &mut self,
         bytes: &[u8],
         declared_format: Option<&MediaFormat>,
@@ -350,7 +175,7 @@ impl BrowserApp {
         let display_name = filename_hint
             .filter(|name| !name.trim().is_empty())
             .unwrap_or("unnamed-file");
-        let ui_summary = project_metadata_report_to_ui_summary(display_name, &report);
+        let ui_summary = crate::project_metadata_report_to_ui_summary(&report, Some(display_name));
         self.ui.sync_inspected_file_metadata(ui_summary);
 
         let severity = if report.extension_mismatch {
@@ -497,9 +322,24 @@ impl BrowserApp {
                 }
 
                 if let Some(record) = self.inspectable_files.get(&file_ref).cloned() {
-                    let report = self.inspect_file_metadata(
+                    let report = self.inspect_file_metadata_bytes(
                         &record.bytes,
                         Some(&record.file_name),
+                        record.trust,
+                        record.provenance,
+                    )?;
+                    return Ok(MetadataInspectorCommandOutcome::Inspected {
+                        file_ref,
+                        report: Box::new(report),
+                    });
+                }
+
+                if let Some(record) = self.capture_buffers.get(file_ref.trim()).cloned() {
+                    let file_name =
+                        format!("{}.{}", record.capture_id, record.source_format.extension());
+                    let report = self.inspect_file_metadata_bytes(
+                        &record.bytes,
+                        Some(&file_name),
                         record.trust,
                         record.provenance,
                     )?;
@@ -548,7 +388,7 @@ impl BrowserApp {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(&file_ref);
-                let report = self.inspect_file_metadata(
+                let report = self.inspect_file_metadata_bytes(
                     &bytes,
                     Some(file_name),
                     TrustLevel::UntrustedWebContent,

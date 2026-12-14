@@ -277,7 +277,7 @@ fn post_capture_media_editor_video_fps_retime_and_mobile_fail_closed() {
         .with_resize(ResizeSpec::new(4, 4, ResizeMode::Exact))
         .with_fps(FpsAdjustment::new(15));
     let denied = desktop
-        .edit_captured_media(req, TrustLevel::UntrustedWebContent)
+        .edit_captured_media_as_operator(req, TrustLevel::UntrustedWebContent)
         .expect_err("non-UserDirect edit must fail closed");
     assert!(matches!(denied, AgentError::TaintDenied(_)));
 }
@@ -289,7 +289,7 @@ fn file_metadata_inspector_spoofing_alert_redaction_and_recent_files_e2e() {
     // 1. Inspect valid HTML with embedded metadata containing a sensitive token.
     let html = b"<!DOCTYPE html><html><head><title>Report</title><meta name=\"author\" content=\"alice token=top_secret_meta_99\"></head><body>Hello world</body></html>";
     let html_report = app
-        .inspect_file_metadata(
+        .inspect_file_metadata_bytes(
             html,
             Some("report.html"),
             TrustLevel::UntrustedWebContent,

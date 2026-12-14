@@ -244,7 +244,7 @@ impl BrowserApp {
     /// - Returns [`AgentError::TaintDenied`] if `operator_trust != TrustLevel::UserDirect` or if
     ///   an external codec export is attempted on a mobile/tablet host or form factor.
     /// - Returns [`AgentError::Protocol`] if decoding, geometry, FPS, or conversion fails.
-    pub fn edit_captured_media(
+    pub fn edit_captured_media_as_operator(
         &mut self,
         request: MediaEditRequest,
         operator_trust: TrustLevel,
@@ -302,6 +302,12 @@ impl BrowserApp {
                     .media_editor_mut()
                     .set_last_export_status(status_msg.clone());
                 self.last_media_edit_result = Some(result.clone());
+                let export_name = format!("export.{}", result.metadata_report.canonical_extension);
+                let summary_ui = crate::project_metadata_report_to_ui_summary(
+                    &result.metadata_report,
+                    Some(&export_name),
+                );
+                self.ui.sync_inspected_file_metadata(summary_ui);
 
                 let summary = format!(
                     "media_editor edit {source_ext}->{target_ext} ({}x{} -> {}x{}, in={}B, out={}B, route={route_label}, device={app_device_class:?})",
@@ -408,7 +414,36 @@ impl BrowserApp {
                     return Err(AgentError::TaintDenied(reason));
                 }
 
-                let Some(stored) = self.stored_media_captures.get(&capture_id).cloned() else {
+                let resolved = if let Some(stored) = self.stored_media_captures.get(&capture_id) {
+                    Some((
+                        stored.source_format.clone(),
+                        stored.payload.clone(),
+                        stored.metadata.clone(),
+                        stored.trust,
+                        stored.provenance.clone(),
+                    ))
+                } else {
+                    self.capture_buffers.get(&capture_id).map(|record| {
+                        let mut metadata = MediaMetadata {
+                            width: Some(record.width),
+                            height: Some(record.height),
+                            fps: record.fps,
+                            ..MediaMetadata::default()
+                        };
+                        if record.kind == MediaCaptureKind::Video && metadata.fps.is_none() {
+                            metadata.fps = Some(15);
+                        }
+                        (
+                            record.source_format.clone(),
+                            record.bytes.clone(),
+                            metadata,
+                            record.trust,
+                            format!("capture:{}:{}", record.capture_id, record.provenance),
+                        )
+                    })
+                };
+
+                let Some((source_format, payload, metadata, trust, provenance)) = resolved else {
                     let msg = format!(
                         "no loaded media capture found for capture_id '{}'",
                         redact_sensitive_text(&capture_id)
@@ -424,29 +459,28 @@ impl BrowserApp {
                 };
 
                 let target_format = map_export_format(export_format);
-                let mut req =
-                    MediaEditRequest::new(stored.source_format, target_format, stored.payload)
-                        .with_metadata(stored.metadata)
-                        .with_trust(stored.trust)
-                        .with_provenance(stored.provenance)
-                        .with_device_class(self.device_class())
-                        .with_zoom(ZoomAdjustment::zoom(
-                            zoom_factor,
-                            FocalAnchor::Normalized {
-                                x: focal_x,
-                                y: focal_y,
-                            },
-                        ))
-                        .with_resize(ResizeSpec::new(
-                            target_width,
-                            target_height,
-                            map_resize_mode(resize_mode),
-                        ));
+                let mut req = MediaEditRequest::new(source_format, target_format, payload)
+                    .with_metadata(metadata)
+                    .with_trust(trust)
+                    .with_provenance(provenance)
+                    .with_device_class(self.device_class())
+                    .with_zoom(ZoomAdjustment::zoom(
+                        zoom_factor,
+                        FocalAnchor::Normalized {
+                            x: focal_x,
+                            y: focal_y,
+                        },
+                    ))
+                    .with_resize(ResizeSpec::new(
+                        target_width,
+                        target_height,
+                        map_resize_mode(resize_mode),
+                    ));
                 if let Some(fps) = target_fps {
                     req = req.with_fps(FpsAdjustment::new(fps));
                 }
 
-                let result = self.edit_captured_media(req, operator_trust)?;
+                let result = self.edit_captured_media_as_operator(req, operator_trust)?;
                 let export_ref = format!("{capture_id}.{}", export_format.canonical_extension());
                 if !result.output_bytes.is_empty() {
                     self.register_inspectable_file(
@@ -464,6 +498,15 @@ impl BrowserApp {
             PostCaptureMediaEditCommand::ResetEdits { capture_id } => {
                 if let Some(stored) = self.stored_media_captures.get(&capture_id).cloned() {
                     self.ui.load_media_capture(stored.summary);
+                    self.ui
+                        .media_editor_mut()
+                        .set_last_export_status("Reset edits to source capture defaults");
+                } else if let Some(summary) = self
+                    .capture_buffers
+                    .get(&capture_id)
+                    .map(crate::CapturedMediaRecord::to_ui_summary)
+                {
+                    self.ui.load_media_capture(summary);
                     self.ui
                         .media_editor_mut()
                         .set_last_export_status("Reset edits to source capture defaults");

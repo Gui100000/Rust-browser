@@ -236,6 +236,7 @@ impl BrowserApp {
             manually_banned_chat_participants: BTreeMap::new(),
             silenced_chat_participants: BTreeSet::new(),
             inspector_entry_seq: 0,
+            capture_buffers: crate::media_and_metadata::CaptureBufferRegistry::default(),
         };
         app.sync_active_tab_navigation_state();
         app.sync_active_tab_context_panel();

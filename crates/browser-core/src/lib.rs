@@ -52,8 +52,8 @@ pub use authorization::{
     MAX_OAUTH_CLIENT_ID_LEN, MAX_OAUTH_PROVIDER_ID_LEN, OAuthClientRegistration,
     OAuthClientSummary, PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope,
     PreAuthorizationStore, SecretCookieValue, SecretOAuthClientSecret, TaintGuardedOAuthAccess,
-    ZeroizingOAuthCookieVault, assess_action_risk, sanitize_auth_message,
-    sanitize_optional_auth_message, validate_oauth_redirect_uri,
+    ZeroizingOAuthCookieVault, assess_action_risk, is_bidi_or_zero_width, sanitize_auth_message,
+    sanitize_display_text, sanitize_optional_auth_message, validate_oauth_redirect_uri,
 };
 pub use browsing::{
     BookmarkEntry, BookmarkId, BookmarkStore, BrowsingHistoryEntry, BrowsingHistoryStore,

@@ -23,8 +23,9 @@ pub const MAX_AUTH_MESSAGE_CHARS: usize = 1_000;
 
 /// Returns `true` if `ch` is a Unicode bidirectional control character (Trojan Source / RLO
 /// spoofing) or an invisible zero-width format character that must be stripped from authorization
-/// messages.
-const fn is_bidi_or_zero_width(ch: char) -> bool {
+/// and safety-prompt display text.
+#[must_use]
+pub const fn is_bidi_or_zero_width(ch: char) -> bool {
     matches!(
         ch,
         // Unicode bidirectional control characters
@@ -39,6 +40,22 @@ const fn is_bidi_or_zero_width(ch: char) -> bool {
             | '\u{2060}' // WORD JOINER
             | '\u{FEFF}' // ZERO WIDTH NO-BREAK SPACE / BOM
     )
+}
+
+/// Sanitizes untrusted text for safe display and scoring.
+///
+/// Strips Unicode control characters (`char::is_control`) and bidirectional or zero-width format
+/// characters ([`is_bidi_or_zero_width`]), trims leading and trailing whitespace, and truncates
+/// cleanly to at most `max_chars` Unicode scalar values (`char`s).
+///
+/// This helper is infallible and never panics regardless of input length or UTF-8 byte widths.
+#[must_use]
+pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|&ch| !ch.is_control() && !is_bidi_or_zero_width(ch))
+        .collect();
+    filtered.trim().chars().take(max_chars).collect()
 }
 
 /// Sanitizes and validates a bidirectional authorization message.

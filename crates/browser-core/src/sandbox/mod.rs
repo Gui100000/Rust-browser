@@ -120,16 +120,33 @@ fn validate_virtual_dir(dir: &str) -> Result<(), CoreError> {
         ));
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    for forbidden in FORBIDDEN_HOST_ROOTS {
-        if lower == *forbidden
-            || lower
-                .strip_prefix(forbidden)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return Err(CoreError::ConfigError(format!(
-                "WASI allowed_virtual_dirs entry escapes into forbidden host path '{forbidden}'"
-            )));
+    let is_absolute = trimmed.starts_with('/');
+    let segments: Vec<&str> = trimmed
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+
+    if segments.is_empty() {
+        return Err(CoreError::ConfigError(if is_absolute {
+            "WASI allowed_virtual_dirs entry must not grant host root '/' or UNC paths".to_owned()
+        } else {
+            "WASI allowed_virtual_dirs entry must not resolve to current directory '.'".to_owned()
+        }));
+    }
+
+    if is_absolute {
+        let normalized = format!("/{}", segments.join("/"));
+        let lower = normalized.to_ascii_lowercase();
+        for forbidden in FORBIDDEN_HOST_ROOTS {
+            if lower == *forbidden
+                || lower
+                    .strip_prefix(forbidden)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return Err(CoreError::ConfigError(format!(
+                    "WASI allowed_virtual_dirs entry escapes into forbidden host path '{forbidden}'"
+                )));
+            }
         }
     }
 

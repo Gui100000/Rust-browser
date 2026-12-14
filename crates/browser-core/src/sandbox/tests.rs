@@ -55,11 +55,12 @@ fn wasi_resource_limits_validates_bounds_and_virtual_dirs() {
         vec![
             "/workspace".to_owned(),
             "/sandbox/input".to_owned(),
+            "/etc-custom".to_owned(),
             "data/tmp".to_owned(),
         ],
     )
     .expect("valid limits should pass");
-    assert_eq!(valid.allowed_virtual_dirs.len(), 3);
+    assert_eq!(valid.allowed_virtual_dirs.len(), 4);
 
     // Zero and out-of-range numeric bounds must fail.
     assert!(WasiResourceLimits::new(0, 1024, 100, vec![]).is_err());
@@ -75,11 +76,23 @@ fn wasi_resource_limits_validates_bounds_and_virtual_dirs() {
         .collect();
     assert!(WasiResourceLimits::new(100, 1024, 100, too_many).is_err());
 
-    // Host escapes, traversal, NUL bytes, and Windows/UNC paths must fail.
+    // Host escapes, traversal, NUL bytes, dot-segment aliases, and Windows/UNC paths must fail.
     let forbidden_dirs = [
         "",
         "   ",
         "/",
+        "/.",
+        "/./.",
+        "/./etc",
+        "/./proc",
+        "/./root",
+        "/./home",
+        "/.//var",
+        "/./etc/passwd",
+        "/etc/.",
+        "/./ETC",
+        ".",
+        "./",
         "//server/share",
         "../etc",
         "/workspace/../etc/passwd",

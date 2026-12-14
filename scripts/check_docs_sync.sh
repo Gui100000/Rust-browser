@@ -12,6 +12,9 @@ set -euo pipefail
 #   6. repo-state.json, AGENTS.md, README.md, and ADR 0001 crate-count & milestone freshness alignment
 #   7. Workspace crate registry discovery metadata (homepage, documentation, readme, keywords, categories)
 #   8. THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
+#   9. Core doc readability (<= 500-char lines outside code fences/badges) & PR-citation density (<= 2)
+#  10. CLI copy hygiene in crates/browser-app/src/main.rs (no raw {:?} stdout banners or stale Phase 1)
+#  11. Desktop ChromeRenderAction wiring parity between browser-ui and browser-app
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 README_PATH="${1:-$REPO_ROOT/README.md}"
@@ -420,6 +423,181 @@ for crate_name, pkg in sorted(workspace_packages.items()):
             else:
                 seen_categories.add(cat)
 
+# ---------------------------------------------------------------------------
+# 9. Verify core doc readability (<= 500-char lines) & PR-citation density (<= 2)
+# ---------------------------------------------------------------------------
+MAX_DOC_LINE_CHARS = 500
+MAX_CORE_GUIDE_PR_CITATIONS = 2
+PR_CITATION_RE = re.compile(r"\bPR\s*#\d+\b", re.IGNORECASE)
+BADGE_LINE_RE = re.compile(r"^\[!\[[^\]]*\]\([^)]+\)\]\([^)]+\)$")
+
+readability_targets = [
+    ("README.md", readme, True),
+    (
+        "AGENTS.md",
+        (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+        if (repo_root / "AGENTS.md").is_file()
+        else None,
+        True,
+    ),
+    (
+        "docs/roadmap.md",
+        (repo_root / "docs/roadmap.md").read_text(encoding="utf-8")
+        if (repo_root / "docs/roadmap.md").is_file()
+        else None,
+        True,
+    ),
+    (
+        "CONTRIBUTING.md",
+        (repo_root / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        if (repo_root / "CONTRIBUTING.md").is_file()
+        else None,
+        False,
+    ),
+]
+
+for doc_name, doc_text, enforce_pr_limit in readability_targets:
+    if doc_text is None:
+        errors.append(f"Missing `{doc_name}` for readability guardrail check.")
+        continue
+
+    in_code_fence = False
+    for line_no, line in enumerate(doc_text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
+        if BADGE_LINE_RE.match(stripped):
+            continue
+        if len(line) > MAX_DOC_LINE_CHARS:
+            errors.append(
+                f"`{doc_name}:{line_no}` exceeds max line length "
+                f"({len(line)} > {MAX_DOC_LINE_CHARS} chars); "
+                f"keep core guides concise and move granular PR history to CHANGELOG.md."
+            )
+
+    if enforce_pr_limit:
+        pr_matches = PR_CITATION_RE.findall(doc_text)
+        if len(pr_matches) > MAX_CORE_GUIDE_PR_CITATIONS:
+            errors.append(
+                f"`{doc_name}` contains {len(pr_matches)} inline `PR #NNN` citations "
+                f"(max allowed: {MAX_CORE_GUIDE_PR_CITATIONS}); move granular PR history to CHANGELOG.md."
+            )
+
+# ---------------------------------------------------------------------------
+# 10. Verify CLI copy hygiene in crates/browser-app/src/main.rs
+# ---------------------------------------------------------------------------
+def _extract_macro_calls(source: str, macro_name: str) -> list[tuple[int, str]]:
+    calls: list[tuple[int, str]] = []
+    pattern = re.compile(rf"\b{re.escape(macro_name)}!\s*\(")
+    for match in pattern.finditer(source):
+        start_idx = match.end()
+        depth = 1
+        in_str = False
+        escaped = False
+        idx = start_idx
+        while idx < len(source) and depth > 0:
+            ch = source[idx]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            idx += 1
+        line_no = source[: match.start()].count("\n") + 1
+        calls.append((line_no, source[start_idx : max(start_idx, idx - 1)]))
+    return calls
+
+for line_no, body in _extract_macro_calls(main_rs_prod, "println"):
+    if re.search(r"\{:#?\?\}", body):
+        errors.append(
+            f"CLI copy hygiene violation in `crates/browser-app/src/main.rs:{line_no}`: "
+            f"`println!` uses raw Debug formatting (`{{:?}}`); format user-facing labels cleanly."
+        )
+    if re.search(r"\bPhase\s+1\b", body, re.IGNORECASE):
+        errors.append(
+            f"CLI copy hygiene violation in `crates/browser-app/src/main.rs:{line_no}`: "
+            f"`println!` contains stale `Phase 1` banner text."
+        )
+
+for line_no, body in _extract_macro_calls(main_rs_prod, "eprintln"):
+    if re.search(r"\b(?:host|mode|layout)\s*=\s*\{:#?\?\}", body):
+        errors.append(
+            f"CLI copy hygiene violation in `crates/browser-app/src/main.rs:{line_no}`: "
+            f"`eprintln!` uses raw Debug formatting for host/mode/layout."
+        )
+    if re.search(r"\bPhase\s+1\b", body, re.IGNORECASE):
+        errors.append(
+            f"CLI copy hygiene violation in `crates/browser-app/src/main.rs:{line_no}`: "
+            f"`eprintln!` contains stale `Phase 1` banner text."
+        )
+
+# ---------------------------------------------------------------------------
+# 11. Verify ChromeRenderAction wiring parity (browser-ui -> browser-app)
+# ---------------------------------------------------------------------------
+chrome_rs_path = repo_root / "crates/browser-ui/src/wgpu_host/chrome.rs"
+desktop_host_rs_path = repo_root / "crates/browser-app/src/desktop_host.rs"
+
+if not chrome_rs_path.is_file():
+    errors.append("Missing `crates/browser-ui/src/wgpu_host/chrome.rs` for ChromeRenderAction parity check.")
+else:
+    chrome_rs = chrome_rs_path.read_text(encoding="utf-8")
+    enum_match = re.search(r"pub\s+enum\s+ChromeRenderAction\s*\{", chrome_rs)
+    if not enum_match:
+        errors.append("Could not locate `pub enum ChromeRenderAction` in `crates/browser-ui/src/wgpu_host/chrome.rs`.")
+    else:
+        pos = enum_match.end()
+        depth = 1
+        while pos < len(chrome_rs) and depth > 0:
+            if chrome_rs[pos] == "{":
+                depth += 1
+            elif chrome_rs[pos] == "}":
+                depth -= 1
+            pos += 1
+        enum_body = chrome_rs[enum_match.end() : pos - 1]
+
+        # Extract top-level enum variant identifiers (depth 0 inside enum body)
+        chrome_variants: list[str] = []
+        brace_depth = 0
+        for raw_line in enum_body.splitlines():
+            stripped = raw_line.split("//", 1)[0].strip()
+            if brace_depth == 0 and stripped and not stripped.startswith("#"):
+                var_match = re.match(r"^([A-Z][A-Za-z0-9_]*)\b", stripped)
+                if var_match:
+                    chrome_variants.append(var_match.group(1))
+            brace_depth += stripped.count("{") - stripped.count("}")
+
+        if not chrome_variants:
+            errors.append("No variants parsed from `pub enum ChromeRenderAction`.")
+        else:
+            handler_sources = [main_rs_prod]
+            if desktop_host_rs_path.is_file():
+                desktop_host_prod = desktop_host_rs_path.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+                handler_sources.append(desktop_host_prod)
+            combined_handlers = "\n".join(handler_sources)
+
+            missing_variants = [
+                variant
+                for variant in chrome_variants
+                if not re.search(rf"\bChromeRenderAction::{re.escape(variant)}\b", combined_handlers)
+            ]
+            if missing_variants:
+                errors.append(
+                    f"Desktop GUI wiring parity violation: `ChromeRenderAction` variant(s) {missing_variants} "
+                    f"are not handled in `crates/browser-app/src/desktop_host.rs` or `main.rs`."
+                )
+
 if errors:
     print("Documentation sync check FAILED:", file=sys.stderr)
     for err in errors:
@@ -432,7 +610,8 @@ print(
     f"CLI flags={sorted(parsed_flags)}, "
     f"browser-migrator toml_dep={has_toml_dep}, "
     f"compliance_docs={len(compliance_files)}, "
-    f"registry_metadata=verified)."
+    f"registry_metadata=verified, "
+    f"readability_and_ux_guards=verified)."
 )
 PY
 

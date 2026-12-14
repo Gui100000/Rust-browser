@@ -409,9 +409,16 @@ fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
-    let first_segment = ip.segments()[0];
+    let segments = ip.segments();
+    let first_segment = segments[0];
     let is_unique_local = (first_segment & 0xfe00) == 0xfc00;
     let is_link_local = (first_segment & 0xffc0) == 0xfe80;
+    let is_site_local = (first_segment & 0xffc0) == 0xfec0;
+    let is_discard_only = matches!(segments, [0x0100, 0, 0, 0, ..]);
+    let is_teredo = first_segment == 0x2001 && segments[1] == 0x0000;
+    let is_benchmarking = first_segment == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000;
+    let is_documentation = first_segment == 0x2001 && segments[1] == 0x0db8;
+    let is_local_nat64 = matches!(segments, [0x0064, 0xff9b, 0x0001, ..]);
 
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_forbidden_ipv4(v4);
@@ -420,7 +427,35 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(v4);
     }
 
-    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_unique_local || is_link_local
+    // RFC 6052 well-known NAT64 (64:ff9b::/96): inspect embedded IPv4 in the last 32 bits.
+    if let [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] = segments {
+        let v4 = Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+        return is_forbidden_ipv4(v4);
+    }
+
+    // RFC 2765 SIIT IPv4-translated (::ffff:0:0:0/96): inspect embedded IPv4 in the last 32 bits.
+    if let [0, 0, 0, 0, 0xffff, 0, hi, lo] = segments {
+        let v4 = Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+        return is_forbidden_ipv4(v4);
+    }
+
+    // RFC 3056 6to4 (2002::/16): inspect embedded IPv4 in segments[1..=2].
+    if first_segment == 0x2002 {
+        let v4 = Ipv4Addr::from((u32::from(segments[1]) << 16) | u32::from(segments[2]));
+        return is_forbidden_ipv4(v4);
+    }
+
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+        || is_site_local
+        || is_discard_only
+        || is_teredo
+        || is_benchmarking
+        || is_documentation
+        || is_local_nat64
 }
 
 /// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent DOM injection when

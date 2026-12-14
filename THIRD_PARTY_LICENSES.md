@@ -10,7 +10,7 @@ This file lists all third-party Rust crates resolved in `Cargo.lock` across all 
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `536`
+- **Total Third-Party Crates:** `535`
 - **Generator Script:** [`scripts/generate_third_party_licenses.py`](./scripts/generate_third_party_licenses.py) (deterministic `cargo metadata --format-version 1 --all-features --locked`)
 
 ---
@@ -53,7 +53,6 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `BSD-3-Clause OR MIT OR Apache-2.0` | 2 |
 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | 2 |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 |
-| `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0` | 1 |
 | `0BSD OR MIT OR Apache-2.0` | 1 |
 | `Apache-2.0 / MIT` | 1 |
 | `Apache-2.0 / MIT / MPL-2.0` | 1 |
@@ -200,7 +199,6 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `enumflags2` | `0.7.12` | `MIT OR Apache-2.0` | [https://github.com/meithecatte/enumflags2](https://github.com/meithecatte/enumflags2) |
 | `enumflags2_derive` | `0.7.12` | `MIT OR Apache-2.0` | [https://github.com/meithecatte/enumflags2](https://github.com/meithecatte/enumflags2) |
 | `epaint` | `0.38.0` | `MIT OR Apache-2.0` | [https://github.com/emilk/egui/tree/main/crates/epaint](https://github.com/emilk/egui/tree/main/crates/epaint) |
-| `epaint_default_fonts` | `0.38.0` | `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0` | [https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts](https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts) |
 | `equator` | `0.4.2` | `MIT` | [https://github.com/sarah-ek/equator/](https://github.com/sarah-ek/equator/) |
 | `equator-macro` | `0.4.2` | `MIT` | [https://github.com/sarah-ek/equator/](https://github.com/sarah-ek/equator/) |
 | `equivalent` | `1.0.3` | `Apache-2.0 OR MIT` | [https://github.com/indexmap-rs/equivalent](https://github.com/indexmap-rs/equivalent) |

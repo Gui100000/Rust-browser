@@ -48,6 +48,34 @@ pub enum ArrowDirection {
     Right,
 }
 
+/// Direction when exiting a focus boundary (such as leaving the embedded web viewport back to
+/// browser chrome) per WCAG 2.2 SC 2.1.2 (No Keyboard Trap) and SC 2.4.3 (Focus Order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusExitDirection {
+    /// Exits forward past the end of the viewport into the next chrome landmark (`Tab`).
+    Forward,
+    /// Exits backward before the start of the viewport into the previous chrome landmark (`Shift+Tab`).
+    Backward,
+}
+
+/// Toolkit-agnostic assistive-technology action dispatched through [`InputEvent::AccessibilityAction`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AccessibilityActionKind {
+    /// Moves logical keyboard focus to the target node.
+    Focus,
+    /// Activates / clicks the target interactive node.
+    Click,
+    /// Scrolls the target node into the visible viewport.
+    ScrollIntoView,
+    /// Replaces the text value of an editable control.
+    SetValue {
+        /// New text value to apply to the control.
+        value: String,
+    },
+}
+
 /// Unified touch, pointer, and keyboard input abstraction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -88,6 +116,20 @@ pub enum InputEvent {
     FocusNext,
     /// Moves sequential keyboard focus to the previous landmark or dialog control (`Shift+Tab`).
     FocusPrevious,
+    /// Explicitly exits the embedded viewport focus boundary back to the adjacent chrome landmark
+    /// (WCAG 2.2 SC 2.1.2 / Technique G21).
+    FocusBoundaryExit {
+        /// Direction in which focus exits the viewport boundary.
+        direction: FocusExitDirection,
+    },
+    /// Assistive-technology action targeting a specific viewport or accessibility node ID
+    /// (WCAG 2.2 SC 4.1.2 / Technique G135).
+    AccessibilityAction {
+        /// Target node identifier (either engine-local viewport `u64` ID or namespaced ID).
+        target_node_id: u64,
+        /// Assistive action to perform on the target node.
+        action: AccessibilityActionKind,
+    },
     /// Directional arrow navigation within tree tabs or modal overlays.
     ArrowMove {
         /// Arrow key direction.
@@ -319,6 +361,18 @@ pub enum UiCommand {
     },
     /// Dismisses an active [`crate::SafetyPromptModel`] without approving the gated action.
     DismissSafetyPrompt,
+    /// Activates an interactive node inside the mounted web viewport accessibility subtree.
+    ActivateViewportNode {
+        /// Engine-local viewport node identifier to activate.
+        node_id: u64,
+    },
+    /// Dispatches an assistive-technology action to a node inside the mounted web viewport.
+    PerformViewportAccessibilityAction {
+        /// Engine-local viewport node identifier.
+        node_id: u64,
+        /// Assistive-technology action to execute.
+        action: AccessibilityActionKind,
+    },
 }
 
 /// Typed result of processing an [`InputEvent`] through a UI shell.

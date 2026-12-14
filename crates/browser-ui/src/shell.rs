@@ -2,17 +2,20 @@
 
 use std::fmt;
 
-use browser_core::{BrowserConfig, DeviceFormFactor, HandoffState, TabSummary, ViewportSize};
+use browser_core::{
+    BrowserConfig, DeviceFormFactor, ExecutionMode, HandoffState, TabSummary, ViewportSize,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{
     AccessibilityBridge, AccessibilitySnapshot, ChromeFocusTarget, FocusState, FocusVisibleMode,
     NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel,
+    ViewportAccessibilitySubtree, VIEWPORT_NODE_ID_BASE,
 };
 use crate::handoff_ui::HandoffSwitchState;
 use crate::input::{
-    ArrowDirection, InputEvent, InputOutcome, PointerButton, ShortcutAction, SwipeDirection,
-    UiCommand,
+    AccessibilityActionKind, ArrowDirection, FocusExitDirection, InputEvent, InputOutcome,
+    PointerButton, ShortcutAction, SwipeDirection, UiCommand,
 };
 use crate::layout::{Rect, ResponsiveLayout, SafeAreaInsets};
 use crate::safety_prompt::SafetyPromptModel;
@@ -104,6 +107,32 @@ pub trait UiShell: Send + Sync {
         let _ = self.handle_input(event);
         InputOutcome::Unhandled
     }
+
+    /// Mounts or replaces the projected web viewport accessibility subtree under the shell's
+    /// viewport landmark, translating viewport-relative bounds into window coordinates.
+    fn mount_viewport_accessibility(&mut self, _subtree: ViewportAccessibilitySubtree) {}
+
+    /// Clears any mounted web viewport accessibility subtree and reconciles focus off removed
+    /// viewport nodes.
+    fn clear_viewport_accessibility(&mut self) {}
+
+    /// Returns the currently mounted web viewport accessibility subtree, if any.
+    fn viewport_accessibility(&self) -> Option<&ViewportAccessibilitySubtree> {
+        None
+    }
+
+    /// Attaches the OS accessibility adapter (e.g., on `Headless -> Gui` hot-swap) and publishes
+    /// the current unified chrome+viewport accessibility tree.
+    fn attach_accessibility_adapter(&mut self) {}
+
+    /// Detaches the OS accessibility adapter (e.g., on `Gui -> Headless` hot-swap) while
+    /// preserving tab state and mounted viewport metadata.
+    fn detach_accessibility_adapter(&mut self) {}
+
+    /// Returns `true` when the OS accessibility adapter is currently attached.
+    fn is_accessibility_attached(&self) -> bool {
+        false
+    }
 }
 
 /// Pure-Rust state-only UI shell suitable for Headless mode and Phase 1 testing.
@@ -153,6 +182,8 @@ pub struct HeadlessUiShell {
     focus_state: FocusState,
     active_safety_prompt: Option<SafetyPromptModel>,
     compatibility_notices: Vec<CompatibilityNotice>,
+    viewport_subtree: Option<ViewportAccessibilitySubtree>,
+    accessibility_attached: bool,
     accessibility_bridge: Box<dyn AccessibilityBridge>,
     bridge_publish_count: u64,
 }
@@ -175,6 +206,8 @@ impl fmt::Debug for HeadlessUiShell {
             .field("focus_state", &self.focus_state)
             .field("active_safety_prompt", &self.active_safety_prompt)
             .field("compatibility_notices", &self.compatibility_notices)
+            .field("viewport_subtree", &self.viewport_subtree)
+            .field("accessibility_attached", &self.accessibility_attached)
             .field("bridge_publish_count", &self.bridge_publish_count)
             .finish_non_exhaustive()
     }
@@ -199,6 +232,8 @@ impl Clone for HeadlessUiShell {
             focus_state: self.focus_state.clone(),
             active_safety_prompt: self.active_safety_prompt.clone(),
             compatibility_notices: self.compatibility_notices.clone(),
+            viewport_subtree: self.viewport_subtree.clone(),
+            accessibility_attached: self.accessibility_attached,
             accessibility_bridge: Box::new(NoopAccessibilityBridge),
             bridge_publish_count: 0,
         }
@@ -259,15 +294,89 @@ impl HeadlessUiShell {
             focus_state: FocusState::new(initial_focus),
             active_safety_prompt: None,
             compatibility_notices: Vec::new(),
+            viewport_subtree: None,
+            accessibility_attached: config.execution_mode == ExecutionMode::Gui,
             accessibility_bridge: Box::new(NoopAccessibilityBridge),
             bridge_publish_count: 0,
         }
     }
 
     /// Installs an [`AccessibilityBridge`] observer that receives an [`AccessibilitySnapshot`]
-    /// on every accessibility-relevant UI transition.
+    /// on every accessibility-relevant UI transition while the accessibility adapter is attached.
     pub fn set_accessibility_bridge(&mut self, bridge: Box<dyn AccessibilityBridge>) {
         self.accessibility_bridge = bridge;
+    }
+
+    /// Attaches the OS accessibility adapter (for example, when entering [`ExecutionMode::Gui`])
+    /// and immediately publishes the current unified chrome+viewport [`AccessibilitySnapshot`].
+    pub fn attach_accessibility_adapter(&mut self) {
+        self.accessibility_attached = true;
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Detaches the OS accessibility adapter (for example, when entering [`ExecutionMode::Headless`])
+    /// without dropping open tabs, focus state, or mounted viewport metadata.
+    pub fn detach_accessibility_adapter(&mut self) {
+        self.accessibility_attached = false;
+    }
+
+    /// Returns `true` when the OS accessibility adapter is currently attached.
+    #[must_use]
+    pub const fn is_accessibility_attached(&self) -> bool {
+        self.accessibility_attached
+    }
+
+    /// Moves keyboard focus explicitly to `target`, synchronizing URL-bar and viewport focus
+    /// state and publishing an updated [`AccessibilitySnapshot`] if attached.
+    pub fn set_focus(&mut self, target: ChromeFocusTarget) {
+        let resolved = match target {
+            ChromeFocusTarget::ViewportNode(node_id) => {
+                if self
+                    .viewport_subtree
+                    .as_ref()
+                    .is_some_and(|subtree| subtree.is_focusable(node_id))
+                {
+                    ChromeFocusTarget::ViewportNode(node_id)
+                } else {
+                    ChromeFocusTarget::WebViewport
+                }
+            }
+            other => other,
+        };
+        self.focus_state
+            .move_to(resolved, FocusVisibleMode::Keyboard);
+        self.sync_focus_derived_state();
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Mounts or replaces the projected web viewport accessibility subtree under the shell's
+    /// viewport landmark, translating viewport-relative bounds into window coordinates using the
+    /// active [`ResponsiveLayout`] and [`SafeAreaInsets`].
+    pub fn mount_viewport_accessibility(&mut self, mut subtree: ViewportAccessibilitySubtree) {
+        let lang = self.settings.sanitized_ui_language();
+        if subtree.lang.trim().is_empty() {
+            subtree.set_lang(lang);
+        }
+        subtree.translate_bounds(&self.layout);
+        self.viewport_subtree = Some(subtree);
+        self.reconcile_viewport_focus();
+        self.sync_focus_derived_state();
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Clears any mounted web viewport accessibility subtree and reconciles focus cleanly back to
+    /// [`ChromeFocusTarget::WebViewport`] if a viewport node was focused.
+    pub fn clear_viewport_accessibility(&mut self) {
+        self.viewport_subtree = None;
+        self.reconcile_viewport_focus();
+        self.sync_focus_derived_state();
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Returns the currently mounted [`ViewportAccessibilitySubtree`], if any.
+    #[must_use]
+    pub const fn viewport_accessibility(&self) -> Option<&ViewportAccessibilitySubtree> {
+        self.viewport_subtree.as_ref()
     }
 
     /// Captures a complete, toolkit-agnostic [`AccessibilitySnapshot`] of the current shell state.
@@ -282,19 +391,60 @@ impl HeadlessUiShell {
             handoff_switch: self.handoff_switch.clone(),
             safety_prompt: self.active_safety_prompt.clone(),
             latest_announcement: self.latest_announcement.clone(),
+            viewport_subtree: self.viewport_subtree.clone(),
         }
     }
 
     fn publish_accessibility_snapshot(&mut self) {
+        if !self.accessibility_attached {
+            return;
+        }
         let snapshot = self.accessibility_snapshot();
         self.bridge_publish_count = self.bridge_publish_count.saturating_add(1);
         self.accessibility_bridge.publish(snapshot);
     }
 
+    fn sync_focus_derived_state(&mut self) {
+        self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
+        if let Some(subtree) = self.viewport_subtree.as_mut() {
+            subtree.focused_node_id = match self.focus_state.active_target {
+                ChromeFocusTarget::ViewportNode(node_id) => Some(node_id),
+                _ => None,
+            };
+        }
+    }
+
+    fn reconcile_viewport_focus(&mut self) -> bool {
+        let before = self.focus_state.clone();
+        if let ChromeFocusTarget::ViewportNode(node_id) = self.focus_state.active_target {
+            let still_valid = self
+                .viewport_subtree
+                .as_ref()
+                .is_some_and(|subtree| subtree.is_focusable(node_id));
+            if !still_valid {
+                self.focus_state.move_to(
+                    ChromeFocusTarget::WebViewport,
+                    self.focus_state.focus_visible,
+                );
+            }
+        }
+        if let Some(ChromeFocusTarget::ViewportNode(node_id)) = self.focus_state.previous_target {
+            let still_valid = self
+                .viewport_subtree
+                .as_ref()
+                .is_some_and(|subtree| subtree.is_focusable(node_id));
+            if !still_valid {
+                self.focus_state.previous_target = Some(ChromeFocusTarget::WebViewport);
+            }
+        }
+        self.focus_state != before
+    }
+
     /// Recomputes `self.layout` from the stored viewport, safe area, form-factor override,
-    /// and sanitized `font_scale`, reconciling tab drawer and focus state as needed.
+    /// and sanitized `font_scale`, reconciling tab drawer, viewport bounds, and focus state.
     ///
-    /// Returns `true` if focus reconciliation altered [`Self::focus_state`].
+    /// Returns `true` if focus reconciliation altered [`Self::focus_state`] or if mounted
+    /// viewport bounds were re-translated.
     fn recompute_layout(&mut self) -> bool {
         self.layout = ResponsiveLayout::from_viewport_and_font_scale(
             self.viewport,
@@ -305,7 +455,14 @@ impl HeadlessUiShell {
         if self.layout.show_tab_sidebar {
             self.tab_drawer_open = false;
         }
-        self.reconcile_hidden_tab_focus()
+        let mut viewport_updated = false;
+        if let Some(subtree) = self.viewport_subtree.as_mut() {
+            subtree.translate_bounds(&self.layout);
+            viewport_updated = true;
+        }
+        let focus_changed = self.reconcile_hidden_tab_focus();
+        self.sync_focus_derived_state();
+        focus_changed || viewport_updated
     }
 
     /// Returns the explicit [`DeviceFormFactor`] override configured for this shell, if any.
@@ -574,6 +731,11 @@ impl HeadlessUiShell {
             InputEvent::KeyboardShortcut { combo } => self.handle_shortcut(&combo),
             InputEvent::FocusNext => self.cycle_focus(true),
             InputEvent::FocusPrevious => self.cycle_focus(false),
+            InputEvent::FocusBoundaryExit { direction } => self.handle_focus_boundary_exit(direction),
+            InputEvent::AccessibilityAction {
+                target_node_id,
+                action,
+            } => self.handle_accessibility_action(target_node_id, action),
             InputEvent::ArrowMove { direction } => self.handle_arrow_move(direction),
             InputEvent::ActivateFocused => self.handle_activate_focused(),
             InputEvent::DismissOverlay => self.handle_dismiss_overlay(),
@@ -846,8 +1008,46 @@ impl HeadlessUiShell {
         }
 
         let landmarks = self.layout.focus_landmarks();
+
+        // Handle traversal inside a mounted viewport accessibility subtree without focus traps
+        // (WCAG 2.2 SC 2.1.2 & SC 2.4.3).
+        if let Some(subtree) = self.viewport_subtree.as_ref() {
+            match self.focus_state.active_target {
+                ChromeFocusTarget::ViewportNode(current_id) => {
+                    let next_in_viewport = if forward {
+                        subtree.next_focusable(current_id)
+                    } else {
+                        subtree.previous_focusable(current_id)
+                    };
+                    if let Some(next_id) = next_in_viewport {
+                        let target = ChromeFocusTarget::ViewportNode(next_id);
+                        self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+                        self.sync_focus_derived_state();
+                        return InputOutcome::FocusChanged { target };
+                    }
+                    // Boundary reached: exit cleanly to the adjacent chrome landmark.
+                    let exit_dir = if forward {
+                        FocusExitDirection::Forward
+                    } else {
+                        FocusExitDirection::Backward
+                    };
+                    return self.handle_focus_boundary_exit(exit_dir);
+                }
+                ChromeFocusTarget::WebViewport if forward => {
+                    if let Some(first_id) = subtree.first_focusable() {
+                        let target = ChromeFocusTarget::ViewportNode(first_id);
+                        self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+                        self.sync_focus_derived_state();
+                        return InputOutcome::FocusChanged { target };
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let current_landmark = match self.focus_state.active_target {
             ChromeFocusTarget::TabItem(_) => ChromeFocusTarget::TabTree,
+            ChromeFocusTarget::ViewportNode(_) => ChromeFocusTarget::WebViewport,
             other => other,
         };
         let current_idx = landmarks
@@ -862,10 +1062,113 @@ impl HeadlessUiShell {
             current_idx - 1
         };
 
-        let target = landmarks[next_idx];
+        let mut target = landmarks[next_idx];
+        if target == ChromeFocusTarget::WebViewport {
+            if let Some(subtree) = self.viewport_subtree.as_ref() {
+                let entry_node = if forward {
+                    subtree.first_focusable()
+                } else {
+                    subtree.last_focusable()
+                };
+                if let Some(node_id) = entry_node {
+                    target = ChromeFocusTarget::ViewportNode(node_id);
+                }
+            }
+        }
         self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
-        self.url_bar.is_focused = target == ChromeFocusTarget::UrlBar;
+        self.sync_focus_derived_state();
         InputOutcome::FocusChanged { target }
+    }
+
+    fn handle_focus_boundary_exit(&mut self, direction: FocusExitDirection) -> InputOutcome {
+        if self.active_safety_prompt.is_some() {
+            return InputOutcome::Unhandled;
+        }
+        let landmarks = self.layout.focus_landmarks();
+        let viewport_idx = landmarks
+            .iter()
+            .position(|landmark| *landmark == ChromeFocusTarget::WebViewport)
+            .unwrap_or(0);
+        let target_idx = match direction {
+            FocusExitDirection::Forward => (viewport_idx + 1) % landmarks.len(),
+            FocusExitDirection::Backward => {
+                if viewport_idx == 0 {
+                    landmarks.len() - 1
+                } else {
+                    viewport_idx - 1
+                }
+            }
+        };
+        let target = landmarks[target_idx];
+        self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+        self.sync_focus_derived_state();
+        InputOutcome::FocusChanged { target }
+    }
+
+    fn handle_accessibility_action(
+        &mut self,
+        target_node_id: u64,
+        action: AccessibilityActionKind,
+    ) -> InputOutcome {
+        if self.active_safety_prompt.is_some() {
+            return InputOutcome::Unhandled;
+        }
+        let local_id = {
+            let Some(subtree) = self.viewport_subtree.as_ref() else {
+                return InputOutcome::Unhandled;
+            };
+            if subtree.nodes.contains_key(&target_node_id) {
+                target_node_id
+            } else if target_node_id >= VIEWPORT_NODE_ID_BASE {
+                let stripped = target_node_id - VIEWPORT_NODE_ID_BASE;
+                if subtree.nodes.contains_key(&stripped) {
+                    stripped
+                } else {
+                    return InputOutcome::Unhandled;
+                }
+            } else {
+                return InputOutcome::Unhandled;
+            }
+        };
+
+        let Some(node) = self
+            .viewport_subtree
+            .as_ref()
+            .and_then(|subtree| subtree.nodes.get(&local_id))
+        else {
+            return InputOutcome::Unhandled;
+        };
+        if node.disabled || node.hidden {
+            return InputOutcome::Unhandled;
+        }
+
+        match action {
+            AccessibilityActionKind::Focus => {
+                if !node.can_receive_focus() {
+                    return InputOutcome::Unhandled;
+                }
+                let target = ChromeFocusTarget::ViewportNode(local_id);
+                self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+                self.sync_focus_derived_state();
+                InputOutcome::FocusChanged { target }
+            }
+            AccessibilityActionKind::Click => {
+                if node.can_receive_focus() {
+                    self.focus_state.move_to(
+                        ChromeFocusTarget::ViewportNode(local_id),
+                        FocusVisibleMode::Keyboard,
+                    );
+                    self.sync_focus_derived_state();
+                }
+                InputOutcome::Command(UiCommand::ActivateViewportNode { node_id: local_id })
+            }
+            AccessibilityActionKind::ScrollIntoView | AccessibilityActionKind::SetValue { .. } => {
+                InputOutcome::Command(UiCommand::PerformViewportAccessibilityAction {
+                    node_id: local_id,
+                    action,
+                })
+            }
+        }
     }
 
     fn handle_arrow_move(&mut self, direction: ArrowDirection) -> InputOutcome {
@@ -974,6 +1277,9 @@ impl HeadlessUiShell {
                 self.emergency_stop_triggered = true;
                 InputOutcome::Command(UiCommand::EmergencyStop)
             }
+            ChromeFocusTarget::ViewportNode(node_id) => {
+                InputOutcome::Command(UiCommand::ActivateViewportNode { node_id })
+            }
             _ => InputOutcome::Unhandled,
         }
     }
@@ -1027,6 +1333,9 @@ impl UiShell for HeadlessUiShell {
         if let Some(prompt) = self.active_safety_prompt.as_mut() {
             prompt.set_lang(&lang);
         }
+        if let Some(subtree) = self.viewport_subtree.as_mut() {
+            subtree.set_lang(&lang);
+        }
         for notice in &mut self.compatibility_notices {
             notice.announcement.lang.clone_from(&lang);
         }
@@ -1049,6 +1358,30 @@ impl UiShell for HeadlessUiShell {
 
     fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
         Self::handle_input_command(self, event)
+    }
+
+    fn mount_viewport_accessibility(&mut self, subtree: ViewportAccessibilitySubtree) {
+        Self::mount_viewport_accessibility(self, subtree);
+    }
+
+    fn clear_viewport_accessibility(&mut self) {
+        Self::clear_viewport_accessibility(self);
+    }
+
+    fn viewport_accessibility(&self) -> Option<&ViewportAccessibilitySubtree> {
+        Self::viewport_accessibility(self)
+    }
+
+    fn attach_accessibility_adapter(&mut self) {
+        Self::attach_accessibility_adapter(self);
+    }
+
+    fn detach_accessibility_adapter(&mut self) {
+        Self::detach_accessibility_adapter(self);
+    }
+
+    fn is_accessibility_attached(&self) -> bool {
+        Self::is_accessibility_attached(self)
     }
 }
 
@@ -1931,5 +2264,253 @@ mod tests {
         let snap_dismiss = recorder.latest().expect("dismiss snapshot");
         assert!(snap_dismiss.safety_prompt.is_none());
         assert_eq!(snap_dismiss.focus.active_target, ChromeFocusTarget::TabTree);
+    }
+
+    fn sample_viewport_subtree() -> ViewportAccessibilitySubtree {
+        use std::collections::BTreeMap;
+        use crate::accessibility::{ViewportAccessibilityNode, ViewportBounds, ViewportNodeRole};
+
+        let mut doc = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Checkout");
+        doc.children = vec![10, 20, 30];
+
+        let mut input = ViewportAccessibilityNode::new(10, ViewportNodeRole::TextBox, "Email");
+        input.viewport_bounds = Some(ViewportBounds::new(12.0, 20.0, 220.0, 36.0));
+
+        let mut disabled_btn =
+            ViewportAccessibilityNode::new(20, ViewportNodeRole::Button, "Disabled Coupon");
+        disabled_btn.disabled = true;
+        disabled_btn.viewport_bounds = Some(ViewportBounds::new(12.0, 68.0, 120.0, 36.0));
+
+        let mut submit = ViewportAccessibilityNode::new(30, ViewportNodeRole::Button, "Pay Now");
+        submit.viewport_bounds = Some(ViewportBounds::new(12.0, 116.0, 120.0, 40.0));
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(1, doc);
+        nodes.insert(10, input);
+        nodes.insert(20, disabled_btn);
+        nodes.insert(30, submit);
+
+        ViewportAccessibilitySubtree {
+            url: "https://shop.example/checkout".to_owned(),
+            title: "Checkout".to_owned(),
+            root_ids: vec![1],
+            nodes,
+            focus_order: vec![10, 30],
+            focused_node_id: None,
+            viewport_rect: None,
+            scale_factor: 1.0,
+            lang: "en-US".to_owned(),
+        }
+    }
+
+    #[test]
+    fn trap_free_round_trip_focus_traversal_across_chrome_and_viewport_desktop_and_phone() {
+        let mut shell = desktop_shell();
+        shell.mount_viewport_accessibility(sample_viewport_subtree());
+
+        // Forward Tab traversal from UrlBar -> TabTree -> HandoffSwitch -> EmergencyStop -> Settings -> ViewportNode(10) -> ViewportNode(30) -> UrlBar.
+        let expected_forward = [
+            ChromeFocusTarget::TabTree,
+            ChromeFocusTarget::HandoffSwitch,
+            ChromeFocusTarget::EmergencyStopButton,
+            ChromeFocusTarget::SettingsPanel,
+            ChromeFocusTarget::ViewportNode(10),
+            ChromeFocusTarget::ViewportNode(30),
+            ChromeFocusTarget::UrlBar,
+        ];
+        for expected in expected_forward {
+            assert_eq!(
+                shell.handle_input_command(InputEvent::FocusNext),
+                InputOutcome::FocusChanged { target: expected }
+            );
+        }
+
+        // Backward Shift+Tab traversal from UrlBar -> ViewportNode(30) -> ViewportNode(10) -> Settings -> EmergencyStop -> HandoffSwitch -> TabTree -> UrlBar.
+        let expected_backward = [
+            ChromeFocusTarget::ViewportNode(30),
+            ChromeFocusTarget::ViewportNode(10),
+            ChromeFocusTarget::SettingsPanel,
+            ChromeFocusTarget::EmergencyStopButton,
+            ChromeFocusTarget::HandoffSwitch,
+            ChromeFocusTarget::TabTree,
+            ChromeFocusTarget::UrlBar,
+        ];
+        for expected in expected_backward {
+            assert_eq!(
+                shell.handle_input_command(InputEvent::FocusPrevious),
+                InputOutcome::FocusChanged { target: expected }
+            );
+        }
+
+        // Phone layout starts at WebViewport; Tab enters ViewportNode(10) -> ViewportNode(30) -> UrlBar.
+        let mut phone_shell = HeadlessUiShell::new(
+            ViewportSize::new(390, 844, 3.0),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+        );
+        phone_shell.mount_viewport_accessibility(sample_viewport_subtree());
+        assert_eq!(
+            phone_shell.focus_state().active_target,
+            ChromeFocusTarget::WebViewport
+        );
+        assert_eq!(
+            phone_shell.handle_input_command(InputEvent::FocusNext),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::ViewportNode(10)
+            }
+        );
+        assert_eq!(
+            phone_shell.handle_input_command(InputEvent::FocusNext),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::ViewportNode(30)
+            }
+        );
+        assert_eq!(
+            phone_shell.handle_input_command(InputEvent::FocusNext),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::UrlBar
+            }
+        );
+    }
+
+    #[test]
+    fn focus_boundary_exit_accessibility_actions_and_viewport_clearing_reconcile_focus() {
+        let mut shell = desktop_shell();
+        shell.mount_viewport_accessibility(sample_viewport_subtree());
+
+        // AccessibilityAction::Focus accepts both engine-local IDs and VIEWPORT_NODE_ID_BASE-namespaced IDs.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::AccessibilityAction {
+                target_node_id: VIEWPORT_NODE_ID_BASE + 10,
+                action: AccessibilityActionKind::Focus,
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::ViewportNode(10)
+            }
+        );
+        assert_eq!(
+            shell
+                .viewport_accessibility()
+                .and_then(|s| s.focused_node_id),
+            Some(10)
+        );
+
+        // Disabled node rejects assistive Focus and Click actions.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::AccessibilityAction {
+                target_node_id: 20,
+                action: AccessibilityActionKind::Click,
+            }),
+            InputOutcome::Unhandled
+        );
+
+        // ActivateFocused on ViewportNode emits ActivateViewportNode.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::ActivateFocused),
+            InputOutcome::Command(UiCommand::ActivateViewportNode { node_id: 10 })
+        );
+
+        // Explicit FocusBoundaryExit moves cleanly back to adjacent chrome landmarks.
+        assert_eq!(
+            shell.handle_input_command(InputEvent::FocusBoundaryExit {
+                direction: FocusExitDirection::Forward,
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::UrlBar
+            }
+        );
+        assert_eq!(
+            shell.handle_input_command(InputEvent::FocusBoundaryExit {
+                direction: FocusExitDirection::Backward,
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::SettingsPanel
+            }
+        );
+
+        // Clearing viewport while focused on a viewport node reconciles focus cleanly to WebViewport.
+        shell.set_focus(ChromeFocusTarget::ViewportNode(30));
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::ViewportNode(30)
+        );
+        shell.clear_viewport_accessibility();
+        assert!(shell.viewport_accessibility().is_none());
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::WebViewport
+        );
+    }
+
+    #[test]
+    fn accessibility_adapter_attach_detach_and_resize_retranslates_viewport_bounds() {
+        use crate::accessibility::RecordingAccessibilityBridge;
+
+        let cfg = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+        let mut shell = HeadlessUiShell::from_config(
+            ViewportSize::new(1440, 900, 1.0),
+            HandoffState::Active {
+                mode: ControlMode::HeadlessGrounding,
+            },
+            &cfg,
+        );
+        assert!(!shell.is_accessibility_attached());
+
+        let recorder = RecordingAccessibilityBridge::new();
+        shell.set_accessibility_bridge(Box::new(recorder.clone()));
+
+        // While detached in Headless mode, mounting does not push OS adapter updates.
+        shell.mount_viewport_accessibility(sample_viewport_subtree());
+        assert!(recorder.is_empty());
+
+        // Attaching the adapter immediately publishes the unified snapshot with translated bounds.
+        shell.attach_accessibility_adapter();
+        assert!(shell.is_accessibility_attached());
+        assert_eq!(recorder.len(), 1);
+        let desktop_bounds = shell
+            .viewport_accessibility()
+            .expect("mounted subtree")
+            .nodes[&10]
+            .window_bounds
+            .expect("translated bounds");
+        assert_eq!(
+            desktop_bounds.x,
+            shell.layout().web_viewport_rect.x as f32 + 12.0
+        );
+        assert_eq!(
+            desktop_bounds.y,
+            shell.layout().web_viewport_rect.y as f32 + 20.0
+        );
+
+        // Resizing to Phone with safe-area insets re-translates bounds and publishes a new snapshot.
+        shell.update_viewport(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        assert_eq!(recorder.len(), 2);
+        let phone_bounds = shell
+            .viewport_accessibility()
+            .expect("mounted subtree")
+            .nodes[&10]
+            .window_bounds
+            .expect("retranslated bounds");
+        assert_eq!(phone_bounds.x, 12.0);
+        assert_eq!(phone_bounds.y, 47.0 + 20.0);
+
+        // Detaching stops further adapter publications while preserving the mounted subtree.
+        shell.detach_accessibility_adapter();
+        assert!(!shell.is_accessibility_attached());
+        shell.handle_input_command(InputEvent::FocusNext);
+        assert_eq!(recorder.len(), 2);
+        assert!(shell.viewport_accessibility().is_some());
     }
 }

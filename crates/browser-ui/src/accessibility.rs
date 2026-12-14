@@ -12,7 +12,21 @@ use browser_core::{default_ui_language, TabId, TabSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::handoff_ui::HandoffSwitchState;
+use crate::layout::{Rect, ResponsiveLayout};
 use crate::safety_prompt::SafetyPromptModel;
+
+/// Base offset partitioning viewport accessibility node IDs into a namespace completely
+/// disjoint from chrome landmarks (`1..999`), modal safety-prompt actions (`1_000..999_999`),
+/// and tree-tab nodes (`1_000_000..u32::MAX`).
+pub const VIEWPORT_NODE_ID_BASE: u64 = 1_u64 << 32;
+
+const fn default_scale_factor() -> f32 {
+    1.0
+}
+
+fn sanitize_finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
 
 /// Toolkit-agnostic semantic role aligned with WCAG 2.2 SC 4.1.2 and AccessKit/ARIA roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,6 +131,8 @@ pub enum ChromeFocusTarget {
     SettingsPanel,
     /// Primary web content viewport.
     WebViewport,
+    /// Specific focusable node inside the mounted web viewport accessibility subtree.
+    ViewportNode(u64),
     /// Action button (by index) inside an active modal safety prompt.
     SafetyPromptAction(usize),
 }
@@ -525,9 +541,424 @@ impl UrlBarModel {
     }
 }
 
+/// Axis-aligned floating-point bounding box in logical CSS pixels for viewport accessibility nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ViewportBounds {
+    /// Horizontal origin in logical CSS pixels.
+    pub x: f32,
+    /// Vertical origin in logical CSS pixels.
+    pub y: f32,
+    /// Width in logical CSS pixels (non-negative when sanitized).
+    pub width: f32,
+    /// Height in logical CSS pixels (non-negative when sanitized).
+    pub height: f32,
+}
+
+impl ViewportBounds {
+    /// Creates a new [`ViewportBounds`], sanitizing non-finite values to `0.0` and clamping
+    /// `width`/`height` to non-negative values.
+    #[must_use]
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x: sanitize_finite(x),
+            y: sanitize_finite(y),
+            width: sanitize_finite(width).max(0.0),
+            height: sanitize_finite(height).max(0.0),
+        }
+    }
+
+    /// Translates viewport-relative CSS coordinates into logical window coordinates using
+    /// [`ResponsiveLayout::web_viewport_rect`] (which already incorporates [`crate::SafeAreaInsets`],
+    /// [`crate::ChromePlacement`], and sidebar geometry).
+    #[must_use]
+    pub fn translate_to_window(&self, layout: &ResponsiveLayout) -> Self {
+        let origin_x = layout.web_viewport_rect.x as f32;
+        let origin_y = layout.web_viewport_rect.y as f32;
+        Self::new(
+            origin_x + sanitize_finite(self.x),
+            origin_y + sanitize_finite(self.y),
+            self.width,
+            self.height,
+        )
+    }
+
+    /// Translates viewport-relative CSS coordinates into physical device-pixel window coordinates
+    /// by applying [`Self::translate_to_window`] and scaling by
+    /// [`ResponsiveLayout::scale_metrics`]'s `scale_factor`.
+    #[must_use]
+    pub fn to_physical_window_bounds(&self, layout: &ResponsiveLayout) -> Self {
+        let logical = self.translate_to_window(layout);
+        let scale = sanitize_finite(layout.scale_metrics.scale_factor).max(1.0);
+        Self::new(
+            logical.x * scale,
+            logical.y * scale,
+            logical.width * scale,
+            logical.height * scale,
+        )
+    }
+
+    /// Converts a logical [`Rect`] into [`ViewportBounds`].
+    #[must_use]
+    pub const fn from_layout_rect(rect: Rect) -> Self {
+        Self {
+            x: rect.x as f32,
+            y: rect.y as f32,
+            width: rect.width as f32,
+            height: rect.height as f32,
+        }
+    }
+
+    /// Converts these bounds into an [`accesskit::Rect`] (`x0..x1`, `y0..y1`).
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub fn to_accesskit_rect(&self) -> accesskit::Rect {
+        let x0 = f64::from(sanitize_finite(self.x));
+        let y0 = f64::from(sanitize_finite(self.y));
+        let w = f64::from(sanitize_finite(self.width).max(0.0));
+        let h = f64::from(sanitize_finite(self.height).max(0.0));
+        accesskit::Rect {
+            x0,
+            y0,
+            x1: x0 + w,
+            y1: y0 + h,
+        }
+    }
+}
+
+/// Engine-agnostic semantic role for projected web viewport accessibility nodes.
+///
+/// Mirrors ARIA/HTML5 roles without creating a Cargo dependency from `browser-ui` on `web-engine`,
+/// preserving the strict workspace DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportNodeRole {
+    /// Root web document container.
+    Document,
+    /// Section heading (`<h1>`–`<h6>`).
+    Heading,
+    /// Paragraph block.
+    Paragraph,
+    /// Interactive hyperlink.
+    Link,
+    /// Interactive push button.
+    Button,
+    /// Editable text input or textarea.
+    TextBox,
+    /// Source code block.
+    CodeBlock,
+    /// Graphical image.
+    Image,
+    /// Navigation landmark.
+    Navigation,
+    /// Generic landmark region.
+    Region,
+    /// Generic structural container.
+    #[default]
+    Generic,
+    /// Ordered or unordered list container.
+    List,
+    /// Item inside a list.
+    ListItem,
+    /// Checkable control (`checkbox` / `switch`).
+    CheckBox,
+    /// Mutually exclusive radio button.
+    Radio,
+    /// Dropdown or combo-box selection control.
+    ComboBox,
+    /// Tabular data container.
+    Table,
+    /// Row inside a table or grid.
+    Row,
+    /// Cell inside a table row.
+    Cell,
+    /// Form landmark container.
+    Form,
+    /// Primary content landmark (`<main>`).
+    Main,
+    /// Site-wide header landmark (`banner`).
+    Banner,
+    /// Site-wide footer landmark (`contentinfo`).
+    ContentInfo,
+    /// Search landmark.
+    Search,
+    /// Self-contained article composition.
+    Article,
+    /// Modal or non-modal dialog.
+    Dialog,
+    /// Assertive live alert region.
+    Alert,
+    /// Polite live status region.
+    Status,
+    /// Tab header within a tab list.
+    Tab,
+    /// Container of tab headers.
+    TabList,
+    /// Content panel associated with an active tab.
+    TabPanel,
+}
+
+impl ViewportNodeRole {
+    /// Returns `true` when this role represents an interactive control that can be activated.
+    #[must_use]
+    pub const fn is_interactive(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::Link
+                | Self::TextBox
+                | Self::CheckBox
+                | Self::Radio
+                | Self::ComboBox
+                | Self::Tab
+        )
+    }
+
+    /// Maps this [`ViewportNodeRole`] to its corresponding [`accesskit::Role`].
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub const fn to_accesskit_role(self) -> accesskit::Role {
+        match self {
+            Self::Document => accesskit::Role::Document,
+            Self::Heading => accesskit::Role::Heading,
+            Self::Paragraph => accesskit::Role::Paragraph,
+            Self::Link => accesskit::Role::Link,
+            Self::Button => accesskit::Role::Button,
+            Self::TextBox => accesskit::Role::TextInput,
+            Self::CodeBlock => accesskit::Role::Code,
+            Self::Image => accesskit::Role::Image,
+            Self::Navigation => accesskit::Role::Navigation,
+            Self::Region => accesskit::Role::Region,
+            Self::Generic => accesskit::Role::GenericContainer,
+            Self::List => accesskit::Role::List,
+            Self::ListItem => accesskit::Role::ListItem,
+            Self::CheckBox => accesskit::Role::CheckBox,
+            Self::Radio => accesskit::Role::RadioButton,
+            Self::ComboBox => accesskit::Role::ComboBox,
+            Self::Table => accesskit::Role::Table,
+            Self::Row => accesskit::Role::Row,
+            Self::Cell => accesskit::Role::Cell,
+            Self::Form => accesskit::Role::Form,
+            Self::Main => accesskit::Role::Main,
+            Self::Banner => accesskit::Role::Banner,
+            Self::ContentInfo => accesskit::Role::ContentInfo,
+            Self::Search => accesskit::Role::Search,
+            Self::Article => accesskit::Role::Article,
+            Self::Dialog => accesskit::Role::Dialog,
+            Self::Alert => accesskit::Role::Alert,
+            Self::Status => accesskit::Role::Status,
+            Self::Tab => accesskit::Role::Tab,
+            Self::TabList => accesskit::Role::TabList,
+            Self::TabPanel => accesskit::Role::TabPanel,
+        }
+    }
+}
+
+/// Pure-Rust projected accessibility node representing a single element inside the web viewport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportAccessibilityNode {
+    /// Engine-local stable node identifier (mapped into the disjoint viewport namespace).
+    pub id: u64,
+    /// Semantic role of the viewport element.
+    pub role: ViewportNodeRole,
+    /// Programmatically determinable accessible name / label (WCAG 2.2 SC 4.1.2).
+    pub name: String,
+    /// Optional current control value (e.g., text input value or `aria-valuenow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Ordered child viewport node identifiers.
+    #[serde(default)]
+    pub children: Vec<u64>,
+    /// Viewport-relative logical CSS bounding box before chrome/safe-area translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_bounds: Option<ViewportBounds>,
+    /// Window-coordinate logical bounding box translated via [`ResponsiveLayout`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<ViewportBounds>,
+    /// Whether this node can participate in sequential keyboard focus traversal.
+    #[serde(default)]
+    pub focusable: bool,
+    /// Whether this control is disabled (`aria-disabled` / `disabled`).
+    #[serde(default)]
+    pub disabled: bool,
+    /// Whether this node is hidden from assistive technologies (`aria-hidden` / `hidden`).
+    #[serde(default)]
+    pub hidden: bool,
+    /// Optional checked state for checkboxes, switches, or radio buttons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    /// Optional expanded state for collapsible controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    /// Optional selected state for tabs or options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    /// Optional heading or tree hierarchy level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<usize>,
+    /// Optional live-region politeness for viewport live regions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LivePoliteness>,
+    /// BCP 47 language tag for this node (WCAG 2.2 SC 3.1.1 / 3.1.2).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
+}
+
+impl ViewportAccessibilityNode {
+    /// Creates a new [`ViewportAccessibilityNode`] with default states and UI language.
+    #[must_use]
+    pub fn new(id: u64, role: ViewportNodeRole, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            role,
+            name: name.into(),
+            value: None,
+            children: Vec::new(),
+            viewport_bounds: None,
+            window_bounds: None,
+            focusable: role.is_interactive(),
+            disabled: false,
+            hidden: false,
+            checked: None,
+            expanded: None,
+            selected: None,
+            level: None,
+            live: match role {
+                ViewportNodeRole::Alert => Some(LivePoliteness::Assertive),
+                ViewportNodeRole::Status => Some(LivePoliteness::Polite),
+                _ => None,
+            },
+            lang: default_ui_language(),
+        }
+    }
+
+    /// Returns `true` if this node is eligible to receive keyboard focus.
+    #[must_use]
+    pub const fn can_receive_focus(&self) -> bool {
+        self.focusable && !self.disabled && !self.hidden
+    }
+}
+
+/// Projected web viewport accessibility subtree mounted under the shell's
+/// `WEB_VIEWPORT_NODE_ID` host landmark.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportAccessibilitySubtree {
+    /// Active page URL associated with this viewport subtree.
+    pub url: String,
+    /// Document title exposed as the accessible name of the viewport landmark.
+    pub title: String,
+    /// Top-level viewport node IDs attached directly beneath the viewport host node.
+    pub root_ids: Vec<u64>,
+    /// All projected viewport nodes keyed by engine-local `u64` identifier.
+    pub nodes: BTreeMap<u64, ViewportAccessibilityNode>,
+    /// Deterministic sequential keyboard focus order of focusable, enabled, visible viewport
+    /// node IDs (WCAG 2.2 SC 2.4.3).
+    pub focus_order: Vec<u64>,
+    /// Currently focused viewport node ID, if focus is inside the viewport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_node_id: Option<u64>,
+    /// Window-coordinate content rectangle of the web viewport (`ResponsiveLayout::web_viewport_rect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_rect: Option<Rect>,
+    /// Display scale factor active when [`ViewportAccessibilityNode::window_bounds`] were computed.
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: f32,
+    /// BCP 47 language tag for the viewport subtree.
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
+}
+
+impl Default for ViewportAccessibilitySubtree {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            title: String::new(),
+            root_ids: Vec::new(),
+            nodes: BTreeMap::new(),
+            focus_order: Vec::new(),
+            focused_node_id: None,
+            viewport_rect: None,
+            scale_factor: 1.0,
+            lang: default_ui_language(),
+        }
+    }
+}
+
+impl ViewportAccessibilitySubtree {
+    /// Recomputes window-coordinate bounding boxes for all nodes in this subtree from their
+    /// `viewport_bounds` using `layout.web_viewport_rect` and `layout.scale_metrics.scale_factor`.
+    pub fn translate_bounds(&mut self, layout: &ResponsiveLayout) {
+        self.viewport_rect = Some(layout.web_viewport_rect);
+        self.scale_factor = sanitize_finite(layout.scale_metrics.scale_factor).max(1.0);
+        for node in self.nodes.values_mut() {
+            node.window_bounds = node
+                .viewport_bounds
+                .map(|bounds| bounds.translate_to_window(layout));
+        }
+    }
+
+    /// Updates the BCP 47 `lang` tag on the subtree and all projected viewport nodes.
+    pub fn set_lang(&mut self, lang: impl Into<String>) {
+        let lang = lang.into();
+        for node in self.nodes.values_mut() {
+            node.lang.clone_from(&lang);
+        }
+        self.lang = lang;
+    }
+
+    /// Returns the first focusable viewport node ID in document order, if any.
+    #[must_use]
+    pub fn first_focusable(&self) -> Option<u64> {
+        self.focus_order
+            .iter()
+            .copied()
+            .find(|id| self.is_focusable(*id))
+    }
+
+    /// Returns the last focusable viewport node ID in document order, if any.
+    #[must_use]
+    pub fn last_focusable(&self) -> Option<u64> {
+        self.focus_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.is_focusable(*id))
+    }
+
+    /// Returns the next focusable viewport node ID after `current`, or `None` when `current` is
+    /// at the end of the viewport (signaling a forward boundary exit back to chrome).
+    #[must_use]
+    pub fn next_focusable(&self, current: u64) -> Option<u64> {
+        let pos = self.focus_order.iter().position(|&id| id == current)?;
+        self.focus_order[pos + 1..]
+            .iter()
+            .copied()
+            .find(|id| self.is_focusable(*id))
+    }
+
+    /// Returns the previous focusable viewport node ID before `current`, or `None` when `current`
+    /// is at the start of the viewport (signaling a backward boundary exit back to chrome).
+    #[must_use]
+    pub fn previous_focusable(&self, current: u64) -> Option<u64> {
+        let pos = self.focus_order.iter().position(|&id| id == current)?;
+        self.focus_order[..pos]
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.is_focusable(*id))
+    }
+
+    /// Returns `true` if `node_id` exists in this subtree and can receive keyboard focus.
+    #[must_use]
+    pub fn is_focusable(&self, node_id: u64) -> bool {
+        self.nodes
+            .get(&node_id)
+            .is_some_and(ViewportAccessibilityNode::can_receive_focus)
+    }
+}
+
 /// Complete, toolkit-agnostic accessibility snapshot emitted by [`crate::HeadlessUiShell`]
 /// for OS screen-reader adapters (such as future `AccessKit` bridges) and headless test observers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessibilitySnapshot {
     /// Active BCP 47 UI language tag propagated across browser chrome (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
@@ -547,6 +978,9 @@ pub struct AccessibilitySnapshot {
     pub safety_prompt: Option<SafetyPromptModel>,
     /// Most recent live-region status or alert announcement emitted by the shell.
     pub latest_announcement: StatusAnnouncement,
+    /// Mounted web viewport accessibility subtree with window-translated bounds, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_subtree: Option<ViewportAccessibilitySubtree>,
 }
 
 /// Toolkit-agnostic observer interface receiving [`AccessibilitySnapshot`] updates on every
@@ -673,6 +1107,9 @@ impl AccessKitBridge {
     const SAFETY_PROMPT_ACTION_BASE: u64 = 1_000;
     /// Base offset for per-tab [`accesskit::Role::TreeItem`] node IDs.
     const TAB_NODE_BASE: u64 = 1_000_000;
+    /// Base offset partitioning mounted web viewport nodes into a namespace completely disjoint
+    /// from chrome landmarks, modal actions, and tree-tab nodes.
+    pub const VIEWPORT_NODE_ID_BASE: u64 = VIEWPORT_NODE_ID_BASE;
 
     /// Creates an empty [`AccessKitBridge`].
     #[must_use]
@@ -691,6 +1128,30 @@ impl AccessKitBridge {
     #[must_use]
     pub const fn safety_prompt_action_node_id(index: usize) -> accesskit::NodeId {
         accesskit::NodeId(Self::SAFETY_PROMPT_ACTION_BASE.saturating_add(index as u64))
+    }
+
+    /// Maps an engine-local viewport node identifier into the disjoint viewport [`accesskit::NodeId`]
+    /// namespace so viewport nodes can never collide with chrome or tab node IDs.
+    #[must_use]
+    pub const fn viewport_node_id(node_id: u64) -> accesskit::NodeId {
+        accesskit::NodeId(Self::VIEWPORT_NODE_ID_BASE.saturating_add(node_id))
+    }
+
+    /// Returns `true` if `id` belongs to the disjoint viewport [`accesskit::NodeId`] namespace.
+    #[must_use]
+    pub const fn is_viewport_node_id(id: accesskit::NodeId) -> bool {
+        id.0 >= Self::VIEWPORT_NODE_ID_BASE
+    }
+
+    /// Extracts the engine-local viewport `u64` identifier from a namespaced [`accesskit::NodeId`],
+    /// returning `None` for chrome, safety-prompt, and tab node IDs.
+    #[must_use]
+    pub const fn extract_viewport_node_id(id: accesskit::NodeId) -> Option<u64> {
+        if id.0 >= Self::VIEWPORT_NODE_ID_BASE {
+            Some(id.0 - Self::VIEWPORT_NODE_ID_BASE)
+        } else {
+            None
+        }
     }
 
     /// Maps a toolkit-agnostic [`AccessibleRole`] to its corresponding [`accesskit::Role`].
@@ -846,11 +1307,98 @@ impl AccessKitBridge {
         });
         nodes.push((Self::SETTINGS_PANEL_NODE_ID, settings_node));
 
-        // 7. Primary web content viewport landmark.
+        // 7. Primary web content viewport landmark and mounted viewport accessibility subtree.
         let mut viewport_node = accesskit::Node::new(accesskit::Role::Document);
-        viewport_node.set_label("Web content");
-        viewport_node.set_language(snapshot.lang.clone());
-        nodes.push((Self::WEB_VIEWPORT_NODE_ID, viewport_node));
+        if let Some(subtree) = &snapshot.viewport_subtree {
+            if subtree.title.trim().is_empty() {
+                viewport_node.set_label("Web content");
+            } else {
+                viewport_node.set_label(subtree.title.clone());
+            }
+            viewport_node.set_language(subtree.lang.clone());
+            if let Some(rect) = subtree.viewport_rect {
+                viewport_node.set_bounds(ViewportBounds::from_layout_rect(rect).to_accesskit_rect());
+            }
+
+            let mut attached_roots = Vec::new();
+            let mut seen_roots = HashSet::new();
+            for &root_id in &subtree.root_ids {
+                if subtree.nodes.contains_key(&root_id) && seen_roots.insert(root_id) {
+                    attached_roots.push(Self::viewport_node_id(root_id));
+                }
+            }
+            if !attached_roots.is_empty() {
+                viewport_node.set_children(attached_roots);
+            }
+            nodes.push((Self::WEB_VIEWPORT_NODE_ID, viewport_node));
+
+            for (&node_id, vp_node) in &subtree.nodes {
+                let mut ak_node = accesskit::Node::new(vp_node.role.to_accesskit_role());
+                if !vp_node.name.is_empty() {
+                    ak_node.set_label(vp_node.name.clone());
+                }
+                if let Some(value) = &vp_node.value {
+                    ak_node.set_value(value.clone());
+                }
+                ak_node.set_language(vp_node.lang.clone());
+                if let Some(bounds) = vp_node.window_bounds.or(vp_node.viewport_bounds) {
+                    ak_node.set_bounds(bounds.to_accesskit_rect());
+                }
+                if vp_node.disabled {
+                    ak_node.set_disabled();
+                }
+                if vp_node.hidden {
+                    ak_node.set_hidden();
+                }
+                if vp_node.can_receive_focus() {
+                    ak_node.add_action(accesskit::Action::Focus);
+                }
+                if vp_node.role.is_interactive() && !vp_node.disabled && !vp_node.hidden {
+                    ak_node.add_action(accesskit::Action::Click);
+                }
+                if let Some(checked) = vp_node.checked {
+                    ak_node.set_toggled(if checked {
+                        accesskit::Toggled::True
+                    } else {
+                        accesskit::Toggled::False
+                    });
+                }
+                if let Some(expanded) = vp_node.expanded {
+                    ak_node.set_expanded(expanded);
+                }
+                if let Some(selected) = vp_node.selected {
+                    ak_node.set_selected(selected);
+                }
+                if let Some(level) = vp_node.level {
+                    ak_node.set_level(level);
+                }
+                if let Some(live) = vp_node.live {
+                    ak_node.set_live(Self::map_live(live));
+                }
+
+                let mut seen_children = HashSet::new();
+                let child_ids: Vec<accesskit::NodeId> = vp_node
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&cid| {
+                        cid != node_id
+                            && subtree.nodes.contains_key(&cid)
+                            && seen_children.insert(cid)
+                    })
+                    .map(Self::viewport_node_id)
+                    .collect();
+                if !child_ids.is_empty() {
+                    ak_node.set_children(child_ids);
+                }
+
+                nodes.push((Self::viewport_node_id(node_id), ak_node));
+            }
+        } else {
+            viewport_node.set_label("Web content");
+            viewport_node.set_language(snapshot.lang.clone());
+            nodes.push((Self::WEB_VIEWPORT_NODE_ID, viewport_node));
+        }
 
         // 8. Live-region status/alert announcement node.
         let mut live_node = accesskit::Node::new(Self::map_role(snapshot.latest_announcement.role));
@@ -920,6 +1468,17 @@ impl AccessKitBridge {
             ChromeFocusTarget::EmergencyStopButton => Self::EMERGENCY_STOP_NODE_ID,
             ChromeFocusTarget::SettingsPanel => Self::SETTINGS_PANEL_NODE_ID,
             ChromeFocusTarget::WebViewport => Self::WEB_VIEWPORT_NODE_ID,
+            ChromeFocusTarget::ViewportNode(node_id) => {
+                if snapshot
+                    .viewport_subtree
+                    .as_ref()
+                    .is_some_and(|subtree| subtree.nodes.contains_key(&node_id))
+                {
+                    Self::viewport_node_id(node_id)
+                } else {
+                    Self::WEB_VIEWPORT_NODE_ID
+                }
+            }
             ChromeFocusTarget::SafetyPromptAction(index) => {
                 if let Some(prompt) = &snapshot.safety_prompt {
                     if index < prompt.actions.len() {
@@ -1033,6 +1592,7 @@ mod tests {
             }),
             safety_prompt: None,
             latest_announcement: StatusAnnouncement::default(),
+            viewport_subtree: None,
         };
 
         let mut noop = NoopAccessibilityBridge;
@@ -1095,6 +1655,7 @@ mod tests {
             handoff_switch: handoff_switch.clone(),
             safety_prompt: Some(prompt),
             latest_announcement: handoff_switch.announcement.clone(),
+            viewport_subtree: None,
         };
 
         let update_a = AccessKitBridge::build_tree_update(&snapshot);
@@ -1190,6 +1751,7 @@ mod tests {
             ),
             safety_prompt: None,
             latest_announcement: StatusAnnouncement::polite("Bereit", 1).with_lang("de-DE"),
+            viewport_subtree: None,
         };
 
         bridge.publish(snapshot);
@@ -1212,5 +1774,180 @@ mod tests {
 
         observer.clear();
         assert!(observer.is_empty());
+    }
+
+    #[test]
+    fn viewport_bounds_translate_accurately_across_desktop_tablet_phone_and_hidpi() {
+        use crate::layout::SafeAreaInsets;
+        use browser_core::ViewportSize;
+
+        let local = ViewportBounds::new(16.0, 24.0, 120.0, 44.0);
+
+        let desktop = ResponsiveLayout::from_viewport(
+            ViewportSize::new(1440, 900, 1.0),
+            SafeAreaInsets::default(),
+        );
+        let desktop_win = local.translate_to_window(&desktop);
+        assert_eq!(
+            desktop_win.x,
+            desktop.web_viewport_rect.x as f32 + 16.0
+        );
+        assert_eq!(
+            desktop_win.y,
+            desktop.web_viewport_rect.y as f32 + 24.0
+        );
+        assert_eq!(desktop_win.width, 120.0);
+        assert_eq!(desktop_win.height, 44.0);
+
+        let tablet = ResponsiveLayout::from_viewport(
+            ViewportSize::new(820, 1180, 2.0),
+            SafeAreaInsets {
+                top: 24,
+                bottom: 20,
+                left: 8,
+                right: 8,
+            },
+        );
+        let tablet_phys = local.to_physical_window_bounds(&tablet);
+        assert_eq!(
+            tablet_phys.x,
+            (tablet.web_viewport_rect.x as f32 + 16.0) * 2.0
+        );
+        assert_eq!(
+            tablet_phys.y,
+            (tablet.web_viewport_rect.y as f32 + 24.0) * 2.0
+        );
+        assert_eq!(tablet_phys.width, 240.0);
+        assert_eq!(tablet_phys.height, 88.0);
+
+        let phone = ResponsiveLayout::from_viewport(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        let phone_win = local.translate_to_window(&phone);
+        assert_eq!(phone_win.x, 16.0);
+        assert_eq!(phone_win.y, 47.0 + 24.0);
+        let phone_phys = local.to_physical_window_bounds(&phone);
+        assert_eq!(phone_phys.x, 16.0 * 3.0);
+        assert_eq!(phone_phys.y, (47.0 + 24.0) * 3.0);
+
+        // Non-finite inputs sanitize safely without NaN/Inf propagation.
+        let sanitized = ViewportBounds::new(f32::NAN, f32::INFINITY, -10.0, f32::NEG_INFINITY);
+        assert_eq!(sanitized, ViewportBounds::new(0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[cfg(feature = "accesskit")]
+    #[test]
+    fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
+        use crate::layout::SafeAreaInsets;
+        use browser_core::ViewportSize;
+
+        let layout = ResponsiveLayout::from_viewport(
+            ViewportSize::new(1440, 900, 2.0),
+            SafeAreaInsets::default(),
+        );
+
+        let mut doc = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Login Page");
+        doc.children = vec![2, 3];
+        doc.lang = "en-US".to_owned();
+
+        let mut btn = ViewportAccessibilityNode::new(2, ViewportNodeRole::Button, "Sign In");
+        btn.viewport_bounds = Some(ViewportBounds::new(20.0, 40.0, 100.0, 36.0));
+        btn.lang = "en-US".to_owned();
+
+        let mut disabled_input =
+            ViewportAccessibilityNode::new(3, ViewportNodeRole::TextBox, "Locked Token");
+        disabled_input.disabled = true;
+        disabled_input.value = Some("read-only".to_owned());
+        disabled_input.viewport_bounds = Some(ViewportBounds::new(20.0, 90.0, 200.0, 32.0));
+        disabled_input.lang = "en-US".to_owned();
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(1, doc);
+        nodes.insert(2, btn);
+        nodes.insert(3, disabled_input);
+
+        let mut subtree = ViewportAccessibilitySubtree {
+            url: "https://auth.example".to_owned(),
+            title: "Login Page".to_owned(),
+            root_ids: vec![1],
+            nodes,
+            focus_order: vec![2],
+            focused_node_id: Some(2),
+            viewport_rect: None,
+            scale_factor: 1.0,
+            lang: "en-US".to_owned(),
+        };
+        subtree.translate_bounds(&layout);
+
+        // Disjoint NodeId namespace partitioning: engine NodeId(1..3) never collides with chrome (1..9) or tabs.
+        for local_id in [0_u64, 1, 2, 3, 1_000, 1_000_000] {
+            let ak_id = AccessKitBridge::viewport_node_id(local_id);
+            assert!(AccessKitBridge::is_viewport_node_id(ak_id));
+            assert_eq!(AccessKitBridge::extract_viewport_node_id(ak_id), Some(local_id));
+            assert_ne!(ak_id, AccessKitBridge::ROOT_NODE_ID);
+            assert_ne!(ak_id, AccessKitBridge::WEB_VIEWPORT_NODE_ID);
+            assert_ne!(ak_id, AccessKitBridge::tab_node_id(TabId(local_id)));
+        }
+        assert!(!AccessKitBridge::is_viewport_node_id(AccessKitBridge::ROOT_NODE_ID));
+        assert_eq!(
+            AccessKitBridge::extract_viewport_node_id(AccessKitBridge::URL_BAR_NODE_ID),
+            None
+        );
+
+        let snapshot = AccessibilitySnapshot {
+            lang: "en-US".to_owned(),
+            prefers_reduced_motion: false,
+            focus: FocusState::new(ChromeFocusTarget::ViewportNode(2)),
+            tab_tree: TabTreeModel::default(),
+            url_bar: UrlBarModel::default(),
+            handoff_switch: HandoffSwitchState::from_handoff_state(HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            }),
+            safety_prompt: None,
+            latest_announcement: StatusAnnouncement::default(),
+            viewport_subtree: Some(subtree),
+        };
+
+        let update = AccessKitBridge::build_tree_update(&snapshot);
+        assert_eq!(update.focus, AccessKitBridge::viewport_node_id(2));
+
+        let by_id: BTreeMap<accesskit::NodeId, &accesskit::Node> =
+            update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let viewport_host = by_id[&AccessKitBridge::WEB_VIEWPORT_NODE_ID];
+        assert_eq!(viewport_host.label(), Some("Login Page"));
+        assert_eq!(
+            viewport_host.children(),
+            &[AccessKitBridge::viewport_node_id(1)]
+        );
+
+        let btn_node = by_id[&AccessKitBridge::viewport_node_id(2)];
+        assert_eq!(btn_node.role(), accesskit::Role::Button);
+        assert_eq!(btn_node.label(), Some("Sign In"));
+        assert_eq!(btn_node.language(), Some("en-US"));
+        assert!(btn_node.supports_action(accesskit::Action::Focus));
+        assert!(btn_node.supports_action(accesskit::Action::Click));
+        let expected_x0 = f64::from(layout.web_viewport_rect.x) + 20.0;
+        let expected_y0 = f64::from(layout.web_viewport_rect.y) + 40.0;
+        assert_eq!(
+            btn_node.bounds(),
+            Some(accesskit::Rect {
+                x0: expected_x0,
+                y0: expected_y0,
+                x1: expected_x0 + 100.0,
+                y1: expected_y0 + 36.0,
+            })
+        );
+
+        let disabled_node = by_id[&AccessKitBridge::viewport_node_id(3)];
+        assert_eq!(disabled_node.role(), accesskit::Role::TextInput);
+        assert!(disabled_node.is_disabled());
+        assert_eq!(disabled_node.value(), Some("read-only"));
+        assert!(!disabled_node.supports_action(accesskit::Action::Focus));
     }
 }

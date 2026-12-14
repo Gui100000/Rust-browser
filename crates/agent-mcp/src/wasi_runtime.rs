@@ -151,6 +151,46 @@ const fn decode_base64_sextet(byte: u8) -> Option<u8> {
     }
 }
 
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes raw bytes into standard RFC 4648 base64 with `=` padding using zero external
+/// dependencies.
+#[must_use]
+pub fn encode_base64(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let out_len = input.len().div_ceil(3).saturating_mul(4);
+    let mut out = String::with_capacity(out_len);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(char::from(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize]));
+        out.push(char::from(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize]));
+        out.push(char::from(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize]));
+        out.push(char::from(BASE64_ALPHABET[(n & 0x3f) as usize]));
+    }
+    match remainder {
+        [b0] => {
+            let n = u32::from(*b0) << 16;
+            out.push(char::from(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize]));
+            out.push(char::from(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize]));
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            let n = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
+            out.push(char::from(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize]));
+            out.push(char::from(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize]));
+            out.push(char::from(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize]));
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Fail-closed [`WasiSandbox`] implementation used when the `wasmi` feature is disabled.
 ///
 /// Validates both [`WasiResourceLimits`] and [`WasiExecutionRequest`], then returns an

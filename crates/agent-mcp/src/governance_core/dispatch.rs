@@ -12,8 +12,9 @@ use crate::protocol::{AgentError, McpToolCall, McpToolResponse};
 use super::{
     GateOutcome, GovernanceCore, GovernanceServices, HandoffTriggerRequest, SansIoToolOutcome,
     audit_outcome_for_error, execute_action_log_analyze, execute_action_log_export,
-    execute_action_log_query, execute_exact_copy_text, execute_get_agent_translation_override,
-    execute_handoff_delete, execute_handoff_list, execute_handoff_load, execute_handoff_save,
+    execute_action_log_query, execute_edit_captured_media, execute_exact_copy_text,
+    execute_get_agent_translation_override, execute_handoff_delete, execute_handoff_list,
+    execute_handoff_load, execute_handoff_save, execute_inspect_file_metadata,
     execute_pre_auth_check, execute_tab_context_inspect, parse_bridge_inspect_arguments,
     parse_bridge_register_arguments, parse_bridge_send_arguments, parse_optional_auth_message_arg,
     parse_terminal_command_arguments, parse_wasi_tool_arguments, redacted_terminal_command_summary,
@@ -679,75 +680,37 @@ impl GovernanceCore {
                     trigger_handoff: None,
                 },
             },
-            "handoff_workspace_save" => match execute_handoff_save(
+            "handoff_workspace_save" => result_to_sans_io(execute_handoff_save(
                 &services.session_handoff_workspace,
                 &call.arguments,
                 call.trust,
-            ) {
-                Ok(resp) => SansIoToolOutcome::Response(resp),
-                Err(error) => SansIoToolOutcome::Reject {
-                    error,
-                    trigger_handoff: None,
-                },
-            },
-            "handoff_workspace_load" => match execute_handoff_load(
+            )),
+            "handoff_workspace_load" => result_to_sans_io(execute_handoff_load(
                 &services.session_handoff_workspace,
                 &call.arguments,
                 call.trust,
-            ) {
-                Ok(resp) => SansIoToolOutcome::Response(resp),
-                Err(error) => SansIoToolOutcome::Reject {
-                    error,
-                    trigger_handoff: None,
-                },
-            },
-            "handoff_workspace_list" => {
-                match execute_handoff_list(&services.session_handoff_workspace, &call.arguments) {
-                    Ok(resp) => SansIoToolOutcome::Response(resp),
-                    Err(error) => SansIoToolOutcome::Reject {
-                        error,
-                        trigger_handoff: None,
-                    },
-                }
-            }
-            "handoff_workspace_delete" => match execute_handoff_delete(
+            )),
+            "handoff_workspace_list" => result_to_sans_io(execute_handoff_list(
+                &services.session_handoff_workspace,
+                &call.arguments,
+            )),
+            "handoff_workspace_delete" => result_to_sans_io(execute_handoff_delete(
                 &services.session_handoff_workspace,
                 &call.arguments,
                 call.trust,
-            ) {
-                Ok(resp) => SansIoToolOutcome::Response(resp),
-                Err(error) => SansIoToolOutcome::Reject {
-                    error,
-                    trigger_handoff: None,
-                },
-            },
-            "action_log_query" => {
-                match execute_action_log_query(&services.action_log, &call.arguments) {
-                    Ok(resp) => SansIoToolOutcome::Response(resp),
-                    Err(error) => SansIoToolOutcome::Reject {
-                        error,
-                        trigger_handoff: None,
-                    },
-                }
-            }
-            "action_log_analyze" => {
-                match execute_action_log_analyze(&services.action_log, &call.arguments) {
-                    Ok(resp) => SansIoToolOutcome::Response(resp),
-                    Err(error) => SansIoToolOutcome::Reject {
-                        error,
-                        trigger_handoff: None,
-                    },
-                }
-            }
-            "action_log_export" => {
-                match execute_action_log_export(&services.action_log, &call.arguments) {
-                    Ok(resp) => SansIoToolOutcome::Response(resp),
-                    Err(error) => SansIoToolOutcome::Reject {
-                        error,
-                        trigger_handoff: None,
-                    },
-                }
-            }
+            )),
+            "action_log_query" => result_to_sans_io(execute_action_log_query(
+                &services.action_log,
+                &call.arguments,
+            )),
+            "action_log_analyze" => result_to_sans_io(execute_action_log_analyze(
+                &services.action_log,
+                &call.arguments,
+            )),
+            "action_log_export" => result_to_sans_io(execute_action_log_export(
+                &services.action_log,
+                &call.arguments,
+            )),
             "pre_auth_check" => {
                 match execute_pre_auth_check(&services.pre_auth_store, &call.arguments, call.trust)
                 {
@@ -779,30 +742,40 @@ impl GovernanceCore {
                     },
                 }
             }
-            "tab_context_inspect" => match execute_tab_context_inspect(services, tab_id) {
-                Ok(resp) => SansIoToolOutcome::Response(resp),
-                Err(error) => SansIoToolOutcome::Reject {
-                    error,
-                    trigger_handoff: None,
-                },
-            },
+            "tab_context_inspect" => {
+                result_to_sans_io(execute_tab_context_inspect(services, tab_id))
+            }
             "get_agent_translation_override" => SansIoToolOutcome::Response(
                 execute_get_agent_translation_override(services, tab_id),
             ),
-            "exact_copy_text" => match execute_exact_copy_text(
+            "exact_copy_text" => result_to_sans_io(execute_exact_copy_text(
                 services,
                 tab_id,
                 &call.arguments,
                 actor,
                 call.trust,
                 correlation_id,
-            ) {
-                Ok(resp) => SansIoToolOutcome::Response(resp),
-                Err(error) => SansIoToolOutcome::Reject {
-                    error,
-                    trigger_handoff: None,
-                },
-            },
+            )),
+            "edit_captured_media" | "export_captured_media" => {
+                result_to_sans_io(execute_edit_captured_media(
+                    services,
+                    self.device_form_factor,
+                    tab_id,
+                    call.tool_name.as_str(),
+                    &call.arguments,
+                    actor,
+                    call.trust,
+                    correlation_id,
+                ))
+            }
+            "inspect_file_metadata" => result_to_sans_io(execute_inspect_file_metadata(
+                services,
+                tab_id,
+                &call.arguments,
+                actor,
+                call.trust,
+                correlation_id,
+            )),
             other => SansIoToolOutcome::Reject {
                 error: AgentError::Protocol(format!("unknown MCP tool: {other}")),
                 trigger_handoff: None,
@@ -971,5 +944,15 @@ impl GovernanceCore {
                 }
             }
         }
+    }
+}
+
+fn result_to_sans_io(result: Result<McpToolResponse, AgentError>) -> SansIoToolOutcome {
+    match result {
+        Ok(resp) => SansIoToolOutcome::Response(resp),
+        Err(error) => SansIoToolOutcome::Reject {
+            error,
+            trigger_handoff: None,
+        },
     }
 }

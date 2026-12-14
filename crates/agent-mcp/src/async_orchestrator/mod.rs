@@ -20,6 +20,7 @@
 //! and is never acquired while holding `core`, `registry`, or `session.state`.
 
 mod handoff;
+mod media_and_metadata;
 mod subsystems;
 mod tab_context;
 #[cfg(test)]

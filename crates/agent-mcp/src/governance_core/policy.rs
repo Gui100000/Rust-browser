@@ -163,6 +163,9 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "tab_context_inspect"
         | "get_agent_translation_override"
         | "exact_copy_text"
+        | "edit_captured_media"
+        | "export_captured_media"
+        | "inspect_file_metadata"
         | "handoff_status"
         | "resume_handoff" => ActionSensitivity::ReadOnly,
         "navigate" | "go_back" | "go_forward" | "reload" | "download" => {

@@ -120,5 +120,5 @@ pub use stdio_transport::{
 pub use wasi_runtime::WasmiWasiSandbox;
 pub use wasi_runtime::{
     DEFAULT_MAX_WASI_OUTPUT_BYTES, DEFAULT_MAX_WASM_MODULE_BYTES, UnavailableWasiSandbox,
-    decode_base64_bounded, default_wasi_sandbox,
+    decode_base64_bounded, default_wasi_sandbox, encode_base64,
 };

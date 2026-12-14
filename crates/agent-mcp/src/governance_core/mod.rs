@@ -11,6 +11,7 @@ mod audit;
 mod core;
 mod dispatch;
 mod handlers;
+mod media_and_metadata;
 mod parsing;
 mod pipeline;
 mod policy;
@@ -25,6 +26,10 @@ pub(crate) use handlers::{
     execute_action_log_analyze, execute_action_log_export, execute_action_log_query,
     execute_handoff_delete, execute_handoff_list, execute_handoff_load, execute_handoff_save,
     execute_pre_auth_check, try_execute_privileged_mcp_tool,
+};
+pub(crate) use media_and_metadata::{
+    edit_captured_media_inner, execute_edit_captured_media, execute_inspect_file_metadata,
+    inspect_file_metadata_inner,
 };
 pub(crate) use parsing::{
     ActionLogDeleteTarget, PreAuthRevokeTarget, RollbackTarget, parse_action_log_analyze_arguments,

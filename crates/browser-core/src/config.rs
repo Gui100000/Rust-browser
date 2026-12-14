@@ -57,6 +57,51 @@ const fn default_true() -> bool {
     true
 }
 
+/// Granular AI agent autonomy tier configurable in settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAutonomyLevel {
+    /// Agent may only read and summarize pages.
+    ReadOnly,
+    /// Agent may navigate and click, pausing on form submissions and payments.
+    #[default]
+    Supervised,
+    /// Full autonomous mode within taint firewall and circuit breaker limits.
+    Autonomous,
+}
+
+/// Accessibility preferences persisted in [`BrowserConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessibilityConfig {
+    /// Enables high-contrast mode (WCAG 2.2 SC 1.4.3 / Technique G174).
+    pub high_contrast_mode: bool,
+    /// Text scaling factor supporting at least 200% resize (WCAG 2.2 SC 1.4.4 / Technique G178).
+    pub font_scale: f32,
+}
+
+impl Default for AccessibilityConfig {
+    fn default() -> Self {
+        Self {
+            high_contrast_mode: false,
+            font_scale: 1.0,
+        }
+    }
+}
+
+impl AccessibilityConfig {
+    /// Returns `font_scale` clamped to `0.5..=3.0` (WCAG 2.2 SC 1.4.4),
+    /// replacing non-finite values (`NaN`, `±inf`) with `1.0`.
+    #[must_use]
+    pub fn clamped_font_scale(&self) -> f32 {
+        if self.font_scale.is_finite() {
+            self.font_scale.clamp(0.5, 3.0)
+        } else {
+            1.0
+        }
+    }
+}
+
 /// AI agent orchestration and safety limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
@@ -66,6 +111,9 @@ pub struct AgentConfig {
     pub zero_token_sleep_enabled: bool,
     /// Enables incremental Merkle semantic diffing for token efficiency.
     pub incremental_semantic_diff: bool,
+    /// Granular AI agent autonomy tier (`read_only`, `supervised`, or `autonomous`).
+    #[serde(default)]
+    pub autonomy_level: AgentAutonomyLevel,
     /// Enables native `SKILL.md` workflow discovery and invocation.
     #[serde(default = "default_true")]
     pub skills_enabled: bool,
@@ -83,6 +131,7 @@ impl Default for AgentConfig {
             circuit_breaker_max_repeats: 3,
             zero_token_sleep_enabled: true,
             incremental_semantic_diff: true,
+            autonomy_level: AgentAutonomyLevel::default(),
             skills_enabled: true,
             hooks_enabled: true,
             skill_directories: Vec::new(),
@@ -91,13 +140,15 @@ impl Default for AgentConfig {
 }
 
 /// Root TOML-serializable browser configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserConfig {
     pub execution_mode: ExecutionMode,
     pub default_homepage: String,
     pub form_factor_override: Option<DeviceFormFactor>,
     pub privacy: PrivacyConfig,
     pub agent: AgentConfig,
+    #[serde(default)]
+    pub accessibility: AccessibilityConfig,
     #[serde(default)]
     pub navigation: NavigationPolicy,
 }
@@ -110,6 +161,7 @@ impl Default for BrowserConfig {
             form_factor_override: None,
             privacy: PrivacyConfig::default(),
             agent: AgentConfig::default(),
+            accessibility: AccessibilityConfig::default(),
             navigation: NavigationPolicy::default(),
         }
     }
@@ -337,6 +389,127 @@ mod tests {
         assert!(parsed.agent.skills_enabled);
         assert!(parsed.agent.hooks_enabled);
         assert!(parsed.agent.skill_directories.is_empty());
+        assert_eq!(parsed.agent.autonomy_level, AgentAutonomyLevel::Supervised);
+        assert!(!parsed.accessibility.high_contrast_mode);
+        assert!((parsed.accessibility.font_scale - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_accessibility_and_autonomy_level() {
+        for autonomy in [
+            AgentAutonomyLevel::ReadOnly,
+            AgentAutonomyLevel::Supervised,
+            AgentAutonomyLevel::Autonomous,
+        ] {
+            let mut cfg = BrowserConfig::default();
+            cfg.agent.autonomy_level = autonomy;
+            cfg.accessibility.high_contrast_mode = true;
+            cfg.accessibility.font_scale = 2.0;
+
+            let serialized = cfg.to_toml().expect("config should serialize");
+            let parsed = BrowserConfig::from_toml(&serialized).expect("config should parse");
+            assert_eq!(parsed, cfg);
+            assert_eq!(parsed.agent.autonomy_level, autonomy);
+            assert!(parsed.accessibility.high_contrast_mode);
+            assert!((parsed.accessibility.clamped_font_scale() - 2.0).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn partial_accessibility_table_fills_missing_fields_from_default() {
+        let only_contrast = r#"
+            execution_mode = "gui"
+            default_homepage = "about:blank"
+
+            [privacy]
+            adblock_enabled = true
+            strict_taint_firewall = true
+            send_do_not_track = true
+
+            [agent]
+            circuit_breaker_max_repeats = 3
+            zero_token_sleep_enabled = true
+            incremental_semantic_diff = true
+
+            [accessibility]
+            high_contrast_mode = true
+        "#;
+        let parsed = BrowserConfig::from_toml(only_contrast)
+            .expect("partial [accessibility] with only high_contrast_mode should parse");
+        assert!(parsed.accessibility.high_contrast_mode);
+        assert!((parsed.accessibility.font_scale - 1.0).abs() < f32::EPSILON);
+
+        let only_scale = r#"
+            execution_mode = "gui"
+            default_homepage = "about:blank"
+
+            [privacy]
+            adblock_enabled = true
+            strict_taint_firewall = true
+            send_do_not_track = true
+
+            [agent]
+            circuit_breaker_max_repeats = 3
+            zero_token_sleep_enabled = true
+            incremental_semantic_diff = true
+
+            [accessibility]
+            font_scale = 2.25
+        "#;
+        let parsed = BrowserConfig::from_toml(only_scale)
+            .expect("partial [accessibility] with only font_scale should parse");
+        assert!(!parsed.accessibility.high_contrast_mode);
+        assert!((parsed.accessibility.clamped_font_scale() - 2.25).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn clamped_font_scale_handles_non_finite_and_out_of_range_values() {
+        for (raw, expected) in [
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+            (-2.0, 0.5),
+            (0.0, 0.5),
+            (0.49, 0.5),
+            (0.5, 0.5),
+            (2.0, 2.0),
+            (3.0, 3.0),
+            (10.0, 3.0),
+        ] {
+            let a11y = AccessibilityConfig {
+                high_contrast_mode: false,
+                font_scale: raw,
+            };
+            let clamped = a11y.clamped_font_scale();
+            assert!(clamped.is_finite(), "clamped_font_scale must be finite for {raw}");
+            assert!(
+                (clamped - expected).abs() < f32::EPSILON,
+                "expected {expected} for font_scale={raw}, got {clamped}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_toml_rejects_unknown_autonomy_level_variant() {
+        let invalid_toml = r#"
+            execution_mode = "gui"
+            default_homepage = "about:blank"
+
+            [privacy]
+            adblock_enabled = true
+            strict_taint_firewall = true
+            send_do_not_track = true
+
+            [agent]
+            circuit_breaker_max_repeats = 3
+            zero_token_sleep_enabled = true
+            incremental_semantic_diff = true
+            autonomy_level = "unrestricted_god_mode"
+        "#;
+        assert!(matches!(
+            BrowserConfig::from_toml(invalid_toml),
+            Err(CoreError::ConfigError(_))
+        ));
     }
 
     #[test]

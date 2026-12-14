@@ -1,20 +1,8 @@
+pub use browser_core::AgentAutonomyLevel;
 use browser_core::BrowserConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::input::{ShortcutAction, ShortcutBinding, ShortcutMap};
-
-/// Granular AI agent autonomy tier configurable in settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentAutonomyLevel {
-    /// Agent may only read and summarize pages.
-    ReadOnly,
-    /// Agent may navigate and click, pausing on form submissions and payments.
-    #[default]
-    Supervised,
-    /// Full autonomous mode within taint firewall and circuit breaker limits.
-    Autonomous,
-}
 
 /// Granular user-facing settings model bridging `browser-ui` and `browser-core`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,9 +31,9 @@ impl GranularSettingsModel {
             adblock_enabled: config.privacy.adblock_enabled,
             strict_taint_firewall: config.privacy.strict_taint_firewall,
             zero_token_sleep_enabled: config.agent.zero_token_sleep_enabled,
-            autonomy_level: AgentAutonomyLevel::Supervised,
-            high_contrast_mode: false,
-            font_scale: 1.0,
+            autonomy_level: config.agent.autonomy_level,
+            high_contrast_mode: config.accessibility.high_contrast_mode,
+            font_scale: config.accessibility.clamped_font_scale(),
             shortcuts: ShortcutMap::default(),
         }
     }
@@ -55,6 +43,9 @@ impl GranularSettingsModel {
         config.privacy.adblock_enabled = self.adblock_enabled;
         config.privacy.strict_taint_firewall = self.strict_taint_firewall;
         config.agent.zero_token_sleep_enabled = self.zero_token_sleep_enabled;
+        config.agent.autonomy_level = self.autonomy_level;
+        config.accessibility.high_contrast_mode = self.high_contrast_mode;
+        config.accessibility.font_scale = self.sanitized_font_scale();
     }
 
     /// Remaps a keyboard shortcut binding (WCAG 2.2 SC 2.1.4).
@@ -107,5 +98,51 @@ mod tests {
                 "expected {expected} for font_scale={raw}, got {sanitized}"
             );
         }
+    }
+
+    #[test]
+    fn settings_round_trip_persists_accessibility_and_autonomy_through_toml() {
+        for autonomy in [
+            AgentAutonomyLevel::ReadOnly,
+            AgentAutonomyLevel::Supervised,
+            AgentAutonomyLevel::Autonomous,
+        ] {
+            let mut cfg = BrowserConfig::default();
+            let mut ui = GranularSettingsModel::from_config(&cfg);
+            ui.autonomy_level = autonomy;
+            ui.high_contrast_mode = true;
+            ui.font_scale = 2.0;
+            ui.apply_to_config(&mut cfg);
+
+            let toml = cfg.to_toml().expect("config should serialize to TOML");
+            let cfg_roundtrip =
+                BrowserConfig::from_toml(&toml).expect("config should deserialize from TOML");
+            let reloaded = GranularSettingsModel::from_config(&cfg_roundtrip);
+
+            assert_eq!(reloaded.autonomy_level, autonomy);
+            assert!(reloaded.high_contrast_mode);
+            assert!((reloaded.font_scale - 2.0).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn from_config_and_apply_to_config_clamp_invalid_font_scales() {
+        let mut cfg = BrowserConfig::default();
+        cfg.accessibility.font_scale = f32::NAN;
+        let ui = GranularSettingsModel::from_config(&cfg);
+        assert!((ui.font_scale - 1.0).abs() < f32::EPSILON);
+
+        let mut out_of_range = GranularSettingsModel {
+            font_scale: 9.5,
+            high_contrast_mode: true,
+            ..GranularSettingsModel::default()
+        };
+        out_of_range.apply_to_config(&mut cfg);
+        assert!(cfg.accessibility.high_contrast_mode);
+        assert!((cfg.accessibility.font_scale - 3.0).abs() < f32::EPSILON);
+
+        out_of_range.font_scale = 0.1;
+        out_of_range.apply_to_config(&mut cfg);
+        assert!((cfg.accessibility.font_scale - 0.5).abs() < f32::EPSILON);
     }
 }

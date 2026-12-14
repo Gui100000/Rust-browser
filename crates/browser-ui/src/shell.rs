@@ -1,4 +1,4 @@
-use browser_core::{HandoffState, TabSummary, ViewportSize};
+use browser_core::{BrowserConfig, HandoffState, TabSummary, ViewportSize};
 
 use crate::accessibility::{
     ChromeFocusTarget, FocusState, FocusVisibleMode, TabTreeModel, UrlBarModel,
@@ -17,6 +17,7 @@ pub trait UiShell: Send + Sync {
     fn handoff_switch(&self) -> &HandoffSwitchState;
     fn handle_input(&mut self, event: InputEvent) -> bool;
     fn settings(&self) -> &GranularSettingsModel;
+    fn update_settings(&mut self, settings: GranularSettingsModel);
 
     /// Synchronizes open tab metadata into the shell's accessible tree-tab and URL-bar models.
     fn sync_tabs(&mut self, _tabs: &[TabSummary]) {}
@@ -43,9 +44,20 @@ pub struct HeadlessUiShell {
 }
 
 impl HeadlessUiShell {
-    /// Creates a new [`HeadlessUiShell`] for the given viewport and initial handoff state.
+    /// Creates a new [`HeadlessUiShell`] for the given viewport and initial handoff state
+    /// using default [`BrowserConfig`] settings.
     #[must_use]
     pub fn new(viewport: ViewportSize, initial_handoff: HandoffState) -> Self {
+        Self::from_config(viewport, initial_handoff, &BrowserConfig::default())
+    }
+
+    /// Creates a new [`HeadlessUiShell`] initialized with settings from a [`BrowserConfig`].
+    #[must_use]
+    pub fn from_config(
+        viewport: ViewportSize,
+        initial_handoff: HandoffState,
+        config: &BrowserConfig,
+    ) -> Self {
         let layout = ResponsiveLayout::from_viewport(viewport, SafeAreaInsets::default());
         let initial_focus = layout.focus_landmarks()[0];
         let url_bar = UrlBarModel {
@@ -59,7 +71,7 @@ impl HeadlessUiShell {
                 initial_handoff,
                 1,
             ),
-            settings: GranularSettingsModel::default(),
+            settings: GranularSettingsModel::from_config(config),
             emergency_stop_triggered: false,
             announcement_sequence: 1,
             tab_tree: TabTreeModel::default(),
@@ -393,6 +405,11 @@ impl UiShell for HeadlessUiShell {
 
     fn settings(&self) -> &GranularSettingsModel {
         &self.settings
+    }
+
+    fn update_settings(&mut self, mut settings: GranularSettingsModel) {
+        settings.font_scale = settings.sanitized_font_scale();
+        self.settings = settings;
     }
 
     fn sync_tabs(&mut self, tabs: &[TabSummary]) {

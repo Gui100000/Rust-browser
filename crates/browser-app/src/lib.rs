@@ -51,6 +51,7 @@ mod audit_file;
 mod bootstrap;
 mod browsing;
 mod handoff_ui;
+mod mcp_stdio;
 mod navigation;
 mod pre_auth;
 mod privacy_migration;
@@ -84,6 +85,7 @@ pub use action_log::ActionLogCommandOutcome;
 pub use ai_inspector::AiInspectorExecutionOutcome;
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
+pub use mcp_stdio::{default_mcp_stdio_config, parse_mcp_framing};
 pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome};
 pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_capture};
 #[cfg(feature = "desktop-profiles")]

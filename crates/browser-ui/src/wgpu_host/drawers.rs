@@ -6,6 +6,7 @@ use browser_core::{ActionActorSegment, ActionLogFileFormat, AgentAutonomyLevel, 
 use crate::browsing::{BrowserDrawerKind, DownloadStatus};
 use crate::shell::{HeadlessUiShell, UiShell};
 use crate::translation_ui::AgentTranslationOverrideMode;
+use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
 const MIN_DRAWER_TARGET_PX: f32 = 24.0;
@@ -47,6 +48,7 @@ pub(crate) fn render_settings_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
     drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
 ) {
     ui.horizontal(|ui| {
         ui.heading("Settings");
@@ -147,7 +149,10 @@ pub(crate) fn render_settings_drawer(
     }
 
     if changed {
-        shell.update_settings(settings);
+        shell.update_settings(settings.clone());
+        result
+            .actions
+            .push(ChromeRenderAction::UpdateSettings(Box::new(settings)));
     }
 
     ui.add_space(8.0);
@@ -225,6 +230,7 @@ pub(crate) fn render_utility_drawer(
     shell: &mut HeadlessUiShell,
     drawer: BrowserDrawerKind,
     drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
 ) {
     ui.horizontal(|ui| {
         ui.heading(drawer.accessible_name());
@@ -241,15 +247,19 @@ pub(crate) fn render_utility_drawer(
     ui.separator();
 
     match drawer {
-        BrowserDrawerKind::Bookmarks => render_bookmarks_drawer(ui, shell),
-        BrowserDrawerKind::History => render_history_drawer(ui, shell),
-        BrowserDrawerKind::Downloads => render_downloads_drawer(ui, shell),
+        BrowserDrawerKind::Bookmarks => render_bookmarks_drawer(ui, shell, result),
+        BrowserDrawerKind::History => render_history_drawer(ui, shell, result),
+        BrowserDrawerKind::Downloads => render_downloads_drawer(ui, shell, result),
         BrowserDrawerKind::AiInspector => render_ai_inspector_drawer(ui, shell, drawer_state),
         BrowserDrawerKind::ActionLog => render_action_log_drawer(ui, shell, drawer_state),
     }
 }
 
-fn render_bookmarks_drawer(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
+fn render_bookmarks_drawer(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    result: &mut ChromeRenderResult,
+) {
     let mut filter = shell.bookmarks().filter_query.clone();
     if ui
         .add(egui::TextEdit::singleline(&mut filter).hint_text("Filter bookmarks..."))
@@ -302,10 +312,15 @@ fn render_bookmarks_drawer(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
     }
     if let Some(id) = remove_id {
         let _ = shell.bookmarks_mut().remove_bookmark(id);
+        result.actions.push(ChromeRenderAction::RemoveBookmark(id));
     }
 }
 
-fn render_history_drawer(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
+fn render_history_drawer(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    result: &mut ChromeRenderResult,
+) {
     ui.horizontal(|ui| {
         let mut filter = shell.history().filter_query.clone();
         if ui
@@ -316,6 +331,7 @@ fn render_history_drawer(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
         }
         if ui.button("Clear").clicked() {
             shell.history_mut().clear();
+            result.actions.push(ChromeRenderAction::ClearHistory);
         }
     });
     ui.add_space(6.0);
@@ -357,10 +373,17 @@ fn render_history_drawer(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
     }
     if let Some(id) = remove_id {
         let _ = shell.history_mut().remove_entry(id);
+        result
+            .actions
+            .push(ChromeRenderAction::RemoveHistoryEntry(id));
     }
 }
 
-fn render_downloads_drawer(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
+fn render_downloads_drawer(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    result: &mut ChromeRenderResult,
+) {
     let active = shell.downloads().active_count();
     ui.label(format!("Active downloads: {active}"));
     ui.add_space(6.0);
@@ -407,6 +430,7 @@ fn render_downloads_drawer(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
 
     if let Some(id) = remove_id {
         let _ = shell.downloads_mut().remove_download(id);
+        result.actions.push(ChromeRenderAction::RemoveDownload(id));
     }
 }
 

@@ -1,0 +1,654 @@
+//! Desktop `egui 0.38` + `wgpu 30` + `winit 0.30` event-loop action dispatcher, shell command
+//! drainer, structured redacted error surfacing, and authoritative state synchronization for
+//! [`BrowserApp`].
+
+use browser_core::action_log::{
+    ActionActorSegment, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
+};
+use browser_core::{
+    BookmarkId, ControlMode, DownloadId, ExecutionMode, HandoffState, HistoryEntryId, TabManager,
+    TrustLevel, ViewportSize, redact_sensitive_text,
+};
+use browser_ui::{
+    ChromeRenderAction, HeadlessUiShell, InputEvent, PreAuthDecisionCommand,
+    SafetyPromptActionKind, ShellActionCommand, UiCommand, UiShell, WgpuEguiUiHost, WgpuHostConfig,
+};
+
+use crate::BrowserApp;
+
+/// Drains all pending [`browser_ui::UiHostCommand`] items from `app` through `host`,
+/// forwarding any emitted [`browser_ui::UiHostEvent`] back into `app`.
+pub fn drain_bridge_commands(app: &mut BrowserApp, host: &mut WgpuEguiUiHost) -> usize {
+    let mut applied = 0;
+    for command in app.drain_host_commands() {
+        match host.apply_command(command) {
+            Ok(Some(event)) => {
+                app.process_host_event(event);
+                applied += 1;
+            }
+            Ok(None) => {
+                applied += 1;
+            }
+            Err(err) => {
+                eprintln!("Rust-browser host bridge command skipped: {err}");
+            }
+        }
+    }
+    applied
+}
+
+/// Records a redacted desktop GUI action error in [`BrowserApp::action_log_store`] and returns
+/// the user-facing redacted status message for live-region / status-bar announcement.
+fn record_redacted_desktop_error(
+    app: &mut BrowserApp,
+    action_kind: &str,
+    raw_error: &str,
+) -> String {
+    let redacted = redact_sensitive_text(raw_error.trim());
+    let summary = format!("Desktop action '{action_kind}' failed: {redacted}");
+    let session_id = app.tabs().session_id().0.clone();
+    let active_tab_id = app.tabs().active_tab().map(|tab| tab.id.0);
+    let mut entry = BrowserActionLogEntry::new(
+        ActionActorSegment::Human,
+        action_kind,
+        summary.clone(),
+        ActionSeverity::Error,
+        ActionOutcome::Failed,
+    )
+    .with_session_id(session_id)
+    .with_trust_level(TrustLevel::UserDirect)
+    .with_error_code("DESKTOP_GUI_ACTION_FAILED")
+    .with_tag("desktop_gui");
+    if let Some(tab_id) = active_tab_id {
+        entry = entry.with_tab_id(tab_id);
+    }
+    app.record_action_log(entry);
+    summary
+}
+
+/// Processes a single rendered desktop chrome frame:
+/// 1. Drains all queued [`ShellActionCommand`] variants from `live_shell` into [`BrowserApp`].
+/// 2. Applies all emitted [`ChromeRenderAction`] items to [`BrowserApp`] (avoiding duplicate
+///    pre-auth resolution when a `PreAuthDecision*` shell command already resolved the prompt).
+/// 3. Synchronizes authoritative [`BrowserApp`] state back onto `live_shell` without detaching
+///    its attached `AccessKitBridge`.
+/// 4. Publishes any redacted error status announcement on `live_shell`.
+pub fn process_desktop_frame(
+    app: &mut BrowserApp,
+    live_shell: &mut HeadlessUiShell,
+    actions: &[ChromeRenderAction],
+) {
+    let mut errors: Vec<String> = Vec::new();
+    let mut pre_auth_resolved_via_command = false;
+    let mut media_edits_reset = false;
+
+    drain_live_shell_commands(
+        app,
+        live_shell,
+        &mut pre_auth_resolved_via_command,
+        &mut media_edits_reset,
+        &mut errors,
+    );
+
+    for action in actions {
+        if pre_auth_resolved_via_command
+            && matches!(
+                action,
+                ChromeRenderAction::ResolveSafetyPrompt {
+                    pre_auth: Some(_),
+                    ..
+                }
+            )
+        {
+            continue;
+        }
+        apply_chrome_action_collecting_errors(app, action, &mut errors);
+    }
+
+    sync_shell_from_app(app, live_shell);
+
+    if media_edits_reset {
+        sync_media_editor_reset_state(app, live_shell);
+    }
+
+    if let Some(last_error) = errors.last() {
+        live_shell.announce_polite_status(last_error.clone());
+    }
+}
+
+/// Drains all queued [`ShellActionCommand`] variants from `live_shell` and dispatches them to
+/// authoritative [`BrowserApp`] handlers with [`TrustLevel::UserDirect`].
+fn drain_live_shell_commands(
+    app: &mut BrowserApp,
+    live_shell: &mut HeadlessUiShell,
+    pre_auth_resolved: &mut bool,
+    media_edits_reset: &mut bool,
+    errors: &mut Vec<String>,
+) {
+    for command in live_shell.drain_shell_commands() {
+        match command {
+            ShellActionCommand::Core(ui_cmd) => {
+                dispatch_core_ui_command(app, ui_cmd, errors);
+            }
+            ShellActionCommand::BrowserControl(control_cmd) => {
+                if let Err(err) = app.handle_browser_control_command(control_cmd) {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.browser_control",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::PreAuthDecision(decision) => {
+                *pre_auth_resolved = true;
+                let rationale = if matches!(decision, PreAuthDecisionCommand::Deny) {
+                    "denied via desktop GUI"
+                } else {
+                    "approved via desktop GUI"
+                };
+                if let Err(err) =
+                    app.resolve_pre_auth_decision(decision, TrustLevel::UserDirect, rationale)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.pre_auth_decision",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::PreAuthDecisionWithMessage(payload) => {
+                *pre_auth_resolved = true;
+                let default_rationale = match payload.decision {
+                    PreAuthDecisionCommand::Deny => "denied via desktop GUI",
+                    _ => "approved via desktop GUI",
+                };
+                let rationale = payload
+                    .human_message
+                    .as_deref()
+                    .filter(|msg| !msg.trim().is_empty())
+                    .unwrap_or(default_rationale)
+                    .to_owned();
+                if let Err(err) = app.handle_pre_auth_decision_with_message(
+                    payload,
+                    TrustLevel::UserDirect,
+                    &rationale,
+                ) {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.pre_auth_decision_with_message",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::TabContext(tab_ctx_cmd) => {
+                if let Err(err) =
+                    app.handle_tab_context_command(tab_ctx_cmd, TrustLevel::UserDirect)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.tab_context",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::AiInspector(inspector_cmd) => {
+                let Some(active_tab_id) = app.tabs().active_tab().map(|tab| tab.id) else {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.ai_inspector",
+                        "no active tab available for AI Inspector command",
+                    ));
+                    continue;
+                };
+                if let Err(err) = app.handle_ai_inspector_command(
+                    inspector_cmd,
+                    active_tab_id,
+                    None,
+                    TrustLevel::UserDirect,
+                ) {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.ai_inspector",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::TranslationOverride(translation_cmd) => {
+                if let Err(err) =
+                    app.handle_translation_override_command(translation_cmd, TrustLevel::UserDirect)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.translation_override",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::MultiAgentChatModeration(moderation_cmd) => {
+                if let Err(err) =
+                    app.handle_chat_moderation_command(moderation_cmd, TrustLevel::UserDirect)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.multi_agent_chat_moderation",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::ActionLog(action_log_cmd) => {
+                if let Err(err) = app.handle_action_log_command(*action_log_cmd) {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.action_log",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::PostCaptureMediaEdit(media_cmd) => {
+                let is_reset = matches!(
+                    media_cmd,
+                    browser_ui::PostCaptureMediaEditCommand::ResetEdits { .. }
+                );
+                match app.handle_media_editor_command(media_cmd, TrustLevel::UserDirect) {
+                    Ok(_) => {
+                        if is_reset {
+                            *media_edits_reset = true;
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(record_redacted_desktop_error(
+                            app,
+                            "desktop.media_editor",
+                            &err.to_string(),
+                        ));
+                    }
+                }
+            }
+            ShellActionCommand::FileMetadataInspect(metadata_cmd) => {
+                if let Err(err) =
+                    app.handle_metadata_inspector_command(metadata_cmd, TrustLevel::UserDirect)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.metadata_inspector",
+                        &err.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_core_ui_command(app: &mut BrowserApp, command: UiCommand, errors: &mut Vec<String>) {
+    match command {
+        UiCommand::EmergencyStop => {
+            let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
+        }
+        UiCommand::SelectTab { tab_id } => {
+            if let Err(err) = app.activate_tab(tab_id) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.select_tab",
+                    &err.to_string(),
+                ));
+            }
+        }
+        UiCommand::ToggleTabExpanded { tab_id, expanded } => {
+            if let Err(err) = app.tabs.set_tab_expanded(tab_id, expanded) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.toggle_tab_expanded",
+                    &err.to_string(),
+                ));
+            } else {
+                let tabs = app.tabs().list_tabs();
+                app.ui_mut().sync_tabs(&tabs);
+            }
+        }
+        UiCommand::ResolveSafetyPrompt { action } => {
+            apply_chrome_action_collecting_errors(
+                app,
+                &ChromeRenderAction::ResolveSafetyPrompt {
+                    action,
+                    pre_auth: None,
+                },
+                errors,
+            );
+        }
+        UiCommand::DismissSafetyPrompt => {
+            let _outcome = app.handle_input_command(InputEvent::DismissOverlay);
+        }
+        UiCommand::FocusUrlBar
+        | UiCommand::ActivateViewportNode { .. }
+        | UiCommand::PerformViewportAccessibilityAction { .. } => {}
+    }
+}
+
+/// Translates a [`ChromeRenderAction`] emitted by `egui 0.38` chrome into [`BrowserApp`]
+/// state mutations without panicking, recording redacted errors on failure.
+pub fn apply_chrome_action(app: &mut BrowserApp, action: &ChromeRenderAction) -> Option<String> {
+    let mut errors = Vec::new();
+    apply_chrome_action_collecting_errors(app, action, &mut errors);
+    errors.pop()
+}
+
+fn apply_chrome_action_collecting_errors(
+    app: &mut BrowserApp,
+    action: &ChromeRenderAction,
+    errors: &mut Vec<String>,
+) {
+    match action {
+        ChromeRenderAction::SelectTab(tab_id) => {
+            if let Err(err) = app.activate_tab(*tab_id) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.select_tab",
+                    &err.to_string(),
+                ));
+            }
+        }
+        ChromeRenderAction::RequestControlMode(mode) => {
+            if *mode == ControlMode::HeadlessGrounding {
+                app.hot_swap_mode(ExecutionMode::Headless);
+            } else {
+                app.orchestrator_mut().switch_control_mode(*mode);
+                let handoff_state = app.orchestrator().handoff().state();
+                app.ui_mut().sync_handoff(handoff_state);
+            }
+        }
+        ChromeRenderAction::EmergencyStop => {
+            let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
+        }
+        ChromeRenderAction::ResolveSafetyPrompt { action, pre_auth } => {
+            if let Some(decision) = *pre_auth {
+                let rationale = if matches!(decision, PreAuthDecisionCommand::Deny) {
+                    "denied via desktop GUI"
+                } else {
+                    "approved via desktop GUI"
+                };
+                if let Err(err) =
+                    app.resolve_pre_auth_decision(decision, TrustLevel::UserDirect, rationale)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.resolve_safety_prompt",
+                        &err.to_string(),
+                    ));
+                }
+            } else {
+                match action {
+                    SafetyPromptActionKind::TakeManualControl => {
+                        if matches!(
+                            app.orchestrator().handoff().state(),
+                            HandoffState::WaitingForHuman { .. }
+                        ) {
+                            if let Err(err) = app
+                                .orchestrator_mut()
+                                .resume_from_human(Some(ControlMode::HumanGui))
+                            {
+                                errors.push(record_redacted_desktop_error(
+                                    app,
+                                    "desktop.take_manual_control",
+                                    &err.to_string(),
+                                ));
+                                return;
+                            }
+                        } else {
+                            app.orchestrator_mut()
+                                .switch_control_mode(ControlMode::HumanGui);
+                        }
+                        app.reset_emergency_stop();
+                        app.ui_mut().dismiss_safety_prompt();
+                        let handoff_state = app.orchestrator().handoff().state();
+                        app.ui_mut().sync_handoff(handoff_state);
+                    }
+                    SafetyPromptActionKind::ResumeAgent => {
+                        if matches!(
+                            app.orchestrator().handoff().state(),
+                            HandoffState::WaitingForHuman { .. }
+                        ) && let Err(err) = app.orchestrator_mut().resume_from_human(None)
+                        {
+                            errors.push(record_redacted_desktop_error(
+                                app,
+                                "desktop.resume_agent",
+                                &err.to_string(),
+                            ));
+                            return;
+                        }
+                        app.reset_emergency_stop();
+                        app.ui_mut().dismiss_safety_prompt();
+                        let handoff_state = app.orchestrator().handoff().state();
+                        app.ui_mut().sync_handoff(handoff_state);
+                    }
+                    SafetyPromptActionKind::Approve
+                    | SafetyPromptActionKind::Deny
+                    | SafetyPromptActionKind::Dismiss => {
+                        app.ui_mut().dismiss_safety_prompt();
+                    }
+                }
+            }
+        }
+        ChromeRenderAction::DismissSafetyPrompt => {
+            let _outcome = app.handle_input_command(InputEvent::DismissOverlay);
+        }
+        ChromeRenderAction::UpdateSettings(settings) => {
+            app.update_settings((**settings).clone());
+        }
+        ChromeRenderAction::RemoveBookmark(id) => {
+            if app.remove_bookmark(BookmarkId(*id)).is_none() {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.remove_bookmark",
+                    &format!("bookmark {id} was not found"),
+                ));
+            }
+        }
+        ChromeRenderAction::RemoveHistoryEntry(id) => {
+            if !app.remove_history_entry(HistoryEntryId(*id)) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.remove_history_entry",
+                    &format!("history entry {id} was not found"),
+                ));
+            }
+        }
+        ChromeRenderAction::ClearHistory => {
+            let _removed = app.clear_browsing_history();
+        }
+        ChromeRenderAction::RemoveDownload(id) => {
+            if app.remove_download(DownloadId(*id)).is_none() {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.remove_download",
+                    &format!("download {id} was not found"),
+                ));
+            }
+        }
+        ChromeRenderAction::SelectRecentInspectedFile(idx) => {
+            if !app.select_recent_inspected_file(*idx) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.select_recent_inspected_file",
+                    &format!("recent inspected file index {idx} is out of range"),
+                ));
+            }
+        }
+    }
+}
+
+fn handoff_switch_matches_state(shell: &HeadlessUiShell, state: HandoffState) -> bool {
+    let sw = shell.handoff_switch();
+    match state {
+        HandoffState::Active { mode } => !sw.waiting_for_human && sw.active_mode == mode,
+        HandoffState::WaitingForHuman {
+            reason,
+            previous_mode,
+            token_emissions_suspended,
+        } => {
+            sw.waiting_for_human
+                && sw.waiting_reason == Some(reason)
+                && sw.active_mode == previous_mode
+                && sw.zero_token_sleep_active == token_emissions_suspended
+        }
+    }
+}
+
+fn sync_media_editor_reset_state(app: &BrowserApp, shell: &mut HeadlessUiShell) {
+    let src = app.ui().media_editor();
+    let dst = shell.media_editor_mut();
+    dst.zoom_factor = src.zoom_factor;
+    dst.focal_anchor = src.focal_anchor;
+    dst.target_width = src.target_width;
+    dst.target_height = src.target_height;
+    dst.resize_mode = src.resize_mode;
+    dst.target_fps = src.target_fps;
+    dst.export_format = src.export_format;
+}
+
+/// Synchronizes authoritative [`BrowserApp`] UI state onto the live [`HeadlessUiShell`]
+/// owned by the desktop event loop without replacing its attached `AccessKitBridge`.
+pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
+    // 1. Tabs, URL bar, and navigation state
+    shell.sync_tabs(&app.tabs().list_tabs());
+    shell.set_navigation_state(app.ui().navigation_state());
+
+    // 2. Handoff state (only emit handoff announcement when state actually changed)
+    let handoff_state = app.orchestrator().handoff().state();
+    if !handoff_switch_matches_state(shell, handoff_state) {
+        shell.sync_handoff(handoff_state);
+    }
+
+    // 3. Compatibility notices and settings
+    shell.sync_compatibility_notices(app.ui().compatibility_notices().to_vec());
+    if shell.settings() != app.settings() {
+        shell.update_settings(app.settings().clone());
+    }
+
+    // 4. Emergency stop & safety prompt
+    if !app.ui().emergency_stop_triggered() && shell.emergency_stop_triggered() {
+        shell.reset_emergency_stop();
+    }
+    match app.ui().active_safety_prompt().cloned() {
+        Some(prompt) => {
+            if shell.active_safety_prompt() != Some(&prompt) {
+                shell.open_safety_prompt(prompt);
+            }
+        }
+        None => {
+            if shell.active_safety_prompt().is_some() {
+                shell.dismiss_safety_prompt();
+            }
+        }
+    }
+
+    // 5. Browsing drawers: Bookmarks, History, Downloads (preserve active filter queries)
+    let bm_filter = shell.bookmarks().filter_query.clone();
+    shell.bookmarks_mut().entries = app.ui().bookmarks().entries.clone();
+    shell.bookmarks_mut().set_filter_query(bm_filter);
+
+    let hist_filter = shell.history().filter_query.clone();
+    shell.history_mut().entries = app.ui().history().entries.clone();
+    shell.history_mut().set_filter_query(hist_filter);
+
+    let dl_entries = app.ui().downloads().items.clone();
+    let dl_model = shell.downloads_mut();
+    dl_model.items = dl_entries;
+    let dl_len = dl_model.items.len();
+    dl_model.selected_index = dl_model.selected_index.filter(|&idx| idx < dl_len);
+
+    // 6. Dual Tab Context panel (preserve user input drafts)
+    let app_tab_ctx = app.ui().tab_context_panel();
+    shell
+        .tab_context_panel_mut()
+        .set_active_tab(app_tab_ctx.active_tab_id);
+    if let Some(ctx) = app_tab_ctx.active_context().cloned() {
+        shell.sync_tab_context(ctx);
+    }
+    shell.tab_context_panel_mut().last_error = app_tab_ctx.last_error.clone();
+
+    // 7. Live AI Inspector & Multi-Agent Chat Moderation (preserve user input drafts)
+    let app_ai = app.ui().ai_inspector();
+    {
+        let dst = shell.ai_inspector_mut();
+        dst.is_paused = app_ai.is_paused;
+        dst.active_agent_id = app_ai.active_agent_id.clone();
+        dst.activity_stream = app_ai.activity_stream.clone();
+        dst.checkpoints = app_ai.checkpoints.clone();
+        dst.silenced_participants = app_ai.silenced_participants.clone();
+        dst.last_moderation_error = app_ai.last_moderation_error.clone();
+    }
+    shell.sync_multi_agent_banned_participants(app_ai.banned_participants.clone());
+
+    // 8. Segmented Action Log viewer (preserve active filter/search/selection)
+    shell.sync_action_log(app.action_log_store().snapshot());
+
+    // 9. Agent Translation Override (preserve custom_language_draft)
+    let app_trans = app.ui().translation_override();
+    shell.sync_agent_translation_override(app_trans.active_mode.clone());
+    shell.translation_override_mut().last_error = app_trans.last_error.clone();
+
+    // 10. Post-Capture Media Editor (preserve in-progress slider/dimension edits unless capture changed)
+    let app_media = app.ui().media_editor();
+    let capture_changed = shell.media_editor().loaded_capture != app_media.loaded_capture;
+    if capture_changed {
+        if let Some(capture) = app_media.loaded_capture.clone() {
+            shell.load_media_capture(capture);
+        } else {
+            shell.media_editor_mut().loaded_capture = None;
+        }
+    }
+    shell.media_editor_mut().validation_error = app_media.validation_error.clone();
+    shell.media_editor_mut().last_export_status = app_media.last_export_status.clone();
+
+    // 11. Universal File Metadata Inspector (preserve file_ref_draft)
+    let app_meta = app.ui().metadata_inspector();
+    {
+        let dst = shell.metadata_inspector_mut();
+        dst.active_file = app_meta.active_file.clone();
+        dst.recent_files = app_meta.recent_files.clone();
+        dst.last_error = app_meta.last_error.clone();
+    }
+}
+
+/// Returns `true` when the current desktop environment appears to provide a display server.
+///
+/// On headless Linux/BSD CI runners where neither `DISPLAY` nor `WAYLAND_DISPLAY` is set,
+/// returns `false` so CLI startup can exit cleanly without blocking on X11/Wayland connection
+/// errors.
+fn has_desktop_display_server() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        true
+    }
+}
+
+/// Initializes the persistent main-thread [`WgpuEguiUiHost`], drains initial host bridge
+/// commands, and launches the desktop `winit` event loop when not in dry-run mode and a
+/// display server is available.
+pub fn run_desktop_gui(app: &mut BrowserApp, initial_viewport: ViewportSize, dry_run: bool) {
+    let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
+        initial_viewport,
+        ..WgpuHostConfig::default()
+    });
+    let _applied = drain_bridge_commands(app, &mut host);
+
+    if dry_run || !has_desktop_display_server() {
+        return;
+    }
+
+    let mut live_shell = app.ui().clone();
+    sync_shell_from_app(app, &mut live_shell);
+    if let Err(err) = host.run_desktop_event_loop(&mut live_shell, |shell, actions| {
+        process_desktop_frame(app, shell, actions);
+    }) {
+        eprintln!("Rust-browser desktop GUI host exited without window: {err}");
+    }
+}
+
+#[cfg(test)]
+#[path = "desktop_host_tests.rs"]
+mod tests;

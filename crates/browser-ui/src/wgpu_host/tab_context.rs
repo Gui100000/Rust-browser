@@ -9,6 +9,7 @@ use crate::tab_context_ui::{
     HITL_TERMINAL_GATE_INVARIANT_LABEL, SANDBOX_AND_HITL_INVARIANT_BADGE,
     TERMINAL_SANDBOX_INVARIANT_LABEL,
 };
+use crate::wgpu_host::chrome::ChromeRenderResult;
 
 /// Minimum WCAG 2.2 SC 2.5.8 target size in logical pixels.
 const MIN_TARGET_PX: f32 = 24.0;
@@ -20,7 +21,11 @@ const COLOR_RISK_CRIMSON: egui::Color32 = egui::Color32::from_rgb(0xbb, 0x01, 0x
 const COLOR_SANDBOX_GREEN: egui::Color32 = egui::Color32::from_rgb(0x16, 0x65, 0x34);
 
 /// Renders the Dual/Secondary Per-Tab Context controls drawer driven from [`HeadlessUiShell`].
-pub(crate) fn render_tab_context_drawer(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
+pub(crate) fn render_tab_context_drawer(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    _result: &mut ChromeRenderResult,
+) {
     ui.horizontal(|ui| {
         ui.heading("Dual Tab Context");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

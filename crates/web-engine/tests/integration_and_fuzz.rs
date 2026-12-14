@@ -197,6 +197,71 @@ fn feature_js_boa_runtime_evaluates_and_enforces_limits() {
     ));
 }
 
+#[cfg(feature = "js")]
+#[test]
+fn integration_persistent_js_worker_state_mutations_recovery_and_navigation_reset() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/stateful",
+        "<html><head><title>Stateful</title></head><body><button id=\"status\">Idle</button></body></html>",
+    );
+    let _ = engine.sync_mutations();
+
+    let btn_id = engine
+        .extract_semantic_graph()
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("status"))
+        .expect("status button should exist")
+        .id;
+
+    // 1. State and closures persist across consecutive script evaluations.
+    engine
+        .evaluate_script("globalThis.x = 41; globalThis.step = (() => { let c = 0; return () => ++c; })();")
+        .expect("initial script should succeed");
+    assert_eq!(engine.evaluate_script("globalThis.x + 1").unwrap(), "42");
+    assert_eq!(engine.evaluate_script("globalThis.step()").unwrap(), "1");
+    assert_eq!(engine.evaluate_script("globalThis.step()").unwrap(), "2");
+
+    // 2. Host DOM mutations work on the persistent realm and read persistent JS state.
+    let mutate_script = format!(
+        "document.setText({}, 'Step ' + globalThis.step()); document.setAttribute({}, 'data-x', String(globalThis.x + 1)); 'mutated'",
+        btn_id.0, btn_id.0
+    );
+    assert_eq!(engine.evaluate_script(&mutate_script).unwrap(), "mutated");
+    let diff = engine.sync_mutations();
+    assert_eq!(diff.modified.len(), 1);
+    assert_eq!(diff.modified[0].text, "Step 3");
+    assert_eq!(
+        diff.modified[0].attributes.get("data-x").map(String::as_str),
+        Some("42")
+    );
+
+    // 3. Adversarial loop / recursion errors do not poison the worker thread.
+    assert!(matches!(
+        engine.evaluate_script("while (true) {}"),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert!(matches!(
+        engine.evaluate_script("(function r(n) { return r(n + 1); })(0)"),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert_eq!(engine.evaluate_script("globalThis.step()").unwrap(), "4");
+
+    // 4. Navigating resets the realm completely.
+    engine
+        .navigate("https://app.example.org/next")
+        .expect("navigation should succeed");
+    assert_eq!(
+        engine.evaluate_script("typeof globalThis.x").unwrap(),
+        "undefined"
+    );
+    assert_eq!(
+        engine.evaluate_script("typeof globalThis.step").unwrap(),
+        "undefined"
+    );
+}
+
 #[cfg(feature = "layout")]
 #[test]
 fn feature_layout_taffy_computes_flexbox_and_handles_deep_nesting() {

@@ -1076,6 +1076,7 @@ impl PureRustWebEngine {
         self.dom = dom;
         self.graph = graph;
         let _ = self.mutation_journal.drain();
+        self.js_runtime.reset();
         self.diagnostics = diagnostics;
     }
 
@@ -1593,6 +1594,81 @@ mod tests {
             .evaluate_script("document.title + ':' + (6 * 7)")
             .expect("boa eval should succeed");
         assert_eq!(res, "JS Page:42");
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn pure_rust_engine_persists_js_state_and_closures_and_resets_on_navigation() {
+        let mut engine = PureRustWebEngine::new();
+        engine.load_html(
+            "https://example.org/page-a",
+            "<html><head><title>Page A</title></head><body></body></html>",
+        );
+
+        // Global state persists across consecutive evaluate_script calls.
+        assert_eq!(
+            engine
+                .evaluate_script("globalThis.x = 41")
+                .expect("setting globalThis.x should succeed"),
+            "41"
+        );
+        assert_eq!(
+            engine
+                .evaluate_script("globalThis.x + 1")
+                .expect("reading globalThis.x should succeed"),
+            "42"
+        );
+
+        // Closures and functions persist across consecutive evaluations in the same document.
+        engine
+            .evaluate_script(
+                "function makeCounter(start) { let n = start; return () => ++n; } globalThis.counter = makeCounter(10);",
+            )
+            .expect("defining closure should succeed");
+        assert_eq!(engine.evaluate_script("globalThis.counter()").unwrap(), "11");
+        assert_eq!(engine.evaluate_script("globalThis.counter()").unwrap(), "12");
+
+        // Adversarial scripts fail cleanly and leave the persistent realm healthy.
+        assert!(matches!(
+            engine.evaluate_script("while (true) {}"),
+            Err(EngineError::ScriptError(_))
+        ));
+        assert!(matches!(
+            engine.evaluate_script("(function f() { return f(); })()"),
+            Err(EngineError::ScriptError(_))
+        ));
+        assert_eq!(
+            engine
+                .evaluate_script("globalThis.counter()")
+                .expect("realm should remain healthy after adversarial scripts"),
+            "13"
+        );
+
+        // Calling load_html resets the JS realm so state never leaks across pages.
+        engine.load_html(
+            "https://example.org/page-b",
+            "<html><head><title>Page B</title></head><body></body></html>",
+        );
+        assert_eq!(
+            engine.evaluate_script("typeof globalThis.x").unwrap(),
+            "undefined"
+        );
+        assert_eq!(
+            engine.evaluate_script("typeof globalThis.counter").unwrap(),
+            "undefined"
+        );
+        assert_eq!(engine.evaluate_script("document.title").unwrap(), "Page B");
+
+        // Top-level navigate also resets the JS realm.
+        engine.evaluate_script("globalThis.secret = 'leak'").unwrap();
+        assert_eq!(engine.evaluate_script("globalThis.secret").unwrap(), "leak");
+        engine
+            .navigate("https://example.org/page-c")
+            .expect("navigation should succeed");
+        assert_eq!(
+            engine.evaluate_script("typeof globalThis.secret").unwrap(),
+            "undefined"
+        );
     }
 
     #[cfg(feature = "js")]

@@ -30,6 +30,7 @@ thiserror = { version = "2.0", default-features = false, features = ["std"] }
 html5ever = { version = "0.40", default-features = false }
 taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size"] }
 boa_engine = { version = "0.22", default-features = false }
+wasmi = { version = "2.0", default-features = false, features = ["std", "validate"] }
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 tantivy = { version = "0.27", default-features = false, features = ["stopwords", "lz4-compression", "stemmer"] }
 yolowdoc = { version = "0.2", default-features = false }

@@ -59,19 +59,9 @@ const MAX_SCANNED_SECTIONS: usize = 4_096;
 /// Hard cap on import entries scanned inside an Import section.
 const MAX_SCANNED_IMPORTS: usize = 4_096;
 
-/// WASI Preview 2 import namespace prefixes flagged as unsupported under the Pure-Rust interpreter.
-const UNSUPPORTED_WASI_PREVIEW2_PREFIXES: &[&str] = &[
-    "wasi:cli/",
-    "wasi:http/",
-    "wasi:filesystem/",
-];
-
-/// Exact WASI Preview 2 root namespaces flagged as unsupported.
-const UNSUPPORTED_WASI_PREVIEW2_EXACT: &[&str] = &[
-    "wasi:cli",
-    "wasi:http",
-    "wasi:filesystem",
-];
+/// WASI Preview 2 import namespace prefix flagged as unsupported under the Pure-Rust interpreter
+/// (covers `wasi:cli/*`, `wasi:http/*`, `wasi:filesystem/*`, and all other `wasi:*` interfaces).
+const UNSUPPORTED_WASI_PREFIX: &str = "wasi:";
 
 /// Classification of a [`WasmRuntime`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +263,201 @@ pub fn detect_wasm_binary_kind(wasm_bytes: &[u8]) -> Result<WasmBinaryKind, Engi
     }
 }
 
+/// Builds the structured unsupported diagnostic for WASI Preview 2 / Component Model binaries.
+fn component_model_diagnostic() -> CompatibilityDiagnostic {
+    CompatibilityDiagnostic {
+        category: WebFeatureCategory::WebAssembly,
+        severity: CompatibilitySeverity::Unsupported,
+        feature: "WebAssembly.ComponentModel".to_owned(),
+        message: "WASI Preview 2 / Component Model binary detected; unsupported under the iOS W^X-safe Pure-Rust interpreter (wasmi / ValidatingWasmRuntime) and degraded gracefully.".to_owned(),
+    }
+}
+
+/// Builds the structured unsupported diagnostic for Core Wasm modules with `wasi:*` imports.
+fn wasi_preview2_diagnostic(wasi_imports: &[String]) -> CompatibilityDiagnostic {
+    CompatibilityDiagnostic {
+        category: WebFeatureCategory::WebAssembly,
+        severity: CompatibilitySeverity::Unsupported,
+        feature: "WebAssembly.WasiPreview2".to_owned(),
+        message: format!(
+            "Core WebAssembly module imports unsupported WASI Preview 2 interface(s) ({}); iOS W^X-safe Pure-Rust interpreter degrades gracefully.",
+            wasi_imports.join(", ")
+        ),
+    }
+}
+
+/// 100% Pure-Rust, MIT/Apache-2.0, zero-JIT, iOS W^X-safe [`WasmRuntime`] backed by `wasmi`.
+///
+/// Enforces deterministic [`WasmExecutionLimits`] (`max_module_bytes`, instruction fuel metering
+/// via `wasmi` fuel APIs, and linear memory allocation caps via `wasmi::StoreLimits`) so untrusted
+/// Core WebAssembly modules cannot infinite-loop or exhaust host memory.
+///
+/// WASI Preview 2 Component Model binaries and Core modules importing `wasi:*` namespaces are
+/// detected cleanly and degrade gracefully by emitting structured [`CompatibilityDiagnostic`]
+/// entries (`WebFeatureCategory::WebAssembly`, `CompatibilitySeverity::Unsupported`).
+#[cfg(feature = "wasmi")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WasmiRuntime;
+
+#[cfg(feature = "wasmi")]
+impl WasmiRuntime {
+    /// Creates a new [`WasmiRuntime`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "wasmi")]
+impl WasmRuntime for WasmiRuntime {
+    fn runtime_kind(&self) -> WasmRuntimeKind {
+        WasmRuntimeKind::PureRustInterpreter
+    }
+
+    fn supports_wasi_component_model(&self) -> bool {
+        false
+    }
+
+    fn execute_module(
+        &self,
+        wasm_bytes: &[u8],
+        limits: &WasmExecutionLimits,
+    ) -> Result<WasmExecutionReport, EngineError> {
+        if wasm_bytes.len() > limits.max_module_bytes {
+            return Err(EngineError::WasmError(format!(
+                "WebAssembly module size ({} bytes) exceeds limit ({} bytes)",
+                wasm_bytes.len(),
+                limits.max_module_bytes
+            )));
+        }
+
+        let kind = detect_wasm_binary_kind(wasm_bytes)?;
+        if kind == WasmBinaryKind::ComponentModel {
+            return Ok(WasmExecutionReport {
+                kind,
+                runtime_kind: self.runtime_kind(),
+                module_bytes: wasm_bytes.len(),
+                output: None,
+                diagnostics: vec![component_model_diagnostic()],
+            });
+        }
+
+        // Fast-path pre-scan for `wasi:*` imports before compilation.
+        let scanned_wasi_imports = scan_core_wasi_preview2_imports(wasm_bytes);
+        if !scanned_wasi_imports.is_empty() {
+            return Ok(WasmExecutionReport {
+                kind,
+                runtime_kind: self.runtime_kind(),
+                module_bytes: wasm_bytes.len(),
+                output: None,
+                diagnostics: vec![wasi_preview2_diagnostic(&scanned_wasi_imports)],
+            });
+        }
+
+        let mut config = wasmi::Config::default();
+        config.consume_fuel(true);
+        let engine = wasmi::Engine::new(&config);
+        let module = wasmi::Module::new(&engine, wasm_bytes).map_err(|err| {
+            EngineError::WasmError(format!("wasmi module validation/compilation failed: {err}"))
+        })?;
+
+        // Secondary check via `wasmi`'s parsed module imports in case custom sections preceded
+        // the import section or exceeded the lightweight scanner cap.
+        let mut parsed_wasi_imports = Vec::new();
+        for import in module.imports() {
+            let module_name = import.module();
+            if is_unsupported_wasi_preview2_import(module_name)
+                && !parsed_wasi_imports
+                    .iter()
+                    .any(|existing| existing == module_name)
+            {
+                parsed_wasi_imports.push(module_name.to_owned());
+            }
+        }
+        if !parsed_wasi_imports.is_empty() {
+            return Ok(WasmExecutionReport {
+                kind,
+                runtime_kind: self.runtime_kind(),
+                module_bytes: wasm_bytes.len(),
+                output: None,
+                diagnostics: vec![wasi_preview2_diagnostic(&parsed_wasi_imports)],
+            });
+        }
+
+        let store_limits = wasmi::StoreLimitsBuilder::new()
+            .memory_size(limits.max_memory_bytes)
+            .build();
+        let mut store = wasmi::Store::new(&engine, store_limits);
+        store.limiter(|state| state);
+        store.set_fuel(limits.max_fuel).map_err(|err| {
+            EngineError::WasmError(format!("failed to configure wasmi fuel budget: {err}"))
+        })?;
+
+        let linker = wasmi::Linker::<wasmi::StoreLimits>::new(&engine);
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|err| EngineError::WasmError(format!("wasmi instantiation failed: {err}")))?;
+
+        let output = if let Some(func) = find_zero_arg_entrypoint(&instance, &store) {
+            let func_ty = func.ty(&store);
+            let mut results = vec![wasmi::Val::I32(0); func_ty.results().len()];
+            func.call(&mut store, &[], &mut results)
+                .map_err(|err| EngineError::WasmError(format!("wasmi execution failed: {err}")))?;
+            format_wasm_vals(&results)
+        } else {
+            None
+        };
+
+        Ok(WasmExecutionReport {
+            kind,
+            runtime_kind: self.runtime_kind(),
+            module_bytes: wasm_bytes.len(),
+            output,
+            diagnostics: Vec::new(),
+        })
+    }
+}
+
+#[cfg(feature = "wasmi")]
+fn find_zero_arg_entrypoint(
+    instance: &wasmi::Instance,
+    store: &wasmi::Store<wasmi::StoreLimits>,
+) -> Option<wasmi::Func> {
+    for name in ["_start", "main", "run"] {
+        if let Some(wasmi::Extern::Func(func)) = instance.get_export(store, name) {
+            if func.ty(store).params().is_empty() {
+                return Some(func);
+            }
+        }
+    }
+    for export in instance.exports(store) {
+        if let wasmi::Extern::Func(func) = export.into_extern() {
+            if func.ty(store).params().is_empty() {
+                return Some(func);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "wasmi")]
+fn format_wasm_vals(vals: &[wasmi::Val]) -> Option<String> {
+    if vals.is_empty() {
+        return None;
+    }
+    let formatted: Vec<String> = vals
+        .iter()
+        .map(|val| match val {
+            wasmi::Val::I32(v) => v.to_string(),
+            wasmi::Val::I64(v) => v.to_string(),
+            wasmi::Val::F32(v) => f32::from(*v).to_string(),
+            wasmi::Val::F64(v) => f64::from(*v).to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    Some(formatted.join(", "))
+}
+
 /// 100% Pure-Rust, zero-JIT, iOS W^X-safe, zero-C-dependency [`WasmRuntime`] validation stub.
 ///
 /// Enforces [`WasmExecutionLimits::max_module_bytes`], validates the 8-byte WebAssembly preamble,
@@ -314,25 +499,12 @@ impl WasmRuntime for ValidatingWasmRuntime {
 
         match kind {
             WasmBinaryKind::ComponentModel => {
-                diagnostics.push(CompatibilityDiagnostic {
-                    category: WebFeatureCategory::WebAssembly,
-                    severity: CompatibilitySeverity::Unsupported,
-                    feature: "WebAssembly.ComponentModel".to_owned(),
-                    message: "WASI Preview 2 / Component Model binary detected; unsupported under the iOS W^X-safe Pure-Rust interpreter (wasmi / ValidatingWasmRuntime) and degraded gracefully.".to_owned(),
-                });
+                diagnostics.push(component_model_diagnostic());
             }
             WasmBinaryKind::CoreModule => {
                 let wasi_imports = scan_core_wasi_preview2_imports(wasm_bytes);
                 if !wasi_imports.is_empty() {
-                    diagnostics.push(CompatibilityDiagnostic {
-                        category: WebFeatureCategory::WebAssembly,
-                        severity: CompatibilitySeverity::Unsupported,
-                        feature: "WebAssembly.WasiPreview2".to_owned(),
-                        message: format!(
-                            "Core WebAssembly module imports unsupported WASI Preview 2 interface(s) ({}); iOS W^X-safe Pure-Rust interpreter degrades gracefully.",
-                            wasi_imports.join(", ")
-                        ),
-                    });
+                    diagnostics.push(wasi_preview2_diagnostic(&wasi_imports));
                 }
                 diagnostics.push(CompatibilityDiagnostic {
                     category: WebFeatureCategory::WebAssembly,
@@ -353,12 +525,9 @@ impl WasmRuntime for ValidatingWasmRuntime {
     }
 }
 
-/// Returns `true` if a Wasm import module name targets an unsupported WASI Preview 2 namespace.
+/// Returns `true` if a Wasm import module name targets an unsupported `wasi:*` namespace.
 fn is_unsupported_wasi_preview2_import(module_name: &str) -> bool {
-    UNSUPPORTED_WASI_PREVIEW2_PREFIXES
-        .iter()
-        .any(|prefix| module_name.starts_with(prefix))
-        || UNSUPPORTED_WASI_PREVIEW2_EXACT.contains(&module_name)
+    module_name.starts_with(UNSUPPORTED_WASI_PREFIX)
 }
 
 /// Scans a Core WebAssembly binary's Import section (section ID `2`) in Pure Rust without
@@ -719,5 +888,150 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Box<dyn WasmRuntime>>();
         assert_send_sync::<ValidatingWasmRuntime>();
+        #[cfg(feature = "wasmi")]
+        assert_send_sync::<WasmiRuntime>();
+    }
+
+    #[cfg(feature = "wasmi")]
+    mod wasmi_tests {
+        use super::*;
+
+        /// Builds a valid Core Wasm module exporting `main() -> i32` that computes `20 + 22 = 42`.
+        fn build_add_42_module() -> Vec<u8> {
+            vec![
+                // Magic + version 1
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                // Type section (1): 1 func type `() -> i32`
+                0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+                // Function section (3): 1 func with typeidx 0
+                0x03, 0x02, 0x01, 0x00,
+                // Export section (7): export "main" -> func 0
+                0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
+                // Code section (10): body = i32.const 20, i32.const 22, i32.add, end
+                0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
+            ]
+        }
+
+        /// Builds a valid Core Wasm module exporting `main()` containing an infinite loop.
+        fn build_infinite_loop_module() -> Vec<u8> {
+            vec![
+                // Magic + version 1
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                // Type section (1): 1 func type `() -> ()`
+                0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+                // Function section (3): 1 func with typeidx 0
+                0x03, 0x02, 0x01, 0x00,
+                // Export section (7): export "main" -> func 0
+                0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
+                // Code section (10): body = loop (empty), br 0, end, end
+                0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+            ]
+        }
+
+        /// Builds a valid Core Wasm module requesting `initial_pages` of linear memory (64 KiB each).
+        fn build_memory_module(initial_pages: u8) -> Vec<u8> {
+            vec![
+                // Magic + version 1
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                // Memory section (5): 1 memory with min=initial_pages, no max
+                0x05, 0x03, 0x01, 0x00, initial_pages,
+            ]
+        }
+
+        #[test]
+        fn wasmi_runtime_executes_core_wasm_add_module() {
+            let runtime = WasmiRuntime::new();
+            assert_eq!(runtime.runtime_kind(), WasmRuntimeKind::PureRustInterpreter);
+            assert!(!runtime.supports_wasi_component_model());
+
+            let wasm = build_add_42_module();
+            let report = runtime
+                .execute_module(&wasm, &WasmExecutionLimits::default())
+                .expect("valid Core Wasm module should execute in wasmi");
+            assert_eq!(report.kind, WasmBinaryKind::CoreModule);
+            assert_eq!(report.runtime_kind, WasmRuntimeKind::PureRustInterpreter);
+            assert_eq!(report.module_bytes, wasm.len());
+            assert_eq!(report.output.as_deref(), Some("42"));
+            assert!(report.diagnostics.is_empty());
+        }
+
+        #[test]
+        fn wasmi_runtime_enforces_fuel_exhaustion_on_infinite_loop() {
+            let runtime = WasmiRuntime::new();
+            let limits = WasmExecutionLimits::default().with_max_fuel(1_000);
+            let wasm = build_infinite_loop_module();
+
+            let err = runtime
+                .execute_module(&wasm, &limits)
+                .expect_err("infinite loop must trap on fuel exhaustion");
+            assert!(
+                matches!(err, EngineError::WasmError(ref msg) if msg.to_ascii_lowercase().contains("fuel")),
+                "expected fuel exhaustion error, got: {err:?}"
+            );
+        }
+
+        #[test]
+        fn wasmi_runtime_enforces_linear_memory_cap() {
+            let runtime = WasmiRuntime::new();
+            // Cap memory to 1 page (64 KiB) while module requests 4 pages (256 KiB).
+            let limits = WasmExecutionLimits::default().with_max_memory_bytes(64 * 1024);
+            let wasm = build_memory_module(4);
+
+            let err = runtime
+                .execute_module(&wasm, &limits)
+                .expect_err("memory allocation exceeding max_memory_bytes must be rejected");
+            assert!(matches!(err, EngineError::WasmError(_)));
+        }
+
+        #[test]
+        fn wasmi_runtime_enforces_max_module_bytes() {
+            let runtime = WasmiRuntime::new();
+            let limits = WasmExecutionLimits::default().with_max_module_bytes(16);
+            let wasm = build_add_42_module();
+            assert!(wasm.len() > 16);
+
+            let err = runtime
+                .execute_module(&wasm, &limits)
+                .expect_err("oversized module must be rejected");
+            assert!(matches!(err, EngineError::WasmError(ref msg) if msg.contains("exceeds limit")));
+        }
+
+        #[test]
+        fn wasmi_runtime_degrades_gracefully_on_component_model_and_wasi_imports() {
+            let runtime = WasmiRuntime::new();
+            let limits = WasmExecutionLimits::default();
+
+            let comp_report = runtime
+                .execute_module(b"\0asm\x0d\x00\x01\x00", &limits)
+                .expect("component model binary should degrade gracefully");
+            assert_eq!(comp_report.kind, WasmBinaryKind::ComponentModel);
+            assert_eq!(
+                comp_report.runtime_kind,
+                WasmRuntimeKind::PureRustInterpreter
+            );
+            assert!(comp_report.output.is_none());
+            assert!(comp_report.diagnostics.iter().any(|d| {
+                d.category == WebFeatureCategory::WebAssembly
+                    && d.severity == CompatibilitySeverity::Unsupported
+                    && d.feature == "WebAssembly.ComponentModel"
+            }));
+
+            let wasi_module = build_core_module_with_func_imports(&[
+                ("wasi:cli/stdout", "get-stdout"),
+                ("wasi:io/streams", "write"),
+            ]);
+            let wasi_report = runtime
+                .execute_module(&wasi_module, &limits)
+                .expect("core module with wasi:* imports should degrade gracefully");
+            assert_eq!(wasi_report.kind, WasmBinaryKind::CoreModule);
+            assert!(wasi_report.output.is_none());
+            assert!(wasi_report.diagnostics.iter().any(|d| {
+                d.category == WebFeatureCategory::WebAssembly
+                    && d.severity == CompatibilitySeverity::Unsupported
+                    && d.feature == "WebAssembly.WasiPreview2"
+                    && d.message.contains("wasi:cli/stdout")
+                    && d.message.contains("wasi:io/streams")
+            }));
+        }
     }
 }

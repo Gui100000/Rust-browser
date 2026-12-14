@@ -46,6 +46,8 @@ pub use semantic::{
     SemanticDiff, SemanticGraph, SemanticNode, TokenBudgetFilter, VolatilityFilter,
     extract_semantic_graph_from_dom,
 };
+#[cfg(feature = "wasmi")]
+pub use wasm::WasmiRuntime;
 pub use wasm::{
     ValidatingWasmRuntime, WasmBinaryKind, WasmExecutionLimits, WasmExecutionReport, WasmRuntime,
     WasmRuntimeKind, detect_wasm_binary_kind,

@@ -72,6 +72,8 @@ deny = [
     { crate = "ring", reason = "C/assembly crypto implementation violates 100% Pure-Rust requirement; use Pure-Rust RustCrypto crates instead." },
     { crate = "libsqlite3-sys", reason = "C SQLite system-library FFI violates 100% Pure-Rust requirement; use Pure-Rust storage or parsing crates instead." },
     { crate = "yeslogic-fontconfig-sys", reason = "C Fontconfig system-library FFI violates 100% Pure-Rust requirement; use Pure-Rust font discovery crates instead." },
+    { crate = "wasmtime", reason = "Conflicts with iOS W^X no-JIT sandboxing, pulls dep:cc C build toolchain by default, and uses Apache-2.0 WITH LLVM-exception; standardize on Pure-Rust MIT/Apache-2.0 wasmi interpreter instead." },
+    { crate = "wasmtime-wasi", reason = "Pulls wasmtime JIT/dep:cc and uses Apache-2.0 WITH LLVM-exception; standardize on Pure-Rust MIT/Apache-2.0 wasmi interpreter and emit structured CompatibilityDiagnostic for WASI Preview 2." },
 ]
 
 [sources]

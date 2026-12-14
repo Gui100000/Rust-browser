@@ -29,9 +29,11 @@ use crate::semantic::{
     AriaRole, BoundingBox, NodeId, NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode,
     extract_semantic_graph_from_dom,
 };
-use crate::wasm::{
-    ValidatingWasmRuntime, WasmExecutionLimits, WasmRuntime, WasmRuntimeKind,
-};
+#[cfg(feature = "wasmi")]
+use crate::wasm::WasmiRuntime;
+#[cfg(any(not(feature = "wasmi"), test))]
+use crate::wasm::ValidatingWasmRuntime;
+use crate::wasm::{WasmExecutionLimits, WasmRuntime, WasmRuntimeKind};
 
 /// Errors produced by a [`WebEngineBackend`] implementation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -856,7 +858,7 @@ impl SemanticGraph {
 /// assert!(!engine.adblock_enabled());
 ///
 /// let wasm = engine.execute_wasm(b"\0asm\x01\x00\x00\x00").expect("valid wasm header");
-/// assert!(!wasm.executed);
+/// assert_eq!(wasm.executed, cfg!(feature = "wasmi"));
 /// assert_eq!(wasm.module_size_bytes, 8);
 /// ```
 pub trait WebEngineBackend: Send + Sync {
@@ -970,6 +972,11 @@ impl PureRustWebEngine {
         let graph = extract_semantic_graph_from_dom("about:blank", &dom, &bounds);
         let node_id_registry = NodeIdRegistry::from_graph(&graph);
 
+        #[cfg(feature = "wasmi")]
+        let wasm_runtime: Box<dyn WasmRuntime> = Box::new(WasmiRuntime::new());
+        #[cfg(not(feature = "wasmi"))]
+        let wasm_runtime: Box<dyn WasmRuntime> = Box::new(ValidatingWasmRuntime::new());
+
         Self {
             url: "about:blank".to_owned(),
             viewport_width: viewport.width,
@@ -983,7 +990,7 @@ impl PureRustWebEngine {
             mutation_journal: InMemoryMutationJournal::new(),
             diagnostics: Vec::new(),
             js_runtime,
-            wasm_runtime: Box::new(ValidatingWasmRuntime),
+            wasm_runtime,
             wasm_limits: WasmExecutionLimits::default(),
             content_blocker: Box::new(NoopContentBlocker),
             adblock_enabled: true,
@@ -2767,7 +2774,8 @@ mod tests {
     fn execute_wasm_validates_magic_header_and_records_unsupported_diagnostic() {
         let valid_wasm = b"\0asm\x01\x00\x00\x00";
 
-        let mut pure = PureRustWebEngine::new();
+        let mut pure = PureRustWebEngine::new()
+            .with_wasm_runtime(Box::new(ValidatingWasmRuntime::new()));
         assert!(matches!(pure.execute_wasm(b""), Err(EngineError::WasmError(_))));
         assert!(matches!(
             pure.execute_wasm(b"not-wasm"),

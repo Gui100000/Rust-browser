@@ -4,6 +4,7 @@
 //! enforcing [`NavigationPolicy`] validation on every tab creation and URL update.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +71,106 @@ pub struct TabSummary {
     pub storage_partition: StoragePartitionId,
 }
 
+/// Category selection for scoped browsing data erasure.
+///
+/// # Examples
+///
+/// ```
+/// use browser_core::ClearBrowsingDataScope;
+///
+/// let session = ClearBrowsingDataScope::session_only();
+/// assert!(session.cookies);
+/// assert!(session.storage);
+/// assert!(!session.open_tabs);
+///
+/// let all = ClearBrowsingDataScope::all();
+/// assert!(all.open_tabs);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearBrowsingDataScope {
+    /// Clear recorded navigation history.
+    pub history: bool,
+    /// Clear session and persistent cookies.
+    pub cookies: bool,
+    /// Clear DOM storage and per-tab storage partitions.
+    pub storage: bool,
+    /// Clear HTTP and rendering caches.
+    pub cache: bool,
+    /// Close all currently open tabs in the session.
+    pub open_tabs: bool,
+}
+
+impl ClearBrowsingDataScope {
+    /// Returns a scope that clears all browsing data categories including open tabs.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            history: true,
+            cookies: true,
+            storage: true,
+            cache: true,
+            open_tabs: true,
+        }
+    }
+
+    /// Returns a scope that clears history, cookies, storage, and cache while keeping open tabs.
+    #[must_use]
+    pub const fn session_only() -> Self {
+        Self {
+            history: true,
+            cookies: true,
+            storage: true,
+            cache: true,
+            open_tabs: false,
+        }
+    }
+
+    /// Returns `true` if no data categories are selected for erasure.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        !(self.history || self.cookies || self.storage || self.cache || self.open_tabs)
+    }
+
+    /// Returns `true` if clearing this scope requires rotating session and storage partition IDs.
+    #[must_use]
+    pub const fn requires_session_rotation(&self) -> bool {
+        self.cookies || self.storage
+    }
+}
+
+/// Deterministic summary receipt returned after a scoped browsing data erasure operation.
+///
+/// Implements a safe [`fmt::Debug`] representation containing only counts and opaque session
+/// identifiers — never raw visited URLs or page titles.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErasureReceipt {
+    /// Data categories requested for erasure.
+    pub cleared_scope: ClearBrowsingDataScope,
+    /// Number of open tabs closed during the erasure.
+    pub tabs_closed: usize,
+    /// Number of per-tab storage partitions reset or closed.
+    pub partitions_reset: usize,
+    /// Whether the shared [`SessionId`] was rotated.
+    pub session_rotated: bool,
+    /// Newly assigned [`SessionId`] when [`Self::session_rotated`] is `true`.
+    pub new_session_id: Option<SessionId>,
+}
+
+impl fmt::Debug for ErasureReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErasureReceipt")
+            .field("cleared_scope", &self.cleared_scope)
+            .field("tabs_closed", &self.tabs_closed)
+            .field("partitions_reset", &self.partitions_reset)
+            .field("session_rotated", &self.session_rotated)
+            .field(
+                "new_session_id",
+                &self.new_session_id.as_ref().map(|_| "[ROTATED]"),
+            )
+            .finish()
+    }
+}
+
 /// Platform-agnostic tab and session manager abstraction.
 pub trait TabManager: Send + Sync {
     /// Returns the identifier of the shared session managed by this instance.
@@ -118,11 +219,51 @@ pub trait TabManager: Send + Sync {
 
     /// Returns a snapshot list of all open tabs in deterministic order.
     fn list_tabs(&self) -> Vec<TabSummary>;
+
+    /// Rotates the active shared [`SessionId`] and returns the newly assigned identifier.
+    ///
+    /// Default implementation preserves the current [`SessionId`] for backwards compatibility
+    /// with external [`TabManager`] implementations.
+    fn rotate_session(&mut self) -> SessionId {
+        self.session_id().clone()
+    }
+
+    /// Erases session data according to `scope` and returns a deterministic [`ErasureReceipt`].
+    ///
+    /// Default implementation closes open tabs when `scope.open_tabs` is `true` and rotates the
+    /// session identifier when `scope.cookies` or `scope.storage` is `true`.
+    fn clear_session_data(&mut self, scope: ClearBrowsingDataScope) -> ErasureReceipt {
+        let mut tabs_closed = 0;
+        if scope.open_tabs {
+            let ids: Vec<TabId> = self.list_tabs().into_iter().map(|tab| tab.id).collect();
+            for id in ids {
+                if self.close_tab(id).is_ok() {
+                    tabs_closed += 1;
+                }
+            }
+        }
+
+        let (session_rotated, new_session_id) = if scope.requires_session_rotation() {
+            (true, Some(self.rotate_session()))
+        } else {
+            (false, None)
+        };
+
+        ErasureReceipt {
+            cleared_scope: scope,
+            tabs_closed,
+            partitions_reset: 0,
+            session_rotated,
+            new_session_id,
+        }
+    }
 }
 
 /// Pure in-memory [`TabManager`] suitable for Desktop, Tablet, Phone, and Headless runtimes.
 #[derive(Debug, Clone)]
 pub struct InMemoryTabManager {
+    base_session_id: String,
+    session_generation: u64,
     session_id: SessionId,
     next_id: u64,
     active_tab_id: Option<TabId>,
@@ -134,8 +275,11 @@ impl InMemoryTabManager {
     /// Creates a new empty in-memory tab manager for the given session.
     #[must_use]
     pub fn new(session_id: impl Into<String>) -> Self {
+        let base_session_id = session_id.into();
         Self {
-            session_id: SessionId(session_id.into()),
+            session_id: SessionId(base_session_id.clone()),
+            base_session_id,
+            session_generation: 0,
             next_id: 1,
             active_tab_id: None,
             tabs: BTreeMap::new(),
@@ -271,6 +415,56 @@ impl TabManager for InMemoryTabManager {
 
     fn list_tabs(&self) -> Vec<TabSummary> {
         self.tabs.values().cloned().collect()
+    }
+
+    fn rotate_session(&mut self) -> SessionId {
+        self.session_generation = self.session_generation.saturating_add(1);
+        self.session_id = SessionId(format!(
+            "{}-r{}",
+            self.base_session_id, self.session_generation
+        ));
+        self.session_id.clone()
+    }
+
+    fn clear_session_data(&mut self, scope: ClearBrowsingDataScope) -> ErasureReceipt {
+        let tabs_closed = if scope.open_tabs {
+            let closed = self.tabs.len();
+            self.tabs.clear();
+            self.active_tab_id = None;
+            closed
+        } else {
+            0
+        };
+
+        let (session_rotated, new_session_id) = if scope.requires_session_rotation() {
+            (true, Some(self.rotate_session()))
+        } else {
+            (false, None)
+        };
+
+        let partitions_reset = if scope.requires_session_rotation() {
+            if scope.open_tabs {
+                tabs_closed
+            } else {
+                for tab in self.tabs.values_mut() {
+                    tab.storage_partition =
+                        StoragePartitionId(format!("{}:tab-{}", self.session_id.0, tab.id.0));
+                }
+                self.tabs.len()
+            }
+        } else if scope.open_tabs {
+            tabs_closed
+        } else {
+            0
+        };
+
+        ErasureReceipt {
+            cleared_scope: scope,
+            tabs_closed,
+            partitions_reset,
+            session_rotated,
+            new_session_id,
+        }
     }
 }
 
@@ -476,5 +670,104 @@ mod tests {
             manager.get_tab(tab_id).expect("tab exists").url,
             "about:blank"
         );
+    }
+
+    #[test]
+    fn clear_session_only_preserves_open_tabs_and_rotates_session_and_partitions() {
+        let mut manager = InMemoryTabManager::new("session-privacy");
+        let t1 = manager
+            .create_tab("https://private-bank.example/account")
+            .expect("tab 1 should be created");
+        let t2 = manager
+            .create_child_tab(t1, "https://private-bank.example/transfers")
+            .expect("tab 2 should be created");
+
+        let old_session = manager.session_id().clone();
+        let old_p1 = manager
+            .get_tab(t1)
+            .expect("tab 1")
+            .storage_partition
+            .clone();
+        let old_p2 = manager
+            .get_tab(t2)
+            .expect("tab 2")
+            .storage_partition
+            .clone();
+
+        let receipt = manager.clear_session_data(ClearBrowsingDataScope::session_only());
+        assert_eq!(receipt.tabs_closed, 0);
+        assert_eq!(receipt.partitions_reset, 2);
+        assert!(receipt.session_rotated);
+        assert_ne!(receipt.new_session_id.as_ref(), Some(&old_session));
+        assert_eq!(receipt.new_session_id.as_ref(), Some(manager.session_id()));
+
+        // Open tabs and parent hierarchy are preserved while partitions are rotated.
+        assert_eq!(manager.list_tabs().len(), 2);
+        assert_eq!(manager.get_tab(t2).expect("tab 2").parent_id, Some(t1));
+        assert_ne!(manager.get_tab(t1).expect("tab 1").storage_partition, old_p1);
+        assert_ne!(manager.get_tab(t2).expect("tab 2").storage_partition, old_p2);
+
+        // Debug representation must never leak visited URLs or titles.
+        let dbg = format!("{receipt:?}");
+        assert!(!dbg.contains("private-bank.example"));
+        assert!(!dbg.contains("transfers"));
+    }
+
+    #[test]
+    fn clear_all_closes_tabs_and_rotates_session() {
+        let mut manager = InMemoryTabManager::new("session-wipe");
+        manager
+            .create_tab("https://example.org")
+            .expect("tab 1 should be created");
+        manager
+            .create_tab("https://rust-lang.org")
+            .expect("tab 2 should be created");
+
+        let receipt = manager.clear_session_data(ClearBrowsingDataScope::all());
+        assert_eq!(receipt.tabs_closed, 2);
+        assert_eq!(receipt.partitions_reset, 2);
+        assert!(receipt.session_rotated);
+        assert_eq!(receipt.new_session_id, Some(SessionId("session-wipe-r1".to_owned())));
+        assert!(manager.list_tabs().is_empty());
+        assert!(manager.active_tab().is_none());
+    }
+
+    #[test]
+    fn clear_history_only_preserves_tabs_and_session_id() {
+        let mut manager = InMemoryTabManager::new("session-history");
+        let t1 = manager
+            .create_tab("https://example.org")
+            .expect("tab should be created");
+        let original_session = manager.session_id().clone();
+        let original_partition = manager
+            .get_tab(t1)
+            .expect("tab exists")
+            .storage_partition
+            .clone();
+
+        let scope = ClearBrowsingDataScope {
+            history: true,
+            ..ClearBrowsingDataScope::default()
+        };
+        let receipt = manager.clear_session_data(scope);
+        assert_eq!(receipt.tabs_closed, 0);
+        assert_eq!(receipt.partitions_reset, 0);
+        assert!(!receipt.session_rotated);
+        assert_eq!(receipt.new_session_id, None);
+        assert_eq!(manager.session_id(), &original_session);
+        assert_eq!(
+            manager.get_tab(t1).expect("tab exists").storage_partition,
+            original_partition
+        );
+    }
+
+    #[test]
+    fn rotate_session_generates_distinct_ids() {
+        let mut manager = InMemoryTabManager::new("sess");
+        let r1 = manager.rotate_session();
+        let r2 = manager.rotate_session();
+        assert_eq!(r1, SessionId("sess-r1".to_owned()));
+        assert_eq!(r2, SessionId("sess-r2".to_owned()));
+        assert_ne!(r1, r2);
     }
 }

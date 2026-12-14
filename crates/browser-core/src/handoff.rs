@@ -40,6 +40,21 @@ pub enum HandoffReason {
     UserRequested,
 }
 
+/// Explicit outcome chosen by the human operator when resolving a pending handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "resolution", rename_all = "snake_case")]
+pub enum HandoffResolution {
+    /// Human operator approved the pending action or handoff.
+    Approved,
+    /// Human operator denied the pending action with an optional explanation.
+    Denied {
+        /// Optional explanation provided by the human operator.
+        reason: Option<String>,
+    },
+    /// Human operator cancelled the pending handoff without approving or denying.
+    Cancelled,
+}
+
 /// Current state of the Human <-> AI Handoff state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -88,6 +103,7 @@ pub enum HandoffState {
 pub struct HandoffController {
     state: HandoffState,
     zero_token_sleep: bool,
+    last_resolution: Option<HandoffResolution>,
 }
 
 impl HandoffController {
@@ -97,6 +113,7 @@ impl HandoffController {
         Self {
             state: HandoffState::Active { mode: initial_mode },
             zero_token_sleep,
+            last_resolution: None,
         }
     }
 
@@ -104,6 +121,13 @@ impl HandoffController {
     #[must_use]
     pub const fn state(&self) -> HandoffState {
         self.state
+    }
+
+    /// Returns the most recent [`HandoffResolution`] recorded when exiting
+    /// [`HandoffState::WaitingForHuman`], if any.
+    #[must_use]
+    pub const fn last_resolution(&self) -> Option<&HandoffResolution> {
+        self.last_resolution.as_ref()
     }
 
     /// Returns `true` when agent updates/screenshots/semantic diffs are allowed to emit.
@@ -174,8 +198,37 @@ impl HandoffController {
         };
     }
 
+    /// Resolves a pending [`HandoffState::WaitingForHuman`] intervention with an explicit
+    /// [`HandoffResolution`] and transitions into `next_mode`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidTransition`] if the controller is not currently in
+    /// [`HandoffState::WaitingForHuman`].
+    pub fn resolve_from_human(
+        &mut self,
+        resolution: HandoffResolution,
+        next_mode: ControlMode,
+    ) -> Result<(), CoreError> {
+        match self.state {
+            HandoffState::WaitingForHuman { .. } => {
+                self.last_resolution = Some(resolution);
+                self.state = HandoffState::Active { mode: next_mode };
+                Ok(())
+            }
+            HandoffState::Active { .. } => Err(CoreError::InvalidTransition(
+                "cannot resolve_from_human when not in WaitingForHuman state".to_owned(),
+            )),
+        }
+    }
+
     /// Resumes execution after human intervention completes, either restoring the previous mode
     /// or transitioning to an explicit `override_mode`.
+    ///
+    /// Delegates to [`Self::resolve_from_human`] with [`HandoffResolution::Approved`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidTransition`] if the controller is not currently in
+    /// [`HandoffState::WaitingForHuman`].
     pub fn resume_from_human(
         &mut self,
         override_mode: Option<ControlMode>,
@@ -183,7 +236,7 @@ impl HandoffController {
         match self.state {
             HandoffState::WaitingForHuman { previous_mode, .. } => {
                 let next = override_mode.unwrap_or(previous_mode);
-                self.state = HandoffState::Active { mode: next };
+                self.resolve_from_human(HandoffResolution::Approved, next)?;
                 Ok(next)
             }
             HandoffState::Active { .. } => Err(CoreError::InvalidTransition(
@@ -328,5 +381,54 @@ mod tests {
             .expect("should resume to original Collaborative mode");
         assert_eq!(resumed, ControlMode::Collaborative);
         assert!(controller.can_emit_agent_updates());
+        assert_eq!(
+            controller.last_resolution(),
+            Some(&HandoffResolution::Approved)
+        );
+    }
+
+    #[test]
+    fn resolve_from_human_records_approved_denied_and_cancelled_transitions() {
+        let mut controller = HandoffController::new(ControlMode::AutonomousAgent, true);
+        assert_eq!(controller.last_resolution(), None);
+
+        // Rejecting resolve while Active must fail without mutating last_resolution.
+        let err = controller
+            .resolve_from_human(HandoffResolution::Cancelled, ControlMode::HumanGui)
+            .expect_err("resolve_from_human must fail while Active");
+        assert!(matches!(err, CoreError::InvalidTransition(_)));
+        assert_eq!(controller.last_resolution(), None);
+
+        controller.request_human_intervention(HandoffReason::PaymentConfirmation);
+        controller
+            .resolve_from_human(
+                HandoffResolution::Denied {
+                    reason: Some("user declined checkout".to_owned()),
+                },
+                ControlMode::HumanGui,
+            )
+            .expect("denied resolution should transition to HumanGui");
+        assert_eq!(
+            controller.state(),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            }
+        );
+        assert!(!controller.can_emit_agent_updates());
+        assert_eq!(
+            controller.last_resolution(),
+            Some(&HandoffResolution::Denied {
+                reason: Some("user declined checkout".to_owned()),
+            })
+        );
+
+        controller.request_human_intervention(HandoffReason::TwoFactorAuth);
+        controller
+            .resolve_from_human(HandoffResolution::Cancelled, ControlMode::HumanGui)
+            .expect("cancelled resolution should succeed");
+        assert_eq!(
+            controller.last_resolution(),
+            Some(&HandoffResolution::Cancelled)
+        );
     }
 }

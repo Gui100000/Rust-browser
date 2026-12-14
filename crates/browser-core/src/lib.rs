@@ -7,6 +7,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(missing_docs)]
 
+pub mod audit;
 pub mod circuit_breaker;
 pub mod config;
 pub mod device;
@@ -19,6 +20,11 @@ pub mod tab;
 pub mod taint;
 pub mod url_policy;
 
+pub use audit::{
+    current_utc_timestamp_ms, redact_sensitive_text, ActorIdentity, AgentDisclosure,
+    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, InMemoryAuditSink,
+    DEFAULT_AUDIT_SINK_CAPACITY, MAX_DEBUG_SUMMARY_CHARS,
+};
 pub use circuit_breaker::{
     ActionClass, ActionSignature, AntiLoopCircuitBreaker, CircuitBreakerStatus,
     CompositeProgressFingerprint, MerkleCircuitBreaker, MutationOrigin,
@@ -29,7 +35,9 @@ pub use config::{
 };
 pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
 pub use error::CoreError;
-pub use handoff::{ControlMode, HandoffController, HandoffReason, HandoffState};
+pub use handoff::{
+    ControlMode, HandoffController, HandoffReason, HandoffResolution, HandoffState,
+};
 pub use hooks::{HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook};
 pub use rights::{
     DEFAULT_RIGHTS_CACHE_MAX_ENTRIES, DEFAULT_RIGHTS_CACHE_TTL, DEFAULT_RIGHTS_USER_AGENT,
@@ -42,7 +50,8 @@ pub use skills::{
     SkillRegistry,
 };
 pub use tab::{
-    InMemoryTabManager, SessionId, StoragePartitionId, TabId, TabManager, TabState, TabSummary,
+    ClearBrowsingDataScope, ErasureReceipt, InMemoryTabManager, SessionId, StoragePartitionId,
+    TabId, TabManager, TabState, TabSummary,
 };
 pub use taint::{
     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,

@@ -32,6 +32,18 @@ impl HtmlNormalizer {
         &self,
         input: &NormalizationInput,
     ) -> Result<FourChannelBundle, NormalizerError> {
+        let (bundle, manifests) = self.normalize_internal(input, true)?;
+        Ok(FourChannelBundle {
+            bundle,
+            manifests: manifests.unwrap_or_default(),
+        })
+    }
+
+    fn normalize_internal(
+        &self,
+        input: &NormalizationInput,
+        include_manifests: bool,
+    ) -> Result<(NormalizedBundle, Option<FourChannelManifests>), NormalizerError> {
         if !self.supports_mime(&input.mime_type) {
             return Err(NormalizerError::UnsupportedMimeType(
                 input.mime_type.clone(),
@@ -42,58 +54,30 @@ impl HtmlNormalizer {
         let bounds = compute_layout(&doc, 1280, 720);
         let semantic_graph = extract_semantic_graph_from_dom(&input.source_uri, &doc, &bounds);
 
-        let mut ctx = ExtractContext::default();
+        let mut ctx = ExtractContext {
+            manifests: include_manifests.then(FourChannelManifests::default),
+            ..ExtractContext::default()
+        };
         let root_id = doc.body_or_root();
         walk_dom(&doc, root_id, &mut ctx);
 
-        let markdown = normalize_markdown_spacing(&ctx.markdown);
-        let images: Vec<MediaManifestEntry> = ctx
-            .manifests
-            .images
-            .iter()
-            .map(|img| MediaManifestEntry {
-                uri: img.uri.clone(),
-                mime_type: img.mime_type.clone(),
-                alt_text: img.alt_text.clone(),
-            })
-            .collect();
-        let videos: Vec<MediaManifestEntry> = ctx
-            .manifests
-            .videos
-            .iter()
-            .map(|vid| MediaManifestEntry {
-                uri: vid.uri.clone(),
-                mime_type: vid.mime_type.clone(),
-                alt_text: vid.poster.clone(),
-            })
-            .collect();
-        let audios: Vec<MediaManifestEntry> = ctx
-            .manifests
-            .audios
-            .iter()
-            .map(|aud| MediaManifestEntry {
-                uri: aud.uri.clone(),
-                mime_type: aud.mime_type.clone(),
-                alt_text: aud.title.clone(),
-            })
-            .collect();
+        normalize_markdown_spacing_in_place(&mut ctx.markdown);
 
-        Ok(FourChannelBundle {
-            bundle: NormalizedBundle {
-                raw: RawChannel {
-                    source_uri: input.source_uri.clone(),
-                    mime_type: input.mime_type.clone(),
-                    content: input.content.clone(),
-                },
-                markdown,
-                semantic_graph,
-                code_blocks: ctx.code_blocks,
-                images,
-                videos,
-                audios,
+        let bundle = NormalizedBundle {
+            raw: RawChannel {
+                source_uri: input.source_uri.clone(),
+                mime_type: input.mime_type.clone(),
+                content: input.content.clone(),
             },
-            manifests: ctx.manifests,
-        })
+            markdown: ctx.markdown,
+            semantic_graph,
+            code_blocks: ctx.code_blocks,
+            images: ctx.images,
+            videos: ctx.videos,
+            audios: ctx.audios,
+        };
+
+        Ok((bundle, ctx.manifests))
     }
 }
 
@@ -109,7 +93,8 @@ impl DocumentNormalizer for HtmlNormalizer {
     }
 
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
-        Ok(self.normalize_four_channel(input)?.bundle)
+        let (bundle, _) = self.normalize_internal(input, false)?;
+        Ok(bundle)
     }
 }
 
@@ -117,7 +102,10 @@ impl DocumentNormalizer for HtmlNormalizer {
 struct ExtractContext {
     markdown: String,
     code_blocks: Vec<CodeBlock>,
-    manifests: FourChannelManifests,
+    images: Vec<MediaManifestEntry>,
+    videos: Vec<MediaManifestEntry>,
+    audios: Vec<MediaManifestEntry>,
+    manifests: Option<FourChannelManifests>,
 }
 
 fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
@@ -237,28 +225,35 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty())
                                         .map(str::to_owned);
-                                    let width =
-                                        el.attr("width").and_then(|v| v.parse::<u32>().ok());
-                                    let height =
-                                        el.attr("height").and_then(|v| v.parse::<u32>().ok());
-                                    let id = format!("img_{}", ctx.manifests.images.len() + 1);
                                     let mime_type = infer_media_mime(src, "image/png");
-                                    ctx.manifests.images.push(ImageManifestEntry {
-                                        id,
-                                        uri: src.to_owned(),
-                                        local_path: None,
-                                        mime_type,
-                                        width,
-                                        height,
-                                        alt_text: alt.clone(),
-                                        ocr_text: None,
-                                    });
                                     push_block_break(&mut ctx.markdown);
                                     ctx.markdown.push_str(&format!(
                                         "![{}]({})\n\n",
                                         alt.as_deref().unwrap_or(""),
                                         src
                                     ));
+                                    if let Some(manifests) = &mut ctx.manifests {
+                                        let width =
+                                            el.attr("width").and_then(|v| v.parse::<u32>().ok());
+                                        let height =
+                                            el.attr("height").and_then(|v| v.parse::<u32>().ok());
+                                        let id = format!("img_{}", manifests.images.len() + 1);
+                                        manifests.images.push(ImageManifestEntry {
+                                            id,
+                                            uri: src.to_owned(),
+                                            local_path: None,
+                                            mime_type: mime_type.clone(),
+                                            width,
+                                            height,
+                                            alt_text: alt.clone(),
+                                            ocr_text: None,
+                                        });
+                                    }
+                                    ctx.images.push(MediaManifestEntry {
+                                        uri: src.to_owned(),
+                                        mime_type,
+                                        alt_text: alt,
+                                    });
                                 }
                                 continue;
                             }
@@ -297,16 +292,23 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                     }
                                 }
                                 for (src, mime) in sources {
-                                    let id = format!("vid_{}", ctx.manifests.videos.len() + 1);
-                                    let keyframes = poster.iter().cloned().collect();
-                                    ctx.manifests.videos.push(VideoManifestEntry {
-                                        id,
+                                    if let Some(manifests) = &mut ctx.manifests {
+                                        let id = format!("vid_{}", manifests.videos.len() + 1);
+                                        let keyframes = poster.iter().cloned().collect();
+                                        manifests.videos.push(VideoManifestEntry {
+                                            id,
+                                            uri: src.clone(),
+                                            local_path: None,
+                                            mime_type: mime.clone(),
+                                            poster: poster.clone(),
+                                            duration_secs: None,
+                                            keyframes,
+                                        });
+                                    }
+                                    ctx.videos.push(MediaManifestEntry {
                                         uri: src,
-                                        local_path: None,
                                         mime_type: mime,
-                                        poster: poster.clone(),
-                                        duration_secs: None,
-                                        keyframes,
+                                        alt_text: poster.clone(),
                                     });
                                 }
                                 continue;
@@ -349,14 +351,21 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                     }
                                 }
                                 for (src, mime) in sources {
-                                    let id = format!("aud_{}", ctx.manifests.audios.len() + 1);
-                                    ctx.manifests.audios.push(AudioManifestEntry {
-                                        id,
+                                    if let Some(manifests) = &mut ctx.manifests {
+                                        let id = format!("aud_{}", manifests.audios.len() + 1);
+                                        manifests.audios.push(AudioManifestEntry {
+                                            id,
+                                            uri: src.clone(),
+                                            local_path: None,
+                                            mime_type: mime.clone(),
+                                            duration_secs: None,
+                                            title: title.clone(),
+                                        });
+                                    }
+                                    ctx.audios.push(MediaManifestEntry {
                                         uri: src,
-                                        local_path: None,
                                         mime_type: mime,
-                                        duration_secs: None,
-                                        title: title.clone(),
+                                        alt_text: title.clone(),
                                     });
                                 }
                                 continue;
@@ -763,43 +772,102 @@ fn push_block_break(md: &mut String) {
     }
 }
 
-fn normalize_markdown_spacing(md: &str) -> String {
-    // Collapse 3+ consecutive blank lines outside fenced code blocks while keeping
-    // fenced code block contents 100% untouched.
-    let mut out = String::with_capacity(md.len());
+fn normalize_markdown_spacing_in_place(md: &mut String) {
+    // Collapse 3+ consecutive blank lines outside fenced code blocks in place without
+    // allocating a second String, while keeping fenced code block contents 100% untouched.
+    if md.is_empty() {
+        return;
+    }
+
+    enum LineAction {
+        KeepVerbatim,
+        SingleBlank,
+        Drop,
+    }
+
+    let mut bytes = std::mem::take(md).into_bytes();
+    let len = bytes.len();
+    let mut read_pos = 0usize;
+    let mut write_pos = 0usize;
     let mut open_fence: Option<FenceDelimiter> = None;
     let mut blank_run = 0usize;
+    let mut needs_trailing_newline = false;
 
-    for line in md.split('\n') {
-        if let Some(fence) = open_fence {
-            // Preserve every single character inside code blocks verbatim.
-            out.push_str(line);
-            out.push('\n');
-            if is_closing_fence(line, fence) {
-                open_fence = None;
+    while read_pos <= len {
+        let line_start = read_pos;
+        let has_newline = match bytes[line_start..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                read_pos = line_start + rel + 1;
+                true
+            }
+            None => {
+                read_pos = len + 1;
+                false
+            }
+        };
+        let line_end = if has_newline { read_pos - 1 } else { len };
+
+        // Safe because `bytes` originated from a valid `String`, we only split on ASCII `\n`,
+        // and `write_pos <= line_start` ensures unread slices are never overwritten.
+        let action = {
+            let line = std::str::from_utf8(&bytes[line_start..line_end])
+                .expect("markdown slice between newlines is valid UTF-8");
+            if let Some(fence) = open_fence {
+                if is_closing_fence(line, fence) {
+                    open_fence = None;
+                    blank_run = 0;
+                }
+                LineAction::KeepVerbatim
+            } else if let Some((fence, _)) = parse_opening_fence(line) {
+                open_fence = Some(fence);
                 blank_run = 0;
+                LineAction::KeepVerbatim
+            } else if line.trim().is_empty() {
+                blank_run += 1;
+                if blank_run <= 1 && write_pos > 0 {
+                    LineAction::SingleBlank
+                } else {
+                    LineAction::Drop
+                }
+            } else {
+                blank_run = 0;
+                LineAction::KeepVerbatim
             }
-        } else if let Some((fence, _)) = parse_opening_fence(line) {
-            open_fence = Some(fence);
-            blank_run = 0;
-            out.push_str(line);
-            out.push('\n');
-        } else if line.trim().is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 && !out.is_empty() {
-                out.push('\n');
+        };
+
+        match action {
+            LineAction::KeepVerbatim => {
+                let line_len = line_end - line_start;
+                if write_pos != line_start {
+                    bytes.copy_within(line_start..line_end, write_pos);
+                }
+                write_pos += line_len;
+                if has_newline {
+                    bytes[write_pos] = b'\n';
+                    write_pos += 1;
+                } else {
+                    needs_trailing_newline = true;
+                }
             }
-        } else {
-            blank_run = 0;
-            out.push_str(line);
-            out.push('\n');
+            LineAction::SingleBlank => {
+                if has_newline {
+                    bytes[write_pos] = b'\n';
+                    write_pos += 1;
+                }
+            }
+            LineAction::Drop => {}
         }
     }
 
-    while out.ends_with("\n\n") {
-        out.pop();
+    bytes.truncate(write_pos);
+    if needs_trailing_newline {
+        bytes.push(b'\n');
     }
-    out
+    while bytes.ends_with(b"\n\n") {
+        bytes.pop();
+    }
+
+    *md = String::from_utf8(bytes).expect("compacted markdown remains valid UTF-8");
 }
 
 fn infer_media_mime(uri: &str, default_mime: &str) -> String {
@@ -1076,5 +1144,44 @@ mod tests {
             .normalize(&html_input(&html))
             .expect("deep html should normalize without stack overflow");
         assert!(bundle.markdown.contains("# Deep"));
+    }
+
+    #[test]
+    fn normalize_and_normalize_four_channel_produce_identical_bundles() {
+        let html = r#"<html><body>
+            <h1>Parity Check</h1>
+            <img src="https://cdn.test/pic.png" alt="Logo" width="120" height="80" />
+            <video poster="https://cdn.test/p.jpg"><source src="https://cdn.test/v.mp4" type="video/mp4" /></video>
+            <audio title="Track 1"><source src="https://cdn.test/a.ogg" type="audio/ogg" /></audio>
+        </body></html>"#;
+
+        let input = html_input(html);
+        let direct = HtmlNormalizer
+            .normalize(&input)
+            .expect("normalize should succeed");
+        let four_channel = HtmlNormalizer
+            .normalize_four_channel(&input)
+            .expect("normalize_four_channel should succeed");
+
+        assert_eq!(direct, four_channel.bundle);
+        assert_eq!(four_channel.manifests.images.len(), 1);
+        assert_eq!(four_channel.manifests.videos.len(), 1);
+        assert_eq!(four_channel.manifests.audios.len(), 1);
+    }
+
+    #[test]
+    fn in_place_markdown_spacing_compacts_blank_lines_and_preserves_fences() {
+        let mut s = String::from(
+            "\n\n# Heading\n\n\n\nParagraph 1\n   \n\t\nParagraph 2\n\n````python\ndef f():\n\n\n    return 1\n```\n    # still inside\n````\n\n\n\nTail",
+        );
+        normalize_markdown_spacing_in_place(&mut s);
+        assert_eq!(
+            s,
+            "# Heading\n\nParagraph 1\n\nParagraph 2\n\n````python\ndef f():\n\n\n    return 1\n```\n    # still inside\n````\n\nTail\n"
+        );
+
+        let mut only_blanks = String::from("   \n\n\t\n");
+        normalize_markdown_spacing_in_place(&mut only_blanks);
+        assert!(only_blanks.is_empty());
     }
 }

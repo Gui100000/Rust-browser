@@ -2,6 +2,9 @@ use browser_core::{BrowserConfig, config::validate_safe_url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Maximum accepted byte length for an encoded portable migration bundle (10 MiB).
+pub const MAX_PORTABLE_BUNDLE_BYTES: usize = 10 * 1024 * 1024;
+
 /// Errors returned during portable or desktop browser migration.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MigrationError {
@@ -22,6 +25,14 @@ pub enum MigrationError {
 
     #[error("invalid desktop profile path: {0}")]
     InvalidProfilePath(String),
+
+    #[error(
+        "portable migration bundle exceeds maximum size of {max_bytes} bytes (got {actual_bytes} bytes)"
+    )]
+    PayloadTooLarge {
+        actual_bytes: usize,
+        max_bytes: usize,
+    },
 }
 
 /// Cross-platform portable bookmark record.
@@ -85,6 +96,13 @@ impl PortableMigrator for JsonPortableMigrator {
     }
 
     fn import_bundle(&self, encoded: &str) -> Result<PortableMigrationBundle, MigrationError> {
+        if encoded.len() > MAX_PORTABLE_BUNDLE_BYTES {
+            return Err(MigrationError::PayloadTooLarge {
+                actual_bytes: encoded.len(),
+                max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+            });
+        }
+
         let bundle: PortableMigrationBundle = serde_json::from_str(encoded)
             .map_err(|err| MigrationError::Serialization(err.to_string()))?;
         if bundle.schema_version != 1 {
@@ -250,5 +268,40 @@ mod tests {
                 "expected history '{bad_url}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn import_bundle_rejects_oversized_payload_before_deserialization() {
+        let migrator = JsonPortableMigrator;
+        let oversized = " ".repeat(MAX_PORTABLE_BUNDLE_BYTES + 1);
+        assert_eq!(
+            migrator.import_bundle(&oversized),
+            Err(MigrationError::PayloadTooLarge {
+                actual_bytes: MAX_PORTABLE_BUNDLE_BYTES + 1,
+                max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn import_bundle_rejects_unsupported_version_and_malformed_json() {
+        let migrator = JsonPortableMigrator;
+
+        for bad_version in [0, 2, u32::MAX] {
+            let bundle = PortableMigrationBundle {
+                schema_version: bad_version,
+                ..PortableMigrationBundle::default()
+            };
+            let encoded = migrator.export_bundle(&bundle).expect("export");
+            assert_eq!(
+                migrator.import_bundle(&encoded),
+                Err(MigrationError::UnsupportedVersion(bad_version))
+            );
+        }
+
+        assert!(matches!(
+            migrator.import_bundle("{not valid json"),
+            Err(MigrationError::Serialization(_))
+        ));
     }
 }

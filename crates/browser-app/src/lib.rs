@@ -3,10 +3,15 @@
 //! Exposes [`BrowserApp`] as a clean library boundary so desktop binaries (`src/main.rs`)
 //! and mobile host shells (Android/iOS) can embed the same Headless + GUI hybrid runtime.
 
+#[cfg(feature = "desktop-profiles")]
+use std::path::Path;
+
 use agent_mcp::SharedStateOrchestrator;
 use browser_core::{
-    BrowserConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode,
-    InMemoryTabManager, TabId, TabManager, ViewportSize,
+    ActionSensitivity, BrowserConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode,
+    HookDecision, InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent,
+    LifecycleHook, SkillManifest, SkillRegistry, TabId, TabManager, TaintDecision, TaintFirewall,
+    TrustLevel, ViewportSize,
 };
 use browser_migrator::{JsonPortableMigrator, PortableMigrationBundle, PortableMigrator};
 use browser_ui::{HeadlessUiShell, LayoutMode, SafeAreaInsets, UiShell};
@@ -66,12 +71,31 @@ impl BrowserApp {
             .expect("validated initial homepage or about:blank should open");
 
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
-        let orchestrator = SharedStateOrchestrator::with_policies(
+        let hook_bus = InMemoryHookBus::with_enabled(config.agent.hooks_enabled);
+        #[cfg_attr(not(feature = "desktop-profiles"), allow(unused_mut))]
+        let mut orchestrator = SharedStateOrchestrator::with_policies(
             MockWebEngine::new(),
             initial_control_mode,
             taint_firewall,
             config.navigation.clone(),
-        );
+        )
+        .with_hook_bus(hook_bus)
+        .with_skills_enabled(config.agent.skills_enabled);
+
+        #[cfg(feature = "desktop-profiles")]
+        if config.agent.skills_enabled {
+            for dir in &config.agent.skill_directories {
+                let path = Path::new(dir);
+                if path.is_dir() {
+                    let _ = load_skills_from_dir_into(
+                        orchestrator.skill_registry_mut(),
+                        path,
+                        TrustLevel::TrustedSystem,
+                    );
+                }
+            }
+        }
+
         let ui = HeadlessUiShell::new(viewport, orchestrator.handoff().state());
 
         Self {
@@ -114,12 +138,117 @@ impl BrowserApp {
         self.tabs.close_tab(id)
     }
 
-    /// Normalizes a text/Markdown document through the workspace `file-normalizer` boundary.
+    /// Normalizes a text/Markdown document through the workspace `file-normalizer` boundary
+    /// and emits [`LifecycleEvent::On4ChannelNormalized`] on the lifecycle hook bus.
     pub fn normalize_document(
         &self,
         input: &NormalizationInput,
     ) -> Result<NormalizedBundle, file_normalizer::NormalizerError> {
-        self.normalizer.normalize(input)
+        let bundle = self.normalizer.normalize(input)?;
+        let _ = self
+            .orchestrator
+            .hook_bus()
+            .dispatch(&LifecycleEvent::On4ChannelNormalized {
+                source_uri: bundle.raw.source_uri.clone(),
+                mime_type: bundle.raw.mime_type.clone(),
+                markdown_len: bundle.markdown.len(),
+                code_block_count: bundle.code_blocks.len(),
+            });
+        Ok(bundle)
+    }
+
+    /// Evaluates a sensitive action against both [`DefaultTaintFirewall`] and registered
+    /// [`LifecycleEvent::OnSensitiveAction`] hooks.
+    ///
+    /// Hook decisions can escalate a policy decision (e.g., `Allow` -> `RequireHumanApproval`
+    /// or `Deny`) but can never weaken or bypass a [`TaintDecision::Deny`] from the taint firewall.
+    #[must_use]
+    pub fn evaluate_sensitive_action(
+        &self,
+        action: &str,
+        sensitivity: ActionSensitivity,
+        trust: TrustLevel,
+        provenance: &str,
+    ) -> TaintDecision {
+        let taint_decision = self.taint_firewall.evaluate(trust, sensitivity);
+        let hook_decision =
+            self.orchestrator
+                .hook_bus()
+                .dispatch(&LifecycleEvent::OnSensitiveAction {
+                    action: action.to_owned(),
+                    sensitivity,
+                    trust,
+                    provenance: provenance.to_owned(),
+                });
+
+        match taint_decision {
+            TaintDecision::Deny { reason } => TaintDecision::Deny { reason },
+            TaintDecision::RequireHumanApproval { reason } => match hook_decision {
+                HookDecision::Block { reason } => TaintDecision::Deny { reason },
+                HookDecision::Continue | HookDecision::RequireHumanApproval { .. } => {
+                    TaintDecision::RequireHumanApproval { reason }
+                }
+            },
+            TaintDecision::Allow => match hook_decision {
+                HookDecision::Continue => TaintDecision::Allow,
+                HookDecision::RequireHumanApproval { reason } => {
+                    TaintDecision::RequireHumanApproval { reason }
+                }
+                HookDecision::Block { reason } => TaintDecision::Deny { reason },
+            },
+        }
+    }
+
+    /// Returns a shared reference to the lifecycle hook bus.
+    #[must_use]
+    pub const fn hook_bus(&self) -> &InMemoryHookBus {
+        self.orchestrator.hook_bus()
+    }
+
+    /// Returns a mutable reference to the lifecycle hook bus.
+    pub fn hook_bus_mut(&mut self) -> &mut InMemoryHookBus {
+        self.orchestrator.hook_bus_mut()
+    }
+
+    /// Registers a [`LifecycleHook`] on the browser's lifecycle hook bus.
+    pub fn register_hook<H: LifecycleHook + 'static>(&mut self, hook: H) {
+        self.orchestrator.register_hook(hook);
+    }
+
+    /// Returns a shared reference to the `SKILL.md` registry.
+    #[must_use]
+    pub const fn skill_registry(&self) -> &InMemorySkillRegistry {
+        self.orchestrator.skill_registry()
+    }
+
+    /// Returns a mutable reference to the `SKILL.md` registry.
+    pub fn skill_registry_mut(&mut self) -> &mut InMemorySkillRegistry {
+        self.orchestrator.skill_registry_mut()
+    }
+
+    /// Parses and registers a UTF-8 `SKILL.md` workflow in the in-memory skill registry.
+    pub fn register_skill_markdown(
+        &mut self,
+        markdown: &str,
+        trust: TrustLevel,
+    ) -> Result<SkillManifest, CoreError> {
+        self.orchestrator
+            .skill_registry_mut()
+            .register_markdown(markdown, trust)
+    }
+
+    /// Scans a desktop filesystem directory for `SKILL.md` or `*.md` skill definitions
+    /// and registers them with [`TrustLevel::TrustedSystem`] provenance.
+    ///
+    /// Gated behind the `desktop-profiles` feature so Android and iOS builds stay
+    /// free of desktop filesystem assumptions.
+    #[cfg(feature = "desktop-profiles")]
+    pub fn load_skills_from_directory(&mut self, dir: &Path) -> Result<usize, CoreError> {
+        load_skills_from_dir_into(
+            self.orchestrator.skill_registry_mut(),
+            dir,
+            TrustLevel::TrustedSystem,
+        )
     }
 
     /// Exports a portable migration bundle safe for all targets (Desktop, Android, iOS).
@@ -162,6 +291,59 @@ impl BrowserApp {
             handoff_badge: self.ui.handoff_switch().status_badge.clone(),
         }
     }
+}
+
+#[cfg(feature = "desktop-profiles")]
+fn load_skills_from_dir_into(
+    registry: &mut InMemorySkillRegistry,
+    dir: &Path,
+    trust: TrustLevel,
+) -> Result<usize, CoreError> {
+    let entries = std::fs::read_dir(dir).map_err(|err| {
+        CoreError::ConfigError(format!(
+            "failed to read skill directory `{}`: {err}",
+            dir.display()
+        ))
+    })?;
+
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to inspect entry in `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        if path.is_file() {
+            let is_skill_file = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md") || name.ends_with(".md"));
+            if is_skill_file {
+                paths.push(path);
+            }
+        } else if path.is_dir() {
+            let nested = path.join("SKILL.md");
+            if nested.is_file() {
+                paths.push(nested);
+            }
+        }
+    }
+    paths.sort();
+
+    let mut loaded = 0usize;
+    for path in paths {
+        let content = std::fs::read_to_string(&path).map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to read skill file `{}`: {err}",
+                path.display()
+            ))
+        })?;
+        registry.register_markdown(&content, trust)?;
+        loaded += 1;
+    }
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -403,5 +585,173 @@ mod tests {
         }
 
         assert_eq!(app.status_summary().active_tab_count, 1);
+    }
+
+    #[test]
+    fn normalize_document_emits_on_4channel_normalized_hook() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingHook {
+            events: Arc<Mutex<Vec<LifecycleEvent>>>,
+        }
+
+        impl LifecycleHook for RecordingHook {
+            fn name(&self) -> &str {
+                "norm-recorder"
+            }
+
+            fn on_event(&self, event: &LifecycleEvent) -> HookDecision {
+                self.events
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .push(event.clone());
+                HookDecision::Continue
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        app.register_hook(RecordingHook {
+            events: Arc::clone(&events),
+        });
+
+        let input = NormalizationInput {
+            source_uri: "https://example.org/guide.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            content: "# Guide\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n".to_owned(),
+        };
+        let bundle = app
+            .normalize_document(&input)
+            .expect("markdown normalization should succeed");
+        assert_eq!(bundle.code_blocks.len(), 1);
+
+        let recorded = events.lock().expect("mutex");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            LifecycleEvent::On4ChannelNormalized {
+                source_uri: "https://example.org/guide.md".to_owned(),
+                mime_type: "text/markdown".to_owned(),
+                markdown_len: bundle.markdown.len(),
+                code_block_count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_sensitive_action_emits_hook_and_never_bypasses_taint_deny() {
+        use std::sync::{Arc, Mutex};
+
+        struct PolicyAuditHook {
+            events: Arc<Mutex<Vec<LifecycleEvent>>>,
+            block_delete: bool,
+        }
+
+        impl LifecycleHook for PolicyAuditHook {
+            fn name(&self) -> &str {
+                "sensitive-audit"
+            }
+
+            fn on_event(&self, event: &LifecycleEvent) -> HookDecision {
+                self.events
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .push(event.clone());
+                if let LifecycleEvent::OnSensitiveAction { action, .. } = event {
+                    if self.block_delete && action == "delete_account" {
+                        return HookDecision::Block {
+                            reason: "account deletion blocked by hook".to_owned(),
+                        };
+                    }
+                }
+                HookDecision::Continue
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut app = BrowserApp::new(
+            AppHostTarget::Android,
+            BrowserConfig::default(),
+            ViewportSize::new(390, 844, 3.0),
+        );
+        app.register_hook(PolicyAuditHook {
+            events: Arc::clone(&events),
+            block_delete: true,
+        });
+
+        // 1. UntrustedWebContent + PaymentOrDestructive -> TaintDecision::Deny (cannot be bypassed by hook returning Continue)
+        let denied = app.evaluate_sensitive_action(
+            "submit_payment",
+            ActionSensitivity::PaymentOrDestructive,
+            TrustLevel::UntrustedWebContent,
+            "dom:button#pay",
+        );
+        assert!(matches!(denied, TaintDecision::Deny { .. }));
+
+        // 2. UserDirect + delete_account -> TaintFirewall allows, but hook escalates to Deny
+        let hook_blocked = app.evaluate_sensitive_action(
+            "delete_account",
+            ActionSensitivity::PaymentOrDestructive,
+            TrustLevel::UserDirect,
+            "user:cli",
+        );
+        assert_eq!(
+            hook_blocked,
+            TaintDecision::Deny {
+                reason: "account deletion blocked by hook".to_owned()
+            }
+        );
+
+        // 3. UserDirect + read -> both allow
+        let allowed = app.evaluate_sensitive_action(
+            "read_dom",
+            ActionSensitivity::ReadOnly,
+            TrustLevel::UserDirect,
+            "user:cli",
+        );
+        assert_eq!(allowed, TaintDecision::Allow);
+
+        let recorded = events.lock().expect("mutex");
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded
+            .iter()
+            .all(|e| e.kind_name() == "on_sensitive_action"));
+    }
+
+    #[cfg(feature = "desktop-profiles")]
+    #[test]
+    fn desktop_profiles_loads_skills_from_directory() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rust_browser_skills_test_{}",
+            std::process::id()
+        ));
+        let nested_dir = temp_dir.join("nested-skill");
+        std::fs::create_dir_all(&nested_dir).expect("create temp skill dir");
+        std::fs::write(
+            nested_dir.join("SKILL.md"),
+            "---\nname: desktop-loaded\ndescription: Loaded from filesystem\n---\nInstructions",
+        )
+        .expect("write SKILL.md");
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let count = app
+            .load_skills_from_directory(&temp_dir)
+            .expect("loading skills from desktop directory should succeed");
+        assert_eq!(count, 1);
+        let loaded = app
+            .skill_registry()
+            .get("desktop-loaded")
+            .expect("loaded skill should be registered");
+        assert_eq!(loaded.description, "Loaded from filesystem");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

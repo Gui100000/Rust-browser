@@ -70,10 +70,48 @@ pub struct ResponsiveLayout {
 }
 
 impl ResponsiveLayout {
+    /// Clamps safe-area insets with saturating arithmetic so vertical insets remain below
+    /// `viewport.height` and horizontal insets remain below `viewport.width`.
+    const fn clamp_safe_area(viewport: ViewportSize, safe_area: SafeAreaInsets) -> SafeAreaInsets {
+        let max_vertical = viewport.height.saturating_sub(1);
+        let top = if safe_area.top < max_vertical {
+            safe_area.top
+        } else {
+            max_vertical
+        };
+        let remaining_vertical = max_vertical.saturating_sub(top);
+        let bottom = if safe_area.bottom < remaining_vertical {
+            safe_area.bottom
+        } else {
+            remaining_vertical
+        };
+
+        let max_horizontal = viewport.width.saturating_sub(1);
+        let left = if safe_area.left < max_horizontal {
+            safe_area.left
+        } else {
+            max_horizontal
+        };
+        let remaining_horizontal = max_horizontal.saturating_sub(left);
+        let right = if safe_area.right < remaining_horizontal {
+            safe_area.right
+        } else {
+            remaining_horizontal
+        };
+
+        SafeAreaInsets {
+            top,
+            bottom,
+            left,
+            right,
+        }
+    }
+
     /// Computes the responsive layout from a [`ViewportSize`] and [`SafeAreaInsets`].
     #[must_use]
     pub fn from_viewport(viewport: ViewportSize, safe_area: SafeAreaInsets) -> Self {
         let profile = DeviceProfile::from_viewport(viewport);
+        let safe_area = Self::clamp_safe_area(viewport, safe_area);
         match profile.form_factor {
             DeviceFormFactor::Desktop => Self {
                 form_factor: DeviceFormFactor::Desktop,
@@ -175,5 +213,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clamps_extreme_and_overflowing_safe_area_insets() {
+        let viewport = ViewportSize::new(390, 844, 3.0);
+
+        let max_insets = ResponsiveLayout::from_viewport(
+            viewport,
+            SafeAreaInsets {
+                top: u32::MAX,
+                bottom: u32::MAX,
+                left: u32::MAX,
+                right: u32::MAX,
+            },
+        );
+        assert!(max_insets.safe_area.top.saturating_add(max_insets.safe_area.bottom) < viewport.height);
+        assert!(max_insets.safe_area.left.saturating_add(max_insets.safe_area.right) < viewport.width);
+        assert_eq!(max_insets.safe_area.top, 843);
+        assert_eq!(max_insets.safe_area.bottom, 0);
+        assert_eq!(max_insets.safe_area.left, 389);
+        assert_eq!(max_insets.safe_area.right, 0);
+
+        let oversized = ResponsiveLayout::from_viewport(
+            viewport,
+            SafeAreaInsets {
+                top: 500,
+                bottom: 500,
+                left: 300,
+                right: 300,
+            },
+        );
+        assert_eq!(oversized.safe_area.top, 500);
+        assert_eq!(oversized.safe_area.bottom, 343);
+        assert_eq!(oversized.safe_area.left, 300);
+        assert_eq!(oversized.safe_area.right, 89);
+        assert!(oversized.safe_area.top + oversized.safe_area.bottom < viewport.height);
+        assert!(oversized.safe_area.left + oversized.safe_area.right < viewport.width);
+
+        let tiny = ResponsiveLayout::from_viewport(
+            ViewportSize::new(1, 1, 1.0),
+            SafeAreaInsets {
+                top: 10,
+                bottom: 10,
+                left: 10,
+                right: 10,
+            },
+        );
+        assert_eq!(tiny.safe_area, SafeAreaInsets::default());
+
+        let zero_literal = ResponsiveLayout::from_viewport(
+            ViewportSize {
+                width: 0,
+                height: 0,
+                scale_factor: 1.0,
+            },
+            SafeAreaInsets {
+                top: 10,
+                bottom: 10,
+                left: 10,
+                right: 10,
+            },
+        );
+        assert_eq!(zero_literal.safe_area, SafeAreaInsets::default());
     }
 }

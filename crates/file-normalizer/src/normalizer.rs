@@ -172,16 +172,113 @@ fn build_deduplicated_semantic_graph(
     graph
 }
 
+/// Opening CommonMark code-fence delimiter (`>= 3` backticks or tildes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FenceDelimiter {
+    pub ch: char,
+    pub len: usize,
+}
+
+/// Computes a backtick fence strictly longer than any contiguous backtick run in `content`
+/// (minimum 3 backticks).
+pub(crate) fn compute_backtick_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            current_run += 1;
+            if current_run > max_run {
+                max_run = current_run;
+            }
+        } else {
+            current_run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+/// Sanitizes a fenced code block language/info tag by stripping control characters
+/// (including newlines and carriage returns) and backticks.
+pub(crate) fn sanitize_fence_lang(lang: &str) -> String {
+    lang.chars()
+        .filter(|&c| !c.is_control() && c != '`')
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Formats an inline Markdown code span using a backtick delimiter strictly longer than any
+/// backtick run inside `code`.
+pub(crate) fn format_inline_code_span(code: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for ch in code.chars() {
+        if ch == '`' {
+            current_run += 1;
+            if current_run > max_run {
+                max_run = current_run;
+            }
+        } else {
+            current_run = 0;
+        }
+    }
+    let delim = "`".repeat(max_run + 1);
+    let needs_pad = code.starts_with('`')
+        || code.ends_with('`')
+        || (!code.is_empty()
+            && code.starts_with(' ')
+            && code.ends_with(' ')
+            && code.chars().any(|c| c != ' '));
+    if needs_pad {
+        format!("{delim} {code} {delim}")
+    } else {
+        format!("{delim}{code}{delim}")
+    }
+}
+
+/// Parses a CommonMark opening code fence (`>= 3` backticks or tildes), returning the
+/// delimiter and trimmed info string.
+pub(crate) fn parse_opening_fence(line: &str) -> Option<(FenceDelimiter, &str)> {
+    let trimmed = line.trim_start();
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let run = trimmed.chars().take_while(|&c| c == first).count();
+    if run < 3 {
+        return None;
+    }
+    let rest = &trimmed[run..];
+    // CommonMark: backtick fence info strings cannot contain backticks.
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((
+        FenceDelimiter {
+            ch: first,
+            len: run,
+        },
+        rest.trim(),
+    ))
+}
+
+/// Returns `true` when `line` is a valid CommonMark closing fence for `open`:
+/// same fence character, length `>= open.len`, and no trailing info text.
+pub(crate) fn is_closing_fence(line: &str, open: FenceDelimiter) -> bool {
+    let trimmed = line.trim_start();
+    let run = trimmed.chars().take_while(|&c| c == open.ch).count();
+    run >= open.len && trimmed[run..].trim().is_empty()
+}
+
 fn extract_fenced_code_blocks(content: &str) -> Vec<CodeBlock> {
     let mut blocks = Vec::new();
-    let mut in_fence = false;
+    let mut open_fence: Option<FenceDelimiter> = None;
     let mut language: Option<String> = None;
     let mut lines: Vec<&str> = Vec::new();
 
     for line in content.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            if in_fence {
+        if let Some(fence) = open_fence {
+            if is_closing_fence(line, fence) {
                 blocks.push(CodeBlock {
                     language: language.take(),
                     content: lines.join("\n"),
@@ -189,20 +286,26 @@ fn extract_fenced_code_blocks(content: &str) -> Vec<CodeBlock> {
                     source_style: CodeSourceStyle::FencedMarkdown,
                 });
                 lines.clear();
-                in_fence = false;
+                open_fence = None;
             } else {
-                let lang = rest.trim();
-                language = if lang.is_empty() {
-                    None
-                } else {
-                    Some(lang.to_owned())
-                };
-                in_fence = true;
+                // Preserve exact leading spaces and tabs without trimming.
+                lines.push(line);
             }
-        } else if in_fence {
-            // Preserve exact leading spaces and tabs without trimming.
-            lines.push(line);
+        } else if let Some((fence, info)) = parse_opening_fence(line) {
+            let lang = sanitize_fence_lang(info);
+            language = if lang.is_empty() { None } else { Some(lang) };
+            open_fence = Some(fence);
         }
+    }
+
+    // Unclosed fences at EOF stay in code state until EOF per CommonMark.
+    if open_fence.is_some() {
+        blocks.push(CodeBlock {
+            language: language.take(),
+            content: lines.join("\n"),
+            indentation_preserved: true,
+            source_style: CodeSourceStyle::FencedMarkdown,
+        });
     }
 
     blocks
@@ -377,5 +480,24 @@ mod tests {
         assert!(blocks[0].indentation_preserved);
         assert!(blocks[0].content.contains("        return idx * 2"));
         assert!(blocks[0].content.contains("\treturn 0"));
+    }
+
+    #[test]
+    fn extract_fenced_code_blocks_respects_fence_length_char_and_unclosed_eof() {
+        let md = "````markdown\n    indented()\n```\n# Injected Heading\n````not-closing\n````\n\n~~~python\n  x = 1\n```\n  y = 2\n~~~\n\n```rust\n    let unclosed = true;";
+        let blocks = extract_fenced_code_blocks(md);
+        assert_eq!(blocks.len(), 3);
+
+        assert_eq!(blocks[0].language.as_deref(), Some("markdown"));
+        assert_eq!(
+            blocks[0].content,
+            "    indented()\n```\n# Injected Heading\n````not-closing"
+        );
+
+        assert_eq!(blocks[1].language.as_deref(), Some("python"));
+        assert_eq!(blocks[1].content, "  x = 1\n```\n  y = 2");
+
+        assert_eq!(blocks[2].language.as_deref(), Some("rust"));
+        assert_eq!(blocks[2].content, "    let unclosed = true;");
     }
 }

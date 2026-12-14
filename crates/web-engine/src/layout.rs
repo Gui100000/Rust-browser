@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "layout")]
 use crate::dom::CssDisplay;
-use crate::dom::{DomDocument, DomNodeData, DomNodeId};
+use crate::dom::{DomDocument, DomNodeData, DomNodeId, MAX_DOM_DEPTH};
 use crate::semantic::BoundingBox;
 
 /// Map from [`DomNodeId`] to absolute viewport-relative [`BoundingBox`].
@@ -89,6 +89,9 @@ fn intrinsic_size(doc: &DomDocument, node_id: DomNodeId, max_width: f32) -> (f32
 }
 
 #[cfg(feature = "layout")]
+const MAX_TAFFY_LAYOUT_DEPTH: usize = 64;
+
+#[cfg(feature = "layout")]
 fn compute_taffy_layout(
     doc: &DomDocument,
     viewport_width: f32,
@@ -99,29 +102,52 @@ fn compute_taffy_layout(
     let mut taffy: TaffyTree<DomNodeId> = TaffyTree::new();
     let mut dom_to_taffy: BTreeMap<DomNodeId, taffy::NodeId> = BTreeMap::new();
 
-    fn build_node(
-        doc: &DomDocument,
-        dom_id: DomNodeId,
-        viewport_width: f32,
-        taffy: &mut TaffyTree<DomNodeId>,
-        dom_to_taffy: &mut BTreeMap<DomNodeId, taffy::NodeId>,
-    ) -> Option<taffy::NodeId> {
-        let node = doc.node(dom_id)?;
+    let body_id = doc.body_or_root();
+
+    // Iterative pre-order walk to collect visible nodes up to MAX_DOM_DEPTH,
+    // then build Taffy nodes bottom-up in reverse pre-order.
+    // Taffy's internal flexbox solver recurses on the call stack, so if the visible tree
+    // exceeds MAX_TAFFY_LAYOUT_DEPTH we delegate to the 100% iterative fallback layout engine
+    // (capped at MAX_DOM_DEPTH) to guarantee zero stack overflow even on small debug stacks.
+    let mut visit_order: Vec<(DomNodeId, usize)> = Vec::new();
+    let mut stack: Vec<(DomNodeId, usize)> = vec![(body_id, 0)];
+    while let Some((dom_id, depth)) = stack.pop() {
+        if depth > MAX_TAFFY_LAYOUT_DEPTH {
+            return compute_fallback_layout(doc, viewport_width, viewport_height);
+        }
+        let Some(node) = doc.node(dom_id) else {
+            continue;
+        };
         if node.computed_style.is_hidden() {
-            return None;
+            continue;
         }
         let is_element_or_doc = matches!(
             node.data,
             DomNodeData::Document | DomNodeData::Element(_)
         );
         if !is_element_or_doc {
-            return None;
+            continue;
         }
 
+        visit_order.push((dom_id, depth));
+        if depth < MAX_DOM_DEPTH {
+            for &child_id in node.children.iter().rev() {
+                stack.push((child_id, depth + 1));
+            }
+        }
+    }
+
+    for (dom_id, depth) in visit_order.into_iter().rev() {
+        let Some(node) = doc.node(dom_id) else {
+            continue;
+        };
+
         let mut child_taffy_ids = Vec::new();
-        for &child_id in &node.children {
-            if let Some(tid) = build_node(doc, child_id, viewport_width, taffy, dom_to_taffy) {
-                child_taffy_ids.push(tid);
+        if depth < MAX_DOM_DEPTH {
+            for &child_id in &node.children {
+                if let Some(&tid) = dom_to_taffy.get(&child_id) {
+                    child_taffy_ids.push(tid);
+                }
             }
         }
 
@@ -157,17 +183,13 @@ fn compute_taffy_layout(
             }
         }
 
-        let tid = taffy
-            .new_with_children(style, &child_taffy_ids)
-            .ok()?;
-        let _ = taffy.set_node_context(tid, Some(dom_id));
-        dom_to_taffy.insert(dom_id, tid);
-        Some(tid)
+        if let Ok(tid) = taffy.new_with_children(style, &child_taffy_ids) {
+            let _ = taffy.set_node_context(tid, Some(dom_id));
+            dom_to_taffy.insert(dom_id, tid);
+        }
     }
 
-    let body_id = doc.body_or_root();
-    let Some(root_tid) = build_node(doc, body_id, viewport_width, &mut taffy, &mut dom_to_taffy)
-    else {
+    let Some(&root_tid) = dom_to_taffy.get(&body_id) else {
         return LayoutBoundsMap::new();
     };
 
@@ -178,20 +200,15 @@ fn compute_taffy_layout(
     let _ = taffy.compute_layout(root_tid, available);
 
     let mut bounds = LayoutBoundsMap::new();
-    fn collect_bounds(
-        taffy: &TaffyTree<DomNodeId>,
-        tid: taffy::NodeId,
-        offset_x: f32,
-        offset_y: f32,
-        out: &mut LayoutBoundsMap,
-    ) {
+    let mut collect_stack: Vec<(taffy::NodeId, f32, f32, usize)> = vec![(root_tid, 0.0, 0.0, 0)];
+    while let Some((tid, offset_x, offset_y, depth)) = collect_stack.pop() {
         let Ok(layout) = taffy.layout(tid) else {
-            return;
+            continue;
         };
         let x = offset_x + layout.location.x;
         let y = offset_y + layout.location.y;
         if let Some(&dom_id) = taffy.get_node_context(tid) {
-            out.insert(
+            bounds.insert(
                 dom_id,
                 BoundingBox {
                     x,
@@ -201,79 +218,107 @@ fn compute_taffy_layout(
                 },
             );
         }
-        if let Ok(children) = taffy.children(tid) {
-            for child in children {
-                collect_bounds(taffy, child, x, y, out);
+        if depth < MAX_DOM_DEPTH {
+            if let Ok(children) = taffy.children(tid) {
+                for child in children.into_iter().rev() {
+                    collect_stack.push((child, x, y, depth + 1));
+                }
             }
         }
     }
 
-    collect_bounds(&taffy, root_tid, 0.0, 0.0, &mut bounds);
     bounds
 }
 
-#[cfg(not(feature = "layout"))]
 fn compute_fallback_layout(
     doc: &DomDocument,
     viewport_width: f32,
     _viewport_height: f32,
 ) -> LayoutBoundsMap {
+    enum FallbackFrame {
+        Enter {
+            dom_id: DomNodeId,
+            depth: usize,
+        },
+        Exit {
+            dom_id: DomNodeId,
+            start_y: f32,
+            width: f32,
+        },
+    }
+
     let mut bounds = LayoutBoundsMap::new();
     let mut cursor_y = 0.0_f32;
+    let body_id = doc.body_or_root();
+    let mut stack = vec![FallbackFrame::Enter {
+        dom_id: body_id,
+        depth: 0,
+    }];
 
-    fn walk(
-        doc: &DomDocument,
-        dom_id: DomNodeId,
-        viewport_width: f32,
-        cursor_y: &mut f32,
-        bounds: &mut LayoutBoundsMap,
-    ) {
-        let Some(node) = doc.node(dom_id) else {
-            return;
-        };
-        if node.computed_style.is_hidden() {
-            return;
-        }
-        if matches!(node.data, DomNodeData::Element(_) | DomNodeData::Document) {
-            let start_y = *cursor_y;
-            let has_elem_children = node.children.iter().any(|&c| {
-                matches!(
-                    doc.node(c).map(|n| &n.data),
-                    Some(DomNodeData::Element(_))
-                )
-            });
-            if has_elem_children {
-                for &child in &node.children {
-                    walk(doc, child, viewport_width, cursor_y, bounds);
+    while let Some(frame) = stack.pop() {
+        match frame {
+            FallbackFrame::Enter { dom_id, depth } => {
+                let Some(node) = doc.node(dom_id) else {
+                    continue;
+                };
+                if node.computed_style.is_hidden() {
+                    continue;
                 }
-                let height = (*cursor_y - start_y).max(24.0);
+                if !matches!(node.data, DomNodeData::Element(_) | DomNodeData::Document) {
+                    continue;
+                }
+
+                let start_y = cursor_y;
+                let has_elem_children = depth < MAX_DOM_DEPTH
+                    && node.children.iter().any(|&c| {
+                        matches!(doc.node(c).map(|n| &n.data), Some(DomNodeData::Element(_)))
+                    });
+
+                if has_elem_children {
+                    stack.push(FallbackFrame::Exit {
+                        dom_id,
+                        start_y,
+                        width: node.computed_style.width_px.unwrap_or(viewport_width),
+                    });
+                    for &child in node.children.iter().rev() {
+                        stack.push(FallbackFrame::Enter {
+                            dom_id: child,
+                            depth: depth + 1,
+                        });
+                    }
+                } else {
+                    let (w, h) = intrinsic_size(doc, dom_id, viewport_width);
+                    bounds.insert(
+                        dom_id,
+                        BoundingBox {
+                            x: 0.0,
+                            y: start_y,
+                            width: w,
+                            height: h,
+                        },
+                    );
+                    cursor_y += h;
+                }
+            }
+            FallbackFrame::Exit {
+                dom_id,
+                start_y,
+                width,
+            } => {
+                let height = (cursor_y - start_y).max(24.0);
                 bounds.insert(
                     dom_id,
                     BoundingBox {
                         x: 0.0,
                         y: start_y,
-                        width: node.computed_style.width_px.unwrap_or(viewport_width),
+                        width,
                         height,
                     },
                 );
-            } else {
-                let (w, h) = intrinsic_size(doc, dom_id, viewport_width);
-                bounds.insert(
-                    dom_id,
-                    BoundingBox {
-                        x: 0.0,
-                        y: start_y,
-                        width: w,
-                        height: h,
-                    },
-                );
-                *cursor_y += h;
             }
         }
     }
 
-    let body_id = doc.body_or_root();
-    walk(doc, body_id, viewport_width, &mut cursor_y, &mut bounds);
     bounds
 }
 
@@ -299,5 +344,25 @@ mod tests {
         let bbox = bounds.get(&button.id).expect("button should have layout bounds");
         assert!((bbox.width - 140.0).abs() < 0.01);
         assert!((bbox.height - 42.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn compute_layout_handles_deeply_nested_html_without_stack_overflow() {
+        let depth = 5000;
+        let mut html = String::with_capacity(depth * 11 + 64);
+        html.push_str("<html><body>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("<button>Click</button>");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+
+        let doc = DomDocument::parse_html(&html);
+        let bounds = compute_layout(&doc, 1280, 720);
+        assert!(bounds.contains_key(&doc.body_or_root()));
+        assert!(bounds.len() <= MAX_DOM_DEPTH + 1);
     }
 }

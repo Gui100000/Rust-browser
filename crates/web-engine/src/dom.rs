@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 /// Index into [`DomDocument::nodes`].
 pub type DomNodeId = usize;
 
+/// Maximum DOM/graph traversal depth enforced across iterative tree walks.
+pub const MAX_DOM_DEPTH: usize = 512;
+
 /// CSS `white-space` computed value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -258,18 +261,23 @@ impl DomDocument {
     }
 
     fn collect_text_into(&self, id: DomNodeId, out: &mut String) {
-        let Some(node) = self.nodes.get(id) else {
-            return;
-        };
-        match &node.data {
-            DomNodeData::Text(t) => out.push_str(t),
-            DomNodeData::Element(el) if matches!(el.tag_name.as_str(), "script" | "style") => {}
-            DomNodeData::Element(_) | DomNodeData::Document => {
-                for &child in &node.children {
-                    self.collect_text_into(child, out);
+        let mut stack = vec![(id, 0usize)];
+        while let Some((curr_id, depth)) = stack.pop() {
+            let Some(node) = self.nodes.get(curr_id) else {
+                continue;
+            };
+            match &node.data {
+                DomNodeData::Text(t) => out.push_str(t),
+                DomNodeData::Element(el) if matches!(el.tag_name.as_str(), "script" | "style") => {}
+                DomNodeData::Element(_) | DomNodeData::Document => {
+                    if depth < MAX_DOM_DEPTH {
+                        for &child in node.children.iter().rev() {
+                            stack.push((child, depth + 1));
+                        }
+                    }
                 }
+                DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
             }
-            DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
         }
     }
 
@@ -349,64 +357,71 @@ impl DomDocument {
 
     fn compute_subtree_styles(
         &mut self,
-        node_id: DomNodeId,
-        parent_style: &ComputedStyle,
+        root_id: DomNodeId,
+        root_parent_style: &ComputedStyle,
         rules: &[CssRule],
     ) {
-        let mut style = ComputedStyle {
-            display: CssDisplay::Block,
-            visibility_hidden: parent_style.visibility_hidden,
-            white_space: parent_style.white_space,
-            font_family: parent_style.font_family.clone(),
-            width_px: None,
-            height_px: None,
-            flex_direction_row: true,
-            padding_px: 0.0,
-            margin_px: 0.0,
-        };
+        let mut stack: Vec<(DomNodeId, ComputedStyle, usize)> =
+            vec![(root_id, root_parent_style.clone(), 0)];
 
-        let children = self
-            .nodes
-            .get(node_id)
-            .map(|n| n.children.clone())
-            .unwrap_or_default();
+        while let Some((node_id, parent_style, depth)) = stack.pop() {
+            let mut style = ComputedStyle {
+                display: CssDisplay::Block,
+                visibility_hidden: parent_style.visibility_hidden,
+                white_space: parent_style.white_space,
+                font_family: parent_style.font_family.clone(),
+                width_px: None,
+                height_px: None,
+                flex_direction_row: true,
+                padding_px: 0.0,
+                margin_px: 0.0,
+            };
 
-        if let Some(DomNode {
-            data: DomNodeData::Element(ref el),
-            ..
-        }) = self.nodes.get(node_id)
-        {
-            // Apply UA defaults based on HTML tag.
-            apply_ua_defaults(el, &mut style);
+            let children = self
+                .nodes
+                .get(node_id)
+                .map(|n| n.children.clone())
+                .unwrap_or_default();
 
-            // Apply matching stylesheet rules in specificity order.
-            let mut matched: Vec<(u32, usize, &CssRule)> = Vec::new();
-            for (order, rule) in rules.iter().enumerate() {
-                if let Some(spec) = self.selector_matches(node_id, &rule.selector) {
-                    matched.push((spec, order, rule));
+            if let Some(DomNode {
+                data: DomNodeData::Element(ref el),
+                ..
+            }) = self.nodes.get(node_id)
+            {
+                // Apply UA defaults based on HTML tag.
+                apply_ua_defaults(el, &mut style);
+
+                // Apply matching stylesheet rules in specificity order.
+                let mut matched: Vec<(u32, usize, &CssRule)> = Vec::new();
+                for (order, rule) in rules.iter().enumerate() {
+                    if let Some(spec) = self.selector_matches(node_id, &rule.selector) {
+                        matched.push((spec, order, rule));
+                    }
+                }
+                matched.sort_by_key(|(spec, order, _)| (*spec, *order));
+                for (_, _, rule) in matched {
+                    for (prop, val) in &rule.declarations {
+                        apply_css_declaration(prop, val, &mut style);
+                    }
+                }
+
+                // Apply inline `style="..."` with highest specificity.
+                if let Some(inline) = el.attr("style") {
+                    for (prop, val) in parse_css_declarations(inline) {
+                        apply_css_declaration(&prop, &val, &mut style);
+                    }
                 }
             }
-            matched.sort_by_key(|(spec, order, _)| (*spec, *order));
-            for (_, _, rule) in matched {
-                for (prop, val) in &rule.declarations {
-                    apply_css_declaration(prop, val, &mut style);
-                }
+
+            if let Some(node) = self.nodes.get_mut(node_id) {
+                node.computed_style = style.clone();
             }
 
-            // Apply inline `style="..."` with highest specificity.
-            if let Some(inline) = el.attr("style") {
-                for (prop, val) in parse_css_declarations(inline) {
-                    apply_css_declaration(&prop, &val, &mut style);
+            if depth < MAX_DOM_DEPTH {
+                for child in children.into_iter().rev() {
+                    stack.push((child, style.clone(), depth + 1));
                 }
             }
-        }
-
-        if let Some(node) = self.nodes.get_mut(node_id) {
-            node.computed_style = style.clone();
-        }
-
-        for child in children {
-            self.compute_subtree_styles(child, &style, rules);
         }
     }
 
@@ -464,8 +479,9 @@ impl DomDocument {
             return None;
         };
 
-        // Strip pseudo-classes like :hover, :first-child for static matching.
-        let base = compound.split(':').next().unwrap_or(compound).trim();
+        // Strip pseudo-classes like :hover, :first-child for static matching,
+        // ignoring colons inside `[...]` attribute selectors or quoted strings.
+        let base = strip_pseudo_classes(compound);
         if base.is_empty() || base == "*" {
             return Some(0);
         }
@@ -518,7 +534,23 @@ impl DomDocument {
                 b'[' => {
                     i += 1;
                     let start = i;
-                    while i < bytes.len() && bytes[i] != b']' {
+                    let mut quote: Option<u8> = None;
+                    let mut escaped = false;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if let Some(q) = quote {
+                            if escaped {
+                                escaped = false;
+                            } else if b == b'\\' {
+                                escaped = true;
+                            } else if b == q {
+                                quote = None;
+                            }
+                        } else if b == b'"' || b == b'\'' {
+                            quote = Some(b);
+                        } else if b == b']' {
+                            break;
+                        }
                         i += 1;
                     }
                     let expr = &base[start..i];
@@ -527,7 +559,7 @@ impl DomDocument {
                     }
                     if let Some((attr_name, expected)) = expr.split_once('=') {
                         let attr_name = attr_name.trim().to_ascii_lowercase();
-                        let expected = expected.trim().trim_matches('"').trim_matches('\'');
+                        let expected = unquote_attr_value(expected.trim());
                         if el.attr(&attr_name) != Some(expected) {
                             return None;
                         }
@@ -709,22 +741,59 @@ pub fn parse_css_declarations(decls: &str) -> Vec<(String, String)> {
     out
 }
 
-fn strip_css_comments(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+fn strip_pseudo_classes(compound: &str) -> &str {
+    let bytes = compound.as_bytes();
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
             }
-            i = (i + 2).min(bytes.len());
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'[' {
+            bracket_depth += 1;
+        } else if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if b == b':' && bracket_depth == 0 {
+            return compound[..i].trim();
         }
     }
+
+    compound.trim()
+}
+
+fn unquote_attr_value(value: &str) -> &str {
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("*/") {
+            rest = &after_open[end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1042,5 +1111,79 @@ mod tests {
             .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("hidden-box")))
             .expect("hidden-box should exist");
         assert!(hidden.computed_style.is_hidden());
+    }
+
+    #[test]
+    fn strip_css_comments_preserves_multibyte_utf8_and_handles_unclosed_comments() {
+        let css = r#"
+            /* コメント café 🚀 */
+            .café { font-family: "Noto Sans JP", "Fira Code", monospace; /* 日本語 */ }
+            .emoji-🚀 { display: none; }
+            /* unclosed comment with UTF-8 漢字 🎉
+        "#;
+        let rules = parse_css_rules(css);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].selector, ".café");
+        assert_eq!(
+            rules[0].declarations[0].1,
+            "\"Noto Sans JP\", \"Fira Code\", monospace"
+        );
+        assert_eq!(rules[1].selector, ".emoji-🚀");
+        assert_eq!(rules[1].declarations[0], ("display".to_owned(), "none".to_owned()));
+    }
+
+    #[test]
+    fn compound_selector_matches_colons_and_brackets_inside_attribute_selectors() {
+        let html = r#"<html><head><style>
+            a[href="https://example.com"] { display: none; }
+            div[data-url="http://foo:8080"]:hover { white-space: pre; }
+            span[data-expr="a]b:c"] { visibility: hidden; }
+        </style></head><body>
+            <a id="ext" href="https://example.com">External</a>
+            <div id="api" data-url="http://foo:8080">  code</div>
+            <span id="expr" data-expr="a]b:c">secret</span>
+        </body></html>"#;
+
+        let doc = DomDocument::parse_html(html);
+
+        let ext = doc
+            .nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("ext")))
+            .expect("ext link should exist");
+        assert_eq!(ext.computed_style.display, CssDisplay::None);
+
+        let api = doc
+            .nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("api")))
+            .expect("api div should exist");
+        assert_eq!(api.computed_style.white_space, CssWhiteSpace::Pre);
+
+        let expr = doc
+            .nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("expr")))
+            .expect("expr span should exist");
+        assert!(expr.computed_style.visibility_hidden);
+    }
+
+    #[test]
+    fn deeply_nested_html_does_not_overflow_stack_during_parse_or_text_collection() {
+        let depth = 5000;
+        let mut html = String::with_capacity(depth * 11 + 64);
+        html.push_str("<html><body>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("deep leaf");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+
+        let doc = DomDocument::parse_html(&html);
+        assert!(doc.nodes.len() > depth);
+        let _ = doc.collect_text(doc.body_or_root());
     }
 }

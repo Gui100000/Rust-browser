@@ -6,7 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::normalizer::NormalizerError;
+use crate::normalizer::{
+    FenceDelimiter, NormalizerError, is_closing_fence, parse_opening_fence,
+};
 
 /// Token-bounded slice of a normalized Markdown document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +43,7 @@ pub fn slice_markdown_into_chunks(
     let mut current_heading: Option<String> = None;
     let mut prose_buf = String::new();
     let mut code_buf = String::new();
-    let mut in_fence = false;
+    let mut open_fence: Option<FenceDelimiter> = None;
 
     let flush_prose = |chunks: &mut Vec<DocumentChunk>,
                        prose_buf: &mut String,
@@ -65,8 +67,8 @@ pub fn slice_markdown_into_chunks(
     };
 
     for line in markdown.split('\n') {
-        if line.trim_start().starts_with("```") {
-            if in_fence {
+        if let Some(fence) = open_fence {
+            if is_closing_fence(line, fence) {
                 code_buf.push_str(line);
                 let tokens = code_buf.len().div_ceil(4);
                 let chunk_id = format!("{source_uri}#chunk_{}", chunks.len() + 1);
@@ -78,19 +80,19 @@ pub fn slice_markdown_into_chunks(
                     is_code: true,
                     estimated_tokens: tokens,
                 });
-                in_fence = false;
+                open_fence = None;
             } else {
-                flush_prose(&mut chunks, &mut prose_buf, &current_heading);
                 code_buf.push_str(line);
                 code_buf.push('\n');
-                in_fence = true;
             }
             continue;
         }
 
-        if in_fence {
+        if let Some((fence, _)) = parse_opening_fence(line) {
+            flush_prose(&mut chunks, &mut prose_buf, &current_heading);
             code_buf.push_str(line);
             code_buf.push('\n');
+            open_fence = Some(fence);
             continue;
         }
 
@@ -107,7 +109,7 @@ pub fn slice_markdown_into_chunks(
         prose_buf.push('\n');
     }
 
-    if in_fence && !code_buf.is_empty() {
+    if open_fence.is_some() && !code_buf.is_empty() {
         let tokens = code_buf.len().div_ceil(4);
         let chunk_id = format!("{source_uri}#chunk_{}", chunks.len() + 1);
         chunks.push(DocumentChunk {
@@ -341,5 +343,22 @@ mod tests {
             .expect("bm25 search should succeed");
         assert!(!hits.is_empty());
         assert!(hits[0].content.contains("taint firewall"));
+    }
+
+    #[test]
+    fn embedded_triple_backticks_do_not_break_longer_fence_or_overwrite_heading() {
+        let md = "# Real Heading\n\n````markdown\n    preserved_indent()\n```\n# Injected Heading\n````trailing-info-ignored\n````\n\nAfter code prose.\n";
+        let chunks = slice_markdown_into_chunks("https://docs.test/fence", md, 64);
+
+        let code_chunks: Vec<_> = chunks.iter().filter(|c| c.is_code).collect();
+        assert_eq!(code_chunks.len(), 1);
+        assert!(code_chunks[0].content.contains("    preserved_indent()"));
+        assert!(code_chunks[0].content.contains("# Injected Heading"));
+
+        let after_prose = chunks
+            .iter()
+            .find(|c| !c.is_code && c.content.contains("After code prose."))
+            .expect("trailing prose chunk should exist");
+        assert_eq!(after_prose.heading.as_deref(), Some("Real Heading"));
     }
 }

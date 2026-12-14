@@ -11,10 +11,11 @@ description = "Bidirectional browser migration with platform-gated desktop profi
 [features]
 default = ["desktop-profiles"]
 # Desktop-only local profile scraping (Linux/Windows/macOS). Disable on mobile (Android/iOS).
-desktop-profiles = []
+desktop-profiles = ["dep:zeroize"]
 
 [dependencies]
 browser-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"], optional = true }

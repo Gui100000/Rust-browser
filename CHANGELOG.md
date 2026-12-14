@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming). Entries under `[Unreleased]` summarize verified milestones implemented on `main`; concrete network transports, live GPU/GUI chrome, desktop profile scrapers, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #126 (`9d89df89`); concrete desktop CLI `main.rs` event-loop runner, live `rmcp`/CDP/HTTPS network transports, desktop profile scrapers, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Extracted sans-I/O `GovernanceCore` (`governance_core.rs`) bringing `AsyncSharedStateOrchestrator` to 100% governance parity with `SharedStateOrchestrator`, added consolidation accessors, seeded default built-in Modern Web Guidance skills, and eliminated all production `.expect()` panics (PR #109, #112).
   - Added step-by-step action checkpointing and human-directed rollback in `agent-mcp`.
   - Added a multi-agent and non-agentic LLM bridge with live human inspection and session handoff workspace with action-log/pre-auth MCP wiring in `agent-mcp`.
+  - Added Pure-Rust `WasmiWasiSandbox` adapter (`wasi_runtime.rs`), fail-closed `UnavailableWasiSandbox` fallback, and bounded canonical RFC 4648 base64 `module_bytes` decoding (`decode_base64_bounded`) for MCP `run_wasi_tool` execution in `agent-mcp` (PR #121).
 - **Browsing Stores, WASI/Terminal Sandbox, Action Logs, Pre-Authorizations & App Wiring (`browser-core`, `browser-app`, `agent-mcp`):**
   - Added per-tab navigation history stack (`tab.rs`), `BookmarkStore`, `BrowsingHistoryStore` (with query secret redaction), and `DownloadRegistry` (`browsing.rs`) in `browser-core` (PR #102).
   - Added Pure-Rust `WasiSandbox` and desktop-gated `TerminalBackend` / `DesktopOsTerminalRunner` with HITL approval boundaries wired across `browser-core`, `browser-app`, and `agent-mcp`.
@@ -36,16 +37,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added granular pre-authorization policies, risk/trust scoring, and agent OAuth/cookie vault storage in `browser-core`.
   - Added built-in Modern Web Guidance `SKILL.md` profiles in `browser-core`.
   - Wired `BrowserApp` end-to-end across pre-auth/OAuth vault, AI inspector/rollback, segmented action logs, site describer, web page translation, format converter, granular capture, core browsing controls/drawers, built-in Modern Web Guidance skills, and non-panicking startup (PR #106, #113).
+  - Consolidated `BrowserApp` engine and subsystems into `SharedStateOrchestrator<PureRustWebEngine>` (PR #119) and embedded/wired `HostBridgeState` in `BrowserApp` for main-thread ADR 0004 host integration (PR #123).
 - **UI, Accessibility, Mobile FFI & Migration Foundations (`browser-ui`, `browser-app-ffi`, `browser-migrator`):**
   - Added responsive Desktop/Tablet/Phone layout breakpoints (`DeviceFormFactor`), unified input routing, opt-in AccessKit `0.25.2` chrome+viewport bridge (`AccessKitBridge`), WCAG 2.2 preferences (`prefers_reduced_motion`, `font_scale`, BCP 47 `lang`), HiDPI `scale_factor` propagation, and main-thread `UiHost` boundary (ADR 0004).
   - Added human browser UX/UI controls (`browsing.rs`), granular pre-auth prompts (`safety_prompt.rs`), live AI inspector/rollback (`ai_inspector.rs`), segmented action log viewer (`action_log_ui.rs`), and Landscape/Portrait responsive ergonomics in `browser-ui` (PR #99).
+  - Added opt-in `gui-wgpu` feature in `browser-ui` providing main-thread `!Send + !Sync` `WgpuEguiUiHost` (`wgpu_host/` submodules) with `egui 0.38`, `wgpu 30`, `winit 0.30`, and `AccessKit 0.25.2` (`accesskit_winit`) integration per ADR 0004 (PR #125).
   - Expanded the `browser-app-ffi` mobile C-ABI bridge (`include/browser_app_ffi.h`, `src/lib.rs`) with tabs, viewport/orientation/safe-area, touch/overlay dismissal, handoff, pre-auth, and WCAG 2.2 `AccessibilitySnapshot` support (PR #101).
   - Added portable JSON migration (`JsonPortableMigrator`), Argon2id + XChaCha20Poly1305 encrypted exports (`EncryptedPortableBundle`), Pure-Rust Netscape HTML & RFC 4180 CSV import/export, and a zero-dependency read-only SQLite 3 B-tree parser (`sqlite_reader`).
 - **Community Health, Release Automation, SEO & Adversarial QA:**
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1), `SUPPORT.md`, `CHANGELOG.md`, `llms.txt`, `.github/ISSUE_TEMPLATE/config.yml`, and `.github/release.yml`.
   - Added GitHub SEO metadata automation (`.github/repo-metadata.json`, 1280x640 `.github/social-preview.png`/`.svg`, `.github/workflows/repo-metadata-sync.yml`) and crates.io/docs.rs registry discovery metadata with sync validation across all 9 workspace crates (PR #104, #105).
   - Added post-merge `alignment-audit.yml` workflow and hardened `scripts/audit_repo_state.py` and `scripts/check_docs_sync.sh` (PR #100).
-  - Added adversarial security & regression test suites across `media-describer`, `browser-core`, `file-normalizer`, `web-engine`, and `agent-mcp` (PR #107, #108, #114, #116, #117).
+  - Added adversarial security & regression test suites across `media-describer`, `browser-core`, `file-normalizer`, `web-engine`, `agent-mcp`, and `browser-ui` (UX controls, WCAG 2.2, and responsive ergonomics) (PR #107, #108, #114, #116, #117, #118).
   - Configured cross-platform release packaging (6 targets, `browser-app-ffi` libraries, `cargo-about` notices, upstream `NOTICE`, CycloneDX 1.5 SBOMs, `SHA256SUMS.txt`) and rustdoc GitHub Pages artifact publishing in `.github/workflows/docs.yml`.
 
 ### Changed
@@ -53,6 +56,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Migrated the workspace to **Rust 2024** edition, pinned toolchain `1.100.1` (`rust-toolchain.toml`), enforced workspace safety lints, and added CI `rustfmt` verification.
 - Updated `.github/ISSUE_TEMPLATE/*.yml`, `.github/labeler.yml`, and `docs/github-automation.md` for full 9-crate workspace parity (including `browser-app-ffi`).
 - Refactored 4 oversized monolithic modules (`web-engine/src/backend.rs`, `web-engine/src/semantic.rs`, `file-normalizer/src/video.rs`, `browser-ui/src/accessibility.rs`) into 22 focused private submodules (`<1,000` lines each) preserving public APIs (PR #111).
+- Modularized `browser-migrator` (`desktop/`, `sqlite_reader/`, `portable/` submodules; PR #122), `file-normalizer::converter` (`converter/` submodules with production zero-panic audit; PR #124), and 5 monolithic `browser-core` modules (`action_log/`, `authorization/`, `browsing/`, `rights/`, `sandbox/` submodules; PR #126) while preserving public APIs.
 
 ### Fixed
 
@@ -62,5 +66,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Implemented fail-closed `DefaultTaintFirewall` with immutable `TaintedValue<T>`, non-pausable `AuditSink` / desktop-gated JSONL `FileAuditSink`, `ActorIdentity`, `AgentDisclosure`, scoped `clear_browsing_data` / `rotate_session`, RFC 9309 `robots.txt` & W3C TDM `RightsPolicyEvaluator`, BYOK `ApiKeyVault` / `TaintGuardedVault`, and Pure-Rust TLS provider policy (`TlsProviderProfile`, ADR 0005).
 - Hardened `sanitize_download_filename` in `browser-core` against Unicode bidirectional (bidi) override, zero-width spoofing, and dotfile/traversal attacks (PR #110), and added query secret redaction to `BrowsingHistoryStore` (PR #102).
-- Removed all production `.expect()` panics in `agent-mcp` (PR #112) and hardened `BrowserApp` startup to be non-panicking on invalid/unusual initial configuration (PR #113).
+- Removed all production `.expect()` panics in `agent-mcp` (PR #112), audited and removed production panic sites in `file-normalizer` (PR #124), and hardened `BrowserApp` startup to be non-panicking on invalid/unusual initial configuration (PR #113).
 - Enforced automated `cargo-deny`, `cargo-audit`, compliance doc sync (`scripts/check_docs_sync.sh`), and `THIRD_PARTY_LICENSES.md` freshness checks in CI.

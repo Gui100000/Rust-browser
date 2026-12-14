@@ -420,17 +420,19 @@ fn integration_canonical_aria_ir_compact_projection_adblock_toggle_and_wasm_cont
     let compact = graph.project_compact(96);
     assert!(compact.estimated_tokens() <= 96);
 
-    // Wasm validation and unsupported diagnostic contract
+    // Wasm validation and execution contract (executes under `wasmi`, degrades to stub without it)
     assert!(matches!(engine.execute_wasm(b"bad"), Err(EngineError::WasmError(_))));
     let wasm_res = engine
         .execute_wasm(b"\0asm\x01\x00\x00\x00")
         .expect("valid wasm magic header should return structured result");
-    assert!(!wasm_res.executed);
+    assert_eq!(wasm_res.executed, cfg!(feature = "wasmi"));
     assert_eq!(wasm_res.module_size_bytes, 8);
-    assert!(engine.diagnostics().iter().any(|d| {
-        d.category == WebFeatureCategory::WebAssembly
-            && d.severity == CompatibilitySeverity::Unsupported
-    }));
+    if !cfg!(feature = "wasmi") {
+        assert!(engine.diagnostics().iter().any(|d| {
+            d.category == WebFeatureCategory::WebAssembly
+                && d.severity == CompatibilitySeverity::Unsupported
+        }));
+    }
 
     // Adblock toggle and viewport-clipped Set-of-Mark on MockWebEngine
     let mut mock = MockWebEngine::new()
@@ -651,9 +653,15 @@ fn integration_pluggable_wasm_runtime_component_model_and_limits() {
         detect_wasm_binary_kind,
     };
 
-    // Default ValidatingWasmRuntime handles WASI Preview 2 Component Model binaries gracefully.
+    // Default runtime (`WasmiRuntime` with `wasmi` feature, `ValidatingWasmRuntime` without)
+    // handles WASI Preview 2 Component Model binaries gracefully.
     let mut engine = PureRustWebEngine::new();
-    assert_eq!(engine.wasm_runtime_kind(), WasmRuntimeKind::ValidatingStub);
+    let expected_default_kind = if cfg!(feature = "wasmi") {
+        WasmRuntimeKind::PureRustInterpreter
+    } else {
+        WasmRuntimeKind::ValidatingStub
+    };
+    assert_eq!(engine.wasm_runtime_kind(), expected_default_kind);
 
     let component_bytes = b"\0asm\x0d\x00\x01\x00";
     assert_eq!(
@@ -723,5 +731,59 @@ fn integration_pluggable_wasm_runtime_component_model_and_limits() {
     assert!(custom_res.executed);
     assert_eq!(custom_res.output.as_deref(), Some("ok:core"));
     assert!(custom_res.diagnostic.is_none());
+}
+
+#[cfg(feature = "wasmi")]
+#[test]
+fn integration_wasmi_runtime_executes_core_wasm_and_enforces_limits() {
+    use web_engine::{WasmExecutionLimits, WasmRuntimeKind, WasmiRuntime};
+
+    let mut engine = PureRustWebEngine::new();
+    assert_eq!(
+        engine.wasm_runtime_kind(),
+        WasmRuntimeKind::PureRustInterpreter
+    );
+
+    // Core Wasm module exporting `main() -> i32` returning 20 + 22 = 42.
+    let add_42_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
+    ];
+    let exec_res = engine
+        .execute_wasm(add_42_wasm)
+        .expect("WasmiRuntime should execute Core Wasm module");
+    assert!(exec_res.executed);
+    assert_eq!(exec_res.module_size_bytes, add_42_wasm.len());
+    assert_eq!(exec_res.output.as_deref(), Some("42"));
+    assert!(exec_res.diagnostic.is_none());
+
+    // Infinite loop traps deterministically on fuel exhaustion.
+    let loop_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+    ];
+    engine.set_wasm_limits(WasmExecutionLimits::default().with_max_fuel(500));
+    assert!(matches!(
+        engine.execute_wasm(loop_wasm),
+        Err(EngineError::WasmError(_))
+    ));
+
+    // Explicit WasmiRuntime injection also degrades gracefully on WASI Preview 2 Component Model.
+    let mut explicit = PureRustWebEngine::new().with_wasm_runtime(Box::new(WasmiRuntime::new()));
+    let comp_res = explicit
+        .execute_wasm(b"\0asm\x0d\x00\x01\x00")
+        .expect("component model binary should degrade gracefully");
+    assert!(!comp_res.executed);
+    assert!(explicit.diagnostics().iter().any(|d| {
+        d.category == WebFeatureCategory::WebAssembly
+            && d.severity == CompatibilitySeverity::Unsupported
+            && d.feature == "WebAssembly.ComponentModel"
+    }));
 }
 

@@ -9,9 +9,10 @@ publish = false
 description = "WebEngineBackend trait, DOM/ARIA semantic graph, deterministic Merkle diffing, and compatibility diagnostics."
 
 [features]
-default = ["js", "layout"]
+default = ["js", "layout", "wasmi"]
 js = ["dep:boa_engine", "dep:serde_json"]
 layout = ["dep:taffy"]
+wasmi = ["dep:wasmi"]
 # MPL-2.0 adblock-rust is strictly isolated behind this optional feature flag.
 adblock = ["dep:adblock"]
 
@@ -22,4 +23,5 @@ thiserror.workspace = true
 serde_json = { workspace = true, optional = true }
 boa_engine = { workspace = true, optional = true }
 taffy = { workspace = true, optional = true }
+wasmi = { workspace = true, optional = true }
 adblock = { workspace = true, optional = true }

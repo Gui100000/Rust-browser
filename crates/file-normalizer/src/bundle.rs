@@ -114,6 +114,70 @@ impl FourChannelBundle {
     }
 }
 
+/// Selects which channels to include in a [`ProjectedNormalizedBundle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelSelection {
+    pub raw: bool,
+    pub markdown: bool,
+    pub semantic_graph: bool,
+    pub code_blocks: bool,
+    pub media_manifests: bool,
+}
+
+impl Default for ChannelSelection {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl ChannelSelection {
+    /// Selects all channels (`raw`, `markdown`, `semantic_graph`, `code_blocks`, `media_manifests`).
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            raw: true,
+            markdown: true,
+            semantic_graph: true,
+            code_blocks: true,
+            media_manifests: true,
+        }
+    }
+
+    /// Selects a compact LLM grounding projection (`markdown` and `code_blocks` only).
+    #[must_use]
+    pub const fn llm_compact() -> Self {
+        Self {
+            raw: false,
+            markdown: true,
+            semantic_graph: false,
+            code_blocks: true,
+            media_manifests: false,
+        }
+    }
+}
+
+/// Projected view of a [`NormalizedBundle`] containing only requested channels.
+///
+/// Unselected channels are omitted from JSON serialization to eliminate payload amplification
+/// and reduce LLM token consumption.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ProjectedNormalizedBundle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<RawChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_graph: Option<SemanticGraph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_blocks: Option<Vec<CodeBlock>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<MediaManifestEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub videos: Option<Vec<MediaManifestEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audios: Option<Vec<MediaManifestEntry>>,
+}
+
 /// 4-channel normalized document bundle (`raw`, `markdown`, `semantic_graph`, `code_blocks`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedBundle {
@@ -127,6 +191,22 @@ pub struct NormalizedBundle {
 }
 
 impl NormalizedBundle {
+    /// Projects this bundle into a [`ProjectedNormalizedBundle`] containing only selected channels.
+    #[must_use]
+    pub fn project(&self, selection: ChannelSelection) -> ProjectedNormalizedBundle {
+        ProjectedNormalizedBundle {
+            raw: selection.raw.then(|| self.raw.clone()),
+            markdown: selection.markdown.then(|| self.markdown.clone()),
+            semantic_graph: selection
+                .semantic_graph
+                .then(|| self.semantic_graph.clone()),
+            code_blocks: selection.code_blocks.then(|| self.code_blocks.clone()),
+            images: selection.media_manifests.then(|| self.images.clone()),
+            videos: selection.media_manifests.then(|| self.videos.clone()),
+            audios: selection.media_manifests.then(|| self.audios.clone()),
+        }
+    }
+
     /// Converts lightweight [`MediaManifestEntry`] lists into default [`FourChannelManifests`].
     #[must_use]
     pub fn default_manifests(&self) -> FourChannelManifests {

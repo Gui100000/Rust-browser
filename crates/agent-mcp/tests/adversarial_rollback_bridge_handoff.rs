@@ -14,13 +14,13 @@ use std::task::{Context, Poll, Waker};
 use agent_mcp::{
     ActionActor, ActionCheckpointId, ActionRollbackJournal, ActionSnapshot, AgentError,
     AsyncMcpServerInterface, AsyncSharedStateOrchestrator, BridgeChannelId, BridgeError,
-    BridgeMessageRequest, HANDOFF_PACKET_SCHEMA_VERSION, HARD_MAX_HANDOFF_PACKETS,
-    HandoffArtifactRef, HandoffPacket, HandoffTabContext, HumanInspectionPolicy,
-    HumanInterventionAction, MAX_HANDOFF_ARTIFACTS, MAX_HANDOFF_ID_LEN, MAX_HANDOFF_LIST_ITEMS,
-    MAX_HANDOFF_TABS, MAX_ROLLBACK_REASON_LEN, McpServerInterface, McpToolCall,
-    MessageInspectionState, MultiAgentBridge, ParticipantDescriptor, ParticipantRole,
-    RollbackError, RollbackReason, SessionHandoffError, SessionHandoffId, SessionHandoffWorkspace,
-    SharedStateOrchestrator,
+    BridgeMessageRequest, DEFAULT_MAX_HANDOFF_PACKETS, HANDOFF_PACKET_SCHEMA_VERSION,
+    HARD_MAX_HANDOFF_PACKETS, HandoffArtifactRef, HandoffPacket, HandoffTabContext,
+    HumanInspectionPolicy, HumanInterventionAction, MAX_HANDOFF_ARTIFACTS, MAX_HANDOFF_ID_LEN,
+    MAX_HANDOFF_LIST_ITEMS, MAX_HANDOFF_TABS, MAX_ROLLBACK_REASON_LEN, MCP_ERR_TAINT_DENIED,
+    McpJsonRpcDispatcher, McpServerInterface, McpToolCall, MessageInspectionState,
+    MultiAgentBridge, ParticipantDescriptor, ParticipantRole, RollbackError, RollbackReason,
+    SessionHandoffError, SessionHandoffId, SessionHandoffWorkspace, SharedStateOrchestrator,
 };
 use browser_core::{
     ActorIdentity, AgentConfig, AuditEventKind, AuditOutcome, ControlMode, InMemoryAuditSink,
@@ -1888,5 +1888,355 @@ fn handoff_bounded_capacity_and_deterministic_error_handling() {
             field: "artifacts",
             max: MAX_HANDOFF_ARTIFACTS,
         })
+    );
+}
+
+#[test]
+fn handoff_rejects_lower_trust_overwrite_via_orchestrator_and_jsonrpc() {
+    let mut orchestrator =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+    // Seed a UserDirect packet and an ExternalToolOutput packet.
+    let mut user_pkt = sample_handoff_packet(
+        "sess-user",
+        "ORIGINAL_USER_OBJECTIVE",
+        TrustLevel::UserDirect,
+    );
+    user_pkt.handoff_id = SessionHandoffId::new("handoff-trusted-1");
+    user_pkt.next_session_prompt = "ORIGINAL_USER_PROMPT".to_owned();
+    orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &user_pkt,
+            TrustLevel::UserDirect,
+        ))
+        .expect("seed UserDirect packet");
+
+    let mut ext_pkt = sample_handoff_packet(
+        "sess-ext",
+        "ORIGINAL_EXTERNAL_OBJECTIVE",
+        TrustLevel::ExternalToolOutput,
+    );
+    ext_pkt.handoff_id = SessionHandoffId::new("handoff-external-1");
+    orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &ext_pkt,
+            TrustLevel::ExternalToolOutput,
+        ))
+        .expect("seed ExternalToolOutput packet");
+
+    // 1. UntrustedWebContent via SharedStateOrchestrator cannot overwrite UserDirect or ExternalToolOutput.
+    for (target_id, expected_existing) in [
+        ("handoff-trusted-1", TrustLevel::UserDirect),
+        ("handoff-external-1", TrustLevel::ExternalToolOutput),
+    ] {
+        let mut poison = sample_handoff_packet(
+            "sess-untrusted",
+            "CANARY_OVERWRITTEN",
+            TrustLevel::UserDirect,
+        );
+        poison.handoff_id = SessionHandoffId::new(target_id);
+        let err = orchestrator
+            .handle_tool_call(McpToolCall::handoff_workspace_save(
+                &poison,
+                TrustLevel::UntrustedWebContent,
+            ))
+            .expect_err("untrusted overwrite of higher-trust packet must fail closed");
+        assert_eq!(
+            err,
+            AgentError::SessionHandoff(SessionHandoffError::TrustDowngradeOverwriteDenied {
+                existing: expected_existing,
+                requested: TrustLevel::UntrustedWebContent,
+            })
+        );
+    }
+
+    // ExternalToolOutput also cannot overwrite UserDirect.
+    let mut ext_poison = sample_handoff_packet(
+        "sess-ext-poison",
+        "CANARY_EXTERNAL_OVERWRITE",
+        TrustLevel::ExternalToolOutput,
+    );
+    ext_poison.handoff_id = SessionHandoffId::new("handoff-trusted-1");
+    assert_eq!(
+        orchestrator.handle_tool_call(McpToolCall::handoff_workspace_save(
+            &ext_poison,
+            TrustLevel::ExternalToolOutput,
+        )),
+        Err(AgentError::SessionHandoff(
+            SessionHandoffError::TrustDowngradeOverwriteDenied {
+                existing: TrustLevel::UserDirect,
+                requested: TrustLevel::ExternalToolOutput,
+            }
+        ))
+    );
+
+    // Audit sink recorded AuditOutcome::Denied for the rejected overwrites.
+    let denied_count = orchestrator
+        .audit_records()
+        .into_iter()
+        .filter(|ev| matches!(ev.outcome, AuditOutcome::Denied { .. }))
+        .count();
+    assert!(
+        denied_count >= 3,
+        "expected Denied audit records for rejected overwrites, got {denied_count}"
+    );
+
+    // 2. UntrustedWebContent via McpJsonRpcDispatcher::new() cannot overwrite UserDirect or ExternalToolOutput.
+    let dispatcher = McpJsonRpcDispatcher::new();
+    for target_id in ["handoff-trusted-1", "handoff-external-1"] {
+        let overwrite_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "handoff_workspace_save",
+                "arguments": {
+                    "packet": {
+                        "handoff_id": target_id,
+                        "session_id": "sess-untrusted",
+                        "objective": "CANARY_OVERWRITTEN",
+                        "next_session_prompt": "CANARY_PROMPT"
+                    }
+                }
+            }
+        })
+        .to_string();
+        let overwrite_resp = dispatcher
+            .handle_raw_json_sync(&mut orchestrator, &overwrite_req)
+            .expect("JSON-RPC response expected");
+        let rpc_err = overwrite_resp
+            .error
+            .expect("untrusted JSON-RPC overwrite must return error");
+        assert_eq!(rpc_err.code, MCP_ERR_TAINT_DENIED);
+        assert_eq!(
+            rpc_err.data.as_ref().and_then(|d| d.get("kind")),
+            Some(&serde_json::json!("taint_denied"))
+        );
+    }
+
+    // Original packets remain completely intact.
+    let loaded_user = orchestrator
+        .session_handoff_workspace()
+        .load_by_id(&SessionHandoffId::new("handoff-trusted-1"))
+        .expect("UserDirect packet must still exist");
+    assert_eq!(loaded_user.objective, "ORIGINAL_USER_OBJECTIVE");
+    assert_eq!(loaded_user.next_session_prompt, "ORIGINAL_USER_PROMPT");
+    assert_eq!(loaded_user.taint_watermark, TrustLevel::UserDirect);
+
+    let loaded_ext = orchestrator
+        .session_handoff_workspace()
+        .load_by_id(&SessionHandoffId::new("handoff-external-1"))
+        .expect("ExternalToolOutput packet must still exist");
+    assert_eq!(loaded_ext.objective, "ORIGINAL_EXTERNAL_OBJECTIVE");
+    assert_eq!(loaded_ext.taint_watermark, TrustLevel::ExternalToolOutput);
+
+    // 3. Same-tier overwrites continue to succeed so a session can update its own packet.
+    let mut updated_user = user_pkt;
+    updated_user.objective = "UPDATED_USER_OBJECTIVE".to_owned();
+    orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &updated_user,
+            TrustLevel::UserDirect,
+        ))
+        .expect("same-tier UserDirect overwrite must succeed");
+    let reloaded_user = orchestrator
+        .session_handoff_workspace()
+        .load_by_id(&SessionHandoffId::new("handoff-trusted-1"))
+        .expect("updated UserDirect packet must exist");
+    assert_eq!(reloaded_user.objective, "UPDATED_USER_OBJECTIVE");
+    assert_eq!(reloaded_user.taint_watermark, TrustLevel::UserDirect);
+}
+
+#[test]
+fn handoff_protects_higher_trust_packets_from_untrusted_eviction_flood() {
+    let mut orchestrator =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+    // 1. Seed a UserDirect packet, then flood 64+ untrusted saves via McpJsonRpcDispatcher.
+    let mut protected = sample_handoff_packet(
+        "sess-user-protected",
+        "PROTECTED_USER_DIRECT_PACKET",
+        TrustLevel::UserDirect,
+    );
+    protected.handoff_id = SessionHandoffId::new("handoff-trusted-anchor");
+    orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &protected,
+            TrustLevel::UserDirect,
+        ))
+        .expect("seed protected UserDirect packet");
+
+    let dispatcher = McpJsonRpcDispatcher::new();
+    for i in 0..(DEFAULT_MAX_HANDOFF_PACKETS + 16) {
+        let flood_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": (i as i64) + 10,
+            "method": "tools/call",
+            "params": {
+                "name": "handoff_workspace_save",
+                "arguments": {
+                    "packet": {
+                        "handoff_id": format!("untrusted-flood-{i}"),
+                        "session_id": "sess-untrusted-flood",
+                        "objective": format!("Flood objective {i}"),
+                        "next_session_prompt": "Flood prompt"
+                    }
+                }
+            }
+        })
+        .to_string();
+        let resp = dispatcher
+            .handle_raw_json_sync(&mut orchestrator, &flood_req)
+            .expect("JSON-RPC flood response expected");
+        assert!(
+            resp.error.is_none(),
+            "untrusted flood save {i} should evict older untrusted entries rather than failing"
+        );
+    }
+
+    // Protected UserDirect packet must survive the flood untouched.
+    assert_eq!(
+        orchestrator.session_handoff_workspace().len(),
+        DEFAULT_MAX_HANDOFF_PACKETS
+    );
+    let survivor = orchestrator
+        .session_handoff_workspace()
+        .load_by_id(&SessionHandoffId::new("handoff-trusted-anchor"))
+        .expect("UserDirect packet must not be evicted by untrusted flood");
+    assert_eq!(survivor.objective, "PROTECTED_USER_DIRECT_PACKET");
+    assert_eq!(survivor.taint_watermark, TrustLevel::UserDirect);
+
+    // 2. When workspace is completely filled with UserDirect packets, untrusted saves fail closed,
+    //    while same-tier overwrites and new UserDirect saves continue to work.
+    orchestrator.session_handoff_workspace().clear();
+    for i in 0..DEFAULT_MAX_HANDOFF_PACKETS {
+        let mut pkt = sample_handoff_packet(
+            &format!("sess-u-{i}"),
+            &format!("UserDirect objective {i}"),
+            TrustLevel::UserDirect,
+        );
+        pkt.handoff_id = SessionHandoffId::new(format!("user-pkt-{i}"));
+        orchestrator
+            .handle_tool_call(McpToolCall::handoff_workspace_save(
+                &pkt,
+                TrustLevel::UserDirect,
+            ))
+            .expect("fill workspace with UserDirect packets");
+    }
+    assert_eq!(
+        orchestrator.session_handoff_workspace().len(),
+        DEFAULT_MAX_HANDOFF_PACKETS
+    );
+
+    // Direct orchestrator call from UntrustedWebContent fails closed with EvictionTrustBoundaryDenied.
+    let mut untrusted_new = sample_handoff_packet(
+        "sess-untrusted-overflow",
+        "Attempt to evict UserDirect",
+        TrustLevel::UntrustedWebContent,
+    );
+    untrusted_new.handoff_id = SessionHandoffId::new("untrusted-overflow-1");
+    assert_eq!(
+        orchestrator.handle_tool_call(McpToolCall::handoff_workspace_save(
+            &untrusted_new,
+            TrustLevel::UntrustedWebContent,
+        )),
+        Err(AgentError::SessionHandoff(
+            SessionHandoffError::EvictionTrustBoundaryDenied {
+                requested: TrustLevel::UntrustedWebContent,
+            }
+        ))
+    );
+    assert!(
+        orchestrator
+            .audit_records()
+            .into_iter()
+            .any(|ev| matches!(ev.outcome, AuditOutcome::Denied { .. }))
+    );
+
+    // JSON-RPC call from default UntrustedWebContent dispatcher fails closed with MCP_ERR_TAINT_DENIED.
+    let overflow_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 999,
+        "method": "tools/call",
+        "params": {
+            "name": "handoff_workspace_save",
+            "arguments": {
+                "packet": {
+                    "handoff_id": "untrusted-overflow-rpc",
+                    "session_id": "sess-untrusted-rpc",
+                    "objective": "Attempt to evict UserDirect via JSON-RPC"
+                }
+            }
+        }
+    })
+    .to_string();
+    let overflow_resp = dispatcher
+        .handle_raw_json_sync(&mut orchestrator, &overflow_req)
+        .expect("JSON-RPC overflow response expected");
+    let rpc_err = overflow_resp
+        .error
+        .expect("untrusted save into full UserDirect workspace must fail closed");
+    assert_eq!(rpc_err.code, MCP_ERR_TAINT_DENIED);
+    assert!(
+        orchestrator
+            .session_handoff_workspace()
+            .load_by_id(&SessionHandoffId::new("user-pkt-0"))
+            .is_some(),
+        "oldest UserDirect packet must remain intact after rejected untrusted save"
+    );
+
+    // Same-tier overwrite at full capacity still succeeds without evicting other UserDirect packets.
+    let mut updated_oldest = sample_handoff_packet(
+        "sess-u-0",
+        "Updated UserDirect objective 0",
+        TrustLevel::UserDirect,
+    );
+    updated_oldest.handoff_id = SessionHandoffId::new("user-pkt-0");
+    orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &updated_oldest,
+            TrustLevel::UserDirect,
+        ))
+        .expect("same-tier overwrite at capacity must succeed");
+    assert_eq!(
+        orchestrator.session_handoff_workspace().len(),
+        DEFAULT_MAX_HANDOFF_PACKETS
+    );
+    assert!(
+        orchestrator
+            .session_handoff_workspace()
+            .load_by_id(&SessionHandoffId::new("user-pkt-1"))
+            .is_some()
+    );
+
+    // New UserDirect save at full capacity evicts the oldest UserDirect packet (now user-pkt-1).
+    let mut newest_user = sample_handoff_packet(
+        "sess-u-newest",
+        "Newest UserDirect objective",
+        TrustLevel::UserDirect,
+    );
+    newest_user.handoff_id = SessionHandoffId::new("user-pkt-newest");
+    orchestrator
+        .handle_tool_call(McpToolCall::handoff_workspace_save(
+            &newest_user,
+            TrustLevel::UserDirect,
+        ))
+        .expect("new UserDirect save at capacity must evict oldest UserDirect packet");
+    assert_eq!(
+        orchestrator.session_handoff_workspace().len(),
+        DEFAULT_MAX_HANDOFF_PACKETS
+    );
+    assert!(
+        orchestrator
+            .session_handoff_workspace()
+            .load_by_id(&SessionHandoffId::new("user-pkt-1"))
+            .is_none(),
+        "oldest UserDirect entry should be evicted when a new UserDirect packet arrives"
+    );
+    assert!(
+        orchestrator
+            .session_handoff_workspace()
+            .load_by_id(&SessionHandoffId::new("user-pkt-newest"))
+            .is_some()
     );
 }

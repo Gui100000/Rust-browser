@@ -44,7 +44,9 @@ pub(crate) fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
             },
         },
         AgentError::SessionHandoff(err) => match err {
-            SessionHandoffError::TaintEscalationDenied { .. } => AuditOutcome::Denied {
+            SessionHandoffError::TaintEscalationDenied { .. }
+            | SessionHandoffError::TrustDowngradeOverwriteDenied { .. }
+            | SessionHandoffError::EvictionTrustBoundaryDenied { .. } => AuditOutcome::Denied {
                 reason: err.to_string(),
             },
             SessionHandoffError::InvalidHandoffId(_)
@@ -134,6 +136,14 @@ pub(crate) fn action_log_classification_for_error(
             ActionSeverity::Blocked,
             ActionOutcome::DeniedByPolicy,
             "HANDOFF_TAINT_ESCALATION",
+        ),
+        AgentError::SessionHandoff(
+            SessionHandoffError::TrustDowngradeOverwriteDenied { .. }
+            | SessionHandoffError::EvictionTrustBoundaryDenied { .. },
+        ) => (
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+            "HANDOFF_TRUST_BOUNDARY_DENIED",
         ),
         AgentError::SessionHandoff(_) => (
             ActionSeverity::Error,

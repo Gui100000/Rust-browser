@@ -5,7 +5,7 @@
 //! (GitHub code views, Monaco, CodeMirror, Google Colab / Jupyter) so code blocks never lose
 //! leading/trailing spaces, tabs, or line breaks.
 
-use browser_core::TrustLevel;
+use browser_core::{DEFAULT_RIGHTS_USER_AGENT, RightsMetadata, TrustLevel};
 use web_engine::dom::MAX_DOM_DEPTH;
 use web_engine::{
     DomDocument, DomNodeData, DomNodeId, ElementData, compute_layout,
@@ -17,7 +17,7 @@ use crate::bundle::{
     ImageManifestEntry, MediaManifestEntry, NormalizedBundle, RawChannel, VideoManifestEntry,
 };
 use crate::normalizer::{
-    DocumentNormalizer, FenceDelimiter, NormalizationInput, NormalizerError,
+    DocumentNormalizer, FenceDelimiter, NormalizationHeaders, NormalizationInput, NormalizerError,
     compute_backtick_fence, format_inline_code_span, is_closing_fence, parse_opening_fence,
     sanitize_fence_lang, validate_source_uri,
 };
@@ -60,13 +60,35 @@ impl HtmlNormalizer {
         self.normalize_four_channel_with_provenance(validated_uri, &input.mime_type, &input.content)
     }
 
+    /// Normalizes an HTML [`NormalizationInput`] along with captured HTTP response headers
+    /// (`X-Robots-Tag`, `TDM-Reservation`, `TDM-Policy`) into a rich [`FourChannelBundle`].
+    pub fn normalize_four_channel_with_headers(
+        &self,
+        input: &NormalizationInput,
+        response_headers: &NormalizationHeaders,
+    ) -> Result<FourChannelBundle, NormalizerError> {
+        let validated_uri = validate_source_uri(&input.source_uri)?;
+        let (bundle, manifests) = self.normalize_internal(
+            validated_uri,
+            &input.mime_type,
+            &input.content,
+            true,
+            Some(response_headers),
+        )?;
+        Ok(FourChannelBundle {
+            bundle,
+            manifests: manifests.unwrap_or_default(),
+        })
+    }
+
     pub(crate) fn normalize_four_channel_with_provenance(
         &self,
         provenance: String,
         mime_type: &str,
         content: &str,
     ) -> Result<FourChannelBundle, NormalizerError> {
-        let (bundle, manifests) = self.normalize_internal(provenance, mime_type, content, true)?;
+        let (bundle, manifests) =
+            self.normalize_internal(provenance, mime_type, content, true, None)?;
         Ok(FourChannelBundle {
             bundle,
             manifests: manifests.unwrap_or_default(),
@@ -94,6 +116,7 @@ impl HtmlNormalizer {
         mime_type: &str,
         content: &str,
         include_manifests: bool,
+        response_headers: Option<&NormalizationHeaders>,
     ) -> Result<(NormalizedBundle, Option<FourChannelManifests>), NormalizerError> {
         if !self.supports_mime(mime_type) {
             return Err(NormalizerError::UnsupportedMimeType(mime_type.to_owned()));
@@ -103,6 +126,13 @@ impl HtmlNormalizer {
         let bounds = compute_layout(&doc, 1280, 720);
         let semantic_graph = extract_semantic_graph_from_dom(&provenance, &doc, &bounds);
 
+        // Extract `<head>` rights metadata before walking `<body>` without altering body traversal.
+        let mut combined_rights = response_headers
+            .map(|headers| RightsMetadata::from_http_headers(headers, DEFAULT_RIGHTS_USER_AGENT))
+            .unwrap_or_default();
+        let head_rights = extract_head_rights_metadata(&doc, DEFAULT_RIGHTS_USER_AGENT);
+        combined_rights.merge_from(&head_rights);
+
         let mut ctx = ExtractContext {
             manifests: include_manifests.then(FourChannelManifests::default),
             ..ExtractContext::default()
@@ -111,6 +141,16 @@ impl HtmlNormalizer {
         walk_dom(&doc, root_id, &mut ctx);
 
         normalize_markdown_spacing_in_place(&mut ctx.markdown);
+
+        // Omit/redact image manifest entries when `noimageai` applies.
+        if combined_rights.noimageai {
+            ctx.images.clear();
+            if let Some(manifests) = &mut ctx.manifests {
+                manifests.images.clear();
+            }
+        }
+
+        let rights_metadata = (!combined_rights.is_empty()).then_some(combined_rights);
 
         let bundle = NormalizedBundle {
             trust: TrustLevel::UntrustedWebContent,
@@ -126,6 +166,7 @@ impl HtmlNormalizer {
             images: ctx.images,
             videos: ctx.videos,
             audios: ctx.audios,
+            rights_metadata,
         };
 
         Ok((bundle, ctx.manifests))
@@ -146,9 +187,78 @@ impl DocumentNormalizer for HtmlNormalizer {
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
         let validated_uri = validate_source_uri(&input.source_uri)?;
         let (bundle, _) =
-            self.normalize_internal(validated_uri, &input.mime_type, &input.content, false)?;
+            self.normalize_internal(validated_uri, &input.mime_type, &input.content, false, None)?;
         Ok(bundle)
     }
+
+    fn normalize_with_headers(
+        &self,
+        input: &NormalizationInput,
+        response_headers: &NormalizationHeaders,
+    ) -> Result<NormalizedBundle, NormalizerError> {
+        let validated_uri = validate_source_uri(&input.source_uri)?;
+        let (bundle, _) = self.normalize_internal(
+            validated_uri,
+            &input.mime_type,
+            &input.content,
+            false,
+            Some(response_headers),
+        )?;
+        Ok(bundle)
+    }
+}
+
+/// Extracts rights, TDM, copyright, and license metadata from the document `<head>` subtree
+/// without altering `<body>` traversal.
+fn extract_head_rights_metadata(doc: &DomDocument, user_agent: &str) -> RightsMetadata {
+    let mut meta = RightsMetadata::default();
+
+    let head_id = doc.nodes.iter().find_map(|node| match &node.data {
+        DomNodeData::Element(el) if el.tag_name == "head" => Some(node.id),
+        _ => None,
+    });
+
+    let Some(head_id) = head_id else {
+        return meta;
+    };
+
+    let mut stack = vec![(head_id, 0usize)];
+    while let Some((node_id, depth)) = stack.pop() {
+        if depth > MAX_DOM_DEPTH {
+            continue;
+        }
+        let Some(node) = doc.node(node_id) else {
+            continue;
+        };
+        if let DomNodeData::Element(el) = &node.data {
+            match el.tag_name.as_str() {
+                "meta" => {
+                    if let (Some(name), Some(content)) = (el.attr("name"), el.attr("content")) {
+                        meta.apply_meta_tag(name, content, user_agent);
+                    }
+                }
+                "link" => {
+                    if let (Some(rel), Some(href)) = (el.attr("rel"), el.attr("href")) {
+                        let is_license = rel
+                            .split_whitespace()
+                            .any(|tok| tok.eq_ignore_ascii_case("license"));
+                        let trimmed_href = href.trim();
+                        if is_license && !trimmed_href.is_empty() {
+                            meta.license_url = Some(trimmed_href.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth < MAX_DOM_DEPTH {
+            for &child in node.children.iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+
+    meta
 }
 
 #[derive(Default)]
@@ -1266,5 +1376,61 @@ mod tests {
             .expect("valid https HTML should normalize");
         assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
         assert_eq!(bundle.provenance, "https://example.org/doc");
+    }
+
+    #[test]
+    fn html_normalizer_extracts_head_rights_tags_without_altering_body_markdown() {
+        let html = r#"<html>
+            <head>
+                <meta name="robots" content="noai, noindex" />
+                <meta name="tdm-reservation" content="1" />
+                <meta name="tdm-policy" content="https://example.org/policy.json" />
+                <meta name="copyright" content="2026 Example Inc." />
+                <link rel="alternate license" href="https://example.org/cc-by" />
+            </head>
+            <body>
+                <h1>Title</h1>
+                <p>Visible content.</p>
+            </body>
+        </html>"#;
+
+        let bundle = HtmlNormalizer
+            .normalize(&html_input(html))
+            .expect("HTML should normalize");
+        assert_eq!(bundle.markdown, "# Title\n\nVisible content.\n");
+
+        let rights = bundle
+            .rights_metadata
+            .expect("rights_metadata should be extracted from <head>");
+        assert!(rights.noai);
+        assert!(rights.noindex);
+        assert_eq!(rights.tdm_reservation, Some(true));
+        assert_eq!(
+            rights.tdm_policy.as_deref(),
+            Some("https://example.org/policy.json")
+        );
+        assert_eq!(rights.copyright.as_deref(), Some("2026 Example Inc."));
+        assert_eq!(
+            rights.license_url.as_deref(),
+            Some("https://example.org/cc-by")
+        );
+    }
+
+    #[test]
+    fn html_normalizer_redacts_image_manifests_when_noimageai_applies() {
+        let html = r#"<html>
+            <head><meta name="robots" content="noimageai" /></head>
+            <body>
+                <h1>Photos</h1>
+                <img src="https://example.org/a.png" alt="A" />
+            </body>
+        </html>"#;
+
+        let fc = HtmlNormalizer
+            .normalize_four_channel(&html_input(html))
+            .expect("four-channel normalization should succeed");
+        assert!(fc.bundle.images.is_empty());
+        assert!(fc.manifests.images.is_empty());
+        assert!(fc.bundle.rights_metadata.as_ref().is_some_and(|r| r.noimageai));
     }
 }

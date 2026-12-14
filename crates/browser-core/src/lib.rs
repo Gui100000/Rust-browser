@@ -13,6 +13,7 @@ pub mod device;
 pub mod error;
 pub mod handoff;
 pub mod hooks;
+pub mod rights;
 pub mod skills;
 pub mod tab;
 pub mod taint;
@@ -30,6 +31,12 @@ pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSi
 pub use error::CoreError;
 pub use handoff::{ControlMode, HandoffController, HandoffReason, HandoffState};
 pub use hooks::{HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook};
+pub use rights::{
+    DEFAULT_RIGHTS_CACHE_MAX_ENTRIES, DEFAULT_RIGHTS_CACHE_TTL, DEFAULT_RIGHTS_USER_AGENT,
+    OfflineRightsFetcher, OriginRightsBundle, RightsDecision, RightsMetadata, RightsOriginFetcher,
+    RightsPolicyEvaluator, RobotsGroup, RobotsRule, RobotsRuleKind, RobotsTxt, TdmRep, TdmRepRule,
+    split_http_origin_and_path, wildcard_path_matches,
+};
 pub use skills::{
     parse_skill_markdown, parse_skill_markdown_with_trust, InMemorySkillRegistry, SkillManifest,
     SkillRegistry,

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use browser_core::{NavigationPolicy, TrustLevel};
+use browser_core::{DEFAULT_RIGHTS_USER_AGENT, NavigationPolicy, RightsMetadata, TrustLevel};
 use thiserror::Error;
 use web_engine::{AriaRole, NodeId, SemanticGraph, SemanticNode};
 
@@ -46,6 +46,12 @@ pub(crate) fn validate_source_uri(raw: &str) -> Result<String, NormalizerError> 
         .map(browser_core::ValidatedUrl::into_inner)
         .map_err(|err| NormalizerError::InvalidSourceUri(err.to_string()))
 }
+
+/// HTTP response headers associated with a [`NormalizationInput`] payload.
+///
+/// Header names are matched case-insensitively during rights directive extraction
+/// (`X-Robots-Tag`, `TDM-Reservation`, `TDM-Policy`).
+pub type NormalizationHeaders = BTreeMap<String, String>;
 
 /// Input payload passed to a [`DocumentNormalizer`].
 ///
@@ -101,6 +107,27 @@ pub trait DocumentNormalizer: Send + Sync {
     /// Normalizes the input into a 4-channel [`NormalizedBundle`].
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError>;
 
+    /// Normalizes the input along with captured HTTP response headers (such as `X-Robots-Tag`,
+    /// `TDM-Reservation`, and `TDM-Policy`) into a 4-channel [`NormalizedBundle`].
+    fn normalize_with_headers(
+        &self,
+        input: &NormalizationInput,
+        response_headers: &NormalizationHeaders,
+    ) -> Result<NormalizedBundle, NormalizerError> {
+        let mut bundle = self.normalize(input)?;
+        if !response_headers.is_empty() {
+            let header_meta =
+                RightsMetadata::from_http_headers(response_headers, DEFAULT_RIGHTS_USER_AGENT);
+            if !header_meta.is_empty() {
+                match &mut bundle.rights_metadata {
+                    Some(existing) => existing.merge_from(&header_meta),
+                    None => bundle.rights_metadata = Some(header_meta),
+                }
+            }
+        }
+        Ok(bundle)
+    }
+
     /// Normalizes the input and returns only the channels requested by `selection`.
     fn normalize_projected(
         &self,
@@ -108,6 +135,19 @@ pub trait DocumentNormalizer: Send + Sync {
         selection: ChannelSelection,
     ) -> Result<ProjectedNormalizedBundle, NormalizerError> {
         Ok(self.normalize(input)?.project(selection))
+    }
+
+    /// Normalizes the input with HTTP response headers and returns only the channels requested by
+    /// `selection`.
+    fn normalize_projected_with_headers(
+        &self,
+        input: &NormalizationInput,
+        response_headers: &NormalizationHeaders,
+        selection: ChannelSelection,
+    ) -> Result<ProjectedNormalizedBundle, NormalizerError> {
+        Ok(self
+            .normalize_with_headers(input, response_headers)?
+            .project(selection))
     }
 }
 
@@ -163,6 +203,7 @@ impl PlainTextNormalizer {
             images: Vec::new(),
             videos: Vec::new(),
             audios: Vec::new(),
+            rights_metadata: None,
         })
     }
 }
@@ -229,6 +270,7 @@ impl DocumentNormalizer for PlainTextNormalizer {
             images: selection.media_manifests.then(Vec::new),
             videos: selection.media_manifests.then(Vec::new),
             audios: selection.media_manifests.then(Vec::new),
+            rights_metadata: None,
         })
     }
 }

@@ -44,15 +44,23 @@
 #![warn(missing_docs)]
 
 #[cfg(feature = "desktop-profiles")]
+mod audit_file;
+
+#[cfg(feature = "desktop-profiles")]
 use std::path::Path;
 
 use agent_mcp::SharedStateOrchestrator;
 use browser_core::{
-    ActionSensitivity, BrowserConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode,
-    HandoffState, HookDecision, InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager,
-    LifecycleEvent, LifecycleHook, SkillManifest, SkillRegistry, TabId, TabManager, TabState,
-    TaintDecision, TaintFirewall, TrustLevel, ViewportSize,
+    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
+    BrowserConfig, ClearBrowsingDataScope, ControlMode, CoreError, DefaultTaintFirewall,
+    ErasureReceipt, ExecutionMode, HandoffState, HookDecision, InMemoryAuditSink, InMemoryHookBus,
+    InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent, LifecycleHook, SessionId,
+    SkillManifest, SkillRegistry, TabId, TabManager, TabState, TaintDecision, TaintFirewall,
+    TrustLevel, ViewportSize,
 };
+
+#[cfg(feature = "desktop-profiles")]
+pub use audit_file::FileAuditSink;
 use browser_migrator::{
     ExportSelection, JsonPortableMigrator, PortableMigrationBundle, PortableMigrator,
 };
@@ -109,6 +117,7 @@ pub struct BrowserApp {
     web_engine: PureRustWebEngine,
     ui: HeadlessUiShell,
     taint_firewall: DefaultTaintFirewall,
+    audit_sink: Box<dyn AuditSink>,
     normalizer: PlainTextNormalizer,
     migrator: JsonPortableMigrator,
     media_describer: MetadataFallbackDescriber,
@@ -180,10 +189,25 @@ impl BrowserApp {
             web_engine,
             ui,
             taint_firewall,
+            audit_sink: Box::new(InMemoryAuditSink::new()),
             normalizer: PlainTextNormalizer,
             migrator: JsonPortableMigrator,
             media_describer: MetadataFallbackDescriber,
         }
+    }
+
+    /// Configures a custom compliance [`AuditSink`] (for example, [`InMemoryAuditSink`] with a
+    /// custom capacity or `FileAuditSink` when the `desktop-profiles` feature is enabled).
+    #[must_use]
+    pub fn with_audit_sink(mut self, audit_sink: Box<dyn AuditSink>) -> Self {
+        self.audit_sink = audit_sink;
+        self
+    }
+
+    /// Returns a shared reference to the configured compliance [`AuditSink`].
+    #[must_use]
+    pub fn audit_sink(&self) -> &dyn AuditSink {
+        self.audit_sink.as_ref()
     }
 
     /// Returns a shared reference to the active [`BrowserConfig`].
@@ -493,6 +517,85 @@ impl BrowserApp {
         Ok(())
     }
 
+    /// Clears user-selected browsing data categories, rotates the shared [`SessionId`] when
+    /// cookies or storage are cleared, resynchronizes [`HeadlessUiShell`] tab summaries and
+    /// active tab state, resets [`PureRustWebEngine`] snapshot state cleanly when any category
+    /// is cleared, and records a redacted [`AuditRecord`] on [`Self::audit_sink`].
+    ///
+    /// Open tabs are preserved when `scope.open_tabs` is `false` and closed across the tab
+    /// manager, orchestrator, and UI shell when `scope.open_tabs` is `true`.
+    pub fn clear_browsing_data(&mut self, scope: ClearBrowsingDataScope) -> ErasureReceipt {
+        let existing_tab_ids: Vec<TabId> = if scope.open_tabs {
+            self.tabs.list_tabs().into_iter().map(|tab| tab.id).collect()
+        } else {
+            Vec::new()
+        };
+
+        let receipt = self.tabs.clear_session_data(scope);
+
+        if scope.open_tabs {
+            for tab_id in existing_tab_ids {
+                let _ = self.orchestrator.close_tab(tab_id);
+            }
+        } else if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+            let _ = self.orchestrator.set_active_tab(active_id);
+        }
+
+        if !scope.is_empty() {
+            self.web_engine = PureRustWebEngine::new();
+            self.sync_web_engine_viewport_metrics();
+            self.ui.sync_compatibility_notices(Vec::new());
+        }
+
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+
+        let mut audit = AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            AuditEventKind::DataErased,
+            AuditOutcome::Allowed,
+            format!(
+                "cleared browsing data (history={}, cookies={}, storage={}, cache={}, open_tabs={}): tabs_closed={}, partitions_reset={}, session_rotated={}",
+                scope.history,
+                scope.cookies,
+                scope.storage,
+                scope.cache,
+                scope.open_tabs,
+                receipt.tabs_closed,
+                receipt.partitions_reset,
+                receipt.session_rotated,
+            ),
+        );
+        if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+            audit = audit.with_tab_id(active_id);
+        }
+        self.audit_sink.record(audit);
+
+        receipt
+    }
+
+    /// Rotates the shared [`SessionId`] in [`InMemoryTabManager`], keeps [`HeadlessUiShell`]
+    /// tab state synchronized, records a redacted [`AuditEventKind::DataErased`] audit entry,
+    /// and returns the newly assigned [`SessionId`].
+    pub fn rotate_session(&mut self) -> SessionId {
+        let next_session = self.tabs.rotate_session();
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+
+        let mut audit = AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            AuditEventKind::DataErased,
+            AuditOutcome::Allowed,
+            "rotated browser session identifier",
+        );
+        if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+            audit = audit.with_tab_id(active_id);
+        }
+        self.audit_sink.record(audit);
+
+        next_session
+    }
+
     /// Normalizes a text/Markdown document through the workspace `file-normalizer` boundary
     /// and emits [`LifecycleEvent::On4ChannelNormalized`] on the lifecycle hook bus.
     pub fn normalize_document(
@@ -513,7 +616,8 @@ impl BrowserApp {
     }
 
     /// Evaluates a sensitive action against both [`DefaultTaintFirewall`] and registered
-    /// [`LifecycleEvent::OnSensitiveAction`] hooks.
+    /// [`LifecycleEvent::OnSensitiveAction`] hooks, and records a timestamped, redacted
+    /// [`AuditRecord`] to [`Self::audit_sink`] even when lifecycle hooks are paused.
     ///
     /// Hook decisions can escalate a policy decision (e.g., `Allow` -> `RequireHumanApproval`
     /// or `Deny`) but can never weaken or bypass a [`TaintDecision::Deny`] from the taint firewall.
@@ -536,7 +640,7 @@ impl BrowserApp {
                     provenance: provenance.to_owned(),
                 });
 
-        match taint_decision {
+        let final_decision = match taint_decision {
             TaintDecision::Deny { reason } => TaintDecision::Deny { reason },
             TaintDecision::RequireHumanApproval { reason } => match hook_decision {
                 HookDecision::Block { reason } => TaintDecision::Deny { reason },
@@ -551,6 +655,51 @@ impl BrowserApp {
                 }
                 HookDecision::Block { reason } => TaintDecision::Deny { reason },
             },
+        };
+
+        let actor = self.actor_for_trust(trust);
+        let outcome = match &final_decision {
+            TaintDecision::Allow => AuditOutcome::Allowed,
+            TaintDecision::RequireHumanApproval { .. } => AuditOutcome::HumanApprovalRequired,
+            TaintDecision::Deny { reason } => AuditOutcome::Denied {
+                reason: reason.clone(),
+            },
+        };
+        let mut audit = AuditRecord::new(
+            actor,
+            trust,
+            AuditEventKind::SensitiveAction,
+            outcome,
+            format!("action={action} sensitivity={sensitivity:?} provenance={provenance}"),
+        );
+        if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+            audit = audit.with_tab_id(active_id);
+        }
+        self.audit_sink.record(audit);
+
+        final_decision
+    }
+
+    fn actor_for_trust(&self, trust: TrustLevel) -> ActorIdentity {
+        match trust {
+            TrustLevel::UserDirect | TrustLevel::TrustedSystem => ActorIdentity::Human,
+            TrustLevel::ExternalToolOutput => match self.orchestrator.handoff().state() {
+                HandoffState::Active {
+                    mode: ControlMode::AutonomousAgent | ControlMode::Collaborative,
+                } => ActorIdentity::AutonomousAgent {
+                    agent_id: "browser-app".to_owned(),
+                },
+                HandoffState::Active {
+                    mode: ControlMode::HeadlessGrounding,
+                } => ActorIdentity::HeadlessGrounding {
+                    client_id: "browser-app".to_owned(),
+                },
+                HandoffState::Active {
+                    mode: ControlMode::HumanGui,
+                }
+                | HandoffState::WaitingForHuman { .. } => ActorIdentity::Human,
+            },
+            TrustLevel::UntrustedWebContent => ActorIdentity::AnonymousUntrusted,
         }
     }
 
@@ -1791,5 +1940,262 @@ mod tests {
             external_engine.viewport_metrics(),
             app.engine_viewport_metrics()
         );
+    }
+
+    #[test]
+    fn clear_browsing_data_session_only_preserves_tabs_rotates_session_and_resets_engine() {
+        let mut cfg = BrowserConfig::default();
+        cfg.accessibility.font_scale = 1.5;
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            cfg,
+            ViewportSize::new(1440, 900, 2.0),
+        );
+        let tab1 = app.tabs().active_tab().expect("initial tab").id;
+        let tab2 = app
+            .open_tab("https://private-bank.example/account")
+            .expect("second tab opens");
+        let old_session = app.tabs().session_id().clone();
+        let old_p1 = app.tabs().get_tab(tab1).expect("tab1").storage_partition.clone();
+        let old_p2 = app.tabs().get_tab(tab2).expect("tab2").storage_partition.clone();
+
+        // Populate engine DOM + snapshot watermark before clearing.
+        app.web_engine_mut().load_html(
+            "https://private-bank.example/account",
+            "<html><body><main><h1>Account</h1><button>Transfer</button></main></body></html>",
+        );
+        assert!(app.web_engine_mut().take_semantic_diff().is_none());
+        assert!(app.web_engine_mut().take_semantic_diff().is_some());
+
+        let receipt = app.clear_browsing_data(ClearBrowsingDataScope::session_only());
+        assert_eq!(receipt.tabs_closed, 0);
+        assert_eq!(receipt.partitions_reset, 2);
+        assert!(receipt.session_rotated);
+        assert_ne!(receipt.new_session_id.as_ref(), Some(&old_session));
+        assert_eq!(receipt.new_session_id.as_ref(), Some(app.tabs().session_id()));
+
+        // Open tabs and active URL bar are preserved while storage partitions rotated.
+        assert_eq!(app.tabs().list_tabs().len(), 2);
+        assert_eq!(app.status_summary().active_tab_count, 2);
+        assert_eq!(app.ui().url_bar().value, "https://private-bank.example/account");
+        assert_ne!(app.tabs().get_tab(tab1).expect("tab1").storage_partition, old_p1);
+        assert_ne!(app.tabs().get_tab(tab2).expect("tab2").storage_partition, old_p2);
+
+        // PureRustWebEngine snapshot state was reset cleanly while preserving viewport/font metrics.
+        assert!(app.web_engine_mut().take_semantic_diff().is_none());
+        assert_eq!(
+            app.engine_viewport_metrics(),
+            LayoutViewport::new(1440, 900, 2.0, 1.5)
+        );
+
+        // Compliance audit sink recorded a redacted DataErased event without raw URLs.
+        let records = app.audit_sink().snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event, AuditEventKind::DataErased);
+        assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        assert_eq!(records[0].tab_id, Some(tab2));
+        assert!(!records[0].summary.contains("private-bank.example"));
+    }
+
+    #[test]
+    fn clear_browsing_data_all_closes_tabs_across_manager_orchestrator_and_ui() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        let tab1 = app.tabs().active_tab().expect("initial tab").id;
+        let tab2 = app
+            .open_tab("https://docs.rs")
+            .expect("second tab opens");
+        let old_session = app.tabs().session_id().clone();
+
+        let receipt = app.clear_browsing_data(ClearBrowsingDataScope::all());
+        assert_eq!(receipt.tabs_closed, 2);
+        assert_eq!(receipt.partitions_reset, 2);
+        assert!(receipt.session_rotated);
+        assert_ne!(receipt.new_session_id.as_ref(), Some(&old_session));
+
+        // Tabs are cleared across TabManager, HeadlessUiShell, and SharedStateOrchestrator.
+        assert!(app.tabs().list_tabs().is_empty());
+        assert!(app.tabs().active_tab().is_none());
+        assert_eq!(app.status_summary().active_tab_count, 0);
+        assert!(app.ui().tab_tree().visible_nodes().is_empty());
+        assert!(app.ui().url_bar().value.is_empty());
+        assert!(app.orchestrator_mut().set_active_tab(tab1).is_err());
+        assert!(app.orchestrator_mut().set_active_tab(tab2).is_err());
+    }
+
+    #[test]
+    fn clear_browsing_data_history_only_and_empty_scope_do_not_rotate_session() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        let original_session = app.tabs().session_id().clone();
+
+        // Empty scope preserves engine snapshot and does not rotate session.
+        app.web_engine_mut().load_html(
+            "https://example.org",
+            "<html><body><main><h1>Keep</h1></main></body></html>",
+        );
+        assert!(app.web_engine_mut().take_semantic_diff().is_none());
+        let empty_receipt = app.clear_browsing_data(ClearBrowsingDataScope::default());
+        assert!(!empty_receipt.session_rotated);
+        assert_eq!(empty_receipt.tabs_closed, 0);
+        assert_eq!(app.tabs().session_id(), &original_session);
+        assert!(app.web_engine_mut().take_semantic_diff().is_some());
+
+        // History-only clears engine snapshot without rotating session or closing tabs.
+        let history_scope = ClearBrowsingDataScope {
+            history: true,
+            ..ClearBrowsingDataScope::default()
+        };
+        let history_receipt = app.clear_browsing_data(history_scope);
+        assert!(!history_receipt.session_rotated);
+        assert_eq!(history_receipt.tabs_closed, 0);
+        assert_eq!(history_receipt.partitions_reset, 0);
+        assert_eq!(app.tabs().session_id(), &original_session);
+        assert_eq!(app.status_summary().active_tab_count, 1);
+        assert!(app.web_engine_mut().take_semantic_diff().is_none());
+    }
+
+    #[test]
+    fn rotate_session_helper_rotates_id_syncs_ui_and_records_audit_entry() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        let initial = app.tabs().session_id().clone();
+        let rotated_1 = app.rotate_session();
+        let rotated_2 = app.rotate_session();
+
+        assert_ne!(rotated_1, initial);
+        assert_ne!(rotated_2, rotated_1);
+        assert_eq!(app.tabs().session_id(), &rotated_2);
+        assert_eq!(app.status_summary().active_tab_count, 1);
+
+        let records = app.audit_sink().snapshot();
+        assert_eq!(records.len(), 2);
+        assert!(records
+            .iter()
+            .all(|record| record.event == AuditEventKind::DataErased
+                && record.outcome == AuditOutcome::Allowed));
+    }
+
+    #[test]
+    fn evaluate_sensitive_action_records_redacted_audit_entries_even_when_hooks_paused() {
+        let mut cfg = BrowserConfig::default();
+        cfg.agent.hooks_enabled = false;
+        let app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            cfg,
+            ViewportSize::new(1280, 800, 1.0),
+        )
+        .with_audit_sink(Box::new(InMemoryAuditSink::with_capacity(16)));
+
+        assert!(!app.hook_bus().is_enabled());
+
+        let denied = app.evaluate_sensitive_action(
+            "submit_login",
+            ActionSensitivity::CredentialAccess,
+            TrustLevel::UntrustedWebContent,
+            "https://alice:hunter2@evil.example/login?access_token=secret_tok_999",
+        );
+        assert!(matches!(denied, TaintDecision::Deny { .. }));
+
+        let approval = app.evaluate_sensitive_action(
+            "navigate",
+            ActionSensitivity::Navigation,
+            TrustLevel::UntrustedWebContent,
+            "dom:a#promo?token=tok_12345",
+        );
+        assert!(matches!(approval, TaintDecision::RequireHumanApproval { .. }));
+
+        let allowed = app.evaluate_sensitive_action(
+            "read_page",
+            ActionSensitivity::ReadOnly,
+            TrustLevel::UserDirect,
+            "user:omnibox",
+        );
+        assert_eq!(allowed, TaintDecision::Allow);
+
+        let records = app.audit_sink().snapshot();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].sequence, 1);
+        assert_eq!(records[0].event, AuditEventKind::SensitiveAction);
+        assert!(matches!(records[0].outcome, AuditOutcome::Denied { .. }));
+        assert!(!records[0].summary.contains("hunter2"));
+        assert!(!records[0].summary.contains("secret_tok_999"));
+        assert!(records[0].summary.contains("[REDACTED]"));
+
+        assert_eq!(records[1].sequence, 2);
+        assert_eq!(records[1].outcome, AuditOutcome::HumanApprovalRequired);
+        assert!(!records[1].summary.contains("tok_12345"));
+        assert!(records[1].summary.contains("[REDACTED]"));
+
+        assert_eq!(records[2].sequence, 3);
+        assert_eq!(records[2].outcome, AuditOutcome::Allowed);
+    }
+
+    #[cfg(feature = "desktop-profiles")]
+    #[test]
+    fn file_audit_sink_appends_redacted_jsonl_records_to_temp_file() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rust-browser-file-audit-sink-{}-{unique}.jsonl",
+            std::process::id()
+        ));
+
+        let sink = FileAuditSink::new(&path).expect("temp audit file should open");
+        assert_eq!(sink.path(), path.as_path());
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        )
+        .with_audit_sink(Box::new(sink));
+
+        let _ = app.evaluate_sensitive_action(
+            "credential_read",
+            ActionSensitivity::CredentialAccess,
+            TrustLevel::UntrustedWebContent,
+            "https://bob:topsecret@example.com?password=my_password",
+        );
+        let _ = app.clear_browsing_data(ClearBrowsingDataScope::session_only());
+
+        assert_eq!(app.audit_sink().snapshot().len(), 2);
+
+        let contents = std::fs::read_to_string(&path).expect("audit file should be readable");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"sequence\":1"));
+        assert!(lines[0].contains("\"event\":\"sensitive_action\""));
+        assert!(lines[0].contains("[REDACTED]"));
+        assert!(!contents.contains("topsecret"));
+        assert!(!contents.contains("my_password"));
+        assert!(lines[1].contains("\"sequence\":2"));
+        assert!(lines[1].contains("\"event\":\"data_erased\""));
+
+        // Re-opening the same path with a second FileAuditSink preserves previous lines (append-only).
+        let sink2 = FileAuditSink::new(&path).expect("re-opening temp audit file should succeed");
+        sink2.record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            "navigated to example.org",
+        ));
+        let contents_after =
+            std::fs::read_to_string(&path).expect("audit file should remain readable");
+        assert_eq!(contents_after.lines().count(), 3);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

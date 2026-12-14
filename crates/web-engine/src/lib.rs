@@ -15,6 +15,7 @@ pub mod layout;
 pub mod recorder;
 pub mod render;
 pub mod semantic;
+pub mod translation;
 pub mod wasm;
 
 #[cfg(feature = "adblock")]
@@ -25,7 +26,7 @@ pub use backend::{
     AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BoxFuture, DomMutation, EngineError,
     EngineNavigationPolicy, InMemoryMutationJournal, MockWebEngine, MutationJournal,
     PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay, SyncToAsyncEngine, WasmExecutionResult,
-    WebEngineBackend, WebEngineFactory,
+    WebEngineBackend, WebEngineError, WebEngineFactory,
 };
 pub use diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
@@ -53,6 +54,13 @@ pub use semantic::{
     AriaLive, AriaRole, AriaStates, BoundingBox, DiffStats, NavigationLink, NodeId, NodeIdRegistry,
     SemanticDiff, SemanticGraph, SemanticNode, TokenBudgetFilter, VolatilityFilter,
     extract_semantic_graph_from_dom,
+};
+pub use translation::{
+    DEFAULT_MAX_TRANSLATION_BYTES, DEFAULT_MAX_TRANSLATION_SEGMENTS,
+    DEFAULT_TRANSLATION_CACHE_CAPACITY, DictionaryPageTranslator, PageTranslator,
+    PassthroughPageTranslator, TranslatedPageResult, TranslatedSegment, TranslationAudience,
+    TranslationPolicy, TranslationSegment, TranslationTargetLanguage, WebPageTranslationEngine,
+    sanitize_untrusted_text,
 };
 #[cfg(feature = "wasmi")]
 pub use wasm::WasmiRuntime;

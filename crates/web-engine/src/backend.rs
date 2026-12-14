@@ -32,6 +32,9 @@ use crate::semantic::{
     AriaRole, BoundingBox, NodeId, NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode,
     extract_semantic_graph_from_dom,
 };
+use crate::translation::{
+    TranslatedPageResult, TranslationAudience, TranslationTargetLanguage, WebPageTranslationEngine,
+};
 #[cfg(any(not(feature = "wasmi"), test))]
 use crate::wasm::ValidatingWasmRuntime;
 #[cfg(feature = "wasmi")]
@@ -66,7 +69,14 @@ pub enum EngineError {
     /// WebAssembly module validation or execution failed.
     #[error("WebAssembly execution failed: {0}")]
     WasmError(String),
+
+    /// Web page translation failed due to an invalid language tag, policy limit breach, or translator error.
+    #[error("translation failed: {0}")]
+    TranslationError(String),
 }
+
+/// Canonical error type alias for the `web-engine` crate.
+pub type WebEngineError = EngineError;
 
 /// Result of attempting to validate or execute a WebAssembly module via [`WebEngineBackend::execute_wasm`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1218,6 +1228,24 @@ impl PureRustWebEngine {
     /// [`ViewportRecording`].
     pub fn stop_viewport_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
         self.viewport_recorder.stop()
+    }
+
+    /// Translates the engine's current [`SemanticGraph`] via `translation_engine`, enforcing
+    /// exact English (`en`) for AI agents and any validated BCP-47 language for human users
+    /// without mutating the active page graph.
+    pub fn translate_semantic_graph(
+        &self,
+        translation_engine: &WebPageTranslationEngine,
+        audience: TranslationAudience,
+        requested_target_language: &TranslationTargetLanguage,
+        source_lang_hint: Option<&str>,
+    ) -> Result<TranslatedPageResult, EngineError> {
+        translation_engine.translate_graph(
+            &self.graph,
+            audience,
+            requested_target_language,
+            source_lang_hint,
+        )
     }
 }
 

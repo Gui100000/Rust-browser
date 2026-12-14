@@ -405,3 +405,97 @@ fn integration_canonical_aria_ir_compact_projection_adblock_toggle_and_wasm_cont
     assert_eq!(tab_mark.bounds.x, 0.0);
     assert_eq!(tab_mark.bounds.width, 70.0);
 }
+
+#[test]
+fn integration_volatility_filter_stable_node_ids_and_mutation_journal_sync() {
+    use web_engine::{DomMutation, MockWebEngine, NodeId, SemanticNode};
+
+    // 1. PureRustWebEngine preserves stable NodeIds on same-URL HTML reload and filters volatile timers.
+    let mut engine = PureRustWebEngine::new();
+    let html_tick_1 = r#"<html><head><title>Dashboard</title></head><body>
+        <main>
+            <div role="timer">10:00:01</div>
+            <div aria-live="polite">Online: 12</div>
+            <canvas id="sparkline"></canvas>
+            <ul>
+                <li id="row-1">Order #1</li>
+                <li data-testid="row-2">Order #2</li>
+            </ul>
+            <button id="refresh" data-timestamp="1001" nonce="n1">Refresh</button>
+        </main>
+    </body></html>"#;
+
+    engine.load_html("https://dash.example.org/", html_tick_1);
+    let g1 = engine.extract_semantic_graph();
+    let _ = engine.sync_mutations();
+
+    let row1_id = g1
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("row-1"))
+        .expect("row-1 should exist")
+        .id;
+    let row2_id = g1
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("data-testid").map(String::as_str) == Some("row-2"))
+        .expect("row-2 should exist")
+        .id;
+
+    // Reload same URL with ticking timer & polite live region -> stability_root_hash stays identical.
+    let html_tick_2 = html_tick_1
+        .replace("10:00:01", "10:00:02")
+        .replace("Online: 12", "Online: 15")
+        .replace("1001", "1002")
+        .replace("n1", "n2");
+    engine.load_html("https://dash.example.org/", &html_tick_2);
+    let g2 = engine.extract_semantic_graph();
+
+    assert_ne!(g1.merkle_root_hash(), g2.merkle_root_hash());
+    assert_eq!(g1.stability_root_hash(), g2.stability_root_hash());
+    assert_eq!(
+        g2.nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some("row-1"))
+            .unwrap()
+            .id,
+        row1_id
+    );
+    assert_eq!(
+        g2.nodes
+            .values()
+            .find(|n| n.attributes.get("data-testid").map(String::as_str) == Some("row-2"))
+            .unwrap()
+            .id,
+        row2_id
+    );
+
+    // 2. MutationJournal playback on MockWebEngine emits accurate incremental diffs.
+    let mut mock = MockWebEngine::new();
+    mock.navigate("https://dash.example.org/").expect("nav");
+    let _ = mock.sync_mutations();
+
+    mock.queue_script_mutations(vec![
+        DomMutation::InsertNode {
+            parent_id: Some(NodeId(1)),
+            index: None,
+            node: SemanticNode::new(NodeId(50), AriaRole::Status, "Synced"),
+        },
+        DomMutation::SetText {
+            node_id: NodeId(2),
+            text: "Done".to_owned(),
+        },
+    ]);
+    mock.evaluate_script("syncUi()").expect("mock script");
+    let diff = mock.sync_mutations();
+    assert_eq!(diff.added.len(), 1);
+    assert_eq!(diff.added[0].id, NodeId(50));
+    assert!(diff
+        .modified
+        .iter()
+        .any(|n| n.id == NodeId(2) && n.text == "Done"));
+    assert!(diff
+        .modified
+        .iter()
+        .any(|n| n.id == NodeId(1) && n.children.contains(&NodeId(50))));
+}

@@ -2,6 +2,7 @@
 //! deterministic recursive Merkle [`SemanticDiff`], and token-budgeted [`SemanticGraph::project_compact`]
 //! views.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -441,6 +442,410 @@ pub struct NavigationLink {
     pub rel: Option<String>,
 }
 
+/// Configurable filter excluding volatile attributes and subtrees from stability hashing.
+///
+/// Used by [`SemanticGraph::stability_root_hash`] and [`SemanticGraph::stability_root_hash_with_filter`]
+/// so ticking clocks, rotating CSP nonces, dynamic inline styles, and `<canvas>` elements do not
+/// perturb anti-loop circuit breakers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolatilityFilter {
+    /// Lowercase attribute names excluded from stability hashing (e.g. `style`, `nonce`,
+    /// `data-timestamp`, `data-request-id`).
+    pub excluded_attributes: BTreeSet<String>,
+    /// Lowercase ARIA `role` attribute values whose entire subtrees are excluded (e.g. `timer`).
+    pub excluded_roles: BTreeSet<String>,
+    /// Lowercase HTML tag names (stored via `tag`/`data-tag` attributes) whose entire subtrees are
+    /// excluded (e.g. `canvas`).
+    pub excluded_tags: BTreeSet<String>,
+    /// When `true`, nodes with explicit `aria-live="polite"` (and their subtrees) are excluded.
+    pub exclude_polite_live_regions: bool,
+    /// When `true`, CSS animation/transition utility classes are stripped from `class` attributes.
+    pub exclude_animation_classes: bool,
+}
+
+impl Default for VolatilityFilter {
+    fn default() -> Self {
+        Self {
+            excluded_attributes: [
+                "style",
+                "nonce",
+                "data-timestamp",
+                "data-request-id",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            excluded_roles: ["timer"].into_iter().map(str::to_owned).collect(),
+            excluded_tags: ["canvas"].into_iter().map(str::to_owned).collect(),
+            exclude_polite_live_regions: true,
+            exclude_animation_classes: true,
+        }
+    }
+}
+
+impl VolatilityFilter {
+    /// Returns `true` if the given attribute name is considered volatile under this filter.
+    #[must_use]
+    pub fn is_volatile_attribute(&self, name: &str) -> bool {
+        let lower = name.trim().to_ascii_lowercase();
+        self.excluded_attributes.contains(&lower)
+    }
+
+    /// Returns `true` if `node` (and its entire subtree) should be excluded from stability hashing.
+    #[must_use]
+    pub fn is_volatile_node(&self, node: &SemanticNode) -> bool {
+        if let Some(role_attr) = node.attributes.get("role") {
+            if self
+                .excluded_roles
+                .contains(&role_attr.trim().to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+        if let Some(tag_attr) = node
+            .attributes
+            .get("tag")
+            .or_else(|| node.attributes.get("data-tag"))
+        {
+            if self
+                .excluded_tags
+                .contains(&tag_attr.trim().to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+        self.exclude_polite_live_regions
+            && node
+                .attributes
+                .get("aria-live")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("polite"))
+    }
+
+    /// Strips animation/transition class tokens from a `class` attribute value when
+    /// [`Self::exclude_animation_classes`] is enabled.
+    #[must_use]
+    pub fn filter_class_value(&self, value: &str) -> String {
+        if !self.exclude_animation_classes {
+            return value.to_owned();
+        }
+        value
+            .split_whitespace()
+            .filter(|tok| {
+                let lower = tok.to_ascii_lowercase();
+                !(lower.starts_with("animate-")
+                    || lower.starts_with("transition-")
+                    || lower.starts_with("fade-")
+                    || matches!(lower.as_str(), "animate" | "pulse" | "spin" | "bounce"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Traversal statistics emitted by [`SemanticGraph::diff_with_stats`] to verify O(1) subtree pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiffStats {
+    /// Number of node comparisons visited during top-down diffing.
+    pub visited_nodes: usize,
+    /// Number of unchanged subtrees pruned in O(1) via matching cached `subtree_hash`.
+    pub pruned_subtrees: usize,
+}
+
+/// Persistent hybrid `NodeId` registry that reconciles re-extracted [`SemanticGraph`] snapshots
+/// so unchanged or updated nodes preserve stable [`NodeId`] values across volatile DOM updates.
+///
+/// Reconciliation matches nodes in priority order:
+/// 1. Non-empty HTML `id` attribute.
+/// 2. Non-empty `data-testid` attribute.
+/// 3. `(parent_id, role, accessible_name, sibling_index)`.
+/// 4. `(parent_id, role, accessible_name)` for non-empty names (preserves IDs across sibling insertions).
+/// 5. `(parent_id, role, sibling_index)` (preserves IDs across in-place text/label updates).
+#[derive(Debug, Clone, Default)]
+pub struct NodeIdRegistry {
+    next_id: u64,
+    dom_to_semantic: BTreeMap<DomNodeId, NodeId>,
+    by_html_id: BTreeMap<String, NodeId>,
+    by_test_id: BTreeMap<String, NodeId>,
+    by_exact_signature: BTreeMap<(Option<NodeId>, &'static str, String, usize), NodeId>,
+    by_named_signature: BTreeMap<(Option<NodeId>, &'static str, String), Vec<NodeId>>,
+    by_positional_signature: BTreeMap<(Option<NodeId>, &'static str, usize), NodeId>,
+}
+
+impl NodeIdRegistry {
+    /// Creates an empty [`NodeIdRegistry`] starting at `NodeId(1)`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Seeds a [`NodeIdRegistry`] from an existing [`SemanticGraph`].
+    #[must_use]
+    pub fn from_graph(graph: &SemanticGraph) -> Self {
+        let mut reg = Self::new();
+        reg.index_graph(graph);
+        reg
+    }
+
+    /// Binds a [`DomNodeId`] handle to a persistent [`NodeId`], allocating a new monotonic ID if unseen.
+    pub fn bind_dom_node(&mut self, dom_id: DomNodeId) -> NodeId {
+        if let Some(&existing) = self.dom_to_semantic.get(&dom_id) {
+            return existing;
+        }
+        let assigned = self.allocate_id();
+        self.dom_to_semantic.insert(dom_id, assigned);
+        assigned
+    }
+
+    /// Returns the persistent [`NodeId`] bound to `dom_id`, if any.
+    #[must_use]
+    pub fn lookup_dom_node(&self, dom_id: DomNodeId) -> Option<NodeId> {
+        self.dom_to_semantic.get(&dom_id).copied()
+    }
+
+    fn allocate_id(&mut self) -> NodeId {
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let id = NodeId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn index_graph(&mut self, graph: &SemanticGraph) {
+        self.by_html_id.clear();
+        self.by_test_id.clear();
+        self.by_exact_signature.clear();
+        self.by_named_signature.clear();
+        self.by_positional_signature.clear();
+
+        let parents = graph.parent_map();
+        let mut sibling_indices = BTreeMap::new();
+        for node in graph.nodes.values() {
+            for (idx, &child_id) in node.children.iter().enumerate() {
+                sibling_indices.insert(child_id, idx);
+            }
+        }
+
+        for (&id, node) in &graph.nodes {
+            if id.0 >= self.next_id {
+                self.next_id = id.0.saturating_add(1);
+            }
+            if let Some(html_id) = node.attributes.get("id").filter(|s| !s.trim().is_empty()) {
+                self.by_html_id.entry(html_id.clone()).or_insert(id);
+            }
+            if let Some(test_id) = node
+                .attributes
+                .get("data-testid")
+                .filter(|s| !s.trim().is_empty())
+            {
+                self.by_test_id.entry(test_id.clone()).or_insert(id);
+            }
+            let parent_id = parents.get(&id).copied();
+            let sib_idx = sibling_indices.get(&id).copied().unwrap_or(0);
+            let role_key = node.role.as_str();
+            self.by_exact_signature
+                .entry((parent_id, role_key, node.text.clone(), sib_idx))
+                .or_insert(id);
+            if !node.text.is_empty() {
+                self.by_named_signature
+                    .entry((parent_id, role_key, node.text.clone()))
+                    .or_default()
+                    .push(id);
+            }
+            self.by_positional_signature
+                .entry((parent_id, role_key, sib_idx))
+                .or_insert(id);
+        }
+    }
+
+    /// Reconciles a freshly extracted [`SemanticGraph`] against previously seen identities,
+    /// returning a remapped graph with stable [`NodeId`] values and updating this registry.
+    #[must_use]
+    pub fn reconcile_graph(&mut self, extracted: &SemanticGraph) -> SemanticGraph {
+        if self.by_html_id.is_empty()
+            && self.by_test_id.is_empty()
+            && self.by_exact_signature.is_empty()
+            && self.by_positional_signature.is_empty()
+        {
+            self.index_graph(extracted);
+            return extracted.clone();
+        }
+
+        let parents = extracted.parent_map();
+        let mut sibling_indices = BTreeMap::new();
+        for node in extracted.nodes.values() {
+            for (idx, &child_id) in node.children.iter().enumerate() {
+                sibling_indices.insert(child_id, idx);
+            }
+        }
+
+        // Compute topological top-down order so parent IDs are resolved before their children.
+        let mut ordered_ids = Vec::with_capacity(extracted.nodes.len());
+        let mut visited = HashSet::with_capacity(extracted.nodes.len());
+        let mut queue = Vec::new();
+        if let Some(root) = extracted.root_id {
+            if extracted.nodes.contains_key(&root) {
+                queue.push(root);
+            }
+        }
+        for &id in extracted.nodes.keys() {
+            if !parents.contains_key(&id) && !queue.contains(&id) {
+                queue.push(id);
+            }
+        }
+        let mut head = 0;
+        while head < queue.len() {
+            let id = queue[head];
+            head += 1;
+            if !visited.insert(id) {
+                continue;
+            }
+            ordered_ids.push(id);
+            if let Some(node) = extracted.nodes.get(&id) {
+                for &child_id in &node.children {
+                    if extracted.nodes.contains_key(&child_id) && !visited.contains(&child_id) {
+                        queue.push(child_id);
+                    }
+                }
+            }
+        }
+        for &id in extracted.nodes.keys() {
+            if visited.insert(id) {
+                ordered_ids.push(id);
+            }
+        }
+
+        let mut mapping: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+        let mut claimed: HashSet<NodeId> = HashSet::with_capacity(extracted.nodes.len());
+
+        // Pass 1: Match by stable HTML `id`.
+        for &old_id in &ordered_ids {
+            if let Some(node) = extracted.nodes.get(&old_id) {
+                if let Some(html_id) = node.attributes.get("id").filter(|s| !s.trim().is_empty()) {
+                    if let Some(&prev_id) = self.by_html_id.get(html_id) {
+                        if claimed.insert(prev_id) {
+                            mapping.insert(old_id, prev_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Match by `data-testid`.
+        for &old_id in &ordered_ids {
+            if mapping.contains_key(&old_id) {
+                continue;
+            }
+            if let Some(node) = extracted.nodes.get(&old_id) {
+                if let Some(test_id) = node
+                    .attributes
+                    .get("data-testid")
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(&prev_id) = self.by_test_id.get(test_id) {
+                        if claimed.insert(prev_id) {
+                            mapping.insert(old_id, prev_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 3: Match by exact `(parent_id, role, text, sibling_index)`.
+        for &old_id in &ordered_ids {
+            if mapping.contains_key(&old_id) {
+                continue;
+            }
+            if let Some(node) = extracted.nodes.get(&old_id) {
+                let mapped_parent = parents
+                    .get(&old_id)
+                    .and_then(|p| mapping.get(p).copied());
+                let sib_idx = sibling_indices.get(&old_id).copied().unwrap_or(0);
+                let key = (mapped_parent, node.role.as_str(), node.text.clone(), sib_idx);
+                if let Some(&prev_id) = self.by_exact_signature.get(&key) {
+                    if claimed.insert(prev_id) {
+                        mapping.insert(old_id, prev_id);
+                    }
+                }
+            }
+        }
+
+        // Pass 4: Match by `(parent_id, role, text)` for non-empty accessible names (handles sibling insertions).
+        for &old_id in &ordered_ids {
+            if mapping.contains_key(&old_id) {
+                continue;
+            }
+            if let Some(node) = extracted.nodes.get(&old_id) {
+                if node.text.is_empty() {
+                    continue;
+                }
+                let mapped_parent = parents
+                    .get(&old_id)
+                    .and_then(|p| mapping.get(p).copied());
+                let key = (mapped_parent, node.role.as_str(), node.text.clone());
+                if let Some(candidates) = self.by_named_signature.get(&key) {
+                    if let Some(&prev_id) = candidates.iter().find(|id| !claimed.contains(id)) {
+                        claimed.insert(prev_id);
+                        mapping.insert(old_id, prev_id);
+                    }
+                }
+            }
+        }
+
+        // Pass 5: Match by `(parent_id, role, sibling_index)` (handles in-place text/label updates)
+        // or allocate a fresh monotonic `NodeId`.
+        for &old_id in &ordered_ids {
+            if mapping.contains_key(&old_id) {
+                continue;
+            }
+            let assigned = if let Some(node) = extracted.nodes.get(&old_id) {
+                let mapped_parent = parents
+                    .get(&old_id)
+                    .and_then(|p| mapping.get(p).copied());
+                let sib_idx = sibling_indices.get(&old_id).copied().unwrap_or(0);
+                let key = (mapped_parent, node.role.as_str(), sib_idx);
+                if let Some(&prev_id) = self.by_positional_signature.get(&key) {
+                    if claimed.insert(prev_id) {
+                        prev_id
+                    } else {
+                        self.allocate_id()
+                    }
+                } else {
+                    self.allocate_id()
+                }
+            } else {
+                self.allocate_id()
+            };
+            claimed.insert(assigned);
+            mapping.insert(old_id, assigned);
+        }
+
+        let mut reconciled = SemanticGraph::new(extracted.url.clone(), extracted.title.clone());
+        reconciled.root_id = extracted.root_id.and_then(|id| mapping.get(&id).copied());
+        reconciled.focused_id = extracted
+            .focused_id
+            .and_then(|id| mapping.get(&id).copied());
+
+        for (&old_id, node) in &extracted.nodes {
+            let new_id = mapping[&old_id];
+            let mut remapped = node.clone();
+            remapped.id = new_id;
+            remapped.children = node
+                .children
+                .iter()
+                .filter_map(|cid| mapping.get(cid).copied())
+                .collect();
+            reconciled.nodes.insert(new_id, remapped);
+        }
+        reconciled.rebuild_hash_cache();
+        self.index_graph(&reconciled);
+        reconciled
+    }
+}
+
 /// Filter & token-budget policy for extracting compact LLM-ready views of a [`SemanticGraph`].
 #[derive(Debug, Clone, Default)]
 pub struct TokenBudgetFilter {
@@ -709,6 +1114,12 @@ pub struct SemanticGraph {
     pub nodes: BTreeMap<NodeId, SemanticNode>,
     #[serde(skip)]
     node_hashes: BTreeMap<NodeId, u64>,
+    #[serde(skip)]
+    subtree_hash_cache: BTreeMap<NodeId, u64>,
+    #[serde(skip)]
+    parent_links: BTreeMap<NodeId, NodeId>,
+    #[serde(skip)]
+    dirty_nodes: BTreeSet<NodeId>,
 }
 
 impl PartialEq for SemanticGraph {
@@ -732,30 +1143,219 @@ impl SemanticGraph {
             focused_id: None,
             nodes: BTreeMap::new(),
             node_hashes: BTreeMap::new(),
+            subtree_hash_cache: BTreeMap::new(),
+            parent_links: BTreeMap::new(),
+            dirty_nodes: BTreeSet::new(),
         }
     }
 
-    /// Inserts or replaces a semantic node in the graph and updates its cached content hash.
+    /// Inserts or replaces a semantic node in the graph, updates parent links and its cached
+    /// content hash, and marks the node and its ancestor chain dirty for incremental Merkle hashing.
     pub fn upsert_node(&mut self, node: SemanticNode) {
         let id = node.id;
         let hash = Self::node_hash(&node);
+        if let Some(old) = self.nodes.get(&id) {
+            for &old_child in &old.children {
+                if self.parent_links.get(&old_child) == Some(&id) {
+                    self.parent_links.remove(&old_child);
+                }
+            }
+        }
+        for &child_id in &node.children {
+            self.parent_links.insert(child_id, id);
+        }
         self.nodes.insert(id, node);
         self.node_hashes.insert(id, hash);
+        self.mark_dirty(id);
     }
 
-    /// Removes a semantic node from the graph and invalidates its cached content hash.
+    /// Removes a semantic node from the graph, clears its parent links, invalidates its cached
+    /// content hash, and marks its former parent chain dirty.
     pub fn remove_node(&mut self, id: NodeId) -> Option<SemanticNode> {
+        let parent = self.parent_links.remove(&id);
         self.node_hashes.remove(&id);
-        self.nodes.remove(&id)
+        self.subtree_hash_cache.remove(&id);
+        self.dirty_nodes.remove(&id);
+        let removed = self.nodes.remove(&id);
+        if let Some(ref node) = removed {
+            for &child_id in &node.children {
+                if self.parent_links.get(&child_id) == Some(&id) {
+                    self.parent_links.remove(&child_id);
+                }
+            }
+        }
+        if let Some(parent_id) = parent {
+            self.mark_dirty(parent_id);
+        }
+        removed
     }
 
-    /// Recomputes the internal per-node hash cache from `self.nodes`.
+    /// Marks `id` and all of its ancestors dirty so only that ancestor chain is re-hashed on
+    /// [`Self::recompute_dirty_hashes`].
+    pub fn mark_dirty(&mut self, id: NodeId) {
+        let mut cursor = Some(id);
+        let mut steps = 0usize;
+        let mut visited = HashSet::new();
+        while let Some(curr) = cursor {
+            if steps > MAX_DOM_DEPTH || !visited.insert(curr) {
+                break;
+            }
+            if self.nodes.contains_key(&curr) {
+                self.dirty_nodes.insert(curr);
+                self.subtree_hash_cache.remove(&curr);
+            }
+            cursor = self.parent_links.get(&curr).copied();
+            steps += 1;
+        }
+    }
+
+    /// Returns `true` if `id` is currently marked dirty and awaiting subtree hash recomputation.
+    #[must_use]
+    pub fn is_dirty(&self, id: NodeId) -> bool {
+        self.dirty_nodes.contains(&id)
+    }
+
+    /// Returns the number of nodes currently marked dirty.
+    #[must_use]
+    pub fn dirty_len(&self) -> usize {
+        self.dirty_nodes.len()
+    }
+
+    /// Returns the parent [`NodeId`] of `id` from the maintained parent index, if known.
+    #[must_use]
+    pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        self.parent_links.get(&id).copied()
+    }
+
+    /// Recomputes cached subtree hashes exclusively for dirty nodes and their ancestors,
+    /// clearing the dirty set and returning the number of nodes re-hashed.
+    pub fn recompute_dirty_hashes(&mut self) -> usize {
+        if self.node_hashes.len() != self.nodes.len() {
+            self.rebuild_hash_cache();
+            return self.nodes.len();
+        }
+        if self.dirty_nodes.is_empty() && self.subtree_hash_cache.len() == self.nodes.len() {
+            return 0;
+        }
+
+        // Ensure any uncached nodes are also included in the dirty set.
+        if self.subtree_hash_cache.len() + self.dirty_nodes.len() < self.nodes.len() {
+            for &id in self.nodes.keys() {
+                if !self.subtree_hash_cache.contains_key(&id) {
+                    self.dirty_nodes.insert(id);
+                }
+            }
+        }
+
+        let dirty_targets: Vec<NodeId> = self.dirty_nodes.iter().copied().collect();
+        let mut computed = 0usize;
+        let mut visiting = HashSet::new();
+
+        for target in dirty_targets {
+            if !self.nodes.contains_key(&target) || self.subtree_hash_cache.contains_key(&target) {
+                continue;
+            }
+            computed += self.compute_subtree_hash_into_cache(target, &mut visiting);
+        }
+
+        self.dirty_nodes.clear();
+        computed
+    }
+
+    fn compute_subtree_hash_into_cache(
+        &mut self,
+        root_id: NodeId,
+        visiting: &mut HashSet<NodeId>,
+    ) -> usize {
+        enum Frame {
+            Enter { id: NodeId, depth: usize },
+            Exit { id: NodeId, descend: bool },
+        }
+
+        let mut stack = vec![Frame::Enter {
+            id: root_id,
+            depth: 0,
+        }];
+        let mut computed = 0usize;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter { id, depth } => {
+                    if self.subtree_hash_cache.contains_key(&id) {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(&id) else {
+                        continue;
+                    };
+                    if !visiting.insert(id) {
+                        continue;
+                    }
+                    let descend = depth < MAX_DOM_DEPTH;
+                    stack.push(Frame::Exit { id, descend });
+                    if descend {
+                        for &child_id in node.children.iter().rev() {
+                            if !self.subtree_hash_cache.contains_key(&child_id) {
+                                stack.push(Frame::Enter {
+                                    id: child_id,
+                                    depth: depth + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+                Frame::Exit { id, descend } => {
+                    let Some(node) = self.nodes.get(&id) else {
+                        visiting.remove(&id);
+                        continue;
+                    };
+                    let mut hash = self.cached_node_hash(id, node);
+                    if descend {
+                        for &child_id in &node.children {
+                            if let Some(&child_hash) = self.subtree_hash_cache.get(&child_id) {
+                                fnv_mix(&mut hash, &child_hash.to_le_bytes());
+                            } else if let Some(child_node) = self.nodes.get(&child_id) {
+                                fnv_mix(
+                                    &mut hash,
+                                    &self.cached_node_hash(child_id, child_node).to_le_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    visiting.remove(&id);
+                    self.subtree_hash_cache.insert(id, hash);
+                    computed += 1;
+                }
+            }
+        }
+        computed
+    }
+
+    /// Recomputes the internal per-node hash cache, parent links, and subtree hash cache from
+    /// `self.nodes`, clearing all dirty flags.
     pub fn rebuild_hash_cache(&mut self) {
         self.node_hashes = self
             .nodes
             .iter()
             .map(|(&id, node)| (id, Self::node_hash(node)))
             .collect();
+        self.parent_links = self.parent_map();
+        self.subtree_hash_cache.clear();
+        self.dirty_nodes.clear();
+        let mut visiting = HashSet::new();
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in ids {
+            if !self.subtree_hash_cache.contains_key(&id) {
+                let _ = self.compute_subtree_hash_into_cache(id, &mut visiting);
+            }
+        }
+    }
+
+    /// Reconciles `next`'s [`NodeId`] values against `self` using [`NodeIdRegistry`] so unchanged
+    /// and updated nodes preserve stable identifiers across re-extractions.
+    #[must_use]
+    pub fn reconcile_node_ids(&self, next: &Self) -> Self {
+        let mut registry = NodeIdRegistry::from_graph(self);
+        registry.reconcile_graph(next)
     }
 
     #[inline]
@@ -766,6 +1366,20 @@ impl SemanticGraph {
             }
         }
         Self::node_hash(node)
+    }
+
+    #[inline]
+    fn has_fresh_subtree_cache(&self) -> bool {
+        self.dirty_nodes.is_empty()
+            && self.node_hashes.len() == self.nodes.len()
+            && self.subtree_hash_cache.len() == self.nodes.len()
+    }
+
+    fn resolved_subtree_hashes(&self) -> Cow<'_, BTreeMap<NodeId, u64>> {
+        if self.has_fresh_subtree_cache() {
+            return Cow::Borrowed(&self.subtree_hash_cache);
+        }
+        Cow::Owned(self.subtree_hashes())
     }
 
     /// Returns a map from child [`NodeId`] to its parent [`NodeId`].
@@ -992,54 +1606,418 @@ impl SemanticGraph {
     /// Computes a deterministic Merkle root hash over the entire semantic graph.
     #[must_use]
     pub fn merkle_root_hash(&self) -> u64 {
-        let subtree_hashes = self.subtree_hashes();
-        self.merkle_root_hash_from_subtrees(&subtree_hashes)
+        let subtree_hashes = self.resolved_subtree_hashes();
+        self.merkle_root_hash_from_subtrees(subtree_hashes.as_ref())
+    }
+
+    /// Computes a volatility-filtered deterministic FNV-1a 64-bit Merkle stability root hash
+    /// using [`VolatilityFilter::default()`].
+    ///
+    /// Volatile attributes (`style`, `nonce`, `data-timestamp`, `data-request-id`, animation
+    /// classes) and volatile subtrees (`role="timer"`, `aria-live="polite"`, `<canvas>`) are
+    /// excluded so dynamic page noise cannot defeat anti-loop circuit breakers.
+    #[must_use]
+    pub fn stability_root_hash(&self) -> u64 {
+        self.stability_root_hash_with_filter(&VolatilityFilter::default())
+    }
+
+    /// Computes a volatility-filtered deterministic FNV-1a 64-bit Merkle stability root hash
+    /// using an explicit [`VolatilityFilter`].
+    #[must_use]
+    pub fn stability_root_hash_with_filter(&self, filter: &VolatilityFilter) -> u64 {
+        // Identify all volatile root nodes and their descendants so excluded subtrees are skipped
+        // completely (including from their parents' child lists).
+        let mut excluded = HashSet::new();
+        let mut mark_stack = Vec::new();
+        for (&id, node) in &self.nodes {
+            if filter.is_volatile_node(node) {
+                mark_stack.push((id, 0usize));
+            }
+        }
+        while let Some((id, depth)) = mark_stack.pop() {
+            if depth > MAX_DOM_DEPTH || !excluded.insert(id) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&id) {
+                for &child_id in &node.children {
+                    mark_stack.push((child_id, depth + 1));
+                }
+            }
+        }
+
+        let mut cache = BTreeMap::new();
+        let mut visiting = HashSet::new();
+        for &id in self.nodes.keys() {
+            if !excluded.contains(&id) {
+                let _ = self.compute_stability_subtree_hash(
+                    id,
+                    filter,
+                    &excluded,
+                    &mut cache,
+                    &mut visiting,
+                );
+            }
+        }
+
+        let mut has_parent = HashSet::with_capacity(self.nodes.len());
+        for (&id, node) in &self.nodes {
+            if excluded.contains(&id) {
+                continue;
+            }
+            for &child_id in &node.children {
+                if !excluded.contains(&child_id) {
+                    has_parent.insert(child_id);
+                }
+            }
+        }
+
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_mix(&mut hash, self.url.as_bytes());
+        fnv_mix(&mut hash, b"|");
+        fnv_mix(&mut hash, self.title.as_bytes());
+
+        let mut mixed_any = false;
+        for (&id, &sh) in &cache {
+            if !has_parent.contains(&id) {
+                fnv_mix(&mut hash, &id.0.to_le_bytes());
+                fnv_mix(&mut hash, &sh.to_le_bytes());
+                mixed_any = true;
+            }
+        }
+        if !mixed_any {
+            for (&id, &sh) in &cache {
+                fnv_mix(&mut hash, &id.0.to_le_bytes());
+                fnv_mix(&mut hash, &sh.to_le_bytes());
+            }
+        }
+        hash
+    }
+
+    fn stability_node_hash(
+        node: &SemanticNode,
+        filter: &VolatilityFilter,
+        excluded: &HashSet<NodeId>,
+    ) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_mix(&mut hash, &node.id.0.to_le_bytes());
+        fnv_mix(&mut hash, node.role.as_str().as_bytes());
+        fnv_mix(&mut hash, node.text.as_bytes());
+        for (k, v) in &node.attributes {
+            if filter.is_volatile_attribute(k) {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("class") && filter.exclude_animation_classes {
+                let filtered = filter.filter_class_value(v);
+                if !filtered.is_empty() {
+                    fnv_mix(&mut hash, k.as_bytes());
+                    fnv_mix(&mut hash, b"=");
+                    fnv_mix(&mut hash, filtered.as_bytes());
+                }
+                continue;
+            }
+            fnv_mix(&mut hash, k.as_bytes());
+            fnv_mix(&mut hash, b"=");
+            fnv_mix(&mut hash, v.as_bytes());
+        }
+        let states = node.aria_states();
+        mix_opt_bool(&mut hash, states.checked);
+        mix_opt_bool(&mut hash, states.expanded);
+        fnv_mix(&mut hash, &[u8::from(states.disabled)]);
+        fnv_mix(&mut hash, &[u8::from(states.focused)]);
+        mix_opt_bool(&mut hash, states.selected);
+        fnv_mix(&mut hash, &[u8::from(states.required)]);
+        fnv_mix(&mut hash, &[u8::from(states.hidden)]);
+        match states.level {
+            Some(lvl) => fnv_mix(&mut hash, &[1, lvl]),
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        match &states.value {
+            Some(val) => {
+                fnv_mix(&mut hash, &[1]);
+                fnv_mix(&mut hash, val.as_bytes());
+            }
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        fnv_mix(&mut hash, states.live.as_str().as_bytes());
+        match node.bounds {
+            Some(b) => {
+                fnv_mix(&mut hash, &[1]);
+                fnv_mix(&mut hash, &quantize_px(b.x).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.y).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.width).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.height).to_le_bytes());
+            }
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        for &child in &node.children {
+            if !excluded.contains(&child) {
+                fnv_mix(&mut hash, &child.0.to_le_bytes());
+            }
+        }
+        hash
+    }
+
+    fn compute_stability_subtree_hash(
+        &self,
+        root_id: NodeId,
+        filter: &VolatilityFilter,
+        excluded: &HashSet<NodeId>,
+        cache: &mut BTreeMap<NodeId, u64>,
+        visiting: &mut HashSet<NodeId>,
+    ) -> Option<u64> {
+        enum Frame {
+            Enter { id: NodeId, depth: usize },
+            Exit { id: NodeId, descend: bool },
+        }
+
+        if excluded.contains(&root_id) {
+            return None;
+        }
+        if let Some(&cached) = cache.get(&root_id) {
+            return Some(cached);
+        }
+        if !self.nodes.contains_key(&root_id) {
+            return None;
+        }
+
+        let mut stack = vec![Frame::Enter {
+            id: root_id,
+            depth: 0,
+        }];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter { id, depth } => {
+                    if excluded.contains(&id) || cache.contains_key(&id) {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(&id) else {
+                        continue;
+                    };
+                    if !visiting.insert(id) {
+                        continue;
+                    }
+                    let descend = depth < MAX_DOM_DEPTH;
+                    stack.push(Frame::Exit { id, descend });
+                    if descend {
+                        for &child_id in node.children.iter().rev() {
+                            if !excluded.contains(&child_id) {
+                                stack.push(Frame::Enter {
+                                    id: child_id,
+                                    depth: depth + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+                Frame::Exit { id, descend } => {
+                    let Some(node) = self.nodes.get(&id) else {
+                        visiting.remove(&id);
+                        continue;
+                    };
+                    let mut hash = Self::stability_node_hash(node, filter, excluded);
+                    if descend {
+                        for &child_id in &node.children {
+                            if excluded.contains(&child_id) {
+                                continue;
+                            }
+                            if let Some(&child_hash) = cache.get(&child_id) {
+                                fnv_mix(&mut hash, &child_hash.to_le_bytes());
+                            } else if let Some(child_node) = self.nodes.get(&child_id) {
+                                fnv_mix(
+                                    &mut hash,
+                                    &Self::stability_node_hash(child_node, filter, excluded)
+                                        .to_le_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    visiting.remove(&id);
+                    cache.insert(id, hash);
+                }
+            }
+        }
+
+        cache.get(&root_id).copied()
+    }
+
+    fn is_single_rooted_tree(&self) -> bool {
+        let Some(root) = self.root_id else {
+            return false;
+        };
+        self.nodes.contains_key(&root)
+            && self.node_hashes.len() == self.nodes.len()
+            && self.parent_links.len() + 1 == self.nodes.len()
+            && !self.parent_links.contains_key(&root)
     }
 
     /// Computes an incremental [`SemanticDiff`] from `self` (previous) to `next` (current),
-    /// using recursive Merkle subtree hashes to skip unchanged subtrees in a single pass.
+    /// walking top-down from `root_id` and pruning unchanged subtrees in O(1) using cached
+    /// Merkle subtree hashes.
     #[must_use]
     pub fn diff(&self, next: &Self) -> SemanticDiff {
-        let prev_subtrees = self.subtree_hashes();
-        let next_subtrees = next.subtree_hashes();
-        let prev_root_hash = self.merkle_root_hash_from_subtrees(&prev_subtrees);
-        let next_root_hash = next.merkle_root_hash_from_subtrees(&next_subtrees);
+        self.diff_with_stats(next).0
+    }
+
+    /// Computes an incremental [`SemanticDiff`] alongside [`DiffStats`] reporting how many nodes
+    /// were visited and how many unchanged subtrees were pruned in O(1).
+    #[must_use]
+    pub fn diff_with_stats(&self, next: &Self) -> (SemanticDiff, DiffStats) {
+        let prev_subtrees = self.resolved_subtree_hashes();
+        let next_subtrees = next.resolved_subtree_hashes();
+        let prev_root_hash = self.merkle_root_hash_from_subtrees(prev_subtrees.as_ref());
+        let next_root_hash = next.merkle_root_hash_from_subtrees(next_subtrees.as_ref());
 
         if prev_root_hash == next_root_hash && self.nodes.len() == next.nodes.len() {
-            return SemanticDiff {
-                previous_root_hash: prev_root_hash,
-                current_root_hash: next_root_hash,
-                added: Vec::new(),
-                removed: Vec::new(),
-                modified: Vec::new(),
-            };
+            let pruned = usize::from(!self.nodes.is_empty());
+            return (
+                SemanticDiff {
+                    previous_root_hash: prev_root_hash,
+                    current_root_hash: next_root_hash,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    modified: Vec::new(),
+                },
+                DiffStats {
+                    visited_nodes: 0,
+                    pruned_subtrees: pruned,
+                },
+            );
         }
 
+        // Fast top-down tree diff when both graphs are valid single-rooted trees with the same root.
+        if self.is_single_rooted_tree()
+            && next.is_single_rooted_tree()
+            && self.root_id == next.root_id
+        {
+            if let Some(root) = self.root_id {
+                let mut stats = DiffStats::default();
+                let mut added_ids = BTreeSet::new();
+                let mut removed_ids = BTreeSet::new();
+                let mut modified_ids = BTreeSet::new();
+                let mut visited = HashSet::new();
+                let mut stack = vec![(root, 0usize)];
+
+                while let Some((id, depth)) = stack.pop() {
+                    if depth > MAX_DOM_DEPTH || !visited.insert(id) {
+                        continue;
+                    }
+                    let Some(prev_node) = self.nodes.get(&id) else {
+                        continue;
+                    };
+                    let Some(next_node) = next.nodes.get(&id) else {
+                        continue;
+                    };
+                    let prev_sh = prev_subtrees.get(&id).copied();
+                    let next_sh = next_subtrees.get(&id).copied();
+                    if prev_sh.is_some() && prev_sh == next_sh {
+                        stats.pruned_subtrees += 1;
+                        continue;
+                    }
+
+                    stats.visited_nodes += 1;
+                    if self.cached_node_hash(id, prev_node) != next.cached_node_hash(id, next_node)
+                    {
+                        modified_ids.insert(id);
+                    }
+
+                    let prev_children: HashSet<NodeId> =
+                        prev_node.children.iter().copied().collect();
+                    let next_children: HashSet<NodeId> =
+                        next_node.children.iter().copied().collect();
+
+                    for &cid in &next_node.children {
+                        if prev_children.contains(&cid) {
+                            stack.push((cid, depth + 1));
+                        } else if self.nodes.contains_key(&cid) {
+                            // Moved existing node: inspect its subtree for modifications too.
+                            stack.push((cid, depth + 1));
+                        } else {
+                            self.collect_subtree_ids_not_in(
+                                next,
+                                cid,
+                                &mut added_ids,
+                                depth + 1,
+                            );
+                        }
+                    }
+
+                    for &cid in &prev_node.children {
+                        if !next_children.contains(&cid) && !next.nodes.contains_key(&cid) {
+                            next.collect_subtree_ids_not_in(
+                                self,
+                                cid,
+                                &mut removed_ids,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+
+                let added = added_ids
+                    .into_iter()
+                    .filter_map(|id| next.nodes.get(&id).cloned())
+                    .collect();
+                let removed = removed_ids.into_iter().collect();
+                let modified = modified_ids
+                    .into_iter()
+                    .filter_map(|id| next.nodes.get(&id).cloned())
+                    .collect();
+
+                return (
+                    SemanticDiff {
+                        previous_root_hash: prev_root_hash,
+                        current_root_hash: next_root_hash,
+                        added,
+                        removed,
+                        modified,
+                    },
+                    stats,
+                );
+            }
+        }
+
+        // General fallback for forests, unrooted graphs, or graphs with direct `nodes` edits.
         let mut added = Vec::new();
         let mut removed = Vec::new();
         let mut modified = Vec::new();
+        let mut stats = DiffStats::default();
 
-        let mut prev_iter = self.nodes.iter().zip(prev_subtrees.values()).peekable();
-        let mut next_iter = next.nodes.iter().zip(next_subtrees.values()).peekable();
+        let mut prev_iter = self
+            .nodes
+            .iter()
+            .zip(prev_subtrees.values())
+            .peekable();
+        let mut next_iter = next
+            .nodes
+            .iter()
+            .zip(next_subtrees.values())
+            .peekable();
 
         while let (Some(&((prev_id, prev_node), prev_sh)), Some(&((next_id, next_node), next_sh))) =
             (prev_iter.peek(), next_iter.peek())
         {
             match prev_id.cmp(next_id) {
                 Ordering::Less => {
+                    stats.visited_nodes += 1;
                     removed.push(*prev_id);
                     prev_iter.next();
                 }
                 Ordering::Greater => {
+                    stats.visited_nodes += 1;
                     added.push(next_node.clone());
                     next_iter.next();
                 }
                 Ordering::Equal => {
-                    if prev_sh != next_sh
-                        && self.cached_node_hash(*prev_id, prev_node)
+                    if prev_sh == next_sh {
+                        stats.pruned_subtrees += 1;
+                    } else {
+                        stats.visited_nodes += 1;
+                        if self.cached_node_hash(*prev_id, prev_node)
                             != next.cached_node_hash(*next_id, next_node)
-                    {
-                        modified.push(next_node.clone());
+                        {
+                            modified.push(next_node.clone());
+                        }
                     }
                     prev_iter.next();
                     next_iter.next();
@@ -1048,18 +2026,43 @@ impl SemanticGraph {
         }
 
         for ((prev_id, _), _) in prev_iter {
+            stats.visited_nodes += 1;
             removed.push(*prev_id);
         }
         for ((_, next_node), _) in next_iter {
+            stats.visited_nodes += 1;
             added.push(next_node.clone());
         }
 
-        SemanticDiff {
-            previous_root_hash: prev_root_hash,
-            current_root_hash: next_root_hash,
-            added,
-            removed,
-            modified,
+        (
+            SemanticDiff {
+                previous_root_hash: prev_root_hash,
+                current_root_hash: next_root_hash,
+                added,
+                removed,
+                modified,
+            },
+            stats,
+        )
+    }
+
+    fn collect_subtree_ids_not_in(
+        &self,
+        source: &Self,
+        root_id: NodeId,
+        out: &mut BTreeSet<NodeId>,
+        start_depth: usize,
+    ) {
+        let mut stack = vec![(root_id, start_depth)];
+        while let Some((id, depth)) = stack.pop() {
+            if depth > MAX_DOM_DEPTH || self.nodes.contains_key(&id) || !out.insert(id) {
+                continue;
+            }
+            if let Some(node) = source.nodes.get(&id) {
+                for &child_id in &node.children {
+                    stack.push((child_id, depth + 1));
+                }
+            }
         }
     }
 
@@ -1236,6 +2239,7 @@ const ESSENTIAL_ATTRS: &[&str] = &[
     "alt",
     "rel",
     "id",
+    "data-testid",
     "role",
     "title",
     "tabindex",
@@ -1261,6 +2265,7 @@ pub fn extract_semantic_graph_from_dom(
         .values()
         .find(|n| n.aria_states().focused)
         .map(|n| n.id);
+    graph.rebuild_hash_cache();
     graph
 }
 
@@ -1333,8 +2338,12 @@ fn extract_subtree(
 
                         let role = AriaRole::from_html_element(el);
                         let is_semantic = role != AriaRole::Generic
+                            || el.tag_name == "canvas"
                             || el.attr("aria-label").is_some()
+                            || el.attr("aria-live").is_some()
+                            || el.attr("role").is_some()
                             || el.attr("id").is_some()
+                            || el.attr("data-testid").is_some()
                             || el.attr("tabindex").is_some();
 
                         // Collect direct text owned by this element (not descendant elements).
@@ -1493,6 +2502,9 @@ fn extract_essential_attributes(el: &ElementData) -> BTreeMap<String, String> {
             attrs.insert(k.clone(), v.clone());
         }
     }
+    if el.tag_name == "canvas" {
+        attrs.insert("data-tag".to_owned(), "canvas".to_owned());
+    }
     if !attrs.contains_key("aria-level") {
         if let Some(level) = match el.tag_name.as_str() {
             "h1" => Some("1"),
@@ -1650,7 +2662,7 @@ mod tests {
             vec![NodeId(5), NodeId(6)]
         );
 
-        // Simulate a deserialized graph whose `#[serde(skip)] node_hashes` map is empty.
+        // Simulate a deserialized graph whose `#[serde(skip)]` caches are empty.
         let uncached_prev = SemanticGraph {
             url: prev.url.clone(),
             title: prev.title.clone(),
@@ -1658,6 +2670,9 @@ mod tests {
             focused_id: prev.focused_id,
             nodes: prev.nodes.clone(),
             node_hashes: BTreeMap::new(),
+            subtree_hash_cache: BTreeMap::new(),
+            parent_links: BTreeMap::new(),
+            dirty_nodes: BTreeSet::new(),
         };
         let mut uncached_next = SemanticGraph {
             url: next.url.clone(),
@@ -1666,6 +2681,9 @@ mod tests {
             focused_id: next.focused_id,
             nodes: next.nodes.clone(),
             node_hashes: BTreeMap::new(),
+            subtree_hash_cache: BTreeMap::new(),
+            parent_links: BTreeMap::new(),
+            dirty_nodes: BTreeSet::new(),
         };
         assert_eq!(prev, uncached_prev);
         assert_eq!(next, uncached_next);
@@ -2017,5 +3035,285 @@ mod tests {
         assert!(compact.nodes.contains_key(&NodeId(2)));
         assert!(compact.nodes.contains_key(&NodeId(3)));
         assert!(!compact.nodes.contains_key(&NodeId(41)));
+    }
+
+    #[test]
+    fn dirty_flag_recomputes_only_ancestor_chain_and_diff_prunes_unchanged_siblings() {
+        // Build a 3-level tree:
+        // root (1) -> [branch_a (2), branch_b (3), branch_c (4)]
+        // Each branch has 10 leaves (branch_a: 10..20, branch_b: 20..30, branch_c: 30..40).
+        let mut prev = SemanticGraph::new("https://example.org/tree", "Tree");
+        let mut branch_a_children = Vec::new();
+        let mut branch_b_children = Vec::new();
+        let mut branch_c_children = Vec::new();
+
+        for i in 10..20 {
+            branch_a_children.push(NodeId(i));
+            prev.upsert_node(sample_node(i, AriaRole::Paragraph, &format!("A-{i}")));
+        }
+        for i in 20..30 {
+            branch_b_children.push(NodeId(i));
+            prev.upsert_node(sample_node(i, AriaRole::Paragraph, &format!("B-{i}")));
+        }
+        for i in 30..40 {
+            branch_c_children.push(NodeId(i));
+            prev.upsert_node(sample_node(i, AriaRole::Paragraph, &format!("C-{i}")));
+        }
+
+        let mut branch_a = sample_node(2, AriaRole::Region, "Branch A");
+        branch_a.children = branch_a_children;
+        let mut branch_b = sample_node(3, AriaRole::Region, "Branch B");
+        branch_b.children = branch_b_children;
+        let mut branch_c = sample_node(4, AriaRole::Region, "Branch C");
+        branch_c.children = branch_c_children;
+
+        let mut root = sample_node(1, AriaRole::Document, "Tree");
+        root.children = vec![NodeId(2), NodeId(3), NodeId(4)];
+
+        prev.upsert_node(branch_a);
+        prev.upsert_node(branch_b);
+        prev.upsert_node(branch_c);
+        prev.upsert_node(root);
+        prev.root_id = Some(NodeId(1));
+        prev.rebuild_hash_cache();
+        assert_eq!(prev.dirty_len(), 0);
+
+        // Mutate a single leaf under Branch B (NodeId(25)).
+        let mut next = prev.clone();
+        next.upsert_node(sample_node(25, AriaRole::Paragraph, "B-25 Updated"));
+
+        // Only leaf (25) -> parent (3) -> root (1) should be marked dirty.
+        assert!(next.is_dirty(NodeId(25)));
+        assert!(next.is_dirty(NodeId(3)));
+        assert!(next.is_dirty(NodeId(1)));
+        assert!(!next.is_dirty(NodeId(2)));
+        assert!(!next.is_dirty(NodeId(4)));
+        assert_eq!(next.dirty_len(), 3);
+
+        let recomputed = next.recompute_dirty_hashes();
+        assert_eq!(recomputed, 3, "only the 3-node ancestor chain should re-hash");
+        assert_eq!(next.dirty_len(), 0);
+
+        // Top-down diff must prune Branch A (2), Branch C (4), and the 9 unchanged leaves of Branch B.
+        let (diff, stats) = prev.diff_with_stats(&next);
+        assert_eq!(diff.modified.len(), 1);
+        assert_eq!(diff.modified[0].id, NodeId(25));
+        assert!(diff.added.is_empty());
+        assert!(diff.removed.is_empty());
+        assert_eq!(
+            stats.visited_nodes, 3,
+            "only root, branch_b, and leaf 25 should be visited"
+        );
+        assert_eq!(
+            stats.pruned_subtrees, 11,
+            "branch_a + branch_c + 9 unchanged leaves in branch_b should be pruned in O(1)"
+        );
+    }
+
+    #[test]
+    fn volatility_filter_ignores_volatile_attributes_and_subtrees_in_stability_hash() {
+        let mut base = SemanticGraph::new("https://example.org/clock", "Live Clock");
+        let mut root = sample_node(1, AriaRole::Document, "Live Clock");
+        root.children = vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)];
+
+        let mut btn = sample_node(2, AriaRole::Button, "Checkout");
+        btn.attributes.insert("style".to_owned(), "opacity: 1".to_owned());
+        btn.attributes.insert("nonce".to_owned(), "abc123".to_owned());
+        btn.attributes
+            .insert("data-timestamp".to_owned(), "1700000001".to_owned());
+        btn.attributes
+            .insert("data-request-id".to_owned(), "req-1".to_owned());
+        btn.attributes
+            .insert("class".to_owned(), "btn primary animate-pulse".to_owned());
+
+        let mut timer = sample_node(3, AriaRole::Generic, "12:00:01");
+        timer.attributes.insert("role".to_owned(), "timer".to_owned());
+
+        let mut polite = sample_node(4, AriaRole::Generic, "3 viewers online");
+        polite
+            .attributes
+            .insert("aria-live".to_owned(), "polite".to_owned());
+
+        let mut canvas = sample_node(5, AriaRole::Generic, "frame-1");
+        canvas
+            .attributes
+            .insert("data-tag".to_owned(), "canvas".to_owned());
+
+        base.upsert_node(btn);
+        base.upsert_node(timer);
+        base.upsert_node(polite);
+        base.upsert_node(canvas);
+        base.upsert_node(root);
+        base.root_id = Some(NodeId(1));
+        base.rebuild_hash_cache();
+
+        // Mutate every volatile attribute and volatile subtree.
+        let mut ticked = base.clone();
+        let mut btn2 = ticked.nodes[&NodeId(2)].clone();
+        btn2.attributes.insert("style".to_owned(), "opacity: 0.5".to_owned());
+        btn2.attributes.insert("nonce".to_owned(), "xyz999".to_owned());
+        btn2.attributes
+            .insert("data-timestamp".to_owned(), "1700000099".to_owned());
+        btn2.attributes
+            .insert("data-request-id".to_owned(), "req-99".to_owned());
+        btn2.attributes
+            .insert("class".to_owned(), "btn primary animate-bounce".to_owned());
+        ticked.upsert_node(btn2);
+
+        let mut timer2 = ticked.nodes[&NodeId(3)].clone();
+        timer2.text = "12:00:02".to_owned();
+        ticked.upsert_node(timer2);
+
+        let mut polite2 = ticked.nodes[&NodeId(4)].clone();
+        polite2.text = "7 viewers online".to_owned();
+        ticked.upsert_node(polite2);
+
+        let mut canvas2 = ticked.nodes[&NodeId(5)].clone();
+        canvas2.text = "frame-42".to_owned();
+        ticked.upsert_node(canvas2);
+
+        // Raw Merkle hash MUST detect the changes, while stability_root_hash MUST stay identical.
+        assert_ne!(base.merkle_root_hash(), ticked.merkle_root_hash());
+        assert_eq!(base.stability_root_hash(), ticked.stability_root_hash());
+
+        // Real semantic change MUST change stability_root_hash.
+        let mut semantic_change = ticked.clone();
+        let mut btn3 = semantic_change.nodes[&NodeId(2)].clone();
+        btn3.text = "Order Placed".to_owned();
+        semantic_change.upsert_node(btn3);
+        assert_ne!(
+            base.stability_root_hash(),
+            semantic_change.stability_root_hash()
+        );
+
+        // Custom VolatilityFilter with empty exclusions behaves like full hashing.
+        let strict_filter = VolatilityFilter {
+            excluded_attributes: BTreeSet::new(),
+            excluded_roles: BTreeSet::new(),
+            excluded_tags: BTreeSet::new(),
+            exclude_polite_live_regions: false,
+            exclude_animation_classes: false,
+        };
+        assert_ne!(
+            base.stability_root_hash_with_filter(&strict_filter),
+            ticked.stability_root_hash_with_filter(&strict_filter)
+        );
+    }
+
+    #[test]
+    fn node_id_registry_preserves_stable_ids_across_attribute_updates_insertions_and_replacements() {
+        let html_v1 = r#"<html><head><title>Tasks</title></head><body>
+            <main>
+                <ul>
+                    <li id="task-a">Alpha</li>
+                    <li data-testid="task-b">Beta</li>
+                    <li>Gamma</li>
+                </ul>
+                <button id="save-btn">Save</button>
+            </main>
+        </body></html>"#;
+
+        let doc1 = DomDocument::parse_html(html_v1);
+        let bounds1 = compute_layout(&doc1, 1280, 720);
+        let g1 = extract_semantic_graph_from_dom("https://tasks.example", &doc1, &bounds1);
+        let mut registry = NodeIdRegistry::from_graph(&g1);
+
+        let id_a_v1 = g1
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some("task-a"))
+            .expect("task-a should exist")
+            .id;
+        let id_b_v1 = g1
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("data-testid").map(String::as_str) == Some("task-b"))
+            .expect("task-b should exist")
+            .id;
+        let id_gamma_v1 = g1
+            .nodes
+            .values()
+            .find(|n| n.text == "Gamma")
+            .expect("Gamma should exist")
+            .id;
+        let id_btn_v1 = g1
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some("save-btn"))
+            .expect("save-btn should exist")
+            .id;
+
+        // Prepend a new list item, replace task-a's text, update task-b's attribute, and disable save-btn.
+        let html_v2 = r#"<html><head><title>Tasks</title></head><body>
+            <main>
+                <ul>
+                    <li>Prepended</li>
+                    <li id="task-a">Alpha Edited</li>
+                    <li data-testid="task-b" aria-selected="true">Beta</li>
+                    <li>Gamma</li>
+                </ul>
+                <button id="save-btn" disabled="disabled">Save</button>
+            </main>
+        </body></html>"#;
+
+        let doc2 = DomDocument::parse_html(html_v2);
+        let bounds2 = compute_layout(&doc2, 1280, 720);
+        let extracted2 = extract_semantic_graph_from_dom("https://tasks.example", &doc2, &bounds2);
+        let g2 = registry.reconcile_graph(&extracted2);
+
+        let id_a_v2 = g2
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some("task-a"))
+            .unwrap()
+            .id;
+        let id_b_v2 = g2
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("data-testid").map(String::as_str) == Some("task-b"))
+            .unwrap()
+            .id;
+        let id_gamma_v2 = g2
+            .nodes
+            .values()
+            .find(|n| n.text == "Gamma")
+            .unwrap()
+            .id;
+        let id_btn_v2 = g2
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some("save-btn"))
+            .unwrap()
+            .id;
+        let id_prepended = g2
+            .nodes
+            .values()
+            .find(|n| n.text == "Prepended")
+            .unwrap()
+            .id;
+
+        assert_eq!(id_a_v1, id_a_v2, "HTML id must preserve NodeId");
+        assert_eq!(id_b_v1, id_b_v2, "data-testid must preserve NodeId");
+        assert_eq!(
+            id_gamma_v1, id_gamma_v2,
+            "unchanged sibling item must preserve NodeId after prepend"
+        );
+        assert_eq!(
+            id_btn_v1, id_btn_v2,
+            "attribute update must preserve NodeId"
+        );
+        assert!(
+            !g1.nodes.contains_key(&id_prepended),
+            "newly prepended node must receive a fresh monotonic NodeId"
+        );
+
+        let diff = g1.diff(&g2);
+        assert!(diff.added.iter().any(|n| n.id == id_prepended));
+        assert!(diff.modified.iter().any(|n| n.id == id_a_v1));
+        assert!(diff.modified.iter().any(|n| n.id == id_btn_v1));
+        assert!(
+            !diff.removed.contains(&id_gamma_v1),
+            "Gamma should not appear as removed"
+        );
     }
 }

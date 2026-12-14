@@ -84,12 +84,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - crate: browser-core
+            feature: persistence
+          - crate: browser-core
+            feature: desktop-keyring
           - crate: web-engine
             feature: js
           - crate: web-engine
             feature: layout
           - crate: web-engine
             feature: wasmi
+          - crate: web-engine
+            feature: net
           - crate: web-engine
             feature: adblock
           - crate: file-normalizer
@@ -100,9 +106,25 @@ jobs:
             feature: search
           - crate: file-normalizer
             feature: ocr
+          - crate: agent-mcp
+            feature: wasmi
           - crate: browser-migrator
             feature: desktop-profiles
+          - crate: browser-ui
+            feature: accesskit
+          - crate: browser-ui
+            feature: gui-wgpu
           - crate: browser-app
+            feature: desktop-profiles
+          - crate: browser-app
+            feature: wasmi
+          - crate: browser-app
+            feature: adblock
+          - crate: browser-app
+            feature: accesskit
+          - crate: browser-app
+            feature: gui-wgpu
+          - crate: browser-app-ffi
             feature: desktop-profiles
     steps:
       - name: Checkout repository
@@ -156,8 +178,8 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|tantivy|yolowdoc|yolowpdf|ocrs|rten|adblock) '
-          for pkg in web-engine file-normalizer agent-mcp browser-app browser-app-ffi; do
+          banned='^(boa_engine|taffy|wasmi|tantivy|yolowdoc|yolowpdf|ocrs|rten|adblock|rustls|rustls-rustcrypto|webpki-roots|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite) '
+          for pkg in browser-core web-engine file-normalizer agent-mcp browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then
               echo "ERROR: Optional engine crate leaked into minimal build of $pkg" >&2
@@ -206,7 +228,7 @@ jobs:
       - name: Run cargo-deny
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses bans sources
+          command: check advisories licenses bans sources
 
   cargo-audit:
     name: Cargo Audit (Security Advisories)
@@ -235,3 +257,6 @@ jobs:
 
       - name: Verify compliance docs and PrivacyConfig default alignment
         run: ./scripts/check_docs_sync.sh
+
+      - name: Run repository state and CI manifest parity self-test
+        run: python3 scripts/audit_repo_state.py --self-test

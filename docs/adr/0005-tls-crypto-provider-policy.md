@@ -60,6 +60,7 @@ This ADR shall be reviewed and superseded when a Pure-Rust `rustls::crypto::Cryp
 3. **Independent Security Audit:** Completed a public, independent third-party cryptographic and side-channel/constant-time audit with no unresolved critical or high findings.
 4. **Permissive Licensing:** Licensed under `MIT` or `Apache-2.0` (compatible with `deny.toml` `[licenses].allow` without new license exceptions).
 5. **Cross-Device CI Parity:** Compiles and passes tests cleanly under `cargo check --workspace`, `--no-default-features`, and all mobile/ARM64 cross-check targets in `.github/workflows/ci.yml`.
+6. **Advisory Hygiene (`RUSTSEC-2024-0436`):** Until `rustls-rustcrypto` drops its unmaintained `paste 1.0.15` transitive dependency (or is replaced under criteria 1–5 above), `RUSTSEC-2024-0436` is tracked as a triaged `unmaintained` exception in [`deny.toml`](../../deny.toml) and must be removed as soon as the dependency edge is eliminated.
 
 ## Consequences
 
@@ -75,7 +76,7 @@ This ADR shall be reviewed and superseded when a Pure-Rust `rustls::crypto::Cryp
 
 ## Verification
 
-- `cargo deny check licenses bans sources`
+- `cargo deny check advisories licenses bans sources`
 - `RUSTDOCFLAGS="-D warnings" cargo doc -p browser-app --no-deps`
 - `cargo test -p browser-app`
 - `cargo test -p browser-app --no-default-features`

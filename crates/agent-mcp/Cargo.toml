@@ -14,6 +14,10 @@ description = "Shared-state orchestration interfaces for MCP (rmcp-ready), CDP, 
 keywords = ["mcp", "cdp", "ai-agent", "llm", "browser"]
 categories = ["artificial-intelligence", "web-programming", "asynchronous"]
 
+[features]
+default = []
+wasmi = ["web-engine/wasmi"]
+
 [dependencies]
 browser-core.workspace = true
 file-normalizer.workspace = true

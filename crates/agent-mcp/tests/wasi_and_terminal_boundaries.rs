@@ -516,3 +516,279 @@ fn async_orchestrator_enforces_wasi_cross_device_and_desktop_terminal_hitl() {
         Poll::Ready(HandoffGateEvent::Resumed)
     );
 }
+
+#[test]
+fn unavailable_wasi_sandbox_fails_explicitly_on_sync_and_async_orchestrators() {
+    let mut sync_orch =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
+            .with_wasi_sandbox(agent_mcp::UnavailableWasiSandbox::new());
+
+    let sync_err = sync_orch
+        .handle_tool_call(McpToolCall::run_wasi_tool("calc", TrustLevel::UserDirect))
+        .expect_err("UnavailableWasiSandbox must return explicit ConfigError");
+    assert!(
+        matches!(sync_err, AgentError::Core(CoreError::ConfigError(ref msg)) if msg.contains("wasmi")),
+        "expected ConfigError mentioning wasmi, got: {sync_err:?}"
+    );
+
+    let async_orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new());
+    async_orch.set_wasi_sandbox_boxed(Box::new(agent_mcp::UnavailableWasiSandbox::new()));
+    async_orch
+        .register_tab(TabId(1), StoragePartitionId("tab-1".to_owned()))
+        .expect("register tab");
+
+    let async_err = poll_ready(
+        async_orch.handle_tool_call(McpToolCall::run_wasi_tool("calc", TrustLevel::UserDirect)),
+    )
+    .expect_err("UnavailableWasiSandbox must fail explicitly on async orchestrator");
+    assert!(
+        matches!(async_err, AgentError::Core(CoreError::ConfigError(ref msg)) if msg.contains("wasmi")),
+        "expected ConfigError mentioning wasmi, got: {async_err:?}"
+    );
+}
+
+#[test]
+fn run_wasi_tool_rejects_malformed_base64_module_bytes() {
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+    let mut non_string_call = McpToolCall::run_wasi_tool("bad-type", TrustLevel::UserDirect);
+    non_string_call.arguments = json!({
+        "module_id": "bad-type",
+        "module_bytes": [0, 97, 115, 109],
+    });
+    let err = orch
+        .handle_tool_call(non_string_call)
+        .expect_err("non-string module_bytes must fail with Protocol error");
+    assert!(matches!(err, AgentError::Protocol(ref msg) if msg.contains("module_bytes")));
+
+    let mut invalid_b64_call = McpToolCall::run_wasi_tool("bad-b64", TrustLevel::UserDirect);
+    invalid_b64_call.arguments = json!({
+        "module_id": "bad-b64",
+        "module_bytes": "not!valid!base64",
+    });
+    let err = orch
+        .handle_tool_call(invalid_b64_call)
+        .expect_err("invalid base64 module_bytes must fail with Protocol error");
+    assert!(matches!(err, AgentError::Protocol(ref msg) if msg.contains("base64")));
+}
+
+#[cfg(feature = "wasmi")]
+mod wasmi_orchestrator_tests {
+    use super::*;
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn build_add_42_module() -> Vec<u8> {
+        vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
+            0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00,
+            0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
+        ]
+    }
+
+    fn build_infinite_loop_module() -> Vec<u8> {
+        vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+        ]
+    }
+
+    fn build_memory_module(initial_pages: u8) -> Vec<u8> {
+        vec![
+            0x00,
+            0x61,
+            0x73,
+            0x6d,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x05,
+            0x03,
+            0x01,
+            0x00,
+            initial_pages,
+        ]
+    }
+
+    fn build_wasi_import_module() -> Vec<u8> {
+        let mut section = Vec::new();
+        section.push(1);
+        let module_name = b"wasi:cli/stdout";
+        section.push(module_name.len() as u8);
+        section.extend_from_slice(module_name);
+        let field_name = b"get-stdout";
+        section.push(field_name.len() as u8);
+        section.extend_from_slice(field_name);
+        section.push(0x00);
+        section.push(0x00);
+
+        let mut wasm = Vec::from(&b"\0asm\x01\x00\x00\x00"[..]);
+        wasm.push(0x02);
+        wasm.push(section.len() as u8);
+        wasm.extend_from_slice(&section);
+        wasm
+    }
+
+    #[test]
+    fn wasmi_wasi_sandbox_executes_and_enforces_limits_on_sync_orchestrator() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
+                .with_wasi_sandbox(agent_mcp::WasmiWasiSandbox::new());
+
+        // 1. Valid Core WebAssembly binary executes with non-zero fuel_consumed and expected output.
+        let mut ok_call = McpToolCall::run_wasi_tool("add-42", TrustLevel::ExternalToolOutput);
+        ok_call.arguments = json!({
+            "module_id": "add-42",
+            "module_bytes": encode_base64(&build_add_42_module()),
+        });
+        let resp = orch
+            .handle_tool_call(ok_call)
+            .expect("valid Core Wasm module should execute via sync orchestrator");
+        assert!(resp.success);
+        assert_eq!(resp.payload["exit_code"], 0);
+        assert_eq!(resp.payload["stdout"], "42");
+        assert_eq!(resp.payload["stderr"], "");
+        assert!(
+            resp.payload["fuel_consumed"]
+                .as_u64()
+                .is_some_and(|fuel| fuel > 0),
+            "expected non-zero fuel_consumed, got: {}",
+            resp.payload
+        );
+
+        // 2. Infinite loop traps deterministically on fuel exhaustion.
+        let mut loop_call = McpToolCall::run_wasi_tool("inf-loop", TrustLevel::UserDirect);
+        loop_call.arguments = json!({
+            "module_id": "inf-loop",
+            "module_bytes": encode_base64(&build_infinite_loop_module()),
+            "limits": {
+                "fuel_budget": 500,
+                "max_memory_bytes": 65536,
+                "timeout_ms": 1000,
+                "allowed_virtual_dirs": []
+            }
+        });
+        let loop_err = orch
+            .handle_tool_call(loop_call)
+            .expect_err("infinite loop must trap on fuel exhaustion");
+        assert!(
+            matches!(loop_err, AgentError::Core(CoreError::ConfigError(ref msg)) if msg.to_ascii_lowercase().contains("fuel")),
+            "expected fuel trap error, got: {loop_err:?}"
+        );
+
+        // 3. Excessive linear memory allocation traps deterministically.
+        let mut mem_call = McpToolCall::run_wasi_tool("oom-mod", TrustLevel::UserDirect);
+        mem_call.arguments = json!({
+            "module_id": "oom-mod",
+            "module_bytes": encode_base64(&build_memory_module(4)),
+            "limits": {
+                "fuel_budget": 100000,
+                "max_memory_bytes": 65536,
+                "timeout_ms": 1000,
+                "allowed_virtual_dirs": []
+            }
+        });
+        let mem_err = orch
+            .handle_tool_call(mem_call)
+            .expect_err("excessive memory request must trap");
+        assert!(matches!(
+            mem_err,
+            AgentError::Core(CoreError::ConfigError(_))
+        ));
+
+        // 4. `wasi:*` imports degrade gracefully with non-zero exit code and diagnostic stderr.
+        let mut wasi_call = McpToolCall::run_wasi_tool("wasi-cli", TrustLevel::UserDirect);
+        wasi_call.arguments = json!({
+            "module_id": "wasi-cli",
+            "module_bytes": encode_base64(&build_wasi_import_module()),
+        });
+        let wasi_resp = orch
+            .handle_tool_call(wasi_call)
+            .expect("wasi:* import module should degrade gracefully");
+        assert!(wasi_resp.success);
+        assert_ne!(wasi_resp.payload["exit_code"], 0);
+        assert_eq!(wasi_resp.payload["fuel_consumed"], 0);
+        let stderr = wasi_resp.payload["stderr"].as_str().unwrap_or_default();
+        assert!(stderr.contains("WebAssembly.WasiPreview2"));
+        assert!(stderr.contains("wasi:cli/stdout"));
+
+        // 5. Empty module_bytes is rejected explicitly.
+        let empty_err = orch
+            .handle_tool_call(McpToolCall::run_wasi_tool("empty", TrustLevel::UserDirect))
+            .expect_err("empty module_bytes must be rejected by WasmiWasiSandbox");
+        assert!(
+            matches!(empty_err, AgentError::Core(CoreError::ConfigError(ref msg)) if msg.contains("non-empty")),
+            "expected non-empty module_bytes error, got: {empty_err:?}"
+        );
+    }
+
+    #[test]
+    fn wasmi_wasi_sandbox_executes_via_async_orchestrator_with_default_boxed_sandbox() {
+        let async_orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new())
+            .with_device_form_factor(DeviceFormFactor::Phone);
+        async_orch.set_wasi_sandbox_boxed(agent_mcp::default_wasi_sandbox());
+        async_orch
+            .register_tab(TabId(1), StoragePartitionId("phone:tab-1".to_owned()))
+            .expect("register tab 1");
+
+        // Valid Core WebAssembly binary executes on Phone via AsyncSharedStateOrchestrator.
+        let mut call = McpToolCall::run_wasi_tool("add-42", TrustLevel::ExternalToolOutput);
+        call.arguments = json!({
+            "module_id": "add-42",
+            "module_bytes": encode_base64(&build_add_42_module()),
+        });
+        let resp = poll_ready(async_orch.handle_tool_call(call))
+            .expect("valid Core Wasm module should execute via async orchestrator");
+        assert!(resp.success);
+        assert_eq!(resp.payload["exit_code"], 0);
+        assert_eq!(resp.payload["stdout"], "42");
+        assert!(
+            resp.payload["fuel_consumed"]
+                .as_u64()
+                .is_some_and(|fuel| fuel > 0)
+        );
+
+        // Component Model binary degrades gracefully with non-zero exit code and diagnostic stderr.
+        let mut comp_call = McpToolCall::run_wasi_tool("comp-v2", TrustLevel::UserDirect);
+        comp_call.arguments = json!({
+            "module_id": "comp-v2",
+            "module_bytes": encode_base64(b"\0asm\x0d\x00\x01\x00"),
+        });
+        let comp_resp = poll_ready(async_orch.handle_tool_call(comp_call))
+            .expect("component model binary should degrade gracefully on async orchestrator");
+        assert!(comp_resp.success);
+        assert_ne!(comp_resp.payload["exit_code"], 0);
+        assert_eq!(comp_resp.payload["fuel_consumed"], 0);
+        assert!(
+            comp_resp.payload["stderr"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("WebAssembly.ComponentModel")
+        );
+    }
+}

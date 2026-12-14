@@ -64,6 +64,8 @@ pub mod protocol;
 pub mod rollback;
 /// Browser-hosted structured session handoff workspace for looped AI agents.
 pub mod session_handoff;
+/// Pure-Rust WebAssembly/WASI sandbox adapters and bounded base64 decoding.
+pub mod wasi_runtime;
 
 pub use async_orchestrator::{AsyncSharedStateOrchestrator, AsyncTabSession};
 pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
@@ -97,4 +99,10 @@ pub use session_handoff::{
     HandoffArtifactRef, HandoffPacket, HandoffTabContext, LOOPED_AGENT_HANDOFF_SKILL_MD,
     MAX_HANDOFF_ARTIFACTS, MAX_HANDOFF_ID_LEN, MAX_HANDOFF_LIST_ITEMS, MAX_HANDOFF_TABS,
     SessionHandoffError, SessionHandoffId, SessionHandoffWorkspace, render_handoff_packet_markdown,
+};
+#[cfg(feature = "wasmi")]
+pub use wasi_runtime::WasmiWasiSandbox;
+pub use wasi_runtime::{
+    DEFAULT_MAX_WASI_OUTPUT_BYTES, DEFAULT_MAX_WASM_MODULE_BYTES, UnavailableWasiSandbox,
+    decode_base64_bounded, default_wasi_sandbox,
 };

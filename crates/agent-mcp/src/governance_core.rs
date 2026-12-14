@@ -1184,6 +1184,19 @@ pub(crate) fn parse_wasi_tool_arguments(
         })?;
     let args = parse_optional_string_vec(arguments, "args")?;
     let env = parse_optional_string_map(arguments, "env")?;
+    let module_bytes = match arguments.get("module_bytes") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(value) => {
+            let encoded = value.as_str().ok_or_else(|| {
+                AgentError::Protocol("`module_bytes` must be a base64-encoded string".to_owned())
+            })?;
+            crate::wasi_runtime::decode_base64_bounded(
+                encoded,
+                crate::wasi_runtime::DEFAULT_MAX_WASM_MODULE_BYTES,
+            )
+            .map_err(|err| AgentError::Protocol(format!("invalid base64 `module_bytes`: {err}")))?
+        }
+    };
     let module_sha256 = match arguments.get("module_sha256") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(
@@ -1200,6 +1213,7 @@ pub(crate) fn parse_wasi_tool_arguments(
     };
 
     let mut request = WasiExecutionRequest::new(module_id, trust);
+    request.module_bytes = module_bytes;
     request.args = args;
     request.env = env;
     request.module_sha256 = module_sha256;

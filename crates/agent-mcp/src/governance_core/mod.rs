@@ -28,8 +28,8 @@ pub(crate) use parsing::{
     parse_bridge_inspect_arguments, parse_bridge_intervene_arguments,
     parse_bridge_register_arguments, parse_bridge_send_arguments, parse_capped_wait_secs,
     parse_handoff_delete_arguments, parse_handoff_list_arguments, parse_handoff_load_arguments,
-    parse_handoff_save_arguments, parse_max_diff_nodes, parse_optional_bool,
-    parse_pre_auth_check_arguments, parse_pre_auth_grant_arguments,
+    parse_handoff_save_arguments, parse_list_checkpoints_arguments, parse_max_diff_nodes,
+    parse_optional_bool, parse_pre_auth_check_arguments, parse_pre_auth_grant_arguments,
     parse_pre_auth_revoke_arguments, parse_rollback_arguments, parse_terminal_command_arguments,
     parse_wasi_tool_arguments,
 };

@@ -373,7 +373,7 @@ fn rollback_bounded_ring_buffer_high_volume_eviction_sync_async_and_journal() {
             ),
         );
         if i == 1 {
-            first_id = cp.id;
+            first_id = cp;
         }
     }
     assert_eq!(journal.checkpoint_count(tab), 5);

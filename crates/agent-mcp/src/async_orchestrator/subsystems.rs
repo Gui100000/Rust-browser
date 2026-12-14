@@ -22,7 +22,9 @@ use crate::multi_agent_bridge::{HumanInspectionPolicy, MultiAgentBridge};
 use crate::protocol::{AgentError, McpElicitationRequest};
 #[cfg(doc)]
 use crate::rollback::ActionRollbackJournal;
-use crate::rollback::{ActionCheckpoint, ActionCheckpointId, RollbackNotice, RollbackReceipt};
+use crate::rollback::{
+    ActionCheckpoint, ActionCheckpointId, ActionCheckpointSummary, RollbackNotice, RollbackReceipt,
+};
 use crate::session_handoff::SessionHandoffWorkspace;
 
 use super::{AsyncSharedStateOrchestrator, AsyncTabSession};
@@ -710,6 +712,22 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         tab_id: TabId,
     ) -> Result<Vec<ActionCheckpoint>, AgentError> {
         Ok(self.tab_session(tab_id)?.action_checkpoints())
+    }
+
+    /// Returns a chronological (oldest-to-newest) metadata-only summary of recorded action
+    /// checkpoints for `tab_id` without cloning embedded [`web_engine::SemanticGraph`] trees.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    pub fn list_action_checkpoint_summaries(
+        &self,
+        tab_id: TabId,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Vec<ActionCheckpointSummary>, AgentError> {
+        Ok(self
+            .tab_session(tab_id)?
+            .action_checkpoint_summaries(limit, offset))
     }
 
     /// Returns a non-destructive snapshot of the pending [`RollbackNotice`] awaiting delivery to

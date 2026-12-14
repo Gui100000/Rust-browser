@@ -44,7 +44,8 @@ use crate::governance_core::{GovernanceCore, GovernanceServices, TabGovernanceSt
 use crate::handoff_gate::HandoffWaitGate;
 use crate::protocol::{McpElicitationRequest, McpResourceSubscription};
 use crate::rollback::{
-    ActionCheckpoint, ActionRollbackJournal, DEFAULT_CHECKPOINT_CAPACITY_PER_TAB, RollbackNotice,
+    ActionCheckpoint, ActionCheckpointSummary, ActionRollbackJournal,
+    DEFAULT_CHECKPOINT_CAPACITY_PER_TAB, RollbackNotice,
 };
 
 /// Mutable per-tab governance and semantic baseline state protected by a per-tab [`Mutex`].
@@ -147,7 +148,7 @@ impl<E: AsyncWebEngineBackend> AsyncTabSession<E> {
     /// Returns a snapshot of this tab's last extracted [`SemanticGraph`], if any.
     #[must_use]
     pub fn last_graph(&self) -> Option<SemanticGraph> {
-        self.lock_state().gov.last_graph.clone()
+        self.lock_state().gov.last_graph.as_deref().cloned()
     }
 
     /// Returns a snapshot of active [`McpResourceSubscription`] entries registered on this tab.
@@ -166,6 +167,19 @@ impl<E: AsyncWebEngineBackend> AsyncTabSession<E> {
     #[must_use]
     pub fn action_checkpoints(&self) -> Vec<ActionCheckpoint> {
         self.lock_state().rollback_journal.peek_history(self.tab_id)
+    }
+
+    /// Returns a chronological (oldest-to-newest) metadata-only projection of action checkpoints
+    /// recorded on this tab without cloning embedded [`SemanticGraph`] trees.
+    #[must_use]
+    pub fn action_checkpoint_summaries(
+        &self,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Vec<ActionCheckpointSummary> {
+        self.lock_state()
+            .rollback_journal
+            .peek_history_summaries(self.tab_id, limit, offset)
     }
 
     /// Returns a snapshot of the pending [`RollbackNotice`] awaiting delivery to the agent on this

@@ -349,15 +349,17 @@ impl BrowserApp {
     /// # Errors
     /// Returns [`AgentError::Core`] if `tab_id` is not registered in the orchestrator.
     pub fn sync_ai_inspector_checkpoints(&mut self, tab_id: TabId) -> Result<usize, AgentError> {
-        let checkpoints = self.orchestrator.list_action_checkpoints(tab_id)?;
+        let checkpoints = self
+            .orchestrator
+            .list_action_checkpoint_summaries(tab_id, None, None)?;
         let summaries: Vec<AgentCheckpointSummary> = checkpoints
             .iter()
             .map(|cp| AgentCheckpointSummary {
                 checkpoint_id: cp.id.0,
                 step_index: usize::try_from(cp.step_index).unwrap_or(usize::MAX),
-                label: redact_sensitive_text(&cp.action_summary),
+                label: cp.action_summary.clone(),
                 created_at_ms: cp.sequence,
-                url: redact_sensitive_text(&cp.url),
+                url: cp.url.clone(),
             })
             .collect();
         let count = summaries.len();

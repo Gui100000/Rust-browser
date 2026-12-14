@@ -21,7 +21,8 @@ use crate::protocol::AgentError;
 #[cfg(doc)]
 use crate::protocol::McpElicitationRequest;
 use crate::rollback::{
-    ActionCheckpoint, ActionCheckpointId, ActionRollbackJournal, RollbackNotice, RollbackReceipt,
+    ActionCheckpoint, ActionCheckpointId, ActionCheckpointSummary, ActionRollbackJournal,
+    RollbackNotice, RollbackReceipt,
 };
 use crate::session_handoff::SessionHandoffWorkspace;
 
@@ -200,6 +201,25 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
         }
         Ok(self.rollback_journal.peek_history(tab_id))
+    }
+
+    /// Returns a chronological (oldest-to-newest) metadata-only summary of recorded action
+    /// checkpoints for `tab_id` without cloning embedded [`web_engine::SemanticGraph`] trees.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    pub fn list_action_checkpoint_summaries(
+        &self,
+        tab_id: TabId,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Vec<ActionCheckpointSummary>, AgentError> {
+        if !self.tabs.contains_key(&tab_id) {
+            return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
+        }
+        Ok(self
+            .rollback_journal
+            .peek_history_summaries(tab_id, limit, offset))
     }
 
     /// Returns a non-destructive reference to the pending [`RollbackNotice`] awaiting delivery to

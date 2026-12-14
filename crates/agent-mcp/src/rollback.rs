@@ -10,11 +10,37 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use browser_core::{ActorIdentity, ControlMode, TabId, redact_sensitive_text};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use web_engine::SemanticGraph;
+
+mod arc_option_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S, T>(value: &Option<Arc<T>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        match value {
+            Some(arc) => arc.as_ref().serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Arc<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        Option::<T>::deserialize(deserializer).map(|opt| opt.map(Arc::new))
+    }
+}
 
 /// Default maximum number of action checkpoints retained per tab.
 pub const DEFAULT_CHECKPOINT_CAPACITY_PER_TAB: usize = 128;
@@ -193,9 +219,14 @@ pub struct ActionSnapshot {
     pub semantic_root_hash: u64,
     /// Volatile-free stability root hash used to re-seed the anti-loop circuit breaker.
     pub stability_root_hash: u64,
-    /// Optional full [`SemanticGraph`] captured before the action executed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semantic_graph: Option<SemanticGraph>,
+    /// Optional full [`SemanticGraph`] captured before the action executed, stored behind an
+    /// [`Arc`] so checkpoint commits and rollbacks share baselines in O(1) time.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "arc_option_serde"
+    )]
+    pub semantic_graph: Option<Arc<SemanticGraph>>,
     /// Optional key-value snapshot metadata (values redacted in [`fmt::Debug`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
@@ -216,7 +247,28 @@ impl ActionSnapshot {
             origin: origin.into(),
             semantic_root_hash,
             stability_root_hash,
-            semantic_graph: Some(graph),
+            semantic_graph: Some(Arc::new(graph)),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a new [`ActionSnapshot`] from a pre-action URL, origin, shared
+    /// [`Arc<SemanticGraph>`], and precomputed semantic/stability root hashes without
+    /// deep-cloning the graph or recomputing `stability_root_hash`.
+    #[must_use]
+    pub fn from_arc_graph_with_hashes(
+        url: impl Into<String>,
+        origin: impl Into<String>,
+        semantic_root_hash: u64,
+        stability_root_hash: u64,
+        graph: Option<Arc<SemanticGraph>>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            origin: origin.into(),
+            semantic_root_hash,
+            stability_root_hash,
+            semantic_graph: graph,
             metadata: BTreeMap::new(),
         }
     }
@@ -350,6 +402,169 @@ impl fmt::Debug for RollbackReceipt {
     }
 }
 
+/// Lightweight metadata-only projection of an [`ActionCheckpoint`] that strictly omits
+/// embedded [`SemanticGraph`] payloads for compact MCP tool responses and UI inspection.
+///
+/// URLs and action summaries are redacted via [`redact_sensitive_text`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionCheckpointSummary {
+    /// Globally unique monotonically increasing checkpoint identifier.
+    pub id: ActionCheckpointId,
+    /// Per-tab 1-based step index of this mutating action.
+    pub step_index: u64,
+    /// Monotonically increasing deterministic journal sequence number.
+    pub sequence: u64,
+    /// Tab on which this action executed.
+    pub tab_id: TabId,
+    /// Actor category that initiated the action.
+    pub actor: ActionActor,
+    /// Redacted human-readable summary of the mutating action.
+    pub action_summary: String,
+    /// Redacted resulting URL observed after the action completed.
+    pub url: String,
+    /// Resulting DOM/ARIA semantic Merkle root hash after the action completed.
+    pub semantic_root_hash: u64,
+    /// Redacted pre-action URL captured before the action executed.
+    pub pre_action_url: String,
+    /// Redacted pre-action origin captured before the action executed.
+    pub pre_action_origin: String,
+    /// Pre-action DOM/ARIA semantic Merkle root hash.
+    pub pre_action_semantic_root_hash: u64,
+    /// Pre-action volatile-free stability root hash.
+    pub pre_action_stability_root_hash: u64,
+    /// Whether an in-memory [`SemanticGraph`] baseline is retained for rollback.
+    pub has_baseline_graph: bool,
+}
+
+impl ActionCheckpointSummary {
+    /// Projects a full [`ActionCheckpoint`] into a metadata-only [`ActionCheckpointSummary`]
+    /// without cloning any embedded [`SemanticGraph`].
+    #[must_use]
+    pub fn from_checkpoint(cp: &ActionCheckpoint) -> Self {
+        Self {
+            id: cp.id,
+            step_index: cp.step_index,
+            sequence: cp.sequence,
+            tab_id: cp.tab_id,
+            actor: cp.actor,
+            action_summary: redact_sensitive_text(&cp.action_summary),
+            url: redact_sensitive_text(&cp.url),
+            semantic_root_hash: cp.semantic_root_hash,
+            pre_action_url: redact_sensitive_text(&cp.pre_action_snapshot.url),
+            pre_action_origin: redact_sensitive_text(&cp.pre_action_snapshot.origin),
+            pre_action_semantic_root_hash: cp.pre_action_snapshot.semantic_root_hash,
+            pre_action_stability_root_hash: cp.pre_action_snapshot.stability_root_hash,
+            has_baseline_graph: cp.pre_action_snapshot.semantic_graph.is_some(),
+        }
+    }
+}
+
+impl fmt::Debug for ActionCheckpointSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionCheckpointSummary")
+            .field("id", &self.id)
+            .field("step_index", &self.step_index)
+            .field("sequence", &self.sequence)
+            .field("tab_id", &self.tab_id)
+            .field("actor", &self.actor)
+            .field(
+                "action_summary",
+                &redact_sensitive_text(&self.action_summary),
+            )
+            .field("url", &redact_sensitive_text(&self.url))
+            .field("semantic_root_hash", &self.semantic_root_hash)
+            .field(
+                "pre_action_url",
+                &redact_sensitive_text(&self.pre_action_url),
+            )
+            .field(
+                "pre_action_origin",
+                &redact_sensitive_text(&self.pre_action_origin),
+            )
+            .field(
+                "pre_action_semantic_root_hash",
+                &self.pre_action_semantic_root_hash,
+            )
+            .field(
+                "pre_action_stability_root_hash",
+                &self.pre_action_stability_root_hash,
+            )
+            .field("has_baseline_graph", &self.has_baseline_graph)
+            .finish()
+    }
+}
+
+/// Compact metadata-only projection of a [`RollbackReceipt`] for MCP tool responses.
+///
+/// Strictly omits embedded [`SemanticGraph`] payloads while preserving all rollback step
+/// identifiers, restored target metadata, and the validated [`RollbackReason`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackReceiptSummary {
+    /// Tab whose state was rolled back.
+    pub tab_id: TabId,
+    /// Number of mutating steps rolled back (`>= 1`).
+    pub rolled_back_steps: usize,
+    /// Checkpoint identifiers rolled back, ordered from newest (most recent) to oldest.
+    pub rolled_back_ids: Vec<ActionCheckpointId>,
+    /// Metadata-only summary of the new latest checkpoint remaining on the tab after rollback,
+    /// or `None` if rolled back to the pre-first-action baseline.
+    pub restored_checkpoint: Option<ActionCheckpointSummary>,
+    /// Redacted target URL restored on the tab.
+    pub target_url: String,
+    /// Redacted target origin restored on the tab.
+    pub target_origin: String,
+    /// Target semantic Merkle root hash restored on the tab.
+    pub target_semantic_root_hash: u64,
+    /// Target volatile-free stability root hash restored on the tab.
+    pub target_stability_root_hash: u64,
+    /// Mandatory validated human explanation message for the rollback.
+    pub human_reason: RollbackReason,
+}
+
+impl RollbackReceiptSummary {
+    /// Projects a full [`RollbackReceipt`] into a compact metadata-only
+    /// [`RollbackReceiptSummary`] without serializing any [`SemanticGraph`].
+    #[must_use]
+    pub fn from_receipt(receipt: &RollbackReceipt) -> Self {
+        Self {
+            tab_id: receipt.tab_id,
+            rolled_back_steps: receipt.rolled_back_steps,
+            rolled_back_ids: receipt.rolled_back_ids.clone(),
+            restored_checkpoint: receipt
+                .restored_checkpoint
+                .as_ref()
+                .map(ActionCheckpointSummary::from_checkpoint),
+            target_url: redact_sensitive_text(&receipt.target_url),
+            target_origin: redact_sensitive_text(&receipt.restored_snapshot.origin),
+            target_semantic_root_hash: receipt.target_semantic_root_hash,
+            target_stability_root_hash: receipt.restored_snapshot.stability_root_hash,
+            human_reason: receipt.human_reason.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for RollbackReceiptSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RollbackReceiptSummary")
+            .field("tab_id", &self.tab_id)
+            .field("rolled_back_steps", &self.rolled_back_steps)
+            .field("rolled_back_ids", &self.rolled_back_ids)
+            .field(
+                "restored_checkpoint_id",
+                &self.restored_checkpoint.as_ref().map(|cp| cp.id),
+            )
+            .field("target_url", &redact_sensitive_text(&self.target_url))
+            .field("target_origin", &redact_sensitive_text(&self.target_origin))
+            .field("target_semantic_root_hash", &self.target_semantic_root_hash)
+            .field(
+                "target_stability_root_hash",
+                &self.target_stability_root_hash,
+            )
+            .field("human_reason", &self.human_reason)
+            .finish()
+    }
+}
+
 /// Concise rollback correction context surfaced to the active agent on its next tool response.
 ///
 /// Delivered once per rollback so the agent immediately understands why the human operator
@@ -470,6 +685,9 @@ impl ActionRollbackJournal {
 
     /// Records a mutating action checkpoint for `tab_id`, evicting the oldest entry if the
     /// tab's bounded ring buffer has reached [`Self::capacity_per_tab`].
+    ///
+    /// Moves `pre_action_snapshot` directly into the ring buffer without deep-cloning the
+    /// checkpoint and returns its assigned [`ActionCheckpointId`].
     pub fn record_checkpoint(
         &mut self,
         tab_id: TabId,
@@ -478,7 +696,7 @@ impl ActionRollbackJournal {
         url: impl Into<String>,
         semantic_root_hash: u64,
         pre_action_snapshot: ActionSnapshot,
-    ) -> ActionCheckpoint {
+    ) -> ActionCheckpointId {
         let id = ActionCheckpointId(self.next_checkpoint_id);
         self.next_checkpoint_id = self.next_checkpoint_id.saturating_add(1);
         let sequence = self.next_sequence;
@@ -503,8 +721,8 @@ impl ActionRollbackJournal {
         if history.checkpoints.len() >= self.capacity_per_tab {
             history.checkpoints.pop_front();
         }
-        history.checkpoints.push_back(checkpoint.clone());
-        checkpoint
+        history.checkpoints.push_back(checkpoint);
+        id
     }
 
     /// Returns a chronological (oldest-to-newest) snapshot of retained checkpoints for `tab_id`.
@@ -514,6 +732,32 @@ impl ActionRollbackJournal {
             .get(&tab_id)
             .map(|h| h.checkpoints.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Returns a chronological (oldest-to-newest) metadata-only projection of retained
+    /// checkpoints for `tab_id`, strictly omitting embedded [`SemanticGraph`] payloads.
+    ///
+    /// Supports optional `offset` (number of oldest retained checkpoints to skip) and `limit`
+    /// (maximum number of summaries to return) for bounded MCP pagination.
+    #[must_use]
+    pub fn peek_history_summaries(
+        &self,
+        tab_id: TabId,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Vec<ActionCheckpointSummary> {
+        let Some(history) = self.tabs.get(&tab_id) else {
+            return Vec::new();
+        };
+        let skip = offset.unwrap_or(0);
+        let iter = history.checkpoints.iter().skip(skip);
+        match limit {
+            Some(max) => iter
+                .take(max)
+                .map(ActionCheckpointSummary::from_checkpoint)
+                .collect(),
+            None => iter.map(ActionCheckpointSummary::from_checkpoint).collect(),
+        }
     }
 
     /// Returns the number of checkpoints currently retained for `tab_id`.
@@ -690,10 +934,10 @@ mod tests {
             .rollback_steps(tab, 1, "Wrong checkout button clicked")
             .expect("1-step rollback should succeed");
         assert_eq!(r1.rolled_back_steps, 1);
-        assert_eq!(r1.rolled_back_ids, vec![cp3.id]);
+        assert_eq!(r1.rolled_back_ids, vec![cp3]);
         assert_eq!(r1.target_url, "https://example.com/step2");
         assert_eq!(r1.target_semantic_root_hash, 102);
-        assert_eq!(r1.restored_checkpoint.as_ref().map(|c| c.id), Some(cp2.id));
+        assert_eq!(r1.restored_checkpoint.as_ref().map(|c| c.id), Some(cp2));
         assert_eq!(r1.human_reason.as_str(), "Wrong checkout button clicked");
         assert_eq!(journal.checkpoint_count(tab), 2);
 
@@ -702,7 +946,7 @@ mod tests {
             .rollback_steps(tab, 2, "Start over from blank page")
             .expect("2-step rollback should succeed");
         assert_eq!(r2.rolled_back_steps, 2);
-        assert_eq!(r2.rolled_back_ids, vec![cp2.id, cp1.id]);
+        assert_eq!(r2.rolled_back_ids, vec![cp2, cp1]);
         assert_eq!(r2.target_url, "about:blank");
         assert_eq!(r2.target_semantic_root_hash, 100);
         assert!(r2.restored_checkpoint.is_none());
@@ -740,26 +984,26 @@ mod tests {
         );
 
         let receipt = journal
-            .restore_to_checkpoint(tab, cp1.id, "Return to search results page")
+            .restore_to_checkpoint(tab, cp1, "Return to search results page")
             .expect("restore_to_checkpoint should succeed");
         assert_eq!(receipt.rolled_back_steps, 2);
-        assert_eq!(receipt.rolled_back_ids, vec![cp3.id, cp2.id]);
+        assert_eq!(receipt.rolled_back_ids, vec![cp3, cp2]);
         assert_eq!(receipt.target_url, "https://example.com/search");
         assert_eq!(
             receipt.restored_checkpoint.as_ref().map(|c| c.id),
-            Some(cp1.id)
+            Some(cp1)
         );
         assert_eq!(journal.peek_history(tab).len(), 1);
 
         // Restoring to the already-latest checkpoint returns AlreadyAtCheckpoint.
         let err = journal
-            .restore_to_checkpoint(tab, cp1.id, "No-op restore")
+            .restore_to_checkpoint(tab, cp1, "No-op restore")
             .expect_err("already at checkpoint should error");
         assert_eq!(
             err,
             RollbackError::AlreadyAtCheckpoint {
                 tab_id: tab,
-                checkpoint_id: cp1.id,
+                checkpoint_id: cp1,
             }
         );
     }
@@ -852,5 +1096,123 @@ mod tests {
         assert!(!snap_dbg.contains("abc999"));
         assert!(!snap_dbg.contains("super-secret-jwt"));
         assert!(snap_dbg.contains("auth_header"));
+    }
+
+    #[test]
+    fn arc_snapshot_preserves_ptr_identity_and_serde_roundtrip() {
+        let mut graph = SemanticGraph::new("https://example.com/page", "Page");
+        graph.upsert_node(web_engine::SemanticNode::new(
+            web_engine::NodeId(1),
+            web_engine::AriaRole::Main,
+            "Hello",
+        ));
+        let merkle = graph.merkle_root_hash();
+        let stability = graph.stability_root_hash();
+        let arc_graph = Arc::new(graph);
+        let original_ptr = Arc::as_ptr(&arc_graph);
+
+        let snap = ActionSnapshot::from_arc_graph_with_hashes(
+            "https://example.com/page",
+            "https://example.com",
+            merkle,
+            stability,
+            Some(Arc::clone(&arc_graph)),
+        );
+
+        let mut journal = ActionRollbackJournal::new();
+        let tab = TabId(9);
+        let id = journal.record_checkpoint(
+            tab,
+            ActionActor::AiAgent,
+            "navigate",
+            "https://example.com/next",
+            merkle.wrapping_add(1),
+            snap,
+        );
+        assert_eq!(id, ActionCheckpointId(1));
+
+        // Verify stored Arc points to the exact same allocation (no deep clone on insert).
+        let stored_ptr = journal
+            .latest_checkpoint(tab)
+            .and_then(|cp| cp.pre_action_snapshot.semantic_graph.as_ref())
+            .map(Arc::as_ptr);
+        assert_eq!(stored_ptr, Some(original_ptr));
+
+        // Rollback returns the exact same Arc allocation.
+        let receipt = journal
+            .rollback_steps(tab, 1, "verify arc pointer")
+            .expect("rollback should succeed");
+        let restored_ptr = receipt
+            .restored_snapshot
+            .semantic_graph
+            .as_ref()
+            .map(Arc::as_ptr);
+        assert_eq!(restored_ptr, Some(original_ptr));
+
+        // Serde roundtrip preserves Option<Arc<SemanticGraph>> transparently.
+        let json_str = serde_json::to_string(&receipt.restored_snapshot).expect("serialize");
+        let decoded: ActionSnapshot = serde_json::from_str(&json_str).expect("deserialize");
+        assert_eq!(decoded, receipt.restored_snapshot);
+
+        // RollbackReceiptSummary omits semantic_graph while preserving metadata.
+        let summary = RollbackReceiptSummary::from_receipt(&receipt);
+        let summary_json = serde_json::to_string(&summary).expect("serialize summary");
+        assert!(!summary_json.contains("semantic_graph"));
+        assert_eq!(summary.rolled_back_steps, 1);
+        assert_eq!(summary.rolled_back_ids, vec![id]);
+        assert_eq!(summary.target_url, "https://example.com/page");
+        assert_eq!(summary.target_semantic_root_hash, merkle);
+        assert_eq!(summary.human_reason.as_str(), "verify arc pointer");
+    }
+
+    #[test]
+    fn peek_history_summaries_paginates_redacts_and_omits_semantic_graph() {
+        let mut journal = ActionRollbackJournal::new();
+        let tab = TabId(3);
+
+        for i in 1..=5_u64 {
+            let graph = SemanticGraph::new(
+                format!("https://alice:pw{i}@example.com/pre/{i}?token=sec{i}"),
+                format!("Title {i}"),
+            );
+            let snap = ActionSnapshot::from_graph(
+                format!("https://alice:pw{i}@example.com/pre/{i}?token=sec{i}"),
+                "https://example.com",
+                graph,
+            );
+            journal.record_checkpoint(
+                tab,
+                ActionActor::AiAgent,
+                format!("step {i} api_key=sk-secret-{i}"),
+                format!("https://alice:pw{i}@example.com/post/{i}?token=sec{i}"),
+                i * 100,
+                snap,
+            );
+        }
+
+        let all = journal.peek_history_summaries(tab, None, None);
+        assert_eq!(all.len(), 5);
+        assert!(all.iter().all(|s| s.has_baseline_graph));
+        let all_json = serde_json::to_string(&all).expect("serialize summaries");
+        assert!(!all_json.contains("semantic_graph"));
+        assert!(!all_json.contains("pw1"));
+        assert!(!all_json.contains("sec1"));
+        assert!(!all_json.contains("sk-secret-1"));
+
+        let page = journal.peek_history_summaries(tab, Some(2), Some(1));
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].step_index, 2);
+        assert_eq!(page[1].step_index, 3);
+
+        assert!(
+            journal
+                .peek_history_summaries(tab, Some(0), None)
+                .is_empty()
+        );
+        assert!(
+            journal
+                .peek_history_summaries(tab, Some(5), Some(10))
+                .is_empty()
+        );
     }
 }

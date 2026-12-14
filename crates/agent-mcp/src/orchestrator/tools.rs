@@ -6,14 +6,16 @@ use web_engine::WebEngineBackend;
 
 use crate::governance_core::{
     GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome, attach_rollback_notice,
-    audit_outcome_for_error, classify_mcp_tool, parse_rollback_arguments, record_mcp_action_log,
-    try_execute_privileged_mcp_tool, validate_resource_uri,
+    audit_outcome_for_error, classify_mcp_tool, parse_list_checkpoints_arguments,
+    parse_rollback_arguments, record_mcp_action_log, try_execute_privileged_mcp_tool,
+    validate_resource_uri,
 };
 use crate::protocol::{
     AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
     GroundingEndpoint, GroundingRequest, GroundingResponse, McpElicitationRequest,
     McpResourceSubscription, McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse,
 };
+use crate::rollback::RollbackReceiptSummary;
 
 use super::SharedStateOrchestrator;
 
@@ -234,11 +236,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 actor.clone(),
                 correlation_id,
             )?;
+            let receipt_summary = RollbackReceiptSummary::from_receipt(&receipt);
             return Ok(McpToolResponse {
                 success: true,
                 payload: json!({
                     "tab_id": target_tab,
-                    "receipt": receipt,
+                    "receipt": receipt_summary,
                 }),
             });
         }
@@ -376,7 +379,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 ))
             }
             "list_action_checkpoints" => {
-                let checkpoints = self.rollback_journal.peek_history(target_tab);
+                let (limit, offset) = parse_list_checkpoints_arguments(&call.arguments)?;
+                let checkpoints = self
+                    .rollback_journal
+                    .peek_history_summaries(target_tab, limit, offset);
                 let pending_notice = self
                     .tabs
                     .get(&target_tab)

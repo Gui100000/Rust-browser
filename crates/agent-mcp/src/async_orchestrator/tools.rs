@@ -4,13 +4,14 @@ use web_engine::{AsyncWebEngineBackend, WebEngineFactory};
 
 use crate::governance_core::{
     GateOutcome, GovernanceCore, SansIoToolOutcome, audit_outcome_for_error, classify_mcp_tool,
-    parse_rollback_arguments, try_execute_privileged_mcp_tool,
+    parse_list_checkpoints_arguments, parse_rollback_arguments, try_execute_privileged_mcp_tool,
 };
 use crate::handoff_gate::BoxFuture;
 use crate::protocol::{
     AgentError, AsyncMcpServerInterface, AttributedGroundingRequest, CdpCommand, CdpResponse,
     GroundingRequest, GroundingResponse, McpToolCall, McpToolOutcome, McpToolResponse,
 };
+use crate::rollback::RollbackReceiptSummary;
 
 use super::{AsyncSharedStateOrchestrator, TabSessionState};
 
@@ -259,13 +260,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 let engine = session.engine();
                 let _ = engine.navigate(&receipt.target_url).await;
             }
+            let receipt_summary = RollbackReceiptSummary::from_receipt(&receipt);
             return Ok((
                 target_tab,
                 McpToolResponse {
                     success: true,
                     payload: json!({
                         "tab_id": target_tab,
-                        "receipt": receipt,
+                        "receipt": receipt_summary,
                     }),
                 },
             ));
@@ -459,10 +461,13 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 ))
             }
             "list_action_checkpoints" => {
+                let (limit, offset) = parse_list_checkpoints_arguments(&call.arguments)?;
                 let (checkpoints, pending_notice) = {
                     let state = session.lock_state();
                     (
-                        state.rollback_journal.peek_history(target_tab),
+                        state
+                            .rollback_journal
+                            .peek_history_summaries(target_tab, limit, offset),
                         state.gov.pending_rollback_notice.clone(),
                     )
                 };

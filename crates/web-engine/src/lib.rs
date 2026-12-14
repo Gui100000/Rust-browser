@@ -45,7 +45,7 @@ pub use dom::{
     DomNode, DomNodeData, DomNodeId, ElementData, MAX_MEDIA_CSS_BYTES, MAX_MEDIA_NESTING_DEPTH,
     MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation, MediaQueryContext,
     PreferredColorScheme, PreferredContrast, PreferredReducedMotion, evaluate_media_query_list,
-    parse_stylesheet_for_media,
+    is_element_hidden, parse_stylesheet_for_media,
 };
 #[cfg(feature = "js")]
 pub use js::BoaJsRuntime;

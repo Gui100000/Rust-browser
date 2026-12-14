@@ -152,7 +152,12 @@ fn intrinsic_size(
     let default_w = style.width_px.unwrap_or_else(|| match &node.data {
         DomNodeData::Element(el) => match el.tag_name.as_str() {
             "button" | "a" => {
-                let chars = doc.collect_text(node_id).trim().chars().count().max(4) as f32;
+                let chars = doc
+                    .collect_visible_text(node_id)
+                    .trim()
+                    .chars()
+                    .count()
+                    .max(4) as f32;
                 (chars * (8.5 * font_scale) + (24.0 * font_scale)).min(max_width)
             }
             "input" | "select" => (220.0 * font_scale).min(max_width),
@@ -180,11 +185,11 @@ fn intrinsic_size(
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(120.0),
             "pre" => {
-                let lines = doc.collect_text(node_id).lines().count().max(1) as f32;
+                let lines = doc.collect_visible_text(node_id).lines().count().max(1) as f32;
                 lines * (20.0 * font_scale) + (16.0 * font_scale)
             }
             _ => {
-                let text = doc.collect_text(node_id);
+                let text = doc.collect_visible_text(node_id);
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     0.0
@@ -388,7 +393,10 @@ fn compute_fallback_layout(doc: &DomDocument, viewport: LayoutViewport) -> Layou
                 let start_y = cursor_y;
                 let has_elem_children = depth < MAX_DOM_DEPTH
                     && node.children.iter().any(|&c| {
-                        matches!(doc.node(c).map(|n| &n.data), Some(DomNodeData::Element(_)))
+                        doc.node(c).is_some_and(|n| {
+                            !n.computed_style.is_hidden()
+                                && matches!(n.data, DomNodeData::Element(_))
+                        })
                     });
 
                 if has_elem_children {

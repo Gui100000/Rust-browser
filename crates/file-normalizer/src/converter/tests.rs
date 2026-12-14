@@ -462,3 +462,76 @@ fn device_class_converts_losslessly_with_device_form_factor() {
     assert!(DeviceClass::Tablet.is_mobile_or_tablet());
     assert!(DeviceClass::Phone.is_mobile_or_tablet());
 }
+
+#[test]
+fn markdown_non_heading_hash_lines_terminate_and_render_as_paragraphs() {
+    let converter = BidirectionalFormatConverter::new();
+
+    for (input, expected_snippet) in [
+        ("#a", "<p>#a</p>"),
+        ("#hashtag", "<p>#hashtag</p>"),
+        ("#", "<p>#</p>"),
+        ("#######", "<p>#######</p>"),
+        ("##no-space", "<p>##no-space</p>"),
+        ("   #a", "<p>#a</p>"),
+        ("#🔥", "<p>#🔥</p>"),
+        ("# a", "<h1>a</h1>"),
+    ] {
+        // Direct Markdown -> Html
+        let req = ConversionRequest::new(
+            MediaFormat::Markdown,
+            MediaFormat::Html,
+            input.as_bytes().to_vec(),
+        );
+        let res = converter
+            .convert(&req)
+            .expect("Markdown -> Html must terminate cleanly");
+        let html = String::from_utf8(res.output_bytes).expect("valid utf8");
+        assert!(
+            html.contains(expected_snippet),
+            "Markdown -> Html for {input:?} expected {expected_snippet:?}, got {html:?}"
+        );
+
+        // FourChannelBundle -> Html
+        let bundle_req = ConversionRequest::new(
+            MediaFormat::Markdown,
+            MediaFormat::FourChannelBundle,
+            input.as_bytes().to_vec(),
+        );
+        let bundle_bytes = converter
+            .convert(&bundle_req)
+            .expect("Markdown -> 4CB")
+            .output_bytes;
+        let bundle_to_html = ConversionRequest::new(
+            MediaFormat::FourChannelBundle,
+            MediaFormat::Html,
+            bundle_bytes,
+        );
+        let bundle_html = String::from_utf8(
+            converter
+                .convert(&bundle_to_html)
+                .expect("4CB -> Html must terminate cleanly")
+                .output_bytes,
+        )
+        .expect("valid utf8");
+        assert!(
+            bundle_html.contains(expected_snippet),
+            "4CB -> Html for {input:?} expected {expected_snippet:?}, got {bundle_html:?}"
+        );
+    }
+
+    // Multi-line paragraph containing a #hashtag followed immediately by a valid ATX heading.
+    let mixed = "#hashtag\n# Heading\n";
+    let res = converter
+        .convert(&ConversionRequest::new(
+            MediaFormat::Markdown,
+            MediaFormat::Html,
+            mixed.as_bytes().to_vec(),
+        ))
+        .expect("mixed hashtag + heading must convert");
+    let html = String::from_utf8(res.output_bytes).expect("valid utf8");
+    assert!(
+        html.contains("<p>#hashtag</p><h1>Heading</h1>"),
+        "got {html}"
+    );
+}

@@ -44,7 +44,7 @@ pub(super) fn detect_code_container(
 
     // 2. Standalone block `<code>` containing newlines (not inline `<code>foo</code>`).
     if el.tag_name == "code" {
-        let raw = doc.collect_text(node_id);
+        let raw = doc.collect_visible_text(node_id);
         if raw.contains('\n') {
             return Some(CodeSourceStyle::CodeTag);
         }
@@ -69,7 +69,7 @@ pub(super) fn detect_code_container(
         )
     {
         // Only treat as a code block if it has actual text content.
-        if !doc.collect_text(node_id).trim().is_empty() {
+        if !doc.collect_visible_text(node_id).trim().is_empty() {
             return Some(CodeSourceStyle::CssWhiteSpacePre);
         }
     }
@@ -91,7 +91,9 @@ fn has_line_structured_children(doc: &DomDocument, node_id: DomNodeId) -> bool {
     };
     let mut div_or_line_children = 0usize;
     for &c in &node.children {
-        if let Some(DomNodeData::Element(el)) = doc.node(c).map(|n| &n.data)
+        if let Some(child) = doc.node(c)
+            && !child.is_hidden_for_agent()
+            && let DomNodeData::Element(el) = &child.data
             && (EDITOR_LINE_CLASSES.iter().any(|cls| el.has_class(cls))
                 || matches!(el.tag_name.as_str(), "div" | "tr"))
         {
@@ -194,7 +196,11 @@ fn collect_editor_lines(doc: &DomDocument, node_id: DomNodeId, out: &mut Vec<Str
         .children
         .iter()
         .copied()
-        .filter(|&c| matches!(doc.node(c).map(|n| &n.data), Some(DomNodeData::Element(_))))
+        .filter(|&c| {
+            doc.node(c).is_some_and(|n| {
+                !n.is_hidden_for_agent() && matches!(n.data, DomNodeData::Element(_))
+            })
+        })
         .collect();
 
     if elem_children.len() >= 2
@@ -234,6 +240,9 @@ fn find_explicit_editor_lines(doc: &DomDocument, root_id: DomNodeId, out: &mut V
         let Some(node) = doc.node(curr_id) else {
             continue;
         };
+        if node.is_hidden_for_agent() {
+            continue;
+        }
         if let DomNodeData::Element(el) = &node.data {
             if EDITOR_LINE_CLASSES.iter().any(|cls| el.has_class(cls)) {
                 let mut line = String::new();
@@ -257,6 +266,9 @@ fn collect_verbatim_text(doc: &DomDocument, root_id: DomNodeId, out: &mut String
         let Some(node) = doc.node(curr_id) else {
             continue;
         };
+        if node.is_hidden_for_agent() {
+            continue;
+        }
         match &node.data {
             DomNodeData::Text(t) => out.push_str(&t.replace('\u{00A0}', " ")),
             DomNodeData::Element(el) => {
@@ -264,10 +276,7 @@ fn collect_verbatim_text(doc: &DomDocument, root_id: DomNodeId, out: &mut String
                     out.push('\n');
                     continue;
                 }
-                if matches!(el.tag_name.as_str(), "script" | "style")
-                    || el.has_class("blob-num")
-                    || el.has_class("line-numbers")
-                {
+                if el.has_class("blob-num") || el.has_class("line-numbers") {
                     continue;
                 }
                 if depth < MAX_DOM_DEPTH {

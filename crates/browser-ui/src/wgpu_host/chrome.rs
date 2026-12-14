@@ -15,6 +15,9 @@ use crate::shell::{HeadlessUiShell, UiShell};
 use crate::wgpu_host::drawers::{
     ChromeDrawerInputState, render_settings_drawer, render_utility_drawer,
 };
+use crate::wgpu_host::media_and_metadata::{
+    render_media_editor_drawer, render_metadata_inspector_drawer,
+};
 use crate::wgpu_host::tab_context::render_tab_context_drawer;
 use crate::wgpu_host::viewport::ViewportSurfaceBinding;
 
@@ -178,10 +181,15 @@ pub fn render_desktop_chrome(
             });
     }
 
-    // 5. Right Collapsible Drawer (Settings, Dual Tab Context, OR active utility/inspector drawer)
+    // 5. Right Collapsible Drawer (Settings, Media Editor, Metadata Inspector, Dual Tab Context, OR utility drawer)
     let active_drawer = shell.active_drawer();
     let tab_context_open = shell.is_tab_context_panel_open();
-    if drawer_state.settings_open || tab_context_open || active_drawer.is_some() {
+    if drawer_state.settings_open
+        || drawer_state.media_editor_open
+        || drawer_state.metadata_inspector_open
+        || tab_context_open
+        || active_drawer.is_some()
+    {
         result.right_drawer_visible = true;
         egui::Panel::right("rust_browser_right_drawer")
             .default_size(280.0)
@@ -195,6 +203,10 @@ pub fn render_desktop_chrome(
             .show(ui, |ui| {
                 if drawer_state.settings_open {
                     render_settings_drawer(ui, shell, drawer_state);
+                } else if drawer_state.media_editor_open {
+                    render_media_editor_drawer(ui, shell, drawer_state);
+                } else if drawer_state.metadata_inspector_open {
+                    render_metadata_inspector_drawer(ui, shell, drawer_state);
                 } else if tab_context_open {
                     render_tab_context_drawer(ui, shell);
                 } else if let Some(drawer) = active_drawer {
@@ -307,6 +319,44 @@ fn render_top_nav_bar(
                 .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX));
             if ui.add(settings_btn).on_hover_text("Settings").clicked() {
                 drawer_state.settings_open = !drawer_state.settings_open;
+                if drawer_state.settings_open {
+                    drawer_state.media_editor_open = false;
+                    drawer_state.metadata_inspector_open = false;
+                }
+            }
+
+            // File Metadata Inspector toggle button
+            if ui
+                .add(
+                    egui::Button::new("Meta")
+                        .selected(drawer_state.metadata_inspector_open)
+                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                )
+                .on_hover_text("Universal File Metadata & Properties Inspector")
+                .clicked()
+            {
+                drawer_state.metadata_inspector_open = !drawer_state.metadata_inspector_open;
+                if drawer_state.metadata_inspector_open {
+                    drawer_state.settings_open = false;
+                    drawer_state.media_editor_open = false;
+                }
+            }
+
+            // Post-Capture Media Editor toggle button
+            if ui
+                .add(
+                    egui::Button::new("Media")
+                        .selected(drawer_state.media_editor_open)
+                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                )
+                .on_hover_text("Post-Capture Screenshot & Video Editor")
+                .clicked()
+            {
+                drawer_state.media_editor_open = !drawer_state.media_editor_open;
+                if drawer_state.media_editor_open {
+                    drawer_state.settings_open = false;
+                    drawer_state.metadata_inspector_open = false;
+                }
             }
 
             // Dual/Secondary Tab Context toggle button

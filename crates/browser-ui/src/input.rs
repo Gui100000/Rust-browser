@@ -9,6 +9,8 @@ use crate::accessibility::ChromeFocusTarget;
 use crate::action_log_ui::ActionLogCommand;
 use crate::ai_inspector::{AiInspectorCommand, ChatModerationCommand};
 use crate::browsing::BrowserControlCommand;
+use crate::media_editor_ui::PostCaptureMediaEditCommand;
+use crate::metadata_inspector_ui::FileMetadataInspectorCommand;
 use crate::safety_prompt::{
     PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptActionKind,
 };
@@ -486,8 +488,8 @@ pub enum UiCommand {
 
 /// Unified additive shell command stream emitted by [`crate::HeadlessUiShell`] for
 /// core browsing controls, granular pre-authorization decisions, live AI Inspector controls,
-/// and segmented Action Log operations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// segmented Action Log operations, post-capture media editing, and file metadata inspection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "domain", content = "payload", rename_all = "snake_case")]
 pub enum ShellActionCommand {
     /// Existing core [`UiCommand`].
@@ -511,6 +513,10 @@ pub enum ShellActionCommand {
     MultiAgentChatModeration(ChatModerationCommand),
     /// Segmented Action Log deletion, export, or import command.
     ActionLog(Box<ActionLogCommand>),
+    /// Human-direct Post-Capture Screenshot & Video Editor + Universal Export command.
+    PostCaptureMediaEdit(PostCaptureMediaEditCommand),
+    /// Human-direct Universal File Metadata & Properties Inspector command.
+    FileMetadataInspect(FileMetadataInspectorCommand),
 }
 
 /// Typed result of processing an [`InputEvent`] through a UI shell.

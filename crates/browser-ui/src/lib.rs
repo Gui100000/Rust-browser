@@ -75,6 +75,10 @@ pub mod host;
 pub mod input;
 /// Responsive PC, Tablet, and Phone layout breakpoints, safe-area clamping, and focus landmarks.
 pub mod layout;
+/// Post-Capture Screenshot & Video Editor + Universal Export UI models, commands, and layout.
+pub mod media_editor_ui;
+/// Universal File Metadata & Properties Inspector UI models, commands, and layout.
+pub mod metadata_inspector_ui;
 /// Accessible Human-in-the-Loop safety confirmation prompt models for taint and handoff gates.
 pub mod safety_prompt;
 /// Granular user-facing settings model bridging `browser-ui` and [`browser_core::BrowserConfig`].
@@ -124,6 +128,20 @@ pub use input::{
 pub use layout::{
     ChromePlacement, LayoutMode, LayoutScaleMetrics, Rect, ResponsiveLayout, SafeAreaInsets,
     ViewportOrientation,
+};
+pub use media_editor_ui::{
+    LoadedMediaCaptureSummary, MAX_MEDIA_CAPTURE_ID_LEN, MAX_MEDIA_DIMENSION, MAX_MEDIA_FPS,
+    MAX_MEDIA_ZOOM_FACTOR, MIN_MEDIA_DIMENSION, MIN_MEDIA_FPS, MIN_MEDIA_ZOOM_FACTOR,
+    MediaCaptureKind, MediaExportFormatOption, MediaFocalAnchorPreset, MediaResizeModeOption,
+    MediaZoomPreset, PostCaptureMediaEditCommand, PostCaptureMediaEditorAccessibilitySummary,
+    PostCaptureMediaEditorLayout, PostCaptureMediaEditorModel,
+};
+pub use metadata_inspector_ui::{
+    EXTENSION_MISMATCH_WARNING_BADGE, FileMetadataInspectorAccessibilitySummary,
+    FileMetadataInspectorCommand, FileMetadataInspectorLayout, FileMetadataInspectorModel,
+    InspectedFileSummary, MAX_INSPECT_FILE_REF_CHARS, MAX_RECENT_INSPECTED_FILES,
+    MAX_UI_EMBEDDED_METADATA_ENTRIES, MAX_UI_METADATA_FIELD_CHARS, MAX_UI_METADATA_PROPERTIES,
+    MetadataPropertyEntry, SanitizedEmbeddedMetadataEntry,
 };
 pub use safety_prompt::{
     PreAuthDecisionCommand, PreAuthDecisionWithMessage, PreAuthRiskDetails, SafetyPromptAction,

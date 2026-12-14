@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::ai_inspector::MultiAgentChatAccessibilitySummary;
 use crate::browsing::{BrowserDrawerKind, TabNavigationState};
 use crate::handoff_ui::HandoffSwitchState;
+use crate::media_editor_ui::PostCaptureMediaEditorAccessibilitySummary;
+use crate::metadata_inspector_ui::FileMetadataInspectorAccessibilitySummary;
 use crate::safety_prompt::SafetyPromptModel;
 use crate::tab_context_ui::TabContextAccessibilitySummary;
 use crate::translation_ui::TranslationOverrideAccessibilitySummary;
@@ -53,6 +55,12 @@ pub struct AccessibilitySnapshot {
     /// Active Multi-Agent Text Chat Controls accessibility summary, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_agent_chat: Option<MultiAgentChatAccessibilitySummary>,
+    /// Active Post-Capture Screenshot & Video Editor accessibility summary, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_editor: Option<PostCaptureMediaEditorAccessibilitySummary>,
+    /// Active Universal File Metadata & Properties Inspector accessibility summary, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_inspector: Option<FileMetadataInspectorAccessibilitySummary>,
 }
 
 /// Toolkit-agnostic observer interface receiving [`AccessibilitySnapshot`] updates on every

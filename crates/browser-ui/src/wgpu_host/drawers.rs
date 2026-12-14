@@ -16,6 +16,10 @@ const MIN_DRAWER_TARGET_PX: f32 = 24.0;
 pub struct ChromeDrawerInputState {
     /// Whether the Settings right-hand drawer is currently open.
     pub settings_open: bool,
+    /// Whether the Post-Capture Media Editor right-hand drawer is currently open.
+    pub media_editor_open: bool,
+    /// Whether the Universal File Metadata Inspector right-hand drawer is currently open.
+    pub metadata_inspector_open: bool,
     /// Human rationale input for Live AI Inspector 1-step / N-step rollback and checkpoints.
     pub rollback_reason_draft: String,
     /// Step count for N-step rollback in the Live AI Inspector (`>= 1`).
@@ -28,6 +32,8 @@ impl Default for ChromeDrawerInputState {
     fn default() -> Self {
         Self {
             settings_open: false,
+            media_editor_open: false,
+            metadata_inspector_open: false,
             rollback_reason_draft: String::new(),
             rollback_steps: 2,
             action_log_import_draft: String::new(),

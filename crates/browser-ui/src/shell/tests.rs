@@ -1269,3 +1269,104 @@ fn shell_routes_translation_override_and_multi_agent_chat_moderation_commands() 
     );
     assert!(chat.banned_participant_ids.contains(&"rogue-2".to_owned()));
 }
+
+#[test]
+fn shell_routes_media_editor_and_metadata_inspector_commands_and_publishes_snapshots() {
+    use browser_core::TrustLevel;
+
+    use crate::accessibility::RecordingAccessibilityBridge;
+    use crate::input::ShellActionCommand;
+    use crate::media_editor_ui::{
+        LoadedMediaCaptureSummary, MediaCaptureKind, MediaExportFormatOption,
+        MediaFocalAnchorPreset, MediaResizeModeOption, MediaZoomPreset,
+        PostCaptureMediaEditCommand,
+    };
+    use crate::metadata_inspector_ui::{
+        FileMetadataInspectorCommand, InspectedFileSummary, MetadataPropertyEntry,
+    };
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let recorder = RecordingAccessibilityBridge::new();
+    shell.set_accessibility_bridge(Box::new(recorder.clone()));
+    shell.attach_accessibility_adapter();
+
+    shell.load_media_capture(LoadedMediaCaptureSummary {
+        capture_id: "shot-99".to_owned(),
+        kind: MediaCaptureKind::Screenshot,
+        source_format: "png".to_owned(),
+        source_width: 1440,
+        source_height: 900,
+        source_fps: None,
+        frame_count: None,
+    });
+    shell
+        .media_editor_mut()
+        .apply_zoom_preset(MediaZoomPreset::new(
+            4.0,
+            MediaFocalAnchorPreset::BottomLeft,
+        ));
+    shell.media_editor_mut().set_target_dimensions(800, 600);
+    shell
+        .media_editor_mut()
+        .set_resize_mode(MediaResizeModeOption::Exact);
+    shell
+        .media_editor_mut()
+        .set_export_format(MediaExportFormatOption::Webp);
+
+    let export_cmd = shell
+        .apply_and_export_media_edit()
+        .expect("export should succeed");
+    let reset_cmd = shell.reset_media_edits().expect("reset should succeed");
+    let inspect_cmd = shell
+        .request_file_metadata_inspection("/tmp/download.png")
+        .expect("inspect should succeed");
+    shell.sync_inspected_file_metadata(InspectedFileSummary {
+        file_name: "download.png".to_owned(),
+        detected_format: "png".to_owned(),
+        canonical_extension: "png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        extension_mismatch: false,
+        byte_size: 2048,
+        sha256_hex: "0".repeat(64),
+        trust_level: TrustLevel::UserDirect,
+        provenance_label: "local:download.png".to_owned(),
+        properties: vec![MetadataPropertyEntry::new("Resolution", "800x600")],
+        embedded_metadata: Vec::new(),
+    });
+    let clear_cmd = shell.clear_file_metadata_inspection();
+
+    let drained = shell.drain_shell_commands();
+    assert_eq!(
+        drained,
+        vec![
+            ShellActionCommand::PostCaptureMediaEdit(export_cmd),
+            ShellActionCommand::PostCaptureMediaEdit(reset_cmd),
+            ShellActionCommand::FileMetadataInspect(inspect_cmd),
+            ShellActionCommand::FileMetadataInspect(clear_cmd),
+        ]
+    );
+
+    assert!(matches!(
+        &drained[0],
+        ShellActionCommand::PostCaptureMediaEdit(PostCaptureMediaEditCommand::ApplyAndExport {
+            intended_trust: TrustLevel::UserDirect,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &drained[2],
+        ShellActionCommand::FileMetadataInspect(FileMetadataInspectorCommand::InspectFile {
+            intended_trust: TrustLevel::UserDirect,
+            ..
+        })
+    ));
+
+    let latest = recorder.latest().expect("latest snapshot");
+    assert!(latest.media_editor.is_some());
+    assert!(latest.metadata_inspector.is_some());
+}

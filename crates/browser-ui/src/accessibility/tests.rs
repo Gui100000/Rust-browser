@@ -58,6 +58,8 @@ fn recording_accessibility_bridge_captures_published_snapshots() {
         tab_context: None,
         translation_override: None,
         multi_agent_chat: None,
+        media_editor: None,
+        metadata_inspector: None,
     };
 
     let mut noop = NoopAccessibilityBridge;
@@ -126,6 +128,8 @@ fn accesskit_bridge_builds_deterministic_tree_update_with_roles_lang_and_focus()
         tab_context: None,
         translation_override: None,
         multi_agent_chat: None,
+        media_editor: None,
+        metadata_inspector: None,
     };
 
     let update_a = AccessKitBridge::build_tree_update(&snapshot);
@@ -227,6 +231,8 @@ fn accesskit_bridge_records_published_updates_and_handles_focus_fallbacks() {
         tab_context: None,
         translation_override: None,
         multi_agent_chat: None,
+        media_editor: None,
+        metadata_inspector: None,
     };
 
     bridge.publish(snapshot);
@@ -391,6 +397,8 @@ fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
         tab_context: None,
         translation_override: None,
         multi_agent_chat: None,
+        media_editor: None,
+        metadata_inspector: None,
     };
 
     let update = AccessKitBridge::build_tree_update(&snapshot);
@@ -514,5 +522,98 @@ fn accesskit_bridge_emits_collision_free_translation_override_and_multi_agent_ch
             .description()
             .expect("silenced description")
             .contains("noisy-llm")
+    );
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_emits_collision_free_media_editor_and_metadata_inspector_nodes() {
+    use browser_core::{TrustLevel, ViewportSize};
+
+    use crate::media_editor_ui::{LoadedMediaCaptureSummary, MediaCaptureKind};
+    use crate::metadata_inspector_ui::{
+        InspectedFileSummary, MetadataPropertyEntry, SanitizedEmbeddedMetadataEntry,
+    };
+    use crate::shell::HeadlessUiShell;
+
+    // Verify all new NodeIds sit strictly in 29..=32 (above 28 and below 1_000).
+    let new_ids = [
+        AccessKitBridge::MEDIA_EDITOR_SECTION_NODE_ID,
+        AccessKitBridge::MEDIA_EDITOR_STATUS_NODE_ID,
+        AccessKitBridge::METADATA_INSPECTOR_SECTION_NODE_ID,
+        AccessKitBridge::METADATA_INSPECTOR_STATUS_NODE_ID,
+    ];
+    for id in new_ids {
+        assert!(id.0 > AccessKitBridge::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID.0);
+        assert!(id.0 <= 32);
+        assert!(id.0 < 1_000);
+        assert!(!AccessKitBridge::is_viewport_node_id(id));
+    }
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.load_media_capture(LoadedMediaCaptureSummary {
+        capture_id: "cap-42".to_owned(),
+        kind: MediaCaptureKind::Screenshot,
+        source_format: "png".to_owned(),
+        source_width: 1280,
+        source_height: 720,
+        source_fps: None,
+        frame_count: None,
+    });
+    shell.sync_inspected_file_metadata(InspectedFileSummary {
+        file_name: "invoice.jpg".to_owned(),
+        detected_format: "pdf".to_owned(),
+        canonical_extension: "pdf".to_owned(),
+        mime_type: "application/pdf".to_owned(),
+        extension_mismatch: true,
+        byte_size: 8192,
+        sha256_hex: "f".repeat(64),
+        trust_level: TrustLevel::UntrustedWebContent,
+        provenance_label: "download:https://example.org/invoice.jpg".to_owned(),
+        properties: vec![MetadataPropertyEntry::new("Pages", "3")],
+        embedded_metadata: vec![SanitizedEmbeddedMetadataEntry::new(
+            "Author", "Unknown", "pdf:Info", false,
+        )],
+    });
+
+    let snapshot = shell.accessibility_snapshot();
+    let update = AccessKitBridge::build_tree_update(&snapshot);
+    let by_id: BTreeMap<accesskit::NodeId, &accesskit::Node> =
+        update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+    assert_eq!(by_id.len(), update.nodes.len());
+
+    let root = by_id[&AccessKitBridge::ROOT_NODE_ID];
+    assert!(
+        root.children()
+            .contains(&AccessKitBridge::MEDIA_EDITOR_SECTION_NODE_ID)
+    );
+    assert!(
+        root.children()
+            .contains(&AccessKitBridge::METADATA_INSPECTOR_SECTION_NODE_ID)
+    );
+
+    let editor_status = by_id[&AccessKitBridge::MEDIA_EDITOR_STATUS_NODE_ID];
+    assert_eq!(editor_status.role(), accesskit::Role::Status);
+    assert!(
+        editor_status
+            .value()
+            .expect("editor status value")
+            .contains("cap-42")
+    );
+
+    // Extension mismatch triggers assertive Alert role for screen readers.
+    let meta_status = by_id[&AccessKitBridge::METADATA_INSPECTOR_STATUS_NODE_ID];
+    assert_eq!(meta_status.role(), accesskit::Role::Alert);
+    assert_eq!(meta_status.live(), Some(accesskit::Live::Assertive));
+    assert!(
+        meta_status
+            .value()
+            .expect("meta status value")
+            .contains("invoice.jpg")
     );
 }

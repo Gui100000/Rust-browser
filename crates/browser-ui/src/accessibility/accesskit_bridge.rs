@@ -82,6 +82,14 @@ impl AccessKitBridge {
     pub const MULTI_AGENT_CHAT_POLICY_NODE_ID: accesskit::NodeId = accesskit::NodeId(27);
     /// Deterministic [`accesskit::NodeId`] for the permanently banned chat participants status node.
     pub const MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID: accesskit::NodeId = accesskit::NodeId(28);
+    /// Deterministic [`accesskit::NodeId`] for the Post-Capture Media Editor controls region.
+    pub const MEDIA_EDITOR_SECTION_NODE_ID: accesskit::NodeId = accesskit::NodeId(29);
+    /// Deterministic [`accesskit::NodeId`] for the Post-Capture Media Editor status/validation node.
+    pub const MEDIA_EDITOR_STATUS_NODE_ID: accesskit::NodeId = accesskit::NodeId(30);
+    /// Deterministic [`accesskit::NodeId`] for the Universal File Metadata Inspector region.
+    pub const METADATA_INSPECTOR_SECTION_NODE_ID: accesskit::NodeId = accesskit::NodeId(31);
+    /// Deterministic [`accesskit::NodeId`] for the File Metadata Inspector status/spoofing alert node.
+    pub const METADATA_INSPECTOR_STATUS_NODE_ID: accesskit::NodeId = accesskit::NodeId(32);
 
     /// Base offset for modal safety prompt action button node IDs.
     const SAFETY_PROMPT_ACTION_BASE: u64 = 1_000;
@@ -192,6 +200,12 @@ impl AccessKitBridge {
         }
         if snapshot.translation_override.is_some() {
             root_children.push(Self::TRANSLATION_OVERRIDE_SECTION_NODE_ID);
+        }
+        if snapshot.media_editor.is_some() {
+            root_children.push(Self::MEDIA_EDITOR_SECTION_NODE_ID);
+        }
+        if snapshot.metadata_inspector.is_some() {
+            root_children.push(Self::METADATA_INSPECTOR_SECTION_NODE_ID);
         }
         if snapshot.safety_prompt.is_some() {
             root_children.push(Self::SAFETY_PROMPT_NODE_ID);
@@ -588,6 +602,64 @@ impl AccessKitBridge {
                 Self::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
             ]);
             nodes.push((Self::TRANSLATION_OVERRIDE_SECTION_NODE_ID, section_node));
+        }
+
+        // 14. Post-Capture Screenshot & Video Editor region and status/validation node (NodeId 29..=30).
+        if let Some(editor) = &snapshot.media_editor {
+            let status_role = if editor.validation_error.is_some() {
+                accesskit::Role::Alert
+            } else {
+                accesskit::Role::Status
+            };
+            let mut status_node = accesskit::Node::new(status_role);
+            status_node.set_label("Post-Capture Media Editor Status");
+            status_node.set_value(editor.status_summary.clone());
+            if let Some(err) = &editor.validation_error {
+                status_node.set_description(format!("Validation error: {err}"));
+                status_node.set_live(accesskit::Live::Assertive);
+            } else {
+                status_node.set_live(accesskit::Live::Polite);
+            }
+            status_node.set_language(snapshot.lang.clone());
+            nodes.push((Self::MEDIA_EDITOR_STATUS_NODE_ID, status_node));
+
+            let mut section_node = accesskit::Node::new(accesskit::Role::Region);
+            section_node.set_label("Post-Capture Media Editor");
+            section_node.set_description(editor.status_summary.clone());
+            section_node.set_language(snapshot.lang.clone());
+            section_node.set_children(vec![Self::MEDIA_EDITOR_STATUS_NODE_ID]);
+            nodes.push((Self::MEDIA_EDITOR_SECTION_NODE_ID, section_node));
+        }
+
+        // 15. Universal File Metadata & Properties Inspector region and status/spoofing alert node (NodeId 31..=32).
+        if let Some(inspector) = &snapshot.metadata_inspector {
+            let status_role = if inspector.extension_mismatch_warning {
+                accesskit::Role::Alert
+            } else {
+                accesskit::Role::Status
+            };
+            let mut status_node = accesskit::Node::new(status_role);
+            status_node.set_label("File Metadata Inspector Status");
+            status_node.set_value(inspector.status_summary.clone());
+            if inspector.extension_mismatch_warning {
+                status_node.set_description("Extension mismatch spoofing warning active");
+                status_node.set_live(accesskit::Live::Assertive);
+            } else {
+                status_node.set_description(format!(
+                    "Recent inspected files: {}",
+                    inspector.recent_file_count
+                ));
+                status_node.set_live(accesskit::Live::Polite);
+            }
+            status_node.set_language(snapshot.lang.clone());
+            nodes.push((Self::METADATA_INSPECTOR_STATUS_NODE_ID, status_node));
+
+            let mut section_node = accesskit::Node::new(accesskit::Role::Region);
+            section_node.set_label("Universal File Metadata Inspector");
+            section_node.set_description(inspector.status_summary.clone());
+            section_node.set_language(snapshot.lang.clone());
+            section_node.set_children(vec![Self::METADATA_INSPECTOR_STATUS_NODE_ID]);
+            nodes.push((Self::METADATA_INSPECTOR_SECTION_NODE_ID, section_node));
         }
 
         let focus = Self::resolve_focus_node_id(snapshot, &known_tab_ids);

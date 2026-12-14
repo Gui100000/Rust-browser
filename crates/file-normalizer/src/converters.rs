@@ -378,6 +378,39 @@ impl DocumentNormalizer for UniversalNormalizer {
     }
 
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
+        if input.content.len() > self.max_bytes {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "payload size {} bytes exceeds maximum allowed size of {} bytes",
+                input.content.len(),
+                self.max_bytes
+            )));
+        }
+
+        if HtmlNormalizer.supports_mime(&input.mime_type) {
+            return HtmlNormalizer.normalize(input);
+        }
+
+        if PlainTextNormalizer.supports_mime(&input.mime_type) {
+            return PlainTextNormalizer.normalize(input);
+        }
+
+        let clean_mime = input
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or(&input.mime_type)
+            .trim()
+            .to_ascii_lowercase();
+
+        if PlainTextNormalizer.supports_mime(&clean_mime) {
+            let normalized_input = NormalizationInput {
+                source_uri: input.source_uri.clone(),
+                mime_type: clean_mime,
+                content: input.content.clone(),
+            };
+            return PlainTextNormalizer.normalize(&normalized_input);
+        }
+
         Ok(self
             .normalize_bytes(
                 &input.source_uri,
@@ -530,5 +563,68 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn universal_normalizer_dispatches_html_plain_and_markdown_directly() {
+        let normalizer = UniversalNormalizer::default();
+
+        // HTML dispatch (including MIME parameters).
+        let html_input = NormalizationInput {
+            source_uri: "https://example.org/page".to_owned(),
+            mime_type: "text/html; charset=utf-8".to_owned(),
+            content: "<html><body><h1>Direct HTML</h1><pre><code class=\"language-python\">def f():\n    return 42</code></pre></body></html>".to_owned(),
+        };
+        let html_bundle = normalizer
+            .normalize(&html_input)
+            .expect("HTML should dispatch directly");
+        assert!(html_bundle.markdown.contains("# Direct HTML"));
+        assert_eq!(html_bundle.code_blocks.len(), 1);
+        assert_eq!(html_bundle.code_blocks[0].content, "def f():\n    return 42");
+
+        // Plain text dispatch (exact MIME and parameterized MIME).
+        let plain_input = NormalizationInput {
+            source_uri: "file:///notes.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            content: "Hello plain text".to_owned(),
+        };
+        let plain_bundle = normalizer
+            .normalize(&plain_input)
+            .expect("plain text should dispatch directly");
+        assert_eq!(plain_bundle.markdown, "Hello plain text");
+        assert_eq!(plain_bundle.raw.mime_type, "text/plain");
+
+        let plain_param_input = NormalizationInput {
+            source_uri: "file:///notes_utf8.txt".to_owned(),
+            mime_type: "TEXT/PLAIN; charset=utf-8".to_owned(),
+            content: "Hello utf8 text".to_owned(),
+        };
+        let plain_param_bundle = normalizer
+            .normalize(&plain_param_input)
+            .expect("parameterized plain text should normalize");
+        assert_eq!(plain_param_bundle.markdown, "Hello utf8 text");
+        assert_eq!(plain_param_bundle.raw.mime_type, "text/plain");
+
+        // Markdown dispatch with preserved code indentation.
+        let md_input = NormalizationInput {
+            source_uri: "file:///readme.md".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            content: "# Title\n\n```rust\nfn main() {\n    println!(\"ok\");\n}\n```\n".to_owned(),
+        };
+        let md_bundle = normalizer
+            .normalize(&md_input)
+            .expect("markdown should dispatch directly");
+        assert_eq!(md_bundle.code_blocks.len(), 1);
+        assert_eq!(
+            md_bundle.code_blocks[0].content,
+            "fn main() {\n    println!(\"ok\");\n}"
+        );
+
+        // Enforce max_bytes limit on direct normalize() path as well.
+        let bounded = UniversalNormalizer::default().with_max_bytes(8);
+        let err = bounded
+            .normalize(&plain_input)
+            .expect_err("oversized NormalizationInput should be rejected");
+        assert!(matches!(err, NormalizerError::ConversionFailed(_)));
     }
 }

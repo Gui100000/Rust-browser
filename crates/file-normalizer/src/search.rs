@@ -130,7 +130,11 @@ pub fn slice_markdown_into_chunks(
 /// Local Pure-Rust BM25 full-text index over token-bounded [`DocumentChunk`]s.
 pub struct Bm25ChunkIndex {
     #[cfg(feature = "search")]
-    index: tantivy::Index,
+    writer: tantivy::IndexWriter,
+    #[cfg(feature = "search")]
+    reader: tantivy::IndexReader,
+    #[cfg(feature = "search")]
+    query_parser: tantivy::query::QueryParser,
     #[cfg(feature = "search")]
     chunk_id_field: tantivy::schema::Field,
     #[cfg(feature = "search")]
@@ -146,6 +150,7 @@ impl Bm25ChunkIndex {
     pub fn new() -> Result<Self, NormalizerError> {
         #[cfg(feature = "search")]
         {
+            use tantivy::query::QueryParser;
             use tantivy::schema::{STORED, STRING, Schema, TEXT};
 
             let mut builder = Schema::builder();
@@ -155,8 +160,20 @@ impl Bm25ChunkIndex {
             let schema = builder.build();
 
             let index = tantivy::Index::create_in_ram(schema);
+            let writer = index
+                .writer(15_000_000)
+                .map_err(|e| NormalizerError::SearchError(format!("tantivy writer failed: {e}")))?;
+            let reader = index
+                .reader_builder()
+                .reload_policy(tantivy::ReloadPolicy::Manual)
+                .try_into()
+                .map_err(|e| NormalizerError::SearchError(format!("tantivy reader failed: {e}")))?;
+            let query_parser = QueryParser::for_index(&index, vec![content_field]);
+
             Ok(Self {
-                index,
+                writer,
+                reader,
+                query_parser,
                 chunk_id_field,
                 source_uri_field,
                 content_field,
@@ -170,16 +187,16 @@ impl Bm25ChunkIndex {
 
     /// Indexes a batch of [`DocumentChunk`]s and commits them for immediate BM25 retrieval.
     pub fn index_chunks(&mut self, chunks: &[DocumentChunk]) -> Result<(), NormalizerError> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
         #[cfg(feature = "search")]
         {
             use tantivy::doc;
 
-            let mut writer: tantivy::IndexWriter = self
-                .index
-                .writer(15_000_000)
-                .map_err(|e| NormalizerError::SearchError(format!("tantivy writer failed: {e}")))?;
             for chunk in chunks {
-                writer
+                self.writer
                     .add_document(doc!(
                         self.chunk_id_field => chunk.chunk_id.as_str(),
                         self.source_uri_field => chunk.source_uri.as_str(),
@@ -189,9 +206,12 @@ impl Bm25ChunkIndex {
                         NormalizerError::SearchError(format!("tantivy add_document failed: {e}"))
                     })?;
             }
-            writer
+            self.writer
                 .commit()
                 .map_err(|e| NormalizerError::SearchError(format!("tantivy commit failed: {e}")))?;
+            self.reader.reload().map_err(|e| {
+                NormalizerError::SearchError(format!("tantivy reader reload failed: {e}"))
+            })?;
             Ok(())
         }
         #[cfg(not(feature = "search"))]
@@ -211,16 +231,11 @@ impl Bm25ChunkIndex {
         {
             use tantivy::TantivyDocument;
             use tantivy::collector::TopDocs;
-            use tantivy::query::QueryParser;
             use tantivy::schema::Value;
 
-            let reader = self
-                .index
-                .reader()
-                .map_err(|e| NormalizerError::SearchError(format!("tantivy reader failed: {e}")))?;
-            let searcher = reader.searcher();
-            let parser = QueryParser::for_index(&self.index, vec![self.content_field]);
-            let parsed_query = parser
+            let searcher = self.reader.searcher();
+            let parsed_query = self
+                .query_parser
                 .parse_query(query)
                 .map_err(|e| NormalizerError::SearchError(format!("invalid query: {e}")))?;
 
@@ -267,46 +282,107 @@ impl Bm25ChunkIndex {
 
 #[cfg(not(feature = "search"))]
 fn fallback_bm25_search(chunks: &[DocumentChunk], query: &str, limit: usize) -> Vec<SearchHit> {
-    let terms: Vec<String> = query
+    use std::collections::HashMap;
+
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut term_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut query_term_weights: Vec<f32> = Vec::new();
+    for raw_term in query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    if terms.is_empty() || chunks.is_empty() {
+    {
+        let term = raw_term.to_ascii_lowercase();
+        if let Some(&idx) = term_to_idx.get(&term) {
+            query_term_weights[idx] += 1.0;
+        } else {
+            let idx = query_term_weights.len();
+            term_to_idx.insert(term, idx);
+            query_term_weights.push(1.0);
+        }
+    }
+    if query_term_weights.is_empty() {
+        return Vec::new();
+    }
+
+    struct CandidateChunk {
+        chunk_idx: usize,
+        dl: usize,
+        matched: Vec<(usize, u32)>,
+    }
+
+    let num_terms = query_term_weights.len();
+    let mut df = vec![0usize; num_terms];
+    let mut tf_scratch = vec![0u32; num_terms];
+    let mut candidates: Vec<CandidateChunk> = Vec::new();
+    let mut total_dl = 0usize;
+
+    // Single linear pass O(C * L): lowercase and tokenize each chunk once,
+    // tallying per-chunk term frequencies, document length, and corpus DF.
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let lower = chunk.content.to_ascii_lowercase();
+        let mut dl = 0usize;
+        let mut touched: Vec<usize> = Vec::new();
+
+        for token in lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+        {
+            dl += 1;
+            if let Some(&term_idx) = term_to_idx.get(token) {
+                if tf_scratch[term_idx] == 0 {
+                    touched.push(term_idx);
+                }
+                tf_scratch[term_idx] += 1;
+            }
+        }
+        total_dl += dl;
+
+        if !touched.is_empty() {
+            let mut matched = Vec::with_capacity(touched.len());
+            for term_idx in touched {
+                let tf = tf_scratch[term_idx];
+                tf_scratch[term_idx] = 0;
+                df[term_idx] += 1;
+                matched.push((term_idx, tf));
+            }
+            candidates.push(CandidateChunk {
+                chunk_idx,
+                dl,
+                matched,
+            });
+        }
+    }
+
+    if candidates.is_empty() {
         return Vec::new();
     }
 
     let n = chunks.len() as f32;
-    let avg_dl = chunks
-        .iter()
-        .map(|c| c.content.split_whitespace().count() as f32)
-        .sum::<f32>()
-        / n.max(1.0);
+    let avg_dl = (total_dl as f32 / n.max(1.0)).max(1.0);
     let k1 = 1.2_f32;
     let b = 0.75_f32;
-
-    let mut scored: Vec<SearchHit> = chunks
+    let idfs: Vec<f32> = df
         .iter()
-        .filter_map(|chunk| {
-            let lower = chunk.content.to_ascii_lowercase();
-            let words: Vec<&str> = lower
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let dl = words.len() as f32;
+        .map(|&d| ((n - d as f32 + 0.5) / (d as f32 + 0.5) + 1.0).ln())
+        .collect();
+
+    let mut scored: Vec<SearchHit> = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let dl_f = candidate.dl as f32;
             let mut score = 0.0_f32;
-            for term in &terms {
-                let tf = words.iter().filter(|w| **w == term.as_str()).count() as f32;
-                if tf > 0.0 {
-                    let df = chunks
-                        .iter()
-                        .filter(|c| c.content.to_ascii_lowercase().contains(term.as_str()))
-                        .count() as f32;
-                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                    score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl.max(1.0)));
-                }
+            for (term_idx, tf) in candidate.matched {
+                let tf_f = tf as f32;
+                score += query_term_weights[term_idx]
+                    * idfs[term_idx]
+                    * (tf_f * (k1 + 1.0))
+                    / (tf_f + k1 * (1.0 - b + b * dl_f / avg_dl));
             }
             if score > 0.0 {
+                let chunk = &chunks[candidate.chunk_idx];
                 Some(SearchHit {
                     chunk_id: chunk.chunk_id.clone(),
                     source_uri: chunk.source_uri.clone(),
@@ -360,5 +436,91 @@ mod tests {
             .find(|c| !c.is_code && c.content.contains("After code prose."))
             .expect("trailing prose chunk should exist");
         assert_eq!(after_prose.heading.as_deref(), Some("Real Heading"));
+    }
+
+    #[test]
+    fn multi_batch_indexing_and_repeated_searches_reuse_handles_accurately() {
+        let mut index = Bm25ChunkIndex::new().expect("bm25 index should initialize");
+
+        // Empty batch is a safe no-op.
+        index.index_chunks(&[]).expect("empty batch should succeed");
+        assert!(
+            index
+                .search("rust", 5)
+                .expect("empty index search should succeed")
+                .is_empty()
+        );
+
+        let batch1 = vec![
+            DocumentChunk {
+                chunk_id: "doc1#1".to_owned(),
+                source_uri: "https://docs.test/1".to_owned(),
+                heading: Some("Layout".to_owned()),
+                content: "Pure Rust layout engine using Taffy flexbox and grid.".to_owned(),
+                is_code: false,
+                estimated_tokens: 14,
+            },
+            DocumentChunk {
+                chunk_id: "doc1#2".to_owned(),
+                source_uri: "https://docs.test/1".to_owned(),
+                heading: Some("Networking".to_owned()),
+                content: "Pure Rust TLS networking via rustls and HTTP/2.".to_owned(),
+                is_code: false,
+                estimated_tokens: 12,
+            },
+        ];
+        index
+            .index_chunks(&batch1)
+            .expect("first batch should index");
+
+        let hits1 = index
+            .search("taffy flexbox", 3)
+            .expect("first search should succeed");
+        assert_eq!(hits1.len(), 1);
+        assert_eq!(hits1[0].chunk_id, "doc1#1");
+
+        // Second batch must immediately become visible via reloaded reader.
+        let batch2 = vec![
+            DocumentChunk {
+                chunk_id: "doc2#1".to_owned(),
+                source_uri: "https://docs.test/2".to_owned(),
+                heading: Some("Search".to_owned()),
+                content: "Tantivy BM25 search with persistent reader and writer handles."
+                    .to_owned(),
+                is_code: false,
+                estimated_tokens: 15,
+            },
+            DocumentChunk {
+                chunk_id: "doc2#2".to_owned(),
+                source_uri: "https://docs.test/2".to_owned(),
+                heading: Some("General".to_owned()),
+                content: "Pure Rust browser overview mentioning rust multiple times rust."
+                    .to_owned(),
+                is_code: false,
+                estimated_tokens: 15,
+            },
+        ];
+        index
+            .index_chunks(&batch2)
+            .expect("second batch should index");
+
+        let hits2 = index
+            .search("tantivy persistent", 3)
+            .expect("second search should find newly indexed batch");
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].chunk_id, "doc2#1");
+
+        // Repeated search against batch1 still works and respects limit.
+        let hits3 = index
+            .search("Pure Rust", 2)
+            .expect("repeated search across batches should succeed");
+        assert_eq!(hits3.len(), 2);
+
+        // Rare term ("rustls") should rank the specific chunk above generic "rust" chunks.
+        let hits4 = index
+            .search("rust rustls", 3)
+            .expect("multi-term IDF ranking search should succeed");
+        assert!(!hits4.is_empty());
+        assert_eq!(hits4[0].chunk_id, "doc1#2");
     }
 }

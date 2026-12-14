@@ -56,6 +56,8 @@ pub mod handoff_gate;
 pub mod orchestrator;
 /// Protocol error types, request/response envelopes, and MCP/CDP/grounding trait boundaries.
 pub mod protocol;
+/// Bounded, deterministic agent action checkpointing and human-directed rollback/restore.
+pub mod rollback;
 
 pub use async_orchestrator::{AsyncSharedStateOrchestrator, AsyncTabSession};
 pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
@@ -69,4 +71,9 @@ pub use protocol::{
     InputRequestMode, MAX_HANDOFF_WAIT_CAP_SECS, McpElicitationRequest, McpResourceSubscription,
     McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent,
     SubscriptionEventKind, SubscriptionFilter, SyncOrchestratorAsyncAdapter,
+};
+pub use rollback::{
+    ActionActor, ActionCheckpoint, ActionCheckpointId, ActionRollbackJournal, ActionSnapshot,
+    DEFAULT_CHECKPOINT_CAPACITY_PER_TAB, MAX_ROLLBACK_REASON_LEN, RollbackError, RollbackNotice,
+    RollbackReason, RollbackReceipt,
 };

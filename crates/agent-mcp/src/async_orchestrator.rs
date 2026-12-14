@@ -36,16 +36,20 @@ use web_engine::{AsyncWebEngineBackend, SemanticDiff, SemanticGraph, WebEngineFa
 
 use crate::handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitGate};
 use crate::orchestrator::{
-    MAX_SUBSCRIPTIONS, audit_outcome_for_error, bounded_semantic_diff_json,
-    build_page_text_for_normalization, classify_cdp_method, classify_grounding_request,
-    classify_mcp_tool, extract_origin, parse_max_diff_nodes, parse_optional_bool,
-    parse_terminal_command_arguments, parse_wasi_tool_arguments, redacted_terminal_command_summary,
-    validate_resource_uri,
+    MAX_SUBSCRIPTIONS, RollbackTarget, attach_rollback_notice, audit_outcome_for_error,
+    bounded_semantic_diff_json, build_page_text_for_normalization, classify_cdp_method,
+    classify_grounding_request, classify_mcp_tool, extract_origin, parse_max_diff_nodes,
+    parse_optional_bool, parse_rollback_arguments, parse_terminal_command_arguments,
+    parse_wasi_tool_arguments, redacted_terminal_command_summary, validate_resource_uri,
 };
 use crate::protocol::{
     AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface, CdpCommand,
     CdpResponse, GroundingRequest, GroundingResponse, McpElicitationRequest,
     McpResourceSubscription, McpToolCall, McpToolResponse,
+};
+use crate::rollback::{
+    ActionActor, ActionCheckpoint, ActionCheckpointId, ActionRollbackJournal, ActionSnapshot,
+    DEFAULT_CHECKPOINT_CAPACITY_PER_TAB, RollbackNotice, RollbackReceipt,
 };
 
 /// Mutable per-tab governance and semantic baseline state protected by a per-tab [`Mutex`].
@@ -58,6 +62,17 @@ struct TabSessionState {
     last_diff: Option<SemanticDiff>,
     subscriptions: Vec<McpResourceSubscription>,
     pending_elicitation: Option<McpElicitationRequest>,
+    rollback_journal: ActionRollbackJournal,
+    pending_rollback_notice: Option<RollbackNotice>,
+}
+
+impl TabSessionState {
+    fn snapshot_current(&self) -> ActionSnapshot {
+        let url = self.last_url.clone().unwrap_or_default();
+        let origin = self.last_origin.clone().unwrap_or_default();
+        let graph = self.last_graph.clone().unwrap_or_default();
+        ActionSnapshot::from_graph(url, origin, graph)
+    }
 }
 
 /// Isolated per-tab async execution session owned by [`AsyncSharedStateOrchestrator`].
@@ -91,6 +106,7 @@ impl<E: AsyncWebEngineBackend> AsyncTabSession<E> {
         storage_partition: StoragePartitionId,
         initial_mode: ControlMode,
         config: &AgentConfig,
+        rollback_capacity_per_tab: usize,
     ) -> Self {
         let mut circuit_breaker = MerkleCircuitBreaker::new(config.circuit_breaker_max_repeats);
         let _ = circuit_breaker.record_action_hash(SemanticGraph::default().stability_root_hash());
@@ -108,6 +124,8 @@ impl<E: AsyncWebEngineBackend> AsyncTabSession<E> {
                 last_diff: None,
                 subscriptions: Vec::new(),
                 pending_elicitation: None,
+                rollback_journal: ActionRollbackJournal::with_capacity(rollback_capacity_per_tab),
+                pending_rollback_notice: None,
             }),
         }
     }
@@ -168,6 +186,19 @@ impl<E: AsyncWebEngineBackend> AsyncTabSession<E> {
     #[must_use]
     pub fn pending_elicitation(&self) -> Option<McpElicitationRequest> {
         self.lock_state().pending_elicitation.clone()
+    }
+
+    /// Returns a chronological (oldest-to-newest) snapshot of action checkpoints recorded on this tab.
+    #[must_use]
+    pub fn action_checkpoints(&self) -> Vec<ActionCheckpoint> {
+        self.lock_state().rollback_journal.peek_history(self.tab_id)
+    }
+
+    /// Returns a snapshot of the pending [`RollbackNotice`] awaiting delivery to the agent on this
+    /// tab, if any.
+    #[must_use]
+    pub fn pending_rollback_notice(&self) -> Option<RollbackNotice> {
+        self.lock_state().pending_rollback_notice.clone()
     }
 }
 
@@ -239,6 +270,7 @@ pub struct AsyncSharedStateOrchestrator<F: WebEngineFactory> {
     terminal_backend: Arc<dyn TerminalBackend>,
     registry: RwLock<TabRegistry<F::Engine>>,
     next_subscription_id: AtomicU64,
+    rollback_capacity_per_tab: usize,
 }
 
 impl<F: WebEngineFactory> fmt::Debug for AsyncSharedStateOrchestrator<F> {
@@ -289,7 +321,19 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 active_tab_id: None,
             }),
             next_subscription_id: AtomicU64::new(1),
+            rollback_capacity_per_tab: DEFAULT_CHECKPOINT_CAPACITY_PER_TAB,
         }
+    }
+
+    /// Configures the bounded per-tab ring capacity of each tab's [`ActionRollbackJournal`].
+    #[must_use]
+    pub const fn with_rollback_capacity(mut self, max_checkpoints_per_tab: usize) -> Self {
+        self.rollback_capacity_per_tab = if max_checkpoints_per_tab == 0 {
+            1
+        } else {
+            max_checkpoints_per_tab
+        };
+        self
     }
 
     /// Sets the initial [`ControlMode`] assigned to newly registered tabs.
@@ -615,6 +659,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             partition,
             self.initial_mode,
             &self.config,
+            self.rollback_capacity_per_tab,
         ));
 
         let mut reg = self.write_registry();
@@ -724,6 +769,220 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
     pub fn tab_engine(&self, tab_id: TabId) -> Result<Arc<F::Engine>, AgentError> {
         Ok(self.tab_session(tab_id)?.engine())
+    }
+
+    /// Returns a chronological (oldest-to-newest) read-only snapshot of recorded action
+    /// checkpoints for `tab_id`.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    pub fn list_action_checkpoints(
+        &self,
+        tab_id: TabId,
+    ) -> Result<Vec<ActionCheckpoint>, AgentError> {
+        Ok(self.tab_session(tab_id)?.action_checkpoints())
+    }
+
+    /// Returns a non-destructive snapshot of the pending [`RollbackNotice`] awaiting delivery to
+    /// the agent on `tab_id`, if any.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    pub fn pending_rollback_notice(
+        &self,
+        tab_id: TabId,
+    ) -> Result<Option<RollbackNotice>, AgentError> {
+        Ok(self.tab_session(tab_id)?.pending_rollback_notice())
+    }
+
+    /// Rolls back `steps` (`>= 1`) recorded mutating actions on `tab_id` on behalf of a local
+    /// human operator (`ActorIdentity::Human`, `TrustLevel::UserDirect`), even while an agent
+    /// is actively running on `tab_id` or other concurrent tabs.
+    ///
+    /// Restores the tab's snapshot baseline, resets `tab_id`'s [`MerkleCircuitBreaker`], queues
+    /// a [`RollbackNotice`] with `human_reason` for the agent's next tool response, and records
+    /// an immutable non-pausable [`AuditSink`] entry without affecting any other tab.
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Rollback`] if `steps == 0`, `human_reason` is empty/too long, or
+    ///   `steps` exceeds retained history.
+    pub fn rollback_agent_steps(
+        &self,
+        tab_id: TabId,
+        steps: usize,
+        human_reason: &str,
+    ) -> Result<RollbackReceipt, AgentError> {
+        self.rollback_agent_steps_with_trust(
+            tab_id,
+            steps,
+            human_reason,
+            TrustLevel::UserDirect,
+            ActorIdentity::Human,
+        )
+    }
+
+    /// Rolls back `steps` (`>= 1`) recorded mutating actions on `tab_id` while enforcing explicit
+    /// caller [`TrustLevel`] authorization (fail-closed: strictly denies
+    /// [`TrustLevel::UntrustedWebContent`] and any non-[`TrustLevel::UserDirect`] caller).
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::TaintDenied`] if `trust != TrustLevel::UserDirect`.
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Rollback`] on invalid step count, empty reason, or bounds errors.
+    pub fn rollback_agent_steps_with_trust(
+        &self,
+        tab_id: TabId,
+        steps: usize,
+        human_reason: &str,
+        trust: TrustLevel,
+        actor: ActorIdentity,
+    ) -> Result<RollbackReceipt, AgentError> {
+        self.execute_rollback_inner(
+            tab_id,
+            RollbackTarget::Steps(steps),
+            human_reason,
+            trust,
+            actor,
+            None,
+        )
+    }
+
+    /// Restores `tab_id` to a specific retained [`ActionCheckpointId`] on behalf of a local human
+    /// operator (`ActorIdentity::Human`, `TrustLevel::UserDirect`).
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Rollback`] if `human_reason` is invalid, `checkpoint_id` is not
+    ///   found, or `tab_id` is already at `checkpoint_id`.
+    pub fn restore_agent_to_checkpoint(
+        &self,
+        tab_id: TabId,
+        checkpoint_id: ActionCheckpointId,
+        human_reason: &str,
+    ) -> Result<RollbackReceipt, AgentError> {
+        self.restore_agent_to_checkpoint_with_trust(
+            tab_id,
+            checkpoint_id,
+            human_reason,
+            TrustLevel::UserDirect,
+            ActorIdentity::Human,
+        )
+    }
+
+    /// Restores `tab_id` to a specific retained [`ActionCheckpointId`] while enforcing explicit
+    /// caller [`TrustLevel`] authorization (fail-closed for non-[`TrustLevel::UserDirect`]).
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::TaintDenied`] if `trust != TrustLevel::UserDirect`.
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Rollback`] on invalid reason or checkpoint lookup errors.
+    pub fn restore_agent_to_checkpoint_with_trust(
+        &self,
+        tab_id: TabId,
+        checkpoint_id: ActionCheckpointId,
+        human_reason: &str,
+        trust: TrustLevel,
+        actor: ActorIdentity,
+    ) -> Result<RollbackReceipt, AgentError> {
+        self.execute_rollback_inner(
+            tab_id,
+            RollbackTarget::Checkpoint(checkpoint_id),
+            human_reason,
+            trust,
+            actor,
+            None,
+        )
+    }
+
+    fn execute_rollback_inner(
+        &self,
+        tab_id: TabId,
+        target: RollbackTarget,
+        human_reason: &str,
+        trust: TrustLevel,
+        actor: ActorIdentity,
+        correlation_id: Option<&str>,
+    ) -> Result<RollbackReceipt, AgentError> {
+        if trust != TrustLevel::UserDirect {
+            let deny_reason =
+                "untrusted or non-human caller cannot trigger action rollback".to_owned();
+            self.record_audit(
+                actor,
+                trust,
+                correlation_id,
+                Some(tab_id),
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Denied {
+                    reason: deny_reason.clone(),
+                },
+                format!(
+                    "denied action rollback on tab {}: caller trust {:?} is not UserDirect",
+                    tab_id.0, trust
+                ),
+            );
+            return Err(AgentError::TaintDenied(deny_reason));
+        }
+
+        let session = self.tab_session(tab_id)?;
+        let receipt = {
+            let mut state = session.lock_state();
+            let receipt = match target {
+                RollbackTarget::Steps(steps) => {
+                    state
+                        .rollback_journal
+                        .rollback_steps(tab_id, steps, human_reason)?
+                }
+                RollbackTarget::Checkpoint(checkpoint_id) => state
+                    .rollback_journal
+                    .restore_to_checkpoint(tab_id, checkpoint_id, human_reason)?,
+            };
+
+            let restored_graph = receipt
+                .restored_snapshot
+                .semantic_graph
+                .clone()
+                .unwrap_or_else(|| SemanticGraph::new(&receipt.target_url, ""));
+            let restored_stability_hash = receipt.restored_snapshot.stability_root_hash;
+            let notice = RollbackNotice::from_receipt(&receipt);
+
+            state.last_url = if receipt.target_url.is_empty() {
+                None
+            } else {
+                Some(receipt.target_url.clone())
+            };
+            state.last_origin = if receipt.restored_snapshot.origin.is_empty() {
+                None
+            } else {
+                Some(receipt.restored_snapshot.origin.clone())
+            };
+            state.last_graph = Some(restored_graph);
+            state.last_diff = None;
+            state.circuit_breaker.reset();
+            let _ = state
+                .circuit_breaker
+                .record_action_hash(restored_stability_hash);
+            state.pending_rollback_notice = Some(notice);
+            receipt
+        };
+
+        self.record_audit(
+            actor,
+            trust,
+            correlation_id,
+            Some(tab_id),
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Allowed,
+            format!(
+                "human action rollback on tab {}: rolled back {} step(s) to {} (reason: {})",
+                tab_id.0,
+                receipt.rolled_back_steps,
+                redact_sensitive_text(&receipt.target_url),
+                receipt.human_reason.redacted()
+            ),
+        );
+
+        Ok(receipt)
     }
 
     /// Awaits handoff resolution (or tab closure) for `tab_id` via its [`HandoffWaitGate`] with
@@ -1159,6 +1418,52 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     ) -> Result<(TabId, McpToolResponse), AgentError> {
         let session = self.resolve_session(call.tab_id)?;
         let target_tab = session.tab_id;
+
+        if call.tool_name.as_str() == "rollback_agent_steps" {
+            if call.trust != TrustLevel::UserDirect {
+                let deny_reason =
+                    "untrusted or non-human caller cannot trigger action rollback".to_owned();
+                self.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: deny_reason.clone(),
+                    },
+                    format!(
+                        "denied MCP rollback_agent_steps on tab {}: trust {:?}",
+                        target_tab.0, call.trust
+                    ),
+                );
+                return Err(AgentError::TaintDenied(deny_reason));
+            }
+            let (target, reason) = parse_rollback_arguments(&call.arguments)?;
+            let receipt = self.execute_rollback_inner(
+                target_tab,
+                target,
+                &reason,
+                call.trust,
+                actor.clone(),
+                correlation_id,
+            )?;
+            if !receipt.target_url.is_empty() {
+                let engine = session.engine();
+                let _ = engine.navigate(&receipt.target_url).await;
+            }
+            return Ok((
+                target_tab,
+                McpToolResponse {
+                    success: true,
+                    payload: json!({
+                        "tab_id": target_tab,
+                        "receipt": receipt,
+                    }),
+                },
+            ));
+        }
+
         let mode = Self::check_tab_active_and_mode(&session)?;
 
         let validated_nav_url = if matches!(call.tool_name.as_str(), "navigate" | "download") {
@@ -1231,10 +1536,20 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         };
                         let root_hash = diff.current_root_hash;
                         let changed = !diff.is_empty();
+                        let pre_snapshot = state.snapshot_current();
                         state.last_url = Some(current_url.clone());
                         state.last_origin = Some(new_origin);
                         state.last_graph = Some(current);
                         state.last_diff = Some(diff.clone());
+                        let action_actor = ActionActor::from_actor_and_mode(actor, mode);
+                        state.rollback_journal.record_checkpoint(
+                            target_tab,
+                            action_actor,
+                            format!("mcp navigate -> {current_url}"),
+                            current_url.clone(),
+                            root_hash,
+                            pre_snapshot,
+                        );
                         (diff, root_hash, changed)
                     };
                     let (semantic_diff_json, truncated, total_changed_nodes) =
@@ -1279,10 +1594,20 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                                 SemanticGraph::merkle_root_hash,
                             )
                         };
+                        let pre_snapshot = state.snapshot_current();
                         state.last_url = Some(current_url.clone());
                         state.last_origin = Some(new_origin);
                         state.last_graph = Some(current);
                         state.last_diff = None;
+                        let action_actor = ActionActor::from_actor_and_mode(actor, mode);
+                        state.rollback_journal.record_checkpoint(
+                            target_tab,
+                            action_actor,
+                            format!("mcp navigate -> {current_url}"),
+                            current_url.clone(),
+                            current_root_hash,
+                            pre_snapshot,
+                        );
                         previous_root_hash != current_root_hash
                     };
                     self.record_audit(
@@ -1525,6 +1850,26 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     }
                 }
             }
+            "list_action_checkpoints" => {
+                let (checkpoints, pending_notice) = {
+                    let state = session.lock_state();
+                    (
+                        state.rollback_journal.peek_history(target_tab),
+                        state.pending_rollback_notice.clone(),
+                    )
+                };
+                Ok((
+                    target_tab,
+                    McpToolResponse {
+                        success: true,
+                        payload: json!({
+                            "tab_id": target_tab,
+                            "checkpoints": checkpoints,
+                            "pending_rollback_notice": pending_notice,
+                        }),
+                    },
+                ))
+            }
             "noop_probe" => {
                 let engine = session.engine();
                 let current = engine.extract_semantic_graph().await;
@@ -1666,12 +2011,23 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     correlation_id,
                 )?;
 
+                let root_hash = current.merkle_root_hash();
                 {
                     let mut state = session.lock_state();
+                    let pre_snapshot = state.snapshot_current();
                     state.last_url = Some(current_url.clone());
                     state.last_origin = Some(new_origin);
                     state.last_graph = Some(current);
                     state.last_diff = None;
+                    let action_actor = ActionActor::from_actor_and_mode(actor, mode);
+                    state.rollback_journal.record_checkpoint(
+                        target_tab,
+                        action_actor,
+                        format!("cdp Page.navigate -> {current_url}"),
+                        current_url.clone(),
+                        root_hash,
+                        pre_snapshot,
+                    );
                 }
 
                 self.record_audit(
@@ -1770,12 +2126,28 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }
         }
 
+        let grounding_actor = match actor {
+            ActorIdentity::Human => ActionActor::Human,
+            ActorIdentity::AutonomousAgent { .. } => ActionActor::AiAgent,
+            ActorIdentity::HeadlessGrounding { .. } | ActorIdentity::AnonymousUntrusted => {
+                ActionActor::NonAgenticLlm
+            }
+        };
         {
             let mut state = session.lock_state();
+            let pre_snapshot = state.snapshot_current();
             state.last_url = Some(current_url.clone());
             state.last_origin = Some(new_origin);
             state.last_graph = Some(current);
             state.last_diff = None;
+            state.rollback_journal.record_checkpoint(
+                target_tab,
+                grounding_actor,
+                format!("ground -> {current_url}"),
+                current_url.clone(),
+                diff.current_root_hash,
+                pre_snapshot,
+            );
         }
 
         let set_of_mark = if request.include_set_of_mark {
@@ -1825,9 +2197,21 @@ impl<F: WebEngineFactory> AsyncMcpServerInterface for AsyncSharedStateOrchestrat
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
 
-            let result = self
+            let mut result = self
                 .handle_tool_call_inner(call, &actor, correlation_id.as_deref())
                 .await;
+            if let Ok((tab_id, ref mut response)) = result
+                && !matches!(
+                    tool_name.as_str(),
+                    "rollback_agent_steps" | "list_action_checkpoints"
+                )
+                && let Ok(session) = self.tab_session(tab_id)
+            {
+                let notice = session.lock_state().pending_rollback_notice.take();
+                if let Some(notice) = notice {
+                    attach_rollback_notice(response, &notice);
+                }
+            }
             let (audit_tab, outcome) = match &result {
                 Ok((tab_id, _)) => (Some(*tab_id), AuditOutcome::Allowed),
                 Err(err) => (

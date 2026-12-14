@@ -18,11 +18,13 @@ pub mod html;
 pub mod normalizer;
 pub mod search;
 pub mod slicer;
+pub mod video;
 
 pub use bundle::{
     AudioManifestEntry, ChannelSelection, CodeBlock, CodeSourceStyle, FourChannelBundle,
     FourChannelBundleDir, FourChannelManifests, ImageManifestEntry, MediaManifestEntry,
     NormalizedBundle, ProjectedNormalizedBundle, RawChannel, VideoManifestEntry,
+    serialize_video_manifests_json, write_video_manifests_json,
 };
 #[cfg(feature = "ocr")]
 pub use converters::OcrsTranscriber;
@@ -35,3 +37,11 @@ pub use html::HtmlNormalizer;
 pub use normalizer::{DocumentNormalizer, NormalizationInput, NormalizerError, PlainTextNormalizer};
 pub use search::{Bm25ChunkIndex, DocumentChunk, SearchHit, slice_markdown_into_chunks};
 pub use slicer::{Bm25Slicer, SlicedChunk};
+pub use video::{
+    DEFAULT_MAX_CAPTION_BYTES, DEFAULT_MAX_POSTER_BYTES, DEFAULT_MAX_VIDEO_FILE_BYTES,
+    MetadataOnlyKeyframeExtractor, UNTRUSTED_VIDEO_PROVENANCE, VideoAudioTrackInfo,
+    VideoCaptionTrack, VideoContainerFormat, VideoDiagnostic, VideoDiagnosticCode,
+    VideoExtractionLimits, VideoKeyframe, VideoKeyframeExtractor, VideoManifest, VideoNormalizer,
+    VideoSourceCandidate, VideoTrackInfo, extract_caption_text, extract_html_videos,
+    extract_html_videos_from_dom, inspect_video_container,
+};

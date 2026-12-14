@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 pub mod audit;
+pub mod builtin_skills;
 pub mod circuit_breaker;
 pub mod config;
 pub mod device;
@@ -27,6 +28,13 @@ pub use audit::{
     ActorIdentity, AgentDisclosure, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
     DEFAULT_AUDIT_SINK_CAPACITY, InMemoryAuditSink, MAX_DEBUG_SUMMARY_CHARS,
     current_utc_timestamp_ms, redact_sensitive_text,
+};
+pub use builtin_skills::{
+    MODERN_WEB_GUIDANCE_AGENT_NAME, MODERN_WEB_GUIDANCE_AGENT_SKILL_MD,
+    MODERN_WEB_GUIDANCE_HUMAN_NAME, MODERN_WEB_GUIDANCE_HUMAN_SKILL_MD,
+    MODERN_WEB_GUIDANCE_LLM_NAME, MODERN_WEB_GUIDANCE_LLM_SKILL_MD,
+    builtin_modern_web_guidance_markdown, builtin_modern_web_guidance_skill,
+    builtin_modern_web_guidance_skills, register_builtin_modern_web_guidance,
 };
 pub use circuit_breaker::{
     ActionClass, ActionSignature, AntiLoopCircuitBreaker, CircuitBreakerStatus,
@@ -57,8 +65,8 @@ pub use sandbox::{
     WasiResourceLimits, WasiSandbox, mint_terminal_approval_from_human,
 };
 pub use skills::{
-    InMemorySkillRegistry, SkillManifest, SkillRegistry, parse_skill_markdown,
-    parse_skill_markdown_with_trust,
+    InMemorySkillRegistry, SkillAudienceProfile, SkillManifest, SkillRegistry,
+    parse_skill_markdown, parse_skill_markdown_with_trust,
 };
 pub use tab::{
     ClearBrowsingDataScope, ErasureReceipt, InMemoryTabManager, SessionId, StoragePartitionId,

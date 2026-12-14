@@ -2,9 +2,10 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use browser_core::{
-    ActionSensitivity, AntiLoopCircuitBreaker, BrowserConfig, CircuitBreakerStatus, ControlMode,
-    CoreError, DefaultTaintFirewall, DeviceFormFactor, DeviceProfile, ExecutionMode,
-    HandoffController, HandoffReason, HandoffState, InMemoryTabManager, MerkleCircuitBreaker,
+    ActionClass, ActionSensitivity, ActionSignature, AntiLoopCircuitBreaker, BrowserConfig,
+    CircuitBreakerStatus, CompositeProgressFingerprint, ControlMode, CoreError,
+    DefaultTaintFirewall, DeviceFormFactor, DeviceProfile, ExecutionMode, HandoffController,
+    HandoffReason, HandoffState, InMemoryTabManager, MerkleCircuitBreaker, MutationOrigin,
     NavigationPolicy, TabManager, TabState, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,
     UrlPolicy, ViewportSize,
 };
@@ -312,4 +313,76 @@ fn fuzz_navigation_policy_and_config_toml_no_panics() {
         let random_toml = rng.gen_ascii_string(96);
         let _ = BrowserConfig::from_toml(&random_toml);
     }
+}
+
+#[test]
+fn integration_composite_progress_circuit_breaker_end_to_end() {
+    let mut breaker = MerkleCircuitBreaker::default();
+    let mut progress = CompositeProgressFingerprint {
+        filtered_dom_hash: 0x1000,
+        url_hash: 0x2000,
+        scroll_offset_px: (0, 0),
+        canvas_perceptual_hash: None,
+    };
+
+    // Varied read-only tools stay closed without touching the DOM mutation state.
+    for idx in 0..5 {
+        let sig = ActionSignature::from_parts("tantivy_search", None, &format!("q=topic_{idx}"));
+        assert_eq!(
+            breaker.record_classified_action(ActionClass::ReadOnly, &sig, &progress),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+    }
+
+    // VisualMutating actions on a <canvas> progress via perceptual hash changes.
+    let canvas_sig = ActionSignature::from_parts("canvas_zoom", Some("canvas#graph"), "delta=10");
+    for frame in [0xA1u64, 0xA2, 0xA3] {
+        progress.canvas_perceptual_hash = Some(frame);
+        assert_eq!(
+            breaker.record_classified_action(ActionClass::VisualMutating, &canvas_sig, &progress),
+            CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0
+            }
+        );
+    }
+
+    // Two stalls + PageTimer drift + Human collaborative edit + final stall -> trips.
+    let click_sig = ActionSignature::from_parts("click", Some("#submit"), "");
+    assert_eq!(
+        breaker.record_classified_action(ActionClass::DomMutating, &click_sig, &progress),
+        CircuitBreakerStatus::Closed {
+            consecutive_no_op_actions: 1
+        }
+    );
+    assert_eq!(
+        breaker.record_classified_action(ActionClass::DomMutating, &click_sig, &progress),
+        CircuitBreakerStatus::Closed {
+            consecutive_no_op_actions: 2
+        }
+    );
+    let timer_state = CompositeProgressFingerprint {
+        filtered_dom_hash: 0xFFFF,
+        ..progress
+    };
+    breaker.record_origin_mutation(MutationOrigin::PageTimer, &timer_state);
+
+    let human_state = CompositeProgressFingerprint {
+        filtered_dom_hash: 0x3000,
+        ..progress
+    };
+    breaker.record_origin_mutation(MutationOrigin::Human, &human_state);
+    assert!(!breaker.is_tripped());
+
+    assert_eq!(
+        breaker.record_classified_action(ActionClass::DomMutating, &click_sig, &human_state),
+        CircuitBreakerStatus::Tripped {
+            consecutive_no_op_actions: 3
+        }
+    );
+    assert!(breaker.is_tripped());
+
+    breaker.reset();
+    assert!(!breaker.is_tripped());
 }

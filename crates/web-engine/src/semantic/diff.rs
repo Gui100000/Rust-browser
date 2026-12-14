@@ -207,17 +207,26 @@ impl SemanticGraph {
     }
 
     fn merkle_root_hash_from_subtrees(&self, subtree_hashes: &BTreeMap<NodeId, u64>) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_mix(&mut hash, self.url.as_bytes());
+        fnv_mix(&mut hash, b"|");
+        fnv_mix(&mut hash, self.title.as_bytes());
+
+        if self.is_single_rooted_tree()
+            && let Some(root) = self.root_id
+            && let Some(&root_sh) = subtree_hashes.get(&root)
+        {
+            fnv_mix(&mut hash, &root.0.to_le_bytes());
+            fnv_mix(&mut hash, &root_sh.to_le_bytes());
+            return hash;
+        }
+
         let mut has_parent = HashSet::with_capacity(self.nodes.len());
         for node in self.nodes.values() {
             for &child_id in &node.children {
                 has_parent.insert(child_id);
             }
         }
-
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        fnv_mix(&mut hash, self.url.as_bytes());
-        fnv_mix(&mut hash, b"|");
-        fnv_mix(&mut hash, self.title.as_bytes());
 
         // Mix root nodes (nodes without a parent in the graph) by their recursive Merkle subtree hashes.
         let mut mixed_any = false;
@@ -554,23 +563,35 @@ impl SemanticGraph {
                     modified_ids.insert(id);
                 }
 
-                let prev_children: HashSet<NodeId> = prev_node.children.iter().copied().collect();
-                let next_children: HashSet<NodeId> = next_node.children.iter().copied().collect();
-
+                let child_depth = depth + 1;
                 for &cid in &next_node.children {
-                    if prev_children.contains(&cid) {
-                        stack.push((cid, depth + 1));
-                    } else if self.nodes.contains_key(&cid) {
-                        // Moved existing node: inspect its subtree for modifications too.
-                        stack.push((cid, depth + 1));
-                    } else {
-                        self.collect_subtree_ids_not_in(next, cid, &mut added_ids, depth + 1);
+                    match (prev_subtrees.get(&cid), next_subtrees.get(&cid)) {
+                        (Some(&prev_child_sh), Some(&next_child_sh)) => {
+                            if prev_child_sh == next_child_sh {
+                                if child_depth <= MAX_DOM_DEPTH && visited.insert(cid) {
+                                    stats.pruned_subtrees += 1;
+                                }
+                            } else if child_depth <= MAX_DOM_DEPTH {
+                                stack.push((cid, child_depth));
+                            }
+                        }
+                        (Some(_), None) => {}
+                        (None, _) => {
+                            self.collect_subtree_ids_not_in(next, cid, &mut added_ids, child_depth);
+                        }
                     }
                 }
 
-                for &cid in &prev_node.children {
-                    if !next_children.contains(&cid) && !next.nodes.contains_key(&cid) {
-                        next.collect_subtree_ids_not_in(self, cid, &mut removed_ids, depth + 1);
+                if prev_node.children != next_node.children {
+                    for &cid in &prev_node.children {
+                        if !next_subtrees.contains_key(&cid) {
+                            next.collect_subtree_ids_not_in(
+                                self,
+                                cid,
+                                &mut removed_ids,
+                                child_depth,
+                            );
+                        }
                     }
                 }
             }

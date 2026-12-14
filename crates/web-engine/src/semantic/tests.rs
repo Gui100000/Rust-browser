@@ -797,3 +797,202 @@ fn node_id_registry_preserves_stable_ids_across_attribute_updates_insertions_and
         "Gamma should not appear as removed"
     );
 }
+
+fn uncached_clone(graph: &SemanticGraph) -> SemanticGraph {
+    SemanticGraph {
+        url: graph.url.clone(),
+        title: graph.title.clone(),
+        root_id: graph.root_id,
+        focused_id: graph.focused_id,
+        nodes: graph.nodes.clone(),
+        ..SemanticGraph::default()
+    }
+}
+
+fn node_ids(nodes: &[SemanticNode]) -> Vec<NodeId> {
+    nodes.iter().map(|n| n.id).collect()
+}
+
+fn assert_root_parity(g: &SemanticGraph) {
+    assert_eq!(g.merkle_root_hash(), uncached_clone(g).merkle_root_hash());
+}
+
+fn stats_pair(s: DiffStats) -> (usize, usize) {
+    (s.visited_nodes, s.pruned_subtrees)
+}
+
+fn build_wide_tree(branches: u64, leaves_per_branch: u64) -> SemanticGraph {
+    let mut graph = SemanticGraph::new("https://perf.example.org", "Perf Tree");
+    let mut root_children = Vec::with_capacity(branches as usize);
+    let mut next_leaf = 2 + branches;
+    for b in 0..branches {
+        let bid = 2 + b;
+        root_children.push(NodeId(bid));
+        let mut leaf_ids = Vec::with_capacity(leaves_per_branch as usize);
+        for _ in 0..leaves_per_branch {
+            let lid = next_leaf;
+            next_leaf += 1;
+            leaf_ids.push(NodeId(lid));
+            let text = format!("Item {lid}");
+            graph.upsert_node(sample_node(lid, AriaRole::Paragraph, &text));
+        }
+        let mut branch = sample_node(bid, AriaRole::Region, &format!("Branch {bid}"));
+        branch.children = leaf_ids;
+        graph.upsert_node(branch);
+    }
+    let mut root = sample_node(1, AriaRole::Document, "Perf Tree");
+    root.children = root_children;
+    graph.upsert_node(root);
+    graph.root_id = Some(NodeId(1));
+    graph.rebuild_hash_cache();
+    graph
+}
+
+#[test]
+fn merkle_root_hash_fast_path_matches_fallback_across_shapes() {
+    let single = build_wide_tree(4, 5);
+    assert_root_parity(&single);
+
+    let mut mutated = single.clone();
+    mutated.title = "Updated Title".to_owned();
+    mutated.upsert_node(sample_node(10, AriaRole::Paragraph, "Edited"));
+    mutated.recompute_dirty_hashes();
+    assert_root_parity(&mutated);
+
+    let mut forest = SemanticGraph::new("https://forest.example", "Forest");
+    forest.upsert_node(sample_node(1, AriaRole::Region, "Root A"));
+    forest.upsert_node(sample_node(2, AriaRole::Region, "Root B"));
+    forest.root_id = Some(NodeId(1));
+    assert_root_parity(&forest);
+
+    let mut direct_edit = single.clone();
+    let direct = sample_node(999, AriaRole::Button, "Direct");
+    direct_edit.nodes.insert(NodeId(999), direct);
+    assert_root_parity(&direct_edit);
+}
+
+#[test]
+fn diff_with_stats_inline_pruning_preserves_stats_moves_and_removals() {
+    let prev = build_wide_tree(3, 4);
+    let (same_diff, same_stats) = prev.diff_with_stats(&prev.clone());
+    assert!(same_diff.is_empty());
+    assert_eq!(stats_pair(same_stats), (0, 1));
+
+    // Title-only change still prunes at root in O(1).
+    let mut title_only = prev.clone();
+    title_only.title = "Renamed".to_owned();
+    let (title_diff, title_stats) = prev.diff_with_stats(&title_only);
+    assert!(title_diff.is_empty());
+    assert_ne!(title_diff.previous_root_hash, title_diff.current_root_hash);
+    assert_eq!(stats_pair(title_stats), (0, 1));
+
+    // Move unmodified leaf (5) and modified leaf (6) from branch 2 to branch 3,
+    // remove leaf (7) from branch 2, and add new leaf (99) under branch 3.
+    let mut next = prev.clone();
+    next.remove_node(NodeId(7));
+    next.upsert_node(sample_node(6, AriaRole::Paragraph, "Moved & Modified"));
+    next.upsert_node(sample_node(99, AriaRole::Button, "New Leaf"));
+    let mut b2 = next.nodes[&NodeId(2)].clone();
+    b2.children.retain(|id| !matches!(id.0, 5..=7));
+    next.upsert_node(b2);
+    let mut b3 = next.nodes[&NodeId(3)].clone();
+    b3.children.extend([NodeId(5), NodeId(6), NodeId(99)]);
+    next.upsert_node(b3);
+    next.recompute_dirty_hashes();
+
+    let (fast_diff, stats) = prev.diff_with_stats(&next);
+    let fallback = uncached_clone(&prev).diff(&uncached_clone(&next));
+    assert_eq!(fast_diff, fallback);
+    assert_eq!(node_ids(&fast_diff.added), vec![NodeId(99)]);
+    assert_eq!(fast_diff.removed, vec![NodeId(7)]);
+    assert_eq!(
+        node_ids(&fast_diff.modified),
+        vec![NodeId(2), NodeId(3), NodeId(6)]
+    );
+    // Visited: root(1), b2, b3, modified moved leaf(6); Pruned: b4(1) + b2(1) + b3(4+1).
+    assert_eq!(stats_pair(stats), (4, 7));
+}
+
+#[test]
+fn diff_with_stats_handles_cycles_and_max_dom_depth_safely() {
+    // Cyclic graph satisfying single-rooted parent_links count: 1 -> 2 -> 3 -> 2.
+    let mut prev_cycle = SemanticGraph::new("https://cycle.example", "Cycle");
+    for (id, role, text, child) in [
+        (1, AriaRole::Document, "Root", 2),
+        (2, AriaRole::Region, "A", 3),
+        (3, AriaRole::Region, "B", 2),
+    ] {
+        let mut node = sample_node(id, role, text);
+        node.children = vec![NodeId(child)];
+        prev_cycle.upsert_node(node);
+    }
+    prev_cycle.root_id = Some(NodeId(1));
+    prev_cycle.rebuild_hash_cache();
+
+    let mut next_cycle = prev_cycle.clone();
+    let mut n3_mod = next_cycle.nodes[&NodeId(3)].clone();
+    n3_mod.text = "B-updated".to_owned();
+    next_cycle.upsert_node(n3_mod);
+    next_cycle.rebuild_hash_cache();
+
+    let (cycle_diff, cycle_stats) = prev_cycle.diff_with_stats(&next_cycle);
+    let cycle_fallback = uncached_clone(&prev_cycle).diff(&uncached_clone(&next_cycle));
+    assert_eq!(cycle_diff, cycle_fallback);
+    assert_eq!(cycle_stats.visited_nodes, 3);
+
+    // Chain deeper than MAX_DOM_DEPTH: child at depth MAX_DOM_DEPTH + 1 must not be counted.
+    let chain_len = (MAX_DOM_DEPTH + 3) as u64;
+    let mut prev_deep = SemanticGraph::new("https://deep.example", "Deep");
+    for i in 1..=chain_len {
+        let mut node = sample_node(i, AriaRole::Region, &format!("D{i}"));
+        if i < chain_len {
+            node.children = vec![NodeId(i + 1)];
+        }
+        prev_deep.upsert_node(node);
+    }
+    prev_deep.root_id = Some(NodeId(1));
+    prev_deep.rebuild_hash_cache();
+
+    let mut next_deep = prev_deep.clone();
+    let target = (MAX_DOM_DEPTH + 1) as u64;
+    let mut deep_mod = next_deep.nodes[&NodeId(target)].clone();
+    deep_mod.text = "Mutated at MAX_DOM_DEPTH".to_owned();
+    next_deep.upsert_node(deep_mod);
+    next_deep.recompute_dirty_hashes();
+
+    let (deep_diff, deep_stats) = prev_deep.diff_with_stats(&next_deep);
+    assert_eq!(node_ids(&deep_diff.modified), vec![NodeId(target)]);
+    assert_eq!(stats_pair(deep_stats), (MAX_DOM_DEPTH + 1, 0));
+}
+
+#[test]
+fn warm_cache_2000_node_diff_prunes_unchanged_subtrees_with_fallback_parity() {
+    let prev = build_wide_tree(20, 99);
+    assert_eq!(prev.nodes.len(), 2001);
+
+    let (zero_diff, zero_stats) = prev.diff_with_stats(&prev.clone());
+    assert!(zero_diff.is_empty());
+    assert_eq!(stats_pair(zero_stats), (0, 1));
+
+    // ~5% dirty diff: mutate 100 leaves across the first 5 branches (20 leaves per branch).
+    let mut next = prev.clone();
+    let mut mutated_ids = Vec::with_capacity(100);
+    for b in 0..5u64 {
+        let first_leaf = 22 + b * 99;
+        for offset in 0..20u64 {
+            let lid = first_leaf + offset;
+            mutated_ids.push(NodeId(lid));
+            let text = format!("Updated {lid}");
+            next.upsert_node(sample_node(lid, AriaRole::Paragraph, &text));
+        }
+    }
+    next.recompute_dirty_hashes();
+
+    let (diff, stats) = prev.diff_with_stats(&next);
+    assert_eq!(diff, uncached_clone(&prev).diff(&uncached_clone(&next)));
+    assert_eq!(node_ids(&diff.modified), mutated_ids);
+    assert!(diff.added.is_empty() && diff.removed.is_empty());
+    // Visited: 1 root + 5 dirty branches + 100 dirty leaves = 106.
+    // Pruned: 15 untouched branches + 5 * 79 untouched leaves = 410.
+    assert_eq!(stats_pair(stats), (106, 410));
+}

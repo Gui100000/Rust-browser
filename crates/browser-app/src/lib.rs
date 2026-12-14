@@ -54,13 +54,17 @@ use browser_core::{
 };
 use browser_migrator::{JsonPortableMigrator, PortableMigrationBundle, PortableMigrator};
 use browser_ui::{
-    GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome, LayoutMode, SafeAreaInsets,
-    UiCommand, UiShell,
+    CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome,
+    LayoutMode, SafeAreaInsets, UiCommand, UiShell,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use serde::{Deserialize, Serialize};
-use web_engine::MockWebEngine;
+use web_engine::{MockWebEngine, WebFeatureCategory};
+
+/// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.
+pub const DRM_NON_CIRCUMVENTION_DISCLOSURE: &str =
+    "This Pure-Rust browser does not bundle proprietary DRM/CDM modules and will not attempt to bypass or circumvent DRM protections.";
 
 /// Host embedding target for [`BrowserApp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +93,8 @@ pub struct AppStatusSummary {
     pub desktop_profiles_enabled: bool,
     /// Human-readable status badge reflecting the current handoff/control mode.
     pub handoff_badge: String,
+    /// Number of active unsupported proprietary DRM compatibility notices for the current page.
+    pub unsupported_drm_notice_count: usize,
 }
 
 /// Unified hybrid browser application supporting Headless <-> GUI hot-swap and cross-device embedding.
@@ -234,6 +240,26 @@ impl BrowserApp {
     #[must_use]
     pub const fn ui(&self) -> &HeadlessUiShell {
         &self.ui
+    }
+
+    /// Projects unsupported proprietary DRM diagnostics from the active engine into
+    /// engine-agnostic [`CompatibilityNotice`] values with a non-circumvention disclosure
+    /// and synchronizes them into [`HeadlessUiShell`].
+    pub fn sync_compatibility_notices(&mut self) {
+        let notices: Vec<CompatibilityNotice> = self
+            .orchestrator
+            .diagnostics()
+            .into_iter()
+            .filter(|diag| diag.category == WebFeatureCategory::ProprietaryDrm)
+            .map(|diag| {
+                CompatibilityNotice::new(
+                    diag.feature,
+                    diag.message,
+                    DRM_NON_CIRCUMVENTION_DISCLOSURE,
+                )
+            })
+            .collect();
+        self.ui.sync_compatibility_notices(notices);
     }
 
     /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs or session state.
@@ -425,6 +451,7 @@ impl BrowserApp {
             active_tab_count: self.tabs.list_tabs().len(),
             desktop_profiles_enabled: browser_migrator::DESKTOP_PROFILES_ENABLED,
             handoff_badge: self.ui.handoff_switch().status_badge.clone(),
+            unsupported_drm_notice_count: self.ui.compatibility_notices().len(),
         }
     }
 }
@@ -1048,5 +1075,66 @@ mod tests {
             })
             .expect_err("closed tab must be rejected");
         assert_eq!(err, AgentError::Core(CoreError::TabNotFound(tab2)));
+    }
+
+    #[test]
+    fn sync_compatibility_notices_projects_only_drm_diagnostics_with_non_circumvention_disclosure() {
+        use web_engine::{CompatibilityDiagnostic, CompatibilitySeverity};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        assert_eq!(app.status_summary().unsupported_drm_notice_count, 0);
+        assert!(app.ui().compatibility_notices().is_empty());
+
+        // Inject both a DRM diagnostic and a non-DRM diagnostic into the orchestrator's engine.
+        let mut engine = MockWebEngine::new();
+        engine.push_diagnostic(CompatibilityDiagnostic {
+            category: WebFeatureCategory::NonStandardCss,
+            severity: CompatibilitySeverity::Warning,
+            feature: "-webkit-box".to_owned(),
+            message: "Legacy -webkit-box flexbox syntax detected.".to_owned(),
+        });
+        engine.push_diagnostic(CompatibilityDiagnostic {
+            category: WebFeatureCategory::ProprietaryDrm,
+            severity: CompatibilitySeverity::Unsupported,
+            feature: "com.widevine.alpha".to_owned(),
+            message: "Proprietary Widevine DRM key system is unsupported.".to_owned(),
+        });
+        app.orchestrator = SharedStateOrchestrator::new(engine, ControlMode::HumanGui);
+
+        let seq_before = app.ui().announcement_sequence();
+        let focus_before = app.ui().focus_state().active_target;
+        app.sync_compatibility_notices();
+
+        assert_eq!(app.status_summary().unsupported_drm_notice_count, 1);
+        assert_eq!(app.ui().compatibility_notices().len(), 1);
+        let notice = &app.ui().compatibility_notices()[0];
+        assert_eq!(notice.feature, "com.widevine.alpha");
+        assert_eq!(
+            notice.non_circumvention_disclosure,
+            DRM_NON_CIRCUMVENTION_DISCLOSURE
+        );
+        assert!(notice
+            .non_circumvention_disclosure
+            .to_ascii_lowercase()
+            .contains("circumvent"));
+        assert_eq!(app.ui().focus_state().active_target, focus_before);
+        let seq_after = app.ui().announcement_sequence();
+        assert_eq!(seq_after, seq_before + 1);
+
+        // Re-syncing unchanged diagnostics does not bump announcement_sequence.
+        app.sync_compatibility_notices();
+        assert_eq!(app.ui().announcement_sequence(), seq_after);
+
+        // Replacing engine with a clean non-DRM page clears stale notices.
+        app.orchestrator =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::HumanGui);
+        app.sync_compatibility_notices();
+        assert_eq!(app.status_summary().unsupported_drm_notice_count, 0);
+        assert!(app.ui().compatibility_notices().is_empty());
+        assert_eq!(app.ui().announcement_sequence(), seq_after + 1);
     }
 }

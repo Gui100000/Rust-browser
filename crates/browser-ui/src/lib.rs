@@ -87,4 +87,4 @@ pub use safety_prompt::{
     SafetyPromptAction, SafetyPromptActionKind, SafetyPromptModel, SafetyPromptSource,
 };
 pub use settings::{AgentAutonomyLevel, GranularSettingsModel};
-pub use shell::{HeadlessUiShell, UiShell};
+pub use shell::{CompatibilityNotice, HeadlessUiShell, UiShell};

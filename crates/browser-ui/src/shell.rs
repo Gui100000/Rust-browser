@@ -1,15 +1,66 @@
 //! Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
 
 use browser_core::{BrowserConfig, HandoffState, TabSummary, ViewportSize};
+use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{
-    ChromeFocusTarget, FocusState, FocusVisibleMode, TabTreeModel, UrlBarModel,
+    ChromeFocusTarget, FocusState, FocusVisibleMode, StatusAnnouncement, TabTreeModel, UrlBarModel,
 };
 use crate::handoff_ui::HandoffSwitchState;
 use crate::input::{ArrowDirection, InputEvent, InputOutcome, ShortcutAction, UiCommand};
 use crate::layout::{ResponsiveLayout, SafeAreaInsets};
 use crate::safety_prompt::SafetyPromptModel;
 use crate::settings::GranularSettingsModel;
+
+/// Engine-agnostic, non-blocking compatibility notice surfaced in the UI shell
+/// (for example, unsupported proprietary DRM/EME playback disclosures).
+///
+/// Unlike [`SafetyPromptModel`], compatibility notices never steal keyboard focus and
+/// emit polite live-region announcements ([`crate::accessibility::LivePoliteness::Polite`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityNotice {
+    /// Engine-agnostic identifier of the unsupported feature (e.g., `"com.widevine.alpha"`).
+    pub feature: String,
+    /// Human-readable explanation of the compatibility limitation.
+    pub message: String,
+    /// Explicit non-circumvention disclosure explaining that proprietary DRM is not bypassed.
+    pub non_circumvention_disclosure: String,
+    /// Polite live-region announcement emitted for assistive technologies without moving focus.
+    pub announcement: StatusAnnouncement,
+}
+
+impl CompatibilityNotice {
+    /// Creates a new [`CompatibilityNotice`] with a polite [`StatusAnnouncement`].
+    #[must_use]
+    pub fn new(
+        feature: impl Into<String>,
+        message: impl Into<String>,
+        non_circumvention_disclosure: impl Into<String>,
+    ) -> Self {
+        let feature = feature.into();
+        let message = message.into();
+        let non_circumvention_disclosure = non_circumvention_disclosure.into();
+        let announcement_text = format!(
+            "Unsupported feature ({feature}): {message} {non_circumvention_disclosure}"
+        );
+        Self {
+            feature,
+            message,
+            non_circumvention_disclosure,
+            announcement: StatusAnnouncement::polite(announcement_text, 0),
+        }
+    }
+
+    /// Returns `true` when two notices carry identical user-facing content,
+    /// ignoring the live-region announcement sequence number.
+    #[must_use]
+    fn matches_content(&self, other: &Self) -> bool {
+        self.feature == other.feature
+            && self.message == other.message
+            && self.non_circumvention_disclosure == other.non_circumvention_disclosure
+            && self.announcement.message == other.announcement.message
+    }
+}
 
 /// Toolkit-agnostic UI shell boundary (`iced`/`egui` wired in Phase 4).
 pub trait UiShell: Send + Sync {
@@ -30,6 +81,14 @@ pub trait UiShell: Send + Sync {
 
     /// Synchronizes open tab metadata into the shell's accessible tree-tab and URL-bar models.
     fn sync_tabs(&mut self, _tabs: &[TabSummary]) {}
+
+    /// Synchronizes non-blocking compatibility notices into the shell without stealing focus.
+    fn sync_compatibility_notices(&mut self, _notices: Vec<CompatibilityNotice>) {}
+
+    /// Returns the active non-blocking compatibility notices for the current page.
+    fn compatibility_notices(&self) -> &[CompatibilityNotice] {
+        &[]
+    }
 
     /// Processes an [`InputEvent`] and returns a typed [`InputOutcome`].
     fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
@@ -80,6 +139,7 @@ pub struct HeadlessUiShell {
     url_bar: UrlBarModel,
     focus_state: FocusState,
     active_safety_prompt: Option<SafetyPromptModel>,
+    compatibility_notices: Vec<CompatibilityNotice>,
 }
 
 impl HeadlessUiShell {
@@ -117,6 +177,7 @@ impl HeadlessUiShell {
             url_bar,
             focus_state: FocusState::new(initial_focus),
             active_safety_prompt: None,
+            compatibility_notices: Vec::new(),
         }
     }
 
@@ -185,6 +246,52 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn active_safety_prompt(&self) -> Option<&SafetyPromptModel> {
         self.active_safety_prompt.as_ref()
+    }
+
+    /// Returns the active non-blocking [`CompatibilityNotice`] entries for the current page.
+    #[must_use]
+    pub fn compatibility_notices(&self) -> &[CompatibilityNotice] {
+        &self.compatibility_notices
+    }
+
+    /// Returns the current live-region announcement sequence counter.
+    #[must_use]
+    pub const fn announcement_sequence(&self) -> u64 {
+        self.announcement_sequence
+    }
+
+    /// Synchronizes non-blocking [`CompatibilityNotice`] entries without stealing keyboard focus.
+    ///
+    /// Increments the shell's live-region `announcement_sequence` only when the notice set
+    /// actually changes so assistive technologies do not repeat identical announcements.
+    pub fn sync_compatibility_notices(&mut self, notices: Vec<CompatibilityNotice>) {
+        let unchanged = self.compatibility_notices.len() == notices.len()
+            && self
+                .compatibility_notices
+                .iter()
+                .zip(&notices)
+                .all(|(existing, incoming)| existing.matches_content(incoming));
+        if unchanged {
+            return;
+        }
+
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let sequence = self.announcement_sequence;
+        self.compatibility_notices = notices
+            .into_iter()
+            .map(|mut notice| {
+                let message = if notice.announcement.message.is_empty() {
+                    format!(
+                        "Unsupported feature ({}): {} {}",
+                        notice.feature, notice.message, notice.non_circumvention_disclosure
+                    )
+                } else {
+                    notice.announcement.message
+                };
+                notice.announcement = StatusAnnouncement::polite(message, sequence);
+                notice
+            })
+            .collect();
     }
 
     /// Opens a modal [`SafetyPromptModel`] and moves focus to its default safe action.
@@ -458,6 +565,14 @@ impl UiShell for HeadlessUiShell {
 
     fn sync_tabs(&mut self, tabs: &[TabSummary]) {
         Self::sync_tabs(self, tabs);
+    }
+
+    fn sync_compatibility_notices(&mut self, notices: Vec<CompatibilityNotice>) {
+        Self::sync_compatibility_notices(self, notices);
+    }
+
+    fn compatibility_notices(&self) -> &[CompatibilityNotice] {
+        Self::compatibility_notices(self)
     }
 
     fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
@@ -786,5 +901,66 @@ mod tests {
         assert!(!shell.layout().show_tab_sidebar);
         assert_eq!(shell.tab_tree().nodes.len(), 1);
         assert_eq!(shell.url_bar().value, "https://mobile.example");
+    }
+
+    #[test]
+    fn sync_compatibility_notices_is_polite_non_focus_stealing_and_deduplicates_sequence() {
+        let mut shell = desktop_shell();
+        let initial_focus = shell.focus_state().active_target;
+        let initial_seq = shell.announcement_sequence();
+        assert!(shell.compatibility_notices().is_empty());
+
+        // Syncing empty notices onto an already empty shell must not bump sequence.
+        shell.sync_compatibility_notices(Vec::new());
+        assert_eq!(shell.announcement_sequence(), initial_seq);
+        assert_eq!(shell.focus_state().active_target, initial_focus);
+
+        let disclosure = "This browser does not bundle proprietary DRM modules and does not circumvent DRM.";
+        let widevine = CompatibilityNotice::new(
+            "com.widevine.alpha",
+            "Proprietary Widevine DRM key system is unsupported.",
+            disclosure,
+        );
+        assert_eq!(widevine.announcement.role, AccessibleRole::Status);
+        assert_eq!(widevine.announcement.politeness, LivePoliteness::Polite);
+
+        // First non-empty sync increments sequence and preserves keyboard focus.
+        shell.sync_compatibility_notices(vec![widevine.clone()]);
+        assert_eq!(shell.focus_state().active_target, initial_focus);
+        assert!(!shell.focus_state().overlay_active);
+        assert!(shell.active_safety_prompt().is_none());
+        let seq_after_first = shell.announcement_sequence();
+        assert_eq!(seq_after_first, initial_seq + 1);
+        assert_eq!(shell.compatibility_notices().len(), 1);
+        assert_eq!(
+            shell.compatibility_notices()[0].announcement.role,
+            AccessibleRole::Status
+        );
+        assert_eq!(
+            shell.compatibility_notices()[0].announcement.politeness,
+            LivePoliteness::Polite
+        );
+        assert_eq!(
+            shell.compatibility_notices()[0].announcement.sequence,
+            seq_after_first
+        );
+
+        // Re-syncing the exact same notice set must not increment announcement_sequence.
+        shell.sync_compatibility_notices(vec![widevine]);
+        assert_eq!(shell.announcement_sequence(), seq_after_first);
+        assert_eq!(
+            shell.compatibility_notices()[0].announcement.sequence,
+            seq_after_first
+        );
+
+        // Clearing stale notices on navigation to a non-DRM page updates state and increments once.
+        shell.sync_compatibility_notices(Vec::new());
+        assert!(shell.compatibility_notices().is_empty());
+        assert_eq!(shell.announcement_sequence(), seq_after_first + 1);
+        assert_eq!(shell.focus_state().active_target, initial_focus);
+
+        // Repeated empty sync stays quiet.
+        shell.sync_compatibility_notices(Vec::new());
+        assert_eq!(shell.announcement_sequence(), seq_after_first + 1);
     }
 }

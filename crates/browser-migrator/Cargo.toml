@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "Bidirectional browser migration with platform-gated desktop profile scraping and mobile-safe portable bundles."
+keywords = ["browser", "migration", "bookmarks", "sqlite", "encryption"]
+categories = ["encoding", "cryptography", "parser-implementations"]
 
 [features]
 default = ["desktop-profiles"]

@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "Unified Headless + GUI entrypoint structured as an embeddable library for Desktop, Android, and iOS host shells."
+keywords = ["browser", "headless", "ai-agent", "embeddable", "cross-platform"]
+categories = ["web-programming", "gui", "command-line-utilities"]
 
 [features]
 default = ["desktop-profiles", "js", "layout", "documents", "pdf", "search", "ocr"]

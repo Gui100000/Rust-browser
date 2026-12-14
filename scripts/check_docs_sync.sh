@@ -10,7 +10,8 @@ set -euo pipefail
 #   4. Required root compliance files (PRIVACY.md, SECURITY.md, ACCESSIBILITY.md, THIRD_PARTY_LICENSES.md)
 #   5. PrivacyConfig::default() alignment with crates/web-engine/Cargo.toml default features
 #   6. repo-state.json, AGENTS.md, and README.md crate-count & milestone freshness alignment
-#   7. THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
+#   7. Workspace crate registry discovery metadata (homepage, documentation, readme, keywords, categories)
+#   8. THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 README_PATH="${1:-$REPO_ROOT/README.md}"
@@ -323,6 +324,80 @@ for doc_name, doc_text in (
                 f"extra={sorted(set(agents_crates) - set(expected_crate_names))}."
             )
 
+# ---------------------------------------------------------------------------
+# 7. Verify workspace crate registry discovery metadata
+# ---------------------------------------------------------------------------
+keyword_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$")
+category_re = re.compile(r"^[a-z0-9-]+(?:::[a-z0-9-]+)*$")
+
+for crate_name, pkg in sorted(workspace_packages.items()):
+    manifest_path = Path(pkg["manifest_path"])
+    crate_dir = manifest_path.parent
+
+    homepage = pkg.get("homepage")
+    if not isinstance(homepage, str) or not homepage.strip():
+        errors.append(
+            f"Crate `{crate_name}` is missing a non-empty `homepage` in `{manifest_path.relative_to(repo_root)}`."
+        )
+
+    documentation = pkg.get("documentation")
+    if not isinstance(documentation, str) or not documentation.strip():
+        errors.append(
+            f"Crate `{crate_name}` is missing a non-empty `documentation` in `{manifest_path.relative_to(repo_root)}`."
+        )
+
+    readme_rel = pkg.get("readme")
+    if not isinstance(readme_rel, str) or not readme_rel.strip():
+        errors.append(
+            f"Crate `{crate_name}` is missing a non-empty `readme` in `{manifest_path.relative_to(repo_root)}`."
+        )
+    else:
+        readme_file = (crate_dir / readme_rel).resolve()
+        if not readme_file.is_file():
+            errors.append(
+                f"Crate `{crate_name}` sets `readme = \"{readme_rel}\"`, "
+                f"but `{crate_dir.relative_to(repo_root) / readme_rel}` does not exist."
+            )
+
+    keywords = pkg.get("keywords")
+    if not isinstance(keywords, list) or not (1 <= len(keywords) <= 5):
+        errors.append(
+            f"Crate `{crate_name}` must declare 1 to 5 `keywords`, got {keywords!r}."
+        )
+    else:
+        seen_keywords = set()
+        for kw in keywords:
+            if not isinstance(kw, str) or not kw.isascii() or not keyword_re.match(kw):
+                errors.append(
+                    f"Crate `{crate_name}` has invalid ASCII keyword `{kw!r}` "
+                    f"(must be 1-20 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9_-]*`)."
+                )
+            elif kw.lower() in seen_keywords:
+                errors.append(
+                    f"Crate `{crate_name}` has duplicate keyword `{kw}`."
+                )
+            else:
+                seen_keywords.add(kw.lower())
+
+    categories = pkg.get("categories")
+    if not isinstance(categories, list) or not (1 <= len(categories) <= 5):
+        errors.append(
+            f"Crate `{crate_name}` must declare 1 to 5 `categories`, got {categories!r}."
+        )
+    else:
+        seen_categories = set()
+        for cat in categories:
+            if not isinstance(cat, str) or not cat.isascii() or not category_re.match(cat):
+                errors.append(
+                    f"Crate `{crate_name}` has invalid category slug `{cat!r}`."
+                )
+            elif cat in seen_categories:
+                errors.append(
+                    f"Crate `{crate_name}` has duplicate category slug `{cat}`."
+                )
+            else:
+                seen_categories.add(cat)
+
 if errors:
     print("Documentation sync check FAILED:", file=sys.stderr)
     for err in errors:
@@ -334,11 +409,12 @@ print(
     f"({len(actual_internal_deps)} workspace crates, "
     f"CLI flags={sorted(parsed_flags)}, "
     f"browser-migrator toml_dep={has_toml_dep}, "
-    f"compliance_docs={len(compliance_files)})."
+    f"compliance_docs={len(compliance_files)}, "
+    f"registry_metadata=verified)."
 )
 PY
 
 # ---------------------------------------------------------------------------
-# 6. Verify THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
+# 8. Verify THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
 # ---------------------------------------------------------------------------
 python3 "$REPO_ROOT/scripts/generate_third_party_licenses.py" --check

@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "README.md"
 publish = false
 description = "Core Pure-Rust domain types, triple-mode handoff state machine, circuit breaker, taint firewall, and cross-device abstractions."
+keywords = ["browser", "ai-agent", "state-machine", "security", "pure-rust"]
+categories = ["web-programming", "config", "security"]
 
 [dependencies]
 serde.workspace = true

@@ -16,6 +16,7 @@ pub mod error;
 pub mod handoff;
 pub mod hooks;
 pub mod rights;
+pub mod sandbox;
 pub mod skills;
 pub mod tab;
 pub mod taint;
@@ -46,6 +47,16 @@ pub use rights::{
     OfflineRightsFetcher, OriginRightsBundle, RightsDecision, RightsMetadata, RightsOriginFetcher,
     RightsPolicyEvaluator, RobotsGroup, RobotsRule, RobotsRuleKind, RobotsTxt, TdmRep, TdmRepRule,
     split_http_origin_and_path, wildcard_path_matches,
+};
+pub use sandbox::{
+    mint_terminal_approval_from_human, DisabledTerminalBackend, NoopWasiSandbox,
+    PolicyCheckingTerminalBackend, PolicyCheckingWasiSandbox, SandboxDecision,
+    SandboxExecutionPolicy, SandboxTarget, TerminalApprovalToken, TerminalBackend,
+    TerminalCommandRequest, TerminalCommandResult, WasiExecutionRequest, WasiExecutionResult,
+    WasiResourceLimits, WasiSandbox, DEFAULT_TERMINAL_OUTPUT_CAP_BYTES,
+    DEFAULT_TERMINAL_TIMEOUT_MS, DEFAULT_WASI_FUEL_BUDGET, DEFAULT_WASI_MEMORY_BYTES,
+    DEFAULT_WASI_TIMEOUT_MS, MAX_TERMINAL_OUTPUT_CAP_BYTES, MAX_TERMINAL_TIMEOUT_MS,
+    MAX_WASI_FUEL_BUDGET, MAX_WASI_MEMORY_BYTES, MAX_WASI_TIMEOUT_MS, MAX_WASI_VIRTUAL_DIRS,
 };
 pub use skills::{
     parse_skill_markdown, parse_skill_markdown_with_trust, InMemorySkillRegistry, SkillManifest,

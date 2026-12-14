@@ -112,11 +112,9 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         Ok(mode)
     }
 
-    /// Records the latest semantic graph hash against the anti-loop circuit breaker.
-    fn check_circuit_breaker(&mut self, current: &SemanticGraph) -> Result<(), AgentError> {
-        let status = self
-            .circuit_breaker
-            .record_action_hash(current.merkle_root_hash());
+    /// Records the latest semantic graph root hash against the anti-loop circuit breaker.
+    fn check_circuit_breaker(&mut self, root_hash: u64) -> Result<(), AgentError> {
+        let status = self.circuit_breaker.record_action_hash(root_hash);
         if matches!(status, CircuitBreakerStatus::Tripped { .. }) {
             self.trigger_human_handoff(
                 TabId(1),
@@ -146,8 +144,8 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                     })?;
                 self.engine.navigate(url)?;
                 let current = self.engine.extract_semantic_graph();
-                self.check_circuit_breaker(&current)?;
                 let diff = self.last_graph.diff(&current);
+                self.check_circuit_breaker(diff.current_root_hash)?;
                 self.last_graph = current;
                 Ok(McpToolResponse {
                     success: true,
@@ -160,10 +158,11 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             }
             "noop_probe" => {
                 let current = self.engine.extract_semantic_graph();
-                self.check_circuit_breaker(&current)?;
+                let root_hash = current.merkle_root_hash();
+                self.check_circuit_breaker(root_hash)?;
                 Ok(McpToolResponse {
                     success: true,
-                    payload: json!({ "root_hash": current.merkle_root_hash() }),
+                    payload: json!({ "root_hash": root_hash }),
                 })
             }
             other => Err(AgentError::Protocol(format!("unknown MCP tool: {other}"))),
@@ -227,7 +226,8 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
                     })?;
                 self.engine.navigate(url)?;
                 let current = self.engine.extract_semantic_graph();
-                self.check_circuit_breaker(&current)?;
+                let root_hash = current.merkle_root_hash();
+                self.check_circuit_breaker(root_hash)?;
                 self.last_graph = current;
                 Ok(CdpResponse {
                     id: command.id,
@@ -248,8 +248,8 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
         }
         self.engine.navigate(&request.url)?;
         let current = self.engine.extract_semantic_graph();
-        self.check_circuit_breaker(&current)?;
         let diff = self.last_graph.diff(&current);
+        self.check_circuit_breaker(diff.current_root_hash)?;
         self.last_graph = current;
 
         let set_of_mark = if request.include_set_of_mark {
@@ -277,7 +277,8 @@ mod tests {
 
     #[test]
     fn zero_token_sleep_blocks_mcp_and_grounding_until_resumed() {
-        let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
         let sub = orch
             .subscribe_resource("browser://session/semantic-diff")
             .expect("subscription should succeed");
@@ -306,7 +307,8 @@ mod tests {
 
     #[test]
     fn circuit_breaker_trips_and_requests_human_handoff() {
-        let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
         let probe = McpToolCall {
             tool_name: "noop_probe".to_owned(),
             arguments: json!({}),
@@ -376,6 +378,85 @@ mod tests {
             })
             .expect_err("4th consecutive identical ground call must trip breaker");
         assert_eq!(tripped, AgentError::CircuitBreakerTripped);
+        assert_eq!(
+            orch.pending_elicitation().map(|req| req.reason),
+            Some(HandoffReason::CircuitBreakerTripped)
+        );
+        assert!(!orch.handoff().can_emit_agent_updates());
+    }
+
+    #[test]
+    fn navigate_circuit_breaker_trip_preserves_last_graph_and_triggers_handoff() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        let nav = McpToolCall {
+            tool_name: "navigate".to_owned(),
+            arguments: json!({ "url": "https://example.org" }),
+        };
+        for _ in 0..3 {
+            assert!(orch.handle_tool_call(nav.clone()).is_ok());
+        }
+
+        // Tag `last_graph` with a sentinel title so we can verify a tripped breaker
+        // does not overwrite `self.last_graph`.
+        orch.last_graph.title = "sentinel-before-trip".to_owned();
+        let snapshot_before_trip = orch.last_graph.clone();
+
+        let err = orch
+            .handle_tool_call(nav)
+            .expect_err("4th consecutive identical hash on navigate must trip breaker");
+        assert_eq!(err, AgentError::CircuitBreakerTripped);
+        assert_eq!(orch.last_graph, snapshot_before_trip);
+        assert_eq!(
+            orch.pending_elicitation().map(|req| req.reason),
+            Some(HandoffReason::CircuitBreakerTripped)
+        );
+        assert!(!orch.handoff().can_emit_agent_updates());
+    }
+
+    #[test]
+    fn ground_circuit_breaker_trip_preserves_last_graph_and_triggers_handoff() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        let first = orch
+            .ground(GroundingRequest {
+                url: "https://example.org".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+            })
+            .expect("initial ground should succeed");
+        assert_eq!(
+            first.semantic_diff.current_root_hash,
+            orch.last_graph.merkle_root_hash()
+        );
+
+        for _ in 0..2 {
+            assert!(orch
+                .ground(GroundingRequest {
+                    url: "https://example.org".to_owned(),
+                    include_set_of_mark: false,
+                    viewport_width: 1280,
+                    viewport_height: 720,
+                })
+                .is_ok());
+        }
+
+        orch.last_graph.title = "sentinel-before-trip".to_owned();
+        let snapshot_before_trip = orch.last_graph.clone();
+
+        let err = orch
+            .ground(GroundingRequest {
+                url: "https://example.org".to_owned(),
+                include_set_of_mark: true,
+                viewport_width: 1280,
+                viewport_height: 720,
+            })
+            .expect_err("4th consecutive identical ground call must trip breaker");
+        assert_eq!(err, AgentError::CircuitBreakerTripped);
+        assert_eq!(orch.last_graph, snapshot_before_trip);
         assert_eq!(
             orch.pending_elicitation().map(|req| req.reason),
             Some(HandoffReason::CircuitBreakerTripped)

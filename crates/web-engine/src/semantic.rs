@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,38 @@ pub enum AriaRole {
 }
 
 impl AriaRole {
+    /// Returns the static ASCII byte representation of this role for zero-allocation hashing.
+    #[must_use]
+    pub const fn as_hash_bytes(&self) -> &'static [u8] {
+        match self {
+            Self::Document => b"Document",
+            Self::Heading => b"Heading",
+            Self::Paragraph => b"Paragraph",
+            Self::Link => b"Link",
+            Self::Button => b"Button",
+            Self::TextBox => b"TextBox",
+            Self::CodeBlock => b"CodeBlock",
+            Self::Image => b"Image",
+            Self::Navigation => b"Navigation",
+            Self::Region => b"Region",
+            Self::Generic => b"Generic",
+            Self::List => b"List",
+            Self::ListItem => b"ListItem",
+            Self::Checkbox => b"Checkbox",
+            Self::Radio => b"Radio",
+            Self::ComboBox => b"ComboBox",
+            Self::Table => b"Table",
+            Self::Form => b"Form",
+            Self::Main => b"Main",
+            Self::Banner => b"Banner",
+            Self::ContentInfo => b"ContentInfo",
+            Self::Article => b"Article",
+            Self::Dialog => b"Dialog",
+            Self::Tab => b"Tab",
+            Self::TabList => b"TabList",
+        }
+    }
+
     /// Returns `true` if this role represents an interactive UI control for Set-of-Mark grounding.
     #[must_use]
     pub const fn is_interactive(&self) -> bool {
@@ -102,7 +135,12 @@ impl AriaRole {
             "p" => Self::Paragraph,
             "a" if el.attr("href").is_some() => Self::Link,
             "button" => Self::Button,
-            "input" => match el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str() {
+            "input" => match el
+                .attr("type")
+                .unwrap_or("text")
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "button" | "submit" | "reset" => Self::Button,
                 "checkbox" => Self::Checkbox,
                 "radio" => Self::Radio,
@@ -216,7 +254,11 @@ impl SemanticDiff {
     #[must_use]
     pub fn estimated_tokens(&self) -> usize {
         let added_tokens: usize = self.added.iter().map(SemanticNode::estimated_tokens).sum();
-        let mod_tokens: usize = self.modified.iter().map(SemanticNode::estimated_tokens).sum();
+        let mod_tokens: usize = self
+            .modified
+            .iter()
+            .map(SemanticNode::estimated_tokens)
+            .sum();
         let rem_tokens = self.removed.len() * 2;
         8 + added_tokens + mod_tokens + rem_tokens
     }
@@ -237,11 +279,23 @@ impl SemanticDiff {
 }
 
 /// Semantic graph representation with deterministic pure-Rust recursive Merkle subtree hashing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+///
+/// Prefer [`SemanticGraph::upsert_node`] and [`SemanticGraph::remove_node`] when mutating nodes so
+/// the internal per-node hash cache stays synchronized. After direct mutations to `nodes`, call
+/// [`SemanticGraph::rebuild_hash_cache`] to refresh cached hashes.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SemanticGraph {
     pub url: String,
     pub title: String,
     pub nodes: BTreeMap<NodeId, SemanticNode>,
+    #[serde(skip)]
+    node_hashes: BTreeMap<NodeId, u64>,
+}
+
+impl PartialEq for SemanticGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url && self.title == other.title && self.nodes == other.nodes
+    }
 }
 
 impl SemanticGraph {
@@ -252,12 +306,41 @@ impl SemanticGraph {
             url: url.into(),
             title: title.into(),
             nodes: BTreeMap::new(),
+            node_hashes: BTreeMap::new(),
         }
     }
 
-    /// Inserts or replaces a semantic node in the graph.
+    /// Inserts or replaces a semantic node in the graph and updates its cached content hash.
     pub fn upsert_node(&mut self, node: SemanticNode) {
-        self.nodes.insert(node.id, node);
+        let id = node.id;
+        let hash = Self::node_hash(&node);
+        self.nodes.insert(id, node);
+        self.node_hashes.insert(id, hash);
+    }
+
+    /// Removes a semantic node from the graph and invalidates its cached content hash.
+    pub fn remove_node(&mut self, id: NodeId) -> Option<SemanticNode> {
+        self.node_hashes.remove(&id);
+        self.nodes.remove(&id)
+    }
+
+    /// Recomputes the internal per-node hash cache from `self.nodes`.
+    pub fn rebuild_hash_cache(&mut self) {
+        self.node_hashes = self
+            .nodes
+            .iter()
+            .map(|(&id, node)| (id, Self::node_hash(node)))
+            .collect();
+    }
+
+    #[inline]
+    fn cached_node_hash(&self, id: NodeId, node: &SemanticNode) -> u64 {
+        if self.node_hashes.len() == self.nodes.len() {
+            if let Some(&hash) = self.node_hashes.get(&id) {
+                return hash;
+            }
+        }
+        Self::node_hash(node)
     }
 
     /// Returns a map from child [`NodeId`] to its parent [`NodeId`].
@@ -297,7 +380,12 @@ impl SemanticGraph {
     #[must_use]
     pub fn estimated_tokens(&self) -> usize {
         let header = (self.url.len() + self.title.len() + 16).div_ceil(4);
-        header + self.nodes.values().map(SemanticNode::estimated_tokens).sum::<usize>()
+        header
+            + self
+                .nodes
+                .values()
+                .map(SemanticNode::estimated_tokens)
+                .sum::<usize>()
     }
 
     /// Computes a deterministic pure-Rust FNV-1a 64-bit hash for a single node's own content.
@@ -305,7 +393,7 @@ impl SemanticGraph {
     pub fn node_hash(node: &SemanticNode) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         fnv_mix(&mut hash, &node.id.0.to_le_bytes());
-        fnv_mix(&mut hash, format!("{:?}", node.role).as_bytes());
+        fnv_mix(&mut hash, node.role.as_hash_bytes());
         fnv_mix(&mut hash, node.text.as_bytes());
         for (k, v) in &node.attributes {
             fnv_mix(&mut hash, k.as_bytes());
@@ -323,7 +411,7 @@ impl SemanticGraph {
     #[must_use]
     pub fn subtree_hash(&self, root_id: NodeId) -> Option<u64> {
         let mut cache = BTreeMap::new();
-        let mut visiting = BTreeSet::new();
+        let mut visiting = HashSet::new();
         self.compute_subtree_hash(root_id, &mut cache, &mut visiting)
     }
 
@@ -331,7 +419,7 @@ impl SemanticGraph {
     #[must_use]
     pub fn subtree_hashes(&self) -> BTreeMap<NodeId, u64> {
         let mut cache = BTreeMap::new();
-        let mut visiting = BTreeSet::new();
+        let mut visiting = HashSet::new();
         for &id in self.nodes.keys() {
             let _ = self.compute_subtree_hash(id, &mut cache, &mut visiting);
         }
@@ -342,7 +430,7 @@ impl SemanticGraph {
         &self,
         id: NodeId,
         cache: &mut BTreeMap<NodeId, u64>,
-        visiting: &mut BTreeSet<NodeId>,
+        visiting: &mut HashSet<NodeId>,
     ) -> Option<u64> {
         if let Some(&cached) = cache.get(&id) {
             return Some(cached);
@@ -350,10 +438,10 @@ impl SemanticGraph {
         let node = self.nodes.get(&id)?;
         if !visiting.insert(id) {
             // Guard against cycles in malformed graphs.
-            return Some(Self::node_hash(node));
+            return Some(self.cached_node_hash(id, node));
         }
 
-        let mut hash = Self::node_hash(node);
+        let mut hash = self.cached_node_hash(id, node);
         for &child_id in &node.children {
             if let Some(child_hash) = self.compute_subtree_hash(child_id, cache, visiting) {
                 fnv_mix(&mut hash, &child_hash.to_le_bytes());
@@ -364,11 +452,13 @@ impl SemanticGraph {
         Some(hash)
     }
 
-    /// Computes a deterministic Merkle root hash over the entire semantic graph.
-    #[must_use]
-    pub fn merkle_root_hash(&self) -> u64 {
-        let subtree_hashes = self.subtree_hashes();
-        let parent_map = self.parent_map();
+    fn merkle_root_hash_from_subtrees(&self, subtree_hashes: &BTreeMap<NodeId, u64>) -> u64 {
+        let mut has_parent = HashSet::with_capacity(self.nodes.len());
+        for node in self.nodes.values() {
+            for &child_id in &node.children {
+                has_parent.insert(child_id);
+            }
+        }
 
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         fnv_mix(&mut hash, self.url.as_bytes());
@@ -377,15 +467,15 @@ impl SemanticGraph {
 
         // Mix root nodes (nodes without a parent in the graph) by their recursive Merkle subtree hashes.
         let mut mixed_any = false;
-        for (&id, &sh) in &subtree_hashes {
-            if !parent_map.contains_key(&id) {
+        for (&id, &sh) in subtree_hashes {
+            if !has_parent.contains(&id) {
                 fnv_mix(&mut hash, &id.0.to_le_bytes());
                 fnv_mix(&mut hash, &sh.to_le_bytes());
                 mixed_any = true;
             }
         }
         if !mixed_any {
-            for (&id, &sh) in &subtree_hashes {
+            for (&id, &sh) in subtree_hashes {
                 fnv_mix(&mut hash, &id.0.to_le_bytes());
                 fnv_mix(&mut hash, &sh.to_le_bytes());
             }
@@ -393,12 +483,21 @@ impl SemanticGraph {
         hash
     }
 
+    /// Computes a deterministic Merkle root hash over the entire semantic graph.
+    #[must_use]
+    pub fn merkle_root_hash(&self) -> u64 {
+        let subtree_hashes = self.subtree_hashes();
+        self.merkle_root_hash_from_subtrees(&subtree_hashes)
+    }
+
     /// Computes an incremental [`SemanticDiff`] from `self` (previous) to `next` (current),
-    /// using recursive Merkle subtree hashes to skip unchanged subtrees cleanly.
+    /// using recursive Merkle subtree hashes to skip unchanged subtrees in a single pass.
     #[must_use]
     pub fn diff(&self, next: &Self) -> SemanticDiff {
-        let prev_root_hash = self.merkle_root_hash();
-        let next_root_hash = next.merkle_root_hash();
+        let prev_subtrees = self.subtree_hashes();
+        let next_subtrees = next.subtree_hashes();
+        let prev_root_hash = self.merkle_root_hash_from_subtrees(&prev_subtrees);
+        let next_root_hash = next.merkle_root_hash_from_subtrees(&next_subtrees);
 
         if prev_root_hash == next_root_hash && self.nodes.len() == next.nodes.len() {
             return SemanticDiff {
@@ -410,38 +509,43 @@ impl SemanticGraph {
             };
         }
 
-        let prev_subtrees = self.subtree_hashes();
-        let next_subtrees = next.subtree_hashes();
-
-        // Collect all nodes whose subtrees are 100% identical so we can skip comparing their internals.
-        let mut unchanged_ids = BTreeSet::new();
-        for (&id, &next_sh) in &next_subtrees {
-            if prev_subtrees.get(&id) == Some(&next_sh) {
-                unchanged_ids.insert(id);
-            }
-        }
-
         let mut added = Vec::new();
         let mut removed = Vec::new();
         let mut modified = Vec::new();
 
-        for (id, next_node) in &next.nodes {
-            if unchanged_ids.contains(id) {
-                continue;
-            }
-            match self.nodes.get(id) {
-                None => added.push(next_node.clone()),
-                Some(prev_node) if Self::node_hash(prev_node) != Self::node_hash(next_node) => {
-                    modified.push(next_node.clone());
+        let mut prev_iter = self.nodes.iter().zip(prev_subtrees.values()).peekable();
+        let mut next_iter = next.nodes.iter().zip(next_subtrees.values()).peekable();
+
+        while let (Some(&((prev_id, prev_node), prev_sh)), Some(&((next_id, next_node), next_sh))) =
+            (prev_iter.peek(), next_iter.peek())
+        {
+            match prev_id.cmp(next_id) {
+                Ordering::Less => {
+                    removed.push(*prev_id);
+                    prev_iter.next();
                 }
-                Some(_) => {}
+                Ordering::Greater => {
+                    added.push(next_node.clone());
+                    next_iter.next();
+                }
+                Ordering::Equal => {
+                    if prev_sh != next_sh
+                        && self.cached_node_hash(*prev_id, prev_node)
+                            != next.cached_node_hash(*next_id, next_node)
+                    {
+                        modified.push(next_node.clone());
+                    }
+                    prev_iter.next();
+                    next_iter.next();
+                }
             }
         }
 
-        for id in self.nodes.keys() {
-            if !next.nodes.contains_key(id) {
-                removed.push(*id);
-            }
+        for ((prev_id, _), _) in prev_iter {
+            removed.push(*prev_id);
+        }
+        for ((_, next_node), _) in next_iter {
+            added.push(next_node.clone());
         }
 
         SemanticDiff {
@@ -493,6 +597,7 @@ impl SemanticGraph {
             node.children.retain(|cid| retained.contains(cid));
         }
 
+        view.rebuild_hash_cache();
         view
     }
 }
@@ -523,9 +628,7 @@ pub fn extract_semantic_graph_from_dom(
     doc: &DomDocument,
     bounds: &LayoutBoundsMap,
 ) -> SemanticGraph {
-    let title = doc
-        .title()
-        .unwrap_or_else(|| format!("Page: {url}"));
+    let title = doc.title().unwrap_or_else(|| format!("Page: {url}"));
     let mut graph = SemanticGraph::new(url, title);
 
     let root_dom_id = doc.body_or_root();
@@ -730,15 +833,171 @@ mod tests {
         let mut next = prev.clone();
         next.upsert_node(sample_node(2, AriaRole::Button, "Submitted"));
         next.upsert_node(sample_node(3, AriaRole::Paragraph, "Done"));
-        next.nodes.remove(&NodeId(1));
+        assert!(next.remove_node(NodeId(1)).is_some());
 
         let diff = prev.diff(&next);
         assert_ne!(diff.previous_root_hash, diff.current_root_hash);
+        assert_eq!(diff.previous_root_hash, prev.merkle_root_hash());
+        assert_eq!(diff.current_root_hash, next.merkle_root_hash());
         assert_eq!(diff.removed, vec![NodeId(1)]);
         assert_eq!(diff.modified.len(), 1);
         assert_eq!(diff.modified[0].text, "Submitted");
         assert_eq!(diff.added.len(), 1);
         assert_eq!(diff.added[0].id, NodeId(3));
+    }
+
+    #[test]
+    fn aria_role_as_hash_bytes_matches_debug_for_all_variants() {
+        let all_roles = [
+            AriaRole::Document,
+            AriaRole::Heading,
+            AriaRole::Paragraph,
+            AriaRole::Link,
+            AriaRole::Button,
+            AriaRole::TextBox,
+            AriaRole::CodeBlock,
+            AriaRole::Image,
+            AriaRole::Navigation,
+            AriaRole::Region,
+            AriaRole::Generic,
+            AriaRole::List,
+            AriaRole::ListItem,
+            AriaRole::Checkbox,
+            AriaRole::Radio,
+            AriaRole::ComboBox,
+            AriaRole::Table,
+            AriaRole::Form,
+            AriaRole::Main,
+            AriaRole::Banner,
+            AriaRole::ContentInfo,
+            AriaRole::Article,
+            AriaRole::Dialog,
+            AriaRole::Tab,
+            AriaRole::TabList,
+        ];
+
+        for (idx, role) in all_roles.into_iter().enumerate() {
+            let debug_name = format!("{role:?}");
+            assert_eq!(role.as_hash_bytes(), debug_name.as_bytes());
+
+            let node = sample_node(idx as u64 + 1, role.clone(), "Role parity");
+            let mut expected: u64 = 0xcbf2_9ce4_8422_2325;
+            fnv_mix(&mut expected, &node.id.0.to_le_bytes());
+            fnv_mix(&mut expected, debug_name.as_bytes());
+            fnv_mix(&mut expected, node.text.as_bytes());
+            assert_eq!(SemanticGraph::node_hash(&node), expected);
+        }
+    }
+
+    #[test]
+    fn diff_preserves_ordering_cache_invalidation_and_uncached_fallback() {
+        let mut prev = SemanticGraph::new("https://example.org/app", "App");
+        prev.upsert_node(SemanticNode {
+            id: NodeId(1),
+            role: AriaRole::Document,
+            text: "App".to_owned(),
+            attributes: BTreeMap::new(),
+            children: vec![NodeId(2), NodeId(3), NodeId(4)],
+            bounds: None,
+        });
+        prev.upsert_node(sample_node(2, AriaRole::Heading, "Title"));
+        prev.upsert_node(sample_node(3, AriaRole::Button, "Old Action"));
+        prev.upsert_node(sample_node(4, AriaRole::Paragraph, "Keep"));
+
+        let mut next = prev.clone();
+        assert!(next.remove_node(NodeId(2)).is_some());
+        assert_eq!(next.node_hashes.len(), next.nodes.len());
+        assert!(!next.node_hashes.contains_key(&NodeId(2)));
+        next.upsert_node(sample_node(3, AriaRole::Button, "New Action"));
+        next.upsert_node(sample_node(5, AriaRole::Link, "Details"));
+        next.upsert_node(sample_node(6, AriaRole::Tab, "Settings"));
+
+        let cached_diff = prev.diff(&next);
+        assert_eq!(cached_diff.previous_root_hash, prev.merkle_root_hash());
+        assert_eq!(cached_diff.current_root_hash, next.merkle_root_hash());
+        assert_eq!(cached_diff.removed, vec![NodeId(2)]);
+        assert_eq!(
+            cached_diff
+                .modified
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![NodeId(3)]
+        );
+        assert_eq!(
+            cached_diff.added.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![NodeId(5), NodeId(6)]
+        );
+
+        // Simulate a deserialized graph whose `#[serde(skip)] node_hashes` map is empty.
+        let uncached_prev = SemanticGraph {
+            url: prev.url.clone(),
+            title: prev.title.clone(),
+            nodes: prev.nodes.clone(),
+            node_hashes: BTreeMap::new(),
+        };
+        let mut uncached_next = SemanticGraph {
+            url: next.url.clone(),
+            title: next.title.clone(),
+            nodes: next.nodes.clone(),
+            node_hashes: BTreeMap::new(),
+        };
+        assert_eq!(prev, uncached_prev);
+        assert_eq!(next, uncached_next);
+        assert_eq!(prev.merkle_root_hash(), uncached_prev.merkle_root_hash());
+        assert_eq!(next.merkle_root_hash(), uncached_next.merkle_root_hash());
+        assert_eq!(uncached_prev.diff(&uncached_next), cached_diff);
+
+        // Rebuild cache and confirm parity.
+        uncached_next.rebuild_hash_cache();
+        assert_eq!(uncached_next.node_hashes.len(), uncached_next.nodes.len());
+        assert_eq!(prev.diff(&uncached_next), cached_diff);
+
+        // Direct removal from `nodes` (bypassing `remove_node`) falls back safely.
+        let mut direct_removed = prev.clone();
+        direct_removed.nodes.remove(&NodeId(4));
+        let direct_diff = prev.diff(&direct_removed);
+        assert_eq!(direct_diff.removed, vec![NodeId(4)]);
+        assert_eq!(
+            direct_diff.current_root_hash,
+            direct_removed.merkle_root_hash()
+        );
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn serde_round_trip_preserves_equality_hashes_and_diffs() {
+        let mut prev = SemanticGraph::new("https://example.org/serde", "Serde");
+        prev.upsert_node(SemanticNode {
+            id: NodeId(1),
+            role: AriaRole::Document,
+            text: "Serde".to_owned(),
+            attributes: BTreeMap::new(),
+            children: vec![NodeId(2), NodeId(3)],
+            bounds: None,
+        });
+        prev.upsert_node(sample_node(2, AriaRole::Heading, "Section"));
+        prev.upsert_node(sample_node(3, AriaRole::Button, "Run"));
+
+        let mut next = prev.clone();
+        next.upsert_node(sample_node(3, AriaRole::Button, "Running"));
+        next.upsert_node(sample_node(4, AriaRole::Paragraph, "Status"));
+
+        let prev_json = serde_json::to_string(&prev).expect("serialize prev graph");
+        let next_json = serde_json::to_string(&next).expect("serialize next graph");
+        let prev_de: SemanticGraph =
+            serde_json::from_str(&prev_json).expect("deserialize prev graph");
+        let next_de: SemanticGraph =
+            serde_json::from_str(&next_json).expect("deserialize next graph");
+
+        assert!(prev_de.node_hashes.is_empty());
+        assert!(next_de.node_hashes.is_empty());
+        assert_eq!(prev, prev_de);
+        assert_eq!(next, next_de);
+        assert_eq!(prev.merkle_root_hash(), prev_de.merkle_root_hash());
+        assert_eq!(next.merkle_root_hash(), next_de.merkle_root_hash());
+        assert_eq!(prev.subtree_hashes(), prev_de.subtree_hashes());
+        assert_eq!(prev.diff(&next), prev_de.diff(&next_de));
     }
 
     #[test]

@@ -238,12 +238,12 @@ fn validate_wav_params(
 // Video Frame Sequence Conversions: PFS1 <-> RIFF/AVI MPNG
 // ---------------------------------------------------------------------------
 
-pub(super) struct ParsedFrameContainer {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) fps: u8,
-    pub(super) deduplicated_frame_count: u32,
-    pub(super) frames: Vec<ExtractedMediaFrame>,
+pub(crate) struct ParsedFrameContainer {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: u8,
+    pub(crate) deduplicated_frame_count: u32,
+    pub(crate) frames: Vec<ExtractedMediaFrame>,
 }
 
 pub(super) fn decode_pfs1(

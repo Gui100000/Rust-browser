@@ -523,6 +523,20 @@ impl ConversionResult {
     pub fn into_tainted_bytes(self) -> TaintedValue<Vec<u8>> {
         TaintedValue::new(self.output_bytes, self.trust, self.provenance)
     }
+
+    /// Inspects the converted output bytes and returns a [`crate::FileMetadataReport`] preserving
+    /// monotonic taint and provenance.
+    #[must_use]
+    pub fn inspect_output_metadata(&self) -> crate::metadata::FileMetadataReport {
+        crate::metadata::FileMetadataInspector::new().inspect_with_format(
+            &self.output_bytes,
+            Some(&self.target_format),
+            self.metadata.filename.as_deref(),
+            Some(&self.metadata),
+            self.trust,
+            self.provenance.clone(),
+        )
+    }
 }
 
 impl fmt::Debug for ConversionResult {

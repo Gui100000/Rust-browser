@@ -42,7 +42,9 @@ pub use self::video_audio::{decode_wav_pcm, encode_wav_pcm};
 
 use crate::bundle::NormalizedBundle;
 use crate::html::HtmlNormalizer;
+use crate::metadata::{FileMetadataInspector, FileMetadataReport, MetadataInspectionConfig};
 use crate::normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
+use browser_core::TrustLevel;
 
 use self::fallback::handle_external_codec;
 use self::image::{
@@ -55,7 +57,60 @@ use self::text::{
     non_empty_provenance, normalize_line_endings, plain_text_to_html, require_utf8,
     strip_fenced_code_indentation,
 };
-use self::video_audio::{decode_avi_png, decode_pfs1, encode_avi_png, encode_pfs1};
+use self::video_audio::{
+    ParsedFrameContainer, decode_avi_png, decode_pfs1, encode_avi_png, encode_pfs1,
+};
+
+pub(crate) fn decode_png_to_rgba_for_internal(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<(u32, u32, Vec<u8>), ConversionError> {
+    decode_png_to_rgba(bytes, limits)
+}
+
+pub(crate) fn encode_rgba_png_for_internal(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    limits: ConversionLimits,
+) -> Result<Vec<u8>, ConversionError> {
+    encode_rgba_png(width, height, rgba, limits)
+}
+
+pub(crate) fn decode_pfs1_for_internal(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<ParsedFrameContainer, ConversionError> {
+    decode_pfs1(bytes, limits)
+}
+
+pub(crate) fn encode_pfs1_for_internal(
+    width: u32,
+    height: u32,
+    fps: u8,
+    deduplicated_frame_count: u32,
+    frames: &[ExtractedMediaFrame],
+    limits: ConversionLimits,
+) -> Result<Vec<u8>, ConversionError> {
+    encode_pfs1(width, height, fps, deduplicated_frame_count, frames, limits)
+}
+
+pub(crate) fn decode_avi_png_for_internal(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<ParsedFrameContainer, ConversionError> {
+    decode_avi_png(bytes, limits)
+}
+
+pub(crate) fn encode_avi_png_for_internal(
+    width: u32,
+    height: u32,
+    fps: u8,
+    frames: &[ExtractedMediaFrame],
+    limits: ConversionLimits,
+) -> Result<Vec<u8>, ConversionError> {
+    encode_avi_png(width, height, fps, frames, limits)
+}
 
 /// Pure-Rust bidirectional document, image, and media format converter with strict resource caps,
 /// taint propagation, and device-aware external fallback policy.
@@ -552,6 +607,53 @@ impl BidirectionalFormatConverter {
             trust: out_trust,
             provenance: request.provenance.clone(),
         })
+    }
+
+    /// Inspects any imported, converted, or exported payload bytes and returns a
+    /// [`FileMetadataReport`] using default anti-DoS and redaction bounds.
+    #[must_use]
+    pub fn inspect_metadata(
+        &self,
+        bytes: &[u8],
+        filename_hint: Option<&str>,
+        trust: TrustLevel,
+        provenance: impl Into<String>,
+    ) -> FileMetadataReport {
+        FileMetadataInspector::new().inspect(bytes, filename_hint, trust, provenance)
+    }
+
+    /// Inspects `bytes` with explicit format/media hints and custom [`MetadataInspectionConfig`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_metadata_with_config(
+        &self,
+        bytes: &[u8],
+        declared_format: Option<&MediaFormat>,
+        filename_hint: Option<&str>,
+        media_hint: Option<&MediaMetadata>,
+        trust: TrustLevel,
+        provenance: impl Into<String>,
+        config: MetadataInspectionConfig,
+    ) -> FileMetadataReport {
+        FileMetadataInspector::with_config(config).inspect_with_format(
+            bytes,
+            declared_format,
+            filename_hint,
+            media_hint,
+            trust,
+            provenance,
+        )
+    }
+
+    /// Converts `request` and immediately inspects the output bytes to attach a
+    /// [`FileMetadataReport`] preserving monotonic taint and provenance.
+    pub fn convert_with_metadata(
+        &self,
+        request: &ConversionRequest,
+    ) -> Result<(ConversionResult, FileMetadataReport), ConversionError> {
+        let result = self.convert(request)?;
+        let report = result.inspect_output_metadata();
+        Ok((result, report))
     }
 
     /// Extracts and validates all PNG frames from a `PFS1` or `RIFF/AVI MPNG` container.

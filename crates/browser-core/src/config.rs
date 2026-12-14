@@ -640,7 +640,10 @@ mod tests {
                 ..AccessibilityConfig::default()
             };
             let clamped = a11y.clamped_font_scale();
-            assert!(clamped.is_finite(), "clamped_font_scale must be finite for {raw}");
+            assert!(
+                clamped.is_finite(),
+                "clamped_font_scale must be finite for {raw}"
+            );
             assert!(
                 (clamped - expected).abs() < f32::EPSILON,
                 "expected {expected} for font_scale={raw}, got {clamped}"
@@ -681,7 +684,9 @@ mod tests {
             "./local-skills".to_owned(),
         ];
 
-        let serialized = cfg.to_toml().expect("config with custom skill/hook fields should serialize");
+        let serialized = cfg
+            .to_toml()
+            .expect("config with custom skill/hook fields should serialize");
         let parsed = BrowserConfig::from_toml(&serialized)
             .expect("config with custom skill/hook fields should deserialize");
         assert_eq!(parsed, cfg);
@@ -719,7 +724,9 @@ mod tests {
             },
         );
 
-        let serialized = cfg.to_toml().expect("config with shortcuts should serialize");
+        let serialized = cfg
+            .to_toml()
+            .expect("config with shortcuts should serialize");
         let parsed = BrowserConfig::from_toml(&serialized)
             .expect("config with shortcuts should deserialize");
         assert_eq!(parsed, cfg);
@@ -866,8 +873,7 @@ mod tests {
 
         let openai = LlmProviderId::new("openai").expect("valid provider");
         let anthropic = LlmProviderId::new("anthropic").expect("valid provider");
-        let openai_handle =
-            VaultKeyHandle::for_provider(&openai, "default").expect("valid handle");
+        let openai_handle = VaultKeyHandle::for_provider(&openai, "default").expect("valid handle");
         let anthropic_handle =
             VaultKeyHandle::for_provider(&anthropic, "work").expect("valid handle");
 
@@ -894,7 +900,10 @@ mod tests {
             BrowserConfig::from_toml(&serialized).expect("config with vault should deserialize");
         assert_eq!(parsed, cfg);
         assert_eq!(
-            parsed.vault.find_by_provider(&openai).map(|p| &p.key_handle),
+            parsed
+                .vault
+                .find_by_provider(&openai)
+                .map(|p| &p.key_handle),
             Some(&openai_handle)
         );
         assert_eq!(

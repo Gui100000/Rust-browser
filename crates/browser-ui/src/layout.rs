@@ -347,9 +347,8 @@ impl ResponsiveLayout {
             .saturating_add(chrome_bar.height.saturating_sub(control_h) / 2);
 
         let width_scale = f64::from(font_scale.max(1.0));
-        let scale_w = |base: u32| -> u32 {
-            ((f64::from(base) * width_scale).round() as u32).max(min_target)
-        };
+        let scale_w =
+            |base: u32| -> u32 { ((f64::from(base) * width_scale).round() as u32).max(min_target) };
 
         let (pref_toggle, pref_handoff, pref_stop, pref_settings) = match form_factor {
             DeviceFormFactor::Desktop => (scale_w(40), scale_w(96), scale_w(88), scale_w(40)),
@@ -400,7 +399,11 @@ impl ResponsiveLayout {
                 // Ultra-narrow viewport fallback: divide evenly without overlap or overflow.
                 let slot = avail_w / 5;
                 let rem = avail_w % 5;
-                (0_u32, 0_u32, [slot, slot.saturating_add(rem), slot, slot, slot])
+                (
+                    0_u32,
+                    0_u32,
+                    [slot, slot.saturating_add(rem), slot, slot, slot],
+                )
             }
         };
 
@@ -547,12 +550,8 @@ impl ResponsiveLayout {
                 ChromePlacement::BottomReachableBar => {
                     let web_h = safe_area_rect.height.saturating_sub(bar_h);
                     let chrome_y = safe_area_rect.y.saturating_add(web_h);
-                    let chrome_bar = Rect::new(
-                        safe_area_rect.x,
-                        chrome_y,
-                        safe_area_rect.width,
-                        bar_h,
-                    );
+                    let chrome_bar =
+                        Rect::new(safe_area_rect.x, chrome_y, safe_area_rect.width, bar_h);
                     let web_viewport = Rect::new(
                         safe_area_rect.x,
                         safe_area_rect.y,
@@ -563,13 +562,9 @@ impl ResponsiveLayout {
                     // above the bottom chrome bar when opened.
                     let drawer_w = ((u64::from(safe_area_rect.width) * 4) / 5)
                         .min(320)
-                        .min(u64::from(safe_area_rect.width)) as u32;
-                    let tab_drawer = Rect::new(
-                        safe_area_rect.x,
-                        safe_area_rect.y,
-                        drawer_w,
-                        web_h,
-                    );
+                        .min(u64::from(safe_area_rect.width))
+                        as u32;
+                    let tab_drawer = Rect::new(safe_area_rect.x, safe_area_rect.y, drawer_w, web_h);
                     (chrome_bar, tab_drawer, web_viewport)
                 }
             }
@@ -767,16 +762,31 @@ mod tests {
 
             // Chrome bar and web viewport are strictly inside safe_area_rect and non-overlapping.
             assert!(layout.safe_area_rect.contains_rect(&layout.chrome_bar_rect));
-            assert!(layout.safe_area_rect.contains_rect(&layout.web_viewport_rect));
-            assert!(layout.safe_area_rect.contains_rect(&layout.tab_sidebar_rect));
+            assert!(
+                layout
+                    .safe_area_rect
+                    .contains_rect(&layout.web_viewport_rect)
+            );
+            assert!(
+                layout
+                    .safe_area_rect
+                    .contains_rect(&layout.tab_sidebar_rect)
+            );
             assert!(!layout.chrome_bar_rect.intersects(&layout.web_viewport_rect));
             assert!(!layout.chrome_bar_rect.intersects(&layout.tab_sidebar_rect));
 
             if layout.show_tab_sidebar {
-                assert!(!layout.tab_sidebar_rect.intersects(&layout.web_viewport_rect));
+                assert!(
+                    !layout
+                        .tab_sidebar_rect
+                        .intersects(&layout.web_viewport_rect)
+                );
                 assert_eq!(layout.chrome_bar_rect.y, layout.safe_area_rect.y);
             } else {
-                assert_eq!(layout.chrome_bar_rect.bottom(), layout.safe_area_rect.bottom());
+                assert_eq!(
+                    layout.chrome_bar_rect.bottom(),
+                    layout.safe_area_rect.bottom()
+                );
             }
 
             // All 5 interactive chrome bar controls are strictly inside chrome_bar_rect,
@@ -815,9 +825,11 @@ mod tests {
         );
         assert!(!forced_phone.show_tab_sidebar);
         assert_eq!(forced_phone.min_touch_target_px, 48);
-        assert!(!forced_phone
-            .focus_landmarks()
-            .contains(&ChromeFocusTarget::TabTree));
+        assert!(
+            !forced_phone
+                .focus_landmarks()
+                .contains(&ChromeFocusTarget::TabTree)
+        );
 
         let phone_vp = ViewportSize::new(390, 844, 3.0);
         let forced_desktop = ResponsiveLayout::from_viewport_with_override(
@@ -844,8 +856,20 @@ mod tests {
                 right: u32::MAX,
             },
         );
-        assert!(max_insets.safe_area.top.saturating_add(max_insets.safe_area.bottom) < viewport.height);
-        assert!(max_insets.safe_area.left.saturating_add(max_insets.safe_area.right) < viewport.width);
+        assert!(
+            max_insets
+                .safe_area
+                .top
+                .saturating_add(max_insets.safe_area.bottom)
+                < viewport.height
+        );
+        assert!(
+            max_insets
+                .safe_area
+                .left
+                .saturating_add(max_insets.safe_area.right)
+                < viewport.width
+        );
         assert_eq!(max_insets.safe_area.top, 843);
         assert_eq!(max_insets.safe_area.bottom, 0);
         assert_eq!(max_insets.safe_area.left, 389);
@@ -940,26 +964,46 @@ mod tests {
             assert_eq!(zoomed.form_factor, base.form_factor);
             assert_eq!(zoomed.mode, base.mode);
             assert!((zoomed.scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
-            assert!((zoomed.scale_metrics.scale_factor - viewport.scale_factor).abs() < f32::EPSILON);
             assert!(
-                (zoomed.scale_metrics.chrome_font_size_px - base.scale_metrics.chrome_font_size_px * 2.0)
+                (zoomed.scale_metrics.scale_factor - viewport.scale_factor).abs() < f32::EPSILON
+            );
+            assert!(
+                (zoomed.scale_metrics.chrome_font_size_px
+                    - base.scale_metrics.chrome_font_size_px * 2.0)
                     .abs()
                     < f32::EPSILON
             );
-            assert!(zoomed.scale_metrics.chrome_bar_height_px > base.scale_metrics.chrome_bar_height_px);
+            assert!(
+                zoomed.scale_metrics.chrome_bar_height_px > base.scale_metrics.chrome_bar_height_px
+            );
             assert_eq!(
                 zoomed.scale_metrics.chrome_bar_height_px,
                 zoomed.chrome_bar_rect.height
             );
-            assert_eq!(zoomed.scale_metrics.min_touch_target_physical_px, expected_physical);
+            assert_eq!(
+                zoomed.scale_metrics.min_touch_target_physical_px,
+                expected_physical
+            );
 
             assert!(zoomed.safe_area_rect.contains_rect(&zoomed.chrome_bar_rect));
-            assert!(zoomed.safe_area_rect.contains_rect(&zoomed.web_viewport_rect));
-            assert!(zoomed.safe_area_rect.contains_rect(&zoomed.tab_sidebar_rect));
+            assert!(
+                zoomed
+                    .safe_area_rect
+                    .contains_rect(&zoomed.web_viewport_rect)
+            );
+            assert!(
+                zoomed
+                    .safe_area_rect
+                    .contains_rect(&zoomed.tab_sidebar_rect)
+            );
             assert!(!zoomed.chrome_bar_rect.intersects(&zoomed.web_viewport_rect));
             assert!(!zoomed.chrome_bar_rect.intersects(&zoomed.tab_sidebar_rect));
             if zoomed.show_tab_sidebar {
-                assert!(!zoomed.tab_sidebar_rect.intersects(&zoomed.web_viewport_rect));
+                assert!(
+                    !zoomed
+                        .tab_sidebar_rect
+                        .intersects(&zoomed.web_viewport_rect)
+                );
             }
 
             let controls = [
@@ -998,9 +1042,18 @@ mod tests {
                 SafeAreaInsets::default(),
             );
 
-            assert_eq!(s1.scale_metrics.min_touch_target_physical_px, expected_logical);
-            assert_eq!(s2.scale_metrics.min_touch_target_physical_px, expected_logical * 2);
-            assert_eq!(s3.scale_metrics.min_touch_target_physical_px, expected_logical * 3);
+            assert_eq!(
+                s1.scale_metrics.min_touch_target_physical_px,
+                expected_logical
+            );
+            assert_eq!(
+                s2.scale_metrics.min_touch_target_physical_px,
+                expected_logical * 2
+            );
+            assert_eq!(
+                s3.scale_metrics.min_touch_target_physical_px,
+                expected_logical * 3
+            );
         }
     }
 

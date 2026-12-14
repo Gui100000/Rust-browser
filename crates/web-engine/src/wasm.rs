@@ -40,9 +40,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::backend::EngineError;
-use crate::diagnostics::{
-    CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
-};
+use crate::diagnostics::{CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory};
 
 /// Standard 4-byte WebAssembly binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
@@ -424,17 +422,17 @@ fn find_zero_arg_entrypoint(
     store: &wasmi::Store<wasmi::StoreLimits>,
 ) -> Option<wasmi::Func> {
     for name in ["_start", "main", "run"] {
-        if let Some(wasmi::Extern::Func(func)) = instance.get_export(store, name) {
-            if func.ty(store).params().is_empty() {
-                return Some(func);
-            }
+        if let Some(wasmi::Extern::Func(func)) = instance.get_export(store, name)
+            && func.ty(store).params().is_empty()
+        {
+            return Some(func);
         }
     }
     for export in instance.exports(store) {
-        if let wasmi::Extern::Func(func) = export.into_extern() {
-            if func.ty(store).params().is_empty() {
-                return Some(func);
-            }
+        if let wasmi::Extern::Func(func) = export.into_extern()
+            && func.ty(store).params().is_empty()
+        {
+            return Some(func);
         }
     }
     None
@@ -750,9 +748,15 @@ mod tests {
         assert_eq!(defaults.max_memory_bytes, 16 * 1024 * 1024);
 
         let too_low = WasmExecutionLimits::new(0, 0, 0);
-        assert_eq!(too_low.max_module_bytes, WasmExecutionLimits::MIN_MODULE_BYTES);
+        assert_eq!(
+            too_low.max_module_bytes,
+            WasmExecutionLimits::MIN_MODULE_BYTES
+        );
         assert_eq!(too_low.max_fuel, WasmExecutionLimits::MIN_FUEL);
-        assert_eq!(too_low.max_memory_bytes, WasmExecutionLimits::MIN_MEMORY_BYTES);
+        assert_eq!(
+            too_low.max_memory_bytes,
+            WasmExecutionLimits::MIN_MEMORY_BYTES
+        );
 
         let too_high = WasmExecutionLimits::new(usize::MAX, u64::MAX, usize::MAX);
         assert_eq!(
@@ -789,11 +793,15 @@ mod tests {
         assert_eq!(report.module_bytes, 8);
         assert_eq!(report.output, None);
         assert!(report.diagnostics.iter().any(|d| {
-            d.category == WebFeatureCategory::WebAssembly
-                && d.feature == "WebAssembly.instantiate"
+            d.category == WebFeatureCategory::WebAssembly && d.feature == "WebAssembly.instantiate"
         }));
 
-        for invalid in [&b""[..], &b"not-wasm"[..], &b"\0as"[..], &b"\0asm\x01\x00"[..]] {
+        for invalid in [
+            &b""[..],
+            &b"not-wasm"[..],
+            &b"\0as"[..],
+            &b"\0asm\x01\x00"[..],
+        ] {
             assert!(
                 matches!(
                     runtime.execute_module(invalid, &limits),
@@ -822,10 +830,7 @@ mod tests {
         let runtime = ValidatingWasmRuntime::new();
         let limits = WasmExecutionLimits::default();
 
-        for preamble in [
-            &b"\0asm\x0d\x00\x01\x00"[..],
-            &b"\0asm\x02\x00\x00\x00"[..],
-        ] {
+        for preamble in [&b"\0asm\x0d\x00\x01\x00"[..], &b"\0asm\x02\x00\x00\x00"[..]] {
             let report = runtime
                 .execute_module(preamble, &limits)
                 .expect("component model binary should degrade gracefully");
@@ -904,8 +909,7 @@ mod tests {
                 // Type section (1): 1 func type `() -> i32`
                 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
                 // Function section (3): 1 func with typeidx 0
-                0x03, 0x02, 0x01, 0x00,
-                // Export section (7): export "main" -> func 0
+                0x03, 0x02, 0x01, 0x00, // Export section (7): export "main" -> func 0
                 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
                 // Code section (10): body = i32.const 20, i32.const 22, i32.add, end
                 0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
@@ -920,8 +924,7 @@ mod tests {
                 // Type section (1): 1 func type `() -> ()`
                 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
                 // Function section (3): 1 func with typeidx 0
-                0x03, 0x02, 0x01, 0x00,
-                // Export section (7): export "main" -> func 0
+                0x03, 0x02, 0x01, 0x00, // Export section (7): export "main" -> func 0
                 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
                 // Code section (10): body = loop (empty), br 0, end, end
                 0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
@@ -932,9 +935,20 @@ mod tests {
         fn build_memory_module(initial_pages: u8) -> Vec<u8> {
             vec![
                 // Magic + version 1
-                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                0x00,
+                0x61,
+                0x73,
+                0x6d,
+                0x01,
+                0x00,
+                0x00,
+                0x00,
                 // Memory section (5): 1 memory with min=initial_pages, no max
-                0x05, 0x03, 0x01, 0x00, initial_pages,
+                0x05,
+                0x03,
+                0x01,
+                0x00,
+                initial_pages,
             ]
         }
 
@@ -993,7 +1007,9 @@ mod tests {
             let err = runtime
                 .execute_module(&wasm, &limits)
                 .expect_err("oversized module must be rejected");
-            assert!(matches!(err, EngineError::WasmError(ref msg) if msg.contains("exceeds limit")));
+            assert!(
+                matches!(err, EngineError::WasmError(ref msg) if msg.contains("exceeds limit"))
+            );
         }
 
         #[test]

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{
     AccessibilityBridge, AccessibilitySnapshot, ChromeFocusTarget, FocusState, FocusVisibleMode,
-    NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel,
-    ViewportAccessibilitySubtree, VIEWPORT_NODE_ID_BASE,
+    NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel, VIEWPORT_NODE_ID_BASE,
+    ViewportAccessibilitySubtree,
 };
 use crate::handoff_ui::HandoffSwitchState;
 use crate::input::{
@@ -52,9 +52,8 @@ impl CompatibilityNotice {
         let feature = feature.into();
         let message = message.into();
         let non_circumvention_disclosure = non_circumvention_disclosure.into();
-        let announcement_text = format!(
-            "Unsupported feature ({feature}): {message} {non_circumvention_disclosure}"
-        );
+        let announcement_text =
+            format!("Unsupported feature ({feature}): {message} {non_circumvention_disclosure}");
         Self {
             feature,
             message,
@@ -504,9 +503,7 @@ impl HeadlessUiShell {
             return None;
         }
         let row_h = self.layout.min_touch_target_px.max(1);
-        let offset_y = u32::try_from(visible_index)
-            .ok()?
-            .checked_mul(row_h)?;
+        let offset_y = u32::try_from(visible_index).ok()?.checked_mul(row_h)?;
         let y = sidebar.y.checked_add(offset_y)?;
         if y >= sidebar.bottom() {
             return None;
@@ -731,7 +728,9 @@ impl HeadlessUiShell {
             InputEvent::KeyboardShortcut { combo } => self.handle_shortcut(&combo),
             InputEvent::FocusNext => self.cycle_focus(true),
             InputEvent::FocusPrevious => self.cycle_focus(false),
-            InputEvent::FocusBoundaryExit { direction } => self.handle_focus_boundary_exit(direction),
+            InputEvent::FocusBoundaryExit { direction } => {
+                self.handle_focus_boundary_exit(direction)
+            }
             InputEvent::AccessibilityAction {
                 target_node_id,
                 action,
@@ -779,11 +778,10 @@ impl HeadlessUiShell {
                 .action_rects
                 .iter()
                 .position(|rect| rect.contains(x, y))
+                && let Some(action) = prompt.actions.get(action_idx).map(|a| a.kind)
             {
-                if let Some(action) = prompt.actions.get(action_idx).map(|a| a.kind) {
-                    self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Pointer);
-                    return InputOutcome::Command(UiCommand::ResolveSafetyPrompt { action });
-                }
+                self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Pointer);
+                return InputOutcome::Command(UiCommand::ResolveSafetyPrompt { action });
             }
             if !geom.dialog_rect.contains(x, y) {
                 self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Pointer);
@@ -885,8 +883,10 @@ impl HeadlessUiShell {
                     let node = visible[idx];
                     (node.tab_id, node.has_children, node.expanded)
                 };
-                self.focus_state
-                    .move_to(ChromeFocusTarget::TabItem(tab_id), FocusVisibleMode::Pointer);
+                self.focus_state.move_to(
+                    ChromeFocusTarget::TabItem(tab_id),
+                    FocusVisibleMode::Pointer,
+                );
                 self.url_bar.is_focused = false;
 
                 if has_children
@@ -1063,16 +1063,16 @@ impl HeadlessUiShell {
         };
 
         let mut target = landmarks[next_idx];
-        if target == ChromeFocusTarget::WebViewport {
-            if let Some(subtree) = self.viewport_subtree.as_ref() {
-                let entry_node = if forward {
-                    subtree.first_focusable()
-                } else {
-                    subtree.last_focusable()
-                };
-                if let Some(node_id) = entry_node {
-                    target = ChromeFocusTarget::ViewportNode(node_id);
-                }
+        if target == ChromeFocusTarget::WebViewport
+            && let Some(subtree) = self.viewport_subtree.as_ref()
+        {
+            let entry_node = if forward {
+                subtree.first_focusable()
+            } else {
+                subtree.last_focusable()
+            };
+            if let Some(node_id) = entry_node {
+                target = ChromeFocusTarget::ViewportNode(node_id);
             }
         }
         self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
@@ -1387,9 +1387,7 @@ impl UiShell for HeadlessUiShell {
 
 #[cfg(test)]
 mod tests {
-    use browser_core::{
-        ControlMode, HandoffReason, InMemoryTabManager, TabManager, TaintDecision,
-    };
+    use browser_core::{ControlMode, HandoffReason, InMemoryTabManager, TabManager, TaintDecision};
 
     use super::*;
     use crate::accessibility::{AccessibleRole, LivePoliteness};
@@ -1506,7 +1504,13 @@ mod tests {
         tabs.set_tab_expanded(root, false).expect("collapse root");
         shell.sync_tabs(&tabs.list_tabs());
         assert!(!shell.tab_tree().node(child).expect("child").visible);
-        assert!(!shell.tab_tree().node(grandchild).expect("grandchild").visible);
+        assert!(
+            !shell
+                .tab_tree()
+                .node(grandchild)
+                .expect("grandchild")
+                .visible
+        );
         assert_eq!(
             shell.focus_state().active_target,
             ChromeFocusTarget::TabItem(root)
@@ -1784,7 +1788,8 @@ mod tests {
         assert_eq!(shell.announcement_sequence(), initial_seq);
         assert_eq!(shell.focus_state().active_target, initial_focus);
 
-        let disclosure = "This browser does not bundle proprietary DRM modules and does not circumvent DRM.";
+        let disclosure =
+            "This browser does not bundle proprietary DRM modules and does not circumvent DRM.";
         let widevine = CompatibilityNotice::new(
             "com.widevine.alpha",
             "Proprietary Widevine DRM key system is unsupported.",
@@ -1847,13 +1852,25 @@ mod tests {
             &cfg,
         );
         assert_eq!(shell.form_factor_override(), Some(DeviceFormFactor::Phone));
-        assert_eq!(shell.layout().mode, crate::layout::LayoutMode::PhoneCompactSinglePane);
+        assert_eq!(
+            shell.layout().mode,
+            crate::layout::LayoutMode::PhoneCompactSinglePane
+        );
         assert!(!shell.layout().show_tab_sidebar);
-        assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::WebViewport);
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::WebViewport
+        );
         assert!(!shell.url_bar().is_focused);
 
-        shell.update_viewport(ViewportSize::new(1920, 1080, 1.0), SafeAreaInsets::default());
-        assert_eq!(shell.layout().mode, crate::layout::LayoutMode::PhoneCompactSinglePane);
+        shell.update_viewport(
+            ViewportSize::new(1920, 1080, 1.0),
+            SafeAreaInsets::default(),
+        );
+        assert_eq!(
+            shell.layout().mode,
+            crate::layout::LayoutMode::PhoneCompactSinglePane
+        );
         assert!(!shell.layout().show_tab_sidebar);
     }
 
@@ -2053,8 +2070,8 @@ mod tests {
         let decision = TaintDecision::RequireHumanApproval {
             reason: "untrusted checkout submit".to_owned(),
         };
-        let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout")
-            .expect("prompt");
+        let prompt =
+            SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout").expect("prompt");
         let prompt_geom = prompt.compute_layout(&shell.layout());
         shell.open_safety_prompt(prompt);
 
@@ -2115,7 +2132,10 @@ mod tests {
         assert_eq!(shell.layout().form_factor, DeviceFormFactor::Tablet);
         assert!((shell.layout().scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
         assert_eq!(shell.layout().min_touch_target_px, 88);
-        assert_eq!(shell.layout().scale_metrics.min_touch_target_physical_px, 176);
+        assert_eq!(
+            shell.layout().scale_metrics.min_touch_target_physical_px,
+            176
+        );
 
         // Apply custom safe-area insets via update_viewport and verify font_scale is preserved.
         let safe_area = SafeAreaInsets {
@@ -2128,7 +2148,10 @@ mod tests {
         assert_eq!(shell.layout().safe_area, safe_area);
         assert!((shell.layout().scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
         assert!((shell.layout().scale_metrics.scale_factor - 3.0).abs() < f32::EPSILON);
-        assert_eq!(shell.layout().scale_metrics.min_touch_target_physical_px, 264);
+        assert_eq!(
+            shell.layout().scale_metrics.min_touch_target_physical_px,
+            264
+        );
 
         // Changing font_scale via update_settings must immediately relayout without calling update_viewport.
         let mut updated_settings = shell.settings().clone();
@@ -2139,7 +2162,10 @@ mod tests {
         assert_eq!(shell.layout().form_factor, DeviceFormFactor::Tablet);
         assert!((shell.layout().scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
         assert_eq!(shell.layout().min_touch_target_px, 44);
-        assert_eq!(shell.layout().scale_metrics.min_touch_target_physical_px, 132);
+        assert_eq!(
+            shell.layout().scale_metrics.min_touch_target_physical_px,
+            132
+        );
 
         // Non-finite font_scale in update_settings is sanitized to 1.0.
         let mut invalid_settings = shell.settings().clone();
@@ -2217,8 +2243,8 @@ mod tests {
         let decision = TaintDecision::RequireHumanApproval {
             reason: "untrusted form submit".to_owned(),
         };
-        let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout")
-            .expect("prompt");
+        let prompt =
+            SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout").expect("prompt");
         shell.open_safety_prompt(prompt);
         assert_eq!(recorder.len(), 4);
         let snap_open = recorder.latest().expect("open prompt snapshot");
@@ -2267,8 +2293,8 @@ mod tests {
     }
 
     fn sample_viewport_subtree() -> ViewportAccessibilitySubtree {
-        use std::collections::BTreeMap;
         use crate::accessibility::{ViewportAccessibilityNode, ViewportBounds, ViewportNodeRole};
+        use std::collections::BTreeMap;
 
         let mut doc = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Checkout");
         doc.children = vec![10, 20, 30];

@@ -1,9 +1,7 @@
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
-use agent_mcp::{
-    AgentError, GroundingEndpoint, GroundingRequest, SharedStateOrchestrator,
-};
+use agent_mcp::{AgentError, GroundingEndpoint, GroundingRequest, SharedStateOrchestrator};
 use browser_app::{AppHostTarget, BrowserApp};
 use browser_core::{
     BrowserConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode, HandoffReason,
@@ -270,8 +268,16 @@ fn browser_app_per_tab_isolation_tab2_breaker_and_emergency_stop_wiring() {
 
     // Tripping breaker on Tab 2 emits elicitation targeting TabId(2)
     let probe2 = McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(tab2);
-    assert!(app.orchestrator_mut().handle_tool_call(probe2.clone()).is_ok());
-    assert!(app.orchestrator_mut().handle_tool_call(probe2.clone()).is_ok());
+    assert!(
+        app.orchestrator_mut()
+            .handle_tool_call(probe2.clone())
+            .is_ok()
+    );
+    assert!(
+        app.orchestrator_mut()
+            .handle_tool_call(probe2.clone())
+            .is_ok()
+    );
     assert_eq!(
         app.orchestrator_mut().handle_tool_call(probe2),
         Err(AgentError::CircuitBreakerTripped)
@@ -426,15 +432,21 @@ fn browser_app_end_to_end_touch_pointer_keyboard_and_form_factor_routing() {
     let phone_layout = phone_app.layout();
     assert_eq!(phone_layout.mode, LayoutMode::PhoneCompactSinglePane);
     assert_eq!(phone_layout.min_touch_target_px, 48);
-    assert!(phone_layout
-        .safe_area_rect
-        .contains_rect(&phone_layout.chrome_bar_rect));
-    assert!(phone_layout
-        .safe_area_rect
-        .contains_rect(&phone_layout.web_viewport_rect));
-    assert!(!phone_layout
-        .chrome_bar_rect
-        .intersects(&phone_layout.web_viewport_rect));
+    assert!(
+        phone_layout
+            .safe_area_rect
+            .contains_rect(&phone_layout.chrome_bar_rect)
+    );
+    assert!(
+        phone_layout
+            .safe_area_rect
+            .contains_rect(&phone_layout.web_viewport_rect)
+    );
+    assert!(
+        !phone_layout
+            .chrome_bar_rect
+            .intersects(&phone_layout.web_viewport_rect)
+    );
 
     let root_tab = phone_app.tabs().active_tab().expect("root tab").id;
     let child_tab = phone_app
@@ -472,7 +484,14 @@ fn browser_app_end_to_end_touch_pointer_keyboard_and_form_factor_routing() {
         })
     );
     assert!(!phone_app.tabs().get_tab(root_tab).expect("root").expanded);
-    assert!(!phone_app.ui().tab_tree().node(child_tab).expect("child").visible);
+    assert!(
+        !phone_app
+            .ui()
+            .tab_tree()
+            .node(child_tab)
+            .expect("child")
+            .visible
+    );
 
     let root_row = phone_app.ui().tab_row_rect(0).expect("root row");
     // Tap to the right of the expand chevron to select the tab row itself.
@@ -552,7 +571,11 @@ fn browser_app_end_to_end_touch_pointer_keyboard_and_form_factor_routing() {
         .expect("second");
     assert_eq!(desktop_app.orchestrator().active_tab_id(), second_tab);
 
-    let first_row_center = desktop_app.ui().tab_row_rect(0).expect("first row").center();
+    let first_row_center = desktop_app
+        .ui()
+        .tab_row_rect(0)
+        .expect("first row")
+        .center();
     assert_eq!(
         desktop_app.handle_input_command(InputEvent::PointerClick {
             x: first_row_center.0,
@@ -561,7 +584,10 @@ fn browser_app_end_to_end_touch_pointer_keyboard_and_form_factor_routing() {
         }),
         InputOutcome::Command(UiCommand::SelectTab { tab_id: first_tab })
     );
-    assert_eq!(desktop_app.tabs().active_tab().expect("active").id, first_tab);
+    assert_eq!(
+        desktop_app.tabs().active_tab().expect("active").id,
+        first_tab
+    );
     assert_eq!(desktop_app.orchestrator().active_tab_id(), first_tab);
     assert_eq!(desktop_app.ui().url_bar().value, "https://first.example");
     assert_eq!(
@@ -570,10 +596,7 @@ fn browser_app_end_to_end_touch_pointer_keyboard_and_form_factor_routing() {
     );
 
     // Resizing desktop (focused on TabItem) down to phone reconciles focus to WebViewport.
-    desktop_app.handle_viewport_resize(
-        ViewportSize::new(390, 844, 3.0),
-        SafeAreaInsets::default(),
-    );
+    desktop_app.handle_viewport_resize(ViewportSize::new(390, 844, 3.0), SafeAreaInsets::default());
     assert_eq!(
         desktop_app.layout().mode,
         LayoutMode::PhoneCompactSinglePane
@@ -597,7 +620,12 @@ fn browser_app_end_to_end_touch_pointer_keyboard_and_form_factor_routing() {
         desktop_app.status_summary().handoff_badge,
         "Waiting for Human (Zero-Token Sleep)"
     );
-    assert!(!desktop_app.orchestrator().handoff().can_emit_agent_updates());
+    assert!(
+        !desktop_app
+            .orchestrator()
+            .handoff()
+            .can_emit_agent_updates()
+    );
 }
 
 #[test]
@@ -706,11 +734,15 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
 #[test]
 fn browser_app_scoped_erasure_session_rotation_and_audit_sink_end_to_end() {
     use browser_core::{
-        ActionSensitivity, AuditEventKind, AuditOutcome, ClearBrowsingDataScope,
-        InMemoryAuditSink, TabManager, TaintDecision,
+        ActionSensitivity, AuditEventKind, AuditOutcome, ClearBrowsingDataScope, InMemoryAuditSink,
+        TabManager, TaintDecision,
     };
 
-    for target in [AppHostTarget::Desktop, AppHostTarget::Android, AppHostTarget::Ios] {
+    for target in [
+        AppHostTarget::Desktop,
+        AppHostTarget::Android,
+        AppHostTarget::Ios,
+    ] {
         let mut cfg = BrowserConfig::default();
         cfg.agent.hooks_enabled = false;
         let mut app = BrowserApp::new(target, cfg, ViewportSize::new(1280, 800, 1.0))
@@ -898,9 +930,9 @@ fn browser_app_headless_ui_shell_accesskit_bridge_emits_tree_updates() {
 fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
     use browser_app::TlsProviderProfile;
     use browser_core::{
-        mint_terminal_approval_from_human, AuditOutcome, HandoffResolution, TabManager,
-        TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
-        WasiExecutionRequest,
+        AuditOutcome, HandoffResolution, TabManager, TerminalApprovalToken, TerminalBackend,
+        TerminalCommandRequest, TerminalCommandResult, WasiExecutionRequest,
+        mint_terminal_approval_from_human,
     };
 
     struct CapturingTerminalBackend;
@@ -939,7 +971,10 @@ fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
             app.tls_provider_profile(),
             TlsProviderProfile::PureRustOfflineDefault
         );
-        assert!(app.tls_policy_diagnostic().contains("pure-rust-offline-default"));
+        assert!(
+            app.tls_policy_diagnostic()
+                .contains("pure-rust-offline-default")
+        );
     }
 
     // 2. Desktop terminal requires explicit human approval token bound to exact command hash.
@@ -975,12 +1010,9 @@ fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
             vec!["clean".to_owned()],
             TrustLevel::ExternalToolOutput,
         );
-        let mismatched_token = mint_terminal_approval_from_human(
-            &HandoffResolution::Approved,
-            tab_id,
-            &other_cmd,
-        )
-        .expect("token minting succeeds");
+        let mismatched_token =
+            mint_terminal_approval_from_human(&HandoffResolution::Approved, tab_id, &other_cmd)
+                .expect("token minting succeeds");
         assert!(matches!(
             desktop.run_terminal_command(cmd.clone(), Some(mismatched_token)),
             Err(CoreError::TaintBlocked(_))
@@ -1002,14 +1034,13 @@ fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
         );
 
         // Resizing Desktop window to Phone form factor immediately denies terminal execution.
-        desktop.handle_viewport_resize(
-            ViewportSize::new(390, 844, 3.0),
-            SafeAreaInsets::default(),
-        );
+        desktop.handle_viewport_resize(ViewportSize::new(390, 844, 3.0), SafeAreaInsets::default());
         let phone_err = desktop
             .run_terminal_command(cmd, None)
             .expect_err("Phone form factor must deny terminal execution");
-        assert!(matches!(phone_err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")));
+        assert!(
+            matches!(phone_err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox"))
+        );
     }
 
     #[cfg(not(feature = "desktop-profiles"))]
@@ -1031,17 +1062,20 @@ fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
     let exp = desktop.with_tls_provider_profile(TlsProviderProfile::PureRustRustCryptoExperimental);
     assert!(exp.tls_provider_profile().is_pure_rust());
     assert!(!exp.tls_provider_profile().is_production_release_allowed());
-    assert!(exp
-        .tls_policy_diagnostic()
-        .contains("pure-rust-rustcrypto-experimental"));
+    assert!(
+        exp.tls_policy_diagnostic()
+            .contains("pure-rust-rustcrypto-experimental")
+    );
 
     let pq = exp.with_tls_provider_profile(TlsProviderProfile::AuditedPostQuantumExternal);
     assert!(!pq.tls_provider_profile().is_pure_rust());
-    assert!(pq.tls_provider_profile().supports_post_quantum_x25519mlkem768());
+    assert!(
+        pq.tls_provider_profile()
+            .supports_post_quantum_x25519mlkem768()
+    );
     assert!(!pq.tls_provider_profile().is_production_release_allowed());
-    assert!(pq
-        .tls_policy_diagnostic()
-        .contains("audited-post-quantum-external"));
+    assert!(
+        pq.tls_policy_diagnostic()
+            .contains("audited-post-quantum-external")
+    );
 }
-
-

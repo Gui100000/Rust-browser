@@ -187,7 +187,8 @@ impl PlainTextNormalizer {
         }
 
         let code_blocks = extract_fenced_code_blocks(content);
-        let graph = build_deduplicated_semantic_graph(&provenance, mime_type, content, &code_blocks);
+        let graph =
+            build_deduplicated_semantic_graph(&provenance, mime_type, content, &code_blocks);
 
         Ok(NormalizedBundle {
             trust: TrustLevel::UntrustedWebContent,

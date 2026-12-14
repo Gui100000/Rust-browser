@@ -112,7 +112,9 @@ mod tests {
 
     #[test]
     fn adblock_engine_blocks_matching_tracker_requests() {
-        let blocker = AdblockContentBlocker::from_filter_list("||ads.example.com^\n||tracker.test/pixel.js\n");
+        let blocker = AdblockContentBlocker::from_filter_list(
+            "||ads.example.com^\n||tracker.test/pixel.js\n",
+        );
         let blocked = blocker.check_request(
             "https://ads.example.com/banner.js",
             "https://news.example.org/article",
@@ -132,11 +134,8 @@ mod tests {
     fn adblock_engine_fails_closed_on_malformed_request_urls() {
         let blocker = AdblockContentBlocker::from_filter_list("||ads.example.com^\n");
         for malformed in ["", "not-a-valid-url", "://missing-scheme", "http://"] {
-            let decision = blocker.check_request(
-                malformed,
-                "https://news.example.org/article",
-                "document",
-            );
+            let decision =
+                blocker.check_request(malformed, "https://news.example.org/article", "document");
             assert!(
                 decision.blocked,
                 "expected malformed URL '{malformed}' to fail closed as blocked"
@@ -181,7 +180,9 @@ mod tests {
         }
 
         for handle in handles {
-            handle.join().expect("adblock worker thread should not panic");
+            handle
+                .join()
+                .expect("adblock worker thread should not panic");
         }
     }
 }

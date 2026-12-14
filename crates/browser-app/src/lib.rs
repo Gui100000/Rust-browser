@@ -52,24 +52,22 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use agent_mcp::SharedStateOrchestrator;
+use browser_core::{
+    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
+    BrowserConfig, ClearBrowsingDataScope, ControlMode, CoreError, DefaultTaintFirewall,
+    DisabledTerminalBackend, ErasureReceipt, ExecutionMode, HandoffReason, HandoffResolution,
+    HandoffState, HookDecision, InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry,
+    InMemoryTabManager, LifecycleEvent, LifecycleHook, PolicyCheckingWasiSandbox, SandboxDecision,
+    SandboxExecutionPolicy, SessionId, SkillManifest, SkillRegistry, TabId, TabManager, TabState,
+    TaintDecision, TaintFirewall, TerminalApprovalToken, TerminalBackend, TerminalCommandRequest,
+    TerminalCommandResult, TrustLevel, ViewportSize, WasiExecutionRequest, WasiExecutionResult,
+    WasiResourceLimits, WasiSandbox, mint_terminal_approval_from_human, redact_sensitive_text,
+};
 #[cfg(feature = "desktop-profiles")]
 use browser_core::{DeviceFormFactor, PolicyCheckingTerminalBackend};
-use browser_core::{
-    mint_terminal_approval_from_human, redact_sensitive_text, ActionSensitivity, ActorIdentity,
-    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, BrowserConfig, ClearBrowsingDataScope,
-    ControlMode, CoreError, DefaultTaintFirewall, DisabledTerminalBackend, ErasureReceipt,
-    ExecutionMode, HandoffReason, HandoffResolution, HandoffState, HookDecision, InMemoryAuditSink,
-    InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent, LifecycleHook,
-    PolicyCheckingWasiSandbox, SandboxDecision, SandboxExecutionPolicy, SessionId, SkillManifest,
-    SkillRegistry, TabId, TabManager, TabState, TaintDecision, TaintFirewall,
-    TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
-    TrustLevel, ViewportSize, WasiExecutionRequest, WasiExecutionResult, WasiResourceLimits,
-    WasiSandbox,
-};
 
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
-pub use tls_policy::TlsProviderProfile;
 use browser_migrator::{
     ExportSelection, JsonPortableMigrator, PortableMigrationBundle, PortableMigrator,
 };
@@ -79,17 +77,19 @@ use browser_ui::{
     UiCommand, UiShell, ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds,
     ViewportNodeRole,
 };
-use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer};
+use file_normalizer::{
+    DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer,
+};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use serde::{Deserialize, Serialize};
+pub use tls_policy::TlsProviderProfile;
 use web_engine::{
     AriaLive, AriaRole, LayoutViewport, MockWebEngine, PureRustWebEngine, SemanticGraph,
     WebEngineBackend, WebFeatureCategory,
 };
 
 /// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.
-pub const DRM_NON_CIRCUMVENTION_DISCLOSURE: &str =
-    "This Pure-Rust browser does not bundle proprietary DRM/CDM modules and will not attempt to bypass or circumvent DRM protections.";
+pub const DRM_NON_CIRCUMVENTION_DISCLOSURE: &str = "This Pure-Rust browser does not bundle proprietary DRM/CDM modules and will not attempt to bypass or circumvent DRM protections.";
 
 /// Host embedding target for [`BrowserApp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,7 +213,8 @@ impl BrowserApp {
             }
         }
 
-        let mut ui = HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
+        let mut ui =
+            HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
         ui.sync_tabs(&tabs.list_tabs());
 
         let initial_layout = ui.layout();
@@ -334,8 +335,8 @@ impl BrowserApp {
     /// [`AppHostTarget`], and the compile-time `desktop-profiles` feature flag.
     #[must_use]
     pub const fn sandbox_execution_policy(&self) -> SandboxExecutionPolicy {
-        let desktop_terminal_enabled =
-            cfg!(feature = "desktop-profiles") && matches!(self.host_target, AppHostTarget::Desktop);
+        let desktop_terminal_enabled = cfg!(feature = "desktop-profiles")
+            && matches!(self.host_target, AppHostTarget::Desktop);
         SandboxExecutionPolicy::new(self.config.privacy.strict_taint_firewall)
             .with_desktop_terminal(desktop_terminal_enabled)
     }
@@ -424,15 +425,14 @@ impl BrowserApp {
                                     .orchestrator
                                     .resume_from_human(Some(ControlMode::HumanGui));
                             } else {
-                                self.orchestrator
-                                    .switch_control_mode(ControlMode::HumanGui);
+                                self.orchestrator.switch_control_mode(ControlMode::HumanGui);
                             }
                             self.config.execution_mode = ExecutionMode::Gui;
-                            if let Some(active_tab) = self.tabs.active_tab() {
-                                if active_tab.state == TabState::WaitingForHuman {
-                                    let active_id = active_tab.id;
-                                    let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
-                                }
+                            if let Some(active_tab) = self.tabs.active_tab()
+                                && active_tab.state == TabState::WaitingForHuman
+                            {
+                                let active_id = active_tab.id;
+                                let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
                             }
                             self.ui.reset_emergency_stop();
                         }
@@ -443,11 +443,11 @@ impl BrowserApp {
                             ) {
                                 let _ = self.orchestrator.resume_from_human(None);
                             }
-                            if let Some(active_tab) = self.tabs.active_tab() {
-                                if active_tab.state == TabState::WaitingForHuman {
-                                    let active_id = active_tab.id;
-                                    let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
-                                }
+                            if let Some(active_tab) = self.tabs.active_tab()
+                                && active_tab.state == TabState::WaitingForHuman
+                            {
+                                let active_id = active_tab.id;
+                                let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
                             }
                             self.ui.reset_emergency_stop();
                         }
@@ -706,7 +706,11 @@ impl BrowserApp {
     /// manager, orchestrator, and UI shell when `scope.open_tabs` is `true`.
     pub fn clear_browsing_data(&mut self, scope: ClearBrowsingDataScope) -> ErasureReceipt {
         let existing_tab_ids: Vec<TabId> = if scope.open_tabs {
-            self.tabs.list_tabs().into_iter().map(|tab| tab.id).collect()
+            self.tabs
+                .list_tabs()
+                .into_iter()
+                .map(|tab| tab.id)
+                .collect()
         } else {
             Vec::new()
         };
@@ -1410,7 +1414,10 @@ impl BrowserApp {
     pub fn describe_media<'a>(
         &'a self,
         metadata: &'a MediaMetadata,
-    ) -> media_describer::BoxFuture<'a, Result<media_describer::MediaDescription, media_describer::MediaError>> {
+    ) -> media_describer::BoxFuture<
+        'a,
+        Result<media_describer::MediaDescription, media_describer::MediaError>,
+    > {
         self.media_describer.describe(metadata)
     }
 
@@ -1544,10 +1551,11 @@ pub fn project_semantic_graph_to_viewport_subtree(
 
     let mut root_ids = Vec::new();
     let mut seen_roots = HashSet::new();
-    if let Some(root) = graph.root_id {
-        if nodes.contains_key(&root.0) && seen_roots.insert(root.0) {
-            root_ids.push(root.0);
-        }
+    if let Some(root) = graph.root_id
+        && nodes.contains_key(&root.0)
+        && seen_roots.insert(root.0)
+    {
+        root_ids.push(root.0);
     }
     for &id in nodes.keys() {
         if !referenced_children.contains(&id) && seen_roots.insert(id) {
@@ -1974,12 +1982,13 @@ mod tests {
                     .lock()
                     .expect("mutex should not be poisoned")
                     .push(event.clone());
-                if let LifecycleEvent::OnSensitiveAction { action, .. } = event {
-                    if self.block_delete && action == "delete_account" {
-                        return HookDecision::Block {
-                            reason: "account deletion blocked by hook".to_owned(),
-                        };
-                    }
+                if let LifecycleEvent::OnSensitiveAction { action, .. } = event
+                    && self.block_delete
+                    && action == "delete_account"
+                {
+                    return HookDecision::Block {
+                        reason: "account deletion blocked by hook".to_owned(),
+                    };
                 }
                 HookDecision::Continue
             }
@@ -2030,18 +2039,18 @@ mod tests {
 
         let recorded = events.lock().expect("mutex");
         assert_eq!(recorded.len(), 3);
-        assert!(recorded
-            .iter()
-            .all(|e| e.kind_name() == "on_sensitive_action"));
+        assert!(
+            recorded
+                .iter()
+                .all(|e| e.kind_name() == "on_sensitive_action")
+        );
     }
 
     #[cfg(feature = "desktop-profiles")]
     #[test]
     fn desktop_profiles_loads_skills_from_directory() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "rust_browser_skills_test_{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("rust_browser_skills_test_{}", std::process::id()));
         let nested_dir = temp_dir.join("nested-skill");
         std::fs::create_dir_all(&nested_dir).expect("create temp skill dir");
         std::fs::write(
@@ -2097,7 +2106,10 @@ mod tests {
 
         assert!(!app.settings().high_contrast_mode);
         assert!((app.settings().font_scale - 3.0).abs() < f32::EPSILON);
-        assert_eq!(app.settings().autonomy_level, AgentAutonomyLevel::Autonomous);
+        assert_eq!(
+            app.settings().autonomy_level,
+            AgentAutonomyLevel::Autonomous
+        );
         assert!(!app.config().accessibility.high_contrast_mode);
         assert!((app.config().accessibility.font_scale - 3.0).abs() < f32::EPSILON);
         assert_eq!(
@@ -2165,7 +2177,9 @@ mod tests {
 
     #[test]
     fn open_and_close_tab_isolates_orchestrator_contexts_and_partitions() {
-        use agent_mcp::{AgentError, GroundingEndpoint, GroundingRequest, McpServerInterface, McpToolCall};
+        use agent_mcp::{
+            AgentError, GroundingEndpoint, GroundingRequest, McpServerInterface, McpToolCall,
+        };
 
         let mut app = BrowserApp::new(
             AppHostTarget::Desktop,
@@ -2227,7 +2241,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_compatibility_notices_projects_only_drm_diagnostics_with_non_circumvention_disclosure() {
+    fn sync_compatibility_notices_projects_only_drm_diagnostics_with_non_circumvention_disclosure()
+    {
         use web_engine::{CompatibilityDiagnostic, CompatibilitySeverity};
 
         let mut app = BrowserApp::new(
@@ -2266,10 +2281,12 @@ mod tests {
             notice.non_circumvention_disclosure,
             DRM_NON_CIRCUMVENTION_DISCLOSURE
         );
-        assert!(notice
-            .non_circumvention_disclosure
-            .to_ascii_lowercase()
-            .contains("circumvent"));
+        assert!(
+            notice
+                .non_circumvention_disclosure
+                .to_ascii_lowercase()
+                .contains("circumvent")
+        );
         assert_eq!(app.ui().focus_state().active_target, focus_before);
         let seq_after = app.ui().announcement_sequence();
         assert_eq!(seq_after, seq_before + 1);
@@ -2358,9 +2375,11 @@ mod tests {
         assert!(!initial_layout.chrome_bar_rect.is_empty());
         assert!(!initial_layout.address_bar_rect.is_empty());
         assert!(!initial_layout.web_viewport_rect.is_empty());
-        assert!(!initial_layout
-            .focus_landmarks()
-            .contains(&ChromeFocusTarget::TabTree));
+        assert!(
+            !initial_layout
+                .focus_landmarks()
+                .contains(&ChromeFocusTarget::TabTree)
+        );
         assert_eq!(
             app.status_summary().layout_mode,
             LayoutMode::PhoneCompactSinglePane
@@ -2381,12 +2400,16 @@ mod tests {
         assert_eq!(resized_layout.mode, LayoutMode::PhoneCompactSinglePane);
         assert_eq!(resized_layout.safe_area.top, 24);
         assert_eq!(resized_layout.safe_area.bottom, 34);
-        assert!(resized_layout
-            .safe_area_rect
-            .contains_rect(&resized_layout.chrome_bar_rect));
-        assert!(resized_layout
-            .safe_area_rect
-            .contains_rect(&resized_layout.web_viewport_rect));
+        assert!(
+            resized_layout
+                .safe_area_rect
+                .contains_rect(&resized_layout.chrome_bar_rect)
+        );
+        assert!(
+            resized_layout
+                .safe_area_rect
+                .contains_rect(&resized_layout.web_viewport_rect)
+        );
 
         // Updating settings must preserve form_factor_override on both config and UI shell.
         let mut settings = app.settings().clone();
@@ -2452,7 +2475,8 @@ mod tests {
         assert_eq!(app.ui().url_bar().value, "https://home.example");
 
         // Closing docs_id reparents child_id and keeps tab_tree + url_bar synchronized.
-        app.close_tab(docs_id).expect("closing docs tab should succeed");
+        app.close_tab(docs_id)
+            .expect("closing docs tab should succeed");
         assert_eq!(app.ui().tab_tree().nodes.len(), 2);
         assert!(app.ui().tab_tree().node(docs_id).is_none());
         assert_eq!(app.ui().tab_tree().node(child_id).expect("child").depth, 0);
@@ -2573,7 +2597,10 @@ mod tests {
         assert!((initial_layout.scale_metrics.scale_factor - 2.0).abs() < f32::EPSILON);
         assert!((initial_layout.scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
         assert_eq!(initial_layout.min_touch_target_px, 32);
-        assert_eq!(initial_layout.scale_metrics.min_touch_target_physical_px, 64);
+        assert_eq!(
+            initial_layout.scale_metrics.min_touch_target_physical_px,
+            64
+        );
 
         let initial_engine = app.engine_viewport_metrics();
         assert_eq!(initial_engine, LayoutViewport::new(1440, 900, 2.0, 1.0));
@@ -2641,10 +2668,7 @@ mod tests {
         assert_eq!(app.layout().min_touch_target_px, 32);
         assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 32);
 
-        app.handle_viewport_resize(
-            ViewportSize::new(1440, 900, 2.0),
-            SafeAreaInsets::default(),
-        );
+        app.handle_viewport_resize(ViewportSize::new(1440, 900, 2.0), SafeAreaInsets::default());
         assert_eq!(app.layout().mode, LayoutMode::DesktopMultiPane);
         assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 64);
         assert_eq!(
@@ -2652,10 +2676,7 @@ mod tests {
             LayoutViewport::new(1440, 900, 2.0, 1.0)
         );
 
-        app.handle_viewport_resize(
-            ViewportSize::new(1440, 900, 3.0),
-            SafeAreaInsets::default(),
-        );
+        app.handle_viewport_resize(ViewportSize::new(1440, 900, 3.0), SafeAreaInsets::default());
         assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 96);
         assert_eq!(
             app.engine_viewport_metrics(),
@@ -2663,10 +2684,7 @@ mod tests {
         );
 
         // Tablet at 2x and 3x
-        app.handle_viewport_resize(
-            ViewportSize::new(820, 1180, 2.0),
-            SafeAreaInsets::default(),
-        );
+        app.handle_viewport_resize(ViewportSize::new(820, 1180, 2.0), SafeAreaInsets::default());
         assert_eq!(app.layout().mode, LayoutMode::TabletSplitView);
         assert_eq!(app.layout().min_touch_target_px, 44);
         assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 88);
@@ -2675,10 +2693,7 @@ mod tests {
             LayoutViewport::new(820, 1180, 2.0, 1.0)
         );
 
-        app.handle_viewport_resize(
-            ViewportSize::new(820, 1180, 3.0),
-            SafeAreaInsets::default(),
-        );
+        app.handle_viewport_resize(ViewportSize::new(820, 1180, 3.0), SafeAreaInsets::default());
         assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 132);
         assert_eq!(
             app.engine_viewport_metrics(),
@@ -2741,8 +2756,18 @@ mod tests {
             .open_tab("https://private-bank.example/account")
             .expect("second tab opens");
         let old_session = app.tabs().session_id().clone();
-        let old_p1 = app.tabs().get_tab(tab1).expect("tab1").storage_partition.clone();
-        let old_p2 = app.tabs().get_tab(tab2).expect("tab2").storage_partition.clone();
+        let old_p1 = app
+            .tabs()
+            .get_tab(tab1)
+            .expect("tab1")
+            .storage_partition
+            .clone();
+        let old_p2 = app
+            .tabs()
+            .get_tab(tab2)
+            .expect("tab2")
+            .storage_partition
+            .clone();
 
         // Populate engine DOM + snapshot watermark before clearing.
         app.web_engine_mut().load_html(
@@ -2757,14 +2782,26 @@ mod tests {
         assert_eq!(receipt.partitions_reset, 2);
         assert!(receipt.session_rotated);
         assert_ne!(receipt.new_session_id.as_ref(), Some(&old_session));
-        assert_eq!(receipt.new_session_id.as_ref(), Some(app.tabs().session_id()));
+        assert_eq!(
+            receipt.new_session_id.as_ref(),
+            Some(app.tabs().session_id())
+        );
 
         // Open tabs and active URL bar are preserved while storage partitions rotated.
         assert_eq!(app.tabs().list_tabs().len(), 2);
         assert_eq!(app.status_summary().active_tab_count, 2);
-        assert_eq!(app.ui().url_bar().value, "https://private-bank.example/account");
-        assert_ne!(app.tabs().get_tab(tab1).expect("tab1").storage_partition, old_p1);
-        assert_ne!(app.tabs().get_tab(tab2).expect("tab2").storage_partition, old_p2);
+        assert_eq!(
+            app.ui().url_bar().value,
+            "https://private-bank.example/account"
+        );
+        assert_ne!(
+            app.tabs().get_tab(tab1).expect("tab1").storage_partition,
+            old_p1
+        );
+        assert_ne!(
+            app.tabs().get_tab(tab2).expect("tab2").storage_partition,
+            old_p2
+        );
 
         // PureRustWebEngine snapshot state was reset cleanly while preserving viewport/font metrics.
         assert!(app.web_engine_mut().take_semantic_diff().is_none());
@@ -2790,9 +2827,7 @@ mod tests {
             ViewportSize::new(1280, 800, 1.0),
         );
         let tab1 = app.tabs().active_tab().expect("initial tab").id;
-        let tab2 = app
-            .open_tab("https://docs.rs")
-            .expect("second tab opens");
+        let tab2 = app.open_tab("https://docs.rs").expect("second tab opens");
         let old_session = app.tabs().session_id().clone();
 
         let receipt = app.clear_browsing_data(ClearBrowsingDataScope::all());
@@ -2864,10 +2899,12 @@ mod tests {
 
         let records = app.audit_sink().snapshot();
         assert_eq!(records.len(), 2);
-        assert!(records
-            .iter()
-            .all(|record| record.event == AuditEventKind::DataErased
-                && record.outcome == AuditOutcome::Allowed));
+        assert!(
+            records
+                .iter()
+                .all(|record| record.event == AuditEventKind::DataErased
+                    && record.outcome == AuditOutcome::Allowed)
+        );
     }
 
     #[test]
@@ -2897,7 +2934,10 @@ mod tests {
             TrustLevel::UntrustedWebContent,
             "dom:a#promo?token=tok_12345",
         );
-        assert!(matches!(approval, TaintDecision::RequireHumanApproval { .. }));
+        assert!(matches!(
+            approval,
+            TaintDecision::RequireHumanApproval { .. }
+        ));
 
         let allowed = app.evaluate_sensitive_action(
             "read_page",
@@ -3015,8 +3055,8 @@ mod tests {
                 ..AriaStates::default()
             });
 
-        let verify_btn = SemanticNode::new(NodeId(4), AriaRole::Button, "Verify")
-            .with_bounds(BoundingBox {
+        let verify_btn =
+            SemanticNode::new(NodeId(4), AriaRole::Button, "Verify").with_bounds(BoundingBox {
                 x: 24.0,
                 y: 144.0,
                 width: 120.0,
@@ -3170,10 +3210,12 @@ mod tests {
         assert!(!recorder.is_empty());
         let latest_gui_snap = recorder.latest().expect("latest Gui snapshot");
         assert!(latest_gui_snap.viewport_subtree.is_some());
-        assert!(latest_gui_snap
-            .latest_announcement
-            .message
-            .contains("Human Mode"));
+        assert!(
+            latest_gui_snap
+                .latest_announcement
+                .message
+                .contains("Human Mode")
+        );
 
         let published_count_in_gui = recorder.len();
 
@@ -3193,7 +3235,7 @@ mod tests {
     #[cfg(feature = "accesskit")]
     #[test]
     fn unified_accesskit_tree_bridge_mounts_projected_semantic_graph_with_disjoint_ids_and_translated_bounds()
-    {
+     {
         use browser_ui::{AccessKitBridge, ChromeFocusTarget};
 
         let cfg = BrowserConfig {
@@ -3214,7 +3256,9 @@ mod tests {
         assert!(bridge.is_empty());
 
         app.hot_swap_mode(ExecutionMode::Gui);
-        let update = bridge.latest().expect("AccessKit TreeUpdate emitted on Gui hot-swap");
+        let update = bridge
+            .latest()
+            .expect("AccessKit TreeUpdate emitted on Gui hot-swap");
         assert_eq!(update.focus, AccessKitBridge::URL_BAR_NODE_ID);
 
         let by_id: BTreeMap<_, _> = update.nodes.iter().map(|(id, node)| (*id, node)).collect();
@@ -3297,11 +3341,8 @@ mod tests {
 
     #[test]
     fn terminal_command_unconditionally_denied_on_android_ios_tablet_phone_and_untrusted() {
-        let valid_req = TerminalCommandRequest::new(
-            "git",
-            vec!["status".to_owned()],
-            TrustLevel::UserDirect,
-        );
+        let valid_req =
+            TerminalCommandRequest::new("git", vec!["status".to_owned()], TrustLevel::UserDirect);
 
         // Android and iOS targets must unconditionally deny terminal commands and direct to WasiSandbox.
         for (target, viewport) in [
@@ -3310,12 +3351,9 @@ mod tests {
         ] {
             let mut app = BrowserApp::new(target, BrowserConfig::default(), viewport);
             let tab_id = app.tabs().active_tab().expect("initial tab").id;
-            let token = mint_terminal_approval_from_human(
-                &HandoffResolution::Approved,
-                tab_id,
-                &valid_req,
-            )
-            .expect("token minting succeeds in isolation");
+            let token =
+                mint_terminal_approval_from_human(&HandoffResolution::Approved, tab_id, &valid_req)
+                    .expect("token minting succeeds in isolation");
 
             let req_err = app
                 .request_terminal_approval(tab_id, &valid_req)
@@ -3340,7 +3378,8 @@ mod tests {
             ViewportSize::new(840, 1180, 2.0),
             ViewportSize::new(390, 844, 3.0),
         ] {
-            let mut app = BrowserApp::new(AppHostTarget::Desktop, BrowserConfig::default(), viewport);
+            let mut app =
+                BrowserApp::new(AppHostTarget::Desktop, BrowserConfig::default(), viewport);
             let tab_id = app.tabs().active_tab().expect("initial tab").id;
             let err = app
                 .run_terminal_command(valid_req.clone(), None)
@@ -3349,9 +3388,7 @@ mod tests {
                 matches!(err, CoreError::TaintBlocked(ref msg) if msg.contains("WasiSandbox")),
                 "unexpected error: {err:?}"
             );
-            assert!(app
-                .request_terminal_approval(tab_id, &valid_req)
-                .is_err());
+            assert!(app.request_terminal_approval(tab_id, &valid_req).is_err());
         }
 
         // UntrustedWebContent must be unconditionally denied even on Desktop with strict=false.
@@ -3447,18 +3484,18 @@ mod tests {
                 assert!(!rec.summary.contains("super-secret-terminal-token"));
                 assert!(!rec.summary.contains("top-secret-env-val"));
             }
-            assert_eq!(records.last().map(|r| &r.outcome), Some(&AuditOutcome::Allowed));
+            assert_eq!(
+                records.last().map(|r| &r.outcome),
+                Some(&AuditOutcome::Allowed)
+            );
         }
 
         #[cfg(not(feature = "desktop-profiles"))]
         {
             // --no-default-features builds must unconditionally deny desktop terminal execution.
-            let token = mint_terminal_approval_from_human(
-                &HandoffResolution::Approved,
-                tab_id,
-                &req,
-            )
-            .expect("minting token in core succeeds");
+            let token =
+                mint_terminal_approval_from_human(&HandoffResolution::Approved, tab_id, &req)
+                    .expect("minting token in core succeeds");
             let err = app
                 .run_terminal_command(req, Some(token))
                 .expect_err("--no-default-features must deny terminal execution");
@@ -3478,7 +3515,10 @@ mod tests {
             TlsProviderProfile::PureRustOfflineDefault
         );
         assert!(app.tls_provider_profile().is_pure_rust());
-        assert!(!app.tls_provider_profile().supports_post_quantum_x25519mlkem768());
+        assert!(
+            !app.tls_provider_profile()
+                .supports_post_quantum_x25519mlkem768()
+        );
         assert!(app.tls_provider_profile().is_production_release_allowed());
         let diag = app.tls_policy_diagnostic();
         assert!(diag.contains("pure-rust-offline-default"));

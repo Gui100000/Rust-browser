@@ -57,7 +57,8 @@ fn parse_and_verify_png(bytes: &[u8]) -> ParsedPng<'_> {
         let expected_crc = u32::from_be_bytes(bytes[data_end..data_end + 4].try_into().unwrap());
         let actual_crc = crc32_ieee(chunk_type, data);
         assert_eq!(
-            actual_crc, expected_crc,
+            actual_crc,
+            expected_crc,
             "CRC-32 mismatch for chunk {:?}",
             std::str::from_utf8(chunk_type)
         );
@@ -228,7 +229,11 @@ fn auto_fallback_renderer_falls_back_cleanly_for_all_modes() {
     let som = engine.capture_set_of_mark(320, 200);
     let viewport = LayoutViewport::from_dimensions(320, 200);
 
-    for mode in [RenderMode::Auto, RenderMode::CpuSoftware, RenderMode::GpuVello] {
+    for mode in [
+        RenderMode::Auto,
+        RenderMode::CpuSoftware,
+        RenderMode::GpuVello,
+    ] {
         let renderer = AutoFallbackRenderer::new(mode);
         assert_eq!(renderer.mode(), mode);
         let frame = renderer
@@ -342,12 +347,18 @@ fn cpu_software_renderer_handles_zero_extreme_and_malformed_inputs_safely() {
     assert_eq!(parsed_extreme.height, 64);
 
     // Default renderer's upper bound is strictly capped at MAX_RENDER_DIMENSION (4096).
-    assert_eq!(CpuSoftwareRenderer::default().max_dimension(), MAX_RENDER_DIMENSION);
+    assert_eq!(
+        CpuSoftwareRenderer::default().max_dimension(),
+        MAX_RENDER_DIMENSION
+    );
     assert_eq!(
         CpuSoftwareRenderer::with_max_dimension(u32::MAX).max_dimension(),
         MAX_RENDER_DIMENSION
     );
-    assert_eq!(CpuSoftwareRenderer::with_max_dimension(0).max_dimension(), 1);
+    assert_eq!(
+        CpuSoftwareRenderer::with_max_dimension(0).max_dimension(),
+        1
+    );
 }
 
 #[test]

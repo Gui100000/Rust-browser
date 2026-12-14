@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use agent_mcp::{
@@ -95,10 +95,11 @@ fn run_wasi_tool_succeeds_across_desktop_tablet_and_phone() {
                     EchoWasiSandbox,
                 ));
 
-        let mut call = McpToolCall::run_wasi_tool("markdown-formatter", TrustLevel::ExternalToolOutput)
-            .with_actor(ActorIdentity::AutonomousAgent {
-                agent_id: "wasi-agent".to_owned(),
-            });
+        let mut call =
+            McpToolCall::run_wasi_tool("markdown-formatter", TrustLevel::ExternalToolOutput)
+                .with_actor(ActorIdentity::AutonomousAgent {
+                    agent_id: "wasi-agent".to_owned(),
+                });
         call.arguments = json!({
             "module_id": "markdown-formatter",
             "args": ["--compact"],
@@ -118,7 +119,10 @@ fn run_wasi_tool_succeeds_across_desktop_tablet_and_phone() {
             panic!("expected Complete outcome on {form_factor:?}, got {outcome:?}");
         };
         assert!(resp.success);
-        assert_eq!(resp.payload["stdout"], "wasi:markdown-formatter [\"--compact\"]");
+        assert_eq!(
+            resp.payload["stdout"],
+            "wasi:markdown-formatter [\"--compact\"]"
+        );
         assert_eq!(resp.payload["stderr"], "");
         assert_eq!(resp.payload["exit_code"], 0);
         assert_eq!(resp.payload["fuel_consumed"], 42);
@@ -199,11 +203,8 @@ fn run_terminal_command_unconditionally_denied_on_tablet_phone_and_untrusted_web
                 .with_device_form_factor(form_factor)
                 .with_sandbox_policy(SandboxExecutionPolicy::new(false));
 
-        let call = McpToolCall::run_terminal_command(
-            "ls",
-            vec!["-la".to_owned()],
-            TrustLevel::UserDirect,
-        );
+        let call =
+            McpToolCall::run_terminal_command("ls", vec!["-la".to_owned()], TrustLevel::UserDirect);
         let err = orchestrator
             .handle_tool_call(call)
             .expect_err("terminal command must be denied on mobile/tablet");
@@ -231,7 +232,10 @@ fn run_terminal_command_unconditionally_denied_on_tablet_phone_and_untrusted_web
 
     let mut untrusted_call = McpToolCall::run_terminal_command(
         "curl",
-        vec!["--header".to_owned(), "Authorization: Bearer super_secret_token_999".to_owned()],
+        vec![
+            "--header".to_owned(),
+            "Authorization: Bearer super_secret_token_999".to_owned(),
+        ],
         TrustLevel::UntrustedWebContent,
     );
     untrusted_call.arguments = json!({
@@ -320,7 +324,11 @@ fn run_terminal_command_desktop_hitl_pause_and_approve_or_deny_flow() {
     assert!(!elicitation.prompt.contains("hunter2"));
     assert!(!elicitation.prompt.contains("ghp_super_secret_env_token"));
     assert!(!ticket.local_ui_notice.contains("hunter2"));
-    assert!(!ticket.local_ui_notice.contains("ghp_super_secret_env_token"));
+    assert!(
+        !ticket
+            .local_ui_notice
+            .contains("ghp_super_secret_env_token")
+    );
 
     let mut req = TerminalCommandRequest::new(
         "git",
@@ -331,7 +339,10 @@ fn run_terminal_command_desktop_hitl_pause_and_approve_or_deny_flow() {
         TrustLevel::ExternalToolOutput,
     );
     req.working_dir = Some("/workspace".to_owned());
-    req.env = BTreeMap::from([("GH_TOKEN".to_owned(), "ghp_super_secret_env_token".to_owned())]);
+    req.env = BTreeMap::from([(
+        "GH_TOKEN".to_owned(),
+        "ghp_super_secret_env_token".to_owned(),
+    )]);
 
     // Step 2: Denied resolution does not execute and transitions fail-closed to HumanGui.
     let denied_err = orchestrator
@@ -378,11 +389,8 @@ fn run_terminal_command_desktop_hitl_pause_and_approve_or_deny_flow() {
     assert!(matches!(pause_err, AgentError::HumanApprovalRequired(_)));
     assert!(gate.is_suspended());
 
-    let status_req = TerminalCommandRequest::new(
-        "git",
-        vec!["status".to_owned()],
-        TrustLevel::UserDirect,
-    );
+    let status_req =
+        TerminalCommandRequest::new("git", vec!["status".to_owned()], TrustLevel::UserDirect);
     let result = orchestrator
         .approve_and_run_terminal_command(
             TabId(1),
@@ -452,11 +460,9 @@ fn async_orchestrator_enforces_wasi_cross_device_and_desktop_terminal_hitl() {
     assert_eq!(wasi_resp.payload["trust"], "external_tool_output");
     assert_eq!(wasi_resp.payload["exit_code"], 0);
 
-    let phone_term_err = poll_ready(phone_orch.handle_tool_call(McpToolCall::run_terminal_command(
-        "ls",
-        vec![],
-        TrustLevel::UserDirect,
-    )))
+    let phone_term_err = poll_ready(phone_orch.handle_tool_call(
+        McpToolCall::run_terminal_command("ls", vec![], TrustLevel::UserDirect),
+    ))
     .expect_err("terminal command must be denied on Phone");
     match phone_term_err {
         AgentError::TaintDenied(msg) => assert!(msg.contains("run_wasi_tool")),

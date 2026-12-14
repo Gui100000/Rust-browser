@@ -375,12 +375,12 @@ impl VideoManifest {
                 out.push_str(label);
                 out.push('\n');
             }
-            if let Some(text) = &caption.extracted_text {
-                if !text.trim().is_empty() {
-                    out.push('\n');
-                    out.push_str(text.trim());
-                    out.push('\n');
-                }
+            if let Some(text) = &caption.extracted_text
+                && !text.trim().is_empty()
+            {
+                out.push('\n');
+                out.push_str(text.trim());
+                out.push('\n');
             }
         }
 
@@ -645,7 +645,8 @@ pub fn inspect_video_container(
     }
 
     if bytes.is_empty() {
-        let mut manifest = VideoManifest::new(source_uri, VideoContainerFormat::Unknown, default_mime);
+        let mut manifest =
+            VideoManifest::new(source_uri, VideoContainerFormat::Unknown, default_mime);
         manifest.diagnostics.push(VideoDiagnostic {
             code: VideoDiagnosticCode::MalformedContainer,
             message: "Video container input is empty.".to_owned(),
@@ -726,108 +727,109 @@ pub fn extract_html_videos_from_dom(
             continue;
         };
 
-        if let DomNodeData::Element(el) = &node.data {
-            if el.tag_name == "video" {
-                let poster_uri = el
-                    .attr("poster")
-                    .map(str::trim)
+        if let DomNodeData::Element(el) = &node.data
+            && el.tag_name == "video"
+        {
+            let poster_uri = el
+                .attr("poster")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let width = el.attr("width").and_then(|v| v.trim().parse::<u32>().ok());
+            let height = el.attr("height").and_then(|v| v.trim().parse::<u32>().ok());
+
+            let mut sources = Vec::new();
+            if let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                let mime_type = el
+                    .attr("type")
+                    .map(clean_mime_type)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let width = el.attr("width").and_then(|v| v.trim().parse::<u32>().ok());
-                let height = el.attr("height").and_then(|v| v.trim().parse::<u32>().ok());
+                    .unwrap_or_else(|| infer_video_mime(src));
+                sources.push(VideoSourceCandidate {
+                    src: src.to_owned(),
+                    mime_type,
+                });
+            }
 
-                let mut sources = Vec::new();
-                if let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
-                    let mime_type = el
-                        .attr("type")
-                        .map(clean_mime_type)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| infer_video_mime(src));
-                    sources.push(VideoSourceCandidate {
-                        src: src.to_owned(),
-                        mime_type,
-                    });
-                }
-
-                let mut captions = Vec::new();
-                for &child_id in &node.children {
-                    if let Some(DomNodeData::Element(child_el)) = doc.node(child_id).map(|n| &n.data)
-                    {
-                        match child_el.tag_name.as_str() {
-                            "source" => {
-                                if let Some(src) =
-                                    child_el.attr("src").map(str::trim).filter(|s| !s.is_empty())
-                                {
-                                    let mime_type = child_el
-                                        .attr("type")
-                                        .map(clean_mime_type)
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| infer_video_mime(src));
-                                    sources.push(VideoSourceCandidate {
-                                        src: src.to_owned(),
-                                        mime_type,
-                                    });
-                                }
-                            }
-                            "track" => {
-                                let kind = child_el
-                                    .attr("kind")
-                                    .map(str::trim)
+            let mut captions = Vec::new();
+            for &child_id in &node.children {
+                if let Some(DomNodeData::Element(child_el)) = doc.node(child_id).map(|n| &n.data) {
+                    match child_el.tag_name.as_str() {
+                        "source" => {
+                            if let Some(src) = child_el
+                                .attr("src")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let mime_type = child_el
+                                    .attr("type")
+                                    .map(clean_mime_type)
                                     .filter(|s| !s.is_empty())
-                                    .unwrap_or("subtitles")
-                                    .to_ascii_lowercase();
-                                let srclang = child_el
-                                    .attr("srclang")
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned);
-                                let label = child_el
-                                    .attr("label")
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned);
-                                let src = child_el
-                                    .attr("src")
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned);
-
-                                captions.push(VideoCaptionTrack {
-                                    kind,
-                                    srclang,
-                                    label,
-                                    src,
-                                    extracted_text: None,
-                                    untrusted_source: true,
+                                    .unwrap_or_else(|| infer_video_mime(src));
+                                sources.push(VideoSourceCandidate {
+                                    src: src.to_owned(),
+                                    mime_type,
                                 });
                             }
-                            _ => {}
                         }
+                        "track" => {
+                            let kind = child_el
+                                .attr("kind")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("subtitles")
+                                .to_ascii_lowercase();
+                            let srclang = child_el
+                                .attr("srclang")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            let label = child_el
+                                .attr("label")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            let src = child_el
+                                .attr("src")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+
+                            captions.push(VideoCaptionTrack {
+                                kind,
+                                srclang,
+                                label,
+                                src,
+                                extracted_text: None,
+                                untrusted_source: true,
+                            });
+                        }
+                        _ => {}
                     }
                 }
-
-                let primary_uri = sources
-                    .first()
-                    .map(|s| s.src.clone())
-                    .unwrap_or_else(|| source_uri.to_owned());
-                let primary_mime = sources
-                    .first()
-                    .map(|s| s.mime_type.clone())
-                    .unwrap_or_else(|| "video/mp4".to_owned());
-
-                let mut manifest = VideoManifest::new(
-                    primary_uri,
-                    VideoContainerFormat::HtmlEmbedded,
-                    primary_mime,
-                );
-                manifest.width = width;
-                manifest.height = height;
-                manifest.poster_uri = poster_uri;
-                manifest.sources = sources;
-                manifest.captions = captions;
-                manifests.push(manifest);
-                continue;
             }
+
+            let primary_uri = sources
+                .first()
+                .map(|s| s.src.clone())
+                .unwrap_or_else(|| source_uri.to_owned());
+            let primary_mime = sources
+                .first()
+                .map(|s| s.mime_type.clone())
+                .unwrap_or_else(|| "video/mp4".to_owned());
+
+            let mut manifest = VideoManifest::new(
+                primary_uri,
+                VideoContainerFormat::HtmlEmbedded,
+                primary_mime,
+            );
+            manifest.width = width;
+            manifest.height = height;
+            manifest.poster_uri = poster_uri;
+            manifest.sources = sources;
+            manifest.captions = captions;
+            manifests.push(manifest);
+            continue;
         }
 
         if depth < MAX_DOM_DEPTH {
@@ -863,12 +865,12 @@ pub fn extract_caption_text(raw: &str) -> String {
     let mut i = 0usize;
 
     // Skip WebVTT file header (and any attached header metadata until first blank line).
-    if let Some(first) = lines.first() {
-        if first.trim().starts_with("WEBVTT") {
-            i = 1;
-            while i < lines.len() && !lines[i].trim().is_empty() {
-                i += 1;
-            }
+    if let Some(first) = lines.first()
+        && first.trim().starts_with("WEBVTT")
+    {
+        i = 1;
+        while i < lines.len() && !lines[i].trim().is_empty() {
+            i += 1;
         }
     }
 
@@ -1363,10 +1365,10 @@ fn parse_mp4_mdhd(payload: &[u8], acc: &mut Mp4TrackAccumulator) {
         return;
     };
 
-    if let Some(packed) = read_be_u16(payload, lang_offset) {
-        if let Some(lang) = decode_iso639_packed(packed) {
-            acc.language = Some(lang);
-        }
+    if let Some(packed) = read_be_u16(payload, lang_offset)
+        && let Some(lang) = decode_iso639_packed(packed)
+    {
+        acc.language = Some(lang);
     }
 }
 
@@ -1417,33 +1419,36 @@ fn parse_mp4_stsd(
                 b"avc1" | b"avc3" | b"hev1" | b"hvc1" | b"av01" | b"vp08" | b"vp09" | b"encv"
             )
         {
-            if acc.width.is_none() {
-                if let Some(w) = read_be_u16(entry_payload, 24).filter(|&v| v > 0) {
-                    acc.width = Some(u32::from(w));
-                }
+            if acc.width.is_none()
+                && let Some(w) = read_be_u16(entry_payload, 24).filter(|&v| v > 0)
+            {
+                acc.width = Some(u32::from(w));
             }
-            if acc.height.is_none() {
-                if let Some(h) = read_be_u16(entry_payload, 26).filter(|&v| v > 0) {
-                    acc.height = Some(u32::from(h));
-                }
+            if acc.height.is_none()
+                && let Some(h) = read_be_u16(entry_payload, 26).filter(|&v| v > 0)
+            {
+                acc.height = Some(u32::from(h));
             }
         }
 
         // AudioSampleEntry channels (offset 16..18) and sample rate 16.16 fixed-point (24..28).
         if matches!(acc.handler_type.as_ref(), Some(b"soun"))
-            || matches!(&fourcc, b"mp4a" | b"Opus" | b"fLaC" | b"ac-3" | b"ec-3" | b"enca")
+            || matches!(
+                &fourcc,
+                b"mp4a" | b"Opus" | b"fLaC" | b"ac-3" | b"ec-3" | b"enca"
+            )
         {
-            if acc.channels.is_none() {
-                if let Some(ch) = read_be_u16(entry_payload, 16).filter(|&v| v > 0) {
-                    acc.channels = Some(ch);
-                }
+            if acc.channels.is_none()
+                && let Some(ch) = read_be_u16(entry_payload, 16).filter(|&v| v > 0)
+            {
+                acc.channels = Some(ch);
             }
-            if acc.sample_rate_hz.is_none() {
-                if let Some(sr_fp) = read_be_u32(entry_payload, 24) {
-                    let sr = sr_fp >> 16;
-                    if sr > 0 {
-                        acc.sample_rate_hz = Some(sr);
-                    }
+            if acc.sample_rate_hz.is_none()
+                && let Some(sr_fp) = read_be_u32(entry_payload, 24)
+            {
+                let sr = sr_fp >> 16;
+                if sr > 0 {
+                    acc.sample_rate_hz = Some(sr);
                 }
             }
         }
@@ -1468,9 +1473,9 @@ fn finalize_mp4_track(
         },
     };
 
-    let track_id = acc.track_id.unwrap_or_else(|| {
-        (manifest.video_tracks.len() + manifest.audio_tracks.len() + 1) as u32
-    });
+    let track_id = acc
+        .track_id
+        .unwrap_or_else(|| (manifest.video_tracks.len() + manifest.audio_tracks.len() + 1) as u32);
 
     match acc.handler_type.as_ref() {
         Some(b"vide") => {
@@ -1544,7 +1549,11 @@ fn decode_iso639_packed(packed: u16) -> Option<String> {
     if c1 == 0 || c2 == 0 || c3 == 0 {
         return None;
     }
-    let bytes = [c1.saturating_add(0x60), c2.saturating_add(0x60), c3.saturating_add(0x60)];
+    let bytes = [
+        c1.saturating_add(0x60),
+        c2.saturating_add(0x60),
+        c3.saturating_add(0x60),
+    ];
     if bytes.iter().all(|b| b.is_ascii_lowercase()) {
         String::from_utf8(bytes.to_vec()).ok()
     } else {
@@ -1730,10 +1739,10 @@ fn parse_ebml_info(data: &[u8], manifest: &mut VideoManifest, elements_seen: &mu
         };
         match id {
             EBML_ID_TIMESTAMPSCALE => {
-                if let Some(scale) = read_ebml_uint(payload) {
-                    if scale > 0 {
-                        timestamp_scale = scale;
-                    }
+                if let Some(scale) = read_ebml_uint(payload)
+                    && scale > 0
+                {
+                    timestamp_scale = scale;
                 }
             }
             EBML_ID_DURATION => {
@@ -1747,10 +1756,11 @@ fn parse_ebml_info(data: &[u8], manifest: &mut VideoManifest, elements_seen: &mu
         offset = next_offset;
     }
 
-    if let Some(dur) = raw_duration {
-        if dur.is_finite() && dur >= 0.0 {
-            manifest.duration_secs = Some((dur * timestamp_scale as f64) / 1_000_000_000.0);
-        }
+    if let Some(dur) = raw_duration
+        && dur.is_finite()
+        && dur >= 0.0
+    {
+        manifest.duration_secs = Some((dur * timestamp_scale as f64) / 1_000_000_000.0);
     }
 }
 
@@ -1866,9 +1876,8 @@ fn parse_ebml_track_entry(
         );
     }
 
-    let track_id = track_number.unwrap_or_else(|| {
-        (manifest.video_tracks.len() + manifest.audio_tracks.len() + 1) as u32
-    });
+    let track_id = track_number
+        .unwrap_or_else(|| (manifest.video_tracks.len() + manifest.audio_tracks.len() + 1) as u32);
 
     match track_type {
         Some(1) => {
@@ -2399,8 +2408,14 @@ mod tests {
 
         assert_eq!(manifests.len(), 1);
         let manifest = &manifests[0];
-        assert_eq!(manifest.container_format, VideoContainerFormat::HtmlEmbedded);
-        assert_eq!(manifest.source_uri, "https://cdn.example.org/walkthrough.webm");
+        assert_eq!(
+            manifest.container_format,
+            VideoContainerFormat::HtmlEmbedded
+        );
+        assert_eq!(
+            manifest.source_uri,
+            "https://cdn.example.org/walkthrough.webm"
+        );
         assert_eq!(manifest.mime_type, "video/webm");
         assert_eq!(manifest.width, Some(1280));
         assert_eq!(manifest.height, Some(720));
@@ -2409,7 +2424,10 @@ mod tests {
             Some("https://cdn.example.org/poster.jpg")
         );
         assert_eq!(manifest.sources.len(), 2);
-        assert_eq!(manifest.sources[1].src, "https://cdn.example.org/walkthrough.mp4");
+        assert_eq!(
+            manifest.sources[1].src,
+            "https://cdn.example.org/walkthrough.mp4"
+        );
         assert_eq!(manifest.captions.len(), 2);
         assert_eq!(manifest.captions[0].kind, "captions");
         assert_eq!(manifest.captions[0].srclang.as_deref(), Some("en"));
@@ -2425,10 +2443,12 @@ mod tests {
             manifest.keyframes[0].path.as_deref(),
             Some("https://cdn.example.org/poster.jpg")
         );
-        assert!(manifest
-            .diagnostics
-            .iter()
-            .any(|d| d.code == VideoDiagnosticCode::RawFrameDecodingDisabled));
+        assert!(
+            manifest
+                .diagnostics
+                .iter()
+                .any(|d| d.code == VideoDiagnosticCode::RawFrameDecodingDisabled)
+        );
     }
 
     #[test]
@@ -2472,10 +2492,12 @@ mod tests {
             drm_diags.len() >= 2,
             "expected both encv and pssh DRM diagnostics, got: {drm_diags:?}"
         );
-        assert!(drm_manifest
-            .diagnostics
-            .iter()
-            .any(|d| d.code == VideoDiagnosticCode::RawFrameDecodingDisabled));
+        assert!(
+            drm_manifest
+                .diagnostics
+                .iter()
+                .any(|d| d.code == VideoDiagnosticCode::RawFrameDecodingDisabled)
+        );
     }
 
     #[test]
@@ -2521,40 +2543,47 @@ mod tests {
         let empty = normalizer
             .normalize_container_bytes("file:///empty.mp4", Some("video/mp4"), &[])
             .expect("empty input must not error or panic");
-        assert!(empty
-            .diagnostics
-            .iter()
-            .any(|d| d.code == VideoDiagnosticCode::MalformedContainer));
+        assert!(
+            empty
+                .diagnostics
+                .iter()
+                .any(|d| d.code == VideoDiagnosticCode::MalformedContainer)
+        );
 
         // 2. Truncated MP4 with impossible box size (size = 4 < 8) and truncated header.
         let bad_mp4 = [0x00, 0x00, 0x00, 0x04, b'f', b't', b'y', b'p'];
         let parsed_bad = normalizer
             .normalize_container_bytes("file:///bad.mp4", Some("video/mp4"), &bad_mp4)
             .expect("malformed MP4 must not panic");
-        assert!(parsed_bad
-            .diagnostics
-            .iter()
-            .any(|d| d.code == VideoDiagnosticCode::MalformedContainer));
+        assert!(
+            parsed_bad
+                .diagnostics
+                .iter()
+                .any(|d| d.code == VideoDiagnosticCode::MalformedContainer)
+        );
 
         // 3. Truncated EBML header with invalid zero-byte VINT.
         let bad_ebml = [0x1A, 0x45, 0xDF, 0xA3, 0x00, 0xFF, 0xFF];
         let parsed_ebml = normalizer
             .normalize_container_bytes("file:///bad.webm", Some("video/webm"), &bad_ebml)
             .expect("malformed EBML must not panic");
-        assert!(parsed_ebml
-            .diagnostics
-            .iter()
-            .any(|d| d.code == VideoDiagnosticCode::MalformedContainer));
+        assert!(
+            parsed_ebml
+                .diagnostics
+                .iter()
+                .any(|d| d.code == VideoDiagnosticCode::MalformedContainer)
+        );
 
         // 4. Oversized container triggers SizeLimitExceeded.
         let oversized = vec![0u8; 128];
         let over = normalizer
             .normalize_container_bytes("file:///huge.mp4", Some("video/mp4"), &oversized)
             .expect("oversized container must return structured diagnostic");
-        assert!(over
-            .diagnostics
-            .iter()
-            .any(|d| d.code == VideoDiagnosticCode::SizeLimitExceeded));
+        assert!(
+            over.diagnostics
+                .iter()
+                .any(|d| d.code == VideoDiagnosticCode::SizeLimitExceeded)
+        );
     }
 
     #[test]
@@ -2583,9 +2612,8 @@ mod tests {
         );
 
         // Verify caption text integrates cleanly with VideoNormalizer + Bm25ChunkIndex + Bm25Slicer.
-        let normalizer = VideoNormalizer::new().with_limits(
-            VideoExtractionLimits::new().with_max_caption_bytes(1024),
-        );
+        let normalizer = VideoNormalizer::new()
+            .with_limits(VideoExtractionLimits::new().with_max_caption_bytes(1024));
         let mut track = VideoCaptionTrack {
             kind: "captions".to_owned(),
             srclang: Some("en".to_owned()),
@@ -2596,16 +2624,27 @@ mod tests {
         };
         let diags = normalizer.parse_caption_track(&mut track, webvtt);
         assert!(diags.is_empty());
-        assert!(track.extracted_text.as_deref().unwrap().contains("taint firewall"));
+        assert!(
+            track
+                .extracted_text
+                .as_deref()
+                .unwrap()
+                .contains("taint firewall")
+        );
 
-        let mut manifest =
-            VideoManifest::new("https://cdn.example.org/demo.mp4", VideoContainerFormat::Mp4, "video/mp4");
+        let mut manifest = VideoManifest::new(
+            "https://cdn.example.org/demo.mp4",
+            VideoContainerFormat::Mp4,
+            "video/mp4",
+        );
         manifest.captions.push(track);
         let searchable = manifest.searchable_text();
 
         let chunks = slice_markdown_into_chunks(&manifest.source_uri, &searchable, 64);
         let mut index = Bm25ChunkIndex::new().expect("bm25 index should initialize");
-        index.index_chunks(&chunks).expect("caption chunks should index");
+        index
+            .index_chunks(&chunks)
+            .expect("caption chunks should index");
         let hits = index
             .search("taint firewall", 3)
             .expect("bm25 search should succeed");
@@ -2665,10 +2704,12 @@ mod tests {
             Some("video/frame_0001.png")
         );
         assert!((manifest.keyframes[1].timestamp_secs - 5.0).abs() < 1e-6);
-        assert!(!manifest
-            .diagnostics
-            .iter()
-            .any(|d| d.code == VideoDiagnosticCode::RawFrameDecodingDisabled));
+        assert!(
+            !manifest
+                .diagnostics
+                .iter()
+                .any(|d| d.code == VideoDiagnosticCode::RawFrameDecodingDisabled)
+        );
 
         // Verify JSON serialization round-trip and Layer 1 entry conversion.
         let json = serde_json::to_string_pretty(&manifest).expect("manifest should serialize");

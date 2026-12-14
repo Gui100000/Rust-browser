@@ -78,9 +78,8 @@ fn tool_call(
 #[test]
 fn list_byok_providers_exposes_only_non_secret_metadata_in_v1_and_v2() {
     let (vault_config, _vault, raw_secret) = sample_vault_config();
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
-            .with_vault_config(vault_config.clone());
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
+        .with_vault_config(vault_config.clone());
 
     assert_eq!(orch.vault_config(), &vault_config);
 
@@ -147,9 +146,8 @@ fn list_byok_providers_exposes_only_non_secret_metadata_in_v1_and_v2() {
 #[test]
 fn untrusted_web_content_credential_access_is_denied_fail_closed_and_audited() {
     let (vault_config, _vault, raw_secret) = sample_vault_config();
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
-            .with_vault_config(vault_config);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
+        .with_vault_config(vault_config);
 
     let provider = LlmProviderId::new("openai").expect("valid provider id");
     let untrusted_actor = ActorIdentity::AnonymousUntrusted;
@@ -232,9 +230,8 @@ fn untrusted_web_content_credential_access_is_denied_fail_closed_and_audited() {
 #[test]
 fn external_tool_output_credential_access_triggers_waiting_for_human_gate_and_audit() {
     let (vault_config, _vault, _raw_secret) = sample_vault_config();
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
-            .with_vault_config(vault_config);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
+        .with_vault_config(vault_config);
 
     let gate = orch
         .tab_handoff_gate(TabId(1))
@@ -343,9 +340,8 @@ fn external_tool_output_credential_access_triggers_waiting_for_human_gate_and_au
 #[test]
 fn trusted_user_direct_byok_credential_access_returns_non_secret_metadata_only() {
     let (vault_config, _vault, raw_secret) = sample_vault_config();
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
-            .with_vault_config(vault_config);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
+        .with_vault_config(vault_config);
 
     let provider = LlmProviderId::new("openai").expect("valid provider id");
     let resolved = orch

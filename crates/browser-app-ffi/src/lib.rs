@@ -73,7 +73,7 @@
 #![warn(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 
@@ -171,7 +171,7 @@ where
 ///
 /// `out_handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
 /// properly aligned writable pointer to a `*mut BrowserAppHandle`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn browser_app_create(
     host_target: u32,
     execution_mode: u32,
@@ -222,7 +222,7 @@ pub unsafe extern "C" fn browser_app_create(
 ///
 /// `handle` must be either null or a valid pointer previously returned by [`browser_app_create`]
 /// that has not already been destroyed. The pointer must not be used after this call returns.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn browser_app_destroy(handle: *mut BrowserAppHandle) -> i32 {
     run_ffi_boundary(|| {
         if handle.is_null() {
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn browser_app_destroy(handle: *mut BrowserAppHandle) -> i
 ///
 /// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
 /// exclusively borrowed pointer returned by [`browser_app_create`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn browser_app_hot_swap_mode(
     handle: *mut BrowserAppHandle,
     execution_mode: u32,
@@ -268,7 +268,7 @@ pub unsafe extern "C" fn browser_app_hot_swap_mode(
 ///
 /// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
 /// exclusively borrowed pointer returned by [`browser_app_create`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn browser_app_handle_viewport_resize(
     handle: *mut BrowserAppHandle,
     width: u32,
@@ -308,7 +308,7 @@ pub unsafe extern "C" fn browser_app_handle_viewport_resize(
 /// - `handle` must be null or a valid, exclusively borrowed pointer from [`browser_app_create`].
 /// - `url_utf8` must be null or a valid pointer to a NUL-terminated UTF-8 C string.
 /// - `out_tab_id` must be null or a valid, writable pointer to a `u64`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn browser_app_open_tab(
     handle: *mut BrowserAppHandle,
     url_utf8: *const c_char,
@@ -354,11 +354,8 @@ pub unsafe extern "C" fn browser_app_open_tab(
 ///
 /// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
 /// exclusively borrowed pointer returned by [`browser_app_create`].
-#[no_mangle]
-pub unsafe extern "C" fn browser_app_close_tab(
-    handle: *mut BrowserAppHandle,
-    tab_id: u64,
-) -> i32 {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_close_tab(handle: *mut BrowserAppHandle, tab_id: u64) -> i32 {
     run_ffi_boundary(|| {
         if handle.is_null() {
             return FfiStatus::NullPointer;
@@ -382,7 +379,7 @@ pub unsafe extern "C" fn browser_app_close_tab(
 ///
 /// - `handle` must be null or a valid shared pointer from [`browser_app_create`].
 /// - `out_json` must be null or a valid, writable pointer to a `*mut c_char`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn browser_app_status_summary_json(
     handle: *const BrowserAppHandle,
     out_json: *mut *mut c_char,
@@ -427,7 +424,7 @@ pub unsafe extern "C" fn browser_app_status_summary_json(
 ///
 /// `ptr` must be either null or a pointer previously returned by
 /// [`browser_app_status_summary_json`] that has not already been freed.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn browser_app_string_free(ptr: *mut c_char) -> i32 {
     run_ffi_boundary(|| {
         if ptr.is_null() {
@@ -496,10 +493,7 @@ mod tests {
                 unsafe { browser_app_string_free(json_ptr) },
                 FfiStatus::Ok as i32
             );
-            assert_eq!(
-                unsafe { browser_app_destroy(handle) },
-                FfiStatus::Ok as i32
-            );
+            assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
         }
     }
 
@@ -543,7 +537,9 @@ mod tests {
             FfiStatus::NullPointer as i32
         );
         assert_eq!(
-            unsafe { browser_app_handle_viewport_resize(ptr::null_mut(), 390, 844, 3.0, 0, 0, 0, 0) },
+            unsafe {
+                browser_app_handle_viewport_resize(ptr::null_mut(), 390, 844, 3.0, 0, 0, 0, 0)
+            },
             FfiStatus::NullPointer as i32
         );
 
@@ -621,8 +617,8 @@ mod tests {
         assert_eq!(bad_tab_id, 0);
 
         // SSRF / dangerous URL rejected by NavigationPolicy.
-        let ssrf_url = CString::new("http://169.254.169.254/latest/meta-data/")
-            .expect("valid C string");
+        let ssrf_url =
+            CString::new("http://169.254.169.254/latest/meta-data/").expect("valid C string");
         assert_eq!(
             unsafe { browser_app_open_tab(handle, ssrf_url.as_ptr(), &mut bad_tab_id) },
             FfiStatus::NavigationBlocked as i32
@@ -670,10 +666,7 @@ mod tests {
             FfiStatus::TabNotFound as i32
         );
 
-        assert_eq!(
-            unsafe { browser_app_destroy(handle) },
-            FfiStatus::Ok as i32
-        );
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }
 
     #[test]

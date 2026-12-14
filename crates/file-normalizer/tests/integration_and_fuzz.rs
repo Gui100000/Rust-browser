@@ -169,7 +169,10 @@ fn integration_plain_text_and_universal_normalizer_error_handling() {
     assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
     assert_eq!(bundle.provenance, "https://example.org/notes.md");
     assert_eq!(bundle.code_blocks.len(), 1);
-    assert_eq!(bundle.code_blocks[0].content, "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}");
+    assert_eq!(
+        bundle.code_blocks[0].content,
+        "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}"
+    );
 
     let universal = UniversalNormalizer::new();
     assert!(universal.supports_mime("text/html; charset=utf-8"));
@@ -265,13 +268,20 @@ trailer << /Size 6 /Root 1 0 R >>\nstartxref\n405\n%%EOF\n";
 #[cfg(feature = "search")]
 #[test]
 fn feature_search_tantivy_bm25_ranks_multi_document_chunks() {
-    let doc_a = "# Taint Firewall\n\nFail-closed prompt injection boundary protecting credentials.\n";
+    let doc_a =
+        "# Taint Firewall\n\nFail-closed prompt injection boundary protecting credentials.\n";
     let doc_b = "# Layout Engine\n\nFlexbox and block layout geometry for visual grounding.\n";
     let mut chunks = slice_markdown_into_chunks("https://docs.test/security", doc_a, 64);
-    chunks.extend(slice_markdown_into_chunks("https://docs.test/layout", doc_b, 64));
+    chunks.extend(slice_markdown_into_chunks(
+        "https://docs.test/layout",
+        doc_b,
+        64,
+    ));
 
     let mut index = Bm25ChunkIndex::new().expect("tantivy index should initialize");
-    index.index_chunks(&chunks).expect("tantivy should index chunks");
+    index
+        .index_chunks(&chunks)
+        .expect("tantivy should index chunks");
 
     let security_hits = index
         .search("taint firewall credentials", 2)
@@ -383,4 +393,3 @@ fn debug_formatting_is_bounded_and_implemented_for_core_types() {
     let video_dbg = format!("{video:?}");
     assert!(video_dbg.contains("VideoNormalizer"));
 }
-

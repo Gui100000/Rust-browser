@@ -5,17 +5,17 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use browser_core::{
-    redact_sensitive_text, ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure,
-    AntiLoopCircuitBreaker, AuditEventKind, AuditOutcome, AuditRecord, AuditSink, ByokProviderRef,
-    CircuitBreakerStatus, ControlMode, CoreError, DefaultTaintFirewall, DeviceFormFactor,
-    DisabledTerminalBackend, HandoffController, HandoffReason, HandoffResolution, HandoffState,
-    HookDecision, InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent,
-    LifecycleHook, LlmProviderId, MerkleCircuitBreaker, NavigationPolicy,
-    PolicyCheckingWasiSandbox, RightsDecision, RightsMetadata, RightsPolicyEvaluator,
-    SandboxDecision, SandboxExecutionPolicy, SkillManifest, SkillRegistry, TabId, TaintDecision,
-    TaintFirewall, TerminalBackend, TerminalCommandRequest, TerminalCommandResult, TrustLevel,
-    ValidatedUrl, VaultConfig, WasiExecutionRequest, WasiResourceLimits, WasiSandbox,
-    DEFAULT_TERMINAL_OUTPUT_CAP_BYTES, DEFAULT_TERMINAL_TIMEOUT_MS,
+    ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
+    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, ByokProviderRef, CircuitBreakerStatus,
+    ControlMode, CoreError, DEFAULT_TERMINAL_OUTPUT_CAP_BYTES, DEFAULT_TERMINAL_TIMEOUT_MS,
+    DefaultTaintFirewall, DeviceFormFactor, DisabledTerminalBackend, HandoffController,
+    HandoffReason, HandoffResolution, HandoffState, HookDecision, InMemoryAuditSink,
+    InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook, LlmProviderId,
+    MerkleCircuitBreaker, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision,
+    RightsMetadata, RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy, SkillManifest,
+    SkillRegistry, TabId, TaintDecision, TaintFirewall, TerminalBackend, TerminalCommandRequest,
+    TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig, WasiExecutionRequest,
+    WasiResourceLimits, WasiSandbox, redact_sensitive_text,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
@@ -25,9 +25,9 @@ use crate::handoff_gate::HandoffWaitGate;
 use crate::protocol::{
     AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
     GroundingEndpoint, GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor,
-    InputRequestMode, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
-    McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionFilter,
-    MAX_HANDOFF_WAIT_CAP_SECS,
+    InputRequestMode, MAX_HANDOFF_WAIT_CAP_SECS, McpElicitationRequest, McpResourceSubscription,
+    McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent,
+    SubscriptionFilter,
 };
 
 /// Maximum number of concurrent active MCP resource subscriptions per orchestrator.
@@ -250,13 +250,15 @@ fn parse_optional_string_map(
         None | Some(serde_json::Value::Null) => Ok(BTreeMap::new()),
         Some(value) => {
             let obj = value.as_object().ok_or_else(|| {
-                AgentError::Protocol(format!("`{key}` must be a JSON object mapping strings to strings"))
+                AgentError::Protocol(format!(
+                    "`{key}` must be a JSON object mapping strings to strings"
+                ))
             })?;
             let mut out = BTreeMap::new();
             for (k, v) in obj {
-                let val_str = v.as_str().ok_or_else(|| {
-                    AgentError::Protocol(format!("`{key}.{k}` must be a string"))
-                })?;
+                let val_str = v
+                    .as_str()
+                    .ok_or_else(|| AgentError::Protocol(format!("`{key}.{k}` must be a string")))?;
                 out.insert(k.clone(), val_str.to_owned());
             }
             Ok(out)
@@ -281,9 +283,7 @@ pub(crate) fn parse_wasi_tool_arguments(
         Some(value) => Some(
             value
                 .as_str()
-                .ok_or_else(|| {
-                    AgentError::Protocol("`module_sha256` must be a string".to_owned())
-                })?
+                .ok_or_else(|| AgentError::Protocol("`module_sha256` must be a string".to_owned()))?
                 .to_owned(),
         ),
     };
@@ -333,9 +333,7 @@ pub(crate) fn parse_terminal_command_arguments(
         None | Some(serde_json::Value::Null) => DEFAULT_TERMINAL_OUTPUT_CAP_BYTES,
         Some(value) => {
             let raw = value.as_u64().ok_or_else(|| {
-                AgentError::Protocol(
-                    "`max_output_bytes` must be a non-negative integer".to_owned(),
-                )
+                AgentError::Protocol("`max_output_bytes` must be a non-negative integer".to_owned())
             })?;
             usize::try_from(raw).map_err(|_| {
                 AgentError::Protocol("`max_output_bytes` exceeds platform usize".to_owned())
@@ -474,15 +472,15 @@ pub(crate) fn extract_origin(url: &str) -> String {
         _ => None,
     };
 
-    if let Some(after_open) = authority.strip_prefix('[') {
-        if let Some((ipv6, remainder)) = after_open.split_once(']') {
-            let port_part = remainder.strip_prefix(':');
-            return match (port_part, default_port) {
-                (Some(port), Some(def)) if port == def => format!("{scheme}://[{ipv6}]"),
-                (Some(port), _) if !port.is_empty() => format!("{scheme}://[{ipv6}]:{port}"),
-                _ => format!("{scheme}://[{ipv6}]"),
-            };
-        }
+    if let Some(after_open) = authority.strip_prefix('[')
+        && let Some((ipv6, remainder)) = after_open.split_once(']')
+    {
+        let port_part = remainder.strip_prefix(':');
+        return match (port_part, default_port) {
+            (Some(port), Some(def)) if port == def => format!("{scheme}://[{ipv6}]"),
+            (Some(port), _) if !port.is_empty() => format!("{scheme}://[{ipv6}]:{port}"),
+            _ => format!("{scheme}://[{ipv6}]"),
+        };
     }
 
     if let Some((host, port)) = authority.rsplit_once(':') {
@@ -801,10 +799,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         };
         removed_tab.handoff_gate.notify_closed();
         self.active_handoff_tickets.remove(&tab_id);
-        if self.active_tab_id == tab_id {
-            if let Some(&next_id) = self.tabs.keys().next() {
-                self.active_tab_id = next_id;
-            }
+        if self.active_tab_id == tab_id
+            && let Some(&next_id) = self.tabs.keys().next()
+        {
+            self.active_tab_id = next_id;
         }
         Ok(())
     }
@@ -1084,14 +1082,19 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     Some(tab_id),
                     AuditEventKind::SensitiveAction,
                     audit_outcome_for_error(&agent_err),
-                    format!("desktop terminal command execution failed ({cmd_summary}): {agent_err}"),
+                    format!(
+                        "desktop terminal command execution failed ({cmd_summary}): {agent_err}"
+                    ),
                 );
                 Err(agent_err)
             }
         }
     }
 
-    fn resolve_byok_provider(&self, provider: &LlmProviderId) -> Result<ByokProviderRef, AgentError> {
+    fn resolve_byok_provider(
+        &self,
+        provider: &LlmProviderId,
+    ) -> Result<ByokProviderRef, AgentError> {
         let entry = self
             .vault_config
             .find_by_provider(provider)
@@ -1296,10 +1299,9 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
 
         if self.active_handoff_tickets.len() >= MAX_ACTIVE_HANDOFF_TICKETS
             && !self.active_handoff_tickets.contains_key(&tab_id)
+            && let Some(&oldest_tab) = self.active_handoff_tickets.keys().next()
         {
-            if let Some(&oldest_tab) = self.active_handoff_tickets.keys().next() {
-                self.active_handoff_tickets.remove(&oldest_tab);
-            }
+            self.active_handoff_tickets.remove(&oldest_tab);
         }
 
         self.active_handoff_tickets.insert(
@@ -1362,10 +1364,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         if let Some(ref prefix) = filter.resource_uri_prefix {
             validate_resource_uri_prefix(prefix)?;
         }
-        if let Some(tab_id) = filter.tab_id {
-            if !self.tabs.contains_key(&tab_id) {
-                return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
-            }
+        if let Some(tab_id) = filter.tab_id
+            && !self.tabs.contains_key(&tab_id)
+        {
+            return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
         }
         Ok(())
     }
@@ -1563,7 +1565,9 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             .get("handoff_id")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
-                AgentError::Protocol("resume_handoff requires string argument `handoff_id`".to_owned())
+                AgentError::Protocol(
+                    "resume_handoff requires string argument `handoff_id`".to_owned(),
+                )
             })?;
         let request_state = call
             .arguments
@@ -1761,10 +1765,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let current_url = self.engine.current_url().to_owned();
         let new_origin = extract_origin(&current_url);
         let current = self.engine.extract_semantic_graph();
-        let tab = self
-            .tabs
-            .get_mut(&target_tab)
-            .expect("resolved tab exists");
+        let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
         tab.last_url = current_url.clone();
         tab.last_origin = new_origin;
         tab.last_graph = current;
@@ -1920,7 +1921,8 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         actor: Option<ActorIdentity>,
         correlation_id: Option<String>,
     ) {
-        let entering_waiting = !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+        let entering_waiting =
+            !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
         if entering_waiting {
             let _ = self.hook_bus.dispatch(&LifecycleEvent::OnHandoff {
                 tab_id,
@@ -1975,7 +1977,8 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     pub fn emergency_stop(&mut self) {
         let tab_id = self.active_tab_id;
         let prompt = "Emergency stop activated by human operator; agent execution halted.";
-        let entering_waiting = !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
+        let entering_waiting =
+            !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
         if entering_waiting {
             let _ = self.hook_bus.dispatch(&LifecycleEvent::OnHandoff {
                 tab_id,
@@ -2031,14 +2034,15 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         };
 
         let next_mode = match self.handoff.state() {
-            HandoffState::WaitingForHuman { previous_mode, .. } => match (&resolution, override_mode)
-            {
-                (_, Some(explicit)) => explicit,
-                (HandoffResolution::Approved, None) => previous_mode,
-                (HandoffResolution::Denied { .. } | HandoffResolution::Cancelled, None) => {
-                    ControlMode::HumanGui
+            HandoffState::WaitingForHuman { previous_mode, .. } => {
+                match (&resolution, override_mode) {
+                    (_, Some(explicit)) => explicit,
+                    (HandoffResolution::Approved, None) => previous_mode,
+                    (HandoffResolution::Denied { .. } | HandoffResolution::Cancelled, None) => {
+                        ControlMode::HumanGui
+                    }
                 }
-            },
+            }
             HandoffState::Active { .. } => {
                 let err = CoreError::InvalidTransition(
                     "cannot resolve_handoff when not in WaitingForHuman state".to_owned(),
@@ -2128,10 +2132,9 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             let handoff_id = entry.ticket.handoff_id.clone();
             if self.completed_handoffs.len() >= MAX_ACTIVE_HANDOFF_TICKETS
                 && !self.completed_handoffs.contains_key(&handoff_id)
+                && let Some(oldest_id) = self.completed_handoff_order.pop_front()
             {
-                if let Some(oldest_id) = self.completed_handoff_order.pop_front() {
-                    self.completed_handoffs.remove(&oldest_id);
-                }
+                self.completed_handoffs.remove(&oldest_id);
             }
             self.completed_handoff_order.push_back(handoff_id.clone());
             self.completed_handoffs.insert(
@@ -2202,11 +2205,13 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     "circuit breaker tripped after {consecutive_no_op_actions} consecutive non-mutating actions (root_hash={root_hash})"
                 ),
             );
-            let _ = self.hook_bus.dispatch(&LifecycleEvent::OnCircuitBreakerTrip {
-                tab_id,
-                root_hash,
-                consecutive_repeats: consecutive_no_op_actions,
-            });
+            let _ = self
+                .hook_bus
+                .dispatch(&LifecycleEvent::OnCircuitBreakerTrip {
+                    tab_id,
+                    root_hash,
+                    consecutive_repeats: consecutive_no_op_actions,
+                });
             self.trigger_human_handoff_with_context(
                 tab_id,
                 HandoffReason::CircuitBreakerTripped,
@@ -2272,7 +2277,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let target_tab = self.resolve_tab_id(call.tab_id)?;
 
         let validated_nav_url = if matches!(call.tool_name.as_str(), "navigate" | "download") {
-            if let Some(url) = call.arguments.get("url").and_then(serde_json::Value::as_str) {
+            if let Some(url) = call
+                .arguments
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+            {
                 Some(self.validate_navigation_url(url)?)
             } else {
                 None
@@ -2347,10 +2356,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         bounded_semantic_diff_json(&diff, max_diff_nodes);
                     let root_hash = diff.current_root_hash;
                     let changed = !diff.is_empty();
-                    let tab = self
-                        .tabs
-                        .get_mut(&target_tab)
-                        .expect("resolved tab exists");
+                    let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
                     tab.last_url = current_url.clone();
                     tab.last_origin = new_origin;
                     tab.last_graph = current;
@@ -2413,10 +2419,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         call.trust,
                         correlation_id,
                     )?;
-                    let tab = self
-                        .tabs
-                        .get_mut(&target_tab)
-                        .expect("resolved tab exists");
+                    let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
                     tab.last_url = current_url.clone();
                     tab.last_origin = new_origin;
                     tab.last_graph = current;
@@ -2447,10 +2450,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 let refresh = parse_optional_bool(&call.arguments, "refresh", false)?;
                 let max_diff_nodes = parse_max_diff_nodes(&call.arguments)?;
                 let engine_url = self.engine.current_url().to_owned();
-                let tab = self
-                    .tabs
-                    .get_mut(&target_tab)
-                    .expect("resolved tab exists");
+                let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
                 if refresh || tab.last_diff.is_none() {
                     let current = if tab.last_url == engine_url {
                         self.engine.extract_semantic_graph()
@@ -2556,9 +2556,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     .ok_or_else(|| {
                         AgentError::Protocol("get_skill requires string argument `name`".to_owned())
                     })?;
-                let skill = self.skill_registry.get(name).ok_or_else(|| {
-                    AgentError::Protocol(format!("skill `{name}` not found"))
-                })?;
+                let skill = self
+                    .skill_registry
+                    .get(name)
+                    .ok_or_else(|| AgentError::Protocol(format!("skill `{name}` not found")))?;
                 Ok(McpToolResponse {
                     success: true,
                     payload: json!({
@@ -2631,9 +2632,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             "run_wasi_tool" => {
                 let (request, limits) = parse_wasi_tool_arguments(&call.arguments, call.trust)?;
                 let redacted_module_id = redact_sensitive_text(&request.module_id);
-                let decision =
-                    self.sandbox_policy
-                        .evaluate_wasi(self.device_form_factor, &request, &limits)?;
+                let decision = self.sandbox_policy.evaluate_wasi(
+                    self.device_form_factor,
+                    &request,
+                    &limits,
+                )?;
                 match decision {
                     SandboxDecision::Allow => {
                         let result = self
@@ -2763,9 +2766,8 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                             );
                             return Err(AgentError::TaintDenied(reason));
                         }
-                        let prompt = format!(
-                            "Human approval required to execute desktop {cmd_summary}"
-                        );
+                        let prompt =
+                            format!("Human approval required to execute desktop {cmd_summary}");
                         self.record_audit(
                             actor.clone(),
                             call.trust,
@@ -2831,7 +2833,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let target_tab = self.resolve_tab_id(command.tab_id)?;
 
         let validated_nav_url = if command.method == "Page.navigate" {
-            if let Some(url) = command.params.get("url").and_then(serde_json::Value::as_str) {
+            if let Some(url) = command
+                .params
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+            {
                 Some(self.validate_navigation_url(url)?)
             } else {
                 None
@@ -2841,7 +2847,13 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         };
 
         let sensitivity = classify_cdp_method(command.method.as_str());
-        self.enforce_taint_policy(command.trust, sensitivity, target_tab, actor, correlation_id)?;
+        self.enforce_taint_policy(
+            command.trust,
+            sensitivity,
+            target_tab,
+            actor,
+            correlation_id,
+        )?;
 
         match command.method.as_str() {
             "Page.navigate" => {
@@ -2886,10 +2898,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     command.trust,
                     correlation_id,
                 )?;
-                let tab = self
-                    .tabs
-                    .get_mut(&target_tab)
-                    .expect("resolved tab exists");
+                let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
                 tab.last_url = current_url.clone();
                 tab.last_origin = new_origin;
                 tab.last_graph = current;
@@ -2928,7 +2937,13 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let validated = self.validate_navigation_url(&request.url)?;
 
         let sensitivity = classify_grounding_request(&request);
-        self.enforce_taint_policy(request.trust, sensitivity, target_tab, actor, correlation_id)?;
+        self.enforce_taint_policy(
+            request.trust,
+            sensitivity,
+            target_tab,
+            actor,
+            correlation_id,
+        )?;
         self.enforce_rights_policy(validated.as_str(), None)?;
 
         self.dispatch_hook(
@@ -2973,32 +2988,30 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             correlation_id,
         )?;
 
-        let mut normalized_bundle = build_page_text_for_normalization(&current).and_then(|content| {
-            self.normalizer
-                .normalize(&NormalizationInput {
-                    source_uri: current_url.clone(),
-                    mime_type: "text/markdown".to_owned(),
-                    content,
-                })
-                .ok()
-        });
+        let mut normalized_bundle =
+            build_page_text_for_normalization(&current).and_then(|content| {
+                self.normalizer
+                    .normalize(&NormalizationInput {
+                        source_uri: current_url.clone(),
+                        mime_type: "text/markdown".to_owned(),
+                        content,
+                    })
+                    .ok()
+            });
 
         let page_rights = normalized_bundle
             .as_ref()
             .and_then(|bundle| bundle.rights_metadata.as_ref());
         if current_url != validated.as_str() || page_rights.is_some() {
             let decision = self.enforce_rights_policy(&current_url, page_rights)?;
-            if decision == RightsDecision::DisallowImageAi {
-                if let Some(bundle) = normalized_bundle.as_mut() {
-                    bundle.images.clear();
-                }
+            if decision == RightsDecision::DisallowImageAi
+                && let Some(bundle) = normalized_bundle.as_mut()
+            {
+                bundle.images.clear();
             }
         }
 
-        let tab = self
-            .tabs
-            .get_mut(&target_tab)
-            .expect("resolved tab exists");
+        let tab = self.tabs.get_mut(&target_tab).expect("resolved tab exists");
         tab.last_url = current_url.clone();
         tab.last_origin = new_origin;
         tab.last_graph = current;
@@ -3350,8 +3363,8 @@ mod tests {
         );
 
         for _ in 0..2 {
-            assert!(orch
-                .ground(GroundingRequest {
+            assert!(
+                orch.ground(GroundingRequest {
                     url: "https://example.org".to_owned(),
                     include_set_of_mark: false,
                     viewport_width: 1280,
@@ -3359,7 +3372,8 @@ mod tests {
                     trust: TrustLevel::UserDirect,
                     tab_id: None,
                 })
-                .is_ok());
+                .is_ok()
+            );
         }
 
         orch.tabs.get_mut(&TabId(1)).unwrap().last_graph.title = "sentinel-before-trip".to_owned();
@@ -3422,9 +3436,10 @@ mod tests {
 
         orch.resume_from_human(None).expect("resume should succeed");
         assert!(orch.subscriptions.iter().all(|s| !s.paused_for_human));
-        assert!(orch
-            .subscribe_resource("browser://session/dom-events")
-            .is_ok());
+        assert!(
+            orch.subscribe_resource("browser://session/dom-events")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3644,8 +3659,8 @@ mod tests {
             SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
 
         // Untrusted ReadOnly probe is allowed
-        assert!(orch
-            .handle_tool_call(McpToolCall {
+        assert!(
+            orch.handle_tool_call(McpToolCall {
                 tool_name: "noop_probe".to_owned(),
                 arguments: json!({}),
                 trust: TrustLevel::UntrustedWebContent,
@@ -3653,11 +3668,12 @@ mod tests {
                 actor: None,
                 correlation_id: None,
             })
-            .is_ok());
+            .is_ok()
+        );
 
         // TrustedSystem navigation succeeds
-        assert!(orch
-            .handle_tool_call(McpToolCall {
+        assert!(
+            orch.handle_tool_call(McpToolCall {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://trusted.example" }),
                 trust: TrustLevel::TrustedSystem,
@@ -3665,7 +3681,8 @@ mod tests {
                 actor: None,
                 correlation_id: None,
             })
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(orch.engine.current_url(), "https://trusted.example");
     }
 
@@ -4667,12 +4684,18 @@ mod tests {
 
     #[test]
     fn extract_origin_normalizes_scheme_host_and_default_ports() {
-        assert_eq!(extract_origin("https://Bank.Example:443/a"), "https://bank.example");
+        assert_eq!(
+            extract_origin("https://Bank.Example:443/a"),
+            "https://bank.example"
+        );
         assert_eq!(
             extract_origin("https://bank.example:8443/a"),
             "https://bank.example:8443"
         );
-        assert_eq!(extract_origin("http://example.org:80/x"), "http://example.org");
+        assert_eq!(
+            extract_origin("http://example.org:80/x"),
+            "http://example.org"
+        );
         assert_eq!(
             extract_origin("http://example.org:8080/x"),
             "http://example.org:8080"
@@ -4730,10 +4753,9 @@ mod tests {
                 correlation_id: None,
             })
             .expect("navigate with diff should succeed");
-        let diags_with_diff: Vec<CompatibilityDiagnostic> = serde_json::from_value(
-            nav_with_diff.payload["compatibility_diagnostics"].clone(),
-        )
-        .expect("compatibility_diagnostics should deserialize");
+        let diags_with_diff: Vec<CompatibilityDiagnostic> =
+            serde_json::from_value(nav_with_diff.payload["compatibility_diagnostics"].clone())
+                .expect("compatibility_diagnostics should deserialize");
         assert_eq!(diags_with_diff.len(), 1);
         assert_eq!(
             diags_with_diff[0].category,
@@ -4785,10 +4807,7 @@ mod tests {
                 TrustLevel::UserDirect,
             ))
             .expect("clean navigate should succeed");
-        assert_eq!(
-            clean_nav.payload["compatibility_diagnostics"],
-            json!([])
-        );
+        assert_eq!(clean_nav.payload["compatibility_diagnostics"], json!([]));
         let clean_ground = clean_orch
             .ground(GroundingRequest {
                 url: "https://docs.example/plain-2".to_owned(),
@@ -4818,7 +4837,9 @@ mod tests {
         graph.upsert_node(root);
 
         let mut timer = SemanticNode::new(NodeId(3), AriaRole::Generic, "12:00:00");
-        timer.attributes.insert("role".to_owned(), "timer".to_owned());
+        timer
+            .attributes
+            .insert("role".to_owned(), "timer".to_owned());
         graph.upsert_node(timer);
 
         let mut polite = SemanticNode::new(NodeId(4), AriaRole::Generic, "Active users: 10");
@@ -4940,8 +4961,8 @@ mod tests {
         ] {
             let evaluator =
                 RightsPolicyEvaluator::new(DEFAULT_RIGHTS_USER_AGENT, Arc::new(fetcher.clone()));
-            let mut orch =
-                SharedStateOrchestrator::new(MockWebEngine::new(), mode).with_rights_evaluator(evaluator);
+            let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), mode)
+                .with_rights_evaluator(evaluator);
             let initial_url = orch.engine.current_url().to_owned();
 
             // 1. Disallowed robots.txt path blocked across MCP, CDP, and Grounding.
@@ -4994,7 +5015,10 @@ mod tests {
                     TrustLevel::UserDirect,
                 ))
                 .expect_err("MCP navigate must block tdmrep.json-reserved path");
-            assert!(matches!(mcp_tdm_err, AgentError::RightsOptOutBlocked { .. }));
+            assert!(matches!(
+                mcp_tdm_err,
+                AgentError::RightsOptOutBlocked { .. }
+            ));
 
             let cdp_tdm_err = orch
                 .dispatch_cdp(CdpCommand {
@@ -5007,7 +5031,10 @@ mod tests {
                     correlation_id: None,
                 })
                 .expect_err("CDP Page.navigate must block tdmrep.json-reserved path");
-            assert!(matches!(cdp_tdm_err, AgentError::RightsOptOutBlocked { .. }));
+            assert!(matches!(
+                cdp_tdm_err,
+                AgentError::RightsOptOutBlocked { .. }
+            ));
 
             let ground_tdm_err = orch
                 .ground(GroundingRequest {
@@ -5019,7 +5046,10 @@ mod tests {
                     tab_id: None,
                 })
                 .expect_err("GroundingEndpoint::ground must block tdmrep.json-reserved path");
-            assert!(matches!(ground_tdm_err, AgentError::RightsOptOutBlocked { .. }));
+            assert!(matches!(
+                ground_tdm_err,
+                AgentError::RightsOptOutBlocked { .. }
+            ));
 
             // Engine never navigated to any blocked URL.
             assert_eq!(orch.engine.current_url(), initial_url);
@@ -5191,9 +5221,14 @@ mod tests {
 
         let landed = orch
             .navigate_human("https://publisher.example/article", None)
-            .expect("interactive HumanGui navigation must not be blocked by robots.txt/tdmrep.json");
+            .expect(
+                "interactive HumanGui navigation must not be blocked by robots.txt/tdmrep.json",
+            );
         assert_eq!(landed, "https://publisher.example/article");
-        assert_eq!(orch.engine.current_url(), "https://publisher.example/article");
+        assert_eq!(
+            orch.engine.current_url(),
+            "https://publisher.example/article"
+        );
 
         // Switching to AutonomousAgent and attempting automated grounding of the same URL blocks.
         orch.switch_control_mode(ControlMode::AutonomousAgent);
@@ -5225,8 +5260,7 @@ mod tests {
             ActionSensitivity::CredentialAccess
         );
 
-        let orch =
-            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        let orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
         assert!(orch.vault_config().is_empty());
     }
 }

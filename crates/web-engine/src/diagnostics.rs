@@ -280,20 +280,22 @@ mod tests {
         let doc = DomDocument::parse_html(html);
         let diags = CompatibilityAnalyzer::analyze_document(&doc);
 
-        assert!(diags
-            .iter()
-            .any(|d| d.category == WebFeatureCategory::ProprietaryDrm
-                && d.severity == CompatibilitySeverity::Unsupported));
-        assert!(diags
-            .iter()
-            .any(|d| d.category == WebFeatureCategory::NonStandardCss
-                && d.feature == "-webkit-box"));
-        assert!(diags
-            .iter()
-            .any(|d| d.category == WebFeatureCategory::LegacyWebApi
-                && d.feature == "document.write"));
-        assert!(diags
-            .iter()
-            .any(|d| d.category == WebFeatureCategory::LegacyWebApi && d.feature == "<embed>"));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.category == WebFeatureCategory::ProprietaryDrm
+                    && d.severity == CompatibilitySeverity::Unsupported)
+        );
+        assert!(diags.iter().any(
+            |d| d.category == WebFeatureCategory::NonStandardCss && d.feature == "-webkit-box"
+        ));
+        assert!(diags.iter().any(
+            |d| d.category == WebFeatureCategory::LegacyWebApi && d.feature == "document.write"
+        ));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.category == WebFeatureCategory::LegacyWebApi && d.feature == "<embed>")
+        );
     }
 }

@@ -2,6 +2,7 @@
 name = "file-normalizer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -25,3 +26,6 @@ yolowdoc = { workspace = true, optional = true }
 yolowpdf = { workspace = true, optional = true }
 tantivy = { workspace = true, optional = true }
 ocrs = { workspace = true, optional = true }
+
+[lints]
+workspace = true

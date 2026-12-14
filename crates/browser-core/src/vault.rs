@@ -76,10 +76,10 @@ fn validate_vault_key_handle(raw: &str) -> Result<(), CoreError> {
             "vault key handle must not contain '..' path traversal sequences".to_owned(),
         ));
     }
-    if !raw.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b':' | b'/')
-    }) {
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
         return Err(CoreError::ConfigError(
             "vault key handle may only contain ASCII alphanumerics and '-', '_', '.', ':', '/'"
                 .to_owned(),
@@ -318,7 +318,9 @@ impl VaultConfig {
     /// Returns the first [`ByokProviderRef`] matching `provider`, if any.
     #[must_use]
     pub fn find_by_provider(&self, provider: &LlmProviderId) -> Option<&ByokProviderRef> {
-        self.providers.iter().find(|entry| &entry.provider == provider)
+        self.providers
+            .iter()
+            .find(|entry| &entry.provider == provider)
     }
 
     /// Returns the first [`ByokProviderRef`] matching `handle`, if any.
@@ -775,7 +777,11 @@ mod tests {
     }
 
     impl ApiKeyVault for CountingSpyVault {
-        fn store_key(&self, handle: &VaultKeyHandle, secret: SecretApiKey) -> Result<(), CoreError> {
+        fn store_key(
+            &self,
+            handle: &VaultKeyHandle,
+            secret: SecretApiKey,
+        ) -> Result<(), CoreError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.inner.store_key(handle, secret)
         }
@@ -798,7 +804,13 @@ mod tests {
 
     #[test]
     fn provider_id_validation_accepts_slugs_and_rejects_invalid_values() {
-        for valid in ["a", "openai", "anthropic", "google-gemini", "azure_openai_2"] {
+        for valid in [
+            "a",
+            "openai",
+            "anthropic",
+            "google-gemini",
+            "azure_openai_2",
+        ] {
             let id = LlmProviderId::new(valid).expect("valid provider slug");
             assert_eq!(id.as_str(), valid);
             assert_eq!(id.to_string(), valid);

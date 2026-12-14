@@ -1,6 +1,6 @@
 //! UI view model for the Human <-> AI Handoff switch and Emergency Stop indicator.
 
-use browser_core::{default_ui_language, ControlMode, HandoffReason, HandoffState};
+use browser_core::{ControlMode, HandoffReason, HandoffState, default_ui_language};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::StatusAnnouncement;

@@ -45,9 +45,8 @@ fn public_reexports_are_send_sync_and_dyn_compatible() {
 fn sixteen_concurrent_mock_tabs_maintain_independent_state_and_mutations() {
     const TABS: usize = 16;
     let factory = AsyncMockWebEngineFactory::new();
-    let engines: Vec<AsyncMockWebEngine> = (0..TABS)
-        .map(|i| factory.create_engine(i as u64))
-        .collect();
+    let engines: Vec<AsyncMockWebEngine> =
+        (0..TABS).map(|i| factory.create_engine(i as u64)).collect();
 
     std::thread::scope(|scope| {
         for (i, engine) in engines.iter().enumerate() {

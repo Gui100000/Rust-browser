@@ -1,9 +1,7 @@
 //! Granular user-facing settings model bridging `browser-ui` and [`browser_core::BrowserConfig`].
 
 pub use browser_core::AgentAutonomyLevel;
-use browser_core::{
-    default_ui_language, validate_bcp47_tag, BrowserConfig, ShortcutBindingConfig,
-};
+use browser_core::{BrowserConfig, ShortcutBindingConfig, default_ui_language, validate_bcp47_tag};
 use serde::{Deserialize, Serialize};
 
 use crate::input::{ShortcutAction, ShortcutBinding, ShortcutMap};
@@ -49,20 +47,20 @@ impl GranularSettingsModel {
     pub fn from_config(config: &BrowserConfig) -> Self {
         let mut shortcuts = ShortcutMap::default();
         for (action_key, binding_cfg) in &config.shortcuts {
-            if let Some(action) = ShortcutAction::from_config_key(action_key) {
-                if !binding_cfg.key.trim().is_empty() {
-                    shortcuts.remap(
-                        action,
-                        ShortcutBinding {
-                            key: binding_cfg.key.clone(),
-                            ctrl: binding_cfg.ctrl,
-                            alt: binding_cfg.alt,
-                            shift: binding_cfg.shift,
-                            meta: binding_cfg.meta,
-                            enabled: binding_cfg.enabled,
-                        },
-                    );
-                }
+            if let Some(action) = ShortcutAction::from_config_key(action_key)
+                && !binding_cfg.key.trim().is_empty()
+            {
+                shortcuts.remap(
+                    action,
+                    ShortcutBinding {
+                        key: binding_cfg.key.clone(),
+                        ctrl: binding_cfg.ctrl,
+                        alt: binding_cfg.alt,
+                        shift: binding_cfg.shift,
+                        meta: binding_cfg.meta,
+                        enabled: binding_cfg.enabled,
+                    },
+                );
             }
         }
 
@@ -88,7 +86,10 @@ impl GranularSettingsModel {
         config.accessibility.high_contrast_mode = self.high_contrast_mode;
         config.accessibility.font_scale = self.sanitized_font_scale();
         config.accessibility.prefers_reduced_motion = self.prefers_reduced_motion;
-        config.accessibility.ui_language.clone_from(&self.ui_language);
+        config
+            .accessibility
+            .ui_language
+            .clone_from(&self.ui_language);
         config.shortcuts = self
             .shortcuts
             .bindings
@@ -251,7 +252,9 @@ mod tests {
         ui.disable_shortcut(ShortcutAction::EmergencyStop);
         ui.apply_to_config(&mut cfg);
 
-        let toml = cfg.to_toml().expect("config with shortcuts should serialize");
+        let toml = cfg
+            .to_toml()
+            .expect("config with shortcuts should serialize");
         let parsed_cfg =
             BrowserConfig::from_toml(&toml).expect("config with shortcuts should deserialize");
         let reloaded = GranularSettingsModel::from_config(&parsed_cfg);
@@ -290,8 +293,8 @@ mod tests {
             ctrl = true
             enabled = true
         "#;
-        let cfg = BrowserConfig::from_toml(partial_toml)
-            .expect("partial [shortcuts] TOML should parse");
+        let cfg =
+            BrowserConfig::from_toml(partial_toml).expect("partial [shortcuts] TOML should parse");
         let ui = GranularSettingsModel::from_config(&cfg);
 
         // Overridden action reflects the TOML value (and inherits Cmd/Meta aliasing).

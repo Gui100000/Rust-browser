@@ -256,7 +256,11 @@ mod tests {
     #[test]
     fn empty_mime_type_and_zero_dimensions_are_sanitized() {
         let describer = MetadataFallbackDescriber;
-        for (width, height) in [(Some(0), Some(256)), (Some(256), Some(0)), (Some(0), Some(0))] {
+        for (width, height) in [
+            (Some(0), Some(256)),
+            (Some(256), Some(0)),
+            (Some(0), Some(0)),
+        ] {
             let meta = MediaMetadata {
                 uri: "https://example.org/blob".to_owned(),
                 kind: MediaKind::Image,

@@ -2,6 +2,7 @@
 name = "web-engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -25,3 +26,6 @@ boa_engine = { workspace = true, optional = true }
 taffy = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
 adblock = { workspace = true, optional = true }
+
+[lints]
+workspace = true

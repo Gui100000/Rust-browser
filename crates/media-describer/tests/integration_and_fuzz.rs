@@ -99,7 +99,10 @@ fn trait_object_describes_all_modalities_and_enforces_uri_validation() {
 
 #[test]
 fn metadata_and_description_implement_serde_and_equality_contracts() {
-    fn assert_serde_bounds<T: serde::Serialize + serde::de::DeserializeOwned + Clone + PartialEq>() {}
+    fn assert_serde_bounds<
+        T: serde::Serialize + serde::de::DeserializeOwned + Clone + PartialEq,
+    >() {
+    }
     assert_serde_bounds::<MediaKind>();
     assert_serde_bounds::<MediaMetadata>();
     assert_serde_bounds::<MediaDescription>();

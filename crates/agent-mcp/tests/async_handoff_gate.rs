@@ -47,8 +47,7 @@ fn poll_once<F: Future + Unpin>(fut: &mut F, counter: &Arc<CountingWake>) -> Pol
 
 #[test]
 fn handoff_wait_future_is_pending_during_waiting_for_human_and_wakes_once_on_resume_and_resolve() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
     let gate = orch
         .tab_handoff_gate(TabId(1))
         .expect("default TabId(1) should have a handoff gate");
@@ -115,8 +114,7 @@ fn handoff_wait_future_is_pending_during_waiting_for_human_and_wakes_once_on_res
 
 #[test]
 fn emergency_stop_suspends_active_tab_gate_and_resumes_cleanly() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
     let gate = orch
         .tab_handoff_gate(TabId(1))
         .expect("TabId(1) gate should exist");
@@ -140,8 +138,7 @@ fn emergency_stop_suspends_active_tab_gate_and_resumes_cleanly() {
 
 #[test]
 fn per_tab_isolation_suspending_or_closing_tab_2_does_not_suspend_tab_1() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
     orch.register_tab(TabId(2));
 
     let gate1 = orch
@@ -197,8 +194,7 @@ fn per_tab_isolation_suspending_or_closing_tab_2_does_not_suspend_tab_1() {
 
 #[test]
 fn cancellation_of_1000_pending_waiters_leaves_zero_active_waiters() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
     orch.trigger_human_handoff(TabId(1), HandoffReason::TwoFactorAuth, "Complete 2FA");
     let gate = orch
         .tab_handoff_gate(TabId(1))
@@ -285,7 +281,10 @@ fn sync_orchestrator_async_adapter_completes_protocols_and_awaits_gate_without_h
 
     let wait_counter = CountingWake::new();
     let mut wait_fut = adapter.wait_for_handoff_resolution(TabId(1));
-    assert!(matches!(poll_once(&mut wait_fut, &wait_counter), Poll::Pending));
+    assert!(matches!(
+        poll_once(&mut wait_fut, &wait_counter),
+        Poll::Pending
+    ));
     assert_eq!(wait_counter.count(), 0);
 
     // If the mutex were held across `.await`, `try_lock()` here would fail with WouldBlock!

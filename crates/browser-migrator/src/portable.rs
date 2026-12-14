@@ -452,9 +452,11 @@ fn decrypt_envelope_to_json(
         MigrationError::Decryption("unexpected nonce length in encrypted bundle".to_owned())
     })?;
 
-    let ciphertext = BASE64_STANDARD.decode(&envelope.ciphertext_b64).map_err(|_| {
-        MigrationError::Decryption("invalid Base64 ciphertext in envelope".to_owned())
-    })?;
+    let ciphertext = BASE64_STANDARD
+        .decode(&envelope.ciphertext_b64)
+        .map_err(|_| {
+            MigrationError::Decryption("invalid Base64 ciphertext in envelope".to_owned())
+        })?;
     if ciphertext.len() < AEAD_TAG_LEN {
         return Err(MigrationError::Decryption(
             "ciphertext is shorter than required authentication tag".to_owned(),

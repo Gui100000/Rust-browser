@@ -3,7 +3,7 @@
 //! human-intervention gates with keyboard-activatable options, a safe default focus target,
 //! assertive announcements, and safe Escape dismissal.
 
-use browser_core::{default_ui_language, DeviceFormFactor, HandoffReason, TaintDecision};
+use browser_core::{DeviceFormFactor, HandoffReason, TaintDecision, default_ui_language};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{AccessibleRole, StatusAnnouncement};
@@ -293,11 +293,14 @@ impl SafetyPromptModel {
                 let pad_x = 16_u32.min(host.width / 8);
                 let inner_w = host.width.saturating_sub(pad_x.saturating_mul(2));
                 let btn_w = inner_w.max(min_target.min(host.width));
-                let btn_x = host
-                    .x
-                    .saturating_add(host.width.saturating_sub(btn_w) / 2);
+                let btn_x = host.x.saturating_add(host.width.saturating_sub(btn_w) / 2);
 
-                let gap_y = if action_count > 1 && host.height >= min_target.saturating_mul(action_count_u32).saturating_add(12) {
+                let gap_y = if action_count > 1
+                    && host.height
+                        >= min_target
+                            .saturating_mul(action_count_u32)
+                            .saturating_add(12)
+                {
                     12_u32
                 } else {
                     0_u32
@@ -407,7 +410,9 @@ impl SafetyPromptModel {
                     .saturating_add(buttons_total_h)
                     .saturating_add(pad_bottom)
                     .min(safe.height);
-                let dialog_x = safe.x.saturating_add(safe.width.saturating_sub(dialog_w) / 2);
+                let dialog_x = safe
+                    .x
+                    .saturating_add(safe.width.saturating_sub(dialog_w) / 2);
                 let dialog_y = safe
                     .y
                     .saturating_add(safe.height.saturating_sub(dialog_h) / 2);
@@ -436,9 +441,7 @@ impl SafetyPromptModel {
                             cursor_x = cursor_x.saturating_add(btn_w_row).saturating_add(gap);
                         }
                     } else {
-                        let base_h = buttons_total_h
-                            .checked_div(action_count_u32)
-                            .unwrap_or(0);
+                        let base_h = buttons_total_h.checked_div(action_count_u32).unwrap_or(0);
                         let gap_y = action_count_u32
                             .checked_sub(1)
                             .and_then(|gaps| {
@@ -447,8 +450,7 @@ impl SafetyPromptModel {
                                     .checked_div(gaps)
                             })
                             .unwrap_or(0);
-                        let total_gaps =
-                            gap_y.saturating_mul(action_count_u32.saturating_sub(1));
+                        let total_gaps = gap_y.saturating_mul(action_count_u32.saturating_sub(1));
                         let btn_h = buttons_total_h
                             .saturating_sub(total_gaps)
                             .checked_div(action_count_u32)

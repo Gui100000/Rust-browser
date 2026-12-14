@@ -29,10 +29,10 @@ use crate::semantic::{
     AriaRole, BoundingBox, NodeId, NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode,
     extract_semantic_graph_from_dom,
 };
-#[cfg(feature = "wasmi")]
-use crate::wasm::WasmiRuntime;
 #[cfg(any(not(feature = "wasmi"), test))]
 use crate::wasm::ValidatingWasmRuntime;
+#[cfg(feature = "wasmi")]
+use crate::wasm::WasmiRuntime;
 use crate::wasm::{WasmExecutionLimits, WasmRuntime, WasmRuntimeKind};
 
 /// Errors produced by a [`WebEngineBackend`] implementation.
@@ -101,10 +101,9 @@ fn push_diagnostic_dedup(
     diagnostics: &mut Vec<CompatibilityDiagnostic>,
     diag: CompatibilityDiagnostic,
 ) {
-    if !diagnostics
-        .iter()
-        .any(|d| d.category == diag.category && d.severity == diag.severity && d.feature == diag.feature)
-    {
+    if !diagnostics.iter().any(|d| {
+        d.category == diag.category && d.severity == diag.severity && d.feature == diag.feature
+    }) {
         diagnostics.push(diag);
     }
 }
@@ -153,7 +152,10 @@ impl Default for EngineNavigationPolicy {
 enum ValidatedTarget {
     AboutBlank,
     Network(String),
-    LocalFile { url: String, canonical_path: PathBuf },
+    LocalFile {
+        url: String,
+        canonical_path: PathBuf,
+    },
 }
 
 impl EngineNavigationPolicy {
@@ -205,7 +207,9 @@ impl EngineNavigationPolicy {
             if self.allow_about_blank {
                 return Ok(ValidatedTarget::AboutBlank);
             }
-            return Err(Self::blocked("about:blank navigation is disabled by policy"));
+            return Err(Self::blocked(
+                "about:blank navigation is disabled by policy",
+            ));
         }
 
         let Some((scheme_raw, after_scheme)) = trimmed.split_once(':') else {
@@ -243,9 +247,7 @@ impl EngineNavigationPolicy {
             };
             if !remainder.is_empty() {
                 let Some(port_str) = remainder.strip_prefix(':') else {
-                    return Err(Self::blocked(
-                        "URL has an invalid IPv6 host/port separator",
-                    ));
+                    return Err(Self::blocked("URL has an invalid IPv6 host/port separator"));
                 };
                 if port_str.is_empty()
                     || !port_str.bytes().all(|b| b.is_ascii_digit())
@@ -304,11 +306,12 @@ impl EngineNavigationPolicy {
             return Err(Self::blocked("URL contains an empty domain label"));
         }
 
-        if normalized
-            .rsplit('.')
-            .next()
-            .is_some_and(|last_label| last_label.bytes().next().is_some_and(|b| b.is_ascii_digit()))
-        {
+        if normalized.rsplit('.').next().is_some_and(|last_label| {
+            last_label
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit())
+        }) {
             return Err(Self::blocked("URL uses a non-canonical numeric host"));
         }
 
@@ -451,9 +454,9 @@ fn normalize_canonical_path(path: &Path, windows_semantics: bool) -> Result<Path
     if !windows_semantics {
         return Ok(path.to_path_buf());
     }
-    let path_str = path.to_str().ok_or_else(|| {
-        EngineNavigationPolicy::blocked("file:// target path is not valid UTF-8")
-    })?;
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| EngineNavigationPolicy::blocked("file:// target path is not valid UTF-8"))?;
     let stripped = strip_windows_verbatim_prefix(path_str)?;
     Ok(PathBuf::from(stripped))
 }
@@ -463,9 +466,9 @@ fn format_canonical_file_url(path: &Path, windows_semantics: bool) -> Result<Str
     if !windows_semantics {
         return Ok(format!("file://{}", path.display()));
     }
-    let path_str = path.to_str().ok_or_else(|| {
-        EngineNavigationPolicy::blocked("file:// target path is not valid UTF-8")
-    })?;
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| EngineNavigationPolicy::blocked("file:// target path is not valid UTF-8"))?;
     let stripped = strip_windows_verbatim_prefix(path_str)?;
     let normalized = stripped.replace('\\', "/");
     Ok(format!("file:///{normalized}"))
@@ -511,11 +514,7 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(v4);
     }
 
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || is_unique_local
-        || is_link_local
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_unique_local || is_link_local
 }
 
 /// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent DOM injection when
@@ -727,10 +726,10 @@ impl SemanticGraph {
                 node,
             } => {
                 let inserted_id = node.id;
-                if let Some(pid) = parent_id {
-                    if !self.nodes.contains_key(pid) {
-                        return false;
-                    }
+                if let Some(pid) = parent_id
+                    && !self.nodes.contains_key(pid)
+                {
+                    return false;
                 }
                 self.upsert_node(node.clone());
                 if let Some(pid) = *parent_id {
@@ -751,11 +750,11 @@ impl SemanticGraph {
                 if !self.nodes.contains_key(node_id) {
                     return false;
                 }
-                if let Some(pid) = self.parent_of(*node_id) {
-                    if let Some(mut parent) = self.nodes.get(&pid).cloned() {
-                        parent.children.retain(|&c| c != *node_id);
-                        self.upsert_node(parent);
-                    }
+                if let Some(pid) = self.parent_of(*node_id)
+                    && let Some(mut parent) = self.nodes.get(&pid).cloned()
+                {
+                    parent.children.retain(|&c| c != *node_id);
+                    self.upsert_node(parent);
                 }
                 let mut stack = vec![(*node_id, 0usize)];
                 let mut visited = HashSet::new();
@@ -815,13 +814,12 @@ impl SemanticGraph {
                 if node_id == new_parent_id || self.is_ancestor_of(*node_id, *new_parent_id) {
                     return false;
                 }
-                if let Some(old_pid) = self.parent_of(*node_id) {
-                    if old_pid != *new_parent_id {
-                        if let Some(mut old_parent) = self.nodes.get(&old_pid).cloned() {
-                            old_parent.children.retain(|&c| c != *node_id);
-                            self.upsert_node(old_parent);
-                        }
-                    }
+                if let Some(old_pid) = self.parent_of(*node_id)
+                    && old_pid != *new_parent_id
+                    && let Some(mut old_parent) = self.nodes.get(&old_pid).cloned()
+                {
+                    old_parent.children.retain(|&c| c != *node_id);
+                    self.upsert_node(old_parent);
                 }
                 if let Some(mut new_parent) = self.nodes.get(new_parent_id).cloned() {
                     new_parent.children.retain(|&c| c != *node_id);
@@ -966,7 +964,8 @@ impl PureRustWebEngine {
         #[cfg(not(feature = "js"))]
         let js_runtime: Box<dyn JsRuntime> = Box::new(crate::js::DisabledJsRuntime);
 
-        let dom = DomDocument::parse_html("<html><head><title>Blank</title></head><body></body></html>");
+        let dom =
+            DomDocument::parse_html("<html><head><title>Blank</title></head><body></body></html>");
         let viewport = LayoutViewport::default();
         let bounds = compute_layout_with_scale(&dom, viewport);
         let graph = extract_semantic_graph_from_dom("about:blank", &dom, &bounds);
@@ -1468,17 +1467,16 @@ impl WebEngineBackend for MockWebEngine {
             ValidatedTarget::AboutBlank => "about:blank".to_owned(),
             ValidatedTarget::Network(u) | ValidatedTarget::LocalFile { url: u, .. } => u,
         };
-        if self.adblock_enabled {
-            if let Some(rule) = self
+        if self.adblock_enabled
+            && let Some(rule) = self
                 .adblock_rules
                 .iter()
                 .find(|rule| !rule.is_empty() && validated_url.contains(rule.as_str()))
-            {
-                return Err(EngineError::RequestBlocked {
-                    url: validated_url,
-                    rule: rule.clone(),
-                });
-            }
+        {
+            return Err(EngineError::RequestBlocked {
+                url: validated_url,
+                rule: rule.clone(),
+            });
         }
         self.url = validated_url.clone();
         let mut graph = SemanticGraph::new(validated_url.clone(), format!("Page: {validated_url}"));
@@ -1644,7 +1642,10 @@ pub trait AsyncWebEngineBackend: Send + Sync {
     ///
     /// The default implementation is a no-op returning `Ok(0)` for backends that do not accept
     /// externally injected DOM mutations.
-    fn sync_mutations(&self, _mutations: &[DomMutation]) -> BoxFuture<'_, Result<usize, EngineError>> {
+    fn sync_mutations(
+        &self,
+        _mutations: &[DomMutation],
+    ) -> BoxFuture<'_, Result<usize, EngineError>> {
         Box::pin(async move { Ok(0) })
     }
 
@@ -1662,9 +1663,11 @@ pub trait AsyncWebEngineBackend: Send + Sync {
             } else {
                 None
             };
-            let viewport = som.as_ref().map_or_else(LayoutViewport::default, |overlay| {
-                LayoutViewport::from_dimensions(overlay.viewport_width, overlay.viewport_height)
-            });
+            let viewport = som
+                .as_ref()
+                .map_or_else(LayoutViewport::default, |overlay| {
+                    LayoutViewport::from_dimensions(overlay.viewport_width, overlay.viewport_height)
+                });
             AutoFallbackRenderer::new(mode).render_png(&graph, som.as_ref(), viewport)
         })
     }
@@ -1817,7 +1820,10 @@ impl AsyncWebEngineBackend for AsyncMockWebEngine {
         })
     }
 
-    fn sync_mutations(&self, mutations: &[DomMutation]) -> BoxFuture<'_, Result<usize, EngineError>> {
+    fn sync_mutations(
+        &self,
+        mutations: &[DomMutation],
+    ) -> BoxFuture<'_, Result<usize, EngineError>> {
         let mutations = mutations.to_vec();
         Box::pin(async move {
             if mutations.is_empty() {
@@ -1997,7 +2003,10 @@ impl<E: WebEngineBackend> AsyncWebEngineBackend for SyncToAsyncEngine<E> {
         })
     }
 
-    fn sync_mutations(&self, mutations: &[DomMutation]) -> BoxFuture<'_, Result<usize, EngineError>> {
+    fn sync_mutations(
+        &self,
+        mutations: &[DomMutation],
+    ) -> BoxFuture<'_, Result<usize, EngineError>> {
         let mutations = mutations.to_vec();
         Box::pin(async move {
             let count = mutations.len();
@@ -2126,13 +2135,23 @@ mod tests {
 
         let som = engine.capture_set_of_mark(1280, 720);
         assert_eq!(som.items.len(), 2);
-        assert!(som.items.iter().any(|i| i.role == AriaRole::Button && i.label == "Pay Now"));
-        assert!(som.items.iter().any(|i| i.role == AriaRole::Link && i.label == "Back to Cart"));
+        assert!(
+            som.items
+                .iter()
+                .any(|i| i.role == AriaRole::Button && i.label == "Pay Now")
+        );
+        assert!(
+            som.items
+                .iter()
+                .any(|i| i.role == AriaRole::Link && i.label == "Back to Cart")
+        );
 
         let diags = engine.diagnostics();
-        assert!(diags
-            .iter()
-            .any(|d| d.category == WebFeatureCategory::NonStandardCss));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.category == WebFeatureCategory::NonStandardCss)
+        );
 
         let html_v2 = html_v1.replace("Pay Now", "Processing...");
         engine.load_html("https://shop.example.org/checkout", &html_v2);
@@ -2186,8 +2205,14 @@ mod tests {
                 "function makeCounter(start) { let n = start; return () => ++n; } globalThis.counter = makeCounter(10);",
             )
             .expect("defining closure should succeed");
-        assert_eq!(engine.evaluate_script("globalThis.counter()").unwrap(), "11");
-        assert_eq!(engine.evaluate_script("globalThis.counter()").unwrap(), "12");
+        assert_eq!(
+            engine.evaluate_script("globalThis.counter()").unwrap(),
+            "11"
+        );
+        assert_eq!(
+            engine.evaluate_script("globalThis.counter()").unwrap(),
+            "12"
+        );
 
         // Adversarial scripts fail cleanly and leave the persistent realm healthy.
         assert!(matches!(
@@ -2221,7 +2246,9 @@ mod tests {
         assert_eq!(engine.evaluate_script("document.title").unwrap(), "Page B");
 
         // Top-level navigate also resets the JS realm.
-        engine.evaluate_script("globalThis.secret = 'leak'").unwrap();
+        engine
+            .evaluate_script("globalThis.secret = 'leak'")
+            .unwrap();
         assert_eq!(engine.evaluate_script("globalThis.secret").unwrap(), "leak");
         engine
             .navigate("https://example.org/page-c")
@@ -2305,13 +2332,19 @@ mod tests {
 
         for bad_url in forbidden_urls {
             assert!(
-                matches!(pure.navigate(bad_url), Err(EngineError::NavigationFailed { .. })),
+                matches!(
+                    pure.navigate(bad_url),
+                    Err(EngineError::NavigationFailed { .. })
+                ),
                 "PureRustWebEngine::navigate must reject '{bad_url}'"
             );
             assert_eq!(pure.current_url(), "about:blank");
 
             assert!(
-                matches!(mock.navigate(bad_url), Err(EngineError::NavigationFailed { .. })),
+                matches!(
+                    mock.navigate(bad_url),
+                    Err(EngineError::NavigationFailed { .. })
+                ),
                 "MockWebEngine::navigate must reject '{bad_url}'"
             );
             assert_eq!(mock.current_url(), "about:blank");
@@ -2760,12 +2793,19 @@ mod tests {
 
         let mut pure = PureRustWebEngine::new().with_content_blocker(Box::new(AlwaysBlock));
         assert!(pure.adblock_enabled());
-        assert!(pure.check_request("https://ads.example.com/x.js", "script").blocked);
+        assert!(
+            pure.check_request("https://ads.example.com/x.js", "script")
+                .blocked
+        );
         assert!(pure.navigate("https://ads.example.com/page").is_err());
 
         pure.set_adblock_enabled(false);
         assert!(!pure.adblock_enabled());
-        assert!(!pure.check_request("https://ads.example.com/x.js", "script").blocked);
+        assert!(
+            !pure
+                .check_request("https://ads.example.com/x.js", "script")
+                .blocked
+        );
         pure.navigate("https://ads.example.com/page")
             .expect("disabling adblock on PureRustWebEngine should allow navigation");
     }
@@ -2774,9 +2814,12 @@ mod tests {
     fn execute_wasm_validates_magic_header_and_records_unsupported_diagnostic() {
         let valid_wasm = b"\0asm\x01\x00\x00\x00";
 
-        let mut pure = PureRustWebEngine::new()
-            .with_wasm_runtime(Box::new(ValidatingWasmRuntime::new()));
-        assert!(matches!(pure.execute_wasm(b""), Err(EngineError::WasmError(_))));
+        let mut pure =
+            PureRustWebEngine::new().with_wasm_runtime(Box::new(ValidatingWasmRuntime::new()));
+        assert!(matches!(
+            pure.execute_wasm(b""),
+            Err(EngineError::WasmError(_))
+        ));
         assert!(matches!(
             pure.execute_wasm(b"not-wasm"),
             Err(EngineError::WasmError(_))
@@ -2792,7 +2835,10 @@ mod tests {
         }));
 
         let mut mock = MockWebEngine::new();
-        assert!(matches!(mock.execute_wasm(b"\0as"), Err(EngineError::WasmError(_))));
+        assert!(matches!(
+            mock.execute_wasm(b"\0as"),
+            Err(EngineError::WasmError(_))
+        ));
         let mock_res = mock
             .execute_wasm(valid_wasm)
             .expect("valid wasm magic header should return structured result");
@@ -2835,9 +2881,12 @@ mod tests {
             }
         }
 
-        let mut engine = PureRustWebEngine::new()
-            .with_wasm_runtime(Box::new(MockInterpreterRuntime));
-        assert_eq!(engine.wasm_runtime_kind(), WasmRuntimeKind::PureRustInterpreter);
+        let mut engine =
+            PureRustWebEngine::new().with_wasm_runtime(Box::new(MockInterpreterRuntime));
+        assert_eq!(
+            engine.wasm_runtime_kind(),
+            WasmRuntimeKind::PureRustInterpreter
+        );
 
         let res = engine
             .execute_wasm(b"\0asm\x01\x00\x00\x00")
@@ -2901,10 +2950,12 @@ mod tests {
         assert_eq!(diff1.added.len(), 2);
         assert!(diff1.added.iter().any(|n| n.id == NodeId(10)));
         assert!(diff1.added.iter().any(|n| n.id == NodeId(11)));
-        assert!(diff1
-            .modified
-            .iter()
-            .any(|n| n.id == NodeId(2) && n.text == "Submitting..."));
+        assert!(
+            diff1
+                .modified
+                .iter()
+                .any(|n| n.id == NodeId(2) && n.text == "Submitting...")
+        );
 
         // MoveNode and RemoveNode via apply_mutations.
         let diff2 = mock.apply_mutations(vec![
@@ -2997,7 +3048,10 @@ mod tests {
     #[test]
     fn pure_rust_engine_set_viewport_metrics_recomputes_layout_and_set_of_mark_bounds() {
         let mut engine = PureRustWebEngine::new();
-        assert_eq!(engine.viewport_metrics(), LayoutViewport::new(1280, 720, 1.0, 1.0));
+        assert_eq!(
+            engine.viewport_metrics(),
+            LayoutViewport::new(1280, 720, 1.0, 1.0)
+        );
 
         engine.load_html(
             "https://example.org/zoom",
@@ -3013,7 +3067,10 @@ mod tests {
         // Increasing scale_factor and font_scale with the same (width, height) must invalidate
         // and recompute cached layout & Set-of-Mark bounds immediately.
         engine.set_viewport_metrics(1280, 720, 2.0, 2.0);
-        assert_eq!(engine.viewport_metrics(), LayoutViewport::new(1280, 720, 2.0, 2.0));
+        assert_eq!(
+            engine.viewport_metrics(),
+            LayoutViewport::new(1280, 720, 2.0, 2.0)
+        );
 
         let som_2x = engine.capture_set_of_mark(1280, 720);
         assert_eq!(som_2x.items.len(), 1);
@@ -3023,11 +3080,17 @@ mod tests {
 
         // Calling backwards-compatible set_viewport preserves scale_factor and font_scale.
         engine.set_viewport(800, 600);
-        assert_eq!(engine.viewport_metrics(), LayoutViewport::new(800, 600, 2.0, 2.0));
+        assert_eq!(
+            engine.viewport_metrics(),
+            LayoutViewport::new(800, 600, 2.0, 2.0)
+        );
 
         // Non-finite and out-of-range inputs are sanitized cleanly.
         engine.set_viewport_metrics(0, 0, f32::NAN, f32::INFINITY);
-        assert_eq!(engine.viewport_metrics(), LayoutViewport::new(1, 1, 1.0, 1.0));
+        assert_eq!(
+            engine.viewport_metrics(),
+            LayoutViewport::new(1, 1, 1.0, 1.0)
+        );
     }
 
     fn poll_immediate<T>(mut fut: BoxFuture<'_, T>) -> T {

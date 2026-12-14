@@ -1,9 +1,9 @@
 //! Integration and deterministic fuzz tests for the `web-engine` crate.
 
-#[cfg(feature = "adblock")]
-use web_engine::{AdblockContentBlocker, ContentBlocker};
 #[cfg(feature = "js")]
 use web_engine::BoaJsRuntime;
+#[cfg(feature = "adblock")]
+use web_engine::{AdblockContentBlocker, ContentBlocker};
 use web_engine::{
     AriaRole, CompatibilityAnalyzer, CompatibilitySeverity, DisabledJsRuntime, DomDocument,
     EngineError, EngineNavigationPolicy, JsExecutionLimits, JsPageContext, JsRuntime,
@@ -217,7 +217,9 @@ fn integration_persistent_js_worker_state_mutations_recovery_and_navigation_rese
 
     // 1. State and closures persist across consecutive script evaluations.
     engine
-        .evaluate_script("globalThis.x = 41; globalThis.step = (() => { let c = 0; return () => ++c; })();")
+        .evaluate_script(
+            "globalThis.x = 41; globalThis.step = (() => { let c = 0; return () => ++c; })();",
+        )
         .expect("initial script should succeed");
     assert_eq!(engine.evaluate_script("globalThis.x + 1").unwrap(), "42");
     assert_eq!(engine.evaluate_script("globalThis.step()").unwrap(), "1");
@@ -233,7 +235,10 @@ fn integration_persistent_js_worker_state_mutations_recovery_and_navigation_rese
     assert_eq!(diff.modified.len(), 1);
     assert_eq!(diff.modified[0].text, "Step 3");
     assert_eq!(
-        diff.modified[0].attributes.get("data-x").map(String::as_str),
+        diff.modified[0]
+            .attributes
+            .get("data-x")
+            .map(String::as_str),
         Some("42")
     );
 
@@ -277,9 +282,9 @@ fn feature_layout_taffy_computes_flexbox_and_handles_deep_nesting() {
     let buttons: Vec<_> = doc
         .nodes
         .iter()
-        .filter(|n| {
-            matches!(&n.data, web_engine::DomNodeData::Element(el) if el.tag_name == "button")
-        })
+        .filter(
+            |n| matches!(&n.data, web_engine::DomNodeData::Element(el) if el.tag_name == "button"),
+        )
         .collect();
     assert_eq!(buttons.len(), 2);
     let b1 = bounds
@@ -414,14 +419,27 @@ fn integration_canonical_aria_ir_compact_projection_adblock_toggle_and_wasm_cont
     assert!(engine.sync_mutations().is_empty());
 
     let graph = engine.extract_semantic_graph();
-    assert!(graph.nodes.values().any(|n| n.role == AriaRole::Alert && n.aria_states().live == AriaLive::Assertive));
-    assert!(graph.nodes.values().any(|n| n.role == AriaRole::CheckBox && n.aria_states().checked == Some(true)));
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|n| n.role == AriaRole::Alert && n.aria_states().live == AriaLive::Assertive)
+    );
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|n| n.role == AriaRole::CheckBox && n.aria_states().checked == Some(true))
+    );
 
     let compact = graph.project_compact(96);
     assert!(compact.estimated_tokens() <= 96);
 
     // Wasm validation and execution contract (executes under `wasmi`, degrades to stub without it)
-    assert!(matches!(engine.execute_wasm(b"bad"), Err(EngineError::WasmError(_))));
+    assert!(matches!(
+        engine.execute_wasm(b"bad"),
+        Err(EngineError::WasmError(_))
+    ));
     let wasm_res = engine
         .execute_wasm(b"\0asm\x01\x00\x00\x00")
         .expect("valid wasm magic header should return structured result");
@@ -557,14 +575,16 @@ fn integration_volatility_filter_stable_node_ids_and_mutation_journal_sync() {
     let diff = mock.sync_mutations();
     assert_eq!(diff.added.len(), 1);
     assert_eq!(diff.added[0].id, NodeId(50));
-    assert!(diff
-        .modified
-        .iter()
-        .any(|n| n.id == NodeId(2) && n.text == "Done"));
-    assert!(diff
-        .modified
-        .iter()
-        .any(|n| n.id == NodeId(1) && n.children.contains(&NodeId(50))));
+    assert!(
+        diff.modified
+            .iter()
+            .any(|n| n.id == NodeId(2) && n.text == "Done")
+    );
+    assert!(
+        diff.modified
+            .iter()
+            .any(|n| n.id == NodeId(1) && n.children.contains(&NodeId(50)))
+    );
 }
 
 #[test]
@@ -746,11 +766,9 @@ fn integration_wasmi_runtime_executes_core_wasm_and_enforces_limits() {
 
     // Core Wasm module exporting `main() -> i32` returning 20 + 22 = 42.
     let add_42_wasm: &[u8] = &[
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
-        0x03, 0x02, 0x01, 0x00,
-        0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
-        0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00, 0x0a,
+        0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
     ];
     let exec_res = engine
         .execute_wasm(add_42_wasm)
@@ -762,11 +780,9 @@ fn integration_wasmi_runtime_executes_core_wasm_and_enforces_limits() {
 
     // Infinite loop traps deterministically on fuel exhaustion.
     let loop_wasm: &[u8] = &[
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
-        0x03, 0x02, 0x01, 0x00,
-        0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
-        0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00, 0x0a, 0x09,
+        0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
     ];
     engine.set_wasm_limits(WasmExecutionLimits::default().with_max_fuel(500));
     assert!(matches!(
@@ -786,4 +802,3 @@ fn integration_wasmi_runtime_executes_core_wasm_and_enforces_limits() {
             && d.feature == "WebAssembly.ComponentModel"
     }));
 }
-

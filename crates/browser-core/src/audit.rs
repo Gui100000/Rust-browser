@@ -425,7 +425,8 @@ fn match_sensitive_key_value(rest: &str, keys: &[&str]) -> Option<(usize, usize)
             }
         }
 
-        let is_header_line = matches!(*key, "cookie" | "set-cookie" | "authorization") && sep == ':';
+        let is_header_line =
+            matches!(*key, "cookie" | "set-cookie" | "authorization") && sep == ':';
         let value_slice = &rest[value_start..];
         let value_len = find_token_value_end(value_slice, is_header_line);
         if value_len == 0 {
@@ -441,26 +442,26 @@ fn find_token_value_end(slice: &str, until_line_end: bool) -> usize {
         return slice.find(['\r', '\n']).unwrap_or(slice.len());
     }
 
-    if let Some(first) = slice.chars().next() {
-        if first == '"' || first == '\'' {
-            let mut idx = first.len_utf8();
-            let mut escaped = false;
-            for ch in slice[idx..].chars() {
-                idx += ch.len_utf8();
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if ch == '\\' {
-                    escaped = true;
-                    continue;
-                }
-                if ch == first {
-                    break;
-                }
+    if let Some(first) = slice.chars().next()
+        && (first == '"' || first == '\'')
+    {
+        let mut idx = first.len_utf8();
+        let mut escaped = false;
+        for ch in slice[idx..].chars() {
+            idx += ch.len_utf8();
+            if escaped {
+                escaped = false;
+                continue;
             }
-            return idx;
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == first {
+                break;
+            }
         }
+        return idx;
     }
 
     slice
@@ -601,8 +602,10 @@ impl AuditRecord {
 
 impl fmt::Debug for AuditRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_summary =
-            truncate_for_debug(&redact_sensitive_text(&self.summary), MAX_DEBUG_SUMMARY_CHARS);
+        let safe_summary = truncate_for_debug(
+            &redact_sensitive_text(&self.summary),
+            MAX_DEBUG_SUMMARY_CHARS,
+        );
         let safe_outcome = self.outcome.redacted();
         f.debug_struct("AuditRecord")
             .field("sequence", &self.sequence)

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use browser_core::{default_ui_language, TabId, TabSummary};
+use browser_core::{TabId, TabSummary, default_ui_language};
 use serde::{Deserialize, Serialize};
 
 use crate::handoff_ui::HandoffSwitchState;
@@ -1317,7 +1317,8 @@ impl AccessKitBridge {
             }
             viewport_node.set_language(subtree.lang.clone());
             if let Some(rect) = subtree.viewport_rect {
-                viewport_node.set_bounds(ViewportBounds::from_layout_rect(rect).to_accesskit_rect());
+                viewport_node
+                    .set_bounds(ViewportBounds::from_layout_rect(rect).to_accesskit_rect());
             }
 
             let mut attached_roots = Vec::new();
@@ -1788,14 +1789,8 @@ mod tests {
             SafeAreaInsets::default(),
         );
         let desktop_win = local.translate_to_window(&desktop);
-        assert_eq!(
-            desktop_win.x,
-            desktop.web_viewport_rect.x as f32 + 16.0
-        );
-        assert_eq!(
-            desktop_win.y,
-            desktop.web_viewport_rect.y as f32 + 24.0
-        );
+        assert_eq!(desktop_win.x, desktop.web_viewport_rect.x as f32 + 16.0);
+        assert_eq!(desktop_win.y, desktop.web_viewport_rect.y as f32 + 24.0);
         assert_eq!(desktop_win.width, 120.0);
         assert_eq!(desktop_win.height, 44.0);
 
@@ -1889,12 +1884,17 @@ mod tests {
         for local_id in [0_u64, 1, 2, 3, 1_000, 1_000_000] {
             let ak_id = AccessKitBridge::viewport_node_id(local_id);
             assert!(AccessKitBridge::is_viewport_node_id(ak_id));
-            assert_eq!(AccessKitBridge::extract_viewport_node_id(ak_id), Some(local_id));
+            assert_eq!(
+                AccessKitBridge::extract_viewport_node_id(ak_id),
+                Some(local_id)
+            );
             assert_ne!(ak_id, AccessKitBridge::ROOT_NODE_ID);
             assert_ne!(ak_id, AccessKitBridge::WEB_VIEWPORT_NODE_ID);
             assert_ne!(ak_id, AccessKitBridge::tab_node_id(TabId(local_id)));
         }
-        assert!(!AccessKitBridge::is_viewport_node_id(AccessKitBridge::ROOT_NODE_ID));
+        assert!(!AccessKitBridge::is_viewport_node_id(
+            AccessKitBridge::ROOT_NODE_ID
+        ));
         assert_eq!(
             AccessKitBridge::extract_viewport_node_id(AccessKitBridge::URL_BAR_NODE_ID),
             None

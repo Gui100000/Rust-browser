@@ -51,8 +51,7 @@ impl LifecycleHook for BlockingNavHook {
 
 #[test]
 fn audit_sink_records_mcp_cdp_grounding_and_taint_with_explicit_attribution() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
 
     let mcp_actor = ActorIdentity::AutonomousAgent {
         agent_id: "planner-alpha".to_owned(),
@@ -125,16 +124,20 @@ fn audit_sink_records_mcp_cdp_grounding_and_taint_with_explicit_attribution() {
             && r.actor == ground_actor
             && r.correlation_id.as_deref() == Some("corr-ground-1")
     }));
-    assert!(records
-        .iter()
-        .filter(|r| r.event == AuditEventKind::TaintDecision)
-        .count()
-        >= 3);
-    assert!(records
-        .iter()
-        .filter(|r| r.event == AuditEventKind::Navigation)
-        .count()
-        >= 3);
+    assert!(
+        records
+            .iter()
+            .filter(|r| r.event == AuditEventKind::TaintDecision)
+            .count()
+            >= 3
+    );
+    assert!(
+        records
+            .iter()
+            .filter(|r| r.event == AuditEventKind::Navigation)
+            .count()
+            >= 3
+    );
 }
 
 #[test]
@@ -221,9 +224,11 @@ fn audit_sink_continues_recording_when_hook_bus_is_paused_or_disabled_during_zer
     let records = spy.snapshot();
     assert_eq!(records, orch.audit_sink().snapshot());
 
-    assert!(records
-        .iter()
-        .any(|r| r.event == AuditEventKind::HandoffTriggered));
+    assert!(
+        records
+            .iter()
+            .any(|r| r.event == AuditEventKind::HandoffTriggered)
+    );
     assert!(records.iter().any(|r| {
         r.event == AuditEventKind::McpToolCall
             && matches!(r.outcome, AuditOutcome::Denied { .. })
@@ -243,9 +248,11 @@ fn audit_sink_continues_recording_when_hook_bus_is_paused_or_disabled_during_zer
             && r.outcome == AuditOutcome::HumanApprovalRequired
             && r.correlation_id.as_deref() == Some("corr-v2-sleep")
     }));
-    assert!(records
-        .iter()
-        .any(|r| r.event == AuditEventKind::EmergencyStop && r.actor == ActorIdentity::Human));
+    assert!(
+        records
+            .iter()
+            .any(|r| r.event == AuditEventKind::EmergencyStop && r.actor == ActorIdentity::Human)
+    );
     assert!(records.iter().any(|r| {
         r.event == AuditEventKind::HandoffResolved
             && r.outcome == AuditOutcome::Approved
@@ -255,14 +262,16 @@ fn audit_sink_continues_recording_when_hook_bus_is_paused_or_disabled_during_zer
 
 #[test]
 fn resolve_handoff_records_denied_and_cancelled_outcomes_fail_closed_to_human_gui() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
 
     // Untrusted navigation triggers taint HITL escalation
     let err = orch
         .handle_tool_call(
-            McpToolCall::navigate("https://untrusted.example/pay", TrustLevel::UntrustedWebContent)
-                .with_correlation_id("corr-pay-1"),
+            McpToolCall::navigate(
+                "https://untrusted.example/pay",
+                TrustLevel::UntrustedWebContent,
+            )
+            .with_correlation_id("corr-pay-1"),
         )
         .expect_err("untrusted navigation requires human approval");
     assert!(matches!(err, AgentError::HumanApprovalRequired(_)));
@@ -320,15 +329,15 @@ fn resolve_handoff_records_denied_and_cancelled_outcomes_fail_closed_to_human_gu
             )
     }));
     assert!(records.iter().any(|r| {
-        r.event == AuditEventKind::HandoffResolved && matches!(r.outcome, AuditOutcome::Error { .. })
+        r.event == AuditEventKind::HandoffResolved
+            && matches!(r.outcome, AuditOutcome::Error { .. })
     }));
 }
 
 #[test]
 fn audit_sink_records_taint_deny_hook_block_circuit_breaker_and_redacts_secrets() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
-            .with_audit_sink(InMemoryAuditSink::with_capacity(256));
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent)
+        .with_audit_sink(InMemoryAuditSink::with_capacity(256));
     orch.register_hook(BlockingNavHook);
 
     // 1. Taint deny (untrusted payment)
@@ -393,9 +402,11 @@ fn audit_sink_records_taint_deny_hook_block_circuit_breaker_and_redacts_secrets(
             && matches!(r.outcome, AuditOutcome::Denied { .. })
             && r.correlation_id.as_deref() == Some("corr-hook")
     }));
-    assert!(records
-        .iter()
-        .any(|r| r.event == AuditEventKind::CircuitBreakerTrip));
+    assert!(
+        records
+            .iter()
+            .any(|r| r.event == AuditEventKind::CircuitBreakerTrip)
+    );
 
     // Verify zero raw secrets leaked into any audit record summary or JSONL serialization
     for rec in &records {
@@ -419,13 +430,11 @@ fn audit_sink_records_taint_deny_hook_block_circuit_breaker_and_redacts_secrets(
 
 #[test]
 fn missing_actor_and_correlation_id_in_json_fail_closed_through_orchestrator() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
 
-    let mcp_call: McpToolCall = serde_json::from_str(
-        r#"{"tool_name":"noop_probe","arguments":{},"trust":"user_direct"}"#,
-    )
-    .expect("legacy McpToolCall JSON deserializes");
+    let mcp_call: McpToolCall =
+        serde_json::from_str(r#"{"tool_name":"noop_probe","arguments":{},"trust":"user_direct"}"#)
+            .expect("legacy McpToolCall JSON deserializes");
     assert_eq!(mcp_call.actor, None);
     assert_eq!(mcp_call.correlation_id, None);
     orch.handle_tool_call(mcp_call)
@@ -436,7 +445,10 @@ fn missing_actor_and_correlation_id_in_json_fail_closed_through_orchestrator() {
     )
     .expect("legacy AttributedGroundingRequest JSON deserializes");
     assert_eq!(ground_req.request.trust, TrustLevel::UntrustedWebContent);
-    assert_eq!(ground_req.effective_actor(), ActorIdentity::AnonymousUntrusted);
+    assert_eq!(
+        ground_req.effective_actor(),
+        ActorIdentity::AnonymousUntrusted
+    );
 
     // Untrusted legacy grounding request fails closed to HITL
     let err = orch
@@ -460,31 +472,36 @@ fn missing_actor_and_correlation_id_in_json_fail_closed_through_orchestrator() {
 
 #[test]
 fn active_agent_disclosure_present_in_autonomous_modes_and_none_in_human_gui_and_sleep() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
 
     let auto_disc = orch
         .active_agent_disclosure()
         .expect("AutonomousAgent must expose AgentDisclosure");
-    assert!(auto_disc
-        .disclosure_header_value()
-        .contains("mode=autonomous_agent"));
+    assert!(
+        auto_disc
+            .disclosure_header_value()
+            .contains("mode=autonomous_agent")
+    );
 
     orch.switch_control_mode(ControlMode::HeadlessGrounding);
     let headless_disc = orch
         .active_agent_disclosure()
         .expect("HeadlessGrounding must expose AgentDisclosure");
-    assert!(headless_disc
-        .disclosure_header_value()
-        .contains("mode=headless_grounding"));
+    assert!(
+        headless_disc
+            .disclosure_header_value()
+            .contains("mode=headless_grounding")
+    );
 
     orch.switch_control_mode(ControlMode::Collaborative);
     let collab_disc = orch
         .active_agent_disclosure()
         .expect("Collaborative must expose AgentDisclosure");
-    assert!(collab_disc
-        .disclosure_header_value()
-        .contains("mode=autonomous_agent"));
+    assert!(
+        collab_disc
+            .disclosure_header_value()
+            .contains("mode=autonomous_agent")
+    );
 
     orch.switch_control_mode(ControlMode::HumanGui);
     assert_eq!(

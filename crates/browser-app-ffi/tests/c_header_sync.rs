@@ -5,11 +5,11 @@ use std::ffi::c_char;
 use std::path::PathBuf;
 
 use browser_app_ffi::{
-    browser_app_close_tab, browser_app_create, browser_app_destroy,
-    browser_app_handle_viewport_resize, browser_app_hot_swap_mode, browser_app_open_tab,
-    browser_app_status_summary_json, browser_app_string_free, BrowserAppHandle, FfiStatus,
-    BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP, BROWSER_APP_HOST_IOS,
-    BROWSER_APP_MODE_GUI, BROWSER_APP_MODE_HEADLESS,
+    BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP, BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI,
+    BROWSER_APP_MODE_HEADLESS, BrowserAppHandle, FfiStatus, browser_app_close_tab,
+    browser_app_create, browser_app_destroy, browser_app_handle_viewport_resize,
+    browser_app_hot_swap_mode, browser_app_open_tab, browser_app_status_summary_json,
+    browser_app_string_free,
 };
 
 fn header_contents() -> String {
@@ -29,8 +29,16 @@ fn c_header_declares_all_exported_symbols_and_constants() {
     let _destroy: unsafe extern "C" fn(*mut BrowserAppHandle) -> i32 = browser_app_destroy;
     let _hot_swap: unsafe extern "C" fn(*mut BrowserAppHandle, u32) -> i32 =
         browser_app_hot_swap_mode;
-    let _resize: unsafe extern "C" fn(*mut BrowserAppHandle, u32, u32, f32, u32, u32, u32, u32) -> i32 =
-        browser_app_handle_viewport_resize;
+    let _resize: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        u32,
+        u32,
+        f32,
+        u32,
+        u32,
+        u32,
+        u32,
+    ) -> i32 = browser_app_handle_viewport_resize;
     let _open_tab: unsafe extern "C" fn(*mut BrowserAppHandle, *const c_char, *mut u64) -> i32 =
         browser_app_open_tab;
     let _close_tab: unsafe extern "C" fn(*mut BrowserAppHandle, u64) -> i32 = browser_app_close_tab;
@@ -59,10 +67,19 @@ fn c_header_declares_all_exported_symbols_and_constants() {
     }
 
     for (macro_name, value) in [
-        ("BROWSER_APP_HOST_DESKTOP", i64::from(BROWSER_APP_HOST_DESKTOP)),
-        ("BROWSER_APP_HOST_ANDROID", i64::from(BROWSER_APP_HOST_ANDROID)),
+        (
+            "BROWSER_APP_HOST_DESKTOP",
+            i64::from(BROWSER_APP_HOST_DESKTOP),
+        ),
+        (
+            "BROWSER_APP_HOST_ANDROID",
+            i64::from(BROWSER_APP_HOST_ANDROID),
+        ),
         ("BROWSER_APP_HOST_IOS", i64::from(BROWSER_APP_HOST_IOS)),
-        ("BROWSER_APP_MODE_HEADLESS", i64::from(BROWSER_APP_MODE_HEADLESS)),
+        (
+            "BROWSER_APP_MODE_HEADLESS",
+            i64::from(BROWSER_APP_MODE_HEADLESS),
+        ),
         ("BROWSER_APP_MODE_GUI", i64::from(BROWSER_APP_MODE_GUI)),
         ("BROWSER_APP_FFI_OK", i64::from(FfiStatus::Ok as i32)),
         (

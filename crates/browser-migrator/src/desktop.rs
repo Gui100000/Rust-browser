@@ -203,10 +203,7 @@ struct RelativeProfileRoot {
 }
 
 impl RelativeProfileRoot {
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     const fn home(path: &'static str) -> Self {
         Self {
             anchor: ProfileRootAnchor::Home,
@@ -248,34 +245,47 @@ impl RelativeProfileRoot {
 #[cfg(target_os = "linux")]
 fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [RelativeProfileRoot] {
     match browser {
-        DesktopBrowserKind::Firefox => const {
-            &[
-                RelativeProfileRoot::home(".mozilla/firefox"),
-                RelativeProfileRoot::home("snap/firefox/common/.mozilla/firefox"),
-                RelativeProfileRoot::home(".var/app/org.mozilla.firefox/.mozilla/firefox"),
-            ]
-        },
-        DesktopBrowserKind::Chrome => const {
-            &[RelativeProfileRoot::xdg_config(
-                "google-chrome",
-                ".config/google-chrome",
-            )]
-        },
-        DesktopBrowserKind::Chromium => {
-            const { &[RelativeProfileRoot::xdg_config("chromium", ".config/chromium")] }
+        DesktopBrowserKind::Firefox => {
+            const {
+                &[
+                    RelativeProfileRoot::home(".mozilla/firefox"),
+                    RelativeProfileRoot::home("snap/firefox/common/.mozilla/firefox"),
+                    RelativeProfileRoot::home(".var/app/org.mozilla.firefox/.mozilla/firefox"),
+                ]
+            }
         }
-        DesktopBrowserKind::Edge => const {
-            &[RelativeProfileRoot::xdg_config(
-                "microsoft-edge",
-                ".config/microsoft-edge",
-            )]
-        },
-        DesktopBrowserKind::Brave => const {
-            &[RelativeProfileRoot::xdg_config(
-                "BraveSoftware/Brave-Browser",
-                ".config/BraveSoftware/Brave-Browser",
-            )]
-        },
+        DesktopBrowserKind::Chrome => {
+            const {
+                &[RelativeProfileRoot::xdg_config(
+                    "google-chrome",
+                    ".config/google-chrome",
+                )]
+            }
+        }
+        DesktopBrowserKind::Chromium => {
+            const {
+                &[RelativeProfileRoot::xdg_config(
+                    "chromium",
+                    ".config/chromium",
+                )]
+            }
+        }
+        DesktopBrowserKind::Edge => {
+            const {
+                &[RelativeProfileRoot::xdg_config(
+                    "microsoft-edge",
+                    ".config/microsoft-edge",
+                )]
+            }
+        }
+        DesktopBrowserKind::Brave => {
+            const {
+                &[RelativeProfileRoot::xdg_config(
+                    "BraveSoftware/Brave-Browser",
+                    ".config/BraveSoftware/Brave-Browser",
+                )]
+            }
+        }
         DesktopBrowserKind::Safari | DesktopBrowserKind::Arc => &[],
     }
 }
@@ -285,44 +295,58 @@ fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [RelativeProf
 #[cfg(target_os = "macos")]
 fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [RelativeProfileRoot] {
     match browser {
-        DesktopBrowserKind::Firefox => const {
-            &[RelativeProfileRoot::home(
-                "Library/Application Support/Firefox/Profiles",
-            )]
-        },
-        DesktopBrowserKind::Chrome => const {
-            &[RelativeProfileRoot::home(
-                "Library/Application Support/Google/Chrome",
-            )]
-        },
-        DesktopBrowserKind::Chromium => const {
-            &[RelativeProfileRoot::home(
-                "Library/Application Support/Chromium",
-            )]
-        },
-        DesktopBrowserKind::Edge => const {
-            &[RelativeProfileRoot::home(
-                "Library/Application Support/Microsoft Edge",
-            )]
-        },
-        DesktopBrowserKind::Brave => const {
-            &[RelativeProfileRoot::home(
-                "Library/Application Support/BraveSoftware/Brave-Browser",
-            )]
-        },
-        DesktopBrowserKind::Safari => const {
-            &[
-                RelativeProfileRoot::home("Library/Safari"),
-                RelativeProfileRoot::home(
-                    "Library/Containers/com.apple.Safari/Data/Library/Safari",
-                ),
-            ]
-        },
-        DesktopBrowserKind::Arc => const {
-            &[RelativeProfileRoot::home(
-                "Library/Application Support/Arc/User Data",
-            )]
-        },
+        DesktopBrowserKind::Firefox => {
+            const {
+                &[RelativeProfileRoot::home(
+                    "Library/Application Support/Firefox/Profiles",
+                )]
+            }
+        }
+        DesktopBrowserKind::Chrome => {
+            const {
+                &[RelativeProfileRoot::home(
+                    "Library/Application Support/Google/Chrome",
+                )]
+            }
+        }
+        DesktopBrowserKind::Chromium => {
+            const {
+                &[RelativeProfileRoot::home(
+                    "Library/Application Support/Chromium",
+                )]
+            }
+        }
+        DesktopBrowserKind::Edge => {
+            const {
+                &[RelativeProfileRoot::home(
+                    "Library/Application Support/Microsoft Edge",
+                )]
+            }
+        }
+        DesktopBrowserKind::Brave => {
+            const {
+                &[RelativeProfileRoot::home(
+                    "Library/Application Support/BraveSoftware/Brave-Browser",
+                )]
+            }
+        }
+        DesktopBrowserKind::Safari => {
+            const {
+                &[
+                    RelativeProfileRoot::home("Library/Safari"),
+                    RelativeProfileRoot::home(
+                        "Library/Containers/com.apple.Safari/Data/Library/Safari",
+                    ),
+                ]
+            }
+        }
+        DesktopBrowserKind::Arc => {
+            const {
+                &[RelativeProfileRoot::home(
+                    "Library/Application Support/Arc/User Data",
+                )]
+            }
+        }
     }
 }
 
@@ -331,43 +355,55 @@ fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [RelativeProf
 #[cfg(target_os = "windows")]
 fn relative_profile_roots(browser: DesktopBrowserKind) -> &'static [RelativeProfileRoot] {
     match browser {
-        DesktopBrowserKind::Firefox => const {
-            &[RelativeProfileRoot::appdata(
-                "Mozilla/Firefox/Profiles",
-                "AppData/Roaming/Mozilla/Firefox/Profiles",
-            )]
-        },
-        DesktopBrowserKind::Chrome => const {
-            &[RelativeProfileRoot::local_appdata(
-                "Google/Chrome/User Data",
-                "AppData/Local/Google/Chrome/User Data",
-            )]
-        },
-        DesktopBrowserKind::Chromium => const {
-            &[RelativeProfileRoot::local_appdata(
-                "Chromium/User Data",
-                "AppData/Local/Chromium/User Data",
-            )]
-        },
-        DesktopBrowserKind::Edge => const {
-            &[RelativeProfileRoot::local_appdata(
-                "Microsoft/Edge/User Data",
-                "AppData/Local/Microsoft/Edge/User Data",
-            )]
-        },
-        DesktopBrowserKind::Brave => const {
-            &[RelativeProfileRoot::local_appdata(
-                "BraveSoftware/Brave-Browser/User Data",
-                "AppData/Local/BraveSoftware/Brave-Browser/User Data",
-            )]
-        },
+        DesktopBrowserKind::Firefox => {
+            const {
+                &[RelativeProfileRoot::appdata(
+                    "Mozilla/Firefox/Profiles",
+                    "AppData/Roaming/Mozilla/Firefox/Profiles",
+                )]
+            }
+        }
+        DesktopBrowserKind::Chrome => {
+            const {
+                &[RelativeProfileRoot::local_appdata(
+                    "Google/Chrome/User Data",
+                    "AppData/Local/Google/Chrome/User Data",
+                )]
+            }
+        }
+        DesktopBrowserKind::Chromium => {
+            const {
+                &[RelativeProfileRoot::local_appdata(
+                    "Chromium/User Data",
+                    "AppData/Local/Chromium/User Data",
+                )]
+            }
+        }
+        DesktopBrowserKind::Edge => {
+            const {
+                &[RelativeProfileRoot::local_appdata(
+                    "Microsoft/Edge/User Data",
+                    "AppData/Local/Microsoft/Edge/User Data",
+                )]
+            }
+        }
+        DesktopBrowserKind::Brave => {
+            const {
+                &[RelativeProfileRoot::local_appdata(
+                    "BraveSoftware/Brave-Browser/User Data",
+                    "AppData/Local/BraveSoftware/Brave-Browser/User Data",
+                )]
+            }
+        }
         DesktopBrowserKind::Safari => &[],
-        DesktopBrowserKind::Arc => const {
-            &[RelativeProfileRoot::local_appdata(
-                "Packages/TheBrowserCompany.Arc_ttt1ap7akyb4t/LocalCache/Local/Arc/User Data",
-                "AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7akyb4t/LocalCache/Local/Arc/User Data",
-            )]
-        },
+        DesktopBrowserKind::Arc => {
+            const {
+                &[RelativeProfileRoot::local_appdata(
+                    "Packages/TheBrowserCompany.Arc_ttt1ap7akyb4t/LocalCache/Local/Arc/User Data",
+                    "AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7akyb4t/LocalCache/Local/Arc/User Data",
+                )]
+            }
+        }
     }
 }
 
@@ -632,8 +668,7 @@ fn validate_profile_path_in_env(
         }
         let home = env.home.as_ref().ok_or_else(|| {
             MigrationError::InvalidProfilePath(
-                "unable to resolve user home directory for tilde profile path expansion"
-                    .to_owned(),
+                "unable to resolve user home directory for tilde profile path expansion".to_owned(),
             )
         })?;
         home.join(rest)
@@ -736,7 +771,9 @@ pub fn read_profile_sqlite_snapshot(
                 "SQLite file '{file_name}' not found in profile directory"
             ))
         } else {
-            MigrationError::Validation(format!("failed to open SQLite snapshot '{file_name}': {err}"))
+            MigrationError::Validation(format!(
+                "failed to open SQLite snapshot '{file_name}': {err}"
+            ))
         }
     })?;
 
@@ -753,7 +790,9 @@ pub fn read_profile_sqlite_snapshot(
     let limit = u64::try_from(MAX_SQLITE_DB_BYTES + 1).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
     file.take(limit).read_to_end(&mut buf).map_err(|err| {
-        MigrationError::Validation(format!("failed to read SQLite snapshot '{file_name}': {err}"))
+        MigrationError::Validation(format!(
+            "failed to read SQLite snapshot '{file_name}': {err}"
+        ))
     })?;
 
     if buf.len() > MAX_SQLITE_DB_BYTES {
@@ -1003,7 +1042,10 @@ mod tests {
             &fake_home,
         );
         assert!(
-            matches!(nested_escape_res, Err(MigrationError::InvalidProfilePath(_))),
+            matches!(
+                nested_escape_res,
+                Err(MigrationError::InvalidProfilePath(_))
+            ),
             "expected nested symlink escape to be rejected, got {nested_escape_res:?}"
         );
 
@@ -1259,7 +1301,10 @@ mod tests {
                 DesktopBrowserKind::Firefox,
                 "~/AppData/Roaming/Mozilla/Firefox/Profiles/default-release",
             ),
-            (DesktopBrowserKind::Chrome, "~/.config/google-chrome/Default"),
+            (
+                DesktopBrowserKind::Chrome,
+                "~/.config/google-chrome/Default",
+            ),
             (
                 DesktopBrowserKind::Chrome,
                 "~/AppData/Local/Google/Chrome/User Data/Default",
@@ -1335,7 +1380,9 @@ mod tests {
         );
 
         // Non-native OS roots and Safari are rejected
-        assert!(anchored_profile_roots_in_env(DesktopBrowserKind::Safari, &fallback_env).is_empty());
+        assert!(
+            anchored_profile_roots_in_env(DesktopBrowserKind::Safari, &fallback_env).is_empty()
+        );
         for (browser, bad_path) in [
             (
                 DesktopBrowserKind::Firefox,

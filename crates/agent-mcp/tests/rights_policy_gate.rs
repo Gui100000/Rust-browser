@@ -30,7 +30,10 @@ impl DocumentNormalizer for HtmlFixtureNormalizer {
             .find(|(url, _)| *url == input.source_uri)
             .map(|(_, html)| (*html).to_owned())
             .unwrap_or_else(|| {
-                format!("<html><head><title>Default</title></head><body><p>{}</p></body></html>", input.content)
+                format!(
+                    "<html><head><title>Default</title></head><body><p>{}</p></body></html>",
+                    input.content
+                )
             });
 
         HtmlNormalizer.normalize(&NormalizationInput {
@@ -82,9 +85,10 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
         ],
     };
 
-    let mut orch = SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::AutonomousAgent)
-        .with_rights_evaluator(evaluator)
-        .with_normalizer(html_normalizer);
+    let mut orch =
+        SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::AutonomousAgent)
+            .with_rights_evaluator(evaluator)
+            .with_normalizer(html_normalizer);
 
     // 1. Pre-navigation robots.txt disallow blocks MCP, CDP, and Grounding.
     let mcp_err = orch
@@ -206,7 +210,10 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             correlation_id: None,
         })
         .expect("permitted URL should succeed via CDP");
-    assert_eq!(cdp_ok.result["url"], "https://news.example/open/allowed-story");
+    assert_eq!(
+        cdp_ok.result["url"],
+        "https://news.example/open/allowed-story"
+    );
 
     let ground_ok = orch
         .ground(GroundingRequest {
@@ -223,7 +230,10 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
         .normalized_bundle
         .expect("normalized bundle should be present");
     assert_eq!(
-        bundle.rights_metadata.as_ref().and_then(|m| m.tdm_reservation),
+        bundle
+            .rights_metadata
+            .as_ref()
+            .and_then(|m| m.tdm_reservation),
         Some(false)
     );
 }
@@ -232,9 +242,8 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
 fn integration_human_gui_browsing_is_not_blocked_while_automated_modes_fail_closed() {
     let evaluator =
         RightsPolicyEvaluator::new(DEFAULT_RIGHTS_USER_AGENT, Arc::new(FailingOriginFetcher));
-    let mut orch =
-        SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::HumanGui)
-            .with_rights_evaluator(evaluator);
+    let mut orch = SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::HumanGui)
+        .with_rights_evaluator(evaluator);
 
     // Failing origin rights fetcher never blocks interactive HumanGui browsing.
     assert_eq!(

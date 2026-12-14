@@ -52,10 +52,11 @@ pub fn export_bookmarks_html(bookmarks: &[PortableBookmark]) -> Result<String, M
     // Preserve encounter order of folders while grouping entries cleanly.
     let mut folder_order: Vec<&str> = Vec::new();
     for bm in bookmarks {
-        if let Some(folder) = bm.folder.as_deref() {
-            if !folder.is_empty() && !folder_order.contains(&folder) {
-                folder_order.push(folder);
-            }
+        if let Some(folder) = bm.folder.as_deref()
+            && !folder.is_empty()
+            && !folder_order.contains(&folder)
+        {
+            folder_order.push(folder);
         }
     }
 
@@ -281,9 +282,7 @@ pub fn import_bookmarks_csv(csv: &str) -> Result<Vec<PortableBookmark>, Migratio
         };
 
         validate_safe_url(&url).map_err(|err| {
-            MigrationError::Validation(format!(
-                "disallowed CSV bookmark URL at row {index}: {err}"
-            ))
+            MigrationError::Validation(format!("disallowed CSV bookmark URL at row {index}: {err}"))
         })?;
 
         bookmarks.push(PortableBookmark { title, url, folder });
@@ -373,9 +372,7 @@ pub fn import_history_csv(csv: &str) -> Result<Vec<PortableHistoryEntry>, Migrat
         })?;
 
         validate_safe_url(&url).map_err(|err| {
-            MigrationError::Validation(format!(
-                "disallowed CSV history URL at row {index}: {err}"
-            ))
+            MigrationError::Validation(format!("disallowed CSV history URL at row {index}: {err}"))
         })?;
 
         history.push(PortableHistoryEntry {

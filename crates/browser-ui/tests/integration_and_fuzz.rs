@@ -1,12 +1,12 @@
 use browser_core::{
-    BrowserConfig, ControlMode, HandoffController, HandoffReason, HandoffState,
+    BrowserConfig, ControlMode, DeviceFormFactor, HandoffController, HandoffReason, HandoffState,
     InMemoryTabManager, TabManager, TaintDecision, ViewportSize,
 };
 use browser_ui::{
     AccessibleRole, AgentAutonomyLevel, ArrowDirection, ChromeFocusTarget, FocusVisibleMode,
     GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome, LayoutMode, LivePoliteness,
-    PointerButton, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel,
-    ShortcutAction, ShortcutBinding, SwipeDirection, UiCommand, UiShell,
+    PointerButton, Rect, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind,
+    SafetyPromptModel, ShortcutAction, ShortcutBinding, SwipeDirection, UiCommand, UiShell,
 };
 
 struct SplitMix64(u64);
@@ -261,5 +261,272 @@ fn fuzz_ui_layout_inputs_and_settings_never_panic() {
         let sanitized = settings.sanitized_font_scale();
         assert!(sanitized.is_finite());
         assert!((0.5..=3.0).contains(&sanitized));
+    }
+}
+
+#[test]
+fn integration_desktop_and_tablet_pointer_routing_and_centered_safety_prompt() {
+    let mut tabs = InMemoryTabManager::new("desktop-pointer");
+    let root = tabs
+        .create_tab("https://www.rust-lang.org")
+        .expect("root tab");
+    let child = tabs
+        .create_child_tab(root, "https://docs.rs/")
+        .expect("child tab");
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1440, 900, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.sync_tabs(&tabs.list_tabs());
+
+    // Primary click on docked tab sidebar child row selects child tab.
+    let child_row = shell.tab_row_rect(1).expect("child row");
+    let (cx, cy) = child_row.center();
+    assert_eq!(
+        shell.handle_input_command(InputEvent::PointerClick {
+            x: cx,
+            y: cy,
+            button: PointerButton::Primary,
+        }),
+        InputOutcome::Command(UiCommand::SelectTab { tab_id: child })
+    );
+    assert_eq!(
+        shell.focus_state().active_target,
+        ChromeFocusTarget::TabItem(child)
+    );
+    assert_eq!(shell.focus_state().focus_visible, FocusVisibleMode::Pointer);
+
+    // Primary click on address bar focuses URL bar.
+    let (ux, uy) = shell.layout().address_bar_rect.center();
+    assert_eq!(
+        shell.handle_input_command(InputEvent::PointerClick {
+            x: ux,
+            y: uy,
+            button: PointerButton::Primary,
+        }),
+        InputOutcome::Command(UiCommand::FocusUrlBar)
+    );
+    assert!(shell.url_bar().is_focused);
+
+    // Primary click on handoff switch and settings button focus those landmarks.
+    let (hx, hy) = shell.layout().handoff_switch_rect.center();
+    assert_eq!(
+        shell.handle_input_command(InputEvent::PointerClick {
+            x: hx,
+            y: hy,
+            button: PointerButton::Primary,
+        }),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::HandoffSwitch,
+        }
+    );
+    let (set_x, set_y) = shell.layout().settings_button_rect.center();
+    assert_eq!(
+        shell.handle_input_command(InputEvent::PointerClick {
+            x: set_x,
+            y: set_y,
+            button: PointerButton::Primary,
+        }),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::SettingsPanel,
+        }
+    );
+
+    // Open centered modal safety prompt and resolve Approve via primary click.
+    let decision = TaintDecision::RequireHumanApproval {
+        reason: "Untrusted form action".to_owned(),
+    };
+    let prompt =
+        SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout").expect("prompt");
+    let geom = prompt.compute_layout(&shell.layout());
+    shell.open_safety_prompt(prompt);
+
+    // Clicking inside dialog header (non-button) is captured as Unhandled (does not fall through).
+    assert_eq!(
+        shell.handle_input_command(InputEvent::PointerClick {
+            x: (geom.dialog_rect.x + 8) as f32,
+            y: (geom.dialog_rect.y + 8) as f32,
+            button: PointerButton::Primary,
+        }),
+        InputOutcome::Unhandled
+    );
+    assert!(shell.active_safety_prompt().is_some());
+
+    // Clicking Approve (action 1) resolves and closes prompt.
+    let (ax, ay) = geom.action_rects[1].center();
+    assert_eq!(
+        shell.handle_input_command(InputEvent::PointerClick {
+            x: ax,
+            y: ay,
+            button: PointerButton::Primary,
+        }),
+        InputOutcome::Command(UiCommand::ResolveSafetyPrompt {
+            action: SafetyPromptActionKind::Approve,
+        })
+    );
+    assert!(shell.active_safety_prompt().is_none());
+}
+
+#[test]
+fn integration_phone_drawer_toggle_and_form_factor_override() {
+    let cfg = BrowserConfig {
+        form_factor_override: Some(DeviceFormFactor::Phone),
+        ..BrowserConfig::default()
+    };
+    let mut shell = HeadlessUiShell::from_config(
+        ViewportSize::new(1440, 900, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+        &cfg,
+    );
+    assert_eq!(shell.layout().mode, LayoutMode::PhoneCompactSinglePane);
+    assert!(!shell.layout().show_tab_sidebar);
+
+    // Tap the bottom bar tab drawer toggle to open and then close the drawer.
+    let (tx, ty) = shell.layout().tab_drawer_toggle_rect.center();
+    assert_eq!(
+        shell.handle_input_command(InputEvent::TouchTap {
+            x: tx,
+            y: ty,
+            finger_id: 1,
+        }),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::TabTree,
+        }
+    );
+    assert!(shell.is_tab_drawer_open());
+
+    assert_eq!(
+        shell.handle_input_command(InputEvent::TouchTap {
+            x: tx,
+            y: ty,
+            finger_id: 1,
+        }),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::WebViewport,
+        }
+    );
+    assert!(!shell.is_tab_drawer_open());
+}
+
+#[test]
+fn fuzz_non_finite_and_extreme_coordinates_across_geometry_and_touch_routing() {
+    let mut rng = SplitMix64::new(0x00DE_ADBE_EF12_3456);
+    let mut tabs = InMemoryTabManager::new("extreme-fuzz");
+    let root = tabs.create_tab("https://example.org/root").expect("root");
+    let _child = tabs
+        .create_child_tab(root, "https://example.org/child")
+        .expect("child");
+
+    let extreme_coords: [f32; 12] = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0,
+        -1.0,
+        -1e30,
+        0.0,
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
+        (u32::MAX as f32),
+        1e20,
+    ];
+
+    let extreme_viewports = [
+        ViewportSize {
+            width: 0,
+            height: 0,
+            scale_factor: f32::NAN,
+        },
+        ViewportSize::new(1, 1, 1.0),
+        ViewportSize::new(32, 32, 1.0),
+        ViewportSize::new(390, 844, 3.0),
+        ViewportSize::new(u32::MAX, u32::MAX, 10.0),
+    ];
+
+    let overrides = [
+        None,
+        Some(DeviceFormFactor::Phone),
+        Some(DeviceFormFactor::Tablet),
+        Some(DeviceFormFactor::Desktop),
+    ];
+
+    let prompt = SafetyPromptModel::from_handoff_reason(HandoffReason::CircuitBreakerTripped);
+
+    for &vp in &extreme_viewports {
+        for &ov in &overrides {
+            let layout = ResponsiveLayout::from_viewport_with_override(
+                vp,
+                SafeAreaInsets {
+                    top: u32::MAX,
+                    bottom: u32::MAX,
+                    left: u32::MAX,
+                    right: u32::MAX,
+                },
+                ov,
+            );
+            let _ = prompt.compute_layout(&layout);
+
+            for &x in &extreme_coords {
+                for &y in &extreme_coords {
+                    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+                        assert!(!layout.address_bar_rect.contains(x, y));
+                        assert!(!Rect::new(0, 0, u32::MAX, u32::MAX).contains(x, y));
+                    } else {
+                        let _ = layout.address_bar_rect.contains(x, y);
+                    }
+                    let _ = prompt.hit_test_action(&layout, x, y);
+                }
+            }
+        }
+    }
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(390, 844, 3.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.sync_tabs(&tabs.list_tabs());
+
+    for idx in 0..400 {
+        if idx % 20 == 0 {
+            shell.open_safety_prompt(prompt.clone());
+        }
+        let x = if idx % 3 == 0 {
+            extreme_coords[rng.next_usize(extreme_coords.len())]
+        } else {
+            f32::from_bits(rng.next_u64() as u32)
+        };
+        let y = if idx % 3 == 0 {
+            extreme_coords[rng.next_usize(extreme_coords.len())]
+        } else {
+            f32::from_bits(rng.next_u64() as u32)
+        };
+
+        let _ = shell.handle_input_command(InputEvent::TouchTap {
+            x,
+            y,
+            finger_id: (idx % 4) as u32,
+        });
+        let _ = shell.handle_input_command(InputEvent::PointerClick {
+            x,
+            y,
+            button: PointerButton::Primary,
+        });
+        let _ = shell.handle_input_command(InputEvent::TouchSwipe {
+            direction: match idx % 4 {
+                0 => SwipeDirection::Left,
+                1 => SwipeDirection::Right,
+                2 => SwipeDirection::Up,
+                _ => SwipeDirection::Down,
+            },
+            distance_px: x,
+        });
     }
 }

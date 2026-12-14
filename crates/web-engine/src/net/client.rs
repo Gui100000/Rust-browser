@@ -31,7 +31,7 @@ use super::{
 /// [`SocketAddr`] (eliminating DNS-rebinding TOCTOU windows).
 ///
 /// When compiled with `--features net`, HTTPS connections use `rustls` (`default-features = false`)
-/// with an injected Pure-Rust [`rustls::crypto::CryptoProvider`] (defaulting to
+/// with an injected Pure-Rust `rustls::crypto::CryptoProvider` (defaulting to
 /// `rustls-rustcrypto`) and `webpki-roots` Mozilla CA certificates per ADR 0005.
 pub struct PureRustHttpFetcher {
     policy: EngineNavigationPolicy,

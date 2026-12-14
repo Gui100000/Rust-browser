@@ -34,7 +34,8 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     let mut pinned = Box::pin(fut);
-    match pinned.as_mut().poll(&mut cx) {
+    let poll = pinned.as_mut().poll(&mut cx);
+    match poll {
         Poll::Ready(output) => output,
         Poll::Pending => panic!("MetadataFallbackDescriber future must resolve immediately"),
     }

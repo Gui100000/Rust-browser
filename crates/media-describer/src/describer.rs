@@ -11,15 +11,47 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Errors returned while describing media assets.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MediaError {
+    /// The media asset's URI was empty or contained only whitespace.
     #[error("media URI cannot be empty")]
     EmptyUri,
 
+    /// The requested media modality is not supported by this describer backend.
     #[error("unsupported media modality: {0:?}")]
     UnsupportedKind(MediaKind),
 }
 
 /// Async trait boundary for generating accessible and AI-ready media descriptions.
+///
+/// # Examples
+///
+/// ```
+/// use std::task::{Context, Poll, Waker};
+/// use media_describer::{
+///     MediaDescriber, MediaKind, MediaMetadata, MetadataFallbackDescriber,
+/// };
+///
+/// let describer = MetadataFallbackDescriber;
+/// let metadata = MediaMetadata {
+///     uri: "https://example.org/logo.png".to_owned(),
+///     kind: MediaKind::Image,
+///     mime_type: "image/png".to_owned(),
+///     width: Some(256),
+///     height: Some(256),
+///     duration_ms: None,
+///     alt_text: Some("Rust Browser Logo".to_owned()),
+/// };
+///
+/// let mut fut = describer.describe(&metadata);
+/// let mut cx = Context::from_waker(Waker::noop());
+/// let poll = fut.as_mut().poll(&mut cx);
+/// let description = match poll {
+///     Poll::Ready(res) => res.expect("metadata fallback should succeed"),
+///     Poll::Pending => panic!("metadata fallback future resolves immediately"),
+/// };
+/// assert_eq!(description.summary, "Rust Browser Logo");
+/// ```
 pub trait MediaDescriber: Send + Sync {
+    /// Produces a structured [`MediaDescription`] for the given [`MediaMetadata`].
     fn describe<'a>(
         &'a self,
         metadata: &'a MediaMetadata,
@@ -76,18 +108,70 @@ impl MediaDescriber for MetadataFallbackDescriber {
 
 #[cfg(test)]
 mod tests {
-    use std::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
 
     use super::*;
 
-    fn block_on_ready<F: Future>(fut: F) -> F::Output {
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let mut pinned = Box::pin(fut);
-        match pinned.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => val,
-            Poll::Pending => panic!("Phase 1 metadata fallback future should resolve immediately"),
+    struct ThreadWaker(Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
         }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Box::pin(fut);
+        loop {
+            let poll = pinned.as_mut().poll(&mut cx);
+            match poll {
+                Poll::Ready(val) => return val,
+                Poll::Pending => thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn block_on_resolves_pending_futures_via_thread_parking_waker() {
+        struct PendingOnce {
+            ready: Arc<AtomicBool>,
+            spawned: bool,
+        }
+
+        impl Future for PendingOnce {
+            type Output = &'static str;
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.ready.load(Ordering::Acquire) {
+                    return Poll::Ready("resolved-after-pending");
+                }
+                if !self.spawned {
+                    self.spawned = true;
+                    let ready = Arc::clone(&self.ready);
+                    let waker = cx.waker().clone();
+                    thread::spawn(move || {
+                        ready.store(true, Ordering::Release);
+                        waker.wake();
+                    });
+                }
+                Poll::Pending
+            }
+        }
+
+        let output = block_on(PendingOnce {
+            ready: Arc::new(AtomicBool::new(false)),
+            spawned: false,
+        });
+        assert_eq!(output, "resolved-after-pending");
     }
 
     #[test]
@@ -103,7 +187,7 @@ mod tests {
             alt_text: Some("Rust Browser Logo".to_owned()),
         };
 
-        let desc = block_on_ready(describer.describe(&with_alt)).expect("should describe image");
+        let desc = block_on(describer.describe(&with_alt)).expect("should describe image");
         assert_eq!(desc.summary, "Rust Browser Logo");
         assert!((desc.confidence - 0.9).abs() < f32::EPSILON);
 
@@ -111,8 +195,7 @@ mod tests {
             alt_text: None,
             ..with_alt
         };
-        let fallback =
-            block_on_ready(describer.describe(&without_alt)).expect("fallback should succeed");
+        let fallback = block_on(describer.describe(&without_alt)).expect("fallback should succeed");
         assert_eq!(fallback.summary, "Image (256x256, image/png)");
         assert!((fallback.confidence - 0.4).abs() < f32::EPSILON);
     }
@@ -131,7 +214,7 @@ mod tests {
                 alt_text: None,
             };
             assert_eq!(
-                block_on_ready(describer.describe(&meta)),
+                block_on(describer.describe(&meta)),
                 Err(MediaError::EmptyUri)
             );
         }
@@ -150,7 +233,7 @@ mod tests {
             alt_text: Some("   \t\n  ".to_owned()),
         };
 
-        let desc = block_on_ready(describer.describe(&meta)).expect("should fall back");
+        let desc = block_on(describer.describe(&meta)).expect("should fall back");
         assert_eq!(desc.summary, "Image (800x200, image/webp)");
         assert!((desc.confidence - 0.4).abs() < f32::EPSILON);
     }
@@ -168,7 +251,7 @@ mod tests {
                 duration_ms: None,
                 alt_text: None,
             };
-            let desc = block_on_ready(describer.describe(&meta)).expect("should succeed");
+            let desc = block_on(describer.describe(&meta)).expect("should succeed");
             assert_eq!(desc.summary, "Image (application/octet-stream)");
             assert!((desc.confidence - 0.4).abs() < f32::EPSILON);
         }
@@ -187,7 +270,7 @@ mod tests {
             duration_ms: Some(12_000),
             alt_text: None,
         };
-        let video_desc = block_on_ready(describer.describe(&video)).expect("video should succeed");
+        let video_desc = block_on(describer.describe(&video)).expect("video should succeed");
         assert_eq!(video_desc.summary, "Video (1920x1080, video/mp4)");
         assert!((video_desc.confidence - 0.4).abs() < f32::EPSILON);
 
@@ -196,7 +279,7 @@ mod tests {
             ..video
         };
         let zero_video_desc =
-            block_on_ready(describer.describe(&zero_dim_video)).expect("video fallback");
+            block_on(describer.describe(&zero_dim_video)).expect("video fallback");
         assert_eq!(zero_video_desc.summary, "Video (video/mp4)");
 
         let audio = MediaMetadata {
@@ -208,7 +291,7 @@ mod tests {
             duration_ms: Some(60_000),
             alt_text: None,
         };
-        let audio_desc = block_on_ready(describer.describe(&audio)).expect("audio should succeed");
+        let audio_desc = block_on(describer.describe(&audio)).expect("audio should succeed");
         assert_eq!(audio_desc.summary, "Audio (application/octet-stream)");
         assert!((audio_desc.confidence - 0.4).abs() < f32::EPSILON);
     }

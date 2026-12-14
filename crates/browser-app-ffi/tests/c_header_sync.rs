@@ -5,11 +5,24 @@ use std::ffi::c_char;
 use std::path::PathBuf;
 
 use browser_app_ffi::{
-    BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP, BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI,
-    BROWSER_APP_MODE_HEADLESS, BrowserAppHandle, FfiStatus, browser_app_close_tab,
-    browser_app_create, browser_app_destroy, browser_app_handle_viewport_resize,
-    browser_app_hot_swap_mode, browser_app_open_tab, browser_app_status_summary_json,
-    browser_app_string_free,
+    BROWSER_APP_HANDOFF_AI_AGENT, BROWSER_APP_HANDOFF_COLLABORATIVE, BROWSER_APP_HANDOFF_HUMAN,
+    BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN, BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP,
+    BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI, BROWSER_APP_MODE_HEADLESS,
+    BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT,
+    BROWSER_APP_POINTER_MIDDLE, BROWSER_APP_POINTER_PRIMARY, BROWSER_APP_POINTER_SECONDARY,
+    BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION, BROWSER_APP_PREAUTH_ALLOW_ONCE,
+    BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY, BROWSER_APP_PREAUTH_ALLOW_TIMES,
+    BROWSER_APP_PREAUTH_DENY, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_HIGH,
+    BROWSER_APP_RISK_LOW, BROWSER_APP_RISK_MEDIUM, BROWSER_APP_SWIPE_DOWN, BROWSER_APP_SWIPE_LEFT,
+    BROWSER_APP_SWIPE_RIGHT, BROWSER_APP_SWIPE_UP, BrowserAppHandle, FfiStatus,
+    browser_app_accessibility_snapshot_json, browser_app_active_tab_json, browser_app_close_tab,
+    browser_app_create, browser_app_destroy, browser_app_dismiss_overlay,
+    browser_app_dispatch_pointer_click, browser_app_dispatch_touch_swipe,
+    browser_app_dispatch_touch_tap, browser_app_emergency_stop, browser_app_handle_viewport_resize,
+    browser_app_handoff_mode, browser_app_handoff_state_json, browser_app_hot_swap_mode,
+    browser_app_navigate_tab, browser_app_open_tab, browser_app_status_summary_json,
+    browser_app_string_free, browser_app_submit_preauth_decision, browser_app_switch_tab,
+    browser_app_tab_count, browser_app_update_viewport_geometry_json,
 };
 
 fn header_contents() -> String {
@@ -39,9 +52,69 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         u32,
         u32,
     ) -> i32 = browser_app_handle_viewport_resize;
+    let _update_geom: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        u32,
+        u32,
+        f32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_update_viewport_geometry_json;
     let _open_tab: unsafe extern "C" fn(*mut BrowserAppHandle, *const c_char, *mut u64) -> i32 =
         browser_app_open_tab;
+    let _navigate_tab: unsafe extern "C" fn(*mut BrowserAppHandle, u64, *const c_char) -> i32 =
+        browser_app_navigate_tab;
+    let _switch_tab: unsafe extern "C" fn(*mut BrowserAppHandle, u64) -> i32 =
+        browser_app_switch_tab;
     let _close_tab: unsafe extern "C" fn(*mut BrowserAppHandle, u64) -> i32 = browser_app_close_tab;
+    let _tab_count: unsafe extern "C" fn(*const BrowserAppHandle, *mut u64) -> i32 =
+        browser_app_tab_count;
+    let _active_tab: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
+        browser_app_active_tab_json;
+    let _touch_tap: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        f32,
+        f32,
+        u32,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_dispatch_touch_tap;
+    let _touch_swipe: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        u32,
+        f32,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_dispatch_touch_swipe;
+    let _pointer_click: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        f32,
+        f32,
+        u32,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_dispatch_pointer_click;
+    let _dismiss_overlay: unsafe extern "C" fn(*mut BrowserAppHandle, *mut *mut c_char) -> i32 =
+        browser_app_dismiss_overlay;
+    let _handoff_mode: unsafe extern "C" fn(*const BrowserAppHandle, *mut u32) -> i32 =
+        browser_app_handoff_mode;
+    let _handoff_state: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
+        browser_app_handoff_state_json;
+    let _emergency_stop: unsafe extern "C" fn(*mut BrowserAppHandle) -> i32 =
+        browser_app_emergency_stop;
+    let _preauth: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        *const c_char,
+        *const c_char,
+        u32,
+        u32,
+        u32,
+        *const c_char,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_submit_preauth_decision;
+    let _a11y: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
+        browser_app_accessibility_snapshot_json;
     let _status: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
         browser_app_status_summary_json;
     let _string_free: unsafe extern "C" fn(*mut c_char) -> i32 = browser_app_string_free;
@@ -55,8 +128,22 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         "int32_t browser_app_destroy(BrowserAppHandle *handle);",
         "int32_t browser_app_hot_swap_mode(",
         "int32_t browser_app_handle_viewport_resize(",
+        "int32_t browser_app_update_viewport_geometry_json(",
         "int32_t browser_app_open_tab(",
+        "int32_t browser_app_navigate_tab(",
+        "int32_t browser_app_switch_tab(",
         "int32_t browser_app_close_tab(",
+        "int32_t browser_app_tab_count(",
+        "int32_t browser_app_active_tab_json(",
+        "int32_t browser_app_dispatch_touch_tap(",
+        "int32_t browser_app_dispatch_touch_swipe(",
+        "int32_t browser_app_dispatch_pointer_click(",
+        "int32_t browser_app_dismiss_overlay(",
+        "int32_t browser_app_handoff_mode(",
+        "int32_t browser_app_handoff_state_json(",
+        "int32_t browser_app_emergency_stop(BrowserAppHandle *handle);",
+        "int32_t browser_app_submit_preauth_decision(",
+        "int32_t browser_app_accessibility_snapshot_json(",
         "int32_t browser_app_status_summary_json(",
         "int32_t browser_app_string_free(char *ptr);",
     ] {
@@ -81,6 +168,79 @@ fn c_header_declares_all_exported_symbols_and_constants() {
             i64::from(BROWSER_APP_MODE_HEADLESS),
         ),
         ("BROWSER_APP_MODE_GUI", i64::from(BROWSER_APP_MODE_GUI)),
+        (
+            "BROWSER_APP_ORIENTATION_PORTRAIT",
+            i64::from(BROWSER_APP_ORIENTATION_PORTRAIT),
+        ),
+        (
+            "BROWSER_APP_ORIENTATION_LANDSCAPE",
+            i64::from(BROWSER_APP_ORIENTATION_LANDSCAPE),
+        ),
+        ("BROWSER_APP_SWIPE_LEFT", i64::from(BROWSER_APP_SWIPE_LEFT)),
+        (
+            "BROWSER_APP_SWIPE_RIGHT",
+            i64::from(BROWSER_APP_SWIPE_RIGHT),
+        ),
+        ("BROWSER_APP_SWIPE_UP", i64::from(BROWSER_APP_SWIPE_UP)),
+        ("BROWSER_APP_SWIPE_DOWN", i64::from(BROWSER_APP_SWIPE_DOWN)),
+        (
+            "BROWSER_APP_POINTER_PRIMARY",
+            i64::from(BROWSER_APP_POINTER_PRIMARY),
+        ),
+        (
+            "BROWSER_APP_POINTER_SECONDARY",
+            i64::from(BROWSER_APP_POINTER_SECONDARY),
+        ),
+        (
+            "BROWSER_APP_POINTER_MIDDLE",
+            i64::from(BROWSER_APP_POINTER_MIDDLE),
+        ),
+        (
+            "BROWSER_APP_HANDOFF_HUMAN",
+            i64::from(BROWSER_APP_HANDOFF_HUMAN),
+        ),
+        (
+            "BROWSER_APP_HANDOFF_AI_AGENT",
+            i64::from(BROWSER_APP_HANDOFF_AI_AGENT),
+        ),
+        (
+            "BROWSER_APP_HANDOFF_COLLABORATIVE",
+            i64::from(BROWSER_APP_HANDOFF_COLLABORATIVE),
+        ),
+        (
+            "BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN",
+            i64::from(BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN),
+        ),
+        (
+            "BROWSER_APP_PREAUTH_DENY",
+            i64::from(BROWSER_APP_PREAUTH_DENY),
+        ),
+        (
+            "BROWSER_APP_PREAUTH_ALLOW_ONCE",
+            i64::from(BROWSER_APP_PREAUTH_ALLOW_ONCE),
+        ),
+        (
+            "BROWSER_APP_PREAUTH_ALLOW_TIMES",
+            i64::from(BROWSER_APP_PREAUTH_ALLOW_TIMES),
+        ),
+        (
+            "BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION",
+            i64::from(BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION),
+        ),
+        (
+            "BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY",
+            i64::from(BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY),
+        ),
+        ("BROWSER_APP_RISK_LOW", i64::from(BROWSER_APP_RISK_LOW)),
+        (
+            "BROWSER_APP_RISK_MEDIUM",
+            i64::from(BROWSER_APP_RISK_MEDIUM),
+        ),
+        ("BROWSER_APP_RISK_HIGH", i64::from(BROWSER_APP_RISK_HIGH)),
+        (
+            "BROWSER_APP_RISK_CRITICAL",
+            i64::from(BROWSER_APP_RISK_CRITICAL),
+        ),
         ("BROWSER_APP_FFI_OK", i64::from(FfiStatus::Ok as i32)),
         (
             "BROWSER_APP_FFI_ERR_NULL_POINTER",

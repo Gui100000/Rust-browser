@@ -24,6 +24,40 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_MODE_HEADLESS ((uint32_t)0)
 #define BROWSER_APP_MODE_GUI      ((uint32_t)1)
 
+/* Viewport orientation discriminants */
+#define BROWSER_APP_ORIENTATION_PORTRAIT  ((uint32_t)0)
+#define BROWSER_APP_ORIENTATION_LANDSCAPE ((uint32_t)1)
+
+/* Touch swipe direction discriminants */
+#define BROWSER_APP_SWIPE_LEFT  ((uint32_t)0)
+#define BROWSER_APP_SWIPE_RIGHT ((uint32_t)1)
+#define BROWSER_APP_SWIPE_UP    ((uint32_t)2)
+#define BROWSER_APP_SWIPE_DOWN  ((uint32_t)3)
+
+/* Pointer button discriminants */
+#define BROWSER_APP_POINTER_PRIMARY   ((uint32_t)0)
+#define BROWSER_APP_POINTER_SECONDARY ((uint32_t)1)
+#define BROWSER_APP_POINTER_MIDDLE    ((uint32_t)2)
+
+/* Handoff control mode discriminants */
+#define BROWSER_APP_HANDOFF_HUMAN             ((uint32_t)0)
+#define BROWSER_APP_HANDOFF_AI_AGENT          ((uint32_t)1)
+#define BROWSER_APP_HANDOFF_COLLABORATIVE     ((uint32_t)2)
+#define BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN ((uint32_t)3)
+
+/* Granular human pre-authorization decision discriminants */
+#define BROWSER_APP_PREAUTH_DENY              ((uint32_t)0)
+#define BROWSER_APP_PREAUTH_ALLOW_ONCE        ((uint32_t)1)
+#define BROWSER_APP_PREAUTH_ALLOW_TIMES       ((uint32_t)2)
+#define BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION ((uint32_t)3)
+#define BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY ((uint32_t)4)
+
+/* Maximum risk level discriminants for pre-authorization grants */
+#define BROWSER_APP_RISK_LOW      ((uint32_t)0)
+#define BROWSER_APP_RISK_MEDIUM   ((uint32_t)1)
+#define BROWSER_APP_RISK_HIGH     ((uint32_t)2)
+#define BROWSER_APP_RISK_CRITICAL ((uint32_t)3)
+
 /* Explicit integer status codes */
 #define BROWSER_APP_FFI_OK                     ((int32_t)0)
 #define BROWSER_APP_FFI_ERR_NULL_POINTER       ((int32_t)1)
@@ -82,6 +116,26 @@ int32_t browser_app_handle_viewport_resize(
 );
 
 /**
+ * Updates logical viewport dimensions, device pixel ratio, safe-area insets
+ * (top, right, bottom, left), and orientation (Portrait/Landscape), and writes
+ * the computed responsive layout geometry JSON into *out_layout_json.
+ *
+ * The caller must free *out_layout_json with browser_app_string_free().
+ */
+int32_t browser_app_update_viewport_geometry_json(
+    BrowserAppHandle *handle,
+    uint32_t width,
+    uint32_t height,
+    float device_pixel_ratio,
+    uint32_t safe_top,
+    uint32_t safe_right,
+    uint32_t safe_bottom,
+    uint32_t safe_left,
+    uint32_t orientation,
+    char **out_layout_json
+);
+
+/**
  * Opens a new tab after validating the NUL-terminated UTF-8 URL against the
  * active navigation/SSRF policy. On success, writes the tab ID into
  * *out_tab_id.
@@ -93,11 +147,161 @@ int32_t browser_app_open_tab(
 );
 
 /**
+ * Navigates an existing tab to a NUL-terminated UTF-8 URL after fail-closed
+ * null, UTF-8, and navigation/SSRF policy validation.
+ */
+int32_t browser_app_navigate_tab(
+    BrowserAppHandle *handle,
+    uint64_t tab_id,
+    const char *url_utf8
+);
+
+/**
+ * Switches the active tab to tab_id across the tab manager, orchestrator, and
+ * UI shell.
+ */
+int32_t browser_app_switch_tab(
+    BrowserAppHandle *handle,
+    uint64_t tab_id
+);
+
+/**
  * Closes an existing tab by its numeric tab_id.
  */
 int32_t browser_app_close_tab(
     BrowserAppHandle *handle,
     uint64_t tab_id
+);
+
+/**
+ * Queries the current number of open tabs and writes it into *out_count.
+ */
+int32_t browser_app_tab_count(
+    const BrowserAppHandle *handle,
+    uint64_t *out_count
+);
+
+/**
+ * Serializes the active tab metadata, total tab count, and open tab list as a
+ * NUL-terminated UTF-8 JSON string into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_active_tab_json(
+    const BrowserAppHandle *handle,
+    char **out_json
+);
+
+/**
+ * Dispatches a touch tap gesture at logical viewport coordinates (x, y) with
+ * finiteness and viewport-bounds validation, writing the JSON outcome into
+ * *out_outcome_json.
+ *
+ * The caller must free *out_outcome_json with browser_app_string_free().
+ */
+int32_t browser_app_dispatch_touch_tap(
+    BrowserAppHandle *handle,
+    float x,
+    float y,
+    uint32_t finger_id,
+    char **out_outcome_json
+);
+
+/**
+ * Dispatches a directional touch swipe/scroll gesture with discriminant and
+ * finiteness validation, writing the JSON outcome into *out_outcome_json.
+ *
+ * The caller must free *out_outcome_json with browser_app_string_free().
+ */
+int32_t browser_app_dispatch_touch_swipe(
+    BrowserAppHandle *handle,
+    uint32_t direction,
+    float distance_px,
+    char **out_outcome_json
+);
+
+/**
+ * Dispatches a pointer click event at logical viewport coordinates (x, y) with
+ * finiteness, bounds, and button validation, writing the JSON outcome into
+ * *out_outcome_json.
+ *
+ * The caller must free *out_outcome_json with browser_app_string_free().
+ */
+int32_t browser_app_dispatch_pointer_click(
+    BrowserAppHandle *handle,
+    float x,
+    float y,
+    uint32_t button,
+    char **out_outcome_json
+);
+
+/**
+ * Dismisses an active modal safety overlay or open phone slide-over tab drawer
+ * (backdrop dismissal / Escape equivalent), writing the JSON outcome into
+ * *out_outcome_json.
+ *
+ * The caller must free *out_outcome_json with browser_app_string_free().
+ */
+int32_t browser_app_dismiss_overlay(
+    BrowserAppHandle *handle,
+    char **out_outcome_json
+);
+
+/**
+ * Queries the current handoff control mode (BROWSER_APP_HANDOFF_*) and writes
+ * it into *out_mode.
+ */
+int32_t browser_app_handoff_mode(
+    const BrowserAppHandle *handle,
+    uint32_t *out_mode
+);
+
+/**
+ * Serializes the full handoff control state (mode, status badge, emergency-stop
+ * flag, and token-emission status) as a UTF-8 JSON string into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_handoff_state_json(
+    const BrowserAppHandle *handle,
+    char **out_json
+);
+
+/**
+ * Triggers an instant Emergency Stop ("Stop Agent / Take Control"), halting
+ * autonomous agent token emissions under Zero-Token Sleep.
+ */
+int32_t browser_app_emergency_stop(BrowserAppHandle *handle);
+
+/**
+ * Submits a granular human safety/pre-authorization decision
+ * (BROWSER_APP_PREAUTH_*) for a target origin and action kind, writing the JSON
+ * result into *out_result_json.
+ *
+ * The caller must free *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_submit_preauth_decision(
+    BrowserAppHandle *handle,
+    const char *origin_utf8,
+    const char *action_kind_utf8,
+    uint32_t decision,
+    uint32_t allow_times_count,
+    uint32_t max_risk_level,
+    const char *rationale_utf8,
+    char **out_result_json
+);
+
+/**
+ * Serializes the current AccessibilitySnapshot (chrome landmarks, tab tree,
+ * URL bar, handoff switch, safety prompt, live announcements, and mounted
+ * semantic viewport nodes) as a UTF-8 JSON string into *out_json for Android
+ * TalkBack and iOS VoiceOver hosts.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_accessibility_snapshot_json(
+    const BrowserAppHandle *handle,
+    char **out_json
 );
 
 /**
@@ -111,7 +315,8 @@ int32_t browser_app_status_summary_json(
 );
 
 /**
- * Frees a UTF-8 C string returned by browser_app_status_summary_json().
+ * Frees a heap-allocated UTF-8 JSON C string returned by any browser_app_* FFI
+ * function.
  */
 int32_t browser_app_string_free(char *ptr);
 

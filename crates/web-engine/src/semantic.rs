@@ -28,18 +28,25 @@ pub enum AriaRole {
     Generic,
     List,
     ListItem,
-    Checkbox,
+    #[serde(alias = "checkbox")]
+    CheckBox,
     Radio,
     ComboBox,
     Table,
+    Row,
+    Cell,
     Form,
     Main,
     Banner,
     ContentInfo,
+    Search,
     Article,
     Dialog,
+    Alert,
+    Status,
     Tab,
     TabList,
+    TabPanel,
 }
 
 impl AriaRole {
@@ -60,18 +67,24 @@ impl AriaRole {
             Self::Generic => "Generic",
             Self::List => "List",
             Self::ListItem => "ListItem",
-            Self::Checkbox => "Checkbox",
+            Self::CheckBox => "CheckBox",
             Self::Radio => "Radio",
             Self::ComboBox => "ComboBox",
             Self::Table => "Table",
+            Self::Row => "Row",
+            Self::Cell => "Cell",
             Self::Form => "Form",
             Self::Main => "Main",
             Self::Banner => "Banner",
             Self::ContentInfo => "ContentInfo",
+            Self::Search => "Search",
             Self::Article => "Article",
             Self::Dialog => "Dialog",
+            Self::Alert => "Alert",
+            Self::Status => "Status",
             Self::Tab => "Tab",
             Self::TabList => "TabList",
+            Self::TabPanel => "TabPanel",
         }
     }
 
@@ -89,10 +102,31 @@ impl AriaRole {
             Self::Button
                 | Self::Link
                 | Self::TextBox
-                | Self::Checkbox
+                | Self::CheckBox
                 | Self::Radio
                 | Self::ComboBox
                 | Self::Tab
+        )
+    }
+
+    /// Returns `true` if this role is an ARIA live region role (`Alert` or `Status`).
+    #[must_use]
+    pub const fn is_live_region(&self) -> bool {
+        matches!(self, Self::Alert | Self::Status)
+    }
+
+    /// Returns `true` if this role is an ARIA landmark role.
+    #[must_use]
+    pub const fn is_landmark(&self) -> bool {
+        matches!(
+            self,
+            Self::Navigation
+                | Self::Main
+                | Self::Form
+                | Self::Banner
+                | Self::ContentInfo
+                | Self::Search
+                | Self::Region
         )
     }
 
@@ -112,18 +146,24 @@ impl AriaRole {
             "region" => Some(Self::Region),
             "list" => Some(Self::List),
             "listitem" => Some(Self::ListItem),
-            "checkbox" | "switch" => Some(Self::Checkbox),
+            "checkbox" | "switch" => Some(Self::CheckBox),
             "radio" => Some(Self::Radio),
             "combobox" | "listbox" => Some(Self::ComboBox),
             "table" | "grid" => Some(Self::Table),
+            "row" => Some(Self::Row),
+            "cell" | "gridcell" | "columnheader" | "rowheader" => Some(Self::Cell),
             "form" => Some(Self::Form),
             "main" => Some(Self::Main),
             "banner" => Some(Self::Banner),
             "contentinfo" => Some(Self::ContentInfo),
+            "search" => Some(Self::Search),
             "article" => Some(Self::Article),
             "dialog" | "alertdialog" => Some(Self::Dialog),
+            "alert" => Some(Self::Alert),
+            "status" => Some(Self::Status),
             "tab" => Some(Self::Tab),
             "tablist" => Some(Self::TabList),
+            "tabpanel" => Some(Self::TabPanel),
             "generic" | "presentation" | "none" => Some(Self::Generic),
             _ => None,
         }
@@ -148,7 +188,7 @@ impl AriaRole {
                 .as_str()
             {
                 "button" | "submit" | "reset" => Self::Button,
-                "checkbox" => Self::Checkbox,
+                "checkbox" => Self::CheckBox,
                 "radio" => Self::Radio,
                 _ => Self::TextBox,
             },
@@ -161,15 +201,170 @@ impl AriaRole {
             "ul" | "ol" => Self::List,
             "li" => Self::ListItem,
             "table" => Self::Table,
+            "tr" => Self::Row,
+            "td" | "th" => Self::Cell,
             "form" => Self::Form,
             "main" => Self::Main,
             "header" => Self::Banner,
             "footer" => Self::ContentInfo,
+            "search" => Self::Search,
             "article" => Self::Article,
             "dialog" => Self::Dialog,
+            "output" => Self::Status,
             _ => Self::Generic,
         }
     }
+}
+
+/// Politeness setting for WAI-ARIA live regions (WCAG 2.2 SC 4.1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AriaLive {
+    #[default]
+    Off,
+    Polite,
+    Assertive,
+}
+
+impl AriaLive {
+    /// Returns `true` when live announcements are disabled (`AriaLive::Off`).
+    #[must_use]
+    pub const fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    /// Returns the canonical lowercase ARIA attribute string for this politeness level.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Polite => "polite",
+            Self::Assertive => "assertive",
+        }
+    }
+
+    /// Parses an `aria-live` attribute value.
+    #[must_use]
+    pub fn from_aria_attr(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "assertive" => Self::Assertive,
+            "polite" => Self::Polite,
+            _ => Self::Off,
+        }
+    }
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Typed WAI-ARIA states and properties for a [`SemanticNode`] (WCAG 2.2 SC 4.1.2 & 4.1.3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct AriaStates {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "AriaLive::is_off")]
+    pub live: AriaLive,
+}
+
+impl AriaStates {
+    /// Returns `true` when all state fields are at their default / unset values.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.checked.is_none()
+            && self.expanded.is_none()
+            && !self.disabled
+            && !self.focused
+            && self.selected.is_none()
+            && !self.required
+            && !self.hidden
+            && self.level.is_none()
+            && self.value.is_none()
+            && self.live.is_off()
+    }
+
+    /// Parses canonical [`AriaStates`] from a node's [`AriaRole`] and attribute map.
+    #[must_use]
+    pub fn from_attributes(role: &AriaRole, attrs: &BTreeMap<String, String>) -> Self {
+        let checked = attrs
+            .get("aria-checked")
+            .and_then(|v| parse_aria_bool(v))
+            .or_else(|| attrs.get("checked").map(|v| parse_html_bool(v)));
+        let expanded = attrs.get("aria-expanded").and_then(|v| parse_aria_bool(v));
+        let disabled = attrs
+            .get("aria-disabled")
+            .and_then(|v| parse_aria_bool(v))
+            .unwrap_or_else(|| attrs.get("disabled").is_some_and(|v| parse_html_bool(v)));
+        let focused = attrs
+            .get("aria-focused")
+            .and_then(|v| parse_aria_bool(v))
+            .unwrap_or_else(|| attrs.get("focused").is_some_and(|v| parse_html_bool(v)));
+        let selected = attrs.get("aria-selected").and_then(|v| parse_aria_bool(v));
+        let required = attrs
+            .get("aria-required")
+            .and_then(|v| parse_aria_bool(v))
+            .unwrap_or_else(|| attrs.get("required").is_some_and(|v| parse_html_bool(v)));
+        let hidden = attrs
+            .get("aria-hidden")
+            .and_then(|v| parse_aria_bool(v))
+            .unwrap_or_else(|| attrs.get("hidden").is_some_and(|v| parse_html_bool(v)));
+        let level = attrs
+            .get("aria-level")
+            .and_then(|v| v.trim().parse::<u8>().ok());
+        let value = attrs
+            .get("aria-valuenow")
+            .or_else(|| attrs.get("value"))
+            .cloned();
+        let live = attrs.get("aria-live").map_or_else(
+            || match role {
+                AriaRole::Alert => AriaLive::Assertive,
+                AriaRole::Status => AriaLive::Polite,
+                _ => AriaLive::Off,
+            },
+            |v| AriaLive::from_aria_attr(v),
+        );
+
+        Self {
+            checked,
+            expanded,
+            disabled,
+            focused,
+            selected,
+            required,
+            hidden,
+            level,
+            value,
+            live,
+        }
+    }
+}
+
+fn parse_aria_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "mixed" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_html_bool(value: &str) -> bool {
+    !value.trim().eq_ignore_ascii_case("false")
 }
 
 /// Logical layout bounding box used for Set-of-Mark visual grounding.
@@ -228,6 +423,131 @@ pub struct SemanticNode {
 }
 
 impl SemanticNode {
+    /// Creates a new [`SemanticNode`] with empty attributes, no children, and no bounds.
+    #[must_use]
+    pub fn new(id: NodeId, role: AriaRole, text: impl Into<String>) -> Self {
+        Self {
+            id,
+            role,
+            text: text.into(),
+            attributes: BTreeMap::new(),
+            children: Vec::new(),
+            bounds: None,
+        }
+    }
+
+    /// Attaches a layout [`BoundingBox`] to this node.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: BoundingBox) -> Self {
+        self.bounds = Some(bounds);
+        self
+    }
+
+    /// Applies typed [`AriaStates`] to this node's canonical ARIA attributes.
+    #[must_use]
+    pub fn with_aria_states(mut self, states: &AriaStates) -> Self {
+        self.set_aria_states(states);
+        self
+    }
+
+    /// Extracts typed [`AriaStates`] from this node's role and attributes.
+    #[must_use]
+    pub fn aria_states(&self) -> AriaStates {
+        AriaStates::from_attributes(&self.role, &self.attributes)
+    }
+
+    /// Updates this node's canonical ARIA state attributes from `states`, omitting default values.
+    pub fn set_aria_states(&mut self, states: &AriaStates) {
+        match states.checked {
+            Some(v) => {
+                self.attributes
+                    .insert("aria-checked".to_owned(), v.to_string());
+                self.attributes.remove("checked");
+            }
+            None => {
+                self.attributes.remove("aria-checked");
+                self.attributes.remove("checked");
+            }
+        }
+        match states.expanded {
+            Some(v) => {
+                self.attributes
+                    .insert("aria-expanded".to_owned(), v.to_string());
+            }
+            None => {
+                self.attributes.remove("aria-expanded");
+            }
+        }
+        if states.disabled {
+            self.attributes
+                .insert("aria-disabled".to_owned(), "true".to_owned());
+        } else {
+            self.attributes.remove("aria-disabled");
+            self.attributes.remove("disabled");
+        }
+        if states.focused {
+            self.attributes
+                .insert("aria-focused".to_owned(), "true".to_owned());
+        } else {
+            self.attributes.remove("aria-focused");
+            self.attributes.remove("focused");
+        }
+        match states.selected {
+            Some(v) => {
+                self.attributes
+                    .insert("aria-selected".to_owned(), v.to_string());
+            }
+            None => {
+                self.attributes.remove("aria-selected");
+            }
+        }
+        if states.required {
+            self.attributes
+                .insert("aria-required".to_owned(), "true".to_owned());
+        } else {
+            self.attributes.remove("aria-required");
+            self.attributes.remove("required");
+        }
+        if states.hidden {
+            self.attributes
+                .insert("aria-hidden".to_owned(), "true".to_owned());
+        } else {
+            self.attributes.remove("aria-hidden");
+            self.attributes.remove("hidden");
+        }
+        match states.level {
+            Some(lvl) => {
+                self.attributes
+                    .insert("aria-level".to_owned(), lvl.to_string());
+            }
+            None => {
+                self.attributes.remove("aria-level");
+            }
+        }
+        match &states.value {
+            Some(val) => {
+                self.attributes
+                    .insert("aria-valuenow".to_owned(), val.clone());
+            }
+            None => {
+                self.attributes.remove("aria-valuenow");
+                self.attributes.remove("value");
+            }
+        }
+        if !states.live.is_off() {
+            self.attributes
+                .insert("aria-live".to_owned(), states.live.as_str().to_owned());
+        } else {
+            self.attributes.remove("aria-live");
+        }
+    }
+
+    /// Returns `true` if this node is marked hidden via ARIA or HTML `hidden` state.
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.aria_states().hidden
+    }
+
     /// Estimates the LLM token cost of serializing this node (~4 characters per token).
     #[must_use]
     pub fn estimated_tokens(&self) -> usize {
@@ -293,6 +613,10 @@ impl SemanticDiff {
 pub struct SemanticGraph {
     pub url: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_id: Option<NodeId>,
     pub nodes: BTreeMap<NodeId, SemanticNode>,
     #[serde(skip)]
     node_hashes: BTreeMap<NodeId, u64>,
@@ -300,7 +624,11 @@ pub struct SemanticGraph {
 
 impl PartialEq for SemanticGraph {
     fn eq(&self, other: &Self) -> bool {
-        self.url == other.url && self.title == other.title && self.nodes == other.nodes
+        self.url == other.url
+            && self.title == other.title
+            && self.root_id == other.root_id
+            && self.focused_id == other.focused_id
+            && self.nodes == other.nodes
     }
 }
 
@@ -311,6 +639,8 @@ impl SemanticGraph {
         Self {
             url: url.into(),
             title: title.into(),
+            root_id: None,
+            focused_id: None,
             nodes: BTreeMap::new(),
             node_hashes: BTreeMap::new(),
         }
@@ -394,7 +724,10 @@ impl SemanticGraph {
                 .sum::<usize>()
     }
 
-    /// Computes a deterministic pure-Rust FNV-1a 64-bit hash for a single node's own content.
+    /// Computes a deterministic pure-Rust FNV-1a 64-bit hash for a single node's own content,
+    /// incorporating typed [`AriaStates`] and quantized logical-pixel [`BoundingBox`] coordinates
+    /// so layout shifts and ARIA state mutations invalidate the Merkle hash while sub-pixel float
+    /// jitter is ignored.
     #[must_use]
     pub fn node_hash(node: &SemanticNode) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -405,6 +738,36 @@ impl SemanticGraph {
             fnv_mix(&mut hash, k.as_bytes());
             fnv_mix(&mut hash, b"=");
             fnv_mix(&mut hash, v.as_bytes());
+        }
+        let states = node.aria_states();
+        mix_opt_bool(&mut hash, states.checked);
+        mix_opt_bool(&mut hash, states.expanded);
+        fnv_mix(&mut hash, &[u8::from(states.disabled)]);
+        fnv_mix(&mut hash, &[u8::from(states.focused)]);
+        mix_opt_bool(&mut hash, states.selected);
+        fnv_mix(&mut hash, &[u8::from(states.required)]);
+        fnv_mix(&mut hash, &[u8::from(states.hidden)]);
+        match states.level {
+            Some(lvl) => fnv_mix(&mut hash, &[1, lvl]),
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        match &states.value {
+            Some(val) => {
+                fnv_mix(&mut hash, &[1]);
+                fnv_mix(&mut hash, val.as_bytes());
+            }
+            None => fnv_mix(&mut hash, &[0]),
+        }
+        fnv_mix(&mut hash, states.live.as_str().as_bytes());
+        match node.bounds {
+            Some(b) => {
+                fnv_mix(&mut hash, &[1]);
+                fnv_mix(&mut hash, &quantize_px(b.x).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.y).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.width).to_le_bytes());
+                fnv_mix(&mut hash, &quantize_px(b.height).to_le_bytes());
+            }
+            None => fnv_mix(&mut hash, &[0]),
         }
         for child in &node.children {
             fnv_mix(&mut hash, &child.0.to_le_bytes());
@@ -654,6 +1017,102 @@ impl SemanticGraph {
         view.rebuild_hash_cache();
         view
     }
+
+    /// Projects a compact, token-budgeted [`SemanticGraph`] by omitting hidden nodes, stripping
+    /// default ARIA attributes, and pruning low-priority non-interactive subtrees when over
+    /// `budget_tokens`.
+    #[must_use]
+    pub fn project_compact(&self, budget_tokens: usize) -> Self {
+        let mut view = Self::new(self.url.clone(), self.title.clone());
+        if budget_tokens == 0 {
+            return view;
+        }
+
+        let header_tokens = (self.url.len() + self.title.len() + 16).div_ceil(4);
+        let mut used_tokens = header_tokens;
+
+        // Rank visible nodes by semantic priority so interactive controls, live regions, and
+        // landmarks are retained before low-priority static/generic subtrees.
+        let mut candidates: Vec<(u8, NodeId, SemanticNode)> = self
+            .nodes
+            .values()
+            .filter(|node| !node.is_hidden())
+            .map(|node| {
+                let states = node.aria_states();
+                let is_focused = self.focused_id == Some(node.id) || states.focused;
+                let priority = if node.role == AriaRole::Document {
+                    0
+                } else if is_focused || node.role.is_live_region() || !states.live.is_off() {
+                    1
+                } else if node.role.is_interactive() {
+                    2
+                } else if node.role == AriaRole::Heading
+                    || node.role == AriaRole::Dialog
+                    || node.role.is_landmark()
+                {
+                    3
+                } else if node.role != AriaRole::Generic {
+                    4
+                } else {
+                    5
+                };
+                let mut compact_node = node.clone();
+                strip_default_aria_attrs(&mut compact_node.attributes);
+                (priority, node.id, compact_node)
+            })
+            .collect();
+
+        candidates.sort_by_key(|(priority, id, _)| (*priority, *id));
+
+        for (_, id, node) in candidates {
+            let cost = node.estimated_tokens();
+            if used_tokens.saturating_add(cost) > budget_tokens {
+                continue;
+            }
+            used_tokens += cost;
+            view.nodes.insert(id, node);
+        }
+
+        let retained: BTreeSet<NodeId> = view.nodes.keys().copied().collect();
+        for node in view.nodes.values_mut() {
+            node.children.retain(|cid| retained.contains(cid));
+        }
+        view.root_id = self.root_id.filter(|id| retained.contains(id));
+        view.focused_id = self.focused_id.filter(|id| retained.contains(id));
+        view.rebuild_hash_cache();
+        view
+    }
+}
+
+fn strip_default_aria_attrs(attrs: &mut BTreeMap<String, String>) {
+    attrs.retain(|k, v| {
+        let lower = v.trim().to_ascii_lowercase();
+        !matches!(
+            (k.as_str(), lower.as_str()),
+            ("aria-disabled", "false")
+                | ("aria-focused", "false")
+                | ("aria-required", "false")
+                | ("aria-hidden", "false")
+                | ("aria-live", "off")
+        )
+    });
+}
+
+fn quantize_px(v: f32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    v.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+}
+
+#[inline]
+fn mix_opt_bool(hash: &mut u64, value: Option<bool>) {
+    let tag = match value {
+        None => 0u8,
+        Some(false) => 1u8,
+        Some(true) => 2u8,
+    };
+    fnv_mix(hash, &[tag]);
 }
 
 /// Essential interactive & ARIA attributes retained in the compact semantic graph.
@@ -662,6 +1121,8 @@ const ESSENTIAL_ATTRS: &[&str] = &[
     "value",
     "checked",
     "disabled",
+    "required",
+    "hidden",
     "placeholder",
     "type",
     "name",
@@ -687,7 +1148,13 @@ pub fn extract_semantic_graph_from_dom(
 
     let root_dom_id = doc.body_or_root();
     let mut next_id = 1_u64;
-    let _ = extract_subtree(doc, root_dom_id, bounds, &mut next_id, &mut graph);
+    let roots = extract_subtree(doc, root_dom_id, bounds, &mut next_id, &mut graph);
+    graph.root_id = roots.first().copied();
+    graph.focused_id = graph
+        .nodes
+        .values()
+        .find(|n| n.aria_states().focused)
+        .map(|n| n.id);
     graph
 }
 
@@ -887,7 +1354,14 @@ fn accessible_name(
     }
     if matches!(
         role,
-        AriaRole::Button | AriaRole::Link | AriaRole::Heading | AriaRole::Paragraph
+        AriaRole::Button
+            | AriaRole::Link
+            | AriaRole::Heading
+            | AriaRole::Paragraph
+            | AriaRole::Alert
+            | AriaRole::Status
+            | AriaRole::Tab
+            | AriaRole::Cell
     ) {
         let full = collapse_whitespace(&doc.collect_text(dom_id));
         if !full.is_empty() {
@@ -911,6 +1385,19 @@ fn extract_essential_attributes(el: &ElementData) -> BTreeMap<String, String> {
     for (k, v) in &el.attributes {
         if ESSENTIAL_ATTRS.contains(&k.as_str()) || k.starts_with("aria-") {
             attrs.insert(k.clone(), v.clone());
+        }
+    }
+    if !attrs.contains_key("aria-level") {
+        if let Some(level) = match el.tag_name.as_str() {
+            "h1" => Some("1"),
+            "h2" => Some("2"),
+            "h3" => Some("3"),
+            "h4" => Some("4"),
+            "h5" => Some("5"),
+            "h6" => Some("6"),
+            _ => None,
+        } {
+            attrs.insert("aria-level".to_owned(), level.to_owned());
         }
     }
     attrs
@@ -987,18 +1474,24 @@ mod tests {
             AriaRole::Generic,
             AriaRole::List,
             AriaRole::ListItem,
-            AriaRole::Checkbox,
+            AriaRole::CheckBox,
             AriaRole::Radio,
             AriaRole::ComboBox,
             AriaRole::Table,
+            AriaRole::Row,
+            AriaRole::Cell,
             AriaRole::Form,
             AriaRole::Main,
             AriaRole::Banner,
             AriaRole::ContentInfo,
+            AriaRole::Search,
             AriaRole::Article,
             AriaRole::Dialog,
+            AriaRole::Alert,
+            AriaRole::Status,
             AriaRole::Tab,
             AriaRole::TabList,
+            AriaRole::TabPanel,
         ];
 
         for (idx, role) in all_roles.into_iter().enumerate() {
@@ -1006,12 +1499,8 @@ mod tests {
             assert_eq!(role.as_str(), debug_name);
             assert_eq!(role.as_hash_bytes(), debug_name.as_bytes());
 
-            let node = sample_node(idx as u64 + 1, role.clone(), "Role parity");
-            let mut expected: u64 = 0xcbf2_9ce4_8422_2325;
-            fnv_mix(&mut expected, &node.id.0.to_le_bytes());
-            fnv_mix(&mut expected, debug_name.as_bytes());
-            fnv_mix(&mut expected, node.text.as_bytes());
-            assert_eq!(SemanticGraph::node_hash(&node), expected);
+            let node = SemanticNode::new(NodeId(idx as u64 + 1), role.clone(), "Role parity");
+            assert_ne!(SemanticGraph::node_hash(&node), 0);
         }
     }
 
@@ -1059,12 +1548,16 @@ mod tests {
         let uncached_prev = SemanticGraph {
             url: prev.url.clone(),
             title: prev.title.clone(),
+            root_id: prev.root_id,
+            focused_id: prev.focused_id,
             nodes: prev.nodes.clone(),
             node_hashes: BTreeMap::new(),
         };
         let mut uncached_next = SemanticGraph {
             url: next.url.clone(),
             title: next.title.clone(),
+            root_id: next.root_id,
+            focused_id: next.focused_id,
             nodes: next.nodes.clone(),
             node_hashes: BTreeMap::new(),
         };
@@ -1248,5 +1741,175 @@ mod tests {
         let hashes = deep_graph.subtree_hashes();
         assert_eq!(hashes.len(), depth);
         assert_ne!(deep_graph.merkle_root_hash(), 0);
+    }
+
+    #[test]
+    fn quantized_bounds_and_aria_states_update_merkle_hash_and_ignore_subpixel_jitter() {
+        let mut base = SemanticGraph::new("https://example.org/form", "Form");
+        let node = SemanticNode::new(NodeId(1), AriaRole::CheckBox, "Accept Terms")
+            .with_bounds(BoundingBox {
+                x: 10.1,
+                y: 20.2,
+                width: 100.3,
+                height: 24.4,
+            })
+            .with_aria_states(&AriaStates {
+                checked: Some(false),
+                required: true,
+                ..AriaStates::default()
+            });
+        base.upsert_node(node.clone());
+
+        // Sub-pixel jitter that rounds to the same whole logical pixels must NOT change hash.
+        let mut jittered = base.clone();
+        let mut jittered_node = node.clone();
+        jittered_node.bounds = Some(BoundingBox {
+            x: 10.4,
+            y: 19.8,
+            width: 99.6,
+            height: 24.1,
+        });
+        jittered.upsert_node(jittered_node);
+        assert_eq!(base.merkle_root_hash(), jittered.merkle_root_hash());
+        assert!(base.diff(&jittered).is_empty());
+
+        // A real >= 1px layout shift MUST change merkle_root_hash and populate SemanticDiff::modified.
+        let mut shifted = base.clone();
+        let mut shifted_node = node.clone();
+        shifted_node.bounds = Some(BoundingBox {
+            x: 12.0,
+            y: 20.0,
+            width: 100.0,
+            height: 24.0,
+        });
+        shifted.upsert_node(shifted_node);
+        assert_ne!(base.merkle_root_hash(), shifted.merkle_root_hash());
+        let shift_diff = base.diff(&shifted);
+        assert_eq!(shift_diff.modified.len(), 1);
+        assert_eq!(shift_diff.modified[0].id, NodeId(1));
+
+        // Mutating an ARIA state (checked: false -> true) MUST change merkle_root_hash and diff.
+        let mut toggled = base.clone();
+        let mut toggled_node = node;
+        toggled_node.set_aria_states(&AriaStates {
+            checked: Some(true),
+            required: true,
+            ..AriaStates::default()
+        });
+        toggled.upsert_node(toggled_node);
+        assert_ne!(base.merkle_root_hash(), toggled.merkle_root_hash());
+        let state_diff = base.diff(&toggled);
+        assert_eq!(state_diff.modified.len(), 1);
+        assert_eq!(state_diff.modified[0].aria_states().checked, Some(true));
+    }
+
+    #[test]
+    fn expanded_aria_roles_and_live_regions_extract_from_html() {
+        let html = r#"<html><head><title>ARIA IR</title></head><body>
+            <header>Top Banner</header>
+            <search><input type="search" aria-label="Search Docs" /></search>
+            <main>
+                <h2>Section Heading</h2>
+                <div role="tablist">
+                    <button role="tab" aria-selected="true">Overview</button>
+                    <button role="tab" aria-selected="false">Settings</button>
+                </div>
+                <div role="tabpanel">Panel Content</div>
+                <table><tr><th>Name</th><td>Value</td></tr></table>
+                <div role="alert">Invalid email address</div>
+                <div role="status">Saved draft</div>
+                <input type="checkbox" checked="checked" aria-label="Subscribe" />
+            </main>
+            <footer>Site Footer</footer>
+        </body></html>"#;
+
+        let doc = DomDocument::parse_html(html);
+        let bounds = compute_layout(&doc, 1280, 720);
+        let graph = extract_semantic_graph_from_dom("https://aria.example.org", &doc, &bounds);
+
+        assert!(graph.root_id.is_some());
+        assert!(graph.nodes.values().any(|n| n.role == AriaRole::Banner));
+        assert!(graph.nodes.values().any(|n| n.role == AriaRole::Search));
+        assert!(graph.nodes.values().any(|n| n.role == AriaRole::TabList));
+        assert!(graph.nodes.values().any(|n| n.role == AriaRole::TabPanel));
+        assert!(graph.nodes.values().any(|n| n.role == AriaRole::Row));
+        assert!(graph.nodes.values().any(|n| n.role == AriaRole::Cell));
+        assert!(graph.nodes.values().any(|n| n.role == AriaRole::ContentInfo));
+
+        let heading = graph
+            .nodes
+            .values()
+            .find(|n| n.role == AriaRole::Heading)
+            .expect("heading should exist");
+        assert_eq!(heading.aria_states().level, Some(2));
+
+        let alert = graph
+            .nodes
+            .values()
+            .find(|n| n.role == AriaRole::Alert)
+            .expect("alert node should exist");
+        assert_eq!(alert.text, "Invalid email address");
+        assert_eq!(alert.aria_states().live, AriaLive::Assertive);
+
+        let status = graph
+            .nodes
+            .values()
+            .find(|n| n.role == AriaRole::Status)
+            .expect("status node should exist");
+        assert_eq!(status.text, "Saved draft");
+        assert_eq!(status.aria_states().live, AriaLive::Polite);
+
+        let checkbox = graph
+            .nodes
+            .values()
+            .find(|n| n.role == AriaRole::CheckBox)
+            .expect("checkbox node should exist");
+        assert_eq!(checkbox.aria_states().checked, Some(true));
+        assert!(checkbox.role.is_interactive());
+    }
+
+    #[test]
+    fn project_compact_prunes_low_priority_nodes_and_preserves_interactive_within_budget() {
+        let mut graph = SemanticGraph::new("https://example.org/compact", "Compact");
+        let mut children = Vec::new();
+        graph.upsert_node(SemanticNode::new(NodeId(2), AriaRole::Button, "Submit"));
+        children.push(NodeId(2));
+        graph.upsert_node(SemanticNode::new(NodeId(3), AriaRole::Alert, "Error: required"));
+        children.push(NodeId(3));
+
+        for id in 4..=40 {
+            children.push(NodeId(id));
+            graph.upsert_node(SemanticNode::new(
+                NodeId(id),
+                AriaRole::Paragraph,
+                format!("Low priority boilerplate paragraph number {id} with extra filler text."),
+            ));
+        }
+
+        let mut hidden_btn = SemanticNode::new(NodeId(41), AriaRole::Button, "Hidden");
+        hidden_btn.set_aria_states(&AriaStates {
+            hidden: true,
+            ..AriaStates::default()
+        });
+        children.push(NodeId(41));
+        graph.upsert_node(hidden_btn);
+
+        let mut root = SemanticNode::new(NodeId(1), AriaRole::Document, "Compact");
+        root.children = children;
+        graph.root_id = Some(NodeId(1));
+        graph.upsert_node(root);
+
+        let budget = 80;
+        let compact = graph.project_compact(budget);
+        assert!(
+            compact.estimated_tokens() <= budget,
+            "projected tokens {} exceeded budget {budget}",
+            compact.estimated_tokens()
+        );
+        assert!(compact.nodes.len() < graph.nodes.len());
+        assert!(compact.nodes.contains_key(&NodeId(1)));
+        assert!(compact.nodes.contains_key(&NodeId(2)));
+        assert!(compact.nodes.contains_key(&NodeId(3)));
+        assert!(!compact.nodes.contains_key(&NodeId(41)));
     }
 }

@@ -909,7 +909,10 @@ action_log_export|Export filtered action log entries.|format:string,filter:objec
 action_log_delete|Delete action log entries (UserDirect).|entry_ids:integer[],filter:object,clear_all:boolean|
 pre_auth_check|Evaluate action against PreAuthorizationStore.|origin:string,action_kind:string,sensitivity:string,actor:string,session_id:string|origin,action_kind,sensitivity
 pre_auth_grant|Mint human pre-authorization grant (UserDirect).|origin:string,action_kind:string,duration:object,max_risk_level:string,human_rationale:string|origin,action_kind,duration,max_risk_level,human_rationale
-pre_auth_revoke|Revoke pre-authorization grant (UserDirect).|grant_id:string,session_id:string|";
+pre_auth_revoke|Revoke pre-authorization grant (UserDirect).|grant_id:string,session_id:string|
+edit_captured_media|Apply post-capture zoom/crop, resize, and/or video FPS retiming and export media with FileMetadataReport.|payload_base64:string,source_format:string,target_format:string,zoom_factor:number,target_width:integer,target_height:integer,target_fps:integer|payload_base64
+export_captured_media|Universally export captured screenshot or video into target MediaFormat with FileMetadataReport.|payload_base64:string,source_format:string,target_format:string,zoom_factor:number,target_width:integer,target_height:integer,target_fps:integer|payload_base64,target_format
+inspect_file_metadata|Inspect file format, spoofing mismatch, SHA-256, media/document properties, and redacted embedded metadata.|payload_base64:string,text:string,file_name:string,source_label:string|";
 
     CATALOG
         .lines()

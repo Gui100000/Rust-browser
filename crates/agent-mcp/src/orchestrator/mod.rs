@@ -2,6 +2,7 @@
 //! fail-closed taint policy enforcement, Zero-Token Sleep, and anti-loop circuit breaking.
 
 mod handoff;
+mod media_and_metadata;
 mod subsystems;
 mod tab_context;
 #[cfg(test)]

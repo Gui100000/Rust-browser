@@ -179,4 +179,46 @@ impl McpToolCall {
             correlation_id: None,
         }
     }
+
+    /// Creates an MCP `edit_captured_media` call operating on a base64-encoded captured screenshot
+    /// or video payload.
+    #[must_use]
+    pub fn edit_captured_media(arguments: serde_json::Value, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "edit_captured_media".to_owned(),
+            arguments,
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `export_captured_media` call exporting an already-captured (and optionally
+    /// edited) screenshot or video payload into a target [`file_normalizer::MediaFormat`].
+    #[must_use]
+    pub fn export_captured_media(arguments: serde_json::Value, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "export_captured_media".to_owned(),
+            arguments,
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `inspect_file_metadata` call inspecting a base64-encoded or UTF-8 file
+    /// payload via [`file_normalizer::FileMetadataInspector`].
+    #[must_use]
+    pub fn inspect_file_metadata(arguments: serde_json::Value, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "inspect_file_metadata".to_owned(),
+            arguments,
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
 }

@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use browser_core::{
     ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
-    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, CircuitBreakerStatus, ControlMode,
-    CoreError, DefaultTaintFirewall, HandoffController, HandoffReason, HandoffResolution,
-    HandoffState, HookDecision, InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry,
-    LifecycleEvent, LifecycleHook, MerkleCircuitBreaker, NavigationPolicy, RightsDecision,
-    RightsMetadata, RightsPolicyEvaluator, SkillManifest, SkillRegistry, TabId, TaintDecision,
-    TaintFirewall, TrustLevel, ValidatedUrl,
+    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, ByokProviderRef, CircuitBreakerStatus,
+    ControlMode, CoreError, DefaultTaintFirewall, HandoffController, HandoffReason,
+    HandoffResolution, HandoffState, HookDecision, InMemoryAuditSink, InMemoryHookBus,
+    InMemorySkillRegistry, LifecycleEvent, LifecycleHook, LlmProviderId, MerkleCircuitBreaker,
+    NavigationPolicy, RightsDecision, RightsMetadata, RightsPolicyEvaluator, SkillManifest,
+    SkillRegistry, TabId, TaintDecision, TaintFirewall, TrustLevel, ValidatedUrl, VaultConfig,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
@@ -220,8 +220,15 @@ struct CompletedHandoffRecord {
 /// [`ActionSensitivity::PaymentOrDestructive`] for unrecognized tools.
 fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
     match tool_name {
-        "noop_probe" | "read_dom" | "extract_semantic_graph" | "get_semantic_diff" | "get_url"
-        | "screenshot" | "list_skills" | "get_skill" => ActionSensitivity::ReadOnly,
+        "noop_probe"
+        | "read_dom"
+        | "extract_semantic_graph"
+        | "get_semantic_diff"
+        | "get_url"
+        | "screenshot"
+        | "list_skills"
+        | "get_skill"
+        | "list_byok_providers" => ActionSensitivity::ReadOnly,
         "navigate" | "go_back" | "go_forward" | "reload" | "download" => {
             ActionSensitivity::Navigation
         }
@@ -229,8 +236,13 @@ fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
             ActionSensitivity::FormSubmission
         }
         "upload_file" | "attach_file" | "select_file" => ActionSensitivity::LocalFileUpload,
-        "read_cookies" | "get_credentials" | "autofill_password" | "read_vault"
-        | "access_credentials" => ActionSensitivity::CredentialAccess,
+        "read_cookies"
+        | "get_credentials"
+        | "autofill_password"
+        | "read_vault"
+        | "access_credentials"
+        | "request_byok_credential"
+        | "use_byok_key" => ActionSensitivity::CredentialAccess,
         "submit_payment" | "checkout" | "purchase" | "delete_account" | "execute_payment" => {
             ActionSensitivity::PaymentOrDestructive
         }
@@ -388,6 +400,7 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     hook_bus: InMemoryHookBus,
     skill_registry: InMemorySkillRegistry,
     skills_enabled: bool,
+    vault_config: VaultConfig,
     tabs: BTreeMap<TabId, TabRuntimeState>,
     active_tab_id: TabId,
     subscriptions: Vec<McpResourceSubscription>,
@@ -492,6 +505,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             hook_bus: InMemoryHookBus::with_enabled(hooks_enabled),
             skill_registry: InMemorySkillRegistry::new(),
             skills_enabled,
+            vault_config: VaultConfig::default(),
             tabs,
             active_tab_id: initial_tab,
             subscriptions: Vec::new(),
@@ -689,6 +703,109 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     #[must_use]
     pub const fn rights_evaluator(&self) -> &RightsPolicyEvaluator {
         &self.rights_evaluator
+    }
+
+    /// Overrides the configured non-secret BYOK [`VaultConfig`] metadata.
+    ///
+    /// [`VaultConfig`] stores only opaque [`browser_core::VaultKeyHandle`] references and
+    /// validated HTTPS endpoints — never raw [`browser_core::SecretApiKey`] bytes.
+    #[must_use]
+    pub fn with_vault_config(mut self, vault_config: VaultConfig) -> Self {
+        self.vault_config = vault_config;
+        self
+    }
+
+    /// Replaces the configured non-secret BYOK [`VaultConfig`] metadata at runtime.
+    pub fn set_vault_config(&mut self, vault_config: VaultConfig) {
+        self.vault_config = vault_config;
+    }
+
+    /// Returns a shared reference to the configured non-secret BYOK [`VaultConfig`] metadata.
+    #[must_use]
+    pub const fn vault_config(&self) -> &VaultConfig {
+        &self.vault_config
+    }
+
+    fn resolve_byok_provider(&self, provider: &LlmProviderId) -> Result<ByokProviderRef, AgentError> {
+        let entry = self
+            .vault_config
+            .find_by_provider(provider)
+            .ok_or_else(|| {
+                AgentError::Protocol(format!("BYOK provider `{provider}` is not configured"))
+            })?;
+        entry.validate()?;
+        Ok(entry.clone())
+    }
+
+    /// Evaluates fail-closed BYOK vault credential access for `provider` under `trust` and `actor`.
+    ///
+    /// Enforces the configured [`TaintFirewall`] (defaulting to strict [`DefaultTaintFirewall`])
+    /// with [`ActionSensitivity::CredentialAccess`]:
+    /// - [`TrustLevel::UntrustedWebContent`] is unconditionally denied fail-closed with
+    ///   [`AgentError::TaintDenied`] and recorded as a redacted [`AuditRecord`] on the
+    ///   non-pausable [`AuditSink`].
+    /// - [`TrustLevel::ExternalToolOutput`] transitions the orchestrator into
+    ///   [`HandoffState::WaitingForHuman`] (Zero-Token Sleep, per-tab
+    ///   [`HandoffWaitGate::suspend`], [`McpElicitationRequest`], and compliance [`AuditRecord`])
+    ///   and returns [`AgentError::HumanApprovalRequired`].
+    /// - [`TrustLevel::UserDirect`] and [`TrustLevel::TrustedSystem`] return the validated
+    ///   non-secret [`ByokProviderRef`] metadata entry if configured, never exposing raw
+    ///   [`browser_core::SecretApiKey`] bytes.
+    pub fn evaluate_vault_access(
+        &mut self,
+        trust: TrustLevel,
+        provider: &LlmProviderId,
+        actor: ActorIdentity,
+    ) -> Result<ByokProviderRef, AgentError> {
+        let tab_id = self.active_tab_id;
+        if let Err(err) = self.enforce_taint_policy(
+            trust,
+            ActionSensitivity::CredentialAccess,
+            tab_id,
+            &actor,
+            None,
+        ) {
+            self.record_audit(
+                actor,
+                trust,
+                None,
+                Some(tab_id),
+                AuditEventKind::SensitiveAction,
+                audit_outcome_for_error(&err),
+                format!("BYOK vault credential access blocked for provider `{provider}`"),
+            );
+            return Err(err);
+        }
+
+        match self.resolve_byok_provider(provider) {
+            Ok(provider_ref) => {
+                self.record_audit(
+                    actor,
+                    trust,
+                    None,
+                    Some(tab_id),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    format!(
+                        "BYOK vault credential access authorized for provider `{}` (handle={})",
+                        provider_ref.provider, provider_ref.key_handle
+                    ),
+                );
+                Ok(provider_ref)
+            }
+            Err(err) => {
+                self.record_audit(
+                    actor,
+                    trust,
+                    None,
+                    Some(tab_id),
+                    AuditEventKind::SensitiveAction,
+                    audit_outcome_for_error(&err),
+                    format!("BYOK vault credential access failed for provider `{provider}`"),
+                );
+                Err(err)
+            }
+        }
     }
 
     /// Overrides the configured [`InMemoryHookBus`].
@@ -2084,6 +2201,63 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         "tags": skill.tags,
                         "body": skill.body,
                         "trust": skill.trust,
+                    }),
+                })
+            }
+            "list_byok_providers" => {
+                let providers: Vec<serde_json::Value> = self
+                    .vault_config
+                    .providers
+                    .iter()
+                    .map(|entry| {
+                        let enabled = entry.validate().is_ok();
+                        json!({
+                            "provider": entry.provider.as_str(),
+                            "key_handle": entry.key_handle.as_str(),
+                            "endpoint_url": entry.endpoint_url,
+                            "enabled": enabled,
+                        })
+                    })
+                    .collect();
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({ "providers": providers }),
+                })
+            }
+            "request_byok_credential" | "use_byok_key" => {
+                let raw_provider = call
+                    .arguments
+                    .get("provider")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        AgentError::Protocol(format!(
+                            "{} requires string argument `provider`",
+                            call.tool_name
+                        ))
+                    })?;
+                let provider_id = LlmProviderId::new(raw_provider)?;
+                let provider_ref = self.resolve_byok_provider(&provider_id)?;
+                self.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    format!(
+                        "BYOK vault credential access authorized for provider `{}` (handle={})",
+                        provider_ref.provider, provider_ref.key_handle
+                    ),
+                );
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({
+                        "authorized": true,
+                        "provider": provider_ref.provider.as_str(),
+                        "key_handle": provider_ref.key_handle.as_str(),
+                        "endpoint_url": provider_ref.endpoint_url,
+                        "enabled": true,
+                        "secret_exposed": false,
                     }),
                 })
             }
@@ -4507,5 +4681,25 @@ mod tests {
             })
             .expect_err("automated grounding must still block opted-out URL after HumanGui browse");
         assert!(matches!(err, AgentError::RightsOptOutBlocked { .. }));
+    }
+
+    #[test]
+    fn byok_tool_classifications_and_default_vault_config() {
+        assert_eq!(
+            classify_mcp_tool("list_byok_providers"),
+            ActionSensitivity::ReadOnly
+        );
+        assert_eq!(
+            classify_mcp_tool("request_byok_credential"),
+            ActionSensitivity::CredentialAccess
+        );
+        assert_eq!(
+            classify_mcp_tool("use_byok_key"),
+            ActionSensitivity::CredentialAccess
+        );
+
+        let orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        assert!(orch.vault_config().is_empty());
     }
 }

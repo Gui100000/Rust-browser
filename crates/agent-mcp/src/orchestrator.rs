@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use browser_core::{
     ActionSensitivity, AgentConfig, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode,
     CoreError, DefaultTaintFirewall, HandoffController, HandoffReason, HandoffState, HookDecision,
@@ -5,6 +7,7 @@ use browser_core::{
     NavigationPolicy, SkillManifest, SkillRegistry, TabId, TaintDecision, TaintFirewall,
     TrustLevel, ValidatedUrl,
 };
+use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
 use web_engine::{SemanticDiff, SemanticGraph, WebEngineBackend};
 
@@ -167,20 +170,121 @@ const fn classify_grounding_request(_request: &GroundingRequest) -> ActionSensit
     ActionSensitivity::Navigation
 }
 
+/// Extracts a canonical `(scheme, host, port)` origin key from a URL so cross-origin
+/// navigations reset incremental [`SemanticDiff`] baselines.
+fn extract_origin(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return "about:blank".to_owned();
+    }
+    let Some((scheme_raw, after_scheme)) = trimmed.split_once(':') else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let Some(rest) = after_scheme.strip_prefix("//") else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..authority_end].to_ascii_lowercase();
+    if authority.is_empty() {
+        return format!("{scheme}://");
+    }
+
+    let default_port = match scheme.as_str() {
+        "http" => Some("80"),
+        "https" => Some("443"),
+        _ => None,
+    };
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        if let Some((ipv6, remainder)) = after_open.split_once(']') {
+            let port_part = remainder.strip_prefix(':');
+            return match (port_part, default_port) {
+                (Some(port), Some(def)) if port == def => format!("{scheme}://[{ipv6}]"),
+                (Some(port), _) if !port.is_empty() => format!("{scheme}://[{ipv6}]:{port}"),
+                _ => format!("{scheme}://[{ipv6}]"),
+            };
+        }
+    }
+
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        let host = host.trim_end_matches('.');
+        return match default_port {
+            Some(def) if port == def => format!("{scheme}://{host}"),
+            _ => format!("{scheme}://{host}:{port}"),
+        };
+    }
+
+    let host = authority.trim_end_matches('.');
+    format!("{scheme}://{host}")
+}
+
+/// Builds plain-text/Markdown content from a [`SemanticGraph`] for [`DocumentNormalizer`].
+fn build_page_text_for_normalization(graph: &SemanticGraph) -> Option<String> {
+    let mut parts = Vec::new();
+    let title = graph.title.trim();
+    if !title.is_empty() {
+        parts.push(format!("# {title}"));
+    }
+    for node in graph.nodes.values() {
+        let text = node.text.trim();
+        if !text.is_empty() {
+            parts.push(text.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+/// Isolated per-tab runtime state tracked by [`SharedStateOrchestrator`].
+struct TabRuntimeState {
+    last_url: String,
+    last_origin: String,
+    last_graph: SemanticGraph,
+    last_diff: Option<SemanticDiff>,
+    circuit_breaker: MerkleCircuitBreaker,
+}
+
+impl TabRuntimeState {
+    fn new(url: String, graph: SemanticGraph, max_repeats: u32) -> Self {
+        let origin = extract_origin(&url);
+        let mut circuit_breaker = MerkleCircuitBreaker::new(max_repeats);
+        let _ = circuit_breaker.record_action_hash(graph.merkle_root_hash());
+        Self {
+            last_url: url,
+            last_origin: origin,
+            last_graph: graph,
+            last_diff: None,
+            circuit_breaker,
+        }
+    }
+
+    fn blank(max_repeats: u32) -> Self {
+        Self::new(String::new(), SemanticGraph::default(), max_repeats)
+    }
+}
+
 /// Coordinates shared browser state across MCP, CDP, and headless grounding while enforcing
-/// navigation policy, taint firewall boundaries, Zero-Token Sleep, and the 3-action anti-loop circuit breaker.
+/// per-tab isolation, navigation policy, taint firewall boundaries, Zero-Token Sleep, and
+/// the 3-action anti-loop circuit breaker.
 pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     engine: E,
     config: AgentConfig,
     handoff: HandoffController,
     taint_firewall: Box<dyn TaintFirewall>,
     navigation_policy: NavigationPolicy,
-    circuit_breaker: MerkleCircuitBreaker,
+    normalizer: Box<dyn DocumentNormalizer>,
     hook_bus: InMemoryHookBus,
     skill_registry: InMemorySkillRegistry,
     skills_enabled: bool,
-    last_graph: SemanticGraph,
-    last_diff: Option<SemanticDiff>,
+    tabs: BTreeMap<TabId, TabRuntimeState>,
+    active_tab_id: TabId,
     subscriptions: Vec<McpResourceSubscription>,
     next_subscription_id: u64,
     pending_elicitation: Option<McpElicitationRequest>,
@@ -240,16 +344,28 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         )
     }
 
-    fn with_policies_and_config<F: TaintFirewall + 'static>(
+    /// Creates a new shared-state orchestrator with explicit [`TaintFirewall`],
+    /// [`NavigationPolicy`], and [`AgentConfig`].
+    #[must_use]
+    pub fn with_policies_and_config<F: TaintFirewall + 'static>(
         engine: E,
         initial_mode: ControlMode,
         taint_firewall: F,
         navigation_policy: NavigationPolicy,
         config: AgentConfig,
     ) -> Self {
+        let initial_url = engine.current_url().to_owned();
         let initial_graph = engine.extract_semantic_graph();
-        let mut circuit_breaker = MerkleCircuitBreaker::new(config.circuit_breaker_max_repeats);
-        let _ = circuit_breaker.record_action_hash(initial_graph.merkle_root_hash());
+        let initial_tab = TabId(1);
+        let mut tabs = BTreeMap::new();
+        tabs.insert(
+            initial_tab,
+            TabRuntimeState::new(
+                initial_url,
+                initial_graph,
+                config.circuit_breaker_max_repeats,
+            ),
+        );
         let zero_token_sleep = config.zero_token_sleep_enabled;
         let hooks_enabled = config.hooks_enabled;
         let skills_enabled = config.skills_enabled;
@@ -259,15 +375,72 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             handoff: HandoffController::new(initial_mode, zero_token_sleep),
             taint_firewall: Box::new(taint_firewall),
             navigation_policy,
-            circuit_breaker,
+            normalizer: Box::new(PlainTextNormalizer),
             hook_bus: InMemoryHookBus::with_enabled(hooks_enabled),
             skill_registry: InMemorySkillRegistry::new(),
             skills_enabled,
-            last_graph: initial_graph,
-            last_diff: None,
+            tabs,
+            active_tab_id: initial_tab,
             subscriptions: Vec::new(),
             next_subscription_id: 1,
             pending_elicitation: None,
+        }
+    }
+
+    /// Overrides the configured [`DocumentNormalizer`] used during headless grounding.
+    #[must_use]
+    pub fn with_normalizer<N: DocumentNormalizer + 'static>(mut self, normalizer: N) -> Self {
+        self.normalizer = Box::new(normalizer);
+        self
+    }
+
+    /// Registers an isolated per-tab runtime context if not already present.
+    pub fn register_tab(&mut self, tab_id: TabId) {
+        let max_repeats = self.config.circuit_breaker_max_repeats;
+        self.tabs
+            .entry(tab_id)
+            .or_insert_with(|| TabRuntimeState::blank(max_repeats));
+    }
+
+    /// Tears down and removes a tab's isolated runtime context.
+    pub fn close_tab(&mut self, tab_id: TabId) -> Result<(), AgentError> {
+        if self.tabs.remove(&tab_id).is_none() {
+            return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
+        }
+        if self.active_tab_id == tab_id {
+            if let Some(&next_id) = self.tabs.keys().next() {
+                self.active_tab_id = next_id;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the active target [`TabId`] used when requests omit an explicit `tab_id`.
+    pub fn set_active_tab(&mut self, tab_id: TabId) -> Result<(), AgentError> {
+        if !self.tabs.contains_key(&tab_id) {
+            return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
+        }
+        self.active_tab_id = tab_id;
+        Ok(())
+    }
+
+    /// Returns the currently active [`TabId`].
+    #[must_use]
+    pub const fn active_tab_id(&self) -> TabId {
+        self.active_tab_id
+    }
+
+    /// Replaces the configured [`TaintFirewall`] at runtime.
+    pub fn set_taint_firewall<F: TaintFirewall + 'static>(&mut self, taint_firewall: F) {
+        self.taint_firewall = Box::new(taint_firewall);
+    }
+
+    fn resolve_tab_id(&self, requested: Option<TabId>) -> Result<TabId, AgentError> {
+        let tab_id = requested.unwrap_or(self.active_tab_id);
+        if self.tabs.contains_key(&tab_id) {
+            Ok(tab_id)
+        } else {
+            Err(AgentError::Core(CoreError::TabNotFound(tab_id)))
         }
     }
 
@@ -455,11 +628,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     /// [`HandoffReason::ManualEmergencyStop`], pauses active hooks and resource subscriptions,
     /// and records an MCP elicitation request.
     pub fn emergency_stop(&mut self) {
+        let tab_id = self.active_tab_id;
         let prompt = "Emergency stop activated by human operator; agent execution halted.";
         let entering_waiting = !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
         if entering_waiting {
             let _ = self.hook_bus.dispatch(&LifecycleEvent::OnHandoff {
-                tab_id: TabId(1),
+                tab_id,
                 reason: HandoffReason::ManualEmergencyStop,
                 prompt: prompt.to_owned(),
             });
@@ -470,26 +644,34 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             sub.paused_for_human = true;
         }
         self.pending_elicitation = Some(McpElicitationRequest {
-            tab_id: TabId(1),
+            tab_id,
             reason: HandoffReason::ManualEmergencyStop,
             prompt: prompt.to_owned(),
         });
     }
 
-    /// Resumes agent execution after human intervention, resets and re-seeds the circuit breaker
-    /// with the current semantic graph root hash, and unpauses hooks and subscriptions.
+    /// Resumes agent execution after human intervention, resets and re-seeds per-tab circuit
+    /// breakers with each tab's current semantic graph root hash, and unpauses hooks and subscriptions.
     pub fn resume_from_human(
         &mut self,
         override_mode: Option<ControlMode>,
     ) -> Result<ControlMode, AgentError> {
         let mode = self.handoff.resume_from_human(override_mode)?;
-        let current = self.engine.extract_semantic_graph();
-        self.circuit_breaker.reset();
-        let _ = self
-            .circuit_breaker
-            .record_action_hash(current.merkle_root_hash());
-        self.last_graph = current;
-        self.last_diff = None;
+        let active_id = self.active_tab_id;
+        let engine_url = self.engine.current_url().to_owned();
+        let engine_graph = self.engine.extract_semantic_graph();
+        for (&tab_id, tab) in &mut self.tabs {
+            if tab_id == active_id && (tab.last_url.is_empty() || tab.last_url == engine_url) {
+                tab.last_graph = engine_graph.clone();
+                tab.last_url = engine_url.clone();
+                tab.last_origin = extract_origin(&engine_url);
+            }
+            tab.circuit_breaker.reset();
+            let _ = tab
+                .circuit_breaker
+                .record_action_hash(tab.last_graph.merkle_root_hash());
+            tab.last_diff = None;
+        }
         self.pending_elicitation = None;
         self.hook_bus.set_paused(false);
         let paused = !self.handoff.can_emit_agent_updates();
@@ -499,20 +681,25 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         Ok(mode)
     }
 
-    /// Records the latest semantic graph root hash against the anti-loop circuit breaker.
-    fn check_circuit_breaker(&mut self, root_hash: u64) -> Result<(), AgentError> {
-        let status = self.circuit_breaker.record_action_hash(root_hash);
+    /// Records the latest semantic graph root hash against the target tab's anti-loop circuit breaker.
+    fn check_circuit_breaker(&mut self, tab_id: TabId, root_hash: u64) -> Result<(), AgentError> {
+        let status = self
+            .tabs
+            .get_mut(&tab_id)
+            .ok_or(AgentError::Core(CoreError::TabNotFound(tab_id)))?
+            .circuit_breaker
+            .record_action_hash(root_hash);
         if let CircuitBreakerStatus::Tripped {
             consecutive_no_op_actions,
         } = status
         {
             let _ = self.hook_bus.dispatch(&LifecycleEvent::OnCircuitBreakerTrip {
-                tab_id: TabId(1),
+                tab_id,
                 root_hash,
                 consecutive_repeats: consecutive_no_op_actions,
             });
             self.trigger_human_handoff(
-                TabId(1),
+                tab_id,
                 HandoffReason::CircuitBreakerTripped,
                 "Agent repeated 3 actions without DOM/semantic mutation; human handoff required.",
             );
@@ -528,6 +715,8 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
 
+        let target_tab = self.resolve_tab_id(call.tab_id)?;
+
         let validated_nav_url = if matches!(call.tool_name.as_str(), "navigate" | "download") {
             if let Some(url) = call.arguments.get("url").and_then(serde_json::Value::as_str) {
                 Some(self.validate_navigation_url(url)?)
@@ -539,7 +728,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
         };
 
         let sensitivity = classify_mcp_tool(call.tool_name.as_str());
-        self.enforce_taint_policy(call.trust, sensitivity, TabId(1))?;
+        self.enforce_taint_policy(call.trust, sensitivity, target_tab)?;
 
         match call.tool_name.as_str() {
             "navigate" => {
@@ -554,35 +743,51 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                 let max_diff_nodes = parse_max_diff_nodes(&call.arguments)?;
                 self.dispatch_hook(
                     LifecycleEvent::OnNavigate {
-                        tab_id: TabId(1),
+                        tab_id: target_tab,
                         url: validated.as_str().to_owned(),
                         trust: call.trust,
                     },
-                    TabId(1),
+                    target_tab,
                 )?;
                 self.engine.navigate(validated.as_str())?;
+                let current_url = self.engine.current_url().to_owned();
+                let new_origin = extract_origin(&current_url);
                 let current = self.engine.extract_semantic_graph();
                 if include_diff {
-                    let diff = self.last_graph.diff(&current);
+                    let diff = {
+                        let tab = self.tabs.get(&target_tab).expect("resolved tab exists");
+                        if tab.last_origin.is_empty() || tab.last_origin != new_origin {
+                            SemanticGraph::default().diff(&current)
+                        } else {
+                            tab.last_graph.diff(&current)
+                        }
+                    };
                     self.dispatch_hook(
                         LifecycleEvent::OnDomReady {
-                            tab_id: TabId(1),
-                            url: self.engine.current_url().to_owned(),
+                            tab_id: target_tab,
+                            url: current_url.clone(),
                             root_hash: diff.current_root_hash,
                         },
-                        TabId(1),
+                        target_tab,
                     )?;
-                    self.check_circuit_breaker(diff.current_root_hash)?;
+                    self.check_circuit_breaker(target_tab, diff.current_root_hash)?;
                     let (semantic_diff_json, truncated, total_changed_nodes) =
                         bounded_semantic_diff_json(&diff, max_diff_nodes);
                     let root_hash = diff.current_root_hash;
                     let changed = !diff.is_empty();
-                    self.last_graph = current;
-                    self.last_diff = Some(diff);
+                    let tab = self
+                        .tabs
+                        .get_mut(&target_tab)
+                        .expect("resolved tab exists");
+                    tab.last_url = current_url.clone();
+                    tab.last_origin = new_origin;
+                    tab.last_graph = current;
+                    tab.last_diff = Some(diff);
                     Ok(McpToolResponse {
                         success: true,
                         payload: json!({
-                            "url": self.engine.current_url(),
+                            "tab_id": target_tab,
+                            "url": current_url,
                             "root_hash": root_hash,
                             "changed": changed,
                             "semantic_diff": semantic_diff_json,
@@ -591,24 +796,38 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                         }),
                     })
                 } else {
-                    let previous_root_hash = self.last_graph.merkle_root_hash();
+                    let previous_root_hash = {
+                        let tab = self.tabs.get(&target_tab).expect("resolved tab exists");
+                        if tab.last_origin.is_empty() || tab.last_origin != new_origin {
+                            SemanticGraph::default().merkle_root_hash()
+                        } else {
+                            tab.last_graph.merkle_root_hash()
+                        }
+                    };
                     let current_root_hash = current.merkle_root_hash();
                     let changed = previous_root_hash != current_root_hash;
                     self.dispatch_hook(
                         LifecycleEvent::OnDomReady {
-                            tab_id: TabId(1),
-                            url: self.engine.current_url().to_owned(),
+                            tab_id: target_tab,
+                            url: current_url.clone(),
                             root_hash: current_root_hash,
                         },
-                        TabId(1),
+                        target_tab,
                     )?;
-                    self.check_circuit_breaker(current_root_hash)?;
-                    self.last_graph = current;
-                    self.last_diff = None;
+                    self.check_circuit_breaker(target_tab, current_root_hash)?;
+                    let tab = self
+                        .tabs
+                        .get_mut(&target_tab)
+                        .expect("resolved tab exists");
+                    tab.last_url = current_url.clone();
+                    tab.last_origin = new_origin;
+                    tab.last_graph = current;
+                    tab.last_diff = None;
                     Ok(McpToolResponse {
                         success: true,
                         payload: json!({
-                            "url": self.engine.current_url(),
+                            "tab_id": target_tab,
+                            "url": current_url,
                             "root_hash": current_root_hash,
                             "changed": changed,
                         }),
@@ -618,15 +837,29 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             "get_semantic_diff" => {
                 let refresh = parse_optional_bool(&call.arguments, "refresh", false)?;
                 let max_diff_nodes = parse_max_diff_nodes(&call.arguments)?;
-                if refresh || self.last_diff.is_none() {
-                    let current = self.engine.extract_semantic_graph();
-                    let diff = self.last_graph.diff(&current);
-                    self.last_diff = Some(diff);
+                let engine_url = self.engine.current_url().to_owned();
+                let tab = self
+                    .tabs
+                    .get_mut(&target_tab)
+                    .expect("resolved tab exists");
+                if refresh || tab.last_diff.is_none() {
+                    let current = if tab.last_url == engine_url {
+                        self.engine.extract_semantic_graph()
+                    } else {
+                        tab.last_graph.clone()
+                    };
+                    let diff = tab.last_graph.diff(&current);
+                    tab.last_diff = Some(diff);
                     if refresh {
-                        self.last_graph = current;
+                        tab.last_graph = current;
                     }
                 }
-                let diff = self
+                let tab_url = if tab.last_url.is_empty() {
+                    "about:blank".to_owned()
+                } else {
+                    tab.last_url.clone()
+                };
+                let diff = tab
                     .last_diff
                     .as_ref()
                     .expect("last_diff should be populated");
@@ -635,7 +868,8 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                 Ok(McpToolResponse {
                     success: true,
                     payload: json!({
-                        "url": self.engine.current_url(),
+                        "tab_id": target_tab,
+                        "url": tab_url,
                         "root_hash": diff.current_root_hash,
                         "changed": !diff.is_empty(),
                         "semantic_diff": semantic_diff_json,
@@ -655,16 +889,17 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                     .map(str::to_owned);
                 self.dispatch_hook(
                     LifecycleEvent::OnDownload {
-                        tab_id: TabId(1),
+                        tab_id: target_tab,
                         url: validated.as_str().to_owned(),
                         filename: filename.clone(),
                         trust: call.trust,
                     },
-                    TabId(1),
+                    target_tab,
                 )?;
                 Ok(McpToolResponse {
                     success: true,
                     payload: json!({
+                        "tab_id": target_tab,
                         "url": validated.as_str(),
                         "filename": filename,
                         "status": "accepted",
@@ -725,12 +960,19 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                 })
             }
             "noop_probe" => {
-                let current = self.engine.extract_semantic_graph();
-                let root_hash = current.merkle_root_hash();
-                self.check_circuit_breaker(root_hash)?;
+                let engine_url = self.engine.current_url();
+                let root_hash = {
+                    let tab = self.tabs.get(&target_tab).expect("resolved tab exists");
+                    if tab.last_url == engine_url {
+                        self.engine.extract_semantic_graph().merkle_root_hash()
+                    } else {
+                        tab.last_graph.merkle_root_hash()
+                    }
+                };
+                self.check_circuit_breaker(target_tab, root_hash)?;
                 Ok(McpToolResponse {
                     success: true,
-                    payload: json!({ "root_hash": root_hash }),
+                    payload: json!({ "tab_id": target_tab, "root_hash": root_hash }),
                 })
             }
             other => Err(AgentError::Protocol(format!("unknown MCP tool: {other}"))),
@@ -791,6 +1033,8 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
 
+        let target_tab = self.resolve_tab_id(command.tab_id)?;
+
         let validated_nav_url = if command.method == "Page.navigate" {
             if let Some(url) = command.params.get("url").and_then(serde_json::Value::as_str) {
                 Some(self.validate_navigation_url(url)?)
@@ -802,7 +1046,7 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
         };
 
         let sensitivity = classify_cdp_method(command.method.as_str());
-        self.enforce_taint_policy(command.trust, sensitivity, TabId(1))?;
+        self.enforce_taint_policy(command.trust, sensitivity, target_tab)?;
 
         match command.method.as_str() {
             "Page.navigate" => {
@@ -811,29 +1055,37 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
                 })?;
                 self.dispatch_hook(
                     LifecycleEvent::OnNavigate {
-                        tab_id: TabId(1),
+                        tab_id: target_tab,
                         url: validated.as_str().to_owned(),
                         trust: command.trust,
                     },
-                    TabId(1),
+                    target_tab,
                 )?;
                 self.engine.navigate(validated.as_str())?;
+                let current_url = self.engine.current_url().to_owned();
+                let new_origin = extract_origin(&current_url);
                 let current = self.engine.extract_semantic_graph();
                 let root_hash = current.merkle_root_hash();
                 self.dispatch_hook(
                     LifecycleEvent::OnDomReady {
-                        tab_id: TabId(1),
-                        url: self.engine.current_url().to_owned(),
+                        tab_id: target_tab,
+                        url: current_url.clone(),
                         root_hash,
                     },
-                    TabId(1),
+                    target_tab,
                 )?;
-                self.check_circuit_breaker(root_hash)?;
-                self.last_graph = current;
-                self.last_diff = None;
+                self.check_circuit_breaker(target_tab, root_hash)?;
+                let tab = self
+                    .tabs
+                    .get_mut(&target_tab)
+                    .expect("resolved tab exists");
+                tab.last_url = current_url.clone();
+                tab.last_origin = new_origin;
+                tab.last_graph = current;
+                tab.last_diff = None;
                 Ok(CdpResponse {
                     id: command.id,
-                    result: json!({ "frameId": "main", "url": self.engine.current_url() }),
+                    result: json!({ "frameId": "main", "tabId": target_tab, "url": current_url }),
                 })
             }
             other => Err(AgentError::Protocol(format!(
@@ -849,33 +1101,60 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
 
+        let target_tab = self.resolve_tab_id(request.tab_id)?;
         let validated = self.validate_navigation_url(&request.url)?;
 
         let sensitivity = classify_grounding_request(&request);
-        self.enforce_taint_policy(request.trust, sensitivity, TabId(1))?;
+        self.enforce_taint_policy(request.trust, sensitivity, target_tab)?;
 
         self.dispatch_hook(
             LifecycleEvent::OnNavigate {
-                tab_id: TabId(1),
+                tab_id: target_tab,
                 url: validated.as_str().to_owned(),
                 trust: request.trust,
             },
-            TabId(1),
+            target_tab,
         )?;
         self.engine.navigate(validated.as_str())?;
+        let current_url = self.engine.current_url().to_owned();
+        let new_origin = extract_origin(&current_url);
         let current = self.engine.extract_semantic_graph();
-        let diff = self.last_graph.diff(&current);
+        let diff = {
+            let tab = self.tabs.get(&target_tab).expect("resolved tab exists");
+            if tab.last_origin.is_empty() || tab.last_origin != new_origin {
+                SemanticGraph::default().diff(&current)
+            } else {
+                tab.last_graph.diff(&current)
+            }
+        };
         self.dispatch_hook(
             LifecycleEvent::OnDomReady {
-                tab_id: TabId(1),
-                url: self.engine.current_url().to_owned(),
+                tab_id: target_tab,
+                url: current_url.clone(),
                 root_hash: diff.current_root_hash,
             },
-            TabId(1),
+            target_tab,
         )?;
-        self.check_circuit_breaker(diff.current_root_hash)?;
-        self.last_graph = current;
-        self.last_diff = None;
+        self.check_circuit_breaker(target_tab, diff.current_root_hash)?;
+
+        let normalized_bundle = build_page_text_for_normalization(&current).and_then(|content| {
+            self.normalizer
+                .normalize(&NormalizationInput {
+                    source_uri: current_url.clone(),
+                    mime_type: "text/markdown".to_owned(),
+                    content,
+                })
+                .ok()
+        });
+
+        let tab = self
+            .tabs
+            .get_mut(&target_tab)
+            .expect("resolved tab exists");
+        tab.last_url = current_url.clone();
+        tab.last_origin = new_origin;
+        tab.last_graph = current;
+        tab.last_diff = None;
 
         let set_of_mark = if request.include_set_of_mark {
             Some(
@@ -887,10 +1166,10 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
         };
 
         Ok(GroundingResponse {
-            url: self.engine.current_url().to_owned(),
+            url: current_url,
             semantic_diff: diff,
             set_of_mark,
-            normalized_bundle: None,
+            normalized_bundle,
         })
     }
 }
@@ -917,6 +1196,7 @@ mod tests {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("MCP must reject tool calls during Zero-Token Sleep");
         assert_eq!(err, AgentError::ZeroTokenSleepActive);
@@ -927,6 +1207,7 @@ mod tests {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("MCP should work after resume");
         assert!(resp.success);
@@ -940,6 +1221,7 @@ mod tests {
             tool_name: "noop_probe".to_owned(),
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         };
 
         // Initial graph hash is seeded as baseline; 2 repeats stay closed, 3rd repeat trips breaker
@@ -963,6 +1245,7 @@ mod tests {
                 method: "Page.navigate".to_owned(),
                 params: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             };
             assert!(orch.dispatch_cdp(cmd).is_ok());
         }
@@ -973,6 +1256,7 @@ mod tests {
                 method: "Page.navigate".to_owned(),
                 params: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("4th consecutive identical Page.navigate call must trip breaker");
         assert_eq!(tripped, AgentError::CircuitBreakerTripped);
@@ -995,6 +1279,7 @@ mod tests {
                 viewport_width: 1280,
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             };
             assert!(orch.ground(req).is_ok());
         }
@@ -1006,6 +1291,7 @@ mod tests {
                 viewport_width: 1280,
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("4th consecutive identical ground call must trip breaker");
         assert_eq!(tripped, AgentError::CircuitBreakerTripped);
@@ -1025,21 +1311,22 @@ mod tests {
             tool_name: "navigate".to_owned(),
             arguments: json!({ "url": "https://example.org" }),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         };
         for _ in 0..3 {
             assert!(orch.handle_tool_call(nav.clone()).is_ok());
         }
 
         // Tag `last_graph` with a sentinel title so we can verify a tripped breaker
-        // does not overwrite `self.last_graph`.
-        orch.last_graph.title = "sentinel-before-trip".to_owned();
-        let snapshot_before_trip = orch.last_graph.clone();
+        // does not overwrite the tab's `last_graph`.
+        orch.tabs.get_mut(&TabId(1)).unwrap().last_graph.title = "sentinel-before-trip".to_owned();
+        let snapshot_before_trip = orch.tabs[&TabId(1)].last_graph.clone();
 
         let err = orch
             .handle_tool_call(nav)
             .expect_err("4th consecutive identical hash on navigate must trip breaker");
         assert_eq!(err, AgentError::CircuitBreakerTripped);
-        assert_eq!(orch.last_graph, snapshot_before_trip);
+        assert_eq!(orch.tabs[&TabId(1)].last_graph, snapshot_before_trip);
         assert_eq!(
             orch.pending_elicitation().map(|req| req.reason),
             Some(HandoffReason::CircuitBreakerTripped)
@@ -1059,11 +1346,12 @@ mod tests {
                 viewport_width: 1280,
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("initial ground should succeed");
         assert_eq!(
             first.semantic_diff.current_root_hash,
-            orch.last_graph.merkle_root_hash()
+            orch.tabs[&TabId(1)].last_graph.merkle_root_hash()
         );
 
         for _ in 0..2 {
@@ -1074,12 +1362,13 @@ mod tests {
                     viewport_width: 1280,
                     viewport_height: 720,
                     trust: TrustLevel::UserDirect,
+                    tab_id: None,
                 })
                 .is_ok());
         }
 
-        orch.last_graph.title = "sentinel-before-trip".to_owned();
-        let snapshot_before_trip = orch.last_graph.clone();
+        orch.tabs.get_mut(&TabId(1)).unwrap().last_graph.title = "sentinel-before-trip".to_owned();
+        let snapshot_before_trip = orch.tabs[&TabId(1)].last_graph.clone();
 
         let err = orch
             .ground(GroundingRequest {
@@ -1088,10 +1377,11 @@ mod tests {
                 viewport_width: 1280,
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("4th consecutive identical ground call must trip breaker");
         assert_eq!(err, AgentError::CircuitBreakerTripped);
-        assert_eq!(orch.last_graph, snapshot_before_trip);
+        assert_eq!(orch.tabs[&TabId(1)].last_graph, snapshot_before_trip);
         assert_eq!(
             orch.pending_elicitation().map(|req| req.reason),
             Some(HandoffReason::CircuitBreakerTripped)
@@ -1228,6 +1518,7 @@ mod tests {
                     tool_name: tool.to_owned(),
                     arguments: json!({}),
                     trust: TrustLevel::UntrustedWebContent,
+                    tab_id: None,
                 })
                 .expect_err("untrusted sensitive/unknown MCP tool must be denied");
             assert!(
@@ -1243,6 +1534,7 @@ mod tests {
                     method: method.to_owned(),
                     params: json!({}),
                     trust: TrustLevel::UntrustedWebContent,
+                    tab_id: None,
                 })
                 .expect_err("untrusted sensitive/unknown CDP method must be denied");
             assert!(
@@ -1271,6 +1563,7 @@ mod tests {
                 tool_name: "submit_form".to_owned(),
                 arguments: json!({ "selector": "#checkout" }),
                 trust: TrustLevel::UntrustedWebContent,
+                tab_id: None,
             })
             .expect_err("untrusted form submission must require human approval");
         assert!(matches!(mcp_form_err, AgentError::HumanApprovalRequired(_)));
@@ -1285,6 +1578,7 @@ mod tests {
                 tool_name: "noop_probe".to_owned(),
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("Zero-Token Sleep must block subsequent calls");
         assert_eq!(sleep_err, AgentError::ZeroTokenSleepActive);
@@ -1298,6 +1592,7 @@ mod tests {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://untrusted.invalid/marker-mcp" }),
                 trust: TrustLevel::UntrustedWebContent,
+                tab_id: None,
             })
             .expect_err("untrusted MCP navigate must require human approval");
         assert!(matches!(mcp_nav_err, AgentError::HumanApprovalRequired(_)));
@@ -1312,6 +1607,7 @@ mod tests {
                 method: "Page.navigate".to_owned(),
                 params: json!({ "url": "https://untrusted.invalid/marker-cdp" }),
                 trust: TrustLevel::UntrustedWebContent,
+                tab_id: None,
             })
             .expect_err("untrusted CDP navigate must require human approval");
         assert!(matches!(cdp_err, AgentError::HumanApprovalRequired(_)));
@@ -1327,6 +1623,7 @@ mod tests {
                 viewport_width: 800,
                 viewport_height: 600,
                 trust: TrustLevel::UntrustedWebContent,
+                tab_id: None,
             })
             .expect_err("untrusted grounding must require human approval");
         assert!(matches!(ground_err, AgentError::HumanApprovalRequired(_)));
@@ -1345,6 +1642,7 @@ mod tests {
                 tool_name: "noop_probe".to_owned(),
                 arguments: json!({}),
                 trust: TrustLevel::UntrustedWebContent,
+                tab_id: None,
             })
             .is_ok());
 
@@ -1354,6 +1652,7 @@ mod tests {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://trusted.example" }),
                 trust: TrustLevel::TrustedSystem,
+                tab_id: None,
             })
             .is_ok());
         assert_eq!(orch.engine.current_url(), "https://trusted.example");
@@ -1378,6 +1677,7 @@ mod tests {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -1387,6 +1687,7 @@ mod tests {
                 method: "Page.navigate".to_owned(),
                 params: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -1397,6 +1698,7 @@ mod tests {
                 viewport_width: 800,
                 viewport_height: 600,
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -1457,6 +1759,7 @@ mod tests {
                         tool_name: "navigate".to_owned(),
                         arguments: json!({ "url": bad_url }),
                         trust,
+                        tab_id: None,
                     })
                     .expect_err(&format!("MCP navigate must block '{bad_url}'"));
                 assert!(
@@ -1470,6 +1773,7 @@ mod tests {
                         method: "Page.navigate".to_owned(),
                         params: json!({ "url": bad_url }),
                         trust,
+                        tab_id: None,
                     })
                     .expect_err(&format!("CDP Page.navigate must block '{bad_url}'"));
                 assert!(
@@ -1484,6 +1788,7 @@ mod tests {
                         viewport_width: 1280,
                         viewport_height: 720,
                         trust,
+                        tab_id: None,
                     })
                     .expect_err(&format!("ground must block '{bad_url}'"));
                 assert!(
@@ -1533,6 +1838,7 @@ mod tests {
             tool_name: "navigate".to_owned(),
             arguments: json!({ "url": "https://example.org/page1" }),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         })
         .expect("MCP navigate should succeed");
 
@@ -1542,6 +1848,7 @@ mod tests {
             method: "Page.navigate".to_owned(),
             params: json!({ "url": "https://example.org/page2" }),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         })
         .expect("CDP Page.navigate should succeed");
 
@@ -1552,6 +1859,7 @@ mod tests {
             viewport_width: 1280,
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         })
         .expect("grounding should succeed");
 
@@ -1564,6 +1872,7 @@ mod tests {
                     "filename": "report.pdf"
                 }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("MCP download should succeed");
         assert!(dl_resp.success);
@@ -1574,6 +1883,7 @@ mod tests {
             tool_name: "noop_probe".to_owned(),
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         };
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
@@ -1645,6 +1955,7 @@ mod tests {
             tool_name: "navigate".to_owned(),
             arguments: json!({ "url": "https://example.org/resumed" }),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         })
         .expect("navigate after resume should succeed");
         assert_eq!(events.lock().expect("mutex").len(), count_at_handoff + 2);
@@ -1684,6 +1995,7 @@ mod tests {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://blocked.example/secret" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("blocking hook must prevent navigation");
         assert_eq!(
@@ -1697,6 +2009,7 @@ mod tests {
                 tool_name: "download".to_owned(),
                 arguments: json!({ "url": "https://example.org/setup.exe" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("HITL hook must pause and require human approval");
         assert_eq!(
@@ -1722,6 +2035,7 @@ mod tests {
                 tool_name: "list_skills".to_owned(),
                 arguments: json!({}),
                 trust: TrustLevel::UntrustedWebContent,
+                tab_id: None,
             })
             .expect("list_skills is ReadOnly and should succeed");
         assert!(list_resp.success);
@@ -1737,6 +2051,7 @@ mod tests {
                 tool_name: "get_skill".to_owned(),
                 arguments: json!({ "name": "extract-invoice" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("get_skill should return registered skill");
         assert!(get_resp.success);
@@ -1748,6 +2063,7 @@ mod tests {
                 tool_name: "get_skill".to_owned(),
                 arguments: json!({ "name": "does-not-exist" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("unknown skill must return Protocol error");
         assert!(matches!(missing, AgentError::Protocol(_)));
@@ -1759,6 +2075,7 @@ mod tests {
                 tool_name: "list_skills".to_owned(),
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -1767,6 +2084,7 @@ mod tests {
                 tool_name: "get_skill".to_owned(),
                 arguments: json!({ "name": "extract-invoice" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -1782,6 +2100,7 @@ mod tests {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://example.org/docs" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("navigate with default AgentConfig should emit semantic_diff");
         assert!(resp.success);
@@ -1820,6 +2139,7 @@ mod tests {
                     "include_diff": false
                 }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("navigate with include_diff: false should succeed");
         assert!(minimal.success);
@@ -1845,6 +2165,7 @@ mod tests {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": "https://example.org/minimal" }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("navigate with incremental_semantic_diff=false should succeed");
         assert!(cfg_resp.payload.get("semantic_diff").is_none());
@@ -1882,6 +2203,7 @@ mod tests {
                     "max_diff_nodes": 3
                 }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("bounded navigate should succeed");
         assert_eq!(nav.payload["truncated"], true);
@@ -1909,6 +2231,7 @@ mod tests {
                 tool_name: "get_semantic_diff".to_owned(),
                 arguments: json!({ "max_diff_nodes": 5000 }),
                 trust: TrustLevel::UntrustedWebContent,
+                tab_id: None,
             })
             .expect("get_semantic_diff is ReadOnly and should return cached diff");
         assert_eq!(cached.payload["truncated"], false);
@@ -1920,6 +2243,7 @@ mod tests {
                 tool_name: "get_semantic_diff".to_owned(),
                 arguments: json!({ "refresh": true }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect("get_semantic_diff refresh should succeed");
         assert_eq!(refreshed.payload["changed"], false);
@@ -1933,6 +2257,7 @@ mod tests {
                 tool_name: "get_semantic_diff".to_owned(),
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -1948,11 +2273,13 @@ mod tests {
             tool_name: "navigate".to_owned(),
             arguments: json!({ "url": "https://example.org/a", "include_diff": false }),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         };
         let nav_b = McpToolCall {
             tool_name: "navigate".to_owned(),
             arguments: json!({ "url": "https://example.org/b", "include_diff": false }),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         };
 
         assert!(orch.handle_tool_call(nav_a.clone()).is_ok());
@@ -1973,6 +2300,7 @@ mod tests {
             tool_name: "noop_probe".to_owned(),
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         };
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
@@ -2050,6 +2378,7 @@ mod tests {
                 tool_name: "get_semantic_diff".to_owned(),
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -2060,5 +2389,225 @@ mod tests {
         assert!(orch.handoff().can_emit_agent_updates());
         assert!(orch.subscriptions.iter().all(|s| !s.paused_for_human));
         assert!(orch.pending_elicitation().is_none());
+    }
+
+    #[test]
+    fn per_tab_isolation_prevents_cross_tab_merkle_root_and_diff_leakage() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        orch.register_tab(TabId(2));
+
+        let bank_resp = orch
+            .handle_tool_call(
+                McpToolCall {
+                    tool_name: "navigate".to_owned(),
+                    arguments: json!({ "url": "https://bank.example" }),
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                }
+                .with_tab_id(TabId(1)),
+            )
+            .expect("tab 1 navigate should succeed");
+        let bank_root_hash = bank_resp.payload["root_hash"].as_u64().unwrap();
+        assert_ne!(bank_root_hash, 0);
+
+        let grounding_resp = orch
+            .ground(
+                GroundingRequest {
+                    url: "https://untrusted.example".to_owned(),
+                    include_set_of_mark: false,
+                    viewport_width: 1280,
+                    viewport_height: 720,
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                }
+                .with_tab_id(TabId(2)),
+            )
+            .expect("tab 2 grounding should succeed");
+
+        assert_ne!(
+            grounding_resp.semantic_diff.previous_root_hash,
+            bank_root_hash
+        );
+        assert_eq!(
+            grounding_resp.semantic_diff.previous_root_hash,
+            SemanticGraph::default().merkle_root_hash()
+        );
+        assert!(!grounding_resp.semantic_diff.added.is_empty());
+        let bundle = grounding_resp
+            .normalized_bundle
+            .expect("grounding should populate normalized_bundle");
+        assert_eq!(bundle.raw.source_uri, "https://untrusted.example");
+        assert!(bundle.markdown.contains("untrusted.example"));
+    }
+
+    #[test]
+    fn cross_origin_navigation_within_same_tab_resets_diff_baseline() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        let bank = orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "navigate".to_owned(),
+                arguments: json!({ "url": "https://bank.example/account" }),
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(1)),
+            })
+            .expect("initial bank navigation");
+        let bank_hash = bank.payload["root_hash"].as_u64().unwrap();
+
+        // Same origin (different path) diffs against previous bank graph
+        let same_origin = orch
+            .ground(GroundingRequest {
+                url: "https://bank.example/settings".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(1)),
+            })
+            .expect("same-origin grounding");
+        assert_eq!(same_origin.semantic_diff.previous_root_hash, bank_hash);
+        let settings_hash = same_origin.semantic_diff.current_root_hash;
+
+        // Cross-origin by port change resets baseline to empty graph
+        let diff_port = orch
+            .ground(GroundingRequest {
+                url: "https://bank.example:8443/settings".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(1)),
+            })
+            .expect("cross-port grounding");
+        assert_ne!(diff_port.semantic_diff.previous_root_hash, settings_hash);
+        assert_eq!(
+            diff_port.semantic_diff.previous_root_hash,
+            SemanticGraph::default().merkle_root_hash()
+        );
+        assert!(!diff_port.semantic_diff.added.is_empty());
+
+        // Cross-origin by scheme change resets baseline to empty graph
+        let port_hash = diff_port.semantic_diff.current_root_hash;
+        let diff_scheme = orch
+            .ground(GroundingRequest {
+                url: "http://bank.example:8443/settings".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(1)),
+            })
+            .expect("cross-scheme grounding");
+        assert_ne!(diff_scheme.semantic_diff.previous_root_hash, port_hash);
+        assert_eq!(
+            diff_scheme.semantic_diff.previous_root_hash,
+            SemanticGraph::default().merkle_root_hash()
+        );
+    }
+
+    #[test]
+    fn closed_or_unknown_tab_id_is_rejected_with_tab_not_found() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        orch.register_tab(TabId(2));
+
+        // Unknown tab rejected across MCP, CDP, and grounding
+        assert_eq!(
+            orch.handle_tool_call(McpToolCall {
+                tool_name: "noop_probe".to_owned(),
+                arguments: json!({}),
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(99)),
+            }),
+            Err(AgentError::Core(CoreError::TabNotFound(TabId(99))))
+        );
+        assert_eq!(
+            orch.dispatch_cdp(CdpCommand {
+                id: 1,
+                method: "Page.navigate".to_owned(),
+                params: json!({ "url": "https://example.org" }),
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(99)),
+            }),
+            Err(AgentError::Core(CoreError::TabNotFound(TabId(99))))
+        );
+        assert_eq!(
+            orch.ground(GroundingRequest {
+                url: "https://example.org".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(99)),
+            }),
+            Err(AgentError::Core(CoreError::TabNotFound(TabId(99))))
+        );
+
+        // Close Tab 2 and verify subsequent calls are rejected
+        orch.close_tab(TabId(2)).expect("tab 2 should close");
+        assert_eq!(
+            orch.close_tab(TabId(2)),
+            Err(AgentError::Core(CoreError::TabNotFound(TabId(2))))
+        );
+        assert_eq!(
+            orch.handle_tool_call(McpToolCall {
+                tool_name: "noop_probe".to_owned(),
+                arguments: json!({}),
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(TabId(2)),
+            }),
+            Err(AgentError::Core(CoreError::TabNotFound(TabId(2))))
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_on_tab_two_emits_elicitation_with_tab_two_id() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        orch.register_tab(TabId(2));
+
+        let probe_tab2 = McpToolCall {
+            tool_name: "noop_probe".to_owned(),
+            arguments: json!({}),
+            trust: TrustLevel::UserDirect,
+            tab_id: Some(TabId(2)),
+        };
+        assert!(orch.handle_tool_call(probe_tab2.clone()).is_ok());
+        assert!(orch.handle_tool_call(probe_tab2.clone()).is_ok());
+        let tripped = orch
+            .handle_tool_call(probe_tab2)
+            .expect_err("3rd consecutive probe on Tab 2 must trip breaker");
+        assert_eq!(tripped, AgentError::CircuitBreakerTripped);
+
+        let elicitation = orch
+            .pending_elicitation()
+            .expect("elicitation should be recorded");
+        assert_eq!(elicitation.tab_id, TabId(2));
+        assert_eq!(elicitation.reason, HandoffReason::CircuitBreakerTripped);
+    }
+
+    #[test]
+    fn extract_origin_normalizes_scheme_host_and_default_ports() {
+        assert_eq!(extract_origin("https://Bank.Example:443/a"), "https://bank.example");
+        assert_eq!(
+            extract_origin("https://bank.example:8443/a"),
+            "https://bank.example:8443"
+        );
+        assert_eq!(extract_origin("http://example.org:80/x"), "http://example.org");
+        assert_eq!(
+            extract_origin("http://example.org:8080/x"),
+            "http://example.org:8080"
+        );
+        assert_eq!(
+            extract_origin("https://[2001:db8::1]:443/path"),
+            "https://[2001:db8::1]"
+        );
+        assert_eq!(
+            extract_origin("https://[2001:db8::1]:8443/path"),
+            "https://[2001:db8::1]:8443"
+        );
+        assert_eq!(extract_origin("about:blank"), "about:blank");
     }
 }

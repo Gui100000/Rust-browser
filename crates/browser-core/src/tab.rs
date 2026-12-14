@@ -13,6 +13,14 @@ pub struct TabId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub String);
 
+/// Unique identifier for an isolated per-tab storage, cookie-jar, and runtime partition.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StoragePartitionId(pub String);
+
+fn default_storage_partition() -> StoragePartitionId {
+    StoragePartitionId("default".to_owned())
+}
+
 /// Lifecycle state of an individual tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +48,8 @@ pub struct TabSummary {
     pub parent_id: Option<TabId>,
     #[serde(default = "default_expanded")]
     pub expanded: bool,
+    #[serde(default = "default_storage_partition")]
+    pub storage_partition: StoragePartitionId,
 }
 
 /// Platform-agnostic tab and session manager abstraction.
@@ -123,6 +133,7 @@ impl InMemoryTabManager {
             tab.active = false;
         }
 
+        let storage_partition = StoragePartitionId(format!("{}:tab-{}", self.session_id.0, id.0));
         let summary = TabSummary {
             id,
             title: url.clone(),
@@ -131,6 +142,7 @@ impl InMemoryTabManager {
             active: true,
             parent_id,
             expanded: true,
+            storage_partition,
         };
         self.tabs.insert(id, summary);
         self.active_tab_id = Some(id);
@@ -344,6 +356,35 @@ mod tests {
         assert_eq!(summary.id, TabId(7));
         assert_eq!(summary.parent_id, None);
         assert!(summary.expanded);
+        assert_eq!(
+            summary.storage_partition,
+            StoragePartitionId("default".to_owned())
+        );
+    }
+
+    #[test]
+    fn creates_distinct_storage_partition_per_tab() {
+        let mut manager = InMemoryTabManager::new("session-iso");
+        let t1 = manager
+            .create_tab("https://bank.example")
+            .expect("tab 1 should be created");
+        let t2 = manager
+            .create_tab("https://untrusted.example")
+            .expect("tab 2 should be created");
+        let child = manager
+            .create_child_tab(t1, "https://bank.example/accounts")
+            .expect("child tab should be created");
+
+        let p1 = &manager.get_tab(t1).expect("tab 1").storage_partition;
+        let p2 = &manager.get_tab(t2).expect("tab 2").storage_partition;
+        let p3 = &manager.get_tab(child).expect("child tab").storage_partition;
+
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_ne!(p2, p3);
+        assert_eq!(p1.0, "session-iso:tab-1");
+        assert_eq!(p2.0, "session-iso:tab-2");
+        assert_eq!(p3.0, "session-iso:tab-3");
     }
 
     #[test]

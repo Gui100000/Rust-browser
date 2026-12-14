@@ -54,6 +54,7 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             tool_name: "navigate".to_owned(),
             arguments: json!({ "url": "https://www.rust-lang.org" }),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         })
         .expect("trusted public navigation should succeed");
     assert!(nav_resp.success);
@@ -66,6 +67,7 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             method: "Page.navigate".to_owned(),
             params: json!({ "url": "https://docs.rs" }),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         })
         .expect("trusted CDP Page.navigate should succeed");
     assert_eq!(cdp_resp.id, 1);
@@ -79,6 +81,7 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             viewport_width: 1280,
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         })
         .expect("trusted grounding should succeed");
     assert_eq!(ground_resp.url, "https://crates.io");
@@ -96,6 +99,7 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
                 tool_name: "navigate".to_owned(),
                 arguments: json!({ "url": ssrf }),
                 trust: TrustLevel::UserDirect,
+                tab_id: None,
             })
             .expect_err("SSRF URL must be blocked");
         assert!(matches!(err, AgentError::NavigationBlocked(_)));
@@ -107,6 +111,7 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             tool_name: "get_credentials".to_owned(),
             arguments: json!({}),
             trust: TrustLevel::UntrustedWebContent,
+            tab_id: None,
         })
         .expect_err("untrusted credential access must be denied");
     assert!(matches!(denied, AgentError::TaintDenied(_)));
@@ -119,6 +124,7 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             viewport_width: 1280,
             viewport_height: 720,
             trust: TrustLevel::UntrustedWebContent,
+            tab_id: None,
         })
         .expect_err("untrusted navigation must require human approval");
     assert!(matches!(hitl, AgentError::HumanApprovalRequired(_)));
@@ -133,6 +139,7 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             tool_name: "noop_probe".to_owned(),
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         }),
         Err(AgentError::ZeroTokenSleepActive)
     );
@@ -154,6 +161,7 @@ fn integration_circuit_breaker_trips_with_pure_rust_web_engine_and_resets_on_res
         tool_name: "noop_probe".to_owned(),
         arguments: json!({}),
         trust: TrustLevel::UserDirect,
+        tab_id: None,
     };
 
     // SharedStateOrchestrator seeds the circuit breaker with the initial semantic root hash,
@@ -222,6 +230,7 @@ fn fuzz_orchestrator_with_pure_rust_web_engine_invariants() {
                     tool_name: tool.to_owned(),
                     arguments: json!({ "url": url }),
                     trust,
+                    tab_id: None,
                 });
                 if trust == TrustLevel::UntrustedWebContent
                     && matches!(tool, "get_credentials" | "submit_payment" | "unknown_tool")
@@ -235,6 +244,7 @@ fn fuzz_orchestrator_with_pure_rust_web_engine_invariants() {
                     method: "Page.navigate".to_owned(),
                     params: json!({ "url": url }),
                     trust,
+                    tab_id: None,
                 });
             }
             2 => {
@@ -244,6 +254,7 @@ fn fuzz_orchestrator_with_pure_rust_web_engine_invariants() {
                     viewport_width: 1280,
                     viewport_height: 720,
                     trust,
+                    tab_id: None,
                 });
             }
             3 => {

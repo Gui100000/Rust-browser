@@ -28,7 +28,9 @@ pub use skills::{
     parse_skill_markdown, parse_skill_markdown_with_trust, InMemorySkillRegistry, SkillManifest,
     SkillRegistry,
 };
-pub use tab::{InMemoryTabManager, SessionId, TabId, TabManager, TabState, TabSummary};
+pub use tab::{
+    InMemoryTabManager, SessionId, StoragePartitionId, TabId, TabManager, TabState, TabSummary,
+};
 pub use taint::{
     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,
 };

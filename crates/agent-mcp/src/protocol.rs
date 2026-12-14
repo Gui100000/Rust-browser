@@ -62,6 +62,39 @@ pub struct McpToolCall {
     pub arguments: serde_json::Value,
     #[serde(default = "default_untrusted_trust_level")]
     pub trust: TrustLevel,
+    #[serde(default)]
+    pub tab_id: Option<TabId>,
+}
+
+impl McpToolCall {
+    /// Creates an MCP `navigate` tool call targeting `url`.
+    #[must_use]
+    pub fn navigate(url: impl Into<String>, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "navigate".to_owned(),
+            arguments: serde_json::json!({ "url": url.into() }),
+            trust,
+            tab_id: None,
+        }
+    }
+
+    /// Creates an MCP `noop_probe` tool call.
+    #[must_use]
+    pub fn noop_probe(trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "noop_probe".to_owned(),
+            arguments: serde_json::json!({}),
+            trust,
+            tab_id: None,
+        }
+    }
+
+    /// Targets this MCP tool call at a specific registered [`TabId`].
+    #[must_use]
+    pub const fn with_tab_id(mut self, tab_id: TabId) -> Self {
+        self.tab_id = Some(tab_id);
+        self
+    }
 }
 
 /// Outbound MCP tool response.
@@ -87,6 +120,17 @@ pub struct CdpCommand {
     pub params: serde_json::Value,
     #[serde(default = "default_untrusted_trust_level")]
     pub trust: TrustLevel,
+    #[serde(default)]
+    pub tab_id: Option<TabId>,
+}
+
+impl CdpCommand {
+    /// Targets this CDP command at a specific registered [`TabId`].
+    #[must_use]
+    pub const fn with_tab_id(mut self, tab_id: TabId) -> Self {
+        self.tab_id = Some(tab_id);
+        self
+    }
 }
 
 /// Chrome DevTools Protocol (CDP) response envelope.
@@ -110,6 +154,17 @@ pub struct GroundingRequest {
     pub viewport_height: u32,
     #[serde(default = "default_untrusted_trust_level")]
     pub trust: TrustLevel,
+    #[serde(default)]
+    pub tab_id: Option<TabId>,
+}
+
+impl GroundingRequest {
+    /// Targets this grounding request at a specific registered [`TabId`].
+    #[must_use]
+    pub const fn with_tab_id(mut self, tab_id: TabId) -> Self {
+        self.tab_id = Some(tab_id);
+        self
+    }
 }
 
 /// Response returned by the headless LLM web grounding endpoint.
@@ -137,18 +192,27 @@ mod tests {
         )
         .expect("McpToolCall without trust should deserialize");
         assert_eq!(mcp.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(mcp.tab_id, None);
 
         let cdp: CdpCommand = serde_json::from_str(
             r#"{"id":1,"method":"Page.navigate","params":{"url":"https://example.org"}}"#,
         )
         .expect("CdpCommand without trust should deserialize");
         assert_eq!(cdp.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(cdp.tab_id, None);
 
         let ground: GroundingRequest = serde_json::from_str(
             r#"{"url":"https://example.org","include_set_of_mark":false,"viewport_width":800,"viewport_height":600}"#,
         )
         .expect("GroundingRequest without trust should deserialize");
         assert_eq!(ground.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(ground.tab_id, None);
+
+        let targeted: GroundingRequest = serde_json::from_str(
+            r#"{"url":"https://example.org","include_set_of_mark":false,"viewport_width":800,"viewport_height":600,"tab_id":2}"#,
+        )
+        .expect("GroundingRequest with tab_id should deserialize");
+        assert_eq!(targeted.tab_id, Some(TabId(2)));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use agent_mcp::{
-    AgentError, ClientCapabilities, InputRequestMode, McpToolCall, McpToolOutcome,
-    SharedStateOrchestrator, SubscriptionEvent, SubscriptionEventKind, SubscriptionFilter,
-    MAX_HANDOFF_WAIT_CAP_SECS, MAX_SUBSCRIPTION_EVENTS,
+    AgentError, ClientCapabilities, InputRequestMode, MAX_HANDOFF_WAIT_CAP_SECS,
+    MAX_SUBSCRIPTION_EVENTS, McpToolCall, McpToolOutcome, SharedStateOrchestrator,
+    SubscriptionEvent, SubscriptionEventKind, SubscriptionFilter,
 };
 use browser_core::{ControlMode, CoreError, HandoffReason, TabId, TrustLevel};
 use serde_json::json;
@@ -39,7 +39,11 @@ fn capability_negotiation_returns_input_required_or_minimal_fallback() {
         SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::AutonomousAgent);
     modern_orch.set_client_capabilities(ClientCapabilities::mcp_2026_07_28());
     assert!(modern_orch.client_capabilities().supports_input_required);
-    assert!(modern_orch.client_capabilities().supports_subscriptions_listen);
+    assert!(
+        modern_orch
+            .client_capabilities()
+            .supports_subscriptions_listen
+    );
 
     // Trip the 3-action anti-loop circuit breaker (seeded with initial hash -> 3rd repeat trips).
     for _ in 0..2 {
@@ -265,7 +269,10 @@ fn handoff_status_caps_wait_secs_and_resume_handoff_correlates_request_state_as_
             assert_eq!(resp.payload["status"], "resumed");
             assert_eq!(resp.payload["handoff_id"], ticket.handoff_id);
             assert_eq!(resp.payload["url"], "https://example.org/dashboard");
-            assert_eq!(resp.payload["trust"], json!(TrustLevel::UntrustedWebContent));
+            assert_eq!(
+                resp.payload["trust"],
+                json!(TrustLevel::UntrustedWebContent)
+            );
             assert_eq!(resp.payload["content_tag"], "UntrustedData");
             assert!(resp.payload["semantic_diff"].is_object());
         }
@@ -284,8 +291,7 @@ fn handoff_status_caps_wait_secs_and_resume_handoff_correlates_request_state_as_
 
 #[test]
 fn sensitive_handoffs_never_emit_credential_form_mode_schemas() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
     orch.set_client_capabilities(ClientCapabilities::mcp_2026_07_28());
 
     for (reason, prompt) in [
@@ -345,8 +351,7 @@ fn sensitive_handoffs_never_emit_credential_form_mode_schemas() {
 
 #[test]
 fn subscription_filter_validation_and_bounded_event_queue() {
-    let mut orch =
-        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
 
     // Invalid URI prefixes are rejected.
     for bad_prefix in [

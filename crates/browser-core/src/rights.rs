@@ -603,11 +603,7 @@ impl OfflineRightsFetcher {
     /// Inserts or replaces an offline [`OriginRightsBundle`] for `origin` (normalized to lowercase
     /// `scheme://host[:port]`).
     #[must_use]
-    pub fn with_origin(
-        mut self,
-        origin: impl AsRef<str>,
-        bundle: OriginRightsBundle,
-    ) -> Self {
+    pub fn with_origin(mut self, origin: impl AsRef<str>, bundle: OriginRightsBundle) -> Self {
         let key = normalize_origin_key(origin.as_ref());
         self.origins.insert(key, bundle);
         self
@@ -809,7 +805,9 @@ impl RightsPolicyEvaluator {
                 Some(policy) => format!(
                     "automated ingestion blocked by TDM reservation (tdm-reservation=1; policy: {policy})"
                 ),
-                None => "automated ingestion blocked by TDM reservation (tdm-reservation=1)".to_owned(),
+                None => {
+                    "automated ingestion blocked by TDM reservation (tdm-reservation=1)".to_owned()
+                }
             };
             return RightsDecision::BlockAutomatedIngestion { reason };
         }
@@ -825,10 +823,10 @@ impl RightsPolicyEvaluator {
         let now = Instant::now();
         if self.max_cache_entries > 0 && !self.cache_ttl.is_zero() {
             let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(origin) {
-                if now.saturating_duration_since(entry.fetched_at) < self.cache_ttl {
-                    return Ok(entry.clone());
-                }
+            if let Some(entry) = guard.get(origin)
+                && now.saturating_duration_since(entry.fetched_at) < self.cache_ttl
+            {
+                return Ok(entry.clone());
             }
         }
 
@@ -848,14 +846,14 @@ impl RightsPolicyEvaluator {
             // Evict expired entries first.
             guard.retain(|_, v| now.saturating_duration_since(v.fetched_at) < self.cache_ttl);
             // If still at capacity and inserting a new key, evict the oldest entry.
-            if !guard.contains_key(origin) && guard.len() >= self.max_cache_entries {
-                if let Some(oldest_key) = guard
+            if !guard.contains_key(origin)
+                && guard.len() >= self.max_cache_entries
+                && let Some(oldest_key) = guard
                     .iter()
                     .min_by_key(|(_, v)| v.fetched_at)
                     .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
+            {
+                guard.remove(&oldest_key);
             }
             guard.insert(origin.to_owned(), entry.clone());
         }
@@ -1243,9 +1241,10 @@ impl<'a> JsonParser<'a> {
                     {
                         self.pos += 1;
                     }
-                    let slice = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
-                        CoreError::ConfigError("invalid UTF-8 in JSON string".to_owned())
-                    })?;
+                    let slice =
+                        std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
+                            CoreError::ConfigError("invalid UTF-8 in JSON string".to_owned())
+                        })?;
                     out.push_str(slice);
                 }
             }
@@ -1394,7 +1393,9 @@ mod tests {
         let tdmrep = TdmRep::parse(raw).expect("valid tdmrep.json should parse");
         assert_eq!(tdmrep.rules.len(), 3);
 
-        let open = tdmrep.match_path("/open/page.html").expect("matches /open/*");
+        let open = tdmrep
+            .match_path("/open/page.html")
+            .expect("matches /open/*");
         assert!(!open.tdm_reservation);
         assert_eq!(open.tdm_policy, None);
 
@@ -1460,7 +1461,10 @@ mod tests {
         assert!(meta.noai);
 
         meta.apply_meta_tag("copyright", "Copyright 2026 Example Corp", "RustBrowser");
-        assert_eq!(meta.copyright.as_deref(), Some("Copyright 2026 Example Corp"));
+        assert_eq!(
+            meta.copyright.as_deref(),
+            Some("Copyright 2026 Example Corp")
+        );
     }
 
     #[test]

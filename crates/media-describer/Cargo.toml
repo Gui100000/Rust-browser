@@ -2,6 +2,7 @@
 name = "media-describer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -12,3 +13,6 @@ description = "Async MediaDescriber trait and metadata/alt-text description scaf
 browser-core = { path = "../browser-core", default-features = false }
 serde.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -427,7 +427,10 @@ impl fmt::Debug for FrameSurfaceUpdate<'_> {
             s.field("dirty_rects", &self.dirty_rects);
         } else {
             s.field("dirty_rects_count", &self.dirty_rects.len());
-            s.field("dirty_rects_preview", &&self.dirty_rects[..MAX_DEBUG_DIRTY_RECTS]);
+            s.field(
+                "dirty_rects_preview",
+                &&self.dirty_rects[..MAX_DEBUG_DIRTY_RECTS],
+            );
         }
         s.field("frame_sequence", &self.frame_sequence)
             .field("payload", &self.payload)
@@ -747,7 +750,10 @@ impl UiHost for HeadlessStubUiHost {
         }
         if !update.payload.has_valid_byte_len() {
             return Err(UiHostError::InvalidFramePayloadLength {
-                expected: update.payload.expected_rgba_byte_len().unwrap_or(usize::MAX),
+                expected: update
+                    .payload
+                    .expected_rgba_byte_len()
+                    .unwrap_or(usize::MAX),
                 actual: update.payload.byte_len(),
             });
         }
@@ -1026,7 +1032,11 @@ mod tests {
             let vp = if cycle % 2 == 1 { desktop } else { compact };
 
             // Headless -> Gui
-            assert!(bridge.request_mode_transition(ExecutionMode::Gui, vp).unwrap());
+            assert!(
+                bridge
+                    .request_mode_transition(ExecutionMode::Gui, vp)
+                    .unwrap()
+            );
             // Redundant Gui transition request while still Detached is allowed only once attached.
             for cmd in bridge.drain_commands() {
                 if let Some(event) = host.apply_command(cmd).unwrap() {
@@ -1042,7 +1052,11 @@ mod tests {
             assert_eq!(bridge.headless_to_gui_transitions(), cycle);
 
             // Already in Gui: request_mode_transition returns Ok(false).
-            assert!(!bridge.request_mode_transition(ExecutionMode::Gui, vp).unwrap());
+            assert!(
+                !bridge
+                    .request_mode_transition(ExecutionMode::Gui, vp)
+                    .unwrap()
+            );
 
             // Present a zero-copy GPU texture frame.
             let update = FrameSurfaceUpdate::gpu_texture(
@@ -1056,9 +1070,11 @@ mod tests {
             assert_eq!(host.last_frame_sequence(), Some(cycle));
 
             // Gui -> Headless
-            assert!(bridge
-                .request_mode_transition(ExecutionMode::Headless, vp)
-                .unwrap());
+            assert!(
+                bridge
+                    .request_mode_transition(ExecutionMode::Headless, vp)
+                    .unwrap()
+            );
             for cmd in bridge.drain_commands() {
                 if let Some(event) = host.apply_command(cmd).unwrap() {
                     bridge.apply_event(event);
@@ -1081,9 +1097,15 @@ mod tests {
             HostBridgeState::with_command_capacity(GraphicsStackProfile::HeadlessCpu, 3);
         assert_eq!(bridge.max_pending_commands(), 3);
 
-        bridge.enqueue_command(UiHostCommand::RequestRedraw).unwrap();
-        bridge.enqueue_command(UiHostCommand::RequestRedraw).unwrap();
-        bridge.enqueue_command(UiHostCommand::RequestRedraw).unwrap();
+        bridge
+            .enqueue_command(UiHostCommand::RequestRedraw)
+            .unwrap();
+        bridge
+            .enqueue_command(UiHostCommand::RequestRedraw)
+            .unwrap();
+        bridge
+            .enqueue_command(UiHostCommand::RequestRedraw)
+            .unwrap();
         assert_eq!(bridge.pending_command_len(), 3);
 
         let err = bridge
@@ -1096,8 +1118,7 @@ mod tests {
         assert_eq!(bridge.pending_command_len(), 0);
 
         // Zero capacity is clamped to at least 1.
-        let zero_cap =
-            HostBridgeState::with_command_capacity(GraphicsStackProfile::HeadlessCpu, 0);
+        let zero_cap = HostBridgeState::with_command_capacity(GraphicsStackProfile::HeadlessCpu, 0);
         assert_eq!(zero_cap.max_pending_commands(), 1);
     }
 
@@ -1126,9 +1147,13 @@ mod tests {
         assert!(host.attachment_state().is_detached());
         assert_eq!(bridge.gui_to_headless_transitions(), 1);
 
-        let frame = FrameSurfaceUpdate::gpu_texture(viewport, TextureHandleId::new(1), vec![], None);
+        let frame =
+            FrameSurfaceUpdate::gpu_texture(viewport, TextureHandleId::new(1), vec![], None);
         assert_eq!(host.present_frame(&frame), Err(UiHostError::HostShutDown));
-        assert_eq!(host.attach_surface(viewport), Err(UiHostError::HostShutDown));
+        assert_eq!(
+            host.attach_surface(viewport),
+            Err(UiHostError::HostShutDown)
+        );
     }
 
     #[test]
@@ -1146,7 +1171,10 @@ mod tests {
             vec![DirtyRect::new(0, 0, 32, 32)],
             Some(7),
         );
-        assert_eq!(host.present_frame(&update), Err(UiHostError::SurfaceDetached));
+        assert_eq!(
+            host.present_frame(&update),
+            Err(UiHostError::SurfaceDetached)
+        );
 
         // Attach and present valid CPU RGBA buffer.
         host.attach_surface(viewport).unwrap();

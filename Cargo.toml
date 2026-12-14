@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/browser-core",
     "crates/web-engine",
@@ -14,10 +14,14 @@ members = [
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.100.1"
 license = "MIT"
 authors = ["EnigMatematica"]
 repository = "https://github.com/Gui100000/Rust-browser"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 [workspace.dependencies]
 # Lightweight, 100% Pure Rust foundational dependencies (Phase 1)

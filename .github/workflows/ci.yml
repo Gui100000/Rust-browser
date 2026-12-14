@@ -37,8 +37,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -69,8 +69,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust stable toolchain with clippy
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain with clippy
+        uses: dtolnay/rust-toolchain@master
         with:
           components: clippy
 
@@ -95,6 +95,8 @@ jobs:
           - crate: web-engine
             feature: layout
           - crate: web-engine
+            feature: wasmi
+          - crate: web-engine
             feature: adblock
           - crate: file-normalizer
             feature: documents
@@ -112,8 +114,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust stable toolchain with clippy
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain with clippy
+        uses: dtolnay/rust-toolchain@master
         with:
           components: clippy
 
@@ -133,13 +135,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust stable toolchain with clippy
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain with rustfmt and clippy
+        uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Verify workspace formatting
+        run: cargo fmt --all -- --check
 
       - name: Run Clippy across workspace (default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -157,8 +162,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -166,7 +171,7 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|tantivy|yolowdoc|yolowpdf|ocrs|rten|adblock) '
+          banned='^(boa_engine|taffy|wasmi|tantivy|yolowdoc|yolowpdf|ocrs|rten|adblock) '
           for pkg in web-engine file-normalizer agent-mcp browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then
@@ -198,8 +203,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
 
       - name: Add cross-compilation target stdlib
         run: rustup target add ${{ matrix.target }}
@@ -241,8 +246,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2

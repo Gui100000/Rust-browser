@@ -15,7 +15,12 @@ use crate::normalizer::{
 /// Modular OCR transcription trait for populating `ImageManifestEntry::ocr_text`.
 pub trait OcrTranscriber: Send + Sync {
     /// Extracts text from an RGB8 image buffer `(width, height, rgb_bytes)`.
-    fn transcribe_rgb8(&self, width: u32, height: u32, rgb: &[u8]) -> Result<String, NormalizerError>;
+    fn transcribe_rgb8(
+        &self,
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+    ) -> Result<String, NormalizerError>;
 }
 
 /// Default no-op OCR transcriber used when no OCR models are loaded or `ocr` feature is disabled.
@@ -552,10 +557,8 @@ mod tests {
             .expect_err("oversized byte slice should be rejected");
         assert!(matches!(err, NormalizerError::ConversionFailed(_)));
 
-        let path = std::env::temp_dir().join(format!(
-            "rust_browser_oversized_{}.txt",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rust_browser_oversized_{}.txt", std::process::id()));
         std::fs::write(&path, "0123456789abcdef_extra").unwrap();
         let err = normalizer
             .normalize_file(&path)
@@ -566,10 +569,8 @@ mod tests {
 
     #[test]
     fn rejects_directories_and_enforces_allowed_root_including_symlinks() {
-        let base_dir = std::env::temp_dir().join(format!(
-            "rust_browser_root_guard_{}",
-            std::process::id()
-        ));
+        let base_dir =
+            std::env::temp_dir().join(format!("rust_browser_root_guard_{}", std::process::id()));
         let allowed_dir = base_dir.join("allowed");
         let outside_dir = base_dir.join("outside");
         let _ = std::fs::remove_dir_all(&base_dir);
@@ -633,7 +634,10 @@ mod tests {
             .expect("HTML should dispatch directly");
         assert!(html_bundle.markdown.contains("# Direct HTML"));
         assert_eq!(html_bundle.code_blocks.len(), 1);
-        assert_eq!(html_bundle.code_blocks[0].content, "def f():\n    return 42");
+        assert_eq!(
+            html_bundle.code_blocks[0].content,
+            "def f():\n    return 42"
+        );
 
         // Plain text dispatch (exact MIME and parameterized MIME).
         let plain_input = NormalizationInput {
@@ -686,7 +690,12 @@ mod tests {
         assert!(matches!(err, NormalizerError::ConversionFailed(_)));
 
         // Disallowed URI schemes must be rejected on both normalize() and normalize_bytes().
-        for bad_uri in ["file:///etc/hosts", "javascript:alert(1)", "data:text/plain,hi", ""] {
+        for bad_uri in [
+            "file:///etc/hosts",
+            "javascript:alert(1)",
+            "data:text/plain,hi",
+            "",
+        ] {
             let bad_input = NormalizationInput {
                 source_uri: bad_uri.to_owned(),
                 mime_type: "text/plain".to_owned(),

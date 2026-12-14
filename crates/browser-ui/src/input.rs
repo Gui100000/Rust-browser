@@ -397,8 +397,14 @@ mod tests {
     #[test]
     fn shortcut_map_resolves_defaults_remaps_and_disables() {
         let mut map = ShortcutMap::default();
-        assert_eq!(map.resolve_combo("Ctrl+L"), Some(ShortcutAction::FocusUrlBar));
-        assert_eq!(map.resolve_combo("Cmd+L"), Some(ShortcutAction::FocusUrlBar));
+        assert_eq!(
+            map.resolve_combo("Ctrl+L"),
+            Some(ShortcutAction::FocusUrlBar)
+        );
+        assert_eq!(
+            map.resolve_combo("Cmd+L"),
+            Some(ShortcutAction::FocusUrlBar)
+        );
         assert_eq!(
             map.resolve_combo("Ctrl+Shift+Escape"),
             Some(ShortcutAction::EmergencyStop)

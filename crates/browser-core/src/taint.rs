@@ -265,7 +265,10 @@ mod tests {
             TaintDecision::RequireHumanApproval { .. }
         ));
         assert_eq!(
-            fw.evaluate(TrustLevel::UserDirect, ActionSensitivity::PaymentOrDestructive),
+            fw.evaluate(
+                TrustLevel::UserDirect,
+                ActionSensitivity::PaymentOrDestructive
+            ),
             TaintDecision::Allow
         );
     }

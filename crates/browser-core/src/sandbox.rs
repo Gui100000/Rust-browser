@@ -409,7 +409,10 @@ impl fmt::Debug for WasiExecutionRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WasiExecutionRequest")
             .field("module_id", &self.module_id)
-            .field("module_bytes", &format!("<{} bytes>", self.module_bytes.len()))
+            .field(
+                "module_bytes",
+                &format!("<{} bytes>", self.module_bytes.len()),
+            )
             .field("module_sha256", &self.module_sha256)
             .field("args", &self.args)
             .field("env", &format!("[REDACTED ({} vars)]", self.env.len()))
@@ -549,7 +552,10 @@ impl<B: WasiSandbox> WasiSandbox for PolicyCheckingWasiSandbox<B> {
     ) -> Result<WasiExecutionResult, CoreError> {
         limits.validate()?;
         request.validate()?;
-        match self.policy.evaluate_wasi(self.form_factor, request, limits)? {
+        match self
+            .policy
+            .evaluate_wasi(self.form_factor, request, limits)?
+        {
             SandboxDecision::Allow => {
                 let result = self.inner.execute_wasi(request, limits)?;
                 if result.fuel_consumed > limits.fuel_budget {
@@ -867,11 +873,7 @@ impl TerminalApprovalToken {
     /// Returns [`CoreError::TaintBlocked`] if the token was not human-approved, if `request`
     /// originates from [`TrustLevel::UntrustedWebContent`], or if `tab_id` / command hash do
     /// not match. Returns [`CoreError::ConfigError`] if `request` fails validation.
-    pub fn verify(
-        &self,
-        tab_id: TabId,
-        request: &TerminalCommandRequest,
-    ) -> Result<(), CoreError> {
+    pub fn verify(&self, tab_id: TabId, request: &TerminalCommandRequest) -> Result<(), CoreError> {
         request.validate()?;
         if !self.approved_by_human {
             return Err(CoreError::TaintBlocked(
@@ -1165,9 +1167,9 @@ impl SandboxExecutionPolicy {
     ) -> SandboxDecision {
         match target {
             SandboxTarget::WasiSandbox => match form_factor {
-                DeviceFormFactor::Desktop
-                | DeviceFormFactor::Tablet
-                | DeviceFormFactor::Phone => SandboxDecision::Allow,
+                DeviceFormFactor::Desktop | DeviceFormFactor::Tablet | DeviceFormFactor::Phone => {
+                    SandboxDecision::Allow
+                }
             },
             SandboxTarget::TerminalCommand => {
                 match form_factor {
@@ -1335,7 +1337,11 @@ mod tests {
             1,
             1,
             1,
-            vec!["/workspace".to_owned(), "/sandbox/input".to_owned(), "data/tmp".to_owned()],
+            vec![
+                "/workspace".to_owned(),
+                "/sandbox/input".to_owned(),
+                "data/tmp".to_owned(),
+            ],
         )
         .expect("valid limits should pass");
         assert_eq!(valid.allowed_virtual_dirs.len(), 3);
@@ -1436,8 +1442,10 @@ mod tests {
             DeviceFormFactor::Tablet,
             DeviceFormFactor::Phone,
         ] {
-            let sandbox =
-                PolicyCheckingWasiSandbox::with_noop(form_factor, SandboxExecutionPolicy::default());
+            let sandbox = PolicyCheckingWasiSandbox::with_noop(
+                form_factor,
+                SandboxExecutionPolicy::default(),
+            );
             let out = sandbox
                 .execute_wasi(&req, &limits)
                 .expect("WASI must be permitted on all form factors");
@@ -1445,9 +1453,11 @@ mod tests {
         }
 
         // Untrusted web content requesting virtual directory mounts pauses for human approval.
-        let untrusted_req = WasiExecutionRequest::new("untrusted-wasm", TrustLevel::UntrustedWebContent);
-        let dir_limits = WasiResourceLimits::new(10_000, 1024 * 1024, 1_000, vec!["/workspace".into()])
-            .expect("valid dir limits");
+        let untrusted_req =
+            WasiExecutionRequest::new("untrusted-wasm", TrustLevel::UntrustedWebContent);
+        let dir_limits =
+            WasiResourceLimits::new(10_000, 1024 * 1024, 1_000, vec!["/workspace".into()])
+                .expect("valid dir limits");
         let phone_sandbox = PolicyCheckingWasiSandbox::with_noop(
             DeviceFormFactor::Phone,
             SandboxExecutionPolicy::default(),
@@ -1568,7 +1578,11 @@ mod tests {
     fn terminal_approval_token_minting_and_binding_verification() {
         let req = TerminalCommandRequest::new(
             "cargo",
-            vec!["test".to_owned(), "-p".to_owned(), "browser-core".to_owned()],
+            vec![
+                "test".to_owned(),
+                "-p".to_owned(),
+                "browser-core".to_owned(),
+            ],
             TrustLevel::ExternalToolOutput,
         );
         let tab = TabId(7);

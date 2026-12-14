@@ -8,9 +8,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::normalizer::{
-    FenceDelimiter, NormalizerError, is_closing_fence, parse_opening_fence,
-};
+use crate::normalizer::{FenceDelimiter, NormalizerError, is_closing_fence, parse_opening_fence};
 
 /// Token-bounded slice of a normalized Markdown document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,26 +55,25 @@ pub fn slice_markdown_into_chunks(
     let mut code_buf = String::new();
     let mut open_fence: Option<FenceDelimiter> = None;
 
-    let flush_prose = |chunks: &mut Vec<DocumentChunk>,
-                       prose_buf: &mut String,
-                       heading: &Option<String>| {
-        let trimmed = prose_buf.trim();
-        if trimmed.is_empty() {
+    let flush_prose =
+        |chunks: &mut Vec<DocumentChunk>, prose_buf: &mut String, heading: &Option<String>| {
+            let trimmed = prose_buf.trim();
+            if trimmed.is_empty() {
+                prose_buf.clear();
+                return;
+            }
+            let tokens = trimmed.len().div_ceil(4);
+            let chunk_id = format!("{source_uri}#chunk_{}", chunks.len() + 1);
+            chunks.push(DocumentChunk {
+                chunk_id,
+                source_uri: source_uri.to_owned(),
+                heading: heading.clone(),
+                content: trimmed.to_owned(),
+                is_code: false,
+                estimated_tokens: tokens,
+            });
             prose_buf.clear();
-            return;
-        }
-        let tokens = trimmed.len().div_ceil(4);
-        let chunk_id = format!("{source_uri}#chunk_{}", chunks.len() + 1);
-        chunks.push(DocumentChunk {
-            chunk_id,
-            source_uri: source_uri.to_owned(),
-            heading: heading.clone(),
-            content: trimmed.to_owned(),
-            is_code: false,
-            estimated_tokens: tokens,
-        });
-        prose_buf.clear();
-    };
+        };
 
     for line in markdown.split('\n') {
         if let Some(fence) = open_fence {
@@ -291,9 +288,9 @@ impl Bm25ChunkIndex {
 
             let mut hits = Vec::with_capacity(top_docs.len());
             for (score, doc_addr) in top_docs {
-                let retrieved: TantivyDocument = searcher
-                    .doc(doc_addr)
-                    .map_err(|e| NormalizerError::SearchError(format!("tantivy doc fetch failed: {e}")))?;
+                let retrieved: TantivyDocument = searcher.doc(doc_addr).map_err(|e| {
+                    NormalizerError::SearchError(format!("tantivy doc fetch failed: {e}"))
+                })?;
                 let chunk_id = retrieved
                     .get_first(self.chunk_id_field)
                     .and_then(|v| v.as_str())
@@ -422,9 +419,7 @@ fn fallback_bm25_search(chunks: &[DocumentChunk], query: &str, limit: usize) -> 
             let mut score = 0.0_f32;
             for (term_idx, tf) in candidate.matched {
                 let tf_f = tf as f32;
-                score += query_term_weights[term_idx]
-                    * idfs[term_idx]
-                    * (tf_f * (k1 + 1.0))
+                score += query_term_weights[term_idx] * idfs[term_idx] * (tf_f * (k1 + 1.0))
                     / (tf_f + k1 * (1.0 - b + b * dl_f / avg_dl));
             }
             if score > 0.0 {
@@ -455,7 +450,11 @@ mod tests {
         let md = "# Overview\n\nPure Rust hybrid browser architecture.\n\n# Security\n\nThe taint firewall blocks untrusted prompt injection payloads from invoking sensitive local tools.\n\n```python\ndef verify():\n    return True\n```\n";
         let chunks = slice_markdown_into_chunks("https://docs.test/arch", md, 40);
         assert!(chunks.len() >= 3);
-        assert!(chunks.iter().any(|c| c.is_code && c.content.contains("    return True")));
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.is_code && c.content.contains("    return True"))
+        );
 
         let mut index = Bm25ChunkIndex::new().expect("bm25 index should initialize");
         index.index_chunks(&chunks).expect("chunks should index");

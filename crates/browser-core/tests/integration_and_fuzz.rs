@@ -2,17 +2,17 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use browser_core::{
-    mint_terminal_approval_from_human, ActionClass, ActionSensitivity, ActionSignature,
-    AntiLoopCircuitBreaker, BrowserConfig, ByokProviderRef, CircuitBreakerStatus,
-    CompositeProgressFingerprint, ControlMode, CoreError, DefaultTaintFirewall, DeviceFormFactor,
-    DeviceProfile, DisabledTerminalBackend, ExecutionMode, HandoffController, HandoffReason,
-    HandoffResolution, HandoffState, InMemoryTabManager, LlmProviderId, MerkleCircuitBreaker,
-    MutationOrigin, NavigationPolicy, PolicyCheckingTerminalBackend, PolicyCheckingWasiSandbox,
-    SandboxDecision, SandboxExecutionPolicy, SandboxTarget, SecretApiKey, TabId, TabManager,
-    TabState, TaintDecision, TaintFirewall, TaintGuardedVault, TaintedValue,
-    TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
-    TrustLevel, UrlPolicy, VaultAccessOutcome, VaultKeyHandle, ViewportSize, WasiExecutionRequest,
-    WasiResourceLimits, WasiSandbox, ZeroizingMemoryVault,
+    ActionClass, ActionSensitivity, ActionSignature, AntiLoopCircuitBreaker, BrowserConfig,
+    ByokProviderRef, CircuitBreakerStatus, CompositeProgressFingerprint, ControlMode, CoreError,
+    DefaultTaintFirewall, DeviceFormFactor, DeviceProfile, DisabledTerminalBackend, ExecutionMode,
+    HandoffController, HandoffReason, HandoffResolution, HandoffState, InMemoryTabManager,
+    LlmProviderId, MerkleCircuitBreaker, MutationOrigin, NavigationPolicy,
+    PolicyCheckingTerminalBackend, PolicyCheckingWasiSandbox, SandboxDecision,
+    SandboxExecutionPolicy, SandboxTarget, SecretApiKey, TabId, TabManager, TabState,
+    TaintDecision, TaintFirewall, TaintGuardedVault, TaintedValue, TerminalApprovalToken,
+    TerminalBackend, TerminalCommandRequest, TerminalCommandResult, TrustLevel, UrlPolicy,
+    VaultAccessOutcome, VaultKeyHandle, ViewportSize, WasiExecutionRequest, WasiResourceLimits,
+    WasiSandbox, ZeroizingMemoryVault, mint_terminal_approval_from_human,
 };
 
 struct SplitMix64 {
@@ -420,10 +420,8 @@ fn integration_byok_vault_config_and_taint_guarded_access() {
         .expect("provider exists")
         .key_handle;
 
-    let guarded = TaintGuardedVault::new(
-        ZeroizingMemoryVault::new(),
-        DefaultTaintFirewall::default(),
-    );
+    let guarded =
+        TaintGuardedVault::new(ZeroizingMemoryVault::new(), DefaultTaintFirewall::default());
 
     // User directly stores the BYOK key.
     assert_eq!(
@@ -540,11 +538,7 @@ fn integration_wasi_sandbox_and_desktop_gated_terminal_handoff() {
         SandboxDecision::Deny { .. }
     ));
     assert!(matches!(
-        mint_terminal_approval_from_human(
-            &HandoffResolution::Approved,
-            TabId(1),
-            &untrusted_cmd,
-        ),
+        mint_terminal_approval_from_human(&HandoffResolution::Approved, TabId(1), &untrusted_cmd,),
         Err(CoreError::TaintBlocked(_))
     ));
 
@@ -596,8 +590,11 @@ fn integration_wasi_sandbox_and_desktop_gated_terminal_handoff() {
         )
         .expect("approved desktop resolution should mint token");
 
-    let desktop_backend =
-        PolicyCheckingTerminalBackend::new(DeviceFormFactor::Desktop, policy, StubDesktopTerminalBackend);
+    let desktop_backend = PolicyCheckingTerminalBackend::new(
+        DeviceFormFactor::Desktop,
+        policy,
+        StubDesktopTerminalBackend,
+    );
     let output = desktop_backend
         .execute_for_tab(TabId(42), &term_req, &token)
         .expect("desktop execution with verified token should succeed");
@@ -609,8 +606,11 @@ fn integration_wasi_sandbox_and_desktop_gated_terminal_handoff() {
         desktop_backend.execute_for_tab(TabId(99), &term_req, &token),
         Err(CoreError::TaintBlocked(_))
     ));
-    let mobile_backend =
-        PolicyCheckingTerminalBackend::new(DeviceFormFactor::Phone, policy, StubDesktopTerminalBackend);
+    let mobile_backend = PolicyCheckingTerminalBackend::new(
+        DeviceFormFactor::Phone,
+        policy,
+        StubDesktopTerminalBackend,
+    );
     assert!(matches!(
         mobile_backend.execute_for_tab(TabId(42), &term_req, &token),
         Err(CoreError::TaintBlocked(_))

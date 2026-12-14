@@ -322,7 +322,11 @@ impl<'a> SqliteReader<'a> {
                     "invalid negative or overflowing rootpage in sqlite_schema: {rootpage_i64}"
                 ))
             })?;
-            let sql = row.values.get(4).and_then(|v| v.as_text()).map(str::to_owned);
+            let sql = row
+                .values
+                .get(4)
+                .and_then(|v| v.as_text())
+                .map(str::to_owned);
 
             entries.push(SqliteSchemaEntry {
                 entry_type,
@@ -503,10 +507,10 @@ impl<'a> SqliteReader<'a> {
                     .get(bm_id_idx)
                     .and_then(SqliteValue::as_int)
                     .unwrap_or(row.rowid);
-                if let Some(title) = row.values.get(bm_title_idx).and_then(SqliteValue::as_text) {
-                    if !title.is_empty() {
-                        folders.insert(folder_id, title.to_owned());
-                    }
+                if let Some(title) = row.values.get(bm_title_idx).and_then(SqliteValue::as_text)
+                    && !title.is_empty()
+                {
+                    folders.insert(folder_id, title.to_owned());
                 }
             }
         }
@@ -581,10 +585,9 @@ impl<'a> SqliteReader<'a> {
                     if let (Some(item_id), Some(title)) = (
                         v_row.values.get(v_item_idx).and_then(SqliteValue::as_int),
                         v_row.values.get(v_title_idx).and_then(SqliteValue::as_text),
-                    ) {
-                        if !title.is_empty() {
-                            visit_titles.insert(item_id, title.to_owned());
-                        }
+                    ) && !title.is_empty()
+                    {
+                        visit_titles.insert(item_id, title.to_owned());
                     }
                 }
             }
@@ -1046,9 +1049,9 @@ fn take_slice<'a>(
 
 fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String, MigrationError> {
     match encoding {
-        TextEncoding::Utf8 => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| MigrationError::Validation("invalid UTF-8 in SQLite TEXT column".to_owned())),
+        TextEncoding::Utf8 => std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| {
+            MigrationError::Validation("invalid UTF-8 in SQLite TEXT column".to_owned())
+        }),
         TextEncoding::Utf16Le => decode_utf16(bytes, true),
         TextEncoding::Utf16Be => decode_utf16(bytes, false),
     }
@@ -1118,10 +1121,10 @@ fn parse_create_table_columns(sql: Option<&str>) -> HashMap<String, usize> {
             _ => {}
         }
     }
-    if start < body.len() {
-        if let Some(name) = extract_column_name(&body[start..]) {
-            map.insert(name, col_idx);
-        }
+    if start < body.len()
+        && let Some(name) = extract_column_name(&body[start..])
+    {
+        map.insert(name, col_idx);
     }
     map
 }
@@ -1165,10 +1168,7 @@ mod tests {
             (16_385, 3)
         );
         // 9-byte varint with all 1s => -1i64
-        assert_eq!(
-            decode_varint(&[0xFF; 9]).expect("9-byte -1"),
-            (-1, 9)
-        );
+        assert_eq!(decode_varint(&[0xFF; 9]).expect("9-byte -1"), (-1, 9));
         assert!(matches!(
             decode_varint(&[]),
             Err(MigrationError::Validation(_))

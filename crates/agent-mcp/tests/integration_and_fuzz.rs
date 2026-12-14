@@ -191,7 +191,8 @@ fn integration_circuit_breaker_trips_with_pure_rust_web_engine_and_resets_on_res
     );
     assert!(!orch.handoff().can_emit_agent_updates());
 
-    orch.resume_from_human(None).expect("resume should reset breaker");
+    orch.resume_from_human(None)
+        .expect("resume should reset breaker");
     assert!(orch.handle_tool_call(probe).is_ok());
 }
 
@@ -249,7 +250,10 @@ fn fuzz_orchestrator_with_pure_rust_web_engine_invariants() {
                 if trust == TrustLevel::UntrustedWebContent
                     && matches!(tool, "get_credentials" | "submit_payment" | "unknown_tool")
                 {
-                    assert!(res.is_err(), "untrusted sensitive MCP tool must never succeed");
+                    assert!(
+                        res.is_err(),
+                        "untrusted sensitive MCP tool must never succeed"
+                    );
                 }
             }
             1 => {
@@ -281,11 +285,7 @@ fn fuzz_orchestrator_with_pure_rust_web_engine_invariants() {
                 }
             }
             4 => {
-                orch.trigger_human_handoff(
-                    TabId(1),
-                    HandoffReason::UserRequested,
-                    "fuzz pause",
-                );
+                orch.trigger_human_handoff(TabId(1), HandoffReason::UserRequested, "fuzz pause");
                 assert!(!orch.handoff().can_emit_agent_updates());
             }
             _ => {

@@ -20,29 +20,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use browser_core::{
-    redact_sensitive_text, ActionSensitivity, ActorIdentity, AgentConfig, AntiLoopCircuitBreaker,
-    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, ByokProviderRef, CircuitBreakerStatus,
-    ControlMode, CoreError, DefaultTaintFirewall, DeviceFormFactor, DisabledTerminalBackend,
-    HandoffController, HandoffReason, HandoffResolution, HandoffState, InMemoryAuditSink,
-    LlmProviderId, MerkleCircuitBreaker, NavigationPolicy, PolicyCheckingWasiSandbox,
-    RightsDecision, RightsMetadata, RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy,
+    ActionSensitivity, ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind,
+    AuditOutcome, AuditRecord, AuditSink, ByokProviderRef, CircuitBreakerStatus, ControlMode,
+    CoreError, DefaultTaintFirewall, DeviceFormFactor, DisabledTerminalBackend, HandoffController,
+    HandoffReason, HandoffResolution, HandoffState, InMemoryAuditSink, LlmProviderId,
+    MerkleCircuitBreaker, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision,
+    RightsMetadata, RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy,
     StoragePartitionId, TabId, TaintDecision, TaintFirewall, TerminalBackend,
     TerminalCommandRequest, TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig,
-    WasiSandbox,
+    WasiSandbox, redact_sensitive_text,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
-use web_engine::{
-    AsyncWebEngineBackend, SemanticDiff, SemanticGraph, WebEngineFactory,
-};
+use web_engine::{AsyncWebEngineBackend, SemanticDiff, SemanticGraph, WebEngineFactory};
 
 use crate::handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitGate};
 use crate::orchestrator::{
-    audit_outcome_for_error, bounded_semantic_diff_json, build_page_text_for_normalization,
-    classify_cdp_method, classify_grounding_request, classify_mcp_tool, extract_origin,
-    parse_max_diff_nodes, parse_optional_bool, parse_terminal_command_arguments,
-    parse_wasi_tool_arguments, redacted_terminal_command_summary, validate_resource_uri,
-    MAX_SUBSCRIPTIONS,
+    MAX_SUBSCRIPTIONS, audit_outcome_for_error, bounded_semantic_diff_json,
+    build_page_text_for_normalization, classify_cdp_method, classify_grounding_request,
+    classify_mcp_tool, extract_origin, parse_max_diff_nodes, parse_optional_bool,
+    parse_terminal_command_arguments, parse_wasi_tool_arguments, redacted_terminal_command_summary,
+    validate_resource_uri,
 };
 use crate::protocol::{
     AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface, CdpCommand,
@@ -463,12 +461,13 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         ) {
             Ok(token) => token,
             Err(err) => {
-                if matches!(session.handoff_state(), HandoffState::WaitingForHuman { .. })
-                    && matches!(
-                        resolution,
-                        HandoffResolution::Denied { .. } | HandoffResolution::Cancelled
-                    )
-                {
+                if matches!(
+                    session.handoff_state(),
+                    HandoffState::WaitingForHuman { .. }
+                ) && matches!(
+                    resolution,
+                    HandoffResolution::Denied { .. } | HandoffResolution::Cancelled
+                ) {
                     let _ = self.resolve_handoff(tab_id, resolution, None);
                 }
                 let agent_err = match err {
@@ -490,7 +489,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }
         };
 
-        if matches!(session.handoff_state(), HandoffState::WaitingForHuman { .. }) {
+        if matches!(
+            session.handoff_state(),
+            HandoffState::WaitingForHuman { .. }
+        ) {
             let _ = self.resolve_handoff(tab_id, HandoffResolution::Approved, None);
         }
 
@@ -522,7 +524,9 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     Some(tab_id),
                     AuditEventKind::SensitiveAction,
                     audit_outcome_for_error(&agent_err),
-                    format!("desktop terminal command execution failed ({cmd_summary}): {agent_err}"),
+                    format!(
+                        "desktop terminal command execution failed ({cmd_summary}): {agent_err}"
+                    ),
                 );
                 Err(agent_err)
             }
@@ -530,9 +534,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     }
 
     fn read_registry(&self) -> RwLockReadGuard<'_, TabRegistry<F::Engine>> {
-        self.registry
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.registry.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn write_registry(&self) -> RwLockWriteGuard<'_, TabRegistry<F::Engine>> {
@@ -958,7 +960,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         }
     }
 
-    fn resolve_byok_provider(&self, provider: &LlmProviderId) -> Result<ByokProviderRef, AgentError> {
+    fn resolve_byok_provider(
+        &self,
+        provider: &LlmProviderId,
+    ) -> Result<ByokProviderRef, AgentError> {
         let entry = self
             .vault_config
             .find_by_provider(provider)
@@ -1157,7 +1162,11 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         let mode = Self::check_tab_active_and_mode(&session)?;
 
         let validated_nav_url = if matches!(call.tool_name.as_str(), "navigate" | "download") {
-            if let Some(url) = call.arguments.get("url").and_then(serde_json::Value::as_str) {
+            if let Some(url) = call
+                .arguments
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+            {
                 Some(self.validate_navigation_url(url)?)
             } else {
                 None
@@ -1209,15 +1218,16 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 if include_diff {
                     let (diff, root_hash, changed) = {
                         let mut state = session.lock_state();
-                        let reset_baseline = state.last_origin.as_deref() != Some(new_origin.as_str())
+                        let reset_baseline = state.last_origin.as_deref()
+                            != Some(new_origin.as_str())
                             || state.last_origin.as_deref().is_none_or(str::is_empty);
                         let diff = if reset_baseline {
                             SemanticGraph::default().diff(&current)
                         } else {
-                            state
-                                .last_graph
-                                .as_ref()
-                                .map_or_else(|| SemanticGraph::default().diff(&current), |g| g.diff(&current))
+                            state.last_graph.as_ref().map_or_else(
+                                || SemanticGraph::default().diff(&current),
+                                |g| g.diff(&current),
+                            )
                         };
                         let root_hash = diff.current_root_hash;
                         let changed = !diff.is_empty();
@@ -1258,15 +1268,16 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     let current_root_hash = current.merkle_root_hash();
                     let changed = {
                         let mut state = session.lock_state();
-                        let reset_baseline = state.last_origin.as_deref() != Some(new_origin.as_str())
+                        let reset_baseline = state.last_origin.as_deref()
+                            != Some(new_origin.as_str())
                             || state.last_origin.as_deref().is_none_or(str::is_empty);
                         let previous_root_hash = if reset_baseline {
                             SemanticGraph::default().merkle_root_hash()
                         } else {
-                            state
-                                .last_graph
-                                .as_ref()
-                                .map_or_else(|| SemanticGraph::default().merkle_root_hash(), SemanticGraph::merkle_root_hash)
+                            state.last_graph.as_ref().map_or_else(
+                                || SemanticGraph::default().merkle_root_hash(),
+                                SemanticGraph::merkle_root_hash,
+                            )
                         };
                         state.last_url = Some(current_url.clone());
                         state.last_origin = Some(new_origin);
@@ -1314,10 +1325,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 let (tab_url, diff) = {
                     let mut state = session.lock_state();
                     if let Some(current) = extracted {
-                        let diff = state
-                            .last_graph
-                            .as_ref()
-                            .map_or_else(|| SemanticGraph::default().diff(&current), |g| g.diff(&current));
+                        let diff = state.last_graph.as_ref().map_or_else(
+                            || SemanticGraph::default().diff(&current),
+                            |g| g.diff(&current),
+                        );
                         state.last_diff = Some(diff);
                         if refresh {
                             state.last_graph = Some(current);
@@ -1327,10 +1338,9 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         .last_url
                         .clone()
                         .unwrap_or_else(|| "about:blank".to_owned());
-                    let diff = state
-                        .last_diff
-                        .clone()
-                        .unwrap_or_else(|| SemanticGraph::default().diff(&SemanticGraph::default()));
+                    let diff = state.last_diff.clone().unwrap_or_else(|| {
+                        SemanticGraph::default().diff(&SemanticGraph::default())
+                    });
                     (tab_url, diff)
                 };
                 let (semantic_diff_json, truncated, total_changed_nodes) =
@@ -1354,9 +1364,11 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             "run_wasi_tool" => {
                 let (request, limits) = parse_wasi_tool_arguments(&call.arguments, call.trust)?;
                 let redacted_module_id = redact_sensitive_text(&request.module_id);
-                let decision =
-                    self.sandbox_policy
-                        .evaluate_wasi(self.device_form_factor, &request, &limits)?;
+                let decision = self.sandbox_policy.evaluate_wasi(
+                    self.device_form_factor,
+                    &request,
+                    &limits,
+                )?;
                 match decision {
                     SandboxDecision::Allow => {
                         let result = self
@@ -1489,9 +1501,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                             );
                             return Err(AgentError::TaintDenied(reason));
                         }
-                        let prompt = format!(
-                            "Human approval required to execute desktop {cmd_summary}"
-                        );
+                        let prompt =
+                            format!("Human approval required to execute desktop {cmd_summary}");
                         self.record_audit(
                             actor.clone(),
                             call.trust,
@@ -1612,7 +1623,11 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         let mode = Self::check_tab_active_and_mode(&session)?;
 
         let validated_nav_url = if command.method == "Page.navigate" {
-            if let Some(url) = command.params.get("url").and_then(serde_json::Value::as_str) {
+            if let Some(url) = command
+                .params
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+            {
                 Some(self.validate_navigation_url(url)?)
             } else {
                 None
@@ -1717,10 +1732,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             if reset_baseline {
                 SemanticGraph::default().diff(&current)
             } else {
-                state
-                    .last_graph
-                    .as_ref()
-                    .map_or_else(|| SemanticGraph::default().diff(&current), |g| g.diff(&current))
+                state.last_graph.as_ref().map_or_else(
+                    || SemanticGraph::default().diff(&current),
+                    |g| g.diff(&current),
+                )
             }
         };
 
@@ -1748,10 +1763,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             .and_then(|bundle| bundle.rights_metadata.as_ref());
         if current_url != validated.as_str() || page_rights.is_some() {
             let decision = self.enforce_rights_policy(&current_url, mode, page_rights)?;
-            if decision == RightsDecision::DisallowImageAi {
-                if let Some(bundle) = normalized_bundle.as_mut() {
-                    bundle.images.clear();
-                }
+            if decision == RightsDecision::DisallowImageAi
+                && let Some(bundle) = normalized_bundle.as_mut()
+            {
+                bundle.images.clear();
             }
         }
 
@@ -1900,17 +1915,15 @@ impl<F: WebEngineFactory> AsyncMcpServerInterface for AsyncSharedStateOrchestrat
         Box::pin(async move {
             let (active_session, all_sessions) = {
                 let reg = self.read_registry();
-                let active = reg
-                    .active_tab_id
-                    .and_then(|id| reg.tabs.get(&id).cloned());
+                let active = reg.active_tab_id.and_then(|id| reg.tabs.get(&id).cloned());
                 let all: Vec<Arc<AsyncTabSession<F::Engine>>> =
                     reg.tabs.values().cloned().collect();
                 (active, all)
             };
-            if let Some(session) = active_session {
-                if let Some(req) = session.pending_elicitation() {
-                    return Ok(Some(req));
-                }
+            if let Some(session) = active_session
+                && let Some(req) = session.pending_elicitation()
+            {
+                return Ok(Some(req));
             }
             for session in all_sessions {
                 if let Some(req) = session.pending_elicitation() {
@@ -2011,8 +2024,8 @@ mod tests {
     use std::thread;
 
     use browser_core::{
-        ByokProviderRef, OfflineRightsFetcher, OriginRightsBundle, RightsPolicyEvaluator,
-        VaultKeyHandle, DEFAULT_RIGHTS_USER_AGENT,
+        ByokProviderRef, DEFAULT_RIGHTS_USER_AGENT, OfflineRightsFetcher, OriginRightsBundle,
+        RightsPolicyEvaluator, VaultKeyHandle,
     };
     use web_engine::{
         AsyncMockWebEngineFactory, AsyncPureRustWebEngineFactory, CompatibilityDiagnostic,
@@ -2062,11 +2075,8 @@ mod tests {
             AsyncMockWebEngineFactory::new(),
         ));
         for i in 1..=16u64 {
-            orch.register_tab(
-                TabId(i),
-                StoragePartitionId(format!("session-16:tab-{i}")),
-            )
-            .expect("tab should register");
+            orch.register_tab(TabId(i), StoragePartitionId(format!("session-16:tab-{i}")))
+                .expect("tab should register");
         }
         assert_eq!(orch.tab_count(), 16);
         assert_eq!(orch.active_tab_id(), Some(TabId(1)));
@@ -2077,10 +2087,12 @@ mod tests {
                 let orch = Arc::clone(&orch);
                 handles.push(scope.spawn(move || {
                     let url = format!("https://tab-{i}.example.org/page-{i}");
-                    let resp = poll_ready(orch.handle_tool_call(
-                        McpToolCall::navigate(url.clone(), TrustLevel::UserDirect)
-                            .with_tab_id(TabId(i)),
-                    ))
+                    let resp = poll_ready(
+                        orch.handle_tool_call(
+                            McpToolCall::navigate(url.clone(), TrustLevel::UserDirect)
+                                .with_tab_id(TabId(i)),
+                        ),
+                    )
                     .expect("concurrent tab navigation should succeed");
                     assert!(resp.success);
                     assert_eq!(resp.payload["tab_id"], json!(i));
@@ -2132,11 +2144,8 @@ mod tests {
             AsyncPureRustWebEngineFactory::new(),
         ));
         for i in 1..=16u64 {
-            orch.register_tab(
-                TabId(i),
-                StoragePartitionId(format!("pure-rust:tab-{i}")),
-            )
-            .expect("tab should register");
+            orch.register_tab(TabId(i), StoragePartitionId(format!("pure-rust:tab-{i}")))
+                .expect("tab should register");
         }
 
         thread::scope(|scope| {
@@ -2145,16 +2154,14 @@ mod tests {
                 let orch = Arc::clone(&orch);
                 handles.push(scope.spawn(move || {
                     let url = format!("https://pure-{i}.example.org/doc");
-                    let grounded = poll_ready(orch.ground(
-                        GroundingRequest {
-                            url: url.clone(),
-                            include_set_of_mark: true,
-                            viewport_width: 1280,
-                            viewport_height: 720,
-                            trust: TrustLevel::UserDirect,
-                            tab_id: Some(TabId(i)),
-                        },
-                    ))
+                    let grounded = poll_ready(orch.ground(GroundingRequest {
+                        url: url.clone(),
+                        include_set_of_mark: true,
+                        viewport_width: 1280,
+                        viewport_height: 720,
+                        trust: TrustLevel::UserDirect,
+                        tab_id: Some(TabId(i)),
+                    }))
                     .expect("grounding should succeed on isolated PureRustWebEngine");
                     assert_eq!(grounded.url, url);
                     assert!(grounded.set_of_mark.is_some());
@@ -2183,31 +2190,31 @@ mod tests {
             .expect("tab 2 registers");
 
         // Navigate both tabs initially.
-        poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://tab1.example.org", TrustLevel::UserDirect)
-                .with_tab_id(TabId(1)),
-        ))
+        poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://tab1.example.org", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(1)),
+            ),
+        )
         .expect("tab 1 navigate");
-        poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://tab2.example.org", TrustLevel::UserDirect)
-                .with_tab_id(TabId(2)),
-        ))
+        poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://tab2.example.org", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(2)),
+            ),
+        )
         .expect("tab 2 navigate");
 
         // Trip MerkleCircuitBreaker on Tab 2 via 3 consecutive noop_probe calls.
         for _ in 0..2 {
-            poll_ready(
-                orch.handle_tool_call(
-                    McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(TabId(2)),
-                ),
-            )
+            poll_ready(orch.handle_tool_call(
+                McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(TabId(2)),
+            ))
             .expect("first 2 probes should succeed");
         }
-        let trip_err = poll_ready(
-            orch.handle_tool_call(
-                McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(TabId(2)),
-            ),
-        )
+        let trip_err = poll_ready(orch.handle_tool_call(
+            McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(TabId(2)),
+        ))
         .expect_err("3rd probe on Tab 2 must trip circuit breaker");
         assert_eq!(trip_err, AgentError::CircuitBreakerTripped);
 
@@ -2237,32 +2244,34 @@ mod tests {
         assert_eq!(gate2.active_waiter_count(), 1);
 
         // Tab 2 rejects further MCP calls under Zero-Token Sleep.
-        let sleep_err = poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://tab2.example.org/next", TrustLevel::UserDirect)
-                .with_tab_id(TabId(2)),
-        ))
+        let sleep_err = poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://tab2.example.org/next", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(2)),
+            ),
+        )
         .expect_err("Tab 2 must enforce Zero-Token Sleep");
         assert_eq!(sleep_err, AgentError::ZeroTokenSleepActive);
 
         // Meanwhile, Tab 1 continues serving async MCP, CDP, and grounding calls unimpeded!
-        let tab1_mcp = poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://tab1.example.org/step-2", TrustLevel::UserDirect)
-                .with_tab_id(TabId(1)),
-        ))
+        let tab1_mcp = poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://tab1.example.org/step-2", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(1)),
+            ),
+        )
         .expect("Tab 1 MCP must remain unimpeded");
         assert!(tab1_mcp.success);
 
-        let tab1_cdp = poll_ready(orch.send_command(
-            CdpCommand {
-                id: 7,
-                method: "Page.navigate".to_owned(),
-                params: json!({ "url": "https://tab1.example.org/step-3" }),
-                trust: TrustLevel::UserDirect,
-                tab_id: Some(TabId(1)),
-                actor: None,
-                correlation_id: None,
-            },
-        ))
+        let tab1_cdp = poll_ready(orch.send_command(CdpCommand {
+            id: 7,
+            method: "Page.navigate".to_owned(),
+            params: json!({ "url": "https://tab1.example.org/step-3" }),
+            trust: TrustLevel::UserDirect,
+            tab_id: Some(TabId(1)),
+            actor: None,
+            correlation_id: None,
+        }))
         .expect("Tab 1 CDP must remain unimpeded");
         assert_eq!(tab1_cdp.id, 7);
 
@@ -2276,7 +2285,11 @@ mod tests {
         }))
         .expect("Tab 1 grounding must remain unimpeded");
         assert_eq!(tab1_ground.url, "https://tab1.example.org/step-4");
-        assert_eq!(wake_counter.count(), 0, "Tab 1 traffic must cause 0 spurious wakeups on Tab 2");
+        assert_eq!(
+            wake_counter.count(),
+            0,
+            "Tab 1 traffic must cause 0 spurious wakeups on Tab 2"
+        );
 
         // Resolving Tab 2's handoff wakes its parked future exactly once.
         let resumed_state = orch
@@ -2340,10 +2353,12 @@ mod tests {
         );
 
         // Closed tab rejects subsequent requests with CoreError::TabNotFound.
-        let err = poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://example.org", TrustLevel::UserDirect)
-                .with_tab_id(TabId(10)),
-        ))
+        let err = poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://example.org", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(10)),
+            ),
+        )
         .expect_err("closed tab must be rejected");
         assert_eq!(err, AgentError::Core(CoreError::TabNotFound(TabId(10))));
     }
@@ -2360,12 +2375,14 @@ mod tests {
         let rights = RightsPolicyEvaluator::new(DEFAULT_RIGHTS_USER_AGENT, Arc::new(fetcher));
 
         let vault = VaultConfig {
-            providers: vec![ByokProviderRef::new(
-                LlmProviderId::new("openai").expect("valid provider"),
-                Some("https://api.openai.com/v1".to_owned()),
-                VaultKeyHandle::new("keyring-openai-prod").expect("valid handle"),
-            )
-            .expect("valid provider ref")],
+            providers: vec![
+                ByokProviderRef::new(
+                    LlmProviderId::new("openai").expect("valid provider"),
+                    Some("https://api.openai.com/v1".to_owned()),
+                    VaultKeyHandle::new("keyring-openai-prod").expect("valid handle"),
+                )
+                .expect("valid provider ref"),
+            ],
         };
 
         let orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new())
@@ -2376,10 +2393,12 @@ mod tests {
             .expect("tab 1 registers");
 
         // 1. Fail-closed taint firewall: UntrustedWebContent navigation escalates to HITL.
-        let taint_err = poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://example.org", TrustLevel::UntrustedWebContent)
-                .with_tab_id(TabId(1)),
-        ))
+        let taint_err = poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://example.org", TrustLevel::UntrustedWebContent)
+                    .with_tab_id(TabId(1)),
+            ),
+        )
         .expect_err("untrusted navigation must require human approval");
         assert!(matches!(taint_err, AgentError::HumanApprovalRequired(_)));
 
@@ -2388,28 +2407,38 @@ mod tests {
             .expect("resolve handoff");
 
         // 2. RightsPolicyEvaluator blocks robots.txt-disallowed path in autonomous mode.
-        let rights_err = poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate(
-                "https://blocked.example.org/private/secret",
-                TrustLevel::UserDirect,
-            )
-            .with_tab_id(TabId(1)),
-        ))
+        let rights_err = poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate(
+                    "https://blocked.example.org/private/secret",
+                    TrustLevel::UserDirect,
+                )
+                .with_tab_id(TabId(1)),
+            ),
+        )
         .expect_err("robots.txt opt-out must block autonomous navigation");
         assert!(matches!(rights_err, AgentError::RightsOptOutBlocked { .. }));
 
         // 3. Cross-origin navigation resets semantic_diff baseline.
-        let nav_a = poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://origin-a.example.org/home", TrustLevel::UserDirect)
-                .with_tab_id(TabId(1)),
-        ))
+        let nav_a = poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://origin-a.example.org/home", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(1)),
+            ),
+        )
         .expect("origin A navigation");
-        assert!(nav_a.payload["semantic_diff"]["previous_root_hash"].as_u64().is_some());
+        assert!(
+            nav_a.payload["semantic_diff"]["previous_root_hash"]
+                .as_u64()
+                .is_some()
+        );
 
-        let nav_b = poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://origin-b.example.org/home", TrustLevel::UserDirect)
-                .with_tab_id(TabId(1)),
-        ))
+        let nav_b = poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://origin-b.example.org/home", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(1)),
+            ),
+        )
         .expect("origin B navigation");
         assert_eq!(
             nav_b.payload["semantic_diff"]["previous_root_hash"],
@@ -2443,15 +2472,21 @@ mod tests {
 
         // 5. Non-pausable AuditSink recorded all events including during handoff.
         let records = orch.audit_records();
-        assert!(records
-            .iter()
-            .any(|r| r.event == AuditEventKind::HandoffTriggered));
-        assert!(records
-            .iter()
-            .any(|r| r.event == AuditEventKind::HandoffResolved));
-        assert!(records
-            .iter()
-            .any(|r| r.event == AuditEventKind::TaintDecision));
+        assert!(
+            records
+                .iter()
+                .any(|r| r.event == AuditEventKind::HandoffTriggered)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.event == AuditEventKind::HandoffResolved)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.event == AuditEventKind::TaintDecision)
+        );
     }
 
     /// Custom engine whose Tab 2 navigation suspends on an external gate, proving that
@@ -2493,7 +2528,10 @@ mod tests {
             })
         }
 
-        fn evaluate_script(&self, _script: &str) -> web_engine::BoxFuture<'_, Result<String, EngineError>> {
+        fn evaluate_script(
+            &self,
+            _script: &str,
+        ) -> web_engine::BoxFuture<'_, Result<String, EngineError>> {
             Box::pin(async move { Ok("ok".to_owned()) })
         }
 
@@ -2540,14 +2578,19 @@ mod tests {
             McpToolCall::navigate("https://slow-tab2.example.org", TrustLevel::UserDirect)
                 .with_tab_id(TabId(2)),
         );
-        assert!(matches!(Pin::new(&mut tab2_nav).poll(&mut cx), Poll::Pending));
+        assert!(matches!(
+            Pin::new(&mut tab2_nav).poll(&mut cx),
+            Poll::Pending
+        ));
 
         // While Tab 2 is suspended inside `.await`, Tab 1 navigates and registers a new Tab 3
         // with zero deadlock or cross-tab contention.
-        let tab1_resp = poll_ready(orch.handle_tool_call(
-            McpToolCall::navigate("https://fast-tab1.example.org", TrustLevel::UserDirect)
-                .with_tab_id(TabId(1)),
-        ))
+        let tab1_resp = poll_ready(
+            orch.handle_tool_call(
+                McpToolCall::navigate("https://fast-tab1.example.org", TrustLevel::UserDirect)
+                    .with_tab_id(TabId(1)),
+            ),
+        )
         .expect("Tab 1 must complete while Tab 2 is suspended mid-await");
         assert!(tab1_resp.success);
 

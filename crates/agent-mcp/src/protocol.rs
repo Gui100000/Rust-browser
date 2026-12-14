@@ -201,18 +201,18 @@ impl SubscriptionFilter {
     /// Returns `true` if `event` satisfies all configured filter predicates.
     #[must_use]
     pub fn matches(&self, event: &SubscriptionEvent) -> bool {
-        if let Some(tab_id) = self.tab_id {
-            if event.tab_id() != tab_id {
-                return false;
-            }
+        if let Some(tab_id) = self.tab_id
+            && event.tab_id() != tab_id
+        {
+            return false;
         }
         if !self.event_kinds.is_empty() && !self.event_kinds.contains(&event.kind()) {
             return false;
         }
-        if let Some(ref prefix) = self.resource_uri_prefix {
-            if !event.resource_uri().starts_with(prefix) {
-                return false;
-            }
+        if let Some(ref prefix) = self.resource_uri_prefix
+            && !event.resource_uri().starts_with(prefix)
+        {
+            return false;
         }
         true
     }
@@ -382,10 +382,7 @@ impl McpToolCall {
 
     /// Creates an MCP `resume_handoff` tool call correlating `handoff_id` and `request_state`.
     #[must_use]
-    pub fn resume_handoff(
-        handoff_id: impl Into<String>,
-        request_state: impl Into<String>,
-    ) -> Self {
+    pub fn resume_handoff(handoff_id: impl Into<String>, request_state: impl Into<String>) -> Self {
         Self {
             tool_name: "resume_handoff".to_owned(),
             arguments: serde_json::json!({
@@ -475,7 +472,10 @@ pub trait McpServerInterface: Send + Sync {
     /// taint firewall rules, lifecycle hooks, and the anti-loop circuit breaker.
     fn handle_tool_call(&mut self, call: McpToolCall) -> Result<McpToolResponse, AgentError>;
     /// Registers a bounded `browser://` resource subscription for semantic diff notifications.
-    fn subscribe_resource(&mut self, resource_uri: &str) -> Result<McpResourceSubscription, AgentError>;
+    fn subscribe_resource(
+        &mut self,
+        resource_uri: &str,
+    ) -> Result<McpResourceSubscription, AgentError>;
     /// Removes an active subscription by ID, returning `true` if a subscription was removed.
     fn unsubscribe_resource(&mut self, subscription_id: &str) -> Result<bool, AgentError>;
     /// Returns the currently pending [`McpElicitationRequest`] while paused for human review, if any.
@@ -928,7 +928,10 @@ mod tests {
             r#"{"url":"https://example.org","include_set_of_mark":false,"viewport_width":800,"viewport_height":600}"#,
         )
         .expect("AttributedGroundingRequest without actor/correlation_id should deserialize");
-        assert_eq!(attributed_ground.request.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(
+            attributed_ground.request.trust,
+            TrustLevel::UntrustedWebContent
+        );
         assert_eq!(attributed_ground.actor, None);
         assert_eq!(attributed_ground.correlation_id, None);
         assert_eq!(
@@ -1027,8 +1030,9 @@ mod tests {
             "set_of_mark": null,
             "normalized_bundle": null
         }"#;
-        let parsed: GroundingResponse = serde_json::from_str(legacy_json)
-            .expect("legacy GroundingResponse JSON without compatibility_diagnostics must deserialize");
+        let parsed: GroundingResponse = serde_json::from_str(legacy_json).expect(
+            "legacy GroundingResponse JSON without compatibility_diagnostics must deserialize",
+        );
         assert_eq!(parsed.url, "https://example.org");
         assert!(parsed.compatibility_diagnostics.is_empty());
     }
@@ -1100,8 +1104,7 @@ mod tests {
         ];
 
         for outcome in outcomes {
-            let encoded =
-                serde_json::to_string(&outcome).expect("McpToolOutcome should serialize");
+            let encoded = serde_json::to_string(&outcome).expect("McpToolOutcome should serialize");
             let decoded: McpToolOutcome =
                 serde_json::from_str(&encoded).expect("McpToolOutcome should deserialize");
             assert_eq!(decoded, outcome);

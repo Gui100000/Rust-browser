@@ -448,9 +448,11 @@ const fn role_palette(role: &AriaRole) -> ([u8; 4], [u8; 4]) {
         AriaRole::Dialog | AriaRole::Alert | AriaRole::Status => {
             ([254, 243, 199, 235], [217, 119, 6, 255])
         }
-        AriaRole::Table | AriaRole::Row | AriaRole::Cell | AriaRole::TabList | AriaRole::TabPanel => {
-            ([241, 245, 249, 190], [148, 163, 184, 220])
-        }
+        AriaRole::Table
+        | AriaRole::Row
+        | AriaRole::Cell
+        | AriaRole::TabList
+        | AriaRole::TabPanel => ([241, 245, 249, 190], [148, 163, 184, 220]),
         AriaRole::Generic => ([241, 245, 249, 90], [203, 213, 225, 140]),
     }
 }
@@ -633,7 +635,10 @@ mod tests {
         writer.write_bytes(&payload);
         let encoded = writer.finish();
         // Header (2) + Block 1 (5 + 65535) + Block 2 (5 + 10) + Adler32 (4)
-        assert_eq!(encoded.len(), 2 + (5 + MAX_DEFLATE_STORED_BLOCK) + (5 + 10) + 4);
+        assert_eq!(
+            encoded.len(),
+            2 + (5 + MAX_DEFLATE_STORED_BLOCK) + (5 + 10) + 4
+        );
         assert_eq!(encoded[0], 0x78);
         assert_eq!(encoded[1], 0x01);
         assert_eq!(encoded[2], 0x00); // First block is non-final

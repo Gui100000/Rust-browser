@@ -284,12 +284,12 @@ impl DomDocument {
     #[must_use]
     pub fn title(&self) -> Option<String> {
         for node in &self.nodes {
-            if let DomNodeData::Element(el) = &node.data {
-                if el.tag_name == "title" {
-                    let t = self.collect_text(node.id).trim().to_owned();
-                    if !t.is_empty() {
-                        return Some(t);
-                    }
+            if let DomNodeData::Element(el) = &node.data
+                && el.tag_name == "title"
+            {
+                let t = self.collect_text(node.id).trim().to_owned();
+                if !t.is_empty() {
+                    return Some(t);
                 }
             }
         }
@@ -329,10 +329,10 @@ impl DomDocument {
     #[must_use]
     pub fn body_or_root(&self) -> DomNodeId {
         for node in &self.nodes {
-            if let DomNodeData::Element(el) = &node.data {
-                if el.tag_name == "body" {
-                    return node.id;
-                }
+            if let DomNodeData::Element(el) = &node.data
+                && el.tag_name == "body"
+            {
+                return node.id;
             }
         }
         self.root
@@ -471,10 +471,10 @@ impl DomDocument {
         selector_index: &SelectorIndex,
         matched: &mut Vec<(u32, usize)>,
     ) {
-        if let Some(id) = el.attr("id") {
-            if let Some(bucket) = selector_index.by_id.get(id) {
-                self.match_selector_bucket(node_id, el, bucket, matched);
-            }
+        if let Some(id) = el.attr("id")
+            && let Some(bucket) = selector_index.by_id.get(id)
+        {
+            self.match_selector_bucket(node_id, el, bucket, matched);
         }
 
         for cls in el.classes() {
@@ -532,11 +532,10 @@ impl DomDocument {
                     data: DomNodeData::Element(anc_el),
                     ..
                 }) = self.nodes.get(anc_id)
+                    && part.matches_element(anc_el)
                 {
-                    if part.matches_element(anc_el) {
-                        found = Some(anc_id);
-                        break;
-                    }
+                    found = Some(anc_id);
+                    break;
                 }
                 current = self.nodes.get(anc_id).and_then(|n| n.parent);
             }
@@ -664,10 +663,10 @@ impl ParsedCompoundSelector {
     }
 
     fn matches_element(&self, el: &ElementData) -> bool {
-        if let Some(tag) = &self.tag {
-            if !el.tag_name.eq_ignore_ascii_case(tag) {
-                return false;
-            }
+        if let Some(tag) = &self.tag
+            && !el.tag_name.eq_ignore_ascii_case(tag)
+        {
+            return false;
         }
         for id in &self.ids {
             if el.attr("id") != Some(id.as_str()) {
@@ -892,11 +891,7 @@ fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
 }
 
 fn apply_css_declaration(prop: &str, value: &str, style: &mut ComputedStyle) {
-    let val = value
-        .split("!important")
-        .next()
-        .unwrap_or(value)
-        .trim();
+    let val = value.split("!important").next().unwrap_or(value).trim();
     match prop {
         "display" => {
             if let Some(d) = CssDisplay::parse(val) {
@@ -1138,10 +1133,10 @@ impl ArenaTreeSink {
     }
 
     fn detach_from_parent(st: &mut SinkState, target: DomNodeId) {
-        if let Some(parent_id) = st.nodes[target].parent.take() {
-            if let Some(parent) = st.nodes.get_mut(parent_id) {
-                parent.children.retain(|&c| c != target);
-            }
+        if let Some(parent_id) = st.nodes[target].parent.take()
+            && let Some(parent) = st.nodes.get_mut(parent_id)
+        {
+            parent.children.retain(|&c| c != target);
         }
     }
 
@@ -1229,11 +1224,11 @@ impl TreeSink for ArenaTreeSink {
             NodeOrText::AppendNode(id) => Self::append_child_node(&mut st, *parent, id),
             NodeOrText::AppendText(text) => {
                 // Merge consecutive text nodes for clean DOM traversal.
-                if let Some(&last_id) = st.nodes[*parent].children.last() {
-                    if let DomNodeData::Text(ref mut existing) = st.nodes[last_id].data {
-                        existing.push_str(&text);
-                        return;
-                    }
+                if let Some(&last_id) = st.nodes[*parent].children.last()
+                    && let DomNodeData::Text(ref mut existing) = st.nodes[last_id].data
+                {
+                    existing.push_str(&text);
+                    return;
                 }
                 let id = st.nodes.len();
                 st.nodes.push(DomNode {
@@ -1281,10 +1276,10 @@ impl TreeSink for ArenaTreeSink {
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
         let st = self.state.borrow();
-        if let DomNodeData::Element(el) = &st.nodes[*target].data {
-            if let Some(tc) = el.template_contents {
-                return tc;
-            }
+        if let DomNodeData::Element(el) = &st.nodes[*target].data
+            && let Some(tc) = el.template_contents
+        {
+            return tc;
         }
         *target
     }
@@ -1319,7 +1314,11 @@ impl TreeSink for ArenaTreeSink {
                 id
             }
         };
-        if let Some(pos) = st.nodes[parent].children.iter().position(|&c| c == *sibling) {
+        if let Some(pos) = st.nodes[parent]
+            .children
+            .iter()
+            .position(|&c| c == *sibling)
+        {
             st.nodes[parent].children.insert(pos, new_id);
         } else {
             st.nodes[parent].children.push(new_id);
@@ -1410,7 +1409,10 @@ mod tests {
             "\"Noto Sans JP\", \"Fira Code\", monospace"
         );
         assert_eq!(rules[1].selector, ".emoji-🚀");
-        assert_eq!(rules[1].declarations[0], ("display".to_owned(), "none".to_owned()));
+        assert_eq!(
+            rules[1].declarations[0],
+            ("display".to_owned(), "none".to_owned())
+        );
     }
 
     #[test]

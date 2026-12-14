@@ -52,10 +52,7 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
     {
         let shell_trait: &mut dyn UiShell = &mut shell;
         shell_trait.sync_tabs(&tabs.list_tabs());
-        assert_eq!(
-            shell_trait.handoff_switch().status_badge,
-            "AI Agent Mode"
-        );
+        assert_eq!(shell_trait.handoff_switch().status_badge, "AI Agent Mode");
 
         // Transition to WaitingForHuman (Zero-Token Sleep)
         handoff.request_human_intervention(HandoffReason::CircuitBreakerTripped);
@@ -66,10 +63,7 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
         );
 
         // Responsive transitions: Tablet -> Phone with safe-area insets
-        shell_trait.update_viewport(
-            ViewportSize::new(900, 1200, 2.0),
-            SafeAreaInsets::default(),
-        );
+        shell_trait.update_viewport(ViewportSize::new(900, 1200, 2.0), SafeAreaInsets::default());
         assert_eq!(shell_trait.layout().mode, LayoutMode::TabletSplitView);
 
         shell_trait.update_viewport(
@@ -81,7 +75,10 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
                 right: 0,
             },
         );
-        assert_eq!(shell_trait.layout().mode, LayoutMode::PhoneCompactSinglePane);
+        assert_eq!(
+            shell_trait.layout().mode,
+            LayoutMode::PhoneCompactSinglePane
+        );
     }
 
     assert_eq!(shell.tab_tree().nodes.len(), 2);
@@ -91,8 +88,8 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
     let decision = TaintDecision::RequireHumanApproval {
         reason: "Untrusted page requested form submit".to_owned(),
     };
-    let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#pay")
-        .expect("prompt built");
+    let prompt =
+        SafetyPromptModel::from_taint_decision(&decision, "dom:form#pay").expect("prompt built");
     assert_eq!(prompt.role, AccessibleRole::AlertDialog);
     shell.open_safety_prompt(prompt);
     assert!(shell.focus_state().overlay_active);
@@ -125,7 +122,9 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
     );
     assert!(shell.emergency_stop_triggered());
 
-    shell.settings_mut().disable_shortcut(ShortcutAction::EmergencyStop);
+    shell
+        .settings_mut()
+        .disable_shortcut(ShortcutAction::EmergencyStop);
     assert_eq!(
         shell.handle_input_command(InputEvent::KeyboardShortcut {
             combo: "Ctrl+Alt+K".to_owned(),
@@ -135,7 +134,9 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
 
     let mut cfg = BrowserConfig::default();
     shell.settings().apply_to_config(&mut cfg);
-    let toml = cfg.to_toml().expect("config with shortcuts should serialize");
+    let toml = cfg
+        .to_toml()
+        .expect("config with shortcuts should serialize");
     let reloaded_cfg =
         BrowserConfig::from_toml(&toml).expect("config with shortcuts should deserialize");
     let rebuilt = GranularSettingsModel::from_config(&reloaded_cfg);
@@ -218,7 +219,8 @@ fn fuzz_ui_layout_inputs_and_settings_never_panic() {
             left: (rng.next_u64() % 200) as u32,
             right: (rng.next_u64() % 200) as u32,
         };
-        let layout = ResponsiveLayout::from_viewport(ViewportSize::new(width, height, scale), safe_area);
+        let layout =
+            ResponsiveLayout::from_viewport(ViewportSize::new(width, height, scale), safe_area);
         assert!(!layout.focus_landmarks().is_empty());
         shell.update_viewport(ViewportSize::new(width, height, scale), safe_area);
 
@@ -563,11 +565,18 @@ fn integration_shell_200_percent_zoom_and_hidpi_relayout_flow() {
     assert_eq!(zoomed.min_touch_target_px, 64);
     assert!((zoomed.scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
     assert!((zoomed.scale_metrics.chrome_font_size_px - 28.0).abs() < f32::EPSILON);
-    assert_eq!(zoomed.scale_metrics.chrome_bar_height_px, zoomed.chrome_bar_rect.height);
+    assert_eq!(
+        zoomed.scale_metrics.chrome_bar_height_px,
+        zoomed.chrome_bar_rect.height
+    );
     assert!(zoomed.scale_metrics.chrome_bar_height_px > initial.scale_metrics.chrome_bar_height_px);
     assert_eq!(zoomed.scale_metrics.min_touch_target_physical_px, 128);
     assert!(zoomed.safe_area_rect.contains_rect(&zoomed.chrome_bar_rect));
-    assert!(zoomed.safe_area_rect.contains_rect(&zoomed.web_viewport_rect));
+    assert!(
+        zoomed
+            .safe_area_rect
+            .contains_rect(&zoomed.web_viewport_rect)
+    );
     assert!(!zoomed.chrome_bar_rect.intersects(&zoomed.web_viewport_rect));
 
     // Move to a 3x HiDPI display: logical zoom persists, physical target scales by 3x.
@@ -638,12 +647,24 @@ fn fuzz_responsive_layout_scale_metrics_and_non_overlapping_invariants() {
         );
 
         assert!(layout.safe_area_rect.contains_rect(&layout.chrome_bar_rect));
-        assert!(layout.safe_area_rect.contains_rect(&layout.web_viewport_rect));
-        assert!(layout.safe_area_rect.contains_rect(&layout.tab_sidebar_rect));
+        assert!(
+            layout
+                .safe_area_rect
+                .contains_rect(&layout.web_viewport_rect)
+        );
+        assert!(
+            layout
+                .safe_area_rect
+                .contains_rect(&layout.tab_sidebar_rect)
+        );
         assert!(!layout.chrome_bar_rect.intersects(&layout.web_viewport_rect));
         assert!(!layout.chrome_bar_rect.intersects(&layout.tab_sidebar_rect));
         if layout.show_tab_sidebar {
-            assert!(!layout.tab_sidebar_rect.intersects(&layout.web_viewport_rect));
+            assert!(
+                !layout
+                    .tab_sidebar_rect
+                    .intersects(&layout.web_viewport_rect)
+            );
         }
 
         let controls = [
@@ -739,11 +760,13 @@ fn wcag_preferences_bcp47_and_accessibility_bridge_integrate_end_to_end() {
         InputOutcome::Command(UiCommand::DismissSafetyPrompt)
     );
     assert_eq!(bridge.len(), 5);
-    assert!(bridge
-        .latest()
-        .expect("dismiss snapshot")
-        .safety_prompt
-        .is_none());
+    assert!(
+        bridge
+            .latest()
+            .expect("dismiss snapshot")
+            .safety_prompt
+            .is_none()
+    );
 
     // Update settings with invalid ui_language falls back safely to en-US, while valid tag updates all models.
     let mut bad_settings = shell.settings().clone();

@@ -371,10 +371,10 @@ impl TabManager for InMemoryTabManager {
         }
         if self.active_tab_id == Some(id) {
             self.active_tab_id = self.tabs.keys().next().copied();
-            if let Some(next_active) = self.active_tab_id {
-                if let Some(tab) = self.tabs.get_mut(&next_active) {
-                    tab.active = true;
-                }
+            if let Some(next_active) = self.active_tab_id
+                && let Some(tab) = self.tabs.get_mut(&next_active)
+            {
+                tab.active = true;
             }
         }
         Ok(())
@@ -704,8 +704,14 @@ mod tests {
         // Open tabs and parent hierarchy are preserved while partitions are rotated.
         assert_eq!(manager.list_tabs().len(), 2);
         assert_eq!(manager.get_tab(t2).expect("tab 2").parent_id, Some(t1));
-        assert_ne!(manager.get_tab(t1).expect("tab 1").storage_partition, old_p1);
-        assert_ne!(manager.get_tab(t2).expect("tab 2").storage_partition, old_p2);
+        assert_ne!(
+            manager.get_tab(t1).expect("tab 1").storage_partition,
+            old_p1
+        );
+        assert_ne!(
+            manager.get_tab(t2).expect("tab 2").storage_partition,
+            old_p2
+        );
 
         // Debug representation must never leak visited URLs or titles.
         let dbg = format!("{receipt:?}");
@@ -727,7 +733,10 @@ mod tests {
         assert_eq!(receipt.tabs_closed, 2);
         assert_eq!(receipt.partitions_reset, 2);
         assert!(receipt.session_rotated);
-        assert_eq!(receipt.new_session_id, Some(SessionId("session-wipe-r1".to_owned())));
+        assert_eq!(
+            receipt.new_session_id,
+            Some(SessionId("session-wipe-r1".to_owned()))
+        );
         assert!(manager.list_tabs().is_empty());
         assert!(manager.active_tab().is_none());
     }

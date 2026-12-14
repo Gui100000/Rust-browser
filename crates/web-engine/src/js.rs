@@ -83,15 +83,17 @@ mod boa_worker {
     use std::fmt;
     #[cfg(test)]
     use std::sync::Arc;
+    use std::sync::Mutex;
     #[cfg(test)]
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, SyncSender};
-    use std::sync::Mutex;
     use std::thread::{self, JoinHandle};
 
     use boa_engine::object::ObjectInitializer;
     use boa_engine::property::Attribute;
-    use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue, NativeFunction, Source, js_string};
+    use boa_engine::{
+        Context, JsArgs, JsResult, JsString, JsValue, NativeFunction, Source, js_string,
+    };
 
     use super::{JsExecutionLimits, JsPageContext, JsRuntime};
     use crate::backend::{DomMutation, EngineError, MutationJournal};
@@ -186,7 +188,11 @@ mod boa_worker {
         let document = ObjectInitializer::new(context)
             .property(js_string!("title"), JsString::from(title), Attribute::all())
             .property(js_string!("URL"), JsString::from(url), Attribute::all())
-            .function(NativeFunction::from_fn_ptr(host_set_text), js_string!("setText"), 2)
+            .function(
+                NativeFunction::from_fn_ptr(host_set_text),
+                js_string!("setText"),
+                2,
+            )
             .function(
                 NativeFunction::from_fn_ptr(host_set_attribute),
                 js_string!("setAttribute"),
@@ -277,7 +283,8 @@ mod boa_worker {
 
         match eval_result {
             Ok(js_str) => {
-                let mutations = PENDING_MUTATIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+                let mutations =
+                    PENDING_MUTATIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
                 Ok((js_str.to_std_string_escaped(), mutations))
             }
             Err(err) => {
@@ -360,13 +367,9 @@ mod boa_worker {
                                 page,
                                 reply,
                             } => {
-                                let res = eval_in_context(
-                                    &mut context,
-                                    &script,
-                                    &page,
-                                    &mut last_page,
-                                )
-                                .map(|(out, _)| out);
+                                let res =
+                                    eval_in_context(&mut context, &script, &page, &mut last_page)
+                                        .map(|(out, _)| out);
                                 let _ = reply.send(res);
                             }
                             WorkerCommand::EvalWithJournal {
@@ -374,12 +377,8 @@ mod boa_worker {
                                 page,
                                 reply,
                             } => {
-                                let res = eval_in_context(
-                                    &mut context,
-                                    &script,
-                                    &page,
-                                    &mut last_page,
-                                );
+                                let res =
+                                    eval_in_context(&mut context, &script, &page, &mut last_page);
                                 let _ = reply.send(res);
                             }
                             WorkerCommand::Reset { reply } => {
@@ -850,10 +849,7 @@ mod tests {
         let alive = rt.worker_alive_flag();
         assert!(alive.load(std::sync::atomic::Ordering::SeqCst));
 
-        assert_eq!(
-            rt.eval("1 + 1", &JsPageContext::default()).unwrap(),
-            "2"
-        );
+        assert_eq!(rt.eval("1 + 1", &JsPageContext::default()).unwrap(), "2");
 
         drop(rt);
 

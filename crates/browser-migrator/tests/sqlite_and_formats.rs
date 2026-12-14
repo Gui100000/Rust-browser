@@ -88,14 +88,12 @@ fn encode_record(values: &[SqliteValue], encoding: TextEncoding) -> Vec<u8> {
             SqliteValue::Text(s) => {
                 let encoded_text: Vec<u8> = match encoding {
                     TextEncoding::Utf8 => s.as_bytes().to_vec(),
-                    TextEncoding::Utf16Le => s
-                        .encode_utf16()
-                        .flat_map(|u| u.to_le_bytes())
-                        .collect(),
-                    TextEncoding::Utf16Be => s
-                        .encode_utf16()
-                        .flat_map(|u| u.to_be_bytes())
-                        .collect(),
+                    TextEncoding::Utf16Le => {
+                        s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+                    }
+                    TextEncoding::Utf16Be => {
+                        s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect()
+                    }
                 };
                 encode_varint((encoded_text.len() as u64) * 2 + 13, &mut header);
                 body.extend_from_slice(&encoded_text);
@@ -224,8 +222,7 @@ impl SyntheticSqliteDb {
         } else {
             content_cursor as u16
         };
-        page[header_offset + 5..header_offset + 7]
-            .copy_from_slice(&raw_content_area.to_be_bytes());
+        page[header_offset + 5..header_offset + 7].copy_from_slice(&raw_content_area.to_be_bytes());
     }
 
     fn write_overflow_chain(&mut self, remaining: &[u8]) -> u32 {
@@ -279,8 +276,7 @@ impl SyntheticSqliteDb {
         } else {
             content_cursor as u16
         };
-        page[header_offset + 5..header_offset + 7]
-            .copy_from_slice(&raw_content_area.to_be_bytes());
+        page[header_offset + 5..header_offset + 7].copy_from_slice(&raw_content_area.to_be_bytes());
     }
 
     fn into_bytes(mut self) -> Vec<u8> {
@@ -349,7 +345,9 @@ fn sqlite_reader_parses_all_serial_types_and_65536_page_size() {
     assert_eq!(tables[0].name, "types_test");
     assert_eq!(tables[0].rootpage, data_page);
 
-    let rows = reader.read_table_rows("TYPES_TEST").expect("read_table_rows");
+    let rows = reader
+        .read_table_rows("TYPES_TEST")
+        .expect("read_table_rows");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].rowid, 42);
     assert_eq!(rows[0].values[0], SqliteValue::Null);
@@ -362,8 +360,14 @@ fn sqlite_reader_parses_all_serial_types_and_65536_page_size() {
     assert_eq!(rows[0].values[7], SqliteValue::Int(-5_000_000_000));
     assert_eq!(rows[0].values[8], SqliteValue::Int(i64::MAX));
     assert_eq!(rows[0].values[9], SqliteValue::Float(3.5));
-    assert_eq!(rows[0].values[10], SqliteValue::Blob(vec![0xDE, 0xAD, 0xBE, 0xEF]));
-    assert_eq!(rows[0].values[11], SqliteValue::Text("hello sqlite".to_owned()));
+    assert_eq!(
+        rows[0].values[10],
+        SqliteValue::Blob(vec![0xDE, 0xAD, 0xBE, 0xEF])
+    );
+    assert_eq!(
+        rows[0].values[11],
+        SqliteValue::Text("hello sqlite".to_owned())
+    );
 }
 
 #[test]
@@ -375,7 +379,11 @@ fn sqlite_reader_parses_utf16le_and_utf16be_encodings() {
             1,
             &[(
                 1,
-                schema_row("urls", tbl_page, "CREATE TABLE urls (id, url, title, visit_count)"),
+                schema_row(
+                    "urls",
+                    tbl_page,
+                    "CREATE TABLE urls (id, url, title, visit_count)",
+                ),
             )],
         );
         db.write_leaf_table_page(
@@ -473,7 +481,9 @@ fn sqlite_reader_traverses_multipage_interior_and_leaf_btree() {
 
     let bytes = db.into_bytes();
     let reader = SqliteReader::open_bytes(&bytes).expect("open multipage DB");
-    let history = reader.extract_chromium_history().expect("extract chromium history");
+    let history = reader
+        .extract_chromium_history()
+        .expect("extract chromium history");
     assert_eq!(history.len(), 4);
     assert_eq!(history[0].title, "Alpha");
     assert_eq!(history[1].title, "Beta");
@@ -489,7 +499,11 @@ fn sqlite_reader_reassembles_multi_page_overflow_chains() {
         1,
         &[(
             1,
-            schema_row("urls", tbl_page, "CREATE TABLE urls (id, url, title, visit_count)"),
+            schema_row(
+                "urls",
+                tbl_page,
+                "CREATE TABLE urls (id, url, title, visit_count)",
+            ),
         )],
     );
 
@@ -512,7 +526,9 @@ fn sqlite_reader_reassembles_multi_page_overflow_chains() {
     let reader = SqliteReader::open_bytes(&bytes).expect("open overflow DB");
     assert!(reader.header().page_count >= 7);
 
-    let history = reader.extract_chromium_history().expect("extract overflow row");
+    let history = reader
+        .extract_chromium_history()
+        .expect("extract overflow row");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].title, long_title);
     assert_eq!(history[0].visit_count, 77);
@@ -716,7 +732,11 @@ fn sqlite_reader_rejects_cyclic_overflow_and_cyclic_interior_pages() {
         1,
         &[(
             1,
-            schema_row("urls", tbl_page, "CREATE TABLE urls (id, url, title, visit_count)"),
+            schema_row(
+                "urls",
+                tbl_page,
+                "CREATE TABLE urls (id, url, title, visit_count)",
+            ),
         )],
     );
     let long_title = "X".repeat(2500);
@@ -745,7 +765,10 @@ fn sqlite_reader_rejects_cyclic_overflow_and_cyclic_interior_pages() {
     let mut db2 = SyntheticSqliteDb::new(512, TextEncoding::Utf8);
     let p2 = db2.alloc_page();
     let p3 = db2.alloc_page();
-    db2.write_leaf_table_page(1, &[(1, schema_row("loop_tbl", p2, "CREATE TABLE loop_tbl (a)"))]);
+    db2.write_leaf_table_page(
+        1,
+        &[(1, schema_row("loop_tbl", p2, "CREATE TABLE loop_tbl (a)"))],
+    );
     db2.write_interior_table_page(p2, &[(p3, 1)], p3);
     db2.write_interior_table_page(p3, &[(p2, 1)], p2);
     let cyclic_tree_bytes = db2.into_bytes();
@@ -764,7 +787,11 @@ fn sqlite_reader_rejects_unsafe_urls_without_leaking_them() {
         1,
         &[(
             1,
-            schema_row("urls", tbl_page, "CREATE TABLE urls (id, url, title, visit_count)"),
+            schema_row(
+                "urls",
+                tbl_page,
+                "CREATE TABLE urls (id, url, title, visit_count)",
+            ),
         )],
     );
     db.write_leaf_table_page(
@@ -810,7 +837,11 @@ fn sqlite_reader_fuzz_malformed_and_truncated_inputs_never_panic() {
         1,
         &[(
             1,
-            schema_row("urls", tbl_page, "CREATE TABLE urls (id, url, title, visit_count)"),
+            schema_row(
+                "urls",
+                tbl_page,
+                "CREATE TABLE urls (id, url, title, visit_count)",
+            ),
         )],
     );
     db.write_leaf_table_page(
@@ -975,7 +1006,15 @@ fn desktop_profile_sqlite_snapshot_enforces_authorization_and_filename_safety() 
     .expect("valid auth");
 
     // Traversal / separator filenames rejected
-    for bad_name in ["", ".", "..", "../places.sqlite", "sub/places.sqlite", "a\\b", "a\0b"] {
+    for bad_name in [
+        "",
+        ".",
+        "..",
+        "../places.sqlite",
+        "sub/places.sqlite",
+        "a\\b",
+        "a\0b",
+    ] {
         assert!(
             matches!(
                 read_profile_sqlite_snapshot(&loc, bad_name, Some(&auth)),

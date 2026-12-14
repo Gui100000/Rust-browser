@@ -127,10 +127,7 @@ pub fn compute_layout(
 /// dimensions by `font_scale` in both the `taffy` (`feature = "layout"`) and fallback layout
 /// engines, and snaps all output coordinates to the `scale_factor` physical pixel grid.
 #[must_use]
-pub fn compute_layout_with_scale(
-    doc: &DomDocument,
-    viewport: LayoutViewport,
-) -> LayoutBoundsMap {
+pub fn compute_layout_with_scale(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBoundsMap {
     let viewport = viewport.sanitized();
     #[cfg(feature = "layout")]
     {
@@ -241,10 +238,8 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
         if node.computed_style.is_hidden() {
             continue;
         }
-        let is_element_or_doc = matches!(
-            node.data,
-            DomNodeData::Document | DomNodeData::Element(_)
-        );
+        let is_element_or_doc =
+            matches!(node.data, DomNodeData::Document | DomNodeData::Element(_));
         if !is_element_or_doc {
             continue;
         }
@@ -343,11 +338,11 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
                 ),
             );
         }
-        if depth < MAX_DOM_DEPTH {
-            if let Ok(children) = taffy.children(tid) {
-                for child in children.into_iter().rev() {
-                    collect_stack.push((child, x, y, depth + 1));
-                }
+        if depth < MAX_DOM_DEPTH
+            && let Ok(children) = taffy.children(tid)
+        {
+            for child in children.into_iter().rev() {
+                collect_stack.push((child, x, y, depth + 1));
             }
         }
     }
@@ -469,7 +464,9 @@ mod tests {
             .iter()
             .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.tag_name == "button"))
             .expect("button should exist");
-        let bbox = bounds.get(&button.id).expect("button should have layout bounds");
+        let bbox = bounds
+            .get(&button.id)
+            .expect("button should have layout bounds");
         assert!((bbox.width - 140.0).abs() < 0.01);
         assert!((bbox.height - 42.0).abs() < 0.01);
     }
@@ -515,7 +512,7 @@ mod tests {
 
     #[test]
     fn compute_layout_with_scale_increases_heading_button_and_wrapped_paragraph_heights_at_200_percent()
-    {
+     {
         let html = r#"<html><body>
             <h1>Cross-Device Architecture</h1>
             <p>Modern desktop browser shells decouple rendering pipelines from host window chrome so that high-DPI scaling and 200 percent accessibility text zoom never clip navigation controls or distort page layout across displays.</p>

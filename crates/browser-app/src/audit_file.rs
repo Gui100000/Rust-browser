@@ -94,7 +94,11 @@ impl AuditSink for FileAuditSink {
         let safe_record = record.redacted();
         let line = safe_record.to_json_line();
 
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
             let _ = writeln!(file, "{line}");
             let _ = file.flush();
         }

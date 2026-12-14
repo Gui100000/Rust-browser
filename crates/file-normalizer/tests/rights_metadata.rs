@@ -43,7 +43,12 @@ fn html_normalizer_extracts_head_meta_and_merges_http_headers() {
         .expect("HTML normalization with headers should succeed");
 
     // Body traversal is completely unaffected by the `<head>` pass.
-    assert!(four_channel.bundle.markdown.contains("# Rights Protected Article"));
+    assert!(
+        four_channel
+            .bundle
+            .markdown
+            .contains("# Rights Protected Article")
+    );
     assert!(
         four_channel
             .bundle
@@ -114,7 +119,10 @@ fn noimageai_omits_image_manifests_in_both_bundle_and_four_channel_output() {
     let bundle = HtmlNormalizer
         .normalize(&input)
         .expect("normalize should succeed");
-    assert!(bundle.images.is_empty(), "bundle.images must be omitted under noimageai");
+    assert!(
+        bundle.images.is_empty(),
+        "bundle.images must be omitted under noimageai"
+    );
     assert!(bundle.rights_metadata.as_ref().is_some_and(|r| r.noimageai));
 
     let four_channel = HtmlNormalizer
@@ -127,7 +135,8 @@ fn noimageai_omits_image_manifests_in_both_bundle_and_four_channel_output() {
     );
 
     // Also verify `X-Robots-Tag: noimageai` header triggers image redaction without meta tag.
-    let no_meta_html = r#"<html><body><img src="https://example.org/x.png" alt="X" /></body></html>"#;
+    let no_meta_html =
+        r#"<html><body><img src="https://example.org/x.png" alt="X" /></body></html>"#;
     let no_meta_input = NormalizationInput {
         source_uri: "https://example.org/header-gallery".to_owned(),
         mime_type: "text/html".to_owned(),
@@ -229,7 +238,12 @@ fn legacy_bundle_json_without_rights_metadata_deserializes_cleanly() {
 
     let projected = bundle.project(ChannelSelection::llm_compact());
     let proj_val = serde_json::to_value(&projected).expect("serialize projected");
-    assert!(!proj_val.as_object().unwrap().contains_key("rights_metadata"));
+    assert!(
+        !proj_val
+            .as_object()
+            .unwrap()
+            .contains_key("rights_metadata")
+    );
     let proj_round_trip: ProjectedNormalizedBundle = serde_json::from_value(proj_val)
         .expect("legacy ProjectedNormalizedBundle JSON must deserialize");
     assert_eq!(proj_round_trip.rights_metadata, None);

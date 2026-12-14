@@ -466,15 +466,10 @@ pub struct VolatilityFilter {
 impl Default for VolatilityFilter {
     fn default() -> Self {
         Self {
-            excluded_attributes: [
-                "style",
-                "nonce",
-                "data-timestamp",
-                "data-request-id",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+            excluded_attributes: ["style", "nonce", "data-timestamp", "data-request-id"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             excluded_roles: ["timer"].into_iter().map(str::to_owned).collect(),
             excluded_tags: ["canvas"].into_iter().map(str::to_owned).collect(),
             exclude_polite_live_regions: true,
@@ -494,25 +489,22 @@ impl VolatilityFilter {
     /// Returns `true` if `node` (and its entire subtree) should be excluded from stability hashing.
     #[must_use]
     pub fn is_volatile_node(&self, node: &SemanticNode) -> bool {
-        if let Some(role_attr) = node.attributes.get("role") {
-            if self
+        if let Some(role_attr) = node.attributes.get("role")
+            && self
                 .excluded_roles
                 .contains(&role_attr.trim().to_ascii_lowercase())
-            {
-                return true;
-            }
+        {
+            return true;
         }
         if let Some(tag_attr) = node
             .attributes
             .get("tag")
             .or_else(|| node.attributes.get("data-tag"))
-        {
-            if self
+            && self
                 .excluded_tags
                 .contains(&tag_attr.trim().to_ascii_lowercase())
-            {
-                return true;
-            }
+        {
+            return true;
         }
         self.exclude_polite_live_regions
             && node
@@ -686,10 +678,10 @@ impl NodeIdRegistry {
         let mut ordered_ids = Vec::with_capacity(extracted.nodes.len());
         let mut visited = HashSet::with_capacity(extracted.nodes.len());
         let mut queue = Vec::new();
-        if let Some(root) = extracted.root_id {
-            if extracted.nodes.contains_key(&root) {
-                queue.push(root);
-            }
+        if let Some(root) = extracted.root_id
+            && extracted.nodes.contains_key(&root)
+        {
+            queue.push(root);
         }
         for &id in extracted.nodes.keys() {
             if !parents.contains_key(&id) && !queue.contains(&id) {
@@ -723,14 +715,12 @@ impl NodeIdRegistry {
 
         // Pass 1: Match by stable HTML `id`.
         for &old_id in &ordered_ids {
-            if let Some(node) = extracted.nodes.get(&old_id) {
-                if let Some(html_id) = node.attributes.get("id").filter(|s| !s.trim().is_empty()) {
-                    if let Some(&prev_id) = self.by_html_id.get(html_id) {
-                        if claimed.insert(prev_id) {
-                            mapping.insert(old_id, prev_id);
-                        }
-                    }
-                }
+            if let Some(node) = extracted.nodes.get(&old_id)
+                && let Some(html_id) = node.attributes.get("id").filter(|s| !s.trim().is_empty())
+                && let Some(&prev_id) = self.by_html_id.get(html_id)
+                && claimed.insert(prev_id)
+            {
+                mapping.insert(old_id, prev_id);
             }
         }
 
@@ -739,18 +729,15 @@ impl NodeIdRegistry {
             if mapping.contains_key(&old_id) {
                 continue;
             }
-            if let Some(node) = extracted.nodes.get(&old_id) {
-                if let Some(test_id) = node
+            if let Some(node) = extracted.nodes.get(&old_id)
+                && let Some(test_id) = node
                     .attributes
                     .get("data-testid")
                     .filter(|s| !s.trim().is_empty())
-                {
-                    if let Some(&prev_id) = self.by_test_id.get(test_id) {
-                        if claimed.insert(prev_id) {
-                            mapping.insert(old_id, prev_id);
-                        }
-                    }
-                }
+                && let Some(&prev_id) = self.by_test_id.get(test_id)
+                && claimed.insert(prev_id)
+            {
+                mapping.insert(old_id, prev_id);
             }
         }
 
@@ -760,15 +747,18 @@ impl NodeIdRegistry {
                 continue;
             }
             if let Some(node) = extracted.nodes.get(&old_id) {
-                let mapped_parent = parents
-                    .get(&old_id)
-                    .and_then(|p| mapping.get(p).copied());
+                let mapped_parent = parents.get(&old_id).and_then(|p| mapping.get(p).copied());
                 let sib_idx = sibling_indices.get(&old_id).copied().unwrap_or(0);
-                let key = (mapped_parent, node.role.as_str(), node.text.clone(), sib_idx);
-                if let Some(&prev_id) = self.by_exact_signature.get(&key) {
-                    if claimed.insert(prev_id) {
-                        mapping.insert(old_id, prev_id);
-                    }
+                let key = (
+                    mapped_parent,
+                    node.role.as_str(),
+                    node.text.clone(),
+                    sib_idx,
+                );
+                if let Some(&prev_id) = self.by_exact_signature.get(&key)
+                    && claimed.insert(prev_id)
+                {
+                    mapping.insert(old_id, prev_id);
                 }
             }
         }
@@ -782,15 +772,13 @@ impl NodeIdRegistry {
                 if node.text.is_empty() {
                     continue;
                 }
-                let mapped_parent = parents
-                    .get(&old_id)
-                    .and_then(|p| mapping.get(p).copied());
+                let mapped_parent = parents.get(&old_id).and_then(|p| mapping.get(p).copied());
                 let key = (mapped_parent, node.role.as_str(), node.text.clone());
-                if let Some(candidates) = self.by_named_signature.get(&key) {
-                    if let Some(&prev_id) = candidates.iter().find(|id| !claimed.contains(id)) {
-                        claimed.insert(prev_id);
-                        mapping.insert(old_id, prev_id);
-                    }
+                if let Some(candidates) = self.by_named_signature.get(&key)
+                    && let Some(&prev_id) = candidates.iter().find(|id| !claimed.contains(id))
+                {
+                    claimed.insert(prev_id);
+                    mapping.insert(old_id, prev_id);
                 }
             }
         }
@@ -802,9 +790,7 @@ impl NodeIdRegistry {
                 continue;
             }
             let assigned = if let Some(node) = extracted.nodes.get(&old_id) {
-                let mapped_parent = parents
-                    .get(&old_id)
-                    .and_then(|p| mapping.get(p).copied());
+                let mapped_parent = parents.get(&old_id).and_then(|p| mapping.get(p).copied());
                 let sib_idx = sibling_indices.get(&old_id).copied().unwrap_or(0);
                 let key = (mapped_parent, node.role.as_str(), sib_idx);
                 if let Some(&prev_id) = self.by_positional_signature.get(&key) {
@@ -1360,10 +1346,10 @@ impl SemanticGraph {
 
     #[inline]
     fn cached_node_hash(&self, id: NodeId, node: &SemanticNode) -> u64 {
-        if self.node_hashes.len() == self.nodes.len() {
-            if let Some(&hash) = self.node_hashes.get(&id) {
-                return hash;
-            }
+        if self.node_hashes.len() == self.nodes.len()
+            && let Some(&hash) = self.node_hashes.get(&id)
+        {
+            return hash;
         }
         Self::node_hash(node)
     }
@@ -1889,92 +1875,78 @@ impl SemanticGraph {
         if self.is_single_rooted_tree()
             && next.is_single_rooted_tree()
             && self.root_id == next.root_id
+            && let Some(root) = self.root_id
         {
-            if let Some(root) = self.root_id {
-                let mut stats = DiffStats::default();
-                let mut added_ids = BTreeSet::new();
-                let mut removed_ids = BTreeSet::new();
-                let mut modified_ids = BTreeSet::new();
-                let mut visited = HashSet::new();
-                let mut stack = vec![(root, 0usize)];
+            let mut stats = DiffStats::default();
+            let mut added_ids = BTreeSet::new();
+            let mut removed_ids = BTreeSet::new();
+            let mut modified_ids = BTreeSet::new();
+            let mut visited = HashSet::new();
+            let mut stack = vec![(root, 0usize)];
 
-                while let Some((id, depth)) = stack.pop() {
-                    if depth > MAX_DOM_DEPTH || !visited.insert(id) {
-                        continue;
-                    }
-                    let Some(prev_node) = self.nodes.get(&id) else {
-                        continue;
-                    };
-                    let Some(next_node) = next.nodes.get(&id) else {
-                        continue;
-                    };
-                    let prev_sh = prev_subtrees.get(&id).copied();
-                    let next_sh = next_subtrees.get(&id).copied();
-                    if prev_sh.is_some() && prev_sh == next_sh {
-                        stats.pruned_subtrees += 1;
-                        continue;
-                    }
+            while let Some((id, depth)) = stack.pop() {
+                if depth > MAX_DOM_DEPTH || !visited.insert(id) {
+                    continue;
+                }
+                let Some(prev_node) = self.nodes.get(&id) else {
+                    continue;
+                };
+                let Some(next_node) = next.nodes.get(&id) else {
+                    continue;
+                };
+                let prev_sh = prev_subtrees.get(&id).copied();
+                let next_sh = next_subtrees.get(&id).copied();
+                if prev_sh.is_some() && prev_sh == next_sh {
+                    stats.pruned_subtrees += 1;
+                    continue;
+                }
 
-                    stats.visited_nodes += 1;
-                    if self.cached_node_hash(id, prev_node) != next.cached_node_hash(id, next_node)
-                    {
-                        modified_ids.insert(id);
-                    }
+                stats.visited_nodes += 1;
+                if self.cached_node_hash(id, prev_node) != next.cached_node_hash(id, next_node) {
+                    modified_ids.insert(id);
+                }
 
-                    let prev_children: HashSet<NodeId> =
-                        prev_node.children.iter().copied().collect();
-                    let next_children: HashSet<NodeId> =
-                        next_node.children.iter().copied().collect();
+                let prev_children: HashSet<NodeId> = prev_node.children.iter().copied().collect();
+                let next_children: HashSet<NodeId> = next_node.children.iter().copied().collect();
 
-                    for &cid in &next_node.children {
-                        if prev_children.contains(&cid) {
-                            stack.push((cid, depth + 1));
-                        } else if self.nodes.contains_key(&cid) {
-                            // Moved existing node: inspect its subtree for modifications too.
-                            stack.push((cid, depth + 1));
-                        } else {
-                            self.collect_subtree_ids_not_in(
-                                next,
-                                cid,
-                                &mut added_ids,
-                                depth + 1,
-                            );
-                        }
-                    }
-
-                    for &cid in &prev_node.children {
-                        if !next_children.contains(&cid) && !next.nodes.contains_key(&cid) {
-                            next.collect_subtree_ids_not_in(
-                                self,
-                                cid,
-                                &mut removed_ids,
-                                depth + 1,
-                            );
-                        }
+                for &cid in &next_node.children {
+                    if prev_children.contains(&cid) {
+                        stack.push((cid, depth + 1));
+                    } else if self.nodes.contains_key(&cid) {
+                        // Moved existing node: inspect its subtree for modifications too.
+                        stack.push((cid, depth + 1));
+                    } else {
+                        self.collect_subtree_ids_not_in(next, cid, &mut added_ids, depth + 1);
                     }
                 }
 
-                let added = added_ids
-                    .into_iter()
-                    .filter_map(|id| next.nodes.get(&id).cloned())
-                    .collect();
-                let removed = removed_ids.into_iter().collect();
-                let modified = modified_ids
-                    .into_iter()
-                    .filter_map(|id| next.nodes.get(&id).cloned())
-                    .collect();
-
-                return (
-                    SemanticDiff {
-                        previous_root_hash: prev_root_hash,
-                        current_root_hash: next_root_hash,
-                        added,
-                        removed,
-                        modified,
-                    },
-                    stats,
-                );
+                for &cid in &prev_node.children {
+                    if !next_children.contains(&cid) && !next.nodes.contains_key(&cid) {
+                        next.collect_subtree_ids_not_in(self, cid, &mut removed_ids, depth + 1);
+                    }
+                }
             }
+
+            let added = added_ids
+                .into_iter()
+                .filter_map(|id| next.nodes.get(&id).cloned())
+                .collect();
+            let removed = removed_ids.into_iter().collect();
+            let modified = modified_ids
+                .into_iter()
+                .filter_map(|id| next.nodes.get(&id).cloned())
+                .collect();
+
+            return (
+                SemanticDiff {
+                    previous_root_hash: prev_root_hash,
+                    current_root_hash: next_root_hash,
+                    added,
+                    removed,
+                    modified,
+                },
+                stats,
+            );
         }
 
         // General fallback for forests, unrooted graphs, or graphs with direct `nodes` edits.
@@ -1983,16 +1955,8 @@ impl SemanticGraph {
         let mut modified = Vec::new();
         let mut stats = DiffStats::default();
 
-        let mut prev_iter = self
-            .nodes
-            .iter()
-            .zip(prev_subtrees.values())
-            .peekable();
-        let mut next_iter = next
-            .nodes
-            .iter()
-            .zip(next_subtrees.values())
-            .peekable();
+        let mut prev_iter = self.nodes.iter().zip(prev_subtrees.values()).peekable();
+        let mut next_iter = next.nodes.iter().zip(next_subtrees.values()).peekable();
 
         while let (Some(&((prev_id, prev_node), prev_sh)), Some(&((next_id, next_node), next_sh))) =
             (prev_iter.peek(), next_iter.peek())
@@ -2079,10 +2043,10 @@ impl SemanticGraph {
             {
                 continue;
             }
-            if let Some(ref allowed) = filter.allowed_roles {
-                if !allowed.contains(&node.role) {
-                    continue;
-                }
+            if let Some(ref allowed) = filter.allowed_roles
+                && !allowed.contains(&node.role)
+            {
+                continue;
             }
 
             let mut cloned = node.clone();
@@ -2091,10 +2055,11 @@ impl SemanticGraph {
             }
 
             let cost = cloned.estimated_tokens();
-            if let Some(budget) = filter.max_tokens {
-                if used_tokens + cost > budget && !view.nodes.is_empty() {
-                    break;
-                }
+            if let Some(budget) = filter.max_tokens
+                && used_tokens + cost > budget
+                && !view.nodes.is_empty()
+            {
+                break;
             }
             used_tokens += cost;
             view.nodes.insert(*id, cloned);
@@ -2462,10 +2427,10 @@ fn accessible_name(
     if *role == AriaRole::CodeBlock {
         return doc.collect_text(dom_id);
     }
-    if *role == AriaRole::Image {
-        if let Some(alt) = el.attr("alt") {
-            return alt.trim().to_owned();
-        }
+    if *role == AriaRole::Image
+        && let Some(alt) = el.attr("alt")
+    {
+        return alt.trim().to_owned();
     }
     if matches!(
         role,
@@ -2505,8 +2470,8 @@ fn extract_essential_attributes(el: &ElementData) -> BTreeMap<String, String> {
     if el.tag_name == "canvas" {
         attrs.insert("data-tag".to_owned(), "canvas".to_owned());
     }
-    if !attrs.contains_key("aria-level") {
-        if let Some(level) = match el.tag_name.as_str() {
+    if !attrs.contains_key("aria-level")
+        && let Some(level) = match el.tag_name.as_str() {
             "h1" => Some("1"),
             "h2" => Some("2"),
             "h3" => Some("3"),
@@ -2514,9 +2479,9 @@ fn extract_essential_attributes(el: &ElementData) -> BTreeMap<String, String> {
             "h5" => Some("5"),
             "h6" => Some("6"),
             _ => None,
-        } {
-            attrs.insert("aria-level".to_owned(), level.to_owned());
         }
+    {
+        attrs.insert("aria-level".to_owned(), level.to_owned());
     }
     attrs
 }
@@ -2802,18 +2767,24 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].href, "/home");
 
-        assert!(graph
-            .nodes
-            .values()
-            .any(|n| n.role == AriaRole::TextBox && n.text == "Email Address"));
-        assert!(graph
-            .nodes
-            .values()
-            .any(|n| n.role == AriaRole::Button && n.attributes.contains_key("disabled")));
-        assert!(!graph
-            .nodes
-            .values()
-            .any(|n| n.text.contains("Hidden Button")));
+        assert!(
+            graph
+                .nodes
+                .values()
+                .any(|n| n.role == AriaRole::TextBox && n.text == "Email Address")
+        );
+        assert!(
+            graph
+                .nodes
+                .values()
+                .any(|n| n.role == AriaRole::Button && n.attributes.contains_key("disabled"))
+        );
+        assert!(
+            !graph
+                .nodes
+                .values()
+                .any(|n| n.text.contains("Hidden Button"))
+        );
 
         let interactive_only = graph.filtered_view(&TokenBudgetFilter {
             max_tokens: Some(80),
@@ -2958,7 +2929,12 @@ mod tests {
         assert!(graph.nodes.values().any(|n| n.role == AriaRole::TabPanel));
         assert!(graph.nodes.values().any(|n| n.role == AriaRole::Row));
         assert!(graph.nodes.values().any(|n| n.role == AriaRole::Cell));
-        assert!(graph.nodes.values().any(|n| n.role == AriaRole::ContentInfo));
+        assert!(
+            graph
+                .nodes
+                .values()
+                .any(|n| n.role == AriaRole::ContentInfo)
+        );
 
         let heading = graph
             .nodes
@@ -2998,7 +2974,11 @@ mod tests {
         let mut children = Vec::new();
         graph.upsert_node(SemanticNode::new(NodeId(2), AriaRole::Button, "Submit"));
         children.push(NodeId(2));
-        graph.upsert_node(SemanticNode::new(NodeId(3), AriaRole::Alert, "Error: required"));
+        graph.upsert_node(SemanticNode::new(
+            NodeId(3),
+            AriaRole::Alert,
+            "Error: required",
+        ));
         children.push(NodeId(3));
 
         for id in 4..=40 {
@@ -3091,7 +3071,10 @@ mod tests {
         assert_eq!(next.dirty_len(), 3);
 
         let recomputed = next.recompute_dirty_hashes();
-        assert_eq!(recomputed, 3, "only the 3-node ancestor chain should re-hash");
+        assert_eq!(
+            recomputed, 3,
+            "only the 3-node ancestor chain should re-hash"
+        );
         assert_eq!(next.dirty_len(), 0);
 
         // Top-down diff must prune Branch A (2), Branch C (4), and the 9 unchanged leaves of Branch B.
@@ -3117,8 +3100,10 @@ mod tests {
         root.children = vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)];
 
         let mut btn = sample_node(2, AriaRole::Button, "Checkout");
-        btn.attributes.insert("style".to_owned(), "opacity: 1".to_owned());
-        btn.attributes.insert("nonce".to_owned(), "abc123".to_owned());
+        btn.attributes
+            .insert("style".to_owned(), "opacity: 1".to_owned());
+        btn.attributes
+            .insert("nonce".to_owned(), "abc123".to_owned());
         btn.attributes
             .insert("data-timestamp".to_owned(), "1700000001".to_owned());
         btn.attributes
@@ -3127,7 +3112,9 @@ mod tests {
             .insert("class".to_owned(), "btn primary animate-pulse".to_owned());
 
         let mut timer = sample_node(3, AriaRole::Generic, "12:00:01");
-        timer.attributes.insert("role".to_owned(), "timer".to_owned());
+        timer
+            .attributes
+            .insert("role".to_owned(), "timer".to_owned());
 
         let mut polite = sample_node(4, AriaRole::Generic, "3 viewers online");
         polite
@@ -3150,8 +3137,10 @@ mod tests {
         // Mutate every volatile attribute and volatile subtree.
         let mut ticked = base.clone();
         let mut btn2 = ticked.nodes[&NodeId(2)].clone();
-        btn2.attributes.insert("style".to_owned(), "opacity: 0.5".to_owned());
-        btn2.attributes.insert("nonce".to_owned(), "xyz999".to_owned());
+        btn2.attributes
+            .insert("style".to_owned(), "opacity: 0.5".to_owned());
+        btn2.attributes
+            .insert("nonce".to_owned(), "xyz999".to_owned());
         btn2.attributes
             .insert("data-timestamp".to_owned(), "1700000099".to_owned());
         btn2.attributes
@@ -3201,7 +3190,8 @@ mod tests {
     }
 
     #[test]
-    fn node_id_registry_preserves_stable_ids_across_attribute_updates_insertions_and_replacements() {
+    fn node_id_registry_preserves_stable_ids_across_attribute_updates_insertions_and_replacements()
+    {
         let html_v1 = r#"<html><head><title>Tasks</title></head><body>
             <main>
                 <ul>
@@ -3273,12 +3263,7 @@ mod tests {
             .find(|n| n.attributes.get("data-testid").map(String::as_str) == Some("task-b"))
             .unwrap()
             .id;
-        let id_gamma_v2 = g2
-            .nodes
-            .values()
-            .find(|n| n.text == "Gamma")
-            .unwrap()
-            .id;
+        let id_gamma_v2 = g2.nodes.values().find(|n| n.text == "Gamma").unwrap().id;
         let id_btn_v2 = g2
             .nodes
             .values()

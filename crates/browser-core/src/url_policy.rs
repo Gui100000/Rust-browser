@@ -264,11 +264,12 @@ impl NavigationPolicy {
         // Reject non-canonical numeric IPv4 representations (decimal, octal, hex, or shorthand
         // forms like 127.1, 0177.0.0.1, 0x7f000001, or 2130706433). Valid public DNS TLDs
         // never begin with an ASCII digit.
-        if normalized
-            .rsplit('.')
-            .next()
-            .is_some_and(|last_label| last_label.bytes().next().is_some_and(|b| b.is_ascii_digit()))
-        {
+        if normalized.rsplit('.').next().is_some_and(|last_label| {
+            last_label
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit())
+        }) {
             return Err(CoreError::NavigationBlocked(
                 "URL uses a non-canonical numeric host".to_owned(),
             ));
@@ -505,11 +506,7 @@ pub(crate) fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(v4);
     }
 
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || is_unique_local
-        || is_link_local
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_unique_local || is_link_local
 }
 
 #[cfg(test)]

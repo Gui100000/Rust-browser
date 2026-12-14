@@ -381,8 +381,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                         // 2. Media elements (images, video, audio).
                         match el.tag_name.as_str() {
                             "img" => {
-                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty())
-                                {
+                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty()) {
                                     let alt = el
                                         .attr("alt")
                                         .map(str::trim)
@@ -423,8 +422,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                             "video" => {
                                 let poster = el.attr("poster").map(str::to_owned);
                                 let mut sources = Vec::new();
-                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty())
-                                {
+                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty()) {
                                     sources.push((
                                         src.to_owned(),
                                         el.attr("type")
@@ -435,23 +433,19 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                 for &c in &node.children {
                                     if let Some(DomNodeData::Element(child_el)) =
                                         doc.node(c).map(|n| &n.data)
+                                        && child_el.tag_name == "source"
+                                        && let Some(src) =
+                                            child_el.attr("src").filter(|s| !s.trim().is_empty())
                                     {
-                                        if child_el.tag_name == "source" {
-                                            if let Some(src) = child_el
-                                                .attr("src")
-                                                .filter(|s| !s.trim().is_empty())
-                                            {
-                                                sources.push((
-                                                    src.to_owned(),
-                                                    child_el
-                                                        .attr("type")
-                                                        .map(str::to_owned)
-                                                        .unwrap_or_else(|| {
-                                                            infer_media_mime(src, "video/mp4")
-                                                        }),
-                                                ));
-                                            }
-                                        }
+                                        sources.push((
+                                            src.to_owned(),
+                                            child_el
+                                                .attr("type")
+                                                .map(str::to_owned)
+                                                .unwrap_or_else(|| {
+                                                    infer_media_mime(src, "video/mp4")
+                                                }),
+                                        ));
                                     }
                                 }
                                 for (src, mime) in sources {
@@ -482,8 +476,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                     .or_else(|| el.attr("aria-label"))
                                     .map(str::to_owned);
                                 let mut sources = Vec::new();
-                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty())
-                                {
+                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty()) {
                                     sources.push((
                                         src.to_owned(),
                                         el.attr("type")
@@ -494,23 +487,19 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                 for &c in &node.children {
                                     if let Some(DomNodeData::Element(child_el)) =
                                         doc.node(c).map(|n| &n.data)
+                                        && child_el.tag_name == "source"
+                                        && let Some(src) =
+                                            child_el.attr("src").filter(|s| !s.trim().is_empty())
                                     {
-                                        if child_el.tag_name == "source" {
-                                            if let Some(src) = child_el
-                                                .attr("src")
-                                                .filter(|s| !s.trim().is_empty())
-                                            {
-                                                sources.push((
-                                                    src.to_owned(),
-                                                    child_el
-                                                        .attr("type")
-                                                        .map(str::to_owned)
-                                                        .unwrap_or_else(|| {
-                                                            infer_media_mime(src, "audio/mpeg")
-                                                        }),
-                                                ));
-                                            }
-                                        }
+                                        sources.push((
+                                            src.to_owned(),
+                                            child_el
+                                                .attr("type")
+                                                .map(str::to_owned)
+                                                .unwrap_or_else(|| {
+                                                    infer_media_mime(src, "audio/mpeg")
+                                                }),
+                                        ));
                                     }
                                 }
                                 for (src, mime) in sources {
@@ -694,7 +683,10 @@ fn detect_code_container(
     let node = doc.node(node_id)?;
     let style = &node.computed_style;
     if style.white_space.preserves_indentation()
-        && matches!(el.tag_name.as_str(), "div" | "section" | "article" | "table" | "tbody")
+        && matches!(
+            el.tag_name.as_str(),
+            "div" | "section" | "article" | "table" | "tbody"
+        )
     {
         // Only treat as a code block if it has actual text content.
         if !doc.collect_text(node_id).trim().is_empty() {
@@ -719,12 +711,11 @@ fn has_line_structured_children(doc: &DomDocument, node_id: DomNodeId) -> bool {
     };
     let mut div_or_line_children = 0usize;
     for &c in &node.children {
-        if let Some(DomNodeData::Element(el)) = doc.node(c).map(|n| &n.data) {
-            if EDITOR_LINE_CLASSES.iter().any(|cls| el.has_class(cls))
-                || matches!(el.tag_name.as_str(), "div" | "tr")
-            {
-                div_or_line_children += 1;
-            }
+        if let Some(DomNodeData::Element(el)) = doc.node(c).map(|n| &n.data)
+            && (EDITOR_LINE_CLASSES.iter().any(|cls| el.has_class(cls))
+                || matches!(el.tag_name.as_str(), "div" | "tr"))
+        {
+            div_or_line_children += 1;
         }
     }
     div_or_line_children >= 2
@@ -736,10 +727,10 @@ fn detect_code_language(doc: &DomDocument, node_id: DomNodeId, el: &ElementData)
     }
     if let Some(node) = doc.node(node_id) {
         for &c in &node.children {
-            if let Some(DomNodeData::Element(child_el)) = doc.node(c).map(|n| &n.data) {
-                if let Some(lang) = language_from_element(child_el) {
-                    return Some(lang);
-                }
+            if let Some(DomNodeData::Element(child_el)) = doc.node(c).map(|n| &n.data)
+                && let Some(lang) = language_from_element(child_el)
+            {
+                return Some(lang);
             }
         }
     }
@@ -754,10 +745,10 @@ fn language_from_element(el: &ElementData) -> Option<String> {
     }
     for cls in el.classes() {
         for prefix in ["language-", "lang-", "highlight-source-"] {
-            if let Some(lang) = cls.strip_prefix(prefix) {
-                if !lang.is_empty() {
-                    return Some(lang.to_ascii_lowercase());
-                }
+            if let Some(lang) = cls.strip_prefix(prefix)
+                && !lang.is_empty()
+            {
+                return Some(lang.to_ascii_lowercase());
             }
         }
     }
@@ -1137,7 +1128,10 @@ mod tests {
             .normalize(&html_input(github_html))
             .expect("github html should normalize");
         assert_eq!(gh.code_blocks.len(), 1);
-        assert_eq!(gh.code_blocks[0].source_style, CodeSourceStyle::MonospaceEditor);
+        assert_eq!(
+            gh.code_blocks[0].source_style,
+            CodeSourceStyle::MonospaceEditor
+        );
         assert_eq!(gh.code_blocks[0].language.as_deref(), Some("rust"));
         assert_eq!(
             gh.code_blocks[0].content,
@@ -1190,7 +1184,10 @@ mod tests {
             .normalize(&html_input(colab_html))
             .expect("colab html should normalize");
         assert_eq!(colab.code_blocks.len(), 1);
-        assert_eq!(colab.code_blocks[0].source_style, CodeSourceStyle::CssWhiteSpacePre);
+        assert_eq!(
+            colab.code_blocks[0].source_style,
+            CodeSourceStyle::CssWhiteSpacePre
+        );
         assert_eq!(
             colab.code_blocks[0].content,
             "for i in range(3):\n    print(i)\n        # nested comment"
@@ -1219,10 +1216,8 @@ mod tests {
         assert_eq!(fc.manifests.videos.len(), 1);
         assert_eq!(fc.manifests.audios.len(), 1);
 
-        let dir = std::env::temp_dir().join(format!(
-            "rust_browser_4ch_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rust_browser_4ch_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let written = fc.write_to_dir(&dir).expect("should write 4-channel dir");
 
@@ -1258,7 +1253,9 @@ mod tests {
 
         // Dynamic fence must use 4 backticks because content contains 3 backticks.
         assert!(
-            bundle.markdown.contains("````python# injected lang heading\n"),
+            bundle
+                .markdown
+                .contains("````python# injected lang heading\n"),
             "expected sanitized 4-backtick opening fence, got:\n{}",
             bundle.markdown
         );
@@ -1267,7 +1264,11 @@ mod tests {
             "expected matching 4-backtick closing fence"
         );
         // Blank lines inside the code block must remain untouched by normalize_markdown_spacing.
-        assert!(bundle.markdown.contains("    print(\"```\")\n\n\n    print(\"# Injected Heading\")"));
+        assert!(
+            bundle
+                .markdown
+                .contains("    print(\"```\")\n\n\n    print(\"# Injected Heading\")")
+        );
         // Inline code spans must dynamically escape backticks.
         assert!(bundle.markdown.contains("```a``b```"));
         assert!(bundle.markdown.contains("`` `edge` ``"));
@@ -1280,7 +1281,11 @@ mod tests {
         );
         let code_chunks: Vec<_> = chunks.iter().filter(|c| c.is_code).collect();
         assert_eq!(code_chunks.len(), 1);
-        assert!(code_chunks[0].content.contains("    print(\"# Injected Heading\")"));
+        assert!(
+            code_chunks[0]
+                .content
+                .contains("    print(\"# Injected Heading\")")
+        );
         assert!(
             chunks
                 .iter()
@@ -1431,6 +1436,11 @@ mod tests {
             .expect("four-channel normalization should succeed");
         assert!(fc.bundle.images.is_empty());
         assert!(fc.manifests.images.is_empty());
-        assert!(fc.bundle.rights_metadata.as_ref().is_some_and(|r| r.noimageai));
+        assert!(
+            fc.bundle
+                .rights_metadata
+                .as_ref()
+                .is_some_and(|r| r.noimageai)
+        );
     }
 }

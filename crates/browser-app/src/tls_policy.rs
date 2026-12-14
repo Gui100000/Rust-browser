@@ -149,10 +149,7 @@ mod tests {
         assert!(!pq_external.is_pure_rust());
         assert!(pq_external.supports_post_quantum_x25519mlkem768());
         assert!(!pq_external.is_production_release_allowed());
-        assert_eq!(
-            pq_external.provider_name(),
-            "audited-post-quantum-external"
-        );
+        assert_eq!(pq_external.provider_name(), "audited-post-quantum-external");
     }
 
     #[test]

@@ -58,6 +58,217 @@ pub enum AgentError {
     Protocol(String),
 }
 
+/// Hard upper bound (in seconds) for bounded handoff wait intervals (`<= 25s`),
+/// staying well below the standard 60-second MCP client request timeout.
+pub const MAX_HANDOFF_WAIT_CAP_SECS: u64 = 25;
+
+/// Negotiated MCP `2026-07-28` client capabilities governing non-blocking handoff
+/// outcomes and event-driven `subscriptions/listen` wakeups.
+///
+/// Defaults to both capabilities disabled (`false`) so minimal MCP clients automatically
+/// receive structured [`McpToolOutcome::WaitingForHumanFallback`] tickets instead of
+/// encountering `CapabilityNotSupported` failures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    /// Whether the client advertises MCP `2026-07-28` `InputRequired` support.
+    #[serde(default)]
+    pub supports_input_required: bool,
+    /// Whether the client advertises MCP `2026-07-28` `subscriptions/listen` wakeup support.
+    #[serde(default)]
+    pub supports_subscriptions_listen: bool,
+}
+
+impl ClientCapabilities {
+    /// Returns minimal client capabilities with both `InputRequired` and `subscriptions/listen` disabled.
+    #[must_use]
+    pub const fn minimal() -> Self {
+        Self {
+            supports_input_required: false,
+            supports_subscriptions_listen: false,
+        }
+    }
+
+    /// Returns full MCP `2026-07-28` client capabilities with `InputRequired` and `subscriptions/listen` enabled.
+    #[must_use]
+    pub const fn mcp_2026_07_28() -> Self {
+        Self {
+            supports_input_required: true,
+            supports_subscriptions_listen: true,
+        }
+    }
+}
+
+/// Non-blocking handoff ticket issued when the browser enters `WaitingForHuman`.
+///
+/// Tickets never contain credentials, 2FA codes, payment details, or MCP form-mode
+/// credential schemas; sensitive input remains strictly inside the local browser UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffTicket {
+    /// Unique identifier for this human handoff session.
+    pub handoff_id: String,
+    /// Opaque correlation token passed to `resume_handoff` after human intervention completes.
+    pub request_state: String,
+    /// Tab that triggered or owns this human handoff pause.
+    pub tab_id: TabId,
+    /// Structured reason why autonomous execution paused for human intervention.
+    pub reason: HandoffReason,
+    /// Human-readable notice directing the operator to the local browser UI window.
+    pub local_ui_notice: String,
+    /// Maximum bounded wait duration in seconds (`<= 25`) for `handoff_status` fallback polling.
+    pub wait_cap_secs: u64,
+}
+
+/// Allowed non-credential input modes for MCP `2026-07-28` `InputRequired` descriptors.
+///
+/// Explicitly forbids MCP form-mode collection of credentials, 2FA codes, or payment
+/// details; human operators complete sensitive flows exclusively in the local browser UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputRequestMode {
+    /// Directs the human operator to complete the intervention in the local browser UI window.
+    LocalUiHandoff,
+    /// Provides a non-credential URL-navigation notice; accepting the URL notice never implies
+    /// task completion.
+    UrlNavigationNotice,
+}
+
+/// Non-credential input descriptor attached to [`McpToolOutcome::InputRequired`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputRequestDescriptor {
+    /// Unique identifier for this input request within the handoff turn.
+    pub request_id: String,
+    /// Human-readable prompt explaining what action to complete in the local browser UI.
+    pub prompt: String,
+    /// Allowed non-credential handoff mode (local UI or URL-navigation notice only).
+    pub mode: InputRequestMode,
+}
+
+/// Tagged MCP `2026-07-28` tool execution outcome supporting non-blocking human handoffs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum McpToolOutcome {
+    /// Tool invocation completed synchronously with a structured [`McpToolResponse`].
+    Complete(McpToolResponse),
+    /// Non-blocking MCP `2026-07-28` `InputRequired` result returned to capable clients
+    /// without invoking blocking server-to-client `elicit` calls.
+    InputRequired {
+        /// Non-blocking handoff ticket containing `handoff_id` and opaque `request_state`.
+        ticket: HandoffTicket,
+        /// Non-credential local-UI or URL-navigation input descriptors for the operator.
+        input_requests: Vec<InputRequestDescriptor>,
+    },
+    /// Non-blocking structured fallback returned to minimal MCP clients that omit
+    /// `InputRequired` capability, avoiding `CapabilityNotSupported` failures.
+    WaitingForHumanFallback {
+        /// Non-blocking handoff ticket for bounded `handoff_status` / `resume_handoff` flows.
+        ticket: HandoffTicket,
+    },
+}
+
+/// Category of event delivered over MCP `2026-07-28` `subscriptions/listen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionEventKind {
+    /// Single wakeup event emitted when human intervention completes and agent control resumes.
+    HandoffResumed,
+    /// Incremental semantic diff update available while agent emissions are active.
+    SemanticDiffAvailable,
+}
+
+/// Filter validated by MCP `2026-07-28` `subscriptions/listen` (`accepted_subscription_filter`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionFilter {
+    /// Optional `browser://` resource URI prefix filter.
+    #[serde(default)]
+    pub resource_uri_prefix: Option<String>,
+    /// Optional [`TabId`] filter restricting delivery to a single tab.
+    #[serde(default)]
+    pub tab_id: Option<TabId>,
+    /// Optional list of allowed [`SubscriptionEventKind`] values; empty matches all event kinds.
+    #[serde(default)]
+    pub event_kinds: Vec<SubscriptionEventKind>,
+}
+
+impl SubscriptionFilter {
+    /// Returns `true` if `event` satisfies all configured filter predicates.
+    #[must_use]
+    pub fn matches(&self, event: &SubscriptionEvent) -> bool {
+        if let Some(tab_id) = self.tab_id {
+            if event.tab_id() != tab_id {
+                return false;
+            }
+        }
+        if !self.event_kinds.is_empty() && !self.event_kinds.contains(&event.kind()) {
+            return false;
+        }
+        if let Some(ref prefix) = self.resource_uri_prefix {
+            if !event.resource_uri().starts_with(prefix) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Event emitted over MCP `2026-07-28` `subscriptions/listen`.
+///
+/// Under Zero-Token Sleep, no events are ever drained while
+/// `HandoffController::can_emit_agent_updates()` is `false`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SubscriptionEvent {
+    /// Single wakeup event emitted when human intervention completes and agent control resumes.
+    HandoffResumed {
+        /// Identifier of the completed handoff ticket.
+        handoff_id: String,
+        /// Tab associated with the completed handoff.
+        tab_id: TabId,
+        /// Optional post-handoff [`SemanticDiff`] (untrusted web content provenance).
+        semantic_diff: Option<SemanticDiff>,
+    },
+    /// Incremental [`SemanticDiff`] update available during active agent execution.
+    SemanticDiffAvailable {
+        /// Tab whose semantic graph changed.
+        tab_id: TabId,
+        /// Incremental semantic diff for the tab.
+        diff: SemanticDiff,
+    },
+}
+
+impl SubscriptionEvent {
+    /// Returns the [`TabId`] associated with this subscription event.
+    #[must_use]
+    pub const fn tab_id(&self) -> TabId {
+        match self {
+            Self::HandoffResumed { tab_id, .. } | Self::SemanticDiffAvailable { tab_id, .. } => {
+                *tab_id
+            }
+        }
+    }
+
+    /// Returns the [`SubscriptionEventKind`] for this event.
+    #[must_use]
+    pub const fn kind(&self) -> SubscriptionEventKind {
+        match self {
+            Self::HandoffResumed { .. } => SubscriptionEventKind::HandoffResumed,
+            Self::SemanticDiffAvailable { .. } => SubscriptionEventKind::SemanticDiffAvailable,
+        }
+    }
+
+    /// Returns the canonical `browser://` resource URI associated with this event.
+    #[must_use]
+    pub fn resource_uri(&self) -> String {
+        match self {
+            Self::HandoffResumed { handoff_id, .. } => {
+                format!("browser://session/handoff/{handoff_id}")
+            }
+            Self::SemanticDiffAvailable { tab_id, .. } => {
+                format!("browser://session/semantic-diff/tab-{}", tab_id.0)
+            }
+        }
+    }
+}
+
 /// MCP Elicitation request emitted when the browser transitions into `WaitingForHuman`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpElicitationRequest {
@@ -114,6 +325,38 @@ impl McpToolCall {
             tool_name: "noop_probe".to_owned(),
             arguments: serde_json::json!({}),
             trust,
+            tab_id: None,
+        }
+    }
+
+    /// Creates an MCP `handoff_status` tool call with an optional requested wait cap in seconds.
+    #[must_use]
+    pub fn handoff_status(wait_secs: Option<u64>) -> Self {
+        let arguments = match wait_secs {
+            Some(secs) => serde_json::json!({ "wait_secs": secs }),
+            None => serde_json::json!({}),
+        };
+        Self {
+            tool_name: "handoff_status".to_owned(),
+            arguments,
+            trust: TrustLevel::UserDirect,
+            tab_id: None,
+        }
+    }
+
+    /// Creates an MCP `resume_handoff` tool call correlating `handoff_id` and `request_state`.
+    #[must_use]
+    pub fn resume_handoff(
+        handoff_id: impl Into<String>,
+        request_state: impl Into<String>,
+    ) -> Self {
+        Self {
+            tool_name: "resume_handoff".to_owned(),
+            arguments: serde_json::json!({
+                "handoff_id": handoff_id.into(),
+                "request_state": request_state.into(),
+            }),
+            trust: TrustLevel::UserDirect,
             tab_id: None,
         }
     }
@@ -309,5 +552,96 @@ mod tests {
             .expect("legacy GroundingResponse JSON without compatibility_diagnostics must deserialize");
         assert_eq!(parsed.url, "https://example.org");
         assert!(parsed.compatibility_diagnostics.is_empty());
+    }
+
+    #[test]
+    fn client_capabilities_default_to_minimal_false_flags() {
+        let defaults = ClientCapabilities::default();
+        assert!(!defaults.supports_input_required);
+        assert!(!defaults.supports_subscriptions_listen);
+        assert_eq!(defaults, ClientCapabilities::minimal());
+
+        let parsed: ClientCapabilities =
+            serde_json::from_str("{}").expect("empty capabilities JSON should default to false");
+        assert_eq!(parsed, ClientCapabilities::minimal());
+
+        let modern = ClientCapabilities::mcp_2026_07_28();
+        assert!(modern.supports_input_required);
+        assert!(modern.supports_subscriptions_listen);
+    }
+
+    #[test]
+    fn input_request_mode_rejects_credential_form_modes() {
+        for forbidden in ["form", "credential_form", "password_form", "payment_form"] {
+            let payload = format!(r#"{{"request_id":"r1","prompt":"Login","mode":"{forbidden}"}}"#);
+            assert!(
+                serde_json::from_str::<InputRequestDescriptor>(&payload).is_err(),
+                "InputRequestMode must reject forbidden mode `{forbidden}`"
+            );
+        }
+
+        let local_ui: InputRequestDescriptor = serde_json::from_str(
+            r#"{"request_id":"r1","prompt":"Complete 2FA in local browser window","mode":"local_ui_handoff"}"#,
+        )
+        .expect("local_ui_handoff mode must deserialize");
+        assert_eq!(local_ui.mode, InputRequestMode::LocalUiHandoff);
+
+        let url_notice: InputRequestDescriptor = serde_json::from_str(
+            r#"{"request_id":"r2","prompt":"Open local handoff notice","mode":"url_navigation_notice"}"#,
+        )
+        .expect("url_navigation_notice mode must deserialize");
+        assert_eq!(url_notice.mode, InputRequestMode::UrlNavigationNotice);
+    }
+
+    #[test]
+    fn mcp_tool_outcome_and_subscription_event_json_round_trip() {
+        let ticket = HandoffTicket {
+            handoff_id: "handoff-1".to_owned(),
+            request_state: "rs-1-tab-1-captcha".to_owned(),
+            tab_id: TabId(1),
+            reason: HandoffReason::CaptchaDetected,
+            local_ui_notice: "Solve CAPTCHA in local browser UI.".to_owned(),
+            wait_cap_secs: MAX_HANDOFF_WAIT_CAP_SECS,
+        };
+
+        let outcomes = [
+            McpToolOutcome::Complete(McpToolResponse {
+                success: true,
+                payload: serde_json::json!({ "ok": true }),
+            }),
+            McpToolOutcome::InputRequired {
+                ticket: ticket.clone(),
+                input_requests: vec![InputRequestDescriptor {
+                    request_id: "input-1".to_owned(),
+                    prompt: "Solve CAPTCHA in local browser UI.".to_owned(),
+                    mode: InputRequestMode::LocalUiHandoff,
+                }],
+            },
+            McpToolOutcome::WaitingForHumanFallback { ticket },
+        ];
+
+        for outcome in outcomes {
+            let encoded =
+                serde_json::to_string(&outcome).expect("McpToolOutcome should serialize");
+            let decoded: McpToolOutcome =
+                serde_json::from_str(&encoded).expect("McpToolOutcome should deserialize");
+            assert_eq!(decoded, outcome);
+        }
+
+        let event = SubscriptionEvent::HandoffResumed {
+            handoff_id: "handoff-1".to_owned(),
+            tab_id: TabId(1),
+            semantic_diff: None,
+        };
+        let filter = SubscriptionFilter {
+            resource_uri_prefix: Some("browser://session/handoff".to_owned()),
+            tab_id: Some(TabId(1)),
+            event_kinds: vec![SubscriptionEventKind::HandoffResumed],
+        };
+        assert!(filter.matches(&event));
+        let encoded_ev = serde_json::to_string(&event).expect("SubscriptionEvent should serialize");
+        let decoded_ev: SubscriptionEvent =
+            serde_json::from_str(&encoded_ev).expect("SubscriptionEvent should deserialize");
+        assert_eq!(decoded_ev, event);
     }
 }

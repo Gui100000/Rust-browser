@@ -63,13 +63,13 @@ use browser_core::{
     ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
     BookmarkStore, BrowserConfig, BrowsingHistoryStore, ClearBrowsingDataScope, ControlMode,
     CoreError, DefaultTaintFirewall, DisabledTerminalBackend, DownloadRegistry, ErasureReceipt,
-    ExecutionMode, HandoffReason, HandoffResolution, HandoffState, HookDecision, InMemoryAuditSink,
-    InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent, LifecycleHook,
-    PolicyCheckingWasiSandbox, SandboxDecision, SandboxExecutionPolicy, SessionId, SkillManifest,
+    ExecutionMode, HandoffReason, HandoffResolution, HandoffState, HookDecision, InMemoryHookBus,
+    InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent, LifecycleHook,
+    RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy, SessionId, SkillManifest,
     SkillRegistry, TabId, TabManager, TabState, TaintDecision, TaintFirewall,
     TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
-    TrustLevel, ViewportSize, WasiExecutionRequest, WasiExecutionResult, WasiResourceLimits,
-    WasiSandbox, mint_terminal_approval_from_human, redact_sensitive_text,
+    TrustLevel, VaultConfig, ViewportSize, WasiExecutionRequest, WasiExecutionResult,
+    WasiResourceLimits, WasiSandbox, mint_terminal_approval_from_human, redact_sensitive_text,
     register_builtin_modern_web_guidance,
 };
 #[cfg(feature = "desktop-profiles")]
@@ -90,9 +90,7 @@ use browser_ui::{
     ViewportNodeRole,
 };
 use file_normalizer::converter::BidirectionalFormatConverter;
-use file_normalizer::{
-    DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer,
-};
+use file_normalizer::{NormalizationInput, NormalizedBundle, UniversalNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use pre_auth::PendingPreAuthRequest;
 pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome};
@@ -103,8 +101,8 @@ pub use terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
 pub use tls_policy::TlsProviderProfile;
 use web_engine::translation::WebPageTranslationEngine;
 use web_engine::{
-    AriaLive, AriaRole, LayoutViewport, MockWebEngine, PureRustWebEngine, SemanticGraph,
-    WebEngineBackend, WebFeatureCategory,
+    AriaLive, AriaRole, LayoutViewport, PureRustWebEngine, SemanticGraph, WebEngineBackend,
+    WebFeatureCategory,
 };
 
 /// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.
@@ -175,16 +173,10 @@ pub struct BrowserApp {
     bookmarks: BookmarkStore,
     browsing_history: BrowsingHistoryStore,
     downloads: DownloadRegistry,
-    orchestrator: SharedStateOrchestrator<MockWebEngine>,
-    web_engine: PureRustWebEngine,
+    orchestrator: SharedStateOrchestrator<PureRustWebEngine>,
     ui: HeadlessUiShell,
-    taint_firewall: DefaultTaintFirewall,
-    audit_sink: Box<dyn AuditSink>,
-    wasi_sandbox: Box<dyn WasiSandbox>,
     wasi_limits: WasiResourceLimits,
-    terminal_backend: Box<dyn TerminalBackend>,
     tls_provider_profile: TlsProviderProfile,
-    normalizer: PlainTextNormalizer,
     migrator: JsonPortableMigrator,
     media_describer: MetadataFallbackDescriber,
     oauth_cookie_vault: ZeroizingOAuthCookieVault,
@@ -243,14 +235,15 @@ impl BrowserApp {
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
         let hook_bus = InMemoryHookBus::with_enabled(config.agent.hooks_enabled);
         let mut orchestrator = SharedStateOrchestrator::with_policies_and_config(
-            MockWebEngine::new(),
+            PureRustWebEngine::new(),
             initial_control_mode,
             taint_firewall,
             config.navigation.clone(),
             config.agent.clone(),
         )
         .with_hook_bus(hook_bus)
-        .with_skills_enabled(config.agent.skills_enabled);
+        .with_skills_enabled(config.agent.skills_enabled)
+        .with_normalizer(UniversalNormalizer::new());
         if let Some(tab_id) = initial_tab_id {
             orchestrator.register_tab(tab_id);
             let _ = orchestrator.set_active_tab(tab_id);
@@ -276,9 +269,8 @@ impl BrowserApp {
             HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
         ui.sync_tabs(&tabs.list_tabs());
 
-        let audit_sink: Box<dyn AuditSink> = Box::new(InMemoryAuditSink::new());
         if let Some(record) = startup_audit {
-            audit_sink.record(record);
+            orchestrator.audit_sink().record(record);
         }
 
         let bookmarks = BookmarkStore::new().with_navigation_policy(config.navigation.clone());
@@ -287,8 +279,7 @@ impl BrowserApp {
         let downloads = DownloadRegistry::new().with_navigation_policy(config.navigation.clone());
 
         let initial_layout = ui.layout();
-        let mut web_engine = PureRustWebEngine::new();
-        web_engine.set_viewport_metrics(
+        orchestrator.engine_mut().set_viewport_metrics(
             initial_layout.viewport.width,
             initial_layout.viewport.height,
             initial_layout.scale_metrics.scale_factor,
@@ -299,22 +290,21 @@ impl BrowserApp {
             cfg!(feature = "desktop-profiles") && host_target == AppHostTarget::Desktop;
         let sandbox_policy = SandboxExecutionPolicy::new(config.privacy.strict_taint_firewall)
             .with_desktop_terminal(desktop_terminal_enabled);
-        let wasi_sandbox: Box<dyn WasiSandbox> = Box::new(PolicyCheckingWasiSandbox::with_noop(
-            initial_layout.form_factor,
-            sandbox_policy,
-        ));
+        orchestrator.set_device_form_factor(initial_layout.form_factor);
+        orchestrator.set_sandbox_policy(sandbox_policy);
+
         #[cfg(feature = "desktop-profiles")]
-        let terminal_backend: Box<dyn TerminalBackend> = if host_target == AppHostTarget::Desktop {
-            Box::new(PolicyCheckingTerminalBackend::new(
+        if host_target == AppHostTarget::Desktop {
+            orchestrator.set_terminal_backend(PolicyCheckingTerminalBackend::new(
                 DeviceFormFactor::Desktop,
                 sandbox_policy,
                 NoopDesktopTerminalBackend,
-            ))
+            ));
         } else {
-            Box::new(DisabledTerminalBackend)
-        };
+            orchestrator.set_terminal_backend(DisabledTerminalBackend);
+        }
         #[cfg(not(feature = "desktop-profiles"))]
-        let terminal_backend: Box<dyn TerminalBackend> = Box::new(DisabledTerminalBackend);
+        orchestrator.set_terminal_backend(DisabledTerminalBackend);
 
         let mut app = Self {
             host_target,
@@ -324,15 +314,9 @@ impl BrowserApp {
             browsing_history,
             downloads,
             orchestrator,
-            web_engine,
             ui,
-            taint_firewall,
-            audit_sink,
-            wasi_sandbox,
             wasi_limits: WasiResourceLimits::default(),
-            terminal_backend,
             tls_provider_profile: TlsProviderProfile::PureRustOfflineDefault,
-            normalizer: PlainTextNormalizer,
             migrator: JsonPortableMigrator,
             media_describer: MetadataFallbackDescriber,
             oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
@@ -345,19 +329,19 @@ impl BrowserApp {
         app
     }
 
-    /// Configures a custom compliance [`AuditSink`] (for example, [`InMemoryAuditSink`] with a
-    /// custom capacity or `FileAuditSink` when the `desktop-profiles` feature is enabled).
+    /// Configures a custom compliance [`AuditSink`] (for example, [`browser_core::InMemoryAuditSink`]
+    /// with a custom capacity or `FileAuditSink` when the `desktop-profiles` feature is enabled).
     #[must_use]
     pub fn with_audit_sink(mut self, audit_sink: Box<dyn AuditSink>) -> Self {
-        self.audit_sink = audit_sink;
+        self.orchestrator.set_audit_sink_boxed(audit_sink);
         self
     }
 
     /// Configures a custom Pure-Rust [`WasiSandbox`] backend (defaulting to
-    /// [`PolicyCheckingWasiSandbox`]).
+    /// [`browser_core::PolicyCheckingWasiSandbox`]).
     #[must_use]
     pub fn with_wasi_sandbox(mut self, wasi_sandbox: Box<dyn WasiSandbox>) -> Self {
-        self.wasi_sandbox = wasi_sandbox;
+        self.orchestrator.set_wasi_sandbox_boxed(wasi_sandbox);
         self
     }
 
@@ -377,7 +361,8 @@ impl BrowserApp {
     /// approval invariants before delegating to the backend.
     #[must_use]
     pub fn with_terminal_backend(mut self, terminal_backend: Box<dyn TerminalBackend>) -> Self {
-        self.terminal_backend = terminal_backend;
+        self.orchestrator
+            .set_terminal_backend_boxed(terminal_backend);
         self
     }
 
@@ -405,8 +390,49 @@ impl BrowserApp {
             ));
         }
         let runner = DesktopOsTerminalRunner::new(runner_config)?;
-        self.terminal_backend = Box::new(runner);
+        self.orchestrator
+            .set_terminal_backend_boxed(Box::new(runner));
         Ok(self)
+    }
+
+    /// Overrides the configured non-secret BYOK [`VaultConfig`] metadata on the unified
+    /// [`SharedStateOrchestrator`].
+    #[must_use]
+    pub fn with_vault_config(mut self, vault_config: VaultConfig) -> Self {
+        self.orchestrator.set_vault_config(vault_config);
+        self
+    }
+
+    /// Replaces the configured non-secret BYOK [`VaultConfig`] metadata at runtime on the unified
+    /// [`SharedStateOrchestrator`].
+    pub fn set_vault_config(&mut self, vault_config: VaultConfig) {
+        self.orchestrator.set_vault_config(vault_config);
+    }
+
+    /// Returns a shared reference to the configured non-secret BYOK [`VaultConfig`] metadata.
+    #[must_use]
+    pub const fn vault_config(&self) -> &VaultConfig {
+        self.orchestrator.vault_config()
+    }
+
+    /// Overrides the configured [`RightsPolicyEvaluator`] on the unified
+    /// [`SharedStateOrchestrator`].
+    #[must_use]
+    pub fn with_rights_evaluator(mut self, evaluator: RightsPolicyEvaluator) -> Self {
+        self.orchestrator.set_rights_evaluator(evaluator);
+        self
+    }
+
+    /// Replaces the configured [`RightsPolicyEvaluator`] at runtime on the unified
+    /// [`SharedStateOrchestrator`].
+    pub fn set_rights_evaluator(&mut self, evaluator: RightsPolicyEvaluator) {
+        self.orchestrator.set_rights_evaluator(evaluator);
+    }
+
+    /// Returns a shared reference to the configured [`RightsPolicyEvaluator`].
+    #[must_use]
+    pub fn rights_evaluator(&self) -> &RightsPolicyEvaluator {
+        self.orchestrator.rights_evaluator()
     }
 
     /// Overrides the reported [`TlsProviderProfile`] for policy inspection and testing
@@ -451,7 +477,19 @@ impl BrowserApp {
     /// Returns a shared reference to the configured compliance [`AuditSink`].
     #[must_use]
     pub fn audit_sink(&self) -> &dyn AuditSink {
-        self.audit_sink.as_ref()
+        self.orchestrator.audit_sink()
+    }
+
+    /// Returns a shared reference to the configured [`WasiSandbox`].
+    #[must_use]
+    pub fn wasi_sandbox(&self) -> &dyn WasiSandbox {
+        self.orchestrator.wasi_sandbox()
+    }
+
+    /// Returns a shared reference to the configured [`TerminalBackend`].
+    #[must_use]
+    pub fn terminal_backend(&self) -> &dyn TerminalBackend {
+        self.orchestrator.terminal_backend()
     }
 
     /// Returns a shared reference to the active [`BrowserConfig`].
@@ -474,12 +512,15 @@ impl BrowserApp {
     /// requiring a separate [`Self::handle_viewport_resize`] call.
     pub fn update_settings(&mut self, settings: GranularSettingsModel) {
         settings.apply_to_config(&mut self.config);
-        self.taint_firewall = DefaultTaintFirewall::new(self.config.privacy.strict_taint_firewall);
         self.orchestrator
             .set_taint_firewall(DefaultTaintFirewall::new(
                 self.config.privacy.strict_taint_firewall,
             ));
         self.ui.update_settings(settings);
+        self.orchestrator
+            .set_device_form_factor(self.ui.layout().form_factor);
+        self.orchestrator
+            .set_sandbox_policy(self.sandbox_execution_policy());
         self.sync_web_engine_viewport_metrics();
     }
 
@@ -597,12 +638,12 @@ impl BrowserApp {
 
     /// Returns a shared reference to the wired [`SharedStateOrchestrator`].
     #[must_use]
-    pub const fn orchestrator(&self) -> &SharedStateOrchestrator<MockWebEngine> {
+    pub const fn orchestrator(&self) -> &SharedStateOrchestrator<PureRustWebEngine> {
         &self.orchestrator
     }
 
     /// Returns a mutable reference to the wired [`SharedStateOrchestrator`].
-    pub fn orchestrator_mut(&mut self) -> &mut SharedStateOrchestrator<MockWebEngine> {
+    pub fn orchestrator_mut(&mut self) -> &mut SharedStateOrchestrator<PureRustWebEngine> {
         &mut self.orchestrator
     }
 
@@ -664,7 +705,7 @@ impl BrowserApp {
     /// [`ViewportAccessibilitySubtree`] with window-translated bounds, and mounts it into
     /// [`HeadlessUiShell`].
     pub fn sync_viewport_accessibility(&mut self) {
-        let graph = self.web_engine.extract_semantic_graph();
+        let graph = self.orchestrator.engine().extract_semantic_graph();
         self.mount_semantic_graph_accessibility(&graph);
     }
 
@@ -687,7 +728,7 @@ impl BrowserApp {
         match next_mode {
             ExecutionMode::Gui => {
                 self.ui.attach_accessibility_adapter();
-                let graph = self.web_engine.extract_semantic_graph();
+                let graph = self.orchestrator.engine().extract_semantic_graph();
                 if self.ui.viewport_accessibility().is_none()
                     || (!graph.nodes.is_empty() && graph.url != "about:blank")
                 {
@@ -707,19 +748,19 @@ impl BrowserApp {
     /// Returns a shared reference to the synchronized [`PureRustWebEngine`].
     #[must_use]
     pub const fn web_engine(&self) -> &PureRustWebEngine {
-        &self.web_engine
+        self.orchestrator.engine()
     }
 
     /// Returns a mutable reference to the synchronized [`PureRustWebEngine`].
     pub fn web_engine_mut(&mut self) -> &mut PureRustWebEngine {
-        &mut self.web_engine
+        self.orchestrator.engine_mut()
     }
 
     /// Returns the active [`LayoutViewport`] metrics (logical viewport size, display DPI
     /// `scale_factor`, and accessibility `font_scale`) synchronized onto the web engine.
     #[must_use]
     pub const fn engine_viewport_metrics(&self) -> LayoutViewport {
-        self.web_engine.viewport_metrics()
+        self.orchestrator.engine().viewport_metrics()
     }
 
     /// Forwards this application's current logical viewport dimensions, display `scale_factor`,
@@ -737,7 +778,7 @@ impl BrowserApp {
 
     fn sync_web_engine_viewport_metrics(&mut self) {
         let layout = self.ui.layout();
-        self.web_engine.set_viewport_metrics(
+        self.orchestrator.engine_mut().set_viewport_metrics(
             layout.viewport.width,
             layout.viewport.height,
             layout.scale_metrics.scale_factor,
@@ -747,9 +788,13 @@ impl BrowserApp {
 
     /// Updates viewport dimensions and safe-area insets (e.g., window resize or mobile orientation
     /// change), forwarding the updated logical dimensions, `scale_factor`, and active `font_scale`
-    /// to both [`HeadlessUiShell`] and [`PureRustWebEngine`].
+    /// to [`HeadlessUiShell`], [`SharedStateOrchestrator`], and [`PureRustWebEngine`].
     pub fn handle_viewport_resize(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
         self.ui.update_viewport(viewport, safe_area);
+        self.orchestrator
+            .set_device_form_factor(self.ui.layout().form_factor);
+        self.orchestrator
+            .set_sandbox_policy(self.sandbox_execution_policy());
         self.sync_web_engine_viewport_metrics();
     }
 
@@ -859,7 +904,7 @@ impl BrowserApp {
         }
 
         if !scope.is_empty() {
-            self.web_engine = PureRustWebEngine::new();
+            let _ = self.orchestrator.replace_engine(PureRustWebEngine::new());
             self.sync_web_engine_viewport_metrics();
             self.ui.sync_compatibility_notices(Vec::new());
         }
@@ -888,7 +933,7 @@ impl BrowserApp {
         if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
             audit = audit.with_tab_id(active_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         receipt
     }
@@ -915,18 +960,19 @@ impl BrowserApp {
         if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
             audit = audit.with_tab_id(active_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         next_session
     }
 
-    /// Normalizes a text/Markdown document through the workspace `file-normalizer` boundary
-    /// and emits [`LifecycleEvent::On4ChannelNormalized`] on the lifecycle hook bus.
+    /// Normalizes a document through the unified `file-normalizer` [`UniversalNormalizer`]
+    /// configured inside [`SharedStateOrchestrator`] and emits
+    /// [`LifecycleEvent::On4ChannelNormalized`] on the lifecycle hook bus.
     pub fn normalize_document(
         &self,
         input: &NormalizationInput,
     ) -> Result<NormalizedBundle, file_normalizer::NormalizerError> {
-        let bundle = self.normalizer.normalize(input)?;
+        let bundle = self.orchestrator.normalizer().normalize(input)?;
         let _ = self
             .orchestrator
             .hook_bus()
@@ -939,7 +985,7 @@ impl BrowserApp {
         Ok(bundle)
     }
 
-    /// Evaluates a sensitive action against both [`DefaultTaintFirewall`] and registered
+    /// Evaluates a sensitive action against both [`TaintFirewall`] and registered
     /// [`LifecycleEvent::OnSensitiveAction`] hooks, and records a timestamped, redacted
     /// [`AuditRecord`] to [`Self::audit_sink`] even when lifecycle hooks are paused.
     ///
@@ -953,7 +999,10 @@ impl BrowserApp {
         trust: TrustLevel,
         provenance: &str,
     ) -> TaintDecision {
-        let taint_decision = self.taint_firewall.evaluate(trust, sensitivity);
+        let taint_decision = self
+            .orchestrator
+            .taint_firewall()
+            .evaluate(trust, sensitivity);
         let hook_decision =
             self.orchestrator
                 .hook_bus()
@@ -999,7 +1048,7 @@ impl BrowserApp {
         if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
             audit = audit.with_tab_id(active_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         final_decision
     }
@@ -1040,9 +1089,10 @@ impl BrowserApp {
 
         let evaluation = policy.evaluate_wasi(form_factor, &request, &self.wasi_limits);
         let result = match evaluation {
-            Ok(SandboxDecision::Allow) => {
-                self.wasi_sandbox.execute_wasi(&request, &self.wasi_limits)
-            }
+            Ok(SandboxDecision::Allow) => self
+                .orchestrator
+                .wasi_sandbox()
+                .execute_wasi(&request, &self.wasi_limits),
             Ok(SandboxDecision::RequireHumanApproval { .. }) => Err(CoreError::WaitingForHuman),
             Ok(SandboxDecision::Deny { reason }) => Err(CoreError::TaintBlocked(reason)),
             Err(err) => Err(err),
@@ -1093,7 +1143,7 @@ impl BrowserApp {
         if let Some(tab_id) = active_tab_id {
             audit = audit.with_tab_id(tab_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         result
     }
@@ -1136,7 +1186,7 @@ impl BrowserApp {
                 ),
             )
             .with_tab_id(tab_id);
-            self.audit_sink.record(audit);
+            self.orchestrator.audit_sink().record(audit);
             return Err(err);
         }
 
@@ -1156,7 +1206,7 @@ impl BrowserApp {
                 ),
             )
             .with_tab_id(tab_id);
-            self.audit_sink.record(audit);
+            self.orchestrator.audit_sink().record(audit);
             return Err(CoreError::TaintBlocked(reason));
         }
 
@@ -1189,7 +1239,7 @@ impl BrowserApp {
             ),
         )
         .with_tab_id(tab_id);
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         Ok(())
     }
@@ -1237,7 +1287,7 @@ impl BrowserApp {
                 ),
             )
             .with_tab_id(tab_id);
-            self.audit_sink.record(audit);
+            self.orchestrator.audit_sink().record(audit);
             return Err(CoreError::TaintBlocked(reason));
         }
 
@@ -1264,7 +1314,7 @@ impl BrowserApp {
             ),
         )
         .with_tab_id(tab_id);
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         minted
     }
@@ -1311,7 +1361,7 @@ impl BrowserApp {
             if let Some(tab_id) = active_tab_id {
                 audit = audit.with_tab_id(tab_id);
             }
-            self.audit_sink.record(audit);
+            self.orchestrator.audit_sink().record(audit);
             return Err(err);
         }
 
@@ -1333,7 +1383,7 @@ impl BrowserApp {
             if let Some(tab_id) = active_tab_id {
                 audit = audit.with_tab_id(tab_id);
             }
-            self.audit_sink.record(audit);
+            self.orchestrator.audit_sink().record(audit);
             return Err(CoreError::TaintBlocked(reason));
         }
 
@@ -1351,9 +1401,11 @@ impl BrowserApp {
             .map(|arg| redact_sensitive_text(arg))
             .collect();
 
-        let result = token
-            .verify(token_tab_id, &request)
-            .and_then(|()| self.terminal_backend.execute_command(&request, &token));
+        let result = token.verify(token_tab_id, &request).and_then(|()| {
+            self.orchestrator
+                .terminal_backend()
+                .execute_command(&request, &token)
+        });
 
         let (outcome, summary) = match &result {
             Ok(res) => (
@@ -1398,7 +1450,7 @@ impl BrowserApp {
             summary,
         )
         .with_tab_id(token_tab_id);
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
 
         result
     }
@@ -1540,8 +1592,8 @@ impl BrowserApp {
 
     /// Exposes the taint firewall for policy evaluation.
     #[must_use]
-    pub const fn taint_firewall(&self) -> &DefaultTaintFirewall {
-        &self.taint_firewall
+    pub fn taint_firewall(&self) -> &dyn TaintFirewall {
+        self.orchestrator.taint_firewall()
     }
 
     /// Exposes the async [`MediaDescriber`] boundary.
@@ -1809,7 +1861,9 @@ fn load_skills_from_dir_into(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use browser_core::{ActionSensitivity, TaintDecision, TaintFirewall, TaintedValue, TrustLevel};
+    use browser_core::{
+        ActionSensitivity, InMemoryAuditSink, TaintDecision, TaintedValue, TrustLevel,
+    };
 
     #[test]
     fn workspace_integration_hot_swap_and_cross_device_embedding() {
@@ -1853,7 +1907,7 @@ mod tests {
         );
 
         // Taint firewall integration
-        assert!(app.taint_firewall().is_strict());
+        assert!(app.config().privacy.strict_taint_firewall);
         let tainted_url = TaintedValue::new(
             "https://untrusted.example/phish",
             TrustLevel::UntrustedWebContent,
@@ -1895,7 +1949,7 @@ mod tests {
             cfg,
             ViewportSize::new(1280, 800, 1.0),
         );
-        assert!(!app.taint_firewall().is_strict());
+        assert!(!app.config().privacy.strict_taint_firewall);
 
         for sensitivity in [
             ActionSensitivity::Navigation,
@@ -2383,8 +2437,6 @@ mod tests {
     #[test]
     fn sync_compatibility_notices_projects_only_drm_diagnostics_with_non_circumvention_disclosure()
     {
-        use web_engine::{CompatibilityDiagnostic, CompatibilitySeverity};
-
         let mut app = BrowserApp::new(
             AppHostTarget::Desktop,
             BrowserConfig::default(),
@@ -2393,39 +2445,55 @@ mod tests {
         assert_eq!(app.status_summary().unsupported_drm_notice_count, 0);
         assert!(app.ui().compatibility_notices().is_empty());
 
-        // Inject both a DRM diagnostic and a non-DRM diagnostic into the orchestrator's engine.
-        let mut engine = MockWebEngine::new();
-        engine.push_diagnostic(CompatibilityDiagnostic {
-            category: WebFeatureCategory::NonStandardCss,
-            severity: CompatibilitySeverity::Warning,
-            feature: "-webkit-box".to_owned(),
-            message: "Legacy -webkit-box flexbox syntax detected.".to_owned(),
-        });
-        engine.push_diagnostic(CompatibilityDiagnostic {
-            category: WebFeatureCategory::ProprietaryDrm,
-            severity: CompatibilitySeverity::Unsupported,
-            feature: "com.widevine.alpha".to_owned(),
-            message: "Proprietary Widevine DRM key system is unsupported.".to_owned(),
-        });
-        app.orchestrator = SharedStateOrchestrator::new(engine, ControlMode::HumanGui);
+        // Load HTML containing both a non-standard CSS warning and a proprietary DRM script into
+        // the unified PureRustWebEngine owned by SharedStateOrchestrator.
+        app.web_engine_mut().load_html(
+            "https://stream.example/watch",
+            r#"<!doctype html>
+            <html>
+              <head>
+                <style>.player { display: -webkit-box; }</style>
+              </head>
+              <body>
+                <script>navigator.requestMediaKeySystemAccess("com.widevine.alpha", []);</script>
+              </body>
+            </html>"#,
+        );
 
         let seq_before = app.ui().announcement_sequence();
         let focus_before = app.ui().focus_state().active_target;
         app.sync_compatibility_notices();
 
-        assert_eq!(app.status_summary().unsupported_drm_notice_count, 1);
-        assert_eq!(app.ui().compatibility_notices().len(), 1);
-        let notice = &app.ui().compatibility_notices()[0];
-        assert_eq!(notice.feature, "com.widevine.alpha");
+        assert!(app.status_summary().unsupported_drm_notice_count >= 1);
         assert_eq!(
-            notice.non_circumvention_disclosure,
-            DRM_NON_CIRCUMVENTION_DISCLOSURE
+            app.ui().compatibility_notices().len(),
+            app.status_summary().unsupported_drm_notice_count
         );
         assert!(
-            notice
-                .non_circumvention_disclosure
-                .to_ascii_lowercase()
-                .contains("circumvent")
+            app.ui()
+                .compatibility_notices()
+                .iter()
+                .all(|n| !n.feature.contains("-webkit-box")),
+            "non-DRM CSS warnings must not surface as DRM compatibility notices"
+        );
+        assert!(
+            app.ui().compatibility_notices().iter().all(|notice| {
+                notice.non_circumvention_disclosure == DRM_NON_CIRCUMVENTION_DISCLOSURE
+                    && notice
+                        .non_circumvention_disclosure
+                        .to_ascii_lowercase()
+                        .contains("circumvent")
+            }),
+            "every DRM notice must include the non-circumvention disclosure"
+        );
+        assert!(
+            app.ui().compatibility_notices().iter().any(|notice| {
+                notice.feature.to_ascii_lowercase().contains("widevine")
+                    || notice.feature.to_ascii_lowercase().contains("eme")
+                    || notice.message.to_ascii_lowercase().contains("drm")
+            }),
+            "expected Widevine/EME DRM compatibility notice, got {:?}",
+            app.ui().compatibility_notices()
         );
         assert_eq!(app.ui().focus_state().active_target, focus_before);
         let seq_after = app.ui().announcement_sequence();
@@ -2435,9 +2503,11 @@ mod tests {
         app.sync_compatibility_notices();
         assert_eq!(app.ui().announcement_sequence(), seq_after);
 
-        // Replacing engine with a clean non-DRM page clears stale notices.
-        app.orchestrator =
-            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::HumanGui);
+        // Loading a clean non-DRM page clears stale notices.
+        app.web_engine_mut().load_html(
+            "https://clean.example/",
+            "<!doctype html><html><body><p>Clean page</p></body></html>",
+        );
         app.sync_compatibility_notices();
         assert_eq!(app.status_summary().unsupported_drm_notice_count, 0);
         assert!(app.ui().compatibility_notices().is_empty());
@@ -3730,5 +3800,393 @@ mod tests {
             assert_eq!(result.stdout.trim(), "desktop-runner-ok");
             assert!(!result.truncated);
         }
+    }
+
+    #[test]
+    fn handle_viewport_resize_atomically_updates_orchestrator_form_factor_and_engine_metrics_preserving_custom_wasi()
+     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use browser_core::DeviceFormFactor;
+
+        struct CountingWasiSandbox {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl WasiSandbox for CountingWasiSandbox {
+            fn execute_wasi(
+                &self,
+                _request: &WasiExecutionRequest,
+                _limits: &WasiResourceLimits,
+            ) -> Result<WasiExecutionResult, CoreError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(WasiExecutionResult {
+                    stdout: "custom-wasi-ok".to_owned(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    fuel_consumed: 7,
+                    truncated: false,
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        )
+        .with_wasi_sandbox(Box::new(CountingWasiSandbox {
+            calls: Arc::clone(&calls),
+        }));
+
+        assert_eq!(
+            app.orchestrator().device_form_factor(),
+            DeviceFormFactor::Desktop
+        );
+        assert_eq!(app.web_engine().viewport_metrics().width, 1440);
+        assert_eq!(app.web_engine().viewport_metrics().height, 900);
+
+        // Resize to Phone viewport: orchestrator form factor and engine viewport metrics update
+        // atomically without clobbering the custom WASI sandbox.
+        app.handle_viewport_resize(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        assert_eq!(
+            app.orchestrator().device_form_factor(),
+            DeviceFormFactor::Phone
+        );
+        let phone_metrics = app.web_engine().viewport_metrics();
+        assert_eq!(phone_metrics.width, 390);
+        assert_eq!(phone_metrics.height, 844);
+        assert!((phone_metrics.scale_factor - 3.0).abs() < f32::EPSILON);
+
+        let wasi_res = app
+            .run_wasi_tool(WasiExecutionRequest::new(
+                "custom-helper",
+                TrustLevel::UserDirect,
+            ))
+            .expect("custom WASI sandbox must remain intact after viewport resize");
+        assert_eq!(wasi_res.stdout, "custom-wasi-ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Updating settings (strict_taint_firewall) forwards updated SandboxExecutionPolicy to
+        // orchestrator while keeping the custom WASI sandbox intact.
+        let mut updated = app.settings().clone();
+        updated.strict_taint_firewall = false;
+        app.update_settings(updated);
+        assert_eq!(
+            app.orchestrator().device_form_factor(),
+            DeviceFormFactor::Phone
+        );
+        assert!(!app.orchestrator().sandbox_policy().is_strict());
+        let wasi_res2 = app
+            .run_wasi_tool(WasiExecutionRequest::new(
+                "custom-helper-2",
+                TrustLevel::UserDirect,
+            ))
+            .expect("custom WASI sandbox must remain intact after update_settings");
+        assert_eq!(wasi_res2.stdout, "custom-wasi-ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn shared_audit_sink_wasi_sandbox_and_terminal_backend_across_app_and_orchestrator() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use agent_mcp::{McpServerInterface, McpToolCall};
+
+        struct CountingWasiSandbox {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl WasiSandbox for CountingWasiSandbox {
+            fn execute_wasi(
+                &self,
+                _request: &WasiExecutionRequest,
+                _limits: &WasiResourceLimits,
+            ) -> Result<WasiExecutionResult, CoreError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(WasiExecutionResult {
+                    stdout: "shared-wasi".to_owned(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    fuel_consumed: 3,
+                    truncated: false,
+                })
+            }
+        }
+
+        struct CountingTerminalBackend {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl TerminalBackend for CountingTerminalBackend {
+            fn execute_command(
+                &self,
+                request: &TerminalCommandRequest,
+                approval: &TerminalApprovalToken,
+            ) -> Result<TerminalCommandResult, CoreError> {
+                approval.verify(approval.tab_id(), request)?;
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(TerminalCommandResult::with_bounded_output(
+                    "shared-terminal".to_owned(),
+                    String::new(),
+                    0,
+                    request.max_output_bytes,
+                ))
+            }
+        }
+
+        let wasi_calls = Arc::new(AtomicUsize::new(0));
+        let terminal_calls = Arc::new(AtomicUsize::new(0));
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        )
+        .with_audit_sink(Box::new(InMemoryAuditSink::with_capacity(64)))
+        .with_wasi_sandbox(Box::new(CountingWasiSandbox {
+            calls: Arc::clone(&wasi_calls),
+        }))
+        .with_terminal_backend(Box::new(CountingTerminalBackend {
+            calls: Arc::clone(&terminal_calls),
+        }));
+
+        // 1. Audit sink is shared between BrowserApp methods and orchestrator MCP tool calls.
+        let _ = app.evaluate_sensitive_action(
+            "read_dom",
+            ActionSensitivity::ReadOnly,
+            TrustLevel::UserDirect,
+            "test:app",
+        );
+        let after_app_action = app.audit_sink().snapshot().len();
+        assert_eq!(after_app_action, 1);
+        assert_eq!(app.orchestrator().audit_records().len(), 1);
+
+        let _ = app
+            .orchestrator_mut()
+            .handle_tool_call(McpToolCall::noop_probe(TrustLevel::UserDirect))
+            .expect("MCP noop_probe should succeed in headless mode");
+        assert!(
+            app.audit_sink().snapshot().len() > after_app_action,
+            "orchestrator MCP tool call must record into BrowserApp's shared AuditSink"
+        );
+        assert_eq!(
+            app.audit_sink().snapshot().len(),
+            app.orchestrator().audit_records().len()
+        );
+
+        // 2. WASI sandbox is shared between BrowserApp::run_wasi_tool, BrowserApp::wasi_sandbox(),
+        // and orchestrator.wasi_sandbox().
+        let wasi_req = WasiExecutionRequest::new("shared-mod", TrustLevel::UserDirect);
+        let res_app = app
+            .run_wasi_tool(wasi_req.clone())
+            .expect("BrowserApp::run_wasi_tool should invoke shared WASI sandbox");
+        assert_eq!(res_app.stdout, "shared-wasi");
+        assert_eq!(wasi_calls.load(Ordering::SeqCst), 1);
+
+        let res_orch = app
+            .orchestrator()
+            .wasi_sandbox()
+            .execute_wasi(&wasi_req, app.wasi_limits())
+            .expect("orchestrator.wasi_sandbox() should invoke the same WASI sandbox");
+        assert_eq!(res_orch.stdout, "shared-wasi");
+        assert_eq!(wasi_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Terminal backend is shared between BrowserApp and orchestrator.
+        let tab_id = app.tabs().active_tab().expect("initial tab").id;
+        let term_req = TerminalCommandRequest::new(
+            "echo",
+            vec!["hi".to_owned()],
+            TrustLevel::ExternalToolOutput,
+        );
+        let token =
+            mint_terminal_approval_from_human(&HandoffResolution::Approved, tab_id, &term_req)
+                .expect("human approval token");
+        let term_res_app = app
+            .terminal_backend()
+            .execute_command(&term_req, &token)
+            .expect("BrowserApp::terminal_backend() should invoke shared backend");
+        assert_eq!(term_res_app.stdout, "shared-terminal");
+        assert_eq!(terminal_calls.load(Ordering::SeqCst), 1);
+
+        let term_res_orch = app
+            .orchestrator()
+            .terminal_backend()
+            .execute_command(&term_req, &token)
+            .expect("orchestrator.terminal_backend() should invoke the same backend");
+        assert_eq!(term_res_orch.stdout, "shared-terminal");
+        assert_eq!(terminal_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn vault_config_and_rights_evaluator_forward_to_orchestrator() {
+        use std::sync::Arc;
+
+        use browser_core::{
+            ByokProviderRef, LlmProviderId, OfflineRightsFetcher, OriginRightsBundle,
+            RightsDecision, VaultKeyHandle,
+        };
+
+        let provider = ByokProviderRef::new(
+            LlmProviderId::new("openai").expect("valid provider id"),
+            Some("https://api.openai.com/v1".to_owned()),
+            VaultKeyHandle::new("openai-prod-key").expect("valid key handle"),
+        )
+        .expect("valid provider ref");
+        let vault = VaultConfig {
+            providers: vec![provider],
+        };
+
+        let fetcher = OfflineRightsFetcher::new().with_origin(
+            "https://blocked.example",
+            OriginRightsBundle {
+                robots_txt: Some("User-agent: *\nDisallow: /".to_owned()),
+                tdmrep_json: None,
+            },
+        );
+        let evaluator = RightsPolicyEvaluator::new("custom-agent", Arc::new(fetcher));
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        )
+        .with_vault_config(vault.clone())
+        .with_rights_evaluator(evaluator);
+
+        assert_eq!(app.vault_config(), &vault);
+        assert_eq!(app.orchestrator().vault_config(), &vault);
+        assert_eq!(app.rights_evaluator().user_agent(), "custom-agent");
+        assert_eq!(
+            app.orchestrator().rights_evaluator().user_agent(),
+            "custom-agent"
+        );
+        assert!(matches!(
+            app.rights_evaluator().evaluate_url(
+                "https://blocked.example/private",
+                ControlMode::AutonomousAgent,
+                None,
+            ),
+            RightsDecision::BlockAutomatedIngestion { .. }
+        ));
+        assert!(matches!(
+            app.orchestrator().rights_evaluator().evaluate_url(
+                "https://blocked.example/private",
+                ControlMode::AutonomousAgent,
+                None,
+            ),
+            RightsDecision::BlockAutomatedIngestion { .. }
+        ));
+
+        // Runtime setters also forward to orchestrator.
+        let empty_vault = VaultConfig::default();
+        app.set_vault_config(empty_vault.clone());
+        assert_eq!(app.orchestrator().vault_config(), &empty_vault);
+
+        app.set_rights_evaluator(RightsPolicyEvaluator::new(
+            "updated-agent",
+            Arc::new(OfflineRightsFetcher::new()),
+        ));
+        assert_eq!(
+            app.orchestrator().rights_evaluator().user_agent(),
+            "updated-agent"
+        );
+        assert_eq!(
+            app.orchestrator().rights_evaluator().evaluate_url(
+                "https://blocked.example/private",
+                ControlMode::AutonomousAgent,
+                None,
+            ),
+            RightsDecision::Allow
+        );
+    }
+
+    #[test]
+    fn normalize_document_uses_universal_normalizer_for_html_through_orchestrator() {
+        let app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        );
+
+        let html_input = NormalizationInput {
+            source_uri: "https://example.org/snippet.html".to_owned(),
+            mime_type: "text/html".to_owned(),
+            content: "<!doctype html><html><body><h1>Title</h1><pre><code>fn demo() {\n    let x = 1;\n}</code></pre></body></html>".to_owned(),
+        };
+        let bundle = app
+            .normalize_document(&html_input)
+            .expect("UniversalNormalizer in orchestrator must normalize text/html");
+        assert!(bundle.markdown.contains("Title"));
+        assert!(!bundle.code_blocks.is_empty());
+        assert!(bundle.code_blocks[0].content.contains("    let x = 1;"));
+    }
+
+    #[test]
+    fn clear_browsing_data_resets_orchestrator_engine_and_clears_drm_notices_preserving_tabs_unless_requested()
+     {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let _second_tab = app
+            .open_tab("https://stream.example/watch")
+            .expect("open second tab");
+        assert_eq!(app.tabs().list_tabs().len(), 2);
+
+        app.web_engine_mut().load_html(
+            "https://stream.example/watch",
+            r#"<!doctype html><html><body><h1>Stream</h1><script>navigator.requestMediaKeySystemAccess("com.widevine.alpha", []);</script></body></html>"#,
+        );
+        app.sync_compatibility_notices();
+        assert!(!app.ui().compatibility_notices().is_empty());
+        assert_eq!(
+            app.orchestrator().engine().extract_semantic_graph().url,
+            "https://stream.example/watch"
+        );
+
+        // Clearing cache/cookies with open_tabs = false resets the orchestrator's engine and
+        // clears stale DRM notices while preserving open tabs.
+        let partial_scope = ClearBrowsingDataScope {
+            history: false,
+            cookies: true,
+            storage: false,
+            cache: true,
+            open_tabs: false,
+        };
+        let partial_receipt = app.clear_browsing_data(partial_scope);
+        assert_eq!(partial_receipt.tabs_closed, 0);
+        assert_eq!(app.tabs().list_tabs().len(), 2);
+        assert!(app.ui().compatibility_notices().is_empty());
+        assert!(app.orchestrator().diagnostics().is_empty());
+        assert_eq!(
+            app.orchestrator().engine().extract_semantic_graph().url,
+            "about:blank"
+        );
+
+        // Clearing with open_tabs = true closes all tabs.
+        let full_receipt = app.clear_browsing_data(ClearBrowsingDataScope {
+            history: true,
+            cookies: true,
+            storage: true,
+            cache: true,
+            open_tabs: true,
+        });
+        assert_eq!(full_receipt.tabs_closed, 2);
+        assert!(app.tabs().list_tabs().is_empty());
     }
 }

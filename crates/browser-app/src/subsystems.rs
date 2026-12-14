@@ -198,7 +198,7 @@ impl BrowserApp {
         &self,
         audience: SiteDescriptionAudience,
     ) -> SiteDescriptionReport {
-        let graph = self.web_engine.extract_semantic_graph();
+        let graph = self.orchestrator.engine().extract_semantic_graph();
         self.describe_semantic_graph(&graph, SiteDescriptionOptions::for_audience(audience))
     }
 
@@ -257,7 +257,7 @@ impl BrowserApp {
         source_lang_hint: Option<&str>,
     ) -> Result<TranslatedPageResult, WebEngineError> {
         let parsed_target = TranslationTargetLanguage::parse(requested_target_language)?;
-        let graph = self.web_engine.extract_semantic_graph();
+        let graph = self.orchestrator.engine().extract_semantic_graph();
         self.translate_semantic_graph(&graph, audience, &parsed_target, source_lang_hint)
     }
 
@@ -270,7 +270,7 @@ impl BrowserApp {
         &self,
         source_lang_hint: Option<&str>,
     ) -> Result<TranslatedPageResult, WebEngineError> {
-        let graph = self.web_engine.extract_semantic_graph();
+        let graph = self.orchestrator.engine().extract_semantic_graph();
         self.translate_semantic_graph(
             &graph,
             TranslationAudience::AiAgent,
@@ -388,7 +388,9 @@ impl BrowserApp {
         &self,
         request: &GranularScreenshotRequest,
     ) -> Result<GranularScreenshotResult, CaptureError> {
-        self.web_engine.capture_granular_screenshot(request)
+        self.orchestrator
+            .engine()
+            .capture_granular_screenshot(request)
     }
 
     /// Captures a Pure-Rust PNG screenshot matching the current UI device profile, orientation,
@@ -398,7 +400,9 @@ impl BrowserApp {
     /// Returns [`CaptureError`] if the active viewport dimensions are invalid.
     pub fn capture_viewport_screenshot(&self) -> Result<GranularScreenshotResult, CaptureError> {
         let request = self.default_granular_screenshot_request();
-        self.web_engine.capture_granular_screenshot(&request)
+        self.orchestrator
+            .engine()
+            .capture_granular_screenshot(&request)
     }
 
     /// Starts a granular Pure-Rust viewport video recording session (`FPS`, device profile,
@@ -410,7 +414,9 @@ impl BrowserApp {
         &mut self,
         request: GranularVideoRequest,
     ) -> Result<ResolvedCaptureGeometry, CaptureError> {
-        self.web_engine.start_granular_video_recording(request)
+        self.orchestrator
+            .engine_mut()
+            .start_granular_video_recording(request)
     }
 
     /// Captures a single video frame at `elapsed_ms` milliseconds into the active granular
@@ -422,7 +428,9 @@ impl BrowserApp {
         &mut self,
         elapsed_ms: u64,
     ) -> Result<CaptureOutcome, CaptureError> {
-        self.web_engine.record_granular_video_frame(elapsed_ms)
+        self.orchestrator
+            .engine_mut()
+            .record_granular_video_frame(elapsed_ms)
     }
 
     /// Stops the active granular video recording session and returns the finalized
@@ -431,6 +439,8 @@ impl BrowserApp {
     /// # Errors
     /// Returns [`RecordingError`] if no recording session is active.
     pub fn stop_granular_video_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
-        self.web_engine.stop_granular_video_recording()
+        self.orchestrator
+            .engine_mut()
+            .stop_granular_video_recording()
     }
 }

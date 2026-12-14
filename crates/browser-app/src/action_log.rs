@@ -196,7 +196,7 @@ impl BrowserApp {
         if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
             audit = audit.with_tab_id(tab_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
         Ok(report)
     }
 
@@ -248,6 +248,6 @@ impl BrowserApp {
         if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
             audit = audit.with_tab_id(tab_id);
         }
-        self.audit_sink.record(audit);
+        self.orchestrator.audit_sink().record(audit);
     }
 }

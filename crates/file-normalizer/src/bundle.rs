@@ -334,3 +334,25 @@ impl NormalizedBundle {
         })
     }
 }
+
+/// Serializes rich [`crate::video::VideoManifest`] records into pretty-printed JSON suitable
+/// for `video_manifest.json`.
+pub fn serialize_video_manifests_json(
+    manifests: &[crate::video::VideoManifest],
+) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(manifests)
+}
+
+/// Writes rich [`crate::video::VideoManifest`] records to `<output_dir>/video_manifest.json`
+/// and ensures `<output_dir>/video/` exists.
+pub fn write_video_manifests_json(
+    output_dir: &Path,
+    manifests: &[crate::video::VideoManifest],
+) -> io::Result<PathBuf> {
+    let video_dir = output_dir.join("video");
+    fs::create_dir_all(&video_dir)?;
+    let video_manifest_path = output_dir.join("video_manifest.json");
+    let json = serialize_video_manifests_json(manifests).map_err(io::Error::other)?;
+    fs::write(&video_manifest_path, json)?;
+    Ok(video_manifest_path)
+}

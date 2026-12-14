@@ -164,12 +164,14 @@ fn integration_circuit_breaker_trips_with_pure_rust_web_engine_and_resets_on_res
         tab_id: None,
     };
 
+    // SharedStateOrchestrator seeds the circuit breaker with the initial semantic root hash,
+    // so 2 identical no-op probes stay closed and the 3rd trips the breaker.
     for _ in 0..2 {
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
     }
     let err = orch
         .handle_tool_call(probe.clone())
-        .expect_err("3rd identical probe must trip circuit breaker");
+        .expect_err("3rd identical probe must trip seeded circuit breaker");
     assert_eq!(err, AgentError::CircuitBreakerTripped);
     assert_eq!(
         orch.pending_elicitation().map(|e| e.reason),

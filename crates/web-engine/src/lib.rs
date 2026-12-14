@@ -16,7 +16,7 @@ pub use adblock::AdblockContentBlocker;
 pub use adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
 pub use backend::{
     EngineError, EngineNavigationPolicy, MockWebEngine, PureRustWebEngine, SetOfMarkItem,
-    SetOfMarkOverlay, WebEngineBackend,
+    SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend,
 };
 pub use diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
@@ -30,6 +30,6 @@ pub use js::BoaJsRuntime;
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
 pub use layout::{LayoutBoundsMap, compute_layout};
 pub use semantic::{
-    AriaRole, BoundingBox, NavigationLink, NodeId, SemanticDiff, SemanticGraph, SemanticNode,
-    TokenBudgetFilter, extract_semantic_graph_from_dom,
+    AriaLive, AriaRole, AriaStates, BoundingBox, NavigationLink, NodeId, SemanticDiff,
+    SemanticGraph, SemanticNode, TokenBudgetFilter, extract_semantic_graph_from_dom,
 };

@@ -323,3 +323,83 @@ fn fuzz_boa_js_runtime_adversarial_scripts_no_panics() {
         let _ = rt.eval(&script, &ctx);
     }
 }
+
+#[test]
+fn integration_canonical_aria_ir_compact_projection_adblock_toggle_and_wasm_contract() {
+    use web_engine::{AriaLive, AriaStates, BoundingBox, MockWebEngine, NodeId, SemanticNode};
+
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/checkout",
+        r#"<html><head><title>Checkout</title></head><body>
+            <header>Store</header>
+            <main>
+                <h1>Payment</h1>
+                <div role="alert">Card number required</div>
+                <input type="checkbox" checked="checked" aria-label="Save card" />
+                <button style="width: 120px; height: 40px;">Pay</button>
+            </main>
+        </body></html>"#,
+    );
+
+    let first_diff = engine.sync_mutations();
+    assert!(!first_diff.added.is_empty());
+    assert!(engine.sync_mutations().is_empty());
+
+    let graph = engine.extract_semantic_graph();
+    assert!(graph.nodes.values().any(|n| n.role == AriaRole::Alert && n.aria_states().live == AriaLive::Assertive));
+    assert!(graph.nodes.values().any(|n| n.role == AriaRole::CheckBox && n.aria_states().checked == Some(true)));
+
+    let compact = graph.project_compact(96);
+    assert!(compact.estimated_tokens() <= 96);
+
+    // Wasm validation and unsupported diagnostic contract
+    assert!(matches!(engine.execute_wasm(b"bad"), Err(EngineError::WasmError(_))));
+    let wasm_res = engine
+        .execute_wasm(b"\0asm\x01\x00\x00\x00")
+        .expect("valid wasm magic header should return structured result");
+    assert!(!wasm_res.executed);
+    assert_eq!(wasm_res.module_size_bytes, 8);
+    assert!(engine.diagnostics().iter().any(|d| {
+        d.category == WebFeatureCategory::WebAssembly
+            && d.severity == CompatibilitySeverity::Unsupported
+    }));
+
+    // Adblock toggle and viewport-clipped Set-of-Mark on MockWebEngine
+    let mut mock = MockWebEngine::new()
+        .with_adblock(true)
+        .with_adblock_rules(vec!["tracker.example.com".to_owned()]);
+    assert!(mock.adblock_enabled());
+    assert!(matches!(
+        mock.navigate("https://tracker.example.com/pixel"),
+        Err(EngineError::RequestBlocked { .. })
+    ));
+    mock.set_adblock_enabled(false);
+    assert!(!mock.adblock_enabled());
+    mock.navigate("https://tracker.example.com/pixel")
+        .expect("disabled adblock should allow navigation");
+
+    let mut clipped_graph = mock.extract_semantic_graph();
+    clipped_graph.upsert_node(
+        SemanticNode::new(NodeId(99), AriaRole::Tab, "Billing")
+            .with_bounds(BoundingBox {
+                x: -10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 30.0,
+            })
+            .with_aria_states(&AriaStates {
+                selected: Some(true),
+                ..AriaStates::default()
+            }),
+    );
+    mock.set_graph(clipped_graph);
+    let som = mock.capture_set_of_mark(640, 480);
+    let tab_mark = som
+        .items
+        .iter()
+        .find(|i| i.node_id == NodeId(99))
+        .expect("partially visible Tab should be marked");
+    assert_eq!(tab_mark.bounds.x, 0.0);
+    assert_eq!(tab_mark.bounds.width, 70.0);
+}

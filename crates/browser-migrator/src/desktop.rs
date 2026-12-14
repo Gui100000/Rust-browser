@@ -10,21 +10,44 @@ use crate::portable::{MigrationError, PortableMigrationBundle};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopBrowserKind {
+    /// Google Chrome desktop browser.
     Chrome,
+    /// Open-source Chromium desktop browser.
     Chromium,
+    /// Mozilla Firefox desktop browser.
     Firefox,
+    /// Microsoft Edge desktop browser.
     Edge,
+    /// Brave desktop browser.
     Brave,
+    /// Apple Safari desktop browser.
     Safari,
+    /// The Browser Company's Arc desktop browser.
     Arc,
 }
 
 /// Discovered desktop browser profile directory descriptor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Implements a redacted [`fmt::Debug`] representation so local filesystem
+/// profile paths and profile names are not leaked into debug logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopProfileLocation {
+    /// Browser vendor/family that owns this profile.
     pub browser: DesktopBrowserKind,
+    /// Local display or directory name of the browser profile.
     pub profile_name: String,
+    /// Local filesystem path to the profile directory.
     pub profile_path: String,
+}
+
+impl fmt::Debug for DesktopProfileLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopProfileLocation")
+            .field("browser", &self.browser)
+            .field("profile_name", &"[REDACTED]")
+            .field("profile_path", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Non-forgeable user consent token authorizing local desktop profile (and
@@ -399,7 +422,10 @@ fn validate_profile_path_in_home(
 ///
 /// Only compiled when `feature = "desktop-profiles"` is enabled.
 pub trait DesktopProfileScraper: Send + Sync {
+    /// Discovers candidate local desktop browser profiles on the host machine.
     fn discover_profiles(&self) -> Vec<DesktopProfileLocation>;
+    /// Scrapes a validated desktop profile into a [`PortableMigrationBundle`] after
+    /// verifying explicit user `authorization`.
     fn scrape_profile(
         &self,
         location: &DesktopProfileLocation,
@@ -641,5 +667,21 @@ mod tests {
         buffer.clear();
         assert!(buffer.is_empty());
         assert_eq!(buffer.len(), 0);
+    }
+
+    #[test]
+    fn desktop_profile_location_redacts_profile_path_and_name_in_debug_output() {
+        let location = DesktopProfileLocation {
+            browser: DesktopBrowserKind::Firefox,
+            profile_name: "alice-personal-work".to_owned(),
+            profile_path: "/home/alice/.mozilla/firefox/x9y8z7.alice-personal".to_owned(),
+        };
+
+        let debug_output = format!("{location:?}");
+        assert!(debug_output.contains("DesktopProfileLocation"));
+        assert!(debug_output.contains("Firefox"));
+        assert!(!debug_output.contains("alice-personal-work"));
+        assert!(!debug_output.contains("/home/alice"));
+        assert!(!debug_output.contains("x9y8z7"));
     }
 }

@@ -240,7 +240,7 @@ impl DomDocument {
     #[must_use]
     pub fn title(&self) -> Option<String> {
         for node in &self.nodes {
-            if let DomNodeData::Element(ref el) = node.data {
+            if let DomNodeData::Element(el) = &node.data {
                 if el.tag_name == "title" {
                     let t = self.collect_text(node.id).trim().to_owned();
                     if !t.is_empty() {
@@ -285,7 +285,7 @@ impl DomDocument {
     #[must_use]
     pub fn body_or_root(&self) -> DomNodeId {
         for node in &self.nodes {
-            if let DomNodeData::Element(ref el) = node.data {
+            if let DomNodeData::Element(el) = &node.data {
                 if el.tag_name == "body" {
                     return node.id;
                 }
@@ -307,7 +307,7 @@ impl DomDocument {
         let mut styles = Vec::new();
         let mut scripts = Vec::new();
         for node in &self.nodes {
-            if let DomNodeData::Element(ref el) = node.data {
+            if let DomNodeData::Element(el) = &node.data {
                 if el.tag_name == "style" {
                     let mut css = String::new();
                     for &c in &node.children {
@@ -382,7 +382,7 @@ impl DomDocument {
             };
 
             if let Some(DomNode {
-                data: DomNodeData::Element(ref el),
+                data: DomNodeData::Element(el),
                 ..
             }) = self.nodes.get(node_id)
             {
@@ -485,7 +485,7 @@ impl DomDocument {
             let mut found = None;
             while let Some(anc_id) = current {
                 if let Some(DomNode {
-                    data: DomNodeData::Element(ref anc_el),
+                    data: DomNodeData::Element(anc_el),
                     ..
                 }) = self.nodes.get(anc_id)
                 {
@@ -620,7 +620,7 @@ impl ParsedCompoundSelector {
     }
 
     fn matches_element(&self, el: &ElementData) -> bool {
-        if let Some(ref tag) = self.tag {
+        if let Some(tag) = &self.tag {
             if !el.tag_name.eq_ignore_ascii_case(tag) {
                 return false;
             }
@@ -1237,7 +1237,7 @@ impl TreeSink for ArenaTreeSink {
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
         let st = self.state.borrow();
-        if let DomNodeData::Element(ref el) = st.nodes[*target].data {
+        if let DomNodeData::Element(el) = &st.nodes[*target].data {
             if let Some(tc) = el.template_contents {
                 return tc;
             }
@@ -1284,7 +1284,7 @@ impl TreeSink for ArenaTreeSink {
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
         let mut st = self.state.borrow_mut();
-        if let DomNodeData::Element(ref mut el) = st.nodes[*target].data {
+        if let DomNodeData::Element(el) = &mut st.nodes[*target].data {
             for attr in attrs {
                 el.attributes
                     .entry(str::to_ascii_lowercase(&attr.name.local))

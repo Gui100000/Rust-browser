@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
-use crate::diagnostics::{CompatibilityAnalyzer, CompatibilityDiagnostic};
+use crate::diagnostics::{
+    CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
+};
 use crate::dom::DomDocument;
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::compute_layout;
@@ -21,8 +23,58 @@ pub enum EngineError {
     #[error("navigation failed for {url}: {reason}")]
     NavigationFailed { url: String, reason: String },
 
+    #[error("request blocked for {url} by rule {rule}")]
+    RequestBlocked { url: String, rule: String },
+
     #[error("script evaluation failed: {0}")]
     ScriptError(String),
+
+    #[error("WebAssembly execution failed: {0}")]
+    WasmError(String),
+}
+
+/// Result of attempting to validate or execute a WebAssembly module via [`WebEngineBackend::execute_wasm`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmExecutionResult {
+    /// `true` when a Wasm runtime backend executed the module; `false` when only validated.
+    pub executed: bool,
+    /// Size of the validated WebAssembly binary in bytes.
+    pub module_size_bytes: usize,
+    /// Optional stringified output from module execution.
+    pub output: Option<String>,
+    /// Optional structured compatibility diagnostic emitted when no Wasm runtime is attached.
+    pub diagnostic: Option<CompatibilityDiagnostic>,
+}
+
+fn validate_wasm_magic(module_bytes: &[u8]) -> Result<(), EngineError> {
+    if module_bytes.len() < 4 || &module_bytes[..4] != b"\0asm" {
+        return Err(EngineError::WasmError(
+            "invalid WebAssembly module: missing \\0asm magic header".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn unsupported_wasm_diagnostic() -> CompatibilityDiagnostic {
+    CompatibilityDiagnostic {
+        category: WebFeatureCategory::WebAssembly,
+        severity: CompatibilitySeverity::Unsupported,
+        feature: "WebAssembly.instantiate".to_owned(),
+        message: "WebAssembly module validated (\\0asm), but no Pure-Rust Wasm runtime backend is attached yet."
+            .to_owned(),
+    }
+}
+
+fn push_diagnostic_dedup(
+    diagnostics: &mut Vec<CompatibilityDiagnostic>,
+    diag: CompatibilityDiagnostic,
+) {
+    if !diagnostics
+        .iter()
+        .any(|d| d.category == diag.category && d.severity == diag.severity && d.feature == diag.feature)
+    {
+        diagnostics.push(diag);
+    }
 }
 
 /// Self-contained Pure-Rust engine-level URL and SSRF navigation policy.
@@ -356,6 +408,32 @@ pub trait WebEngineBackend: Send + Sync {
 
     /// Returns any structured compatibility diagnostics collected during page load.
     fn diagnostics(&self) -> Vec<CompatibilityDiagnostic>;
+
+    /// Synchronizes pending DOM/layout mutations and returns an incremental [`SemanticDiff`].
+    fn sync_mutations(&mut self) -> SemanticDiff {
+        let current = self.extract_semantic_graph();
+        let empty = SemanticGraph::new(&current.url, &current.title);
+        empty.diff(&current)
+    }
+
+    /// Enables or disables runtime adblock / content-blocking enforcement.
+    fn set_adblock_enabled(&mut self, _enabled: bool) {}
+
+    /// Returns whether runtime adblock / content-blocking is currently enabled.
+    fn adblock_enabled(&self) -> bool {
+        false
+    }
+
+    /// Validates and executes a WebAssembly binary module (`\0asm` magic header required).
+    fn execute_wasm(&mut self, module_bytes: &[u8]) -> Result<WasmExecutionResult, EngineError> {
+        validate_wasm_magic(module_bytes)?;
+        Ok(WasmExecutionResult {
+            executed: false,
+            module_size_bytes: module_bytes.len(),
+            output: None,
+            diagnostic: Some(unsupported_wasm_diagnostic()),
+        })
+    }
 }
 
 /// Concrete 100% Pure-Rust [`WebEngineBackend`] combining `html5ever` DOM/CSS parsing,
@@ -371,6 +449,7 @@ pub struct PureRustWebEngine {
     diagnostics: Vec<CompatibilityDiagnostic>,
     js_runtime: Box<dyn JsRuntime>,
     content_blocker: Box<dyn ContentBlocker>,
+    adblock_enabled: bool,
     navigation_policy: EngineNavigationPolicy,
 }
 
@@ -403,8 +482,16 @@ impl PureRustWebEngine {
             diagnostics: Vec::new(),
             js_runtime,
             content_blocker: Box::new(NoopContentBlocker),
+            adblock_enabled: true,
             navigation_policy: EngineNavigationPolicy::default(),
         }
+    }
+
+    /// Configures whether adblock content-blocking is enabled at runtime.
+    #[must_use]
+    pub fn with_adblock(mut self, enabled: bool) -> Self {
+        self.adblock_enabled = enabled;
+        self
     }
 
     /// Configures the engine-level [`EngineNavigationPolicy`].
@@ -442,6 +529,9 @@ impl PureRustWebEngine {
     /// Checks whether a subresource request should be blocked by the configured [`ContentBlocker`].
     #[must_use]
     pub fn check_request(&self, request_url: &str, request_type: &str) -> BlockDecision {
+        if !self.adblock_enabled {
+            return BlockDecision::allow();
+        }
         self.content_blocker
             .check_request(request_url, &self.url, request_type)
     }
@@ -501,17 +591,19 @@ impl WebEngineBackend for PureRustWebEngine {
                 Ok(())
             }
             ValidatedTarget::Network(validated_url) => {
-                let decision =
-                    self.content_blocker
-                        .check_request(&validated_url, &self.url, "document");
-                if decision.blocked {
-                    return Err(EngineError::NavigationFailed {
-                        url: validated_url,
-                        reason: format!(
-                            "blocked by content blocker ({})",
-                            decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
-                        ),
-                    });
+                if self.adblock_enabled {
+                    let decision =
+                        self.content_blocker
+                            .check_request(&validated_url, &self.url, "document");
+                    if decision.blocked {
+                        return Err(EngineError::NavigationFailed {
+                            url: validated_url,
+                            reason: format!(
+                                "blocked by content blocker ({})",
+                                decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
+                            ),
+                        });
+                    }
                 }
 
                 // For remote URLs when no network fetcher is injected yet, initialize a minimal
@@ -565,6 +657,34 @@ impl WebEngineBackend for PureRustWebEngine {
     fn diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
         self.diagnostics.clone()
     }
+
+    fn sync_mutations(&mut self) -> SemanticDiff {
+        let prev = self
+            .last_snapshot
+            .replace(self.graph.clone())
+            .unwrap_or_else(|| SemanticGraph::new(&self.url, &self.graph.title));
+        prev.diff(&self.graph)
+    }
+
+    fn set_adblock_enabled(&mut self, enabled: bool) {
+        self.adblock_enabled = enabled;
+    }
+
+    fn adblock_enabled(&self) -> bool {
+        self.adblock_enabled
+    }
+
+    fn execute_wasm(&mut self, module_bytes: &[u8]) -> Result<WasmExecutionResult, EngineError> {
+        validate_wasm_magic(module_bytes)?;
+        let diag = unsupported_wasm_diagnostic();
+        push_diagnostic_dedup(&mut self.diagnostics, diag.clone());
+        Ok(WasmExecutionResult {
+            executed: false,
+            module_size_bytes: module_bytes.len(),
+            output: None,
+            diagnostic: Some(diag),
+        })
+    }
 }
 
 fn build_set_of_mark_overlay(
@@ -578,23 +698,39 @@ fn build_set_of_mark_overlay(
     let vh = viewport_height as f32;
 
     for node in graph.nodes.values() {
-        if node.role.is_interactive() {
-            if let Some(bounds) = node.bounds {
-                if bounds.width > 0.0
-                    && bounds.height > 0.0
-                    && bounds.x < vw
-                    && bounds.y < vh
-                {
-                    items.push(SetOfMarkItem {
-                        mark_id,
-                        node_id: node.id,
-                        bounds,
-                        role: node.role.clone(),
-                        label: node.text.clone(),
-                    });
-                    mark_id += 1;
-                }
-            }
+        if !node.role.is_interactive() || node.is_hidden() {
+            continue;
+        }
+        let Some(bounds) = node.bounds else {
+            continue;
+        };
+        if !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width <= 0.0
+            || bounds.height <= 0.0
+        {
+            continue;
+        }
+        let x1 = bounds.x.max(0.0);
+        let y1 = bounds.y.max(0.0);
+        let x2 = (bounds.x + bounds.width).min(vw);
+        let y2 = (bounds.y + bounds.height).min(vh);
+        if x2 > x1 && y2 > y1 {
+            items.push(SetOfMarkItem {
+                mark_id,
+                node_id: node.id,
+                bounds: BoundingBox {
+                    x: x1,
+                    y: y1,
+                    width: x2 - x1,
+                    height: y2 - y1,
+                },
+                role: node.role.clone(),
+                label: node.text.clone(),
+            });
+            mark_id += 1;
         }
     }
 
@@ -610,7 +746,10 @@ fn build_set_of_mark_overlay(
 pub struct MockWebEngine {
     url: String,
     graph: SemanticGraph,
+    last_snapshot: Option<SemanticGraph>,
     diagnostics: Vec<CompatibilityDiagnostic>,
+    adblock_enabled: bool,
+    adblock_rules: Vec<String>,
     navigation_policy: EngineNavigationPolicy,
 }
 
@@ -627,9 +766,26 @@ impl MockWebEngine {
         Self {
             url: "about:blank".to_owned(),
             graph: SemanticGraph::new("about:blank", "Blank"),
+            last_snapshot: None,
             diagnostics: Vec::new(),
+            adblock_enabled: true,
+            adblock_rules: Vec::new(),
             navigation_policy: EngineNavigationPolicy::default(),
         }
+    }
+
+    /// Configures whether adblock request filtering is enabled.
+    #[must_use]
+    pub fn with_adblock(mut self, enabled: bool) -> Self {
+        self.adblock_enabled = enabled;
+        self
+    }
+
+    /// Configures substring URL block rules evaluated when adblock is enabled.
+    #[must_use]
+    pub fn with_adblock_rules(mut self, rules: Vec<String>) -> Self {
+        self.adblock_rules = rules;
+        self
     }
 
     /// Configures the engine-level [`EngineNavigationPolicy`].
@@ -657,6 +813,18 @@ impl WebEngineBackend for MockWebEngine {
             ValidatedTarget::AboutBlank => "about:blank".to_owned(),
             ValidatedTarget::Network(u) | ValidatedTarget::LocalFile { url: u, .. } => u,
         };
+        if self.adblock_enabled {
+            if let Some(rule) = self
+                .adblock_rules
+                .iter()
+                .find(|rule| !rule.is_empty() && validated_url.contains(rule.as_str()))
+            {
+                return Err(EngineError::RequestBlocked {
+                    url: validated_url,
+                    rule: rule.clone(),
+                });
+            }
+        }
         self.url = validated_url.clone();
         let mut graph = SemanticGraph::new(validated_url.clone(), format!("Page: {validated_url}"));
         graph.upsert_node(SemanticNode {
@@ -712,6 +880,34 @@ impl WebEngineBackend for MockWebEngine {
 
     fn diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
         self.diagnostics.clone()
+    }
+
+    fn sync_mutations(&mut self) -> SemanticDiff {
+        let prev = self
+            .last_snapshot
+            .replace(self.graph.clone())
+            .unwrap_or_else(|| SemanticGraph::new(&self.url, &self.graph.title));
+        prev.diff(&self.graph)
+    }
+
+    fn set_adblock_enabled(&mut self, enabled: bool) {
+        self.adblock_enabled = enabled;
+    }
+
+    fn adblock_enabled(&self) -> bool {
+        self.adblock_enabled
+    }
+
+    fn execute_wasm(&mut self, module_bytes: &[u8]) -> Result<WasmExecutionResult, EngineError> {
+        validate_wasm_magic(module_bytes)?;
+        let diag = unsupported_wasm_diagnostic();
+        push_diagnostic_dedup(&mut self.diagnostics, diag.clone());
+        Ok(WasmExecutionResult {
+            executed: false,
+            module_size_bytes: module_bytes.len(),
+            output: None,
+            diagnostic: Some(diag),
+        })
     }
 }
 
@@ -1012,5 +1208,211 @@ mod tests {
             after_resize_som,
             build_set_of_mark_overlay(&engine.graph, 200, 150)
         );
+    }
+
+    #[test]
+    fn capture_set_of_mark_clips_to_viewport_excludes_hidden_and_marks_all_interactive_roles() {
+        use crate::semantic::AriaStates;
+
+        let mut engine = MockWebEngine::new();
+        let mut graph = SemanticGraph::new("https://example.org/som", "SoM");
+
+        // Partially visible on left/top edge -> clipped to (0, 0, 60, 30)
+        graph.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::CheckBox, "Agree").with_bounds(BoundingBox {
+                x: -40.0,
+                y: -10.0,
+                width: 100.0,
+                height: 40.0,
+            }),
+        );
+        // Partially visible on right/bottom edge of 400x300 -> clipped to (350, 270, 50, 30)
+        graph.upsert_node(
+            SemanticNode::new(NodeId(2), AriaRole::Radio, "Option A").with_bounds(BoundingBox {
+                x: 350.0,
+                y: 270.0,
+                width: 120.0,
+                height: 60.0,
+            }),
+        );
+        // Fully visible ComboBox and Tab
+        graph.upsert_node(
+            SemanticNode::new(NodeId(3), AriaRole::ComboBox, "Country").with_bounds(BoundingBox {
+                x: 20.0,
+                y: 80.0,
+                width: 140.0,
+                height: 32.0,
+            }),
+        );
+        graph.upsert_node(
+            SemanticNode::new(NodeId(4), AriaRole::Tab, "General").with_bounds(BoundingBox {
+                x: 20.0,
+                y: 120.0,
+                width: 90.0,
+                height: 28.0,
+            }),
+        );
+        // Off-screen (negative) -> excluded
+        graph.upsert_node(
+            SemanticNode::new(NodeId(5), AriaRole::Button, "Scrolled Above").with_bounds(
+                BoundingBox {
+                    x: 10.0,
+                    y: -80.0,
+                    width: 100.0,
+                    height: 40.0,
+                },
+            ),
+        );
+        // Off-screen (beyond viewport) -> excluded
+        graph.upsert_node(
+            SemanticNode::new(NodeId(6), AriaRole::Button, "Below Fold").with_bounds(BoundingBox {
+                x: 10.0,
+                y: 320.0,
+                width: 100.0,
+                height: 40.0,
+            }),
+        );
+        // Hidden interactive node -> excluded
+        graph.upsert_node(
+            SemanticNode::new(NodeId(7), AriaRole::Button, "Hidden CTA")
+                .with_bounds(BoundingBox {
+                    x: 50.0,
+                    y: 50.0,
+                    width: 100.0,
+                    height: 30.0,
+                })
+                .with_aria_states(&AriaStates {
+                    hidden: true,
+                    ..AriaStates::default()
+                }),
+        );
+
+        engine.set_graph(graph);
+        let som = engine.capture_set_of_mark(400, 300);
+
+        assert_eq!(som.items.len(), 4);
+        assert_eq!(som.items[0].role, AriaRole::CheckBox);
+        assert_eq!(
+            som.items[0].bounds,
+            BoundingBox {
+                x: 0.0,
+                y: 0.0,
+                width: 60.0,
+                height: 30.0,
+            }
+        );
+        assert_eq!(som.items[1].role, AriaRole::Radio);
+        assert_eq!(
+            som.items[1].bounds,
+            BoundingBox {
+                x: 350.0,
+                y: 270.0,
+                width: 50.0,
+                height: 30.0,
+            }
+        );
+        assert_eq!(som.items[2].role, AriaRole::ComboBox);
+        assert_eq!(som.items[3].role, AriaRole::Tab);
+    }
+
+    #[test]
+    fn sync_mutations_tracks_incremental_diffs_on_pure_and_mock_engines() {
+        let mut pure = PureRustWebEngine::new();
+        pure.load_html(
+            "https://example.org/sync",
+            "<html><body><button>Initial</button></body></html>",
+        );
+        let first = pure.sync_mutations();
+        assert!(!first.added.is_empty());
+        assert!(pure.sync_mutations().is_empty());
+
+        pure.load_html(
+            "https://example.org/sync",
+            "<html><body><button>Updated</button></body></html>",
+        );
+        let second = pure.sync_mutations();
+        assert!(second.modified.iter().any(|n| n.text == "Updated"));
+
+        let mut mock = MockWebEngine::new();
+        mock.navigate("https://example.org/a").expect("nav");
+        let m1 = mock.sync_mutations();
+        assert_eq!(m1.added.len(), 2);
+        assert!(mock.sync_mutations().is_empty());
+
+        let mut updated = mock.extract_semantic_graph();
+        updated.upsert_node(SemanticNode::new(NodeId(2), AriaRole::Button, "Done"));
+        mock.set_graph(updated);
+        let m2 = mock.sync_mutations();
+        assert_eq!(m2.modified.len(), 1);
+        assert_eq!(m2.modified[0].text, "Done");
+    }
+
+    #[test]
+    fn adblock_toggle_gates_and_bypasses_request_blocking() {
+        let mut mock = MockWebEngine::new()
+            .with_adblock(true)
+            .with_adblock_rules(vec!["ads.example.com".to_owned()]);
+        assert!(mock.adblock_enabled());
+        assert!(matches!(
+            mock.navigate("https://ads.example.com/banner"),
+            Err(EngineError::RequestBlocked { .. })
+        ));
+
+        mock.set_adblock_enabled(false);
+        assert!(!mock.adblock_enabled());
+        mock.navigate("https://ads.example.com/banner")
+            .expect("disabling adblock should bypass block rules");
+        assert_eq!(mock.current_url(), "https://ads.example.com/banner");
+
+        struct AlwaysBlock;
+        impl ContentBlocker for AlwaysBlock {
+            fn check_request(&self, _: &str, _: &str, _: &str) -> BlockDecision {
+                BlockDecision::block("always-block")
+            }
+        }
+
+        let mut pure = PureRustWebEngine::new().with_content_blocker(Box::new(AlwaysBlock));
+        assert!(pure.adblock_enabled());
+        assert!(pure.check_request("https://ads.example.com/x.js", "script").blocked);
+        assert!(pure.navigate("https://ads.example.com/page").is_err());
+
+        pure.set_adblock_enabled(false);
+        assert!(!pure.adblock_enabled());
+        assert!(!pure.check_request("https://ads.example.com/x.js", "script").blocked);
+        pure.navigate("https://ads.example.com/page")
+            .expect("disabling adblock on PureRustWebEngine should allow navigation");
+    }
+
+    #[test]
+    fn execute_wasm_validates_magic_header_and_records_unsupported_diagnostic() {
+        let valid_wasm = b"\0asm\x01\x00\x00\x00";
+
+        let mut pure = PureRustWebEngine::new();
+        assert!(matches!(pure.execute_wasm(b""), Err(EngineError::WasmError(_))));
+        assert!(matches!(
+            pure.execute_wasm(b"not-wasm"),
+            Err(EngineError::WasmError(_))
+        ));
+        let pure_res = pure
+            .execute_wasm(valid_wasm)
+            .expect("valid wasm magic header should return structured result");
+        assert!(!pure_res.executed);
+        assert_eq!(pure_res.module_size_bytes, valid_wasm.len());
+        assert!(pure.diagnostics().iter().any(|d| {
+            d.category == WebFeatureCategory::WebAssembly
+                && d.severity == CompatibilitySeverity::Unsupported
+        }));
+
+        let mut mock = MockWebEngine::new();
+        assert!(matches!(mock.execute_wasm(b"\0as"), Err(EngineError::WasmError(_))));
+        let mock_res = mock
+            .execute_wasm(valid_wasm)
+            .expect("valid wasm magic header should return structured result");
+        assert!(!mock_res.executed);
+        assert_eq!(mock_res.module_size_bytes, valid_wasm.len());
+        assert!(mock.diagnostics().iter().any(|d| {
+            d.category == WebFeatureCategory::WebAssembly
+                && d.severity == CompatibilitySeverity::Unsupported
+        }));
     }
 }

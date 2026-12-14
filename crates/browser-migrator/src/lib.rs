@@ -4,8 +4,10 @@
 //!   desktop filesystem or OS keyring assumptions.
 //! - `desktop`: Enabled only when the `desktop-profiles` Cargo feature is active.
 
+/// Feature-gated desktop local browser profile discovery, validation, and scraping.
 #[cfg(feature = "desktop-profiles")]
 pub mod desktop;
+/// Cross-platform portable JSON migration bundles and validation boundaries.
 pub mod portable;
 
 /// Indicates whether desktop local profile scraping is compiled into this build.

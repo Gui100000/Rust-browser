@@ -1,9 +1,8 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
-
 use serde::{Deserialize, Serialize};
 
 use crate::device::DeviceFormFactor;
 use crate::error::CoreError;
+use crate::url_policy::NavigationPolicy;
 
 /// Minimum permitted consecutive non-mutating repeats before tripping the circuit breaker.
 pub const MIN_CIRCUIT_BREAKER_REPEATS: u32 = 1;
@@ -11,198 +10,18 @@ pub const MIN_CIRCUIT_BREAKER_REPEATS: u32 = 1;
 /// Maximum permitted consecutive non-mutating repeats before tripping the circuit breaker.
 pub const MAX_CIRCUIT_BREAKER_REPEATS: u32 = 20;
 
-/// Returns `true` if an IPv4 address targets loopback, private, link-local, or otherwise non-public space.
-fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    let is_this_network = octets[0] == 0;
-    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-    let is_reserved = octets[0] >= 240;
-
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || is_this_network
-        || is_cgnat
-        || is_reserved
-}
-
-/// Returns `true` if an IPv6 address targets loopback, link-local, unique-local, multicast,
-/// unspecified, or a forbidden IPv4-mapped/IPv4-compatible address.
-fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
-    let first_segment = ip.segments()[0];
-    let is_unique_local = (first_segment & 0xfe00) == 0xfc00;
-    let is_link_local = (first_segment & 0xffc0) == 0xfe80;
-
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_forbidden_ipv4(v4);
-    }
-    if let Some(v4) = ip.to_ipv4() {
-        return is_forbidden_ipv4(v4);
-    }
-
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || is_unique_local
-        || is_link_local
-}
-
 /// Validates that a URL is safe for browser navigation, homepages, bookmarks, or history entries.
 ///
 /// Permits only `about:blank` or `http://` / `https://` URLs targeting public, non-loopback,
 /// non-private, and non-link-local hosts.
 pub fn validate_safe_url(raw: &str) -> Result<(), CoreError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::ConfigError("URL must not be empty".to_owned()));
-    }
-    if trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return Err(CoreError::ConfigError(
-            "URL must not contain control characters".to_owned(),
-        ));
-    }
-    if trimmed.eq_ignore_ascii_case("about:blank") {
-        return Ok(());
-    }
-
-    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        &trimmed[7..]
-    } else {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' uses a disallowed scheme; only 'about:blank', 'http://', and 'https://' are permitted"
-        )));
-    };
-
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' is missing a host"
-        )));
-    }
-    if authority.contains('\\') || authority.chars().any(char::is_whitespace) {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' contains invalid characters in authority"
-        )));
-    }
-
-    let hostport = match authority.rsplit_once('@') {
-        Some((_, hp)) => hp,
-        None => authority,
-    };
-    if hostport.is_empty() {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' is missing a host"
-        )));
-    }
-
-    if let Some(after_open) = hostport.strip_prefix('[') {
-        let Some((ipv6_str, remainder)) = after_open.split_once(']') else {
-            return Err(CoreError::ConfigError(format!(
-                "URL '{trimmed}' has an unterminated IPv6 literal"
-            )));
-        };
-        if !remainder.is_empty() {
-            let Some(port_str) = remainder.strip_prefix(':') else {
-                return Err(CoreError::ConfigError(format!(
-                    "URL '{trimmed}' has an invalid IPv6 host/port separator"
-                )));
-            };
-            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
-                return Err(CoreError::ConfigError(format!(
-                    "URL '{trimmed}' has an invalid port"
-                )));
-            }
-        }
-        if ipv6_str.contains('%') {
-            return Err(CoreError::ConfigError(format!(
-                "URL '{trimmed}' uses a zone-scoped IPv6 address"
-            )));
-        }
-        let ip = ipv6_str.parse::<Ipv6Addr>().map_err(|_| {
-            CoreError::ConfigError(format!("URL '{trimmed}' has an invalid IPv6 address"))
-        })?;
-        if is_forbidden_ipv6(ip) {
-            return Err(CoreError::ConfigError(format!(
-                "URL '{trimmed}' targets a forbidden IPv6 address"
-            )));
-        }
-        return Ok(());
-    }
-
-    let host = match hostport.rsplit_once(':') {
-        Some((h, port_str)) => {
-            if port_str.is_empty()
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
-                || port_str.parse::<u16>().is_err()
-            {
-                return Err(CoreError::ConfigError(format!(
-                    "URL '{trimmed}' has an invalid port or unbracketed IPv6 host"
-                )));
-            }
-            h
-        }
-        None => hostport,
-    };
-
-    if host.is_empty() || host.contains([':', '[', ']', '%']) {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' has an invalid host"
-        )));
-    }
-
-    let normalized = host.to_ascii_lowercase();
-    let normalized = normalized.trim_end_matches('.');
-    if normalized.is_empty() {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' has an empty host"
-        )));
-    }
-
-    if normalized == "localhost"
-        || normalized.ends_with(".localhost")
-        || normalized == "ip6-localhost"
-        || normalized == "ip6-loopback"
-    {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' targets a loopback hostname"
-        )));
-    }
-
-    if let Ok(ipv4) = normalized.parse::<Ipv4Addr>() {
-        if is_forbidden_ipv4(ipv4) {
-            return Err(CoreError::ConfigError(format!(
-                "URL '{trimmed}' targets a forbidden IPv4 address"
-            )));
-        }
-        return Ok(());
-    }
-
-    if normalized.split('.').any(str::is_empty) {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' contains an empty domain label"
-        )));
-    }
-
-    // Reject non-canonical numeric IPv4 representations (decimal, octal, hex, or shorthand
-    // forms like 127.1, 0177.0.0.1, 0x7f000001, or 2130706433). Valid public DNS TLDs
-    // never begin with an ASCII digit.
-    if normalized
-        .rsplit('.')
-        .next()
-        .is_some_and(|last_label| last_label.bytes().next().is_some_and(|b| b.is_ascii_digit()))
-    {
-        return Err(CoreError::ConfigError(format!(
-            "URL '{trimmed}' uses a non-canonical numeric host"
-        )));
-    }
-
-    Ok(())
+    NavigationPolicy::default()
+        .validate_url(raw)
+        .map(|_| ())
+        .map_err(|err| match err {
+            CoreError::NavigationBlocked(reason) => CoreError::ConfigError(reason),
+            other => other,
+        })
 }
 
 /// Runtime execution mode for the unified browser entrypoint.
@@ -263,6 +82,8 @@ pub struct BrowserConfig {
     pub form_factor_override: Option<DeviceFormFactor>,
     pub privacy: PrivacyConfig,
     pub agent: AgentConfig,
+    #[serde(default)]
+    pub navigation: NavigationPolicy,
 }
 
 impl Default for BrowserConfig {
@@ -273,6 +94,7 @@ impl Default for BrowserConfig {
             form_factor_override: None,
             privacy: PrivacyConfig::default(),
             agent: AgentConfig::default(),
+            navigation: NavigationPolicy::default(),
         }
     }
 }
@@ -473,5 +295,28 @@ mod tests {
             BrowserConfig::from_toml(&toml),
             Err(CoreError::ConfigError(_))
         ));
+    }
+
+    #[test]
+    fn legacy_toml_without_navigation_section_deserializes_with_default_policy() {
+        let legacy_toml = r#"
+            execution_mode = "gui"
+            default_homepage = "https://example.org"
+
+            [privacy]
+            adblock_enabled = true
+            strict_taint_firewall = true
+            send_do_not_track = true
+
+            [agent]
+            circuit_breaker_max_repeats = 3
+            zero_token_sleep_enabled = true
+            incremental_semantic_diff = true
+        "#;
+        let parsed = BrowserConfig::from_toml(legacy_toml)
+            .expect("legacy TOML without [navigation] should parse");
+        assert_eq!(parsed.navigation, NavigationPolicy::default());
+        assert!(parsed.navigation.block_private_networks);
+        assert!(parsed.navigation.allowed_file_roots.is_empty());
     }
 }

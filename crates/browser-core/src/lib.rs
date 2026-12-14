@@ -11,6 +11,7 @@ pub mod error;
 pub mod handoff;
 pub mod tab;
 pub mod taint;
+pub mod url_policy;
 
 pub use circuit_breaker::{AntiLoopCircuitBreaker, CircuitBreakerStatus, MerkleCircuitBreaker};
 pub use config::{AgentConfig, BrowserConfig, ExecutionMode, PrivacyConfig};
@@ -21,3 +22,4 @@ pub use tab::{InMemoryTabManager, SessionId, TabId, TabManager, TabState, TabSum
 pub use taint::{
     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,
 };
+pub use url_policy::{NavigationPolicy, UrlPolicy, ValidatedUrl};

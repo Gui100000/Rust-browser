@@ -1,7 +1,7 @@
 use browser_core::{
-    ActionSensitivity, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode,
-    DefaultTaintFirewall, HandoffController, HandoffReason, MerkleCircuitBreaker, TabId,
-    TaintDecision, TaintFirewall, TrustLevel,
+    ActionSensitivity, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode, CoreError,
+    DefaultTaintFirewall, HandoffController, HandoffReason, MerkleCircuitBreaker, NavigationPolicy,
+    TabId, TaintDecision, TaintFirewall, TrustLevel, ValidatedUrl,
 };
 use serde_json::json;
 use web_engine::{SemanticGraph, WebEngineBackend};
@@ -107,11 +107,12 @@ const fn classify_grounding_request(_request: &GroundingRequest) -> ActionSensit
 }
 
 /// Coordinates shared browser state across MCP, CDP, and headless grounding while enforcing
-/// taint firewall boundaries, Zero-Token Sleep, and the 3-action anti-loop circuit breaker.
+/// navigation policy, taint firewall boundaries, Zero-Token Sleep, and the 3-action anti-loop circuit breaker.
 pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     engine: E,
     handoff: HandoffController,
     taint_firewall: Box<dyn TaintFirewall>,
+    navigation_policy: NavigationPolicy,
     circuit_breaker: MerkleCircuitBreaker,
     last_graph: SemanticGraph,
     subscriptions: Vec<McpResourceSubscription>,
@@ -121,30 +122,60 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
 
 impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     /// Creates a new shared-state orchestrator wrapping a [`WebEngineBackend`] with a strict
-    /// [`DefaultTaintFirewall`].
+    /// [`DefaultTaintFirewall`] and default [`NavigationPolicy`].
     #[must_use]
     pub fn new(engine: E, initial_mode: ControlMode) -> Self {
-        Self::with_taint_firewall(engine, initial_mode, DefaultTaintFirewall::new(true))
+        Self::with_policies(
+            engine,
+            initial_mode,
+            DefaultTaintFirewall::new(true),
+            NavigationPolicy::default(),
+        )
     }
 
-    /// Creates a new shared-state orchestrator with an explicitly injected [`TaintFirewall`].
+    /// Creates a new shared-state orchestrator with an explicitly injected [`TaintFirewall`]
+    /// and default [`NavigationPolicy`].
     #[must_use]
     pub fn with_taint_firewall<F: TaintFirewall + 'static>(
         engine: E,
         initial_mode: ControlMode,
         taint_firewall: F,
     ) -> Self {
+        Self::with_policies(
+            engine,
+            initial_mode,
+            taint_firewall,
+            NavigationPolicy::default(),
+        )
+    }
+
+    /// Creates a new shared-state orchestrator with explicit [`TaintFirewall`] and [`NavigationPolicy`].
+    #[must_use]
+    pub fn with_policies<F: TaintFirewall + 'static>(
+        engine: E,
+        initial_mode: ControlMode,
+        taint_firewall: F,
+        navigation_policy: NavigationPolicy,
+    ) -> Self {
         let initial_graph = engine.extract_semantic_graph();
         Self {
             engine,
             handoff: HandoffController::new(initial_mode, true),
             taint_firewall: Box::new(taint_firewall),
+            navigation_policy,
             circuit_breaker: MerkleCircuitBreaker::default(),
             last_graph: initial_graph,
             subscriptions: Vec::new(),
             next_subscription_id: 1,
             pending_elicitation: None,
         }
+    }
+
+    /// Overrides the configured [`NavigationPolicy`].
+    #[must_use]
+    pub fn with_navigation_policy(mut self, policy: NavigationPolicy) -> Self {
+        self.navigation_policy = policy;
+        self
     }
 
     /// Returns a shared reference to the [`HandoffController`].
@@ -157,6 +188,21 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     #[must_use]
     pub fn taint_firewall(&self) -> &dyn TaintFirewall {
         self.taint_firewall.as_ref()
+    }
+
+    /// Returns a shared reference to the configured [`NavigationPolicy`].
+    #[must_use]
+    pub const fn navigation_policy(&self) -> &NavigationPolicy {
+        &self.navigation_policy
+    }
+
+    fn validate_navigation_url(&self, raw: &str) -> Result<ValidatedUrl, AgentError> {
+        self.navigation_policy
+            .validate_url(raw)
+            .map_err(|err| match err {
+                CoreError::NavigationBlocked(reason) => AgentError::NavigationBlocked(reason),
+                other => AgentError::Core(other),
+            })
     }
 
     /// Transitions the active [`ControlMode`] and synchronizes MCP resource subscription pause flags.
@@ -247,19 +293,25 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
 
+        let validated_nav_url = if call.tool_name == "navigate" {
+            if let Some(url) = call.arguments.get("url").and_then(serde_json::Value::as_str) {
+                Some(self.validate_navigation_url(url)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let sensitivity = classify_mcp_tool(call.tool_name.as_str());
         self.enforce_taint_policy(call.trust, sensitivity, TabId(1))?;
 
         match call.tool_name.as_str() {
             "navigate" => {
-                let url = call
-                    .arguments
-                    .get("url")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        AgentError::Protocol("navigate requires string argument `url`".to_owned())
-                    })?;
-                self.engine.navigate(url)?;
+                let validated = validated_nav_url.ok_or_else(|| {
+                    AgentError::Protocol("navigate requires string argument `url`".to_owned())
+                })?;
+                self.engine.navigate(validated.as_str())?;
                 let current = self.engine.extract_semantic_graph();
                 let diff = self.last_graph.diff(&current);
                 self.check_circuit_breaker(diff.current_root_hash)?;
@@ -333,19 +385,25 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
 
+        let validated_nav_url = if command.method == "Page.navigate" {
+            if let Some(url) = command.params.get("url").and_then(serde_json::Value::as_str) {
+                Some(self.validate_navigation_url(url)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let sensitivity = classify_cdp_method(command.method.as_str());
         self.enforce_taint_policy(command.trust, sensitivity, TabId(1))?;
 
         match command.method.as_str() {
             "Page.navigate" => {
-                let url = command
-                    .params
-                    .get("url")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        AgentError::Protocol("Page.navigate requires `url`".to_owned())
-                    })?;
-                self.engine.navigate(url)?;
+                let validated = validated_nav_url.ok_or_else(|| {
+                    AgentError::Protocol("Page.navigate requires `url`".to_owned())
+                })?;
+                self.engine.navigate(validated.as_str())?;
                 let current = self.engine.extract_semantic_graph();
                 let root_hash = current.merkle_root_hash();
                 self.check_circuit_breaker(root_hash)?;
@@ -368,10 +426,12 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
 
+        let validated = self.validate_navigation_url(&request.url)?;
+
         let sensitivity = classify_grounding_request(&request);
         self.enforce_taint_policy(request.trust, sensitivity, TabId(1))?;
 
-        self.engine.navigate(&request.url)?;
+        self.engine.navigate(validated.as_str())?;
         let current = self.engine.extract_semantic_graph();
         let diff = self.last_graph.diff(&current);
         self.check_circuit_breaker(diff.current_root_hash)?;
@@ -928,5 +988,75 @@ mod tests {
         assert!(orch.handoff().can_emit_agent_updates());
         assert!(orch.pending_elicitation().is_none());
         assert!(orch.subscriptions.iter().all(|s| !s.paused_for_human));
+    }
+
+    #[test]
+    fn navigation_policy_blocks_ssrf_and_dangerous_schemes_across_mcp_cdp_and_grounding() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        let initial_url = orch.engine.current_url().to_owned();
+
+        let forbidden_urls = [
+            "file:///tmp/ssrf-marker",
+            "data:text/html,test",
+            "javascript:void(0)",
+            "http://127.0.0.1:1/ssrf-marker",
+            "http://[::1]/ssrf-marker",
+            "http://[::ffff:127.0.0.1]/ssrf-marker",
+            "http://169.254.169.254/ssrf-marker",
+            "http://10.0.0.1/ssrf-marker",
+            "http://192.168.1.1/ssrf-marker",
+            "http://localhost/admin",
+            "http://service.local/",
+            "http://metadata.google.internal/",
+        ];
+
+        for trust in [TrustLevel::UserDirect, TrustLevel::UntrustedWebContent] {
+            for bad_url in forbidden_urls {
+                let mcp_err = orch
+                    .handle_tool_call(McpToolCall {
+                        tool_name: "navigate".to_owned(),
+                        arguments: json!({ "url": bad_url }),
+                        trust,
+                    })
+                    .expect_err(&format!("MCP navigate must block '{bad_url}'"));
+                assert!(
+                    matches!(mcp_err, AgentError::NavigationBlocked(_)),
+                    "expected NavigationBlocked for MCP '{bad_url}', got {mcp_err:?}"
+                );
+
+                let cdp_err = orch
+                    .dispatch_cdp(CdpCommand {
+                        id: 1,
+                        method: "Page.navigate".to_owned(),
+                        params: json!({ "url": bad_url }),
+                        trust,
+                    })
+                    .expect_err(&format!("CDP Page.navigate must block '{bad_url}'"));
+                assert!(
+                    matches!(cdp_err, AgentError::NavigationBlocked(_)),
+                    "expected NavigationBlocked for CDP '{bad_url}', got {cdp_err:?}"
+                );
+
+                let ground_err = orch
+                    .ground(GroundingRequest {
+                        url: bad_url.to_owned(),
+                        include_set_of_mark: false,
+                        viewport_width: 1280,
+                        viewport_height: 720,
+                        trust,
+                    })
+                    .expect_err(&format!("ground must block '{bad_url}'"));
+                assert!(
+                    matches!(ground_err, AgentError::NavigationBlocked(_)),
+                    "expected NavigationBlocked for ground '{bad_url}', got {ground_err:?}"
+                );
+            }
+        }
+
+        // Engine URL and handoff state must remain untouched
+        assert_eq!(orch.engine.current_url(), initial_url);
+        assert!(orch.pending_elicitation().is_none());
+        assert!(orch.handoff().can_emit_agent_updates());
     }
 }

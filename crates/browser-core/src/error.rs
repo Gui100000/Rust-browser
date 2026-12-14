@@ -24,4 +24,8 @@ pub enum CoreError {
     /// Invalid state transition requested.
     #[error("invalid state transition: {0}")]
     InvalidTransition(String),
+
+    /// Navigation target was rejected by the URL/SSRF security policy.
+    #[error("navigation blocked by policy: {0}")]
+    NavigationBlocked(String),
 }

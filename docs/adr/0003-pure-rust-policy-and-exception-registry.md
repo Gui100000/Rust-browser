@@ -1,0 +1,86 @@
+# ADR 0003: Pure-Rust Dependency Policy, Canonical Ownership & Exception Registry
+
+- **Status:** Accepted
+- **Date:** 2026-12-14
+- **Deciders:** Gui100000 / Rust-browser Architecture Team (`JZkj9YHKRYk`)
+
+---
+
+## Context
+
+**Rust-browser** enforces a **100% Pure Rust** runtime and strict permissive licensing via [`deny.toml`](../../deny.toml) and [`README.md`](../../README.md). As Phase 2–4 work expanded across web rendering, document normalization, profile migration, and TLS/WASI planning, conflicting proposals emerged across planning loops:
+
+- Rejected proposals to add global `MPL-2.0` approval in `deny.toml` `[licenses].allow`.
+- Rejected proposals for uncoordinated C/C++ FFI exceptions (such as `rusqlite`, `ring`, `aws-lc-sys`, `libsqlite3-sys`, or `yeslogic-fontconfig-sys`) without feature gating or exit criteria.
+- Rejected proposals for out-of-process external C++ browser engine fallbacks (Blink/Chromium/V8/Gecko IPC adapters).
+- Maintaining divergent crate lists for potential future Servo/`blitz-dom` license exceptions across separate governance specs.
+
+Without a single canonical policy owner and a formal exception registry, parallel PRs and loop assessments risk silently eroding the Pure-Rust and permissive-licensing invariants established in [ADR 0001](./0001-pure-rust-workspace-boundaries.md).
+
+## Decision
+
+### 1. Single Canonical Policy Owner
+
+- **Architecture (`JZkj9YHKRYk`)** is the **single canonical owner** of [`deny.toml`](../../deny.toml) policy rules, `[licenses].allow`, `[licenses].exceptions`, and `[bans].deny`.
+- All other engineering loops and contributor PRs must reference [`deny.toml`](../../deny.toml), [`repo-state.json`](../../repo-state.json), and this ADR rather than introducing separate or conflicting dependency policies.
+
+### 2. Authoritative Rules Enforced in `deny.toml`
+
+The following rules are authoritative and currently enforced in [`deny.toml`](../../deny.toml):
+
+1. **Zero C/C++ `-sys` Crates in Default Builds:**
+   - `deny.toml` scans the workspace with `[graph] all-features = true` and `no-default-features = false`.
+   - Workspace dependencies in [`Cargo.toml`](../../Cargo.toml) use `default-features = false` with explicit Pure-Rust feature flags.
+   - Default workspace builds and mobile portable builds (`--no-default-features`) must resolve with **zero** C/C++ `-sys`, `cc`, `cmake`, or `bindgen` crates.
+   - Currently banned in `deny.toml` `[bans].deny`:
+     - Build toolchains & header generators: `cc`, `cmake`, `bindgen`
+     - TLS & crypto C/assembly FFI: `openssl-sys`, `native-tls`, `aws-lc-sys`, `ring`
+     - C++ JS/OCR runtimes: `deno_core`, `v8`, `tesseract-sys`
+     - Native system-library FFI: `zstd-sys`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`
+2. **Permissive Global Licenses (No Global `MPL-2.0`):**
+   - `deny.toml` `[licenses].allow` permits only permissive licenses: `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`.
+   - Additional permissive SPDX licenses (such as `BSL-1.0` or `CDLA-Permissive-2.0`) are **not** globally enabled today and may only be added via an explicit Architecture-reviewed PR updating `deny.toml` and this ADR.
+   - Copyleft licenses (`GPL`, `AGPL`, `LGPL`) and **global `MPL-2.0` approval** in `[licenses].allow` are strictly prohibited.
+3. **Crate-Scoped `MPL-2.0` Exceptions Only:**
+   - `MPL-2.0` is permitted **only** via explicit crate-scoped entries in `deny.toml` `[licenses].exceptions`:
+     - `adblock` (gated behind the optional `web-engine/adblock` feature)
+     - `symphonia`, `symphonia-core`, `symphonia-metadata`, `symphonia-utils-xiph` (reserved for Phase 6 Pure-Rust audio decoding)
+   - Any future verified crate-scoped `MPL-2.0` exceptions (for example, an audited set of `blitz-dom`/Servo crates) must be added as one single canonical list via an ADR update, never via global `MPL-2.0` approval.
+4. **Explicit Rejections:**
+   - **External C++ browser engine fallbacks** (out-of-process Blink/Chromium, V8, or Gecko IPC adapters) are explicitly rejected to preserve the 100% Pure-Rust runtime architecture.
+   - **Uncoordinated C/C++ FFI exceptions** (`rusqlite`, `ring`, `aws-lc-sys`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`) are explicitly rejected.
+
+### 3. Formal ADR Exception Registry
+
+Any future exception to the default Pure-Rust or permissive-license rules (for example, if an opt-in exception were ever proposed for post-quantum TLS, Wasmtime, legacy SQLite C migration, or Servo crates) **must** satisfy all four admission criteria before merging into `deny.toml`:
+
+1. **Feature-Gated Off by Default:** Must be isolated behind an opt-in Cargo feature that is **disabled** in default workspace builds and in `--no-default-features` mobile/portable builds.
+2. **Architecture Sign-Off via ADR:** Must be registered in the table below through a PR approved by Architecture (`JZkj9YHKRYk`).
+3. **Documented Pure-Rust Exit Criterion:** Must define a concrete, measurable replacement trigger for removing the exception when a Pure-Rust or permissive-licensed alternative matures.
+4. **Automated Verification:** Must pass `cargo deny check licenses bans sources` and `python3 scripts/audit_repo_state.py`.
+
+| Exception ID | Crate(s) | Scope / Category | Feature Gate (Off by Default?) | Pure-Rust / Permissive Exit Criterion | Status |
+| --- | --- | --- | --- | --- | --- |
+| `EXC-0001` | `adblock` | Crate-scoped `MPL-2.0` (`deny.toml`) | `web-engine/adblock` (Yes — opt-in) | Replace if a comparable `MIT`/`Apache-2.0` Pure-Rust EasyList engine matures | Active (Pure Rust) |
+| `EXC-0002` | `symphonia`, `symphonia-core`, `symphonia-metadata`, `symphonia-utils-xiph` | Crate-scoped `MPL-2.0` (`deny.toml`) | Phase 6 `media-describer` audio backend (Yes — deferred) | Replace if a comparable `MIT`/`Apache-2.0` Pure-Rust audio demuxer/decoder matures | Active (Pure Rust, Deferred) |
+| _Template_ | _Future PQ TLS / Wasmtime / Servo / Legacy C FFI_ | _Must be crate-scoped & justified_ | _Mandatory opt-in Cargo feature (never default)_ | _Explicit Pure-Rust crate/version replacement trigger required before approval_ | _None Approved_ |
+
+## Consequences
+
+### Positive
+- Eliminates cross-loop contradictions by establishing Architecture (`JZkj9YHKRYk`) as the single canonical owner of `deny.toml` policy.
+- Keeps default workspace builds and mobile portable builds 100% Pure Rust with zero C/C++ `-sys` crates and zero global `MPL-2.0` exposure.
+- Gives contributors and governance agents a deterministic, auditable admission process (plus automated verification via [`scripts/audit_repo_state.py`](../../scripts/audit_repo_state.py) and [`repo-state.json`](../../repo-state.json)).
+
+### Negative / Trade-offs
+- Evaluating any future crate that requires a scoped license exception or temporary opt-in C FFI bridge requires an explicit ADR update before modifying `deny.toml`.
+- Contributors must keep `repo-state.json` and this registry synchronized whenever `deny.toml` exceptions change.
+
+## Verification
+
+- `cargo deny check licenses bans sources`
+- `python3 scripts/audit_repo_state.py`
+- `python3 scripts/audit_repo_state.py --self-test`
+- `./scripts/check_docs_sync.sh`
+- `cargo check --workspace && cargo test --workspace`
+- `cargo check -p browser-migrator --no-default-features`

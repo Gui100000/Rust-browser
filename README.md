@@ -19,6 +19,8 @@ A **100% Pure Rust** AI-native hybrid browser designed for **PC, Tablet, and Pho
 - [**docs/github-automation.md**](./docs/github-automation.md) — GitHub Actions CI/CD workflows, PR automation, and branch protection rules.
 - [**docs/adr/0001-pure-rust-workspace-boundaries.md**](./docs/adr/0001-pure-rust-workspace-boundaries.md) — ADR 0001: 8-crate Pure-Rust workspace boundaries & governance ([ADR template](./docs/adr/template.md)).
 - [**docs/adr/0002-four-channel-bundle-contract.md**](./docs/adr/0002-four-channel-bundle-contract.md) — ADR 0002: Two-layer 4-channel normalization bundle contract (on-disk layout vs. in-memory `NormalizedBundle` enrichment & projection).
+- [**docs/adr/0003-pure-rust-policy-and-exception-registry.md**](./docs/adr/0003-pure-rust-policy-and-exception-registry.md) — ADR 0003: Single canonical Pure-Rust & `deny.toml` policy ownership and formal ADR Exception Registry.
+- [**repo-state.json**](./repo-state.json) & [**scripts/audit_repo_state.py**](./scripts/audit_repo_state.py) — Machine-readable workspace state manifest and standalone audit script (refresh `repo-state.json` whenever a PR adds crates, updates workspace milestones, or changes `deny.toml` exceptions).
 
 ### Workspace Crate Guides
 
@@ -100,7 +102,7 @@ The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **
 
 ## Pure-Rust & License Governance
 
-Governance is enforced via [`deny.toml`](./deny.toml):
+Governance is enforced via [`deny.toml`](./deny.toml) and governed by [ADR 0003](./docs/adr/0003-pure-rust-policy-and-exception-registry.md) (see also [`repo-state.json`](./repo-state.json)):
 
 - **100% Pure Rust:** Zero C/C++ `-sys` crates in `Cargo.lock`. Known FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`) are explicitly denied in `[bans]`.
 - **Dependency Hygiene:** Workspace dependencies use `default-features = false` with minimal Pure-Rust features enabled explicitly.
@@ -137,6 +139,10 @@ cargo run -p browser-app -- --headless
 
 # Verify README documentation stays synced with Cargo manifests and browser-app CLI
 ./scripts/check_docs_sync.sh
+
+# Verify repo-state.json alignment with Cargo.toml, governance files, and deny.toml
+python3 scripts/audit_repo_state.py
+python3 scripts/audit_repo_state.py --self-test
 
 # Verify Pure-Rust and license governance (requires cargo-deny)
 cargo deny check licenses bans

@@ -1,8 +1,12 @@
-use browser_core::{HandoffState, ViewportSize};
+use browser_core::{HandoffState, TabSummary, ViewportSize};
 
+use crate::accessibility::{
+    ChromeFocusTarget, FocusState, FocusVisibleMode, TabTreeModel, UrlBarModel,
+};
 use crate::handoff_ui::HandoffSwitchState;
-use crate::input::InputEvent;
+use crate::input::{ArrowDirection, InputEvent, InputOutcome, ShortcutAction, UiCommand};
 use crate::layout::{ResponsiveLayout, SafeAreaInsets};
+use crate::safety_prompt::SafetyPromptModel;
 use crate::settings::GranularSettingsModel;
 
 /// Toolkit-agnostic UI shell boundary (`iced`/`egui` wired in Phase 4).
@@ -13,6 +17,15 @@ pub trait UiShell: Send + Sync {
     fn handoff_switch(&self) -> &HandoffSwitchState;
     fn handle_input(&mut self, event: InputEvent) -> bool;
     fn settings(&self) -> &GranularSettingsModel;
+
+    /// Synchronizes open tab metadata into the shell's accessible tree-tab and URL-bar models.
+    fn sync_tabs(&mut self, _tabs: &[TabSummary]) {}
+
+    /// Processes an [`InputEvent`] and returns a typed [`InputOutcome`].
+    fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
+        let _ = self.handle_input(event);
+        InputOutcome::Unhandled
+    }
 }
 
 /// Pure-Rust state-only UI shell suitable for Headless mode and Phase 1 testing.
@@ -22,17 +35,37 @@ pub struct HeadlessUiShell {
     handoff_switch: HandoffSwitchState,
     settings: GranularSettingsModel,
     emergency_stop_triggered: bool,
+    announcement_sequence: u64,
+    tab_tree: TabTreeModel,
+    url_bar: UrlBarModel,
+    focus_state: FocusState,
+    active_safety_prompt: Option<SafetyPromptModel>,
 }
 
 impl HeadlessUiShell {
     /// Creates a new [`HeadlessUiShell`] for the given viewport and initial handoff state.
     #[must_use]
     pub fn new(viewport: ViewportSize, initial_handoff: HandoffState) -> Self {
+        let layout = ResponsiveLayout::from_viewport(viewport, SafeAreaInsets::default());
+        let initial_focus = layout.focus_landmarks()[0];
+        let url_bar = UrlBarModel {
+            is_focused: initial_focus == ChromeFocusTarget::UrlBar,
+            ..UrlBarModel::default()
+        };
+
         Self {
-            layout: ResponsiveLayout::from_viewport(viewport, SafeAreaInsets::default()),
-            handoff_switch: HandoffSwitchState::from_handoff_state(initial_handoff),
+            layout,
+            handoff_switch: HandoffSwitchState::from_handoff_state_with_sequence(
+                initial_handoff,
+                1,
+            ),
             settings: GranularSettingsModel::default(),
             emergency_stop_triggered: false,
+            announcement_sequence: 1,
+            tab_tree: TabTreeModel::default(),
+            url_bar,
+            focus_state: FocusState::new(initial_focus),
+            active_safety_prompt: None,
         }
     }
 
@@ -40,6 +73,296 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn emergency_stop_triggered(&self) -> bool {
         self.emergency_stop_triggered
+    }
+
+    /// Synchronizes the accessible [`TabTreeModel`] and [`UrlBarModel`] from core [`TabSummary`] records.
+    ///
+    /// Guarantees that if the currently focused tab is hidden by a collapsed ancestor or closed,
+    /// keyboard focus falls back to the nearest visible ancestor or active tab.
+    pub fn sync_tabs(&mut self, tabs: &[TabSummary]) {
+        self.tab_tree = TabTreeModel::from_tabs(tabs);
+        let active_tab = tabs.iter().find(|tab| tab.active);
+        self.url_bar.sync_from_active_tab(active_tab);
+
+        if let ChromeFocusTarget::TabItem(focused_id) = self.focus_state.active_target {
+            if let Some(node) = self.tab_tree.node(focused_id) {
+                if !node.visible {
+                    let fallback = self
+                        .tab_tree
+                        .nearest_visible_ancestor(focused_id)
+                        .map_or(ChromeFocusTarget::TabTree, ChromeFocusTarget::TabItem);
+                    self.focus_state
+                        .move_to(fallback, self.focus_state.focus_visible);
+                }
+            } else {
+                let fallback = self
+                    .tab_tree
+                    .active_tab_id
+                    .and_then(|id| self.tab_tree.nearest_visible_ancestor(id))
+                    .or_else(|| self.tab_tree.visible_nodes().first().map(|n| n.tab_id))
+                    .map_or(ChromeFocusTarget::TabTree, ChromeFocusTarget::TabItem);
+                self.focus_state
+                    .move_to(fallback, self.focus_state.focus_visible);
+            }
+        }
+    }
+
+    /// Returns the accessible tree-tab model (WCAG 2.2 SC 1.3.1 & SC 4.1.2).
+    #[must_use]
+    pub const fn tab_tree(&self) -> &TabTreeModel {
+        &self.tab_tree
+    }
+
+    /// Returns the accessible URL / address bar model (WCAG 2.2 SC 4.1.2).
+    #[must_use]
+    pub const fn url_bar(&self) -> &UrlBarModel {
+        &self.url_bar
+    }
+
+    /// Returns the current keyboard focus state (WCAG 2.2 SC 2.4.3 & SC 2.4.7).
+    #[must_use]
+    pub const fn focus_state(&self) -> &FocusState {
+        &self.focus_state
+    }
+
+    /// Returns the active blocking [`SafetyPromptModel`], if one is open.
+    #[must_use]
+    pub const fn active_safety_prompt(&self) -> Option<&SafetyPromptModel> {
+        self.active_safety_prompt.as_ref()
+    }
+
+    /// Opens a modal [`SafetyPromptModel`] and moves focus to its default safe action.
+    pub fn open_safety_prompt(&mut self, prompt: SafetyPromptModel) {
+        let initial_action = prompt.focused_action_index;
+        self.active_safety_prompt = Some(prompt);
+        self.url_bar.is_focused = false;
+        self.focus_state
+            .enter_overlay(ChromeFocusTarget::SafetyPromptAction(initial_action));
+    }
+
+    /// Dismisses the active [`SafetyPromptModel`] and restores focus to the prior landmark.
+    pub fn dismiss_safety_prompt(&mut self) {
+        self.active_safety_prompt = None;
+        self.focus_state.dismiss_overlay();
+        self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
+    }
+
+    /// Mutable access to [`GranularSettingsModel`] for remapping or disabling shortcuts.
+    pub fn settings_mut(&mut self) -> &mut GranularSettingsModel {
+        &mut self.settings
+    }
+
+    /// Processes an [`InputEvent`] and returns a typed [`InputOutcome`].
+    pub fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
+        match event {
+            InputEvent::EmergencyStopHotkey => {
+                self.emergency_stop_triggered = true;
+                InputOutcome::Command(UiCommand::EmergencyStop)
+            }
+            InputEvent::KeyboardShortcut { combo } => self.handle_shortcut(&combo),
+            InputEvent::FocusNext => self.cycle_focus(true),
+            InputEvent::FocusPrevious => self.cycle_focus(false),
+            InputEvent::ArrowMove { direction } => self.handle_arrow_move(direction),
+            InputEvent::ActivateFocused => self.handle_activate_focused(),
+            InputEvent::DismissOverlay => self.handle_dismiss_overlay(),
+            InputEvent::PointerClick { .. }
+            | InputEvent::TouchTap { .. }
+            | InputEvent::TouchSwipe { .. } => {
+                self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                InputOutcome::Unhandled
+            }
+        }
+    }
+
+    fn handle_shortcut(&mut self, combo: &str) -> InputOutcome {
+        match self.settings.shortcuts.resolve_combo(combo) {
+            Some(ShortcutAction::EmergencyStop) => {
+                self.emergency_stop_triggered = true;
+                InputOutcome::Command(UiCommand::EmergencyStop)
+            }
+            Some(ShortcutAction::FocusUrlBar) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.focus_state
+                    .move_to(ChromeFocusTarget::UrlBar, FocusVisibleMode::Keyboard);
+                self.url_bar.is_focused = true;
+                InputOutcome::Command(UiCommand::FocusUrlBar)
+            }
+            Some(ShortcutAction::DismissOverlay) => self.handle_dismiss_overlay(),
+            Some(ShortcutAction::ToggleTabSidebar) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.focus_state
+                    .move_to(ChromeFocusTarget::TabTree, FocusVisibleMode::Keyboard);
+                self.url_bar.is_focused = false;
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::TabTree,
+                }
+            }
+            None => InputOutcome::Unhandled,
+        }
+    }
+
+    fn handle_dismiss_overlay(&mut self) -> InputOutcome {
+        if self.active_safety_prompt.is_some() {
+            self.dismiss_safety_prompt();
+            return InputOutcome::Command(UiCommand::DismissSafetyPrompt);
+        }
+        if self.focus_state.overlay_active {
+            self.focus_state.dismiss_overlay();
+            self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
+            return InputOutcome::FocusChanged {
+                target: self.focus_state.active_target,
+            };
+        }
+        InputOutcome::Unhandled
+    }
+
+    fn cycle_focus(&mut self, forward: bool) -> InputOutcome {
+        if let Some(prompt) = self.active_safety_prompt.as_mut() {
+            if forward {
+                prompt.focus_next_action();
+            } else {
+                prompt.focus_previous_action();
+            }
+            let target = ChromeFocusTarget::SafetyPromptAction(prompt.focused_action_index);
+            self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+            return InputOutcome::FocusChanged { target };
+        }
+
+        let landmarks = self.layout.focus_landmarks();
+        let current_landmark = match self.focus_state.active_target {
+            ChromeFocusTarget::TabItem(_) => ChromeFocusTarget::TabTree,
+            other => other,
+        };
+        let current_idx = landmarks
+            .iter()
+            .position(|landmark| *landmark == current_landmark)
+            .unwrap_or(0);
+        let next_idx = if forward {
+            (current_idx + 1) % landmarks.len()
+        } else if current_idx == 0 {
+            landmarks.len() - 1
+        } else {
+            current_idx - 1
+        };
+
+        let target = landmarks[next_idx];
+        self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+        self.url_bar.is_focused = target == ChromeFocusTarget::UrlBar;
+        InputOutcome::FocusChanged { target }
+    }
+
+    fn handle_arrow_move(&mut self, direction: ArrowDirection) -> InputOutcome {
+        if let Some(prompt) = self.active_safety_prompt.as_mut() {
+            match direction {
+                ArrowDirection::Left | ArrowDirection::Up => prompt.focus_previous_action(),
+                ArrowDirection::Right | ArrowDirection::Down => prompt.focus_next_action(),
+            }
+            let target = ChromeFocusTarget::SafetyPromptAction(prompt.focused_action_index);
+            self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+            return InputOutcome::FocusChanged { target };
+        }
+
+        match self.focus_state.active_target {
+            ChromeFocusTarget::TabTree => {
+                let visible = self.tab_tree.visible_nodes();
+                let next_tab = match direction {
+                    ArrowDirection::Down | ArrowDirection::Right => {
+                        visible.first().map(|node| node.tab_id)
+                    }
+                    ArrowDirection::Up | ArrowDirection::Left => {
+                        visible.last().map(|node| node.tab_id)
+                    }
+                };
+                if let Some(tab_id) = next_tab {
+                    let target = ChromeFocusTarget::TabItem(tab_id);
+                    self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+                    self.url_bar.is_focused = false;
+                    return InputOutcome::FocusChanged { target };
+                }
+                InputOutcome::Unhandled
+            }
+            ChromeFocusTarget::TabItem(tab_id) => match direction {
+                ArrowDirection::Down => {
+                    if let Some(next_id) = self.tab_tree.next_visible_tab(tab_id) {
+                        let target = ChromeFocusTarget::TabItem(next_id);
+                        self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+                        return InputOutcome::FocusChanged { target };
+                    }
+                    InputOutcome::Unhandled
+                }
+                ArrowDirection::Up => {
+                    if let Some(prev_id) = self.tab_tree.previous_visible_tab(tab_id) {
+                        let target = ChromeFocusTarget::TabItem(prev_id);
+                        self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+                        return InputOutcome::FocusChanged { target };
+                    }
+                    InputOutcome::Unhandled
+                }
+                ArrowDirection::Right => {
+                    let Some(node) = self.tab_tree.node(tab_id) else {
+                        return InputOutcome::Unhandled;
+                    };
+                    if node.has_children && !node.expanded {
+                        return InputOutcome::Command(UiCommand::ToggleTabExpanded {
+                            tab_id,
+                            expanded: true,
+                        });
+                    }
+                    if let Some(child_id) = self.tab_tree.first_visible_child(tab_id) {
+                        let target = ChromeFocusTarget::TabItem(child_id);
+                        self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+                        return InputOutcome::FocusChanged { target };
+                    }
+                    InputOutcome::Unhandled
+                }
+                ArrowDirection::Left => {
+                    let Some(node) = self.tab_tree.node(tab_id) else {
+                        return InputOutcome::Unhandled;
+                    };
+                    if node.has_children && node.expanded {
+                        return InputOutcome::Command(UiCommand::ToggleTabExpanded {
+                            tab_id,
+                            expanded: false,
+                        });
+                    }
+                    if let Some(parent_id) = node.parent_id {
+                        let target = ChromeFocusTarget::TabItem(parent_id);
+                        self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
+                        return InputOutcome::FocusChanged { target };
+                    }
+                    InputOutcome::Unhandled
+                }
+            },
+            _ => InputOutcome::Unhandled,
+        }
+    }
+
+    fn handle_activate_focused(&mut self) -> InputOutcome {
+        if let Some(action_kind) = self
+            .active_safety_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.focused_action().map(|a| a.kind))
+        {
+            self.dismiss_safety_prompt();
+            return InputOutcome::Command(UiCommand::ResolveSafetyPrompt {
+                action: action_kind,
+            });
+        }
+
+        match self.focus_state.active_target {
+            ChromeFocusTarget::TabItem(tab_id) => {
+                InputOutcome::Command(UiCommand::SelectTab { tab_id })
+            }
+            ChromeFocusTarget::EmergencyStopButton => {
+                self.emergency_stop_triggered = true;
+                InputOutcome::Command(UiCommand::EmergencyStop)
+            }
+            _ => InputOutcome::Unhandled,
+        }
     }
 }
 
@@ -53,7 +376,11 @@ impl UiShell for HeadlessUiShell {
     }
 
     fn sync_handoff(&mut self, state: HandoffState) {
-        self.handoff_switch = HandoffSwitchState::from_handoff_state(state);
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        self.handoff_switch = HandoffSwitchState::from_handoff_state_with_sequence(
+            state,
+            self.announcement_sequence,
+        );
     }
 
     fn handoff_switch(&self) -> &HandoffSwitchState {
@@ -61,14 +388,333 @@ impl UiShell for HeadlessUiShell {
     }
 
     fn handle_input(&mut self, event: InputEvent) -> bool {
-        if matches!(event, InputEvent::EmergencyStopHotkey) {
-            self.emergency_stop_triggered = true;
-            return true;
-        }
-        true
+        !matches!(self.handle_input_command(event), InputOutcome::Unhandled)
     }
 
     fn settings(&self) -> &GranularSettingsModel {
         &self.settings
+    }
+
+    fn sync_tabs(&mut self, tabs: &[TabSummary]) {
+        Self::sync_tabs(self, tabs);
+    }
+
+    fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
+        Self::handle_input_command(self, event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_core::{
+        ControlMode, HandoffReason, InMemoryTabManager, TabManager, TaintDecision,
+    };
+
+    use super::*;
+    use crate::accessibility::{AccessibleRole, LivePoliteness};
+    use crate::input::{PointerButton, ShortcutBinding};
+    use crate::safety_prompt::SafetyPromptActionKind;
+
+    fn desktop_shell() -> HeadlessUiShell {
+        HeadlessUiShell::new(
+            ViewportSize::new(1440, 900, 1.0),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+        )
+    }
+
+    #[test]
+    fn syncs_tab_tree_depth_roles_names_and_url_bar() {
+        let mut tabs = InMemoryTabManager::new("session-a11y");
+        let root = tabs.create_tab("https://rust-lang.org");
+        let child = tabs
+            .create_child_tab(root, "https://doc.rust-lang.org/std/")
+            .expect("child tab created");
+        let grandchild = tabs
+            .create_child_tab(child, "http://example.org/insecure")
+            .expect("grandchild tab created");
+
+        let mut shell = desktop_shell();
+        shell.sync_tabs(&tabs.list_tabs());
+
+        assert_eq!(shell.tab_tree().role, AccessibleRole::Tree);
+        assert!(!shell.tab_tree().accessible_name.is_empty());
+        assert_eq!(shell.tab_tree().nodes.len(), 3);
+
+        let root_node = shell.tab_tree().node(root).expect("root node");
+        assert_eq!(root_node.role, AccessibleRole::TreeItem);
+        assert_eq!(root_node.depth, 0);
+        assert!(root_node.has_children);
+        assert!(root_node.visible);
+        assert!(!root_node.accessible_name.is_empty());
+
+        let child_node = shell.tab_tree().node(child).expect("child node");
+        assert_eq!(child_node.depth, 1);
+        assert!(child_node.has_children);
+
+        let grandchild_node = shell.tab_tree().node(grandchild).expect("grandchild node");
+        assert_eq!(grandchild_node.depth, 2);
+        assert!(!grandchild_node.has_children);
+        assert!(grandchild_node.active);
+
+        // URL bar reflects active tab with TextInput role and TLS indicator
+        assert_eq!(shell.url_bar().role, AccessibleRole::TextInput);
+        assert!(!shell.url_bar().accessible_name.is_empty());
+        assert_eq!(shell.url_bar().active_tab_id, Some(grandchild));
+        assert_eq!(shell.url_bar().value, "http://example.org/insecure");
+        assert!(!shell.url_bar().is_secure);
+
+        tabs.activate_tab(root).expect("activate root");
+        shell.sync_tabs(&tabs.list_tabs());
+        assert_eq!(shell.url_bar().active_tab_id, Some(root));
+        assert!(shell.url_bar().is_secure);
+    }
+
+    #[test]
+    fn collapsing_ancestor_moves_keyboard_focus_to_collapsed_visible_ancestor() {
+        let mut tabs = InMemoryTabManager::new("session-collapse");
+        let root = tabs.create_tab("https://root.example");
+        let child = tabs
+            .create_child_tab(root, "https://child.example")
+            .expect("child created");
+        let grandchild = tabs
+            .create_child_tab(child, "https://grandchild.example")
+            .expect("grandchild created");
+
+        let mut shell = desktop_shell();
+        shell.sync_tabs(&tabs.list_tabs());
+
+        // Move focus to TabTree -> Down -> Down -> Down lands on grandchild
+        assert_eq!(
+            shell.handle_input_command(InputEvent::FocusNext),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabTree
+            }
+        );
+        assert_eq!(
+            shell.handle_input_command(InputEvent::ArrowMove {
+                direction: ArrowDirection::Down
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabItem(root)
+            }
+        );
+        assert_eq!(
+            shell.handle_input_command(InputEvent::ArrowMove {
+                direction: ArrowDirection::Down
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabItem(child)
+            }
+        );
+        assert_eq!(
+            shell.handle_input_command(InputEvent::ArrowMove {
+                direction: ArrowDirection::Down
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabItem(grandchild)
+            }
+        );
+
+        // Collapse root: both child and grandchild become hidden; focus must fall back to root
+        tabs.set_tab_expanded(root, false).expect("collapse root");
+        shell.sync_tabs(&tabs.list_tabs());
+        assert!(!shell.tab_tree().node(child).expect("child").visible);
+        assert!(!shell.tab_tree().node(grandchild).expect("grandchild").visible);
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::TabItem(root)
+        );
+    }
+
+    #[test]
+    fn keyboard_shortcuts_tree_navigation_and_unhandled_events() {
+        let mut tabs = InMemoryTabManager::new("session-keys");
+        let root = tabs.create_tab("https://rust-lang.org");
+        let child = tabs
+            .create_child_tab(root, "https://docs.rs")
+            .expect("child created");
+
+        let mut shell = desktop_shell();
+        shell.sync_tabs(&tabs.list_tabs());
+
+        // Unsupported pointer event returns Unhandled
+        assert_eq!(
+            shell.handle_input_command(InputEvent::PointerClick {
+                x: 10.0,
+                y: 20.0,
+                button: PointerButton::Primary,
+            }),
+            InputOutcome::Unhandled
+        );
+        assert_eq!(shell.focus_state().focus_visible, FocusVisibleMode::Pointer);
+
+        // Ctrl+L and Cmd+L focus URL bar
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Cmd+L".to_owned()
+            }),
+            InputOutcome::Command(UiCommand::FocusUrlBar)
+        );
+        assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+        assert!(shell.url_bar().is_focused);
+        assert_eq!(
+            shell.focus_state().focus_visible,
+            FocusVisibleMode::Keyboard
+        );
+
+        // FocusNext moves to TabTree; ArrowDown selects root; ArrowLeft requests collapse
+        shell.handle_input_command(InputEvent::FocusNext);
+        shell.handle_input_command(InputEvent::ArrowMove {
+            direction: ArrowDirection::Down,
+        });
+        assert_eq!(
+            shell.handle_input_command(InputEvent::ArrowMove {
+                direction: ArrowDirection::Left,
+            }),
+            InputOutcome::Command(UiCommand::ToggleTabExpanded {
+                tab_id: root,
+                expanded: false,
+            })
+        );
+
+        // ArrowRight on expanded root moves focus into visible child; ActivateFocused selects it
+        assert_eq!(
+            shell.handle_input_command(InputEvent::ArrowMove {
+                direction: ArrowDirection::Right,
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabItem(child)
+            }
+        );
+        assert_eq!(
+            shell.handle_input_command(InputEvent::ActivateFocused),
+            InputOutcome::Command(UiCommand::SelectTab { tab_id: child })
+        );
+
+        // Remapped emergency stop shortcut triggers EmergencyStop command
+        shell.settings_mut().remap_shortcut(
+            ShortcutAction::EmergencyStop,
+            ShortcutBinding::new("E", true, true, false, false),
+        );
+        assert_eq!(
+            shell.handle_input_command(InputEvent::KeyboardShortcut {
+                combo: "Ctrl+Alt+E".to_owned()
+            }),
+            InputOutcome::Command(UiCommand::EmergencyStop)
+        );
+        assert!(shell.emergency_stop_triggered());
+    }
+
+    #[test]
+    fn safety_prompt_supports_keyboard_activation_and_escape_without_trap() {
+        let mut shell = desktop_shell();
+        assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+
+        let decision = TaintDecision::RequireHumanApproval {
+            reason: "untrusted web content attempted form submission".to_owned(),
+        };
+        let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout")
+            .expect("RequireHumanApproval should build a prompt");
+        assert_eq!(prompt.role, AccessibleRole::AlertDialog);
+        assert_eq!(
+            prompt.default_safe_action().map(|a| a.kind),
+            Some(SafetyPromptActionKind::Deny)
+        );
+
+        shell.open_safety_prompt(prompt);
+        assert!(shell.active_safety_prompt().is_some());
+        assert!(shell.focus_state().overlay_active);
+        assert_eq!(
+            shell.focus_state().active_target,
+            ChromeFocusTarget::SafetyPromptAction(0)
+        );
+
+        // Tab cycles to Approve (index 1)
+        assert_eq!(
+            shell.handle_input_command(InputEvent::FocusNext),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::SafetyPromptAction(1)
+            }
+        );
+
+        // Escape dismisses safely and restores focus to UrlBar (WCAG 2.2 SC 2.1.2)
+        assert_eq!(
+            shell.handle_input_command(InputEvent::DismissOverlay),
+            InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+        );
+        assert!(shell.active_safety_prompt().is_none());
+        assert!(!shell.focus_state().overlay_active);
+        assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+
+        // Circuit breaker prompt activation resolves and restores focus
+        let breaker_prompt =
+            SafetyPromptModel::from_handoff_reason(HandoffReason::CircuitBreakerTripped);
+        shell.open_safety_prompt(breaker_prompt);
+        assert_eq!(
+            shell.handle_input_command(InputEvent::ActivateFocused),
+            InputOutcome::Command(UiCommand::ResolveSafetyPrompt {
+                action: SafetyPromptActionKind::TakeManualControl
+            })
+        );
+        assert!(shell.active_safety_prompt().is_none());
+        assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+    }
+
+    #[test]
+    fn sync_handoff_increments_announcement_sequence_without_stealing_focus() {
+        let mut shell = desktop_shell();
+        let initial_focus = shell.focus_state().active_target;
+        let initial_seq = shell.handoff_switch().announcement.sequence;
+
+        shell.sync_handoff(HandoffState::Active {
+            mode: ControlMode::AutonomousAgent,
+        });
+        assert_eq!(shell.focus_state().active_target, initial_focus);
+        assert!(shell.handoff_switch().announcement.sequence > initial_seq);
+        assert_eq!(
+            shell.handoff_switch().announcement.politeness,
+            LivePoliteness::Polite
+        );
+
+        let seq_before_stop = shell.handoff_switch().announcement.sequence;
+        shell.sync_handoff(HandoffState::WaitingForHuman {
+            reason: HandoffReason::ManualEmergencyStop,
+            previous_mode: ControlMode::AutonomousAgent,
+            token_emissions_suspended: true,
+        });
+        assert_eq!(shell.focus_state().active_target, initial_focus);
+        assert!(shell.handoff_switch().announcement.sequence > seq_before_stop);
+        assert_eq!(
+            shell.handoff_switch().announcement.role,
+            AccessibleRole::Alert
+        );
+        assert_eq!(
+            shell.handoff_switch().announcement.politeness,
+            LivePoliteness::Assertive
+        );
+    }
+
+    #[test]
+    fn phone_compact_layout_retains_tab_tree_and_url_bar_models() {
+        let mut tabs = InMemoryTabManager::new("session-phone");
+        tabs.create_tab("https://mobile.example");
+
+        let mut shell = desktop_shell();
+        shell.sync_tabs(&tabs.list_tabs());
+        shell.update_viewport(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+
+        assert!(!shell.layout().show_tab_sidebar);
+        assert_eq!(shell.tab_tree().nodes.len(), 1);
+        assert_eq!(shell.url_bar().value, "https://mobile.example");
     }
 }

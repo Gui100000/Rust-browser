@@ -1,6 +1,8 @@
 use browser_core::BrowserConfig;
 use serde::{Deserialize, Serialize};
 
+use crate::input::{ShortcutAction, ShortcutBinding, ShortcutMap};
+
 /// Granular AI agent autonomy tier configurable in settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +25,8 @@ pub struct GranularSettingsModel {
     pub autonomy_level: AgentAutonomyLevel,
     pub high_contrast_mode: bool,
     pub font_scale: f32,
+    #[serde(default)]
+    pub shortcuts: ShortcutMap,
 }
 
 impl Default for GranularSettingsModel {
@@ -42,6 +46,7 @@ impl GranularSettingsModel {
             autonomy_level: AgentAutonomyLevel::Supervised,
             high_contrast_mode: false,
             font_scale: 1.0,
+            shortcuts: ShortcutMap::default(),
         }
     }
 
@@ -50,5 +55,15 @@ impl GranularSettingsModel {
         config.privacy.adblock_enabled = self.adblock_enabled;
         config.privacy.strict_taint_firewall = self.strict_taint_firewall;
         config.agent.zero_token_sleep_enabled = self.zero_token_sleep_enabled;
+    }
+
+    /// Remaps a keyboard shortcut binding (WCAG 2.2 SC 2.1.4).
+    pub fn remap_shortcut(&mut self, action: ShortcutAction, binding: ShortcutBinding) {
+        self.shortcuts.remap(action, binding);
+    }
+
+    /// Disables a keyboard shortcut binding so it cannot conflict with assistive tools.
+    pub fn disable_shortcut(&mut self, action: ShortcutAction) {
+        self.shortcuts.disable(action);
     }
 }

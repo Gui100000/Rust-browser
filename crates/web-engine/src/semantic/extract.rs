@@ -89,7 +89,7 @@ fn extract_subtree(
                 let Some(node) = doc.node(dom_id) else {
                     continue;
                 };
-                if node.computed_style.is_hidden() {
+                if node.is_hidden_for_agent() {
                     continue;
                 }
 
@@ -109,11 +109,7 @@ fn extract_subtree(
                         }
                     }
                     DomNodeData::Element(el) => {
-                        if matches!(
-                            el.tag_name.as_str(),
-                            "script" | "style" | "head" | "meta" | "link" | "noscript" | "template"
-                        ) || el.attr("aria-hidden") == Some("true")
-                        {
+                        if matches!(el.tag_name.as_str(), "head" | "meta" | "link") {
                             continue;
                         }
 
@@ -241,7 +237,7 @@ fn accessible_name(
         return aria_label.trim().to_owned();
     }
     if *role == AriaRole::CodeBlock {
-        return doc.collect_text(dom_id);
+        return doc.collect_visible_text(dom_id);
     }
     if *role == AriaRole::Image
         && let Some(alt) = el.attr("alt")
@@ -259,7 +255,7 @@ fn accessible_name(
             | AriaRole::Tab
             | AriaRole::Cell
     ) {
-        let full = collapse_whitespace(&doc.collect_text(dom_id));
+        let full = collapse_whitespace(&doc.collect_visible_text(dom_id));
         if !full.is_empty() {
             return full;
         }

@@ -225,9 +225,7 @@ pub(super) fn markdown_to_html(md: &str, preserve_code_indentation: bool) -> Str
         }
 
         // ATX Heading (# .. ######).
-        let hash_count = trimmed.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hash_count) && trimmed[hash_count..].starts_with(' ') {
-            let text = trimmed[hash_count + 1..].trim();
+        if let Some((hash_count, text)) = parse_atx_heading(trimmed) {
             out.push_str(&format!(
                 "<h{hash_count}>{}</h{hash_count}>",
                 render_inline_markdown_to_html(text)
@@ -274,12 +272,13 @@ pub(super) fn markdown_to_html(md: &str, preserve_code_indentation: bool) -> Str
         let mut para = Vec::new();
         while i < lines.len() {
             let t = lines[i].trim();
-            if t.is_empty()
-                || parse_opening_fence_line(lines[i]).is_some()
-                || t.starts_with('#')
-                || t.starts_with("- ")
-                || t.starts_with("* ")
-                || t.starts_with("> ")
+            if !para.is_empty()
+                && (t.is_empty()
+                    || parse_opening_fence_line(lines[i]).is_some()
+                    || parse_atx_heading(t).is_some()
+                    || t.starts_with("- ")
+                    || t.starts_with("* ")
+                    || t.starts_with("> "))
             {
                 break;
             }
@@ -329,13 +328,17 @@ pub(super) fn markdown_to_plain_text(md: &str, preserve_code_indentation: bool) 
     out_lines.join("\n")
 }
 
-fn strip_atx_heading(trimmed: &str) -> Option<&str> {
-    let count = trimmed.chars().take_while(|&c| c == '#').count();
+fn parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
+    let count = trimmed.bytes().take_while(|&b| b == b'#').count();
     if (1..=6).contains(&count) && trimmed[count..].starts_with(' ') {
-        Some(trimmed[count + 1..].trim())
+        Some((count, trimmed[count + 1..].trim()))
     } else {
         None
     }
+}
+
+fn strip_atx_heading(trimmed: &str) -> Option<&str> {
+    parse_atx_heading(trimmed).map(|(_, text)| text)
 }
 
 fn strip_inline_markdown(line: &str) -> String {

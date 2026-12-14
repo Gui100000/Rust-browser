@@ -1592,3 +1592,59 @@ fn resource_limit_clamping_and_deterministic_zero_panic_fuzzing() {
         }
     }
 }
+
+#[test]
+fn adversarial_markdown_non_heading_hash_lines_do_not_loop_or_oom() {
+    let converter = BidirectionalFormatConverter::new();
+    let cases = [
+        ("#a", "<p>#a</p>"),
+        ("#hashtag", "<p>#hashtag</p>"),
+        ("#", "<p>#</p>"),
+        ("#######", "<p>#######</p>"),
+        ("##no-space", "<p>##no-space</p>"),
+        ("# a", "<h1>a</h1>"),
+    ];
+
+    for (md, expected) in cases {
+        let md_req = ConversionRequest::new(
+            MediaFormat::Markdown,
+            MediaFormat::Html,
+            md.as_bytes().to_vec(),
+        );
+        let md_res = converter
+            .convert(&md_req)
+            .expect("Markdown -> Html must terminate in linear time");
+        let md_html = String::from_utf8(md_res.output_bytes).expect("valid UTF-8");
+        assert!(
+            md_html.contains(expected),
+            "Markdown -> Html for {md:?} should contain {expected:?}, got {md_html:?}"
+        );
+        assert!(
+            !md_html.contains("<p></p>"),
+            "Markdown -> Html for {md:?} must not emit empty paragraphs: {md_html:?}"
+        );
+
+        let to_bundle_req = ConversionRequest::new(
+            MediaFormat::Markdown,
+            MediaFormat::FourChannelBundle,
+            md.as_bytes().to_vec(),
+        );
+        let bundle_bytes = converter
+            .convert(&to_bundle_req)
+            .expect("Markdown -> FourChannelBundle must succeed")
+            .output_bytes;
+        let bundle_req = ConversionRequest::new(
+            MediaFormat::FourChannelBundle,
+            MediaFormat::Html,
+            bundle_bytes,
+        );
+        let bundle_res = converter
+            .convert(&bundle_req)
+            .expect("FourChannelBundle -> Html must terminate in linear time");
+        let bundle_html = String::from_utf8(bundle_res.output_bytes).expect("valid UTF-8");
+        assert!(
+            bundle_html.contains(expected),
+            "FourChannelBundle -> Html for {md:?} should contain {expected:?}, got {bundle_html:?}"
+        );
+    }
+}

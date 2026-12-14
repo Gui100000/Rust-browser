@@ -100,6 +100,39 @@ pub struct DomNode {
     pub computed_style: ComputedStyle,
 }
 
+impl DomNode {
+    /// Returns `true` if this node is hidden from agent text extraction and semantic channels.
+    ///
+    /// Treats a node as hidden when its computed CSS style is hidden (`display: none` or
+    /// `visibility: hidden`), when it is an element with the `hidden` attribute present, when
+    /// `aria-hidden` equals `"true"` (case-insensitive), or when the tag is `script`, `style`,
+    /// `noscript`, or `template`.
+    #[must_use]
+    pub fn is_hidden_for_agent(&self) -> bool {
+        if self.computed_style.is_hidden() {
+            return true;
+        }
+        if let DomNodeData::Element(el) = &self.data {
+            return is_element_hidden(el);
+        }
+        false
+    }
+}
+
+/// Returns `true` if an HTML element's tag or attributes mark it hidden from agent channels
+/// (`script`, `style`, `noscript`, `template`, `hidden` attribute, or case-insensitive
+/// `aria-hidden="true"`).
+#[must_use]
+pub fn is_element_hidden(el: &ElementData) -> bool {
+    matches!(
+        el.tag_name.as_str(),
+        "script" | "style" | "noscript" | "template"
+    ) || el.attr("hidden").is_some()
+        || el
+            .attr("aria-hidden")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
 /// Arena-backed Pure-Rust HTML5 document with computed CSS styles.
 #[derive(Debug, Clone)]
 pub struct DomDocument {
@@ -166,6 +199,40 @@ impl DomDocument {
         out
     }
 
+    /// Returns the concatenated visible text inside a subtree without collapsing whitespace,
+    /// skipping any hidden subtrees as determined by [`DomNode::is_hidden_for_agent`].
+    #[must_use]
+    pub fn collect_visible_text(&self, id: DomNodeId) -> String {
+        let mut out = String::new();
+        self.collect_visible_text_into(id, &mut out);
+        out
+    }
+
+    /// Appends visible text from the subtree rooted at `id` into `out`, skipping hidden subtrees
+    /// via iterative traversal bounded by [`MAX_DOM_DEPTH`].
+    pub fn collect_visible_text_into(&self, id: DomNodeId, out: &mut String) {
+        let mut stack = vec![(id, 0usize)];
+        while let Some((curr_id, depth)) = stack.pop() {
+            let Some(node) = self.nodes.get(curr_id) else {
+                continue;
+            };
+            if node.is_hidden_for_agent() {
+                continue;
+            }
+            match &node.data {
+                DomNodeData::Text(t) => out.push_str(t),
+                DomNodeData::Element(_) | DomNodeData::Document => {
+                    if depth < MAX_DOM_DEPTH {
+                        for &child in node.children.iter().rev() {
+                            stack.push((child, depth + 1));
+                        }
+                    }
+                }
+                DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
+            }
+        }
+    }
+
     /// Extracts full-page select-all text from the document body (or root) while preserving
     /// 100% exact indentation, tabs, spaces, and line endings without collapsing or stripping
     /// whitespace.
@@ -223,10 +290,11 @@ impl DomDocument {
                     let Some(node) = self.nodes.get(curr_id) else {
                         continue;
                     };
+                    if node.is_hidden_for_agent() {
+                        continue;
+                    }
                     match &node.data {
                         DomNodeData::Text(t) => out.push_str(t),
-                        DomNodeData::Element(el)
-                            if matches!(el.tag_name.as_str(), "script" | "style" | "noscript") => {}
                         DomNodeData::Element(el) if el.tag_name == "br" => {
                             out.push('\n');
                         }

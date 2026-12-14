@@ -429,7 +429,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                 let Some(node) = doc.node(node_id) else {
                     continue;
                 };
-                if node.computed_style.is_hidden() {
+                if node.is_hidden_for_agent() {
                     continue;
                 }
 
@@ -691,7 +691,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                         // 3. Inline `<code>` (short inline snippet inside prose, not a multi-line code block).
                         if el.tag_name == "code" {
                             if ctx.include_markdown {
-                                let raw = doc.collect_text(node_id);
+                                let raw = doc.collect_visible_text(node_id);
                                 if !raw.is_empty() {
                                     if !ctx.markdown.is_empty()
                                         && !ctx.markdown.ends_with('\n')
@@ -711,7 +711,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                 if ctx.include_markdown {
                                     let level =
                                         el.tag_name[1..].parse::<usize>().unwrap_or(1).clamp(1, 6);
-                                    let text = collapse_prose(&doc.collect_text(node_id));
+                                    let text = collapse_prose(&doc.collect_visible_text(node_id));
                                     if !text.is_empty() {
                                         push_block_break(&mut ctx.markdown);
                                         for _ in 0..level {
@@ -725,7 +725,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                             }
                             "a" => {
                                 if ctx.include_markdown {
-                                    let text = collapse_prose(&doc.collect_text(node_id));
+                                    let text = collapse_prose(&doc.collect_visible_text(node_id));
                                     if let Some(href) = el.attr("href") {
                                         if !ctx.markdown.is_empty()
                                             && !ctx.markdown.ends_with('\n')

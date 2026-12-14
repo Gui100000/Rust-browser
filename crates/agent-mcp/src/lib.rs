@@ -64,6 +64,8 @@ pub mod protocol;
 pub mod rollback;
 /// Browser-hosted structured session handoff workspace for looped AI agents.
 pub mod session_handoff;
+/// Pure-Rust JSON-RPC 2.0 / MCP `2026-07-28` stdio transport server over `BufRead`/`Write`.
+pub mod stdio_transport;
 /// Pure-Rust WebAssembly/WASI sandbox adapters and bounded base64 decoding.
 pub mod wasi_runtime;
 
@@ -99,6 +101,10 @@ pub use session_handoff::{
     HandoffArtifactRef, HandoffPacket, HandoffTabContext, LOOPED_AGENT_HANDOFF_SKILL_MD,
     MAX_HANDOFF_ARTIFACTS, MAX_HANDOFF_ID_LEN, MAX_HANDOFF_LIST_ITEMS, MAX_HANDOFF_TABS,
     SessionHandoffError, SessionHandoffId, SessionHandoffWorkspace, render_handoff_packet_markdown,
+};
+pub use stdio_transport::{
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MCP_PROTOCOL_VERSION, HARD_MAX_FRAME_BYTES, JsonRpcFraming,
+    StdioMcpServer, StdioTransportConfig, StdioTransportStats,
 };
 #[cfg(feature = "wasmi")]
 pub use wasi_runtime::WasmiWasiSandbox;

@@ -12,6 +12,10 @@ use web_engine::{
 };
 
 use crate::handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitGate};
+use crate::multi_agent_bridge::{
+    BridgeChannelId, BridgeError, BridgeMessageRequest, HumanInterventionAction,
+    ParticipantDescriptor,
+};
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::rollback::RollbackError;
 
@@ -65,6 +69,10 @@ pub enum AgentError {
     /// Action checkpoint rollback or restore error.
     #[error("rollback error: {0}")]
     Rollback(#[from] RollbackError),
+
+    /// Multi-agent collaboration bridge error (taint escalation, privilege boundary, circuit breaker, or inspection policy).
+    #[error("multi-agent bridge error: {0}")]
+    Bridge(#[from] BridgeError),
 
     /// Malformed protocol request, unsupported method, or invalid subscription URI.
     #[error("protocol error: {0}")]
@@ -481,6 +489,75 @@ impl McpToolCall {
             arguments: serde_json::json!({
                 "checkpoint_id": checkpoint_id,
                 "human_reason": human_reason.into(),
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `bridge_register_participant` call registering a participant on the
+    /// [`crate::MultiAgentBridge`].
+    #[must_use]
+    pub fn bridge_register_participant(
+        descriptor: &ParticipantDescriptor,
+        trust: TrustLevel,
+    ) -> Self {
+        Self {
+            tool_name: "bridge_register_participant".to_owned(),
+            arguments: serde_json::to_value(descriptor).unwrap_or_else(|_| serde_json::json!({})),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `bridge_send_message` call publishing a message over the
+    /// [`crate::MultiAgentBridge`].
+    #[must_use]
+    pub fn bridge_send_message(request: &BridgeMessageRequest) -> Self {
+        Self {
+            tool_name: "bridge_send_message".to_owned(),
+            arguments: serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({})),
+            trust: request.trust_level,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `bridge_inspect_stream` call querying a bounded live transcript snapshot
+    /// from [`crate::MultiAgentBridge::inspect_live_stream`].
+    #[must_use]
+    pub fn bridge_inspect_stream(since_seq: u64, limit: usize, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "bridge_inspect_stream".to_owned(),
+            arguments: serde_json::json!({
+                "since_seq": since_seq,
+                "limit": limit,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `bridge_human_intervene` call executing a real-time
+    /// [`HumanInterventionAction`] on `channel_id`.
+    #[must_use]
+    pub fn bridge_human_intervene(
+        channel_id: &BridgeChannelId,
+        action: &HumanInterventionAction,
+        trust: TrustLevel,
+    ) -> Self {
+        Self {
+            tool_name: "bridge_human_intervene".to_owned(),
+            arguments: serde_json::json!({
+                "channel_id": channel_id,
+                "intervention": action,
             }),
             trust,
             tab_id: None,

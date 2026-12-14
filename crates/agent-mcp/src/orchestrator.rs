@@ -22,6 +22,10 @@ use serde_json::json;
 use web_engine::{CompatibilityDiagnostic, SemanticDiff, SemanticGraph, WebEngineBackend};
 
 use crate::handoff_gate::HandoffWaitGate;
+use crate::multi_agent_bridge::{
+    BridgeChannelId, BridgeError, BridgeMessageRequest, DEFAULT_MAX_HISTORY_MESSAGES,
+    HumanInspectionPolicy, HumanInterventionAction, MultiAgentBridge, ParticipantDescriptor,
+};
 use crate::protocol::{
     AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
     GroundingEndpoint, GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor,
@@ -69,6 +73,24 @@ pub(crate) fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
         },
         AgentError::ZeroTokenSleepActive => AuditOutcome::Denied {
             reason: "zero-token sleep active".to_owned(),
+        },
+        AgentError::Bridge(err) => match err {
+            BridgeError::TaintEscalationDenied { .. }
+            | BridgeError::NonAgenticPrivilegeDenied { .. }
+            | BridgeError::HumanAuthorizationRequired(_)
+            | BridgeError::ChannelPaused { .. }
+            | BridgeError::ParticipantTerminated(_) => AuditOutcome::Denied {
+                reason: err.to_string(),
+            },
+            BridgeError::CircuitBreakerTripped { .. } => AuditOutcome::HumanApprovalRequired,
+            BridgeError::InvalidParticipant(_)
+            | BridgeError::ParticipantNotFound(_)
+            | BridgeError::InvalidChannelId(_)
+            | BridgeError::PayloadTooLarge { .. }
+            | BridgeError::QueueFull { .. }
+            | BridgeError::MessageNotFound { .. } => AuditOutcome::Error {
+                message: err.to_string(),
+            },
         },
         AgentError::Core(_)
         | AgentError::Engine(_)
@@ -434,6 +456,71 @@ pub(crate) fn redacted_terminal_command_summary(request: &TerminalCommandRequest
     parts.join(" ")
 }
 
+pub(crate) fn parse_bridge_register_arguments(
+    arguments: &serde_json::Value,
+) -> Result<ParticipantDescriptor, AgentError> {
+    serde_json::from_value::<ParticipantDescriptor>(arguments.clone()).map_err(|err| {
+        AgentError::Protocol(format!(
+            "invalid bridge_register_participant arguments: {err}"
+        ))
+    })
+}
+
+pub(crate) fn parse_bridge_send_arguments(
+    arguments: &serde_json::Value,
+    fallback_trust: TrustLevel,
+) -> Result<BridgeMessageRequest, AgentError> {
+    let has_explicit_trust = arguments.get("trust_level").is_some_and(|v| !v.is_null());
+    let mut request =
+        serde_json::from_value::<BridgeMessageRequest>(arguments.clone()).map_err(|err| {
+            AgentError::Protocol(format!("invalid bridge_send_message arguments: {err}"))
+        })?;
+    if !has_explicit_trust {
+        request.trust_level = fallback_trust;
+    }
+    Ok(request)
+}
+
+pub(crate) fn parse_bridge_inspect_arguments(
+    arguments: &serde_json::Value,
+) -> Result<(u64, usize), AgentError> {
+    let since_seq = match arguments.get("since_seq") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            AgentError::Protocol("`since_seq` must be a non-negative integer".to_owned())
+        })?,
+    };
+    let limit = match arguments.get("limit") {
+        None | Some(serde_json::Value::Null) => DEFAULT_MAX_HISTORY_MESSAGES,
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                AgentError::Protocol("`limit` must be a non-negative integer".to_owned())
+            })?;
+            usize::try_from(raw).unwrap_or(usize::MAX)
+        }
+    };
+    Ok((since_seq, limit))
+}
+
+pub(crate) fn parse_bridge_intervene_arguments(
+    arguments: &serde_json::Value,
+) -> Result<(BridgeChannelId, HumanInterventionAction), AgentError> {
+    let channel_id = arguments
+        .get("channel_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            AgentError::Protocol(
+                "bridge_human_intervene requires string argument `channel_id`".to_owned(),
+            )
+        })?;
+    let action_value = arguments.get("intervention").unwrap_or(arguments);
+    let action =
+        serde_json::from_value::<HumanInterventionAction>(action_value.clone()).map_err(|err| {
+            AgentError::Protocol(format!("invalid bridge_human_intervene action: {err}"))
+        })?;
+    Ok((BridgeChannelId::new(channel_id), action))
+}
+
 /// Classifies an MCP tool name into its [`ActionSensitivity`] tier, failing closed to
 /// [`ActionSensitivity::PaymentOrDestructive`] for unrecognized tools.
 pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
@@ -448,7 +535,10 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "get_skill"
         | "list_byok_providers"
         | "list_action_checkpoints"
-        | "run_wasi_tool" => ActionSensitivity::ReadOnly,
+        | "run_wasi_tool"
+        | "bridge_register_participant"
+        | "bridge_send_message"
+        | "bridge_inspect_stream" => ActionSensitivity::ReadOnly,
         "navigate" | "go_back" | "go_forward" | "reload" | "download" => {
             ActionSensitivity::Navigation
         }
@@ -621,7 +711,8 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     navigation_policy: NavigationPolicy,
     rights_evaluator: RightsPolicyEvaluator,
     normalizer: Box<dyn DocumentNormalizer>,
-    audit_sink: Box<dyn AuditSink>,
+    audit_sink: Arc<dyn AuditSink>,
+    multi_agent_bridge: MultiAgentBridge,
     hook_bus: InMemoryHookBus,
     skill_registry: InMemorySkillRegistry,
     skills_enabled: bool,
@@ -724,6 +815,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let zero_token_sleep = config.zero_token_sleep_enabled;
         let hooks_enabled = config.hooks_enabled;
         let skills_enabled = config.skills_enabled;
+        let audit_sink: Arc<dyn AuditSink> = Arc::new(InMemoryAuditSink::default());
+        let multi_agent_bridge = MultiAgentBridge::with_audit_sink(
+            HumanInspectionPolicy::default(),
+            Arc::clone(&audit_sink),
+        );
         Self {
             engine,
             config,
@@ -732,7 +828,8 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             navigation_policy,
             rights_evaluator: RightsPolicyEvaluator::default(),
             normalizer: Box::new(PlainTextNormalizer),
-            audit_sink: Box::new(InMemoryAuditSink::default()),
+            audit_sink,
+            multi_agent_bridge,
             hook_bus: InMemoryHookBus::with_enabled(hooks_enabled),
             skill_registry: InMemorySkillRegistry::new(),
             skills_enabled,
@@ -779,8 +876,24 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     /// Unlike [`InMemoryHookBus`], the audit sink is never paused during Zero-Token Sleep.
     #[must_use]
     pub fn with_audit_sink<S: AuditSink + 'static>(mut self, sink: S) -> Self {
-        self.audit_sink = Box::new(sink);
+        let shared: Arc<dyn AuditSink> = Arc::new(sink);
+        self.multi_agent_bridge.set_audit_sink(Arc::clone(&shared));
+        self.audit_sink = shared;
         self
+    }
+
+    /// Configures the [`HumanInspectionPolicy`] used by this orchestrator's [`MultiAgentBridge`].
+    #[must_use]
+    pub fn with_multi_agent_bridge_policy(self, policy: HumanInspectionPolicy) -> Self {
+        self.multi_agent_bridge.set_policy(policy);
+        self
+    }
+
+    /// Returns a shared reference to the [`MultiAgentBridge`] coordinating multi-agent and
+    /// non-agentic LLM collaboration with real-time human inspection.
+    #[must_use]
+    pub const fn multi_agent_bridge(&self) -> &MultiAgentBridge {
+        &self.multi_agent_bridge
     }
 
     /// Returns a shared reference to the non-pausable compliance [`AuditSink`].
@@ -2603,6 +2716,40 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             });
         }
 
+        if call.tool_name.as_str() == "bridge_human_intervene" {
+            let (channel_id, action) = parse_bridge_intervene_arguments(&call.arguments)?;
+            if call.trust != TrustLevel::UserDirect {
+                let err = self
+                    .multi_agent_bridge
+                    .human_intervene(&channel_id, action, actor.clone(), call.trust)
+                    .expect_err("non-UserDirect intervention must fail");
+                return Err(AgentError::TaintDenied(err.to_string()));
+            }
+            let outcome = self.multi_agent_bridge.human_intervene(
+                &channel_id,
+                action,
+                actor.clone(),
+                call.trust,
+            )?;
+            return Ok(McpToolResponse {
+                success: true,
+                payload: json!({ "outcome": outcome }),
+            });
+        }
+
+        if call.tool_name.as_str() == "bridge_inspect_stream"
+            && call.trust == TrustLevel::UserDirect
+        {
+            let (since_seq, limit) = parse_bridge_inspect_arguments(&call.arguments)?;
+            let snapshot = self
+                .multi_agent_bridge
+                .inspect_live_stream(since_seq, limit);
+            return Ok(McpToolResponse {
+                success: true,
+                payload: json!({ "snapshot": snapshot }),
+            });
+        }
+
         if !self.handoff.can_emit_agent_updates() {
             return Err(AgentError::ZeroTokenSleepActive);
         }
@@ -3172,6 +3319,32 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         "checkpoints": checkpoints,
                         "pending_rollback_notice": pending_notice,
                     }),
+                })
+            }
+            "bridge_register_participant" => {
+                let descriptor = parse_bridge_register_arguments(&call.arguments)?;
+                let registered = self.multi_agent_bridge.register_participant(descriptor)?;
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({ "participant": registered }),
+                })
+            }
+            "bridge_send_message" => {
+                let request = parse_bridge_send_arguments(&call.arguments, call.trust)?;
+                let message = self.multi_agent_bridge.send_message(request)?;
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({ "message": message }),
+                })
+            }
+            "bridge_inspect_stream" => {
+                let (since_seq, limit) = parse_bridge_inspect_arguments(&call.arguments)?;
+                let snapshot = self
+                    .multi_agent_bridge
+                    .inspect_live_stream(since_seq, limit);
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({ "snapshot": snapshot }),
                 })
             }
             "noop_probe" => {

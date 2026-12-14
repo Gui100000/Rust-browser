@@ -52,6 +52,8 @@
 pub mod async_orchestrator;
 /// Runtime-agnostic, cancellation-safe, zero-polling handoff wait gate and `BoxFuture` alias.
 pub mod handoff_gate;
+/// Safe multi-agent and agent-to-non-agentic-LLM collaboration bridge with real-time human inspection.
+pub mod multi_agent_bridge;
 /// Shared-state orchestrator coordinating MCP, CDP, grounding, per-tab isolation, and safety gates.
 pub mod orchestrator;
 /// Protocol error types, request/response envelopes, and MCP/CDP/grounding trait boundaries.
@@ -61,6 +63,15 @@ pub mod rollback;
 
 pub use async_orchestrator::{AsyncSharedStateOrchestrator, AsyncTabSession};
 pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
+pub use multi_agent_bridge::{
+    BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest,
+    DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS, DEFAULT_MAX_HISTORY_MESSAGES, DEFAULT_MAX_PAYLOAD_BYTES,
+    DEFAULT_MAX_PENDING_PER_CHANNEL, HARD_MAX_HISTORY_MESSAGES, HumanInspectionPolicy,
+    HumanInterventionAction, HumanInterventionOutcome, LiveInspectionSnapshot,
+    MAX_CAPABILITIES_PER_PARTICIPANT, MAX_CHANNEL_ID_LEN, MAX_DISPLAY_NAME_LEN,
+    MAX_PARTICIPANT_ID_LEN, MessageInspectionState, MultiAgentBridge, ParticipantDescriptor,
+    ParticipantRole, is_privileged_browser_capability,
+};
 pub use orchestrator::{
     MAX_ACTIVE_HANDOFF_TICKETS, MAX_SUBSCRIPTION_EVENTS, SharedStateOrchestrator,
 };

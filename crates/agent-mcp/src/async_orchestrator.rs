@@ -35,12 +35,15 @@ use serde_json::json;
 use web_engine::{AsyncWebEngineBackend, SemanticDiff, SemanticGraph, WebEngineFactory};
 
 use crate::handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitGate};
+use crate::multi_agent_bridge::{HumanInspectionPolicy, MultiAgentBridge};
 use crate::orchestrator::{
     MAX_SUBSCRIPTIONS, RollbackTarget, attach_rollback_notice, audit_outcome_for_error,
     bounded_semantic_diff_json, build_page_text_for_normalization, classify_cdp_method,
-    classify_grounding_request, classify_mcp_tool, extract_origin, parse_max_diff_nodes,
-    parse_optional_bool, parse_rollback_arguments, parse_terminal_command_arguments,
-    parse_wasi_tool_arguments, redacted_terminal_command_summary, validate_resource_uri,
+    classify_grounding_request, classify_mcp_tool, extract_origin, parse_bridge_inspect_arguments,
+    parse_bridge_intervene_arguments, parse_bridge_register_arguments, parse_bridge_send_arguments,
+    parse_max_diff_nodes, parse_optional_bool, parse_rollback_arguments,
+    parse_terminal_command_arguments, parse_wasi_tool_arguments, redacted_terminal_command_summary,
+    validate_resource_uri,
 };
 use crate::protocol::{
     AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface, CdpCommand,
@@ -262,6 +265,7 @@ pub struct AsyncSharedStateOrchestrator<F: WebEngineFactory> {
     rights_evaluator: RightsPolicyEvaluator,
     normalizer: Arc<dyn DocumentNormalizer>,
     audit_sink: Arc<dyn AuditSink>,
+    multi_agent_bridge: MultiAgentBridge,
     vault_config: VaultConfig,
     device_form_factor: DeviceFormFactor,
     sandbox_policy: SandboxExecutionPolicy,
@@ -298,6 +302,11 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// [`AgentConfig`].
     #[must_use]
     pub fn with_config(factory: F, config: AgentConfig) -> Self {
+        let audit_sink: Arc<dyn AuditSink> = Arc::new(InMemoryAuditSink::default());
+        let multi_agent_bridge = MultiAgentBridge::with_audit_sink(
+            HumanInspectionPolicy::default(),
+            Arc::clone(&audit_sink),
+        );
         Self {
             factory,
             config,
@@ -306,7 +315,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             navigation_policy: NavigationPolicy::default(),
             rights_evaluator: RightsPolicyEvaluator::default(),
             normalizer: Arc::new(PlainTextNormalizer),
-            audit_sink: Arc::new(InMemoryAuditSink::default()),
+            audit_sink,
+            multi_agent_bridge,
             vault_config: VaultConfig::default(),
             device_form_factor: DeviceFormFactor::Desktop,
             sandbox_policy: SandboxExecutionPolicy::default(),
@@ -346,8 +356,24 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// Overrides the configured non-pausable compliance [`AuditSink`].
     #[must_use]
     pub fn with_audit_sink<S: AuditSink + 'static>(mut self, sink: S) -> Self {
-        self.audit_sink = Arc::new(sink);
+        let shared: Arc<dyn AuditSink> = Arc::new(sink);
+        self.multi_agent_bridge.set_audit_sink(Arc::clone(&shared));
+        self.audit_sink = shared;
         self
+    }
+
+    /// Configures the [`HumanInspectionPolicy`] used by this orchestrator's [`MultiAgentBridge`].
+    #[must_use]
+    pub fn with_multi_agent_bridge_policy(self, policy: HumanInspectionPolicy) -> Self {
+        self.multi_agent_bridge.set_policy(policy);
+        self
+    }
+
+    /// Returns a shared reference to the [`MultiAgentBridge`] coordinating multi-agent and
+    /// non-agentic LLM collaboration with real-time human inspection.
+    #[must_use]
+    pub const fn multi_agent_bridge(&self) -> &MultiAgentBridge {
+        &self.multi_agent_bridge
     }
 
     /// Overrides the configured non-secret BYOK [`VaultConfig`] metadata.
@@ -1464,6 +1490,46 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             ));
         }
 
+        if call.tool_name.as_str() == "bridge_human_intervene" {
+            let (channel_id, action) = parse_bridge_intervene_arguments(&call.arguments)?;
+            if call.trust != TrustLevel::UserDirect {
+                let err = self
+                    .multi_agent_bridge
+                    .human_intervene(&channel_id, action, actor.clone(), call.trust)
+                    .expect_err("non-UserDirect intervention must fail");
+                return Err(AgentError::TaintDenied(err.to_string()));
+            }
+            let outcome = self.multi_agent_bridge.human_intervene(
+                &channel_id,
+                action,
+                actor.clone(),
+                call.trust,
+            )?;
+            return Ok((
+                target_tab,
+                McpToolResponse {
+                    success: true,
+                    payload: json!({ "outcome": outcome }),
+                },
+            ));
+        }
+
+        if call.tool_name.as_str() == "bridge_inspect_stream"
+            && call.trust == TrustLevel::UserDirect
+        {
+            let (since_seq, limit) = parse_bridge_inspect_arguments(&call.arguments)?;
+            let snapshot = self
+                .multi_agent_bridge
+                .inspect_live_stream(since_seq, limit);
+            return Ok((
+                target_tab,
+                McpToolResponse {
+                    success: true,
+                    payload: json!({ "snapshot": snapshot }),
+                },
+            ));
+        }
+
         let mode = Self::check_tab_active_and_mode(&session)?;
 
         let validated_nav_url = if matches!(call.tool_name.as_str(), "navigate" | "download") {
@@ -1867,6 +1933,41 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                             "checkpoints": checkpoints,
                             "pending_rollback_notice": pending_notice,
                         }),
+                    },
+                ))
+            }
+            "bridge_register_participant" => {
+                let descriptor = parse_bridge_register_arguments(&call.arguments)?;
+                let registered = self.multi_agent_bridge.register_participant(descriptor)?;
+                Ok((
+                    target_tab,
+                    McpToolResponse {
+                        success: true,
+                        payload: json!({ "participant": registered }),
+                    },
+                ))
+            }
+            "bridge_send_message" => {
+                let request = parse_bridge_send_arguments(&call.arguments, call.trust)?;
+                let message = self.multi_agent_bridge.send_message(request)?;
+                Ok((
+                    target_tab,
+                    McpToolResponse {
+                        success: true,
+                        payload: json!({ "message": message }),
+                    },
+                ))
+            }
+            "bridge_inspect_stream" => {
+                let (since_seq, limit) = parse_bridge_inspect_arguments(&call.arguments)?;
+                let snapshot = self
+                    .multi_agent_bridge
+                    .inspect_live_stream(since_seq, limit);
+                Ok((
+                    target_tab,
+                    McpToolResponse {
+                        success: true,
+                        payload: json!({ "snapshot": snapshot }),
                     },
                 ))
             }

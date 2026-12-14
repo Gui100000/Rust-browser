@@ -64,6 +64,7 @@ jobs:
           - media-describer
           - browser-ui
           - browser-app
+          - browser-app-ffi
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -166,13 +167,48 @@ jobs:
         run: |
           set -euo pipefail
           banned='^(boa_engine|taffy|tantivy|yolowdoc|yolowpdf|ocrs|rten|adblock) '
-          for pkg in web-engine file-normalizer agent-mcp browser-app; do
+          for pkg in web-engine file-normalizer agent-mcp browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then
               echo "ERROR: Optional engine crate leaked into minimal build of $pkg" >&2
               exit 1
             fi
           done
+          if cargo tree -p browser-app-ffi --no-default-features -e features --prefix none | grep -E 'desktop-profiles'; then
+            echo "ERROR: desktop-profiles feature leaked into minimal build of browser-app-ffi" >&2
+            exit 1
+          fi
+
+  mobile-and-arm64-check:
+    name: Mobile & ARM64 Cross-Check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-linux-android
+          - armv7-linux-androideabi
+          - aarch64-apple-ios
+          - aarch64-apple-ios-sim
+          - x86_64-apple-ios
+          - aarch64-unknown-linux-gnu
+          - aarch64-pc-windows-msvc
+          - x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add cross-compilation target stdlib
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check browser-app and browser-app-ffi (--no-default-features)
+        run: cargo check -p browser-app -p browser-app-ffi --no-default-features --target ${{ matrix.target }}
 
   cargo-deny:
     name: Cargo Deny (Licenses & Pure-Rust Bans)

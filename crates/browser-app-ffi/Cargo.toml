@@ -1,0 +1,22 @@
+[package]
+name = "browser-app-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure-Rust panic-safe C-ABI FFI bridge for embedding BrowserApp in Desktop, Android, and iOS host shells."
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+default = []
+desktop-profiles = ["browser-app/desktop-profiles"]
+
+[dependencies]
+browser-app.workspace = true
+browser-core.workspace = true
+browser-ui.workspace = true
+serde_json.workspace = true

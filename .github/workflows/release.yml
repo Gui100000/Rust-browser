@@ -24,14 +24,38 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
             bin_name: browser-app
+            ffi_static_lib: libbrowser_app_ffi.a
+            ffi_dynamic_lib: libbrowser_app_ffi.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_name: browser-app
+            ffi_static_lib: libbrowser_app_ffi.a
+            ffi_dynamic_lib: libbrowser_app_ffi.so
           - os: macos-latest
             target: aarch64-apple-darwin
             archive_ext: tar.gz
             bin_name: browser-app
+            ffi_static_lib: libbrowser_app_ffi.a
+            ffi_dynamic_lib: libbrowser_app_ffi.dylib
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+            bin_name: browser-app
+            ffi_static_lib: libbrowser_app_ffi.a
+            ffi_dynamic_lib: libbrowser_app_ffi.dylib
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive_ext: zip
             bin_name: browser-app.exe
+            ffi_static_lib: browser_app_ffi.lib
+            ffi_dynamic_lib: browser_app_ffi.dll
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive_ext: zip
+            bin_name: browser-app.exe
+            ffi_static_lib: browser_app_ffi.lib
+            ffi_dynamic_lib: browser_app_ffi.dll
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -40,14 +64,19 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Ensure release target stdlib is installed
+        run: rustup target add ${{ matrix.target }}
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Build browser-app release binary
-        run: cargo build --release -p browser-app
+      - name: Build browser-app release binary and browser-app-ffi libraries
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p browser-app
+          cargo build --release --target ${{ matrix.target }} -p browser-app-ffi --no-default-features
 
       - name: Install compliance tools
         shell: bash
@@ -190,11 +219,16 @@ jobs:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
+          FFI_STATIC_LIB: ${{ matrix.ffi_static_lib }}
+          FFI_DYNAMIC_LIB: ${{ matrix.ffi_dynamic_lib }}
         run: |
           set -euo pipefail
           stage_dir="dist/rust-browser-${TAG}-${TARGET}"
-          mkdir -p "$stage_dir"
-          cp "target/release/${BIN_NAME}" "$stage_dir/"
+          mkdir -p "$stage_dir/ffi/include" "$stage_dir/ffi/lib"
+          cp "target/${TARGET}/release/${BIN_NAME}" "$stage_dir/"
+          cp "crates/browser-app-ffi/include/browser_app_ffi.h" "$stage_dir/ffi/include/"
+          cp "target/${TARGET}/release/${FFI_STATIC_LIB}" "$stage_dir/ffi/lib/"
+          cp "target/${TARGET}/release/${FFI_DYNAMIC_LIB}" "$stage_dir/ffi/lib/"
           cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
           tar -C dist -czf "dist/rust-browser-${TAG}-${TARGET}.tar.gz" "rust-browser-${TAG}-${TARGET}"
 
@@ -205,11 +239,17 @@ jobs:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
+          FFI_STATIC_LIB: ${{ matrix.ffi_static_lib }}
+          FFI_DYNAMIC_LIB: ${{ matrix.ffi_dynamic_lib }}
         run: |
           $ErrorActionPreference = "Stop"
           $stageDir = "dist\rust-browser-$env:TAG-$env:TARGET"
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          Copy-Item "target\release\$env:BIN_NAME" "$stageDir\"
+          New-Item -ItemType Directory -Force -Path "$stageDir\ffi\include" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stageDir\ffi\lib" | Out-Null
+          Copy-Item "target\$env:TARGET\release\$env:BIN_NAME" "$stageDir\"
+          Copy-Item "crates\browser-app-ffi\include\browser_app_ffi.h" "$stageDir\ffi\include\"
+          Copy-Item "target\$env:TARGET\release\$env:FFI_STATIC_LIB" "$stageDir\ffi\lib\"
+          Copy-Item "target\$env:TARGET\release\$env:FFI_DYNAMIC_LIB" "$stageDir\ffi\lib\"
           Copy-Item "LICENSE", "README.md", "dist\THIRD_PARTY_LICENSES.txt", "dist\NOTICE" "$stageDir\"
           Compress-Archive -Path $stageDir -DestinationPath "dist\rust-browser-$env:TAG-$env:TARGET.zip" -Force
 

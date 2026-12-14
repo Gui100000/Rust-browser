@@ -9,6 +9,7 @@ members = [
     "crates/media-describer",
     "crates/browser-ui",
     "crates/browser-app",
+    "crates/browser-app-ffi",
 ]
 
 [workspace.package]
@@ -43,3 +44,4 @@ agent-mcp = { path = "crates/agent-mcp" }
 browser-migrator = { path = "crates/browser-migrator", default-features = false }
 media-describer = { path = "crates/media-describer" }
 browser-ui = { path = "crates/browser-ui" }
+browser-app = { path = "crates/browser-app", default-features = false }

@@ -408,6 +408,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser-app-ffi"
+version = "0.1.0"
+dependencies = [
+ "browser-app",
+ "browser-core",
+ "browser-ui",
+ "serde_json",
+]
+
+[[package]]
 name = "browser-core"
 version = "0.1.0"
 dependencies = [

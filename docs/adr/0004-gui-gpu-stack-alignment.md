@@ -23,7 +23,7 @@ In addition to the crate-version divergence, `winit::EventLoop` (across both `0.
 1. **`!Send + !Sync` and Main-Thread-Only:** `EventLoop` cannot be moved across threads or shared behind `Arc`/`Mutex`.
 2. **Single-Use Per Process:** Constructing `EventLoop` more than once per process panics on desktop/mobile windowing systems.
 
-This conflicts directly with `pub trait UiShell: Send + Sync` in [`crates/browser-ui/src/shell.rs`](../../crates/browser-ui/src/shell.rs) and with in-place mode switching in `BrowserApp::hot_swap_mode` ([`crates/browser-app/src/lib.rs`](../../crates/browser-app/src/lib.rs)) if `ExecutionMode::Headless <-> ExecutionMode::Gui` attempts to create or destroy a `winit::EventLoop` on each transition.
+This conflicts directly with `pub trait UiShell: Send + Sync` in [`crates/browser-ui/src/shell/mod.rs`](../../crates/browser-ui/src/shell/mod.rs) and with in-place mode switching in `BrowserApp::hot_swap_mode` ([`crates/browser-app/src/lib.rs`](../../crates/browser-app/src/lib.rs)) if `ExecutionMode::Headless <-> ExecutionMode::Gui` attempts to create or destroy a `winit::EventLoop` on each transition.
 
 Finally, all graphics decisions must preserve the workspace's 100% Pure-Rust and permissive-licensing invariants established in [ADR 0001](./0001-pure-rust-workspace-boundaries.md) and [ADR 0003](./0003-pure-rust-policy-and-exception-registry.md), while keeping `browser-core` and `--no-default-features` mobile/headless builds completely free of GPU or windowing dependencies.
 
@@ -40,7 +40,7 @@ When Phase 4 GPU chrome and rendering are wired into Cargo manifests:
 
 ### 2. Split `Send + Sync` State (`UiShell` / `HostBridgeState`) from Main-Thread `!Send + !Sync` `UiHost`
 
-To reconcile `winit::EventLoop` with `Headless <-> Gui` hot-swap without introducing any new Cargo dependencies today, [`crates/browser-ui/src/host.rs`](../../crates/browser-ui/src/host.rs) establishes a zero-dependency, `#![forbid(unsafe_code)]` architectural boundary:
+To reconcile `winit::EventLoop` with `Headless <-> Gui` hot-swap without introducing any new Cargo dependencies in default builds, [`crates/browser-ui/src/host/mod.rs`](../../crates/browser-ui/src/host/mod.rs) establishes a zero-dependency, `#![forbid(unsafe_code)]` architectural boundary:
 
 - **`HostBridgeState` (`Send + Sync`):** Lives alongside `UiShell` / `BrowserApp`, tracks `SurfaceAttachmentState` (`Detached` vs. `Attached`), maintains a bounded FIFO queue of `UiHostCommand`s (`AttachSurface`, `DetachSurface`, `RequestRedraw`, `UpdateViewport`, `Shutdown`), and counts repeated `Headless <-> Gui` transitions.
 - **`UiHost` (main-thread-only, explicitly NOT `Send + Sync`):** Owns the single-use OS event loop and GPU surface, exposing `attach_surface`, `detach_surface`, `present_frame`, `attachment_state`, and `graphics_profile`.
@@ -50,8 +50,8 @@ To reconcile `winit::EventLoop` with `Headless <-> Gui` hot-swap without introdu
 
 ### 3. Implementation Status (Truthfulness Separation)
 
-- **Implemented Now:** Zero-dependency `UiHost` / `HostBridgeState` / `HeadlessStubUiHost` boundary in [`crates/browser-ui/src/host.rs`](../../crates/browser-ui/src/host.rs) and this ADR. No GPU or GUI crates are added to `Cargo.toml` or `Cargo.lock`.
-- **Planned (Phase 4):** Wiring `egui 0.38.0` / `egui-wgpu 0.38.0` / `egui-winit 0.38.0`, `blitz-dom 0.3.0-beta.7` / `anyrender_vello 0.17.0` / `anyrender_vello_cpu 0.20.0`, and refactoring `BrowserApp::hot_swap_mode` + `crates/browser-app/src/main.rs` to drive a persistent main-thread `UiHost` loop.
+- **Implemented Now:** Zero-dependency `UiHost` / `HostBridgeState` / `HeadlessStubUiHost` boundary in [`crates/browser-ui/src/host/mod.rs`](../../crates/browser-ui/src/host/mod.rs) (default build remains GPU-free), plus opt-in `gui-wgpu` `WgpuEguiUiHost` (`egui 0.38`, `wgpu 30`, `winit 0.30`, `AccessKit 0.25.2`) in `browser-ui` (PR #125) and the persistent main-thread desktop event loop in `crates/browser-app/src/main.rs` (PR #135).
+- **Planned (Phase 4):** Wiring `blitz-dom 0.3.0-beta.7` / `anyrender_vello 0.17.0` / `anyrender_vello_cpu 0.20.0` zero-copy `TextureHandleId` web viewport rendering and live `Headless <-> Gui` window attach/detach inside the persistent `WgpuEguiUiHost` loop.
 
 ## Consequences
 

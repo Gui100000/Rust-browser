@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #126 (9d89df89, including PR #118-#126: browser-ui adversarial UX/WCAG 2.2 suite, BrowserApp SharedStateOrchestrator<PureRustWebEngine> consolidation & HostBridgeState wiring, agent-mcp WasmiWasiSandbox & base64 module_bytes, opt-in gui-wgpu WgpuEguiUiHost with egui 0.38/wgpu 30/winit 0.30/AccessKit, and browser-migrator/file-normalizer::converter/browser-core modularization); concrete desktop CLI main.rs event-loop runner, live rmcp/CDP/HTTPS network transports, desktop scrapers, and Phase 6 ML planned",
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #137 (90443002, including PR #127-#137: modularization <1,000 prod lines/module and zero production unwrap/expect/panic across 8 of 9 crates, PR #132 cargo-deny green fix with egui default_fonts removed and android-activity cc wrapper scoped with THIRD_PARTY_LICENSES.md at 535 crates, PR #135 opt-in gui-wgpu feature and persistent WgpuEguiUiHost desktop event loop in browser-app/src/main.rs with egui 0.38/wgpu 30/winit 0.30/AccessKit 0.25 and --dry-run, and PR #137 refreshed 3 built-in Modern Web Guidance SKILL.md profiles); anyrender_vello/blitz-dom GPU web viewport rendering, live rmcp/CDP/HTTPS network transports, desktop scrapers, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

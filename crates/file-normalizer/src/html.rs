@@ -23,6 +23,29 @@ use crate::normalizer::{
 
 /// Pure-Rust HTML document normalizer producing a 4-channel bundle and preserving 100%
 /// code indentation across `<pre>`, `<code>`, CSS `white-space`, and modern web editors.
+///
+/// # Examples
+///
+/// ```
+/// use file_normalizer::{
+///     CodeSourceStyle, DocumentNormalizer, HtmlNormalizer, NormalizationInput,
+/// };
+///
+/// let input = NormalizationInput {
+///     source_uri: "https://example.org/docs".to_owned(),
+///     mime_type: "text/html".to_owned(),
+///     content: "<html><body><h1>Demo</h1><pre><code class=\"language-python\">def f():\n    return 1</code></pre></body></html>".to_owned(),
+/// };
+///
+/// let bundle = HtmlNormalizer
+///     .normalize(&input)
+///     .expect("HTML should normalize");
+///
+/// assert!(bundle.markdown.contains("# Demo"));
+/// assert_eq!(bundle.code_blocks.len(), 1);
+/// assert_eq!(bundle.code_blocks[0].source_style, CodeSourceStyle::PreTag);
+/// assert_eq!(bundle.code_blocks[0].content, "def f():\n    return 1");
+/// ```
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HtmlNormalizer;
 

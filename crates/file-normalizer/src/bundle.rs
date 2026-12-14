@@ -1,3 +1,7 @@
+//! Two-layer 4-channel normalized document bundle types, channel projections, and on-disk
+//! manifest serialization helpers.
+
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,28 +13,53 @@ use web_engine::SemanticGraph;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeSourceStyle {
+    /// Extracted from an HTML `<pre>` element.
     PreTag,
+    /// Extracted from a multi-line HTML `<code>` element.
     CodeTag,
+    /// Extracted from a container with CSS `white-space: pre`, `pre-wrap`, or `break-spaces`.
     CssWhiteSpacePre,
+    /// Extracted from a monospace web code editor (GitHub, Monaco, CodeMirror, Colab, Jupyter).
     MonospaceEditor,
+    /// Extracted from a CommonMark fenced Markdown code block.
     FencedMarkdown,
 }
 
 /// Extracted code block guaranteeing 100% indentation and whitespace preservation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeBlock {
+    /// Optional programming language or info-string identifier (e.g. `"rust"`, `"python"`).
     pub language: Option<String>,
+    /// Verbatim code content with leading spaces, tabs, and line breaks preserved.
     pub content: String,
+    /// Whether indentation and whitespace were preserved verbatim during extraction.
     pub indentation_preserved: bool,
+    /// Structural or CSS origin style used to detect this code block.
     pub source_style: CodeSourceStyle,
 }
 
 /// Raw channel retaining original URI, MIME type, and unmodified source text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The [`fmt::Debug`] implementation intentionally summarizes `content` by byte length
+/// instead of dumping raw unbounded document payloads.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawChannel {
+    /// Canonical source URI or `file://` path of the normalized document.
     pub source_uri: String,
+    /// Detected or declared MIME type of the original payload.
     pub mime_type: String,
+    /// Unmodified raw source text.
     pub content: String,
+}
+
+impl fmt::Debug for RawChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawChannel")
+            .field("source_uri", &self.source_uri)
+            .field("mime_type", &self.mime_type)
+            .field("content_bytes", &self.content.len())
+            .finish()
+    }
 }
 
 /// Lightweight in-memory manifest entry for associated image/video/audio media channels.
@@ -40,65 +69,100 @@ pub struct RawChannel {
 /// See `docs/adr/0002-four-channel-bundle-contract.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaManifestEntry {
+    /// Source URI or relative path referencing the media asset.
     pub uri: String,
+    /// Declared or inferred MIME type of the media asset.
     pub mime_type: String,
+    /// Optional alternative text, title, or poster description associated with the asset.
     pub alt_text: Option<String>,
 }
 
 /// Rich image manifest entry serialized into `images_manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageManifestEntry {
+    /// Deterministic manifest identifier (e.g. `"img_1"`).
     pub id: String,
+    /// Original URI of the image asset.
     pub uri: String,
+    /// Optional local filesystem path where the image was persisted.
     pub local_path: Option<String>,
+    /// Declared or inferred image MIME type (e.g. `"image/png"`).
     pub mime_type: String,
+    /// Optional intrinsic image width in pixels.
     pub width: Option<u32>,
+    /// Optional intrinsic image height in pixels.
     pub height: Option<u32>,
+    /// Optional HTML `alt` text describing the image.
     pub alt_text: Option<String>,
+    /// Optional OCR transcription extracted from the image.
     pub ocr_text: Option<String>,
 }
 
 /// Rich video manifest entry serialized into `video_manifest.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoManifestEntry {
+    /// Deterministic manifest identifier (e.g. `"vid_1"`).
     pub id: String,
+    /// Original URI of the video asset.
     pub uri: String,
+    /// Optional local filesystem path where the video was persisted.
     pub local_path: Option<String>,
+    /// Declared or inferred video MIME type (e.g. `"video/mp4"`).
     pub mime_type: String,
+    /// Optional poster image URI or local path.
     pub poster: Option<String>,
+    /// Optional video duration in seconds.
     pub duration_secs: Option<f64>,
+    /// Extracted keyframe or poster image paths associated with this video.
     pub keyframes: Vec<String>,
 }
 
 /// Rich audio manifest entry serialized into `audio_manifest.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioManifestEntry {
+    /// Deterministic manifest identifier (e.g. `"aud_1"`).
     pub id: String,
+    /// Original URI of the audio asset.
     pub uri: String,
+    /// Optional local filesystem path where the audio file was persisted.
     pub local_path: Option<String>,
+    /// Declared or inferred audio MIME type (e.g. `"audio/mpeg"`).
     pub mime_type: String,
+    /// Optional audio duration in seconds.
     pub duration_secs: Option<f64>,
+    /// Optional human-readable track title or ARIA label.
     pub title: Option<String>,
 }
 
 /// Structured media manifests for the 4-channel bundle directory output.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct FourChannelManifests {
+    /// Image entries written to `images_manifest.json`.
     pub images: Vec<ImageManifestEntry>,
+    /// Video entries written to `video_manifest.json`.
     pub videos: Vec<VideoManifestEntry>,
+    /// Audio entries written to `audio_manifest.json`.
     pub audios: Vec<AudioManifestEntry>,
 }
 
 /// Paths created when writing a normalized document to a 4-channel output directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FourChannelBundleDir {
+    /// Root output directory containing all four channels.
     pub root_dir: PathBuf,
+    /// Path to the persisted `content.md` file.
     pub content_md_path: PathBuf,
+    /// Path to the persisted `images_manifest.json` file.
     pub images_manifest_path: PathBuf,
+    /// Path to the `images/` media directory.
     pub images_dir: PathBuf,
+    /// Path to the persisted `video_manifest.json` file.
     pub video_manifest_path: PathBuf,
+    /// Path to the `video/` media directory.
     pub video_dir: PathBuf,
+    /// Path to the persisted `audio_manifest.json` file.
     pub audio_manifest_path: PathBuf,
+    /// Path to the `audio/` media directory.
     pub audio_dir: PathBuf,
 }
 
@@ -108,7 +172,9 @@ pub struct FourChannelBundleDir {
 /// See `docs/adr/0002-four-channel-bundle-contract.md`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FourChannelBundle {
+    /// In-memory normalized bundle (Layer 2).
     pub bundle: NormalizedBundle,
+    /// Rich on-disk media manifests (Layer 1).
     pub manifests: FourChannelManifests,
 }
 
@@ -125,12 +191,40 @@ impl FourChannelBundle {
 /// [`ProjectedNormalizedBundle`].
 ///
 /// See `docs/adr/0002-four-channel-bundle-contract.md`.
+///
+/// # Examples
+///
+/// ```
+/// use file_normalizer::{
+///     ChannelSelection, DocumentNormalizer, NormalizationInput, PlainTextNormalizer,
+/// };
+///
+/// let input = NormalizationInput {
+///     source_uri: "file:///guide.md".to_owned(),
+///     mime_type: "text/markdown".to_owned(),
+///     content: "# Guide\n\n```rust\nfn main() {}\n```\n".to_owned(),
+/// };
+///
+/// let projected = PlainTextNormalizer
+///     .normalize_projected(&input, ChannelSelection::llm_compact())
+///     .expect("projection should succeed");
+///
+/// assert!(projected.raw.is_none());
+/// assert!(projected.semantic_graph.is_none());
+/// assert!(projected.markdown.is_some());
+/// assert_eq!(projected.code_blocks.as_ref().map(Vec::len), Some(1));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelSelection {
+    /// Include the unmodified [`RawChannel`] payload.
     pub raw: bool,
+    /// Include the normalized Markdown text channel.
     pub markdown: bool,
+    /// Include the [`SemanticGraph`] channel.
     pub semantic_graph: bool,
+    /// Include extracted [`CodeBlock`] entries.
     pub code_blocks: bool,
+    /// Include lightweight image, video, and audio [`MediaManifestEntry`] lists.
     pub media_manifests: bool,
 }
 
@@ -172,18 +266,25 @@ impl ChannelSelection {
 /// and reduce LLM token consumption.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ProjectedNormalizedBundle {
+    /// Unmodified raw source channel, when selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<RawChannel>,
+    /// Normalized Markdown text channel, when selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown: Option<String>,
+    /// Semantic DOM/ARIA graph channel, when selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_graph: Option<SemanticGraph>,
+    /// Extracted code blocks with preserved indentation, when selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_blocks: Option<Vec<CodeBlock>>,
+    /// Lightweight image manifest entries, when `media_manifests` is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<MediaManifestEntry>>,
+    /// Lightweight video manifest entries, when `media_manifests` is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub videos: Option<Vec<MediaManifestEntry>>,
+    /// Lightweight audio manifest entries, when `media_manifests` is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audios: Option<Vec<MediaManifestEntry>>,
 }
@@ -207,12 +308,19 @@ pub struct ProjectedNormalizedBundle {
 /// [`ProjectedNormalizedBundle`] when sending subsets over IPC, MCP, or LLM grounding endpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedBundle {
+    /// Original URI, MIME type, and unmodified source text.
     pub raw: RawChannel,
+    /// Normalized Markdown representation of the document.
     pub markdown: String,
+    /// Semantic DOM/ARIA graph for agentic grounding.
     pub semantic_graph: SemanticGraph,
+    /// Extracted code blocks guaranteeing 100% indentation preservation.
     pub code_blocks: Vec<CodeBlock>,
+    /// Lightweight manifest entries for discovered images.
     pub images: Vec<MediaManifestEntry>,
+    /// Lightweight manifest entries for discovered videos.
     pub videos: Vec<MediaManifestEntry>,
+    /// Lightweight manifest entries for discovered audio elements.
     pub audios: Vec<MediaManifestEntry>,
 }
 

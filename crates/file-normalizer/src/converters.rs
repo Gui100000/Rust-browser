@@ -39,6 +39,13 @@ pub struct OcrsTranscriber {
 }
 
 #[cfg(feature = "ocr")]
+impl std::fmt::Debug for OcrsTranscriber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrsTranscriber").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "ocr")]
 impl OcrsTranscriber {
     /// Creates an [`OcrsTranscriber`] from pre-loaded `ocrs::OcrEngineParams`.
     pub fn from_params(params: ocrs::OcrEngineParams) -> Result<Self, NormalizerError> {

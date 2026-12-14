@@ -58,6 +58,20 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_RISK_HIGH     ((uint32_t)2)
 #define BROWSER_APP_RISK_CRITICAL ((uint32_t)3)
 
+/* CSS prefers-color-scheme discriminants */
+#define BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE ((uint32_t)0)
+#define BROWSER_APP_COLOR_SCHEME_LIGHT         ((uint32_t)1)
+#define BROWSER_APP_COLOR_SCHEME_DARK          ((uint32_t)2)
+
+/* CSS prefers-contrast discriminants (WCAG 2.2) */
+#define BROWSER_APP_CONTRAST_NO_PREFERENCE ((uint32_t)0)
+#define BROWSER_APP_CONTRAST_MORE          ((uint32_t)1)
+#define BROWSER_APP_CONTRAST_LESS          ((uint32_t)2)
+
+/* CSS prefers-reduced-motion discriminants (WCAG 2.2) */
+#define BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE ((uint32_t)0)
+#define BROWSER_APP_REDUCED_MOTION_REDUCE        ((uint32_t)1)
+
 /* Explicit integer status codes */
 #define BROWSER_APP_FFI_OK                     ((int32_t)0)
 #define BROWSER_APP_FFI_ERR_NULL_POINTER       ((int32_t)1)
@@ -302,6 +316,20 @@ int32_t browser_app_submit_preauth_decision(
 int32_t browser_app_accessibility_snapshot_json(
     const BrowserAppHandle *handle,
     char **out_json
+);
+
+/**
+ * Synchronizes WCAG 2.2 user media preferences (prefers-color-scheme,
+ * prefers-contrast, and prefers-reduced-motion) into the live web engine and
+ * accessibility model. Rejects null handles with BROWSER_APP_FFI_ERR_NULL_POINTER
+ * and out-of-range discriminants fail-closed with
+ * BROWSER_APP_FFI_ERR_INVALID_ARGUMENT.
+ */
+int32_t browser_app_set_media_preferences(
+    BrowserAppHandle *handle,
+    uint32_t color_scheme,
+    uint32_t contrast,
+    uint32_t reduced_motion
 );
 
 /**

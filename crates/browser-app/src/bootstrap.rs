@@ -24,8 +24,10 @@ use browser_ui::{GraphicsStackProfile, HeadlessUiShell, HostBridgeState, UiShell
 use file_normalizer::UniversalNormalizer;
 use file_normalizer::converter::BidirectionalFormatConverter;
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
-use web_engine::PureRustWebEngine;
 use web_engine::translation::WebPageTranslationEngine;
+use web_engine::{
+    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
+};
 
 #[cfg(feature = "desktop-profiles")]
 use crate::privacy_migration::load_skills_from_dir_into;
@@ -158,6 +160,21 @@ impl BrowserApp {
             initial_layout.viewport.height,
             initial_layout.scale_metrics.scale_factor,
             config.accessibility.clamped_font_scale(),
+        );
+        let initial_contrast = if config.accessibility.high_contrast_mode {
+            PreferredContrast::More
+        } else {
+            PreferredContrast::NoPreference
+        };
+        let initial_reduced_motion = if config.accessibility.prefers_reduced_motion {
+            PreferredReducedMotion::Reduce
+        } else {
+            PreferredReducedMotion::NoPreference
+        };
+        orchestrator.engine_mut().set_media_preferences(
+            PreferredColorScheme::default(),
+            initial_contrast,
+            initial_reduced_motion,
         );
 
         let desktop_terminal_enabled =

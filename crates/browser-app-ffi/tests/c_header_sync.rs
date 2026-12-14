@@ -5,14 +5,18 @@ use std::ffi::c_char;
 use std::path::PathBuf;
 
 use browser_app_ffi::{
-    BROWSER_APP_HANDOFF_AI_AGENT, BROWSER_APP_HANDOFF_COLLABORATIVE, BROWSER_APP_HANDOFF_HUMAN,
+    BROWSER_APP_COLOR_SCHEME_DARK, BROWSER_APP_COLOR_SCHEME_LIGHT,
+    BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE, BROWSER_APP_CONTRAST_LESS, BROWSER_APP_CONTRAST_MORE,
+    BROWSER_APP_CONTRAST_NO_PREFERENCE, BROWSER_APP_HANDOFF_AI_AGENT,
+    BROWSER_APP_HANDOFF_COLLABORATIVE, BROWSER_APP_HANDOFF_HUMAN,
     BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN, BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP,
     BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI, BROWSER_APP_MODE_HEADLESS,
     BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT,
     BROWSER_APP_POINTER_MIDDLE, BROWSER_APP_POINTER_PRIMARY, BROWSER_APP_POINTER_SECONDARY,
     BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION, BROWSER_APP_PREAUTH_ALLOW_ONCE,
     BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY, BROWSER_APP_PREAUTH_ALLOW_TIMES,
-    BROWSER_APP_PREAUTH_DENY, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_HIGH,
+    BROWSER_APP_PREAUTH_DENY, BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
+    BROWSER_APP_REDUCED_MOTION_REDUCE, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_HIGH,
     BROWSER_APP_RISK_LOW, BROWSER_APP_RISK_MEDIUM, BROWSER_APP_SWIPE_DOWN, BROWSER_APP_SWIPE_LEFT,
     BROWSER_APP_SWIPE_RIGHT, BROWSER_APP_SWIPE_UP, BrowserAppHandle, FfiStatus,
     browser_app_accessibility_snapshot_json, browser_app_active_tab_json, browser_app_close_tab,
@@ -20,9 +24,9 @@ use browser_app_ffi::{
     browser_app_dispatch_pointer_click, browser_app_dispatch_touch_swipe,
     browser_app_dispatch_touch_tap, browser_app_emergency_stop, browser_app_handle_viewport_resize,
     browser_app_handoff_mode, browser_app_handoff_state_json, browser_app_hot_swap_mode,
-    browser_app_navigate_tab, browser_app_open_tab, browser_app_status_summary_json,
-    browser_app_string_free, browser_app_submit_preauth_decision, browser_app_switch_tab,
-    browser_app_tab_count, browser_app_update_viewport_geometry_json,
+    browser_app_navigate_tab, browser_app_open_tab, browser_app_set_media_preferences,
+    browser_app_status_summary_json, browser_app_string_free, browser_app_submit_preauth_decision,
+    browser_app_switch_tab, browser_app_tab_count, browser_app_update_viewport_geometry_json,
 };
 
 fn header_contents() -> String {
@@ -115,6 +119,8 @@ fn c_header_declares_all_exported_symbols_and_constants() {
     ) -> i32 = browser_app_submit_preauth_decision;
     let _a11y: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
         browser_app_accessibility_snapshot_json;
+    let _media_prefs: unsafe extern "C" fn(*mut BrowserAppHandle, u32, u32, u32) -> i32 =
+        browser_app_set_media_preferences;
     let _status: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
         browser_app_status_summary_json;
     let _string_free: unsafe extern "C" fn(*mut c_char) -> i32 = browser_app_string_free;
@@ -144,6 +150,7 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         "int32_t browser_app_emergency_stop(BrowserAppHandle *handle);",
         "int32_t browser_app_submit_preauth_decision(",
         "int32_t browser_app_accessibility_snapshot_json(",
+        "int32_t browser_app_set_media_preferences(",
         "int32_t browser_app_status_summary_json(",
         "int32_t browser_app_string_free(char *ptr);",
     ] {
@@ -240,6 +247,38 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         (
             "BROWSER_APP_RISK_CRITICAL",
             i64::from(BROWSER_APP_RISK_CRITICAL),
+        ),
+        (
+            "BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE",
+            i64::from(BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE),
+        ),
+        (
+            "BROWSER_APP_COLOR_SCHEME_LIGHT",
+            i64::from(BROWSER_APP_COLOR_SCHEME_LIGHT),
+        ),
+        (
+            "BROWSER_APP_COLOR_SCHEME_DARK",
+            i64::from(BROWSER_APP_COLOR_SCHEME_DARK),
+        ),
+        (
+            "BROWSER_APP_CONTRAST_NO_PREFERENCE",
+            i64::from(BROWSER_APP_CONTRAST_NO_PREFERENCE),
+        ),
+        (
+            "BROWSER_APP_CONTRAST_MORE",
+            i64::from(BROWSER_APP_CONTRAST_MORE),
+        ),
+        (
+            "BROWSER_APP_CONTRAST_LESS",
+            i64::from(BROWSER_APP_CONTRAST_LESS),
+        ),
+        (
+            "BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE",
+            i64::from(BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE),
+        ),
+        (
+            "BROWSER_APP_REDUCED_MOTION_REDUCE",
+            i64::from(BROWSER_APP_REDUCED_MOTION_REDUCE),
         ),
         ("BROWSER_APP_FFI_OK", i64::from(FfiStatus::Ok as i32)),
         (

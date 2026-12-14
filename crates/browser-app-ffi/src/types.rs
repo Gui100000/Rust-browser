@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};
 
-use browser_app::{AppHostTarget, BrowserApp};
+use browser_app::{
+    AppHostTarget, BrowserApp, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+};
 use browser_core::{
     ActionRiskLevel, ControlMode, CoreError, ExecutionMode, HandoffState, PreAuthorizationStore,
     TabId, TabManager, TabSummary,
@@ -72,6 +74,26 @@ pub const BROWSER_APP_RISK_MEDIUM: u32 = 1;
 pub const BROWSER_APP_RISK_HIGH: u32 = 2;
 /// Maximum risk tier constant for [`ActionRiskLevel::Critical`].
 pub const BROWSER_APP_RISK_CRITICAL: u32 = 3;
+
+/// Preferred color scheme constant for no explicit preference (defaults to
+/// [`PreferredColorScheme::Light`]).
+pub const BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE: u32 = 0;
+/// Preferred color scheme constant for [`PreferredColorScheme::Light`].
+pub const BROWSER_APP_COLOR_SCHEME_LIGHT: u32 = 1;
+/// Preferred color scheme constant for [`PreferredColorScheme::Dark`].
+pub const BROWSER_APP_COLOR_SCHEME_DARK: u32 = 2;
+
+/// Preferred contrast constant for [`PreferredContrast::NoPreference`].
+pub const BROWSER_APP_CONTRAST_NO_PREFERENCE: u32 = 0;
+/// Preferred contrast constant for [`PreferredContrast::More`].
+pub const BROWSER_APP_CONTRAST_MORE: u32 = 1;
+/// Preferred contrast constant for [`PreferredContrast::Less`].
+pub const BROWSER_APP_CONTRAST_LESS: u32 = 2;
+
+/// Preferred reduced motion constant for [`PreferredReducedMotion::NoPreference`].
+pub const BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE: u32 = 0;
+/// Preferred reduced motion constant for [`PreferredReducedMotion::Reduce`].
+pub const BROWSER_APP_REDUCED_MOTION_REDUCE: u32 = 1;
 
 /// Explicit integer status codes returned by all `browser_app_*` C-ABI functions.
 #[repr(i32)]
@@ -183,6 +205,32 @@ pub(crate) fn decode_risk_level(raw: u32) -> Result<ActionRiskLevel, FfiStatus> 
         BROWSER_APP_RISK_MEDIUM => Ok(ActionRiskLevel::Medium),
         BROWSER_APP_RISK_HIGH => Ok(ActionRiskLevel::High),
         BROWSER_APP_RISK_CRITICAL => Ok(ActionRiskLevel::Critical),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_color_scheme(raw: u32) -> Result<PreferredColorScheme, FfiStatus> {
+    match raw {
+        BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE => Ok(PreferredColorScheme::default()),
+        BROWSER_APP_COLOR_SCHEME_LIGHT => Ok(PreferredColorScheme::Light),
+        BROWSER_APP_COLOR_SCHEME_DARK => Ok(PreferredColorScheme::Dark),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_contrast(raw: u32) -> Result<PreferredContrast, FfiStatus> {
+    match raw {
+        BROWSER_APP_CONTRAST_NO_PREFERENCE => Ok(PreferredContrast::NoPreference),
+        BROWSER_APP_CONTRAST_MORE => Ok(PreferredContrast::More),
+        BROWSER_APP_CONTRAST_LESS => Ok(PreferredContrast::Less),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_reduced_motion(raw: u32) -> Result<PreferredReducedMotion, FfiStatus> {
+    match raw {
+        BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE => Ok(PreferredReducedMotion::NoPreference),
+        BROWSER_APP_REDUCED_MOTION_REDUCE => Ok(PreferredReducedMotion::Reduce),
         _ => Err(FfiStatus::InvalidArgument),
     }
 }

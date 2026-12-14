@@ -9,22 +9,26 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use browser_app_ffi::{
-    BROWSER_APP_HANDOFF_AI_AGENT, BROWSER_APP_HANDOFF_HUMAN, BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN,
-    BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI,
-    BROWSER_APP_MODE_HEADLESS, BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT,
+    BROWSER_APP_COLOR_SCHEME_DARK, BROWSER_APP_COLOR_SCHEME_LIGHT,
+    BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE, BROWSER_APP_CONTRAST_LESS, BROWSER_APP_CONTRAST_MORE,
+    BROWSER_APP_CONTRAST_NO_PREFERENCE, BROWSER_APP_HANDOFF_AI_AGENT, BROWSER_APP_HANDOFF_HUMAN,
+    BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN, BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP,
+    BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI, BROWSER_APP_MODE_HEADLESS,
+    BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT,
     BROWSER_APP_POINTER_PRIMARY, BROWSER_APP_POINTER_SECONDARY,
     BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION, BROWSER_APP_PREAUTH_ALLOW_ONCE,
     BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY, BROWSER_APP_PREAUTH_ALLOW_TIMES,
-    BROWSER_APP_PREAUTH_DENY, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_HIGH,
+    BROWSER_APP_PREAUTH_DENY, BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
+    BROWSER_APP_REDUCED_MOTION_REDUCE, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_HIGH,
     BROWSER_APP_RISK_LOW, BROWSER_APP_RISK_MEDIUM, BROWSER_APP_SWIPE_LEFT, BROWSER_APP_SWIPE_RIGHT,
     BrowserAppHandle, FfiStatus, browser_app_accessibility_snapshot_json,
     browser_app_active_tab_json, browser_app_close_tab, browser_app_create, browser_app_destroy,
     browser_app_dismiss_overlay, browser_app_dispatch_pointer_click,
     browser_app_dispatch_touch_swipe, browser_app_dispatch_touch_tap, browser_app_emergency_stop,
     browser_app_handoff_mode, browser_app_handoff_state_json, browser_app_hot_swap_mode,
-    browser_app_navigate_tab, browser_app_open_tab, browser_app_string_free,
-    browser_app_submit_preauth_decision, browser_app_switch_tab, browser_app_tab_count,
-    browser_app_update_viewport_geometry_json,
+    browser_app_navigate_tab, browser_app_open_tab, browser_app_set_media_preferences,
+    browser_app_string_free, browser_app_submit_preauth_decision, browser_app_switch_tab,
+    browser_app_tab_count, browser_app_update_viewport_geometry_json,
 };
 use browser_ui::AccessibilitySnapshot;
 use serde_json::Value;
@@ -758,4 +762,104 @@ fn handoff_emergency_stop_preauth_and_accessibility_snapshot_roundtrip() {
     assert!(parsed_snapshot.viewport_subtree.is_some());
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}
+
+#[test]
+fn media_preferences_ffi_round_trips_null_guards_and_invalid_discriminants() {
+    // Null handle fails closed with NullPointer.
+    assert_eq!(
+        unsafe {
+            browser_app_set_media_preferences(
+                ptr::null_mut(),
+                BROWSER_APP_COLOR_SCHEME_DARK,
+                BROWSER_APP_CONTRAST_MORE,
+                BROWSER_APP_REDUCED_MOTION_REDUCE,
+            )
+        },
+        FfiStatus::NullPointer as i32
+    );
+
+    for host in [
+        BROWSER_APP_HOST_DESKTOP,
+        BROWSER_APP_HOST_ANDROID,
+        BROWSER_APP_HOST_IOS,
+    ] {
+        let handle = create_mobile_handle(host, BROWSER_APP_MODE_GUI, 390, 844, 3.0);
+
+        // Reject invalid discriminants for each parameter fail-closed with InvalidArgument.
+        for (scheme, contrast, motion) in [
+            (
+                3,
+                BROWSER_APP_CONTRAST_NO_PREFERENCE,
+                BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
+            ),
+            (
+                u32::MAX,
+                BROWSER_APP_CONTRAST_MORE,
+                BROWSER_APP_REDUCED_MOTION_REDUCE,
+            ),
+            (
+                BROWSER_APP_COLOR_SCHEME_DARK,
+                3,
+                BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
+            ),
+            (
+                BROWSER_APP_COLOR_SCHEME_LIGHT,
+                u32::MAX,
+                BROWSER_APP_REDUCED_MOTION_REDUCE,
+            ),
+            (
+                BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE,
+                BROWSER_APP_CONTRAST_LESS,
+                2,
+            ),
+            (
+                BROWSER_APP_COLOR_SCHEME_DARK,
+                BROWSER_APP_CONTRAST_MORE,
+                u32::MAX,
+            ),
+        ] {
+            assert_eq!(
+                unsafe { browser_app_set_media_preferences(handle, scheme, contrast, motion) },
+                FfiStatus::InvalidArgument as i32
+            );
+        }
+
+        // Valid enum round-trips across all supported discriminants.
+        for scheme in [
+            BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE,
+            BROWSER_APP_COLOR_SCHEME_LIGHT,
+            BROWSER_APP_COLOR_SCHEME_DARK,
+        ] {
+            for contrast in [
+                BROWSER_APP_CONTRAST_NO_PREFERENCE,
+                BROWSER_APP_CONTRAST_MORE,
+                BROWSER_APP_CONTRAST_LESS,
+            ] {
+                for (motion, expected_reduced_motion) in [
+                    (BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE, false),
+                    (BROWSER_APP_REDUCED_MOTION_REDUCE, true),
+                ] {
+                    assert_eq!(
+                        unsafe {
+                            browser_app_set_media_preferences(handle, scheme, contrast, motion)
+                        },
+                        FfiStatus::Ok as i32
+                    );
+
+                    let mut json_ptr: *mut c_char = ptr::null_mut();
+                    assert_eq!(
+                        unsafe { browser_app_accessibility_snapshot_json(handle, &mut json_ptr) },
+                        FfiStatus::Ok as i32
+                    );
+                    let snapshot: AccessibilitySnapshot =
+                        serde_json::from_value(take_json(json_ptr))
+                            .expect("snapshot should deserialize");
+                    assert_eq!(snapshot.prefers_reduced_motion, expected_reduced_motion);
+                }
+            }
+        }
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
 }

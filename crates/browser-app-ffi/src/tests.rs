@@ -3,17 +3,24 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
-use browser_app::{AppHostTarget, AppStatusSummary, BrowserApp};
+use browser_app::{
+    AppHostTarget, AppStatusSummary, BrowserApp, PreferredColorScheme, PreferredContrast,
+    PreferredReducedMotion,
+};
 use browser_core::{BrowserConfig, ExecutionMode, HandoffReason, ViewportSize};
 use browser_ui::{BrowserDrawerKind, LayoutMode, SafetyPromptModel};
 
 use crate::types::run_ffi_boundary;
 use crate::{
-    BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP, BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI,
-    BROWSER_APP_MODE_HEADLESS, BrowserAppHandle, FfiStatus, browser_app_close_tab,
-    browser_app_create, browser_app_destroy, browser_app_dismiss_overlay,
-    browser_app_handle_viewport_resize, browser_app_hot_swap_mode, browser_app_open_tab,
-    browser_app_status_summary_json, browser_app_string_free,
+    BROWSER_APP_COLOR_SCHEME_DARK, BROWSER_APP_COLOR_SCHEME_LIGHT,
+    BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE, BROWSER_APP_CONTRAST_LESS, BROWSER_APP_CONTRAST_MORE,
+    BROWSER_APP_CONTRAST_NO_PREFERENCE, BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP,
+    BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI, BROWSER_APP_MODE_HEADLESS,
+    BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE, BROWSER_APP_REDUCED_MOTION_REDUCE, BrowserAppHandle,
+    FfiStatus, browser_app_close_tab, browser_app_create, browser_app_destroy,
+    browser_app_dismiss_overlay, browser_app_handle_viewport_resize, browser_app_hot_swap_mode,
+    browser_app_open_tab, browser_app_set_media_preferences, browser_app_status_summary_json,
+    browser_app_string_free,
 };
 
 #[test]
@@ -314,6 +321,107 @@ fn dismiss_overlay_reports_accurate_target_for_prompt_drawer_and_tab_drawer() {
     assert_eq!(fourth["consumed"], false);
     assert!(fourth["dismissed_target"].is_null());
     assert_eq!(fourth["tab_drawer_open"], false);
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}
+
+#[test]
+fn set_media_preferences_updates_engine_context_and_rejects_invalid_discriminants_atomically() {
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                390,
+                844,
+                3.0,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+
+    assert_eq!(
+        unsafe {
+            browser_app_set_media_preferences(
+                handle,
+                BROWSER_APP_COLOR_SCHEME_DARK,
+                BROWSER_APP_CONTRAST_MORE,
+                BROWSER_APP_REDUCED_MOTION_REDUCE,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    {
+        let ctx = unsafe { &*handle }.app.media_query_context();
+        assert_eq!(ctx.prefers_color_scheme, PreferredColorScheme::Dark);
+        assert_eq!(ctx.prefers_contrast, PreferredContrast::More);
+        assert_eq!(ctx.prefers_reduced_motion, PreferredReducedMotion::Reduce);
+    }
+
+    // Invalid discriminants fail closed without altering existing preferences.
+    assert_eq!(
+        unsafe {
+            browser_app_set_media_preferences(
+                handle,
+                99,
+                BROWSER_APP_CONTRAST_NO_PREFERENCE,
+                BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
+            )
+        },
+        FfiStatus::InvalidArgument as i32
+    );
+    assert_eq!(
+        unsafe {
+            browser_app_set_media_preferences(
+                handle,
+                BROWSER_APP_COLOR_SCHEME_LIGHT,
+                99,
+                BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
+            )
+        },
+        FfiStatus::InvalidArgument as i32
+    );
+    assert_eq!(
+        unsafe {
+            browser_app_set_media_preferences(
+                handle,
+                BROWSER_APP_COLOR_SCHEME_LIGHT,
+                BROWSER_APP_CONTRAST_LESS,
+                99,
+            )
+        },
+        FfiStatus::InvalidArgument as i32
+    );
+    {
+        let ctx = unsafe { &*handle }.app.media_query_context();
+        assert_eq!(ctx.prefers_color_scheme, PreferredColorScheme::Dark);
+        assert_eq!(ctx.prefers_contrast, PreferredContrast::More);
+        assert_eq!(ctx.prefers_reduced_motion, PreferredReducedMotion::Reduce);
+    }
+
+    // NoPreference maps to default Light; Contrast::Less maps accurately.
+    assert_eq!(
+        unsafe {
+            browser_app_set_media_preferences(
+                handle,
+                BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE,
+                BROWSER_APP_CONTRAST_LESS,
+                BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    {
+        let ctx = unsafe { &*handle }.app.media_query_context();
+        assert_eq!(ctx.prefers_color_scheme, PreferredColorScheme::Light);
+        assert_eq!(ctx.prefers_contrast, PreferredContrast::Less);
+        assert_eq!(
+            ctx.prefers_reduced_motion,
+            PreferredReducedMotion::NoPreference
+        );
+    }
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }

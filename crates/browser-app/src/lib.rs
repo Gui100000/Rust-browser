@@ -91,6 +91,9 @@ pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_c
 #[cfg(feature = "desktop-profiles")]
 pub use terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
 pub use tls_policy::TlsProviderProfile;
+pub use web_engine::{
+    MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+};
 
 /// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.
 pub const DRM_NON_CIRCUMVENTION_DISCLOSURE: &str = "This Pure-Rust browser does not bundle proprietary DRM/CDM modules and will not attempt to bypass or circumvent DRM protections.";

@@ -1,0 +1,162 @@
+//! Lifecycle, execution-mode hot-swap, and status summary C-ABI entrypoints.
+
+use std::collections::BTreeMap;
+use std::ffi::c_char;
+use std::ptr;
+
+use browser_app::BrowserApp;
+use browser_core::{BrowserConfig, PreAuthorizationStore, ViewportSize};
+
+use crate::string_ffi::write_json_string;
+use crate::types::{
+    BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT, BrowserAppHandle,
+    FfiStatus, decode_execution_mode, decode_host_target, run_ffi_boundary,
+};
+
+/// Creates a new [`BrowserAppHandle`] for the requested host target, execution mode, and viewport.
+///
+/// On success, writes a non-null handle pointer into `out_handle` and returns
+/// [`FfiStatus::Ok`] (`0`). The caller owns the returned handle and must release it with
+/// [`browser_app_destroy`]. On failure, writes `NULL` into `out_handle` (when non-null) and
+/// returns a non-zero [`FfiStatus`] code.
+///
+/// # Safety
+///
+/// `out_handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+/// properly aligned writable pointer to a `*mut BrowserAppHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_create(
+    host_target: u32,
+    execution_mode: u32,
+    viewport_width: u32,
+    viewport_height: u32,
+    scale_factor: f32,
+    out_handle: *mut *mut BrowserAppHandle,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if out_handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `out_handle` was verified non-null and the caller guarantees it is writable.
+        unsafe {
+            *out_handle = ptr::null_mut();
+        }
+
+        let target = match decode_host_target(host_target) {
+            Ok(target) => target,
+            Err(status) => return status,
+        };
+        let mode = match decode_execution_mode(execution_mode) {
+            Ok(mode) => mode,
+            Err(status) => return status,
+        };
+
+        let config = BrowserConfig {
+            execution_mode: mode,
+            ..BrowserConfig::default()
+        };
+        let viewport = ViewportSize::new(viewport_width, viewport_height, scale_factor);
+        let orientation = if viewport.width >= viewport.height {
+            BROWSER_APP_ORIENTATION_LANDSCAPE
+        } else {
+            BROWSER_APP_ORIENTATION_PORTRAIT
+        };
+        let app = BrowserApp::new(target, config, viewport);
+        let boxed = Box::new(BrowserAppHandle {
+            app,
+            tab_url_overrides: BTreeMap::new(),
+            orientation,
+            preauth_store: PreAuthorizationStore::new(),
+        });
+
+        // SAFETY: `out_handle` is non-null and writable per the safety contract.
+        unsafe {
+            *out_handle = Box::into_raw(boxed);
+        }
+        FfiStatus::Ok
+    })
+}
+
+/// Destroys a [`BrowserAppHandle`] previously allocated by [`browser_app_create`].
+///
+/// Returns [`FfiStatus::NullPointer`] if `handle` is null.
+///
+/// # Safety
+///
+/// `handle` must be either null or a valid pointer previously returned by [`browser_app_create`]
+/// that has not already been destroyed. The pointer must not be used after this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_destroy(handle: *mut BrowserAppHandle) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `handle` is non-null and uniquely owned by the caller per the safety contract.
+        let boxed = unsafe { Box::from_raw(handle) };
+        drop(boxed);
+        FfiStatus::Ok
+    })
+}
+
+/// Hot-swaps the execution mode (`Headless` or `Gui`) of a running [`BrowserAppHandle`]
+/// without losing open tabs or session state.
+///
+/// # Safety
+///
+/// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+/// exclusively borrowed pointer returned by [`browser_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_hot_swap_mode(
+    handle: *mut BrowserAppHandle,
+    execution_mode: u32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        let mode = match decode_execution_mode(execution_mode) {
+            Ok(mode) => mode,
+            Err(status) => return status,
+        };
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        handle_ref.app.hot_swap_mode(mode);
+        FfiStatus::Ok
+    })
+}
+
+/// Serializes the current [`browser_app::AppStatusSummary`] snapshot as a NUL-terminated UTF-8 JSON string.
+///
+/// On success, writes a heap-allocated C string pointer into `out_json` and returns
+/// [`FfiStatus::Ok`]. The caller must free the string with
+/// [`browser_app_string_free`](crate::browser_app_string_free).
+/// On failure, writes `NULL` into `out_json` (when non-null).
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid shared pointer from [`browser_app_create`].
+/// - `out_json` must be null or a valid, writable pointer to a `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_status_summary_json(
+    handle: *const BrowserAppHandle,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if out_json.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `out_json` was verified non-null and writable per the safety contract.
+        unsafe {
+            *out_json = ptr::null_mut();
+        }
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+
+        // SAFETY: `handle` is non-null and valid for shared reads per the safety contract.
+        let handle_ref = unsafe { &*handle };
+        let summary = handle_ref.app.status_summary();
+        // SAFETY: `out_json` was verified non-null and writable.
+        unsafe { write_json_string(serde_json::to_string(&summary), out_json) }
+    })
+}

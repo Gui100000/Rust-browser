@@ -1,0 +1,224 @@
+//! Shared C-ABI constants, status codes, opaque handle state, and panic-boundary helpers.
+
+use std::collections::BTreeMap;
+use std::panic::{self, AssertUnwindSafe};
+
+use browser_app::{AppHostTarget, BrowserApp};
+use browser_core::{
+    ActionRiskLevel, ControlMode, CoreError, ExecutionMode, HandoffState, PreAuthorizationStore,
+    TabId, TabManager, TabSummary,
+};
+use browser_ui::{PointerButton, SwipeDirection};
+
+/// Host target constant for [`AppHostTarget::Desktop`].
+pub const BROWSER_APP_HOST_DESKTOP: u32 = 0;
+/// Host target constant for [`AppHostTarget::Android`].
+pub const BROWSER_APP_HOST_ANDROID: u32 = 1;
+/// Host target constant for [`AppHostTarget::Ios`].
+pub const BROWSER_APP_HOST_IOS: u32 = 2;
+
+/// Execution mode constant for [`ExecutionMode::Headless`].
+pub const BROWSER_APP_MODE_HEADLESS: u32 = 0;
+/// Execution mode constant for [`ExecutionMode::Gui`].
+pub const BROWSER_APP_MODE_GUI: u32 = 1;
+
+/// Viewport orientation constant for Portrait (`height >= width`).
+pub const BROWSER_APP_ORIENTATION_PORTRAIT: u32 = 0;
+/// Viewport orientation constant for Landscape (`width >= height`).
+pub const BROWSER_APP_ORIENTATION_LANDSCAPE: u32 = 1;
+
+/// Touch swipe direction constant for [`SwipeDirection::Left`].
+pub const BROWSER_APP_SWIPE_LEFT: u32 = 0;
+/// Touch swipe direction constant for [`SwipeDirection::Right`].
+pub const BROWSER_APP_SWIPE_RIGHT: u32 = 1;
+/// Touch swipe direction constant for [`SwipeDirection::Up`].
+pub const BROWSER_APP_SWIPE_UP: u32 = 2;
+/// Touch swipe direction constant for [`SwipeDirection::Down`].
+pub const BROWSER_APP_SWIPE_DOWN: u32 = 3;
+
+/// Pointer button constant for [`PointerButton::Primary`].
+pub const BROWSER_APP_POINTER_PRIMARY: u32 = 0;
+/// Pointer button constant for [`PointerButton::Secondary`].
+pub const BROWSER_APP_POINTER_SECONDARY: u32 = 1;
+/// Pointer button constant for [`PointerButton::Middle`].
+pub const BROWSER_APP_POINTER_MIDDLE: u32 = 2;
+
+/// Handoff mode constant for active Human control ([`ControlMode::HumanGui`]).
+pub const BROWSER_APP_HANDOFF_HUMAN: u32 = 0;
+/// Handoff mode constant for active AI Agent control ([`ControlMode::AutonomousAgent`] or
+/// [`ControlMode::HeadlessGrounding`]).
+pub const BROWSER_APP_HANDOFF_AI_AGENT: u32 = 1;
+/// Handoff mode constant for active Collaborative control ([`ControlMode::Collaborative`]).
+pub const BROWSER_APP_HANDOFF_COLLABORATIVE: u32 = 2;
+/// Handoff mode constant for Zero-Token Sleep ([`HandoffState::WaitingForHuman`]).
+pub const BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN: u32 = 3;
+
+/// Pre-authorization decision constant for denying an action (`Deny`).
+pub const BROWSER_APP_PREAUTH_DENY: u32 = 0;
+/// Pre-authorization decision constant for [`browser_core::GrantDuration::AllowOnce`].
+pub const BROWSER_APP_PREAUTH_ALLOW_ONCE: u32 = 1;
+/// Pre-authorization decision constant for [`browser_core::GrantDuration::AllowTimes`].
+pub const BROWSER_APP_PREAUTH_ALLOW_TIMES: u32 = 2;
+/// Pre-authorization decision constant for [`browser_core::GrantDuration::AllowForSession`].
+pub const BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION: u32 = 3;
+/// Pre-authorization decision constant for [`browser_core::GrantDuration::AllowPermanently`].
+pub const BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY: u32 = 4;
+
+/// Maximum risk tier constant for [`ActionRiskLevel::Low`].
+pub const BROWSER_APP_RISK_LOW: u32 = 0;
+/// Maximum risk tier constant for [`ActionRiskLevel::Medium`].
+pub const BROWSER_APP_RISK_MEDIUM: u32 = 1;
+/// Maximum risk tier constant for [`ActionRiskLevel::High`].
+pub const BROWSER_APP_RISK_HIGH: u32 = 2;
+/// Maximum risk tier constant for [`ActionRiskLevel::Critical`].
+pub const BROWSER_APP_RISK_CRITICAL: u32 = 3;
+
+/// Explicit integer status codes returned by all `browser_app_*` C-ABI functions.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfiStatus {
+    /// Operation completed successfully.
+    Ok = 0,
+    /// A required pointer argument was null.
+    NullPointer = 1,
+    /// An integer enum discriminant or scalar parameter was out of range.
+    InvalidArgument = 2,
+    /// A C string argument was not valid UTF-8.
+    InvalidUtf8 = 3,
+    /// Navigation or tab creation was rejected by [`browser_core::NavigationPolicy`].
+    NavigationBlocked = 4,
+    /// The requested tab ID does not exist in the active session.
+    TabNotFound = 5,
+    /// Serializing a JSON payload or constructing a NUL-terminated C string failed.
+    SerializationError = 6,
+    /// A core domain operation returned another error.
+    InternalError = 7,
+    /// A Rust panic was caught at the FFI boundary.
+    Panic = 255,
+}
+
+/// Opaque handle owning a heap-allocated [`BrowserApp`] instance across the C-ABI boundary.
+///
+/// Native host shells must treat this type as opaque and manage its lifetime exclusively
+/// through [`browser_app_create`](crate::browser_app_create) and
+/// [`browser_app_destroy`](crate::browser_app_destroy).
+pub struct BrowserAppHandle {
+    pub(crate) app: BrowserApp,
+    pub(crate) tab_url_overrides: BTreeMap<TabId, String>,
+    pub(crate) orientation: u32,
+    pub(crate) preauth_store: PreAuthorizationStore,
+}
+
+impl BrowserAppHandle {
+    pub(crate) fn effective_tabs(&self) -> Vec<TabSummary> {
+        self.app
+            .tabs()
+            .list_tabs()
+            .into_iter()
+            .map(|mut tab| {
+                if let Some(override_url) = self.tab_url_overrides.get(&tab.id) {
+                    if tab.title == tab.url {
+                        tab.title = override_url.clone();
+                    }
+                    tab.url = override_url.clone();
+                }
+                tab
+            })
+            .collect()
+    }
+
+    pub(crate) fn sync_ui_tabs_with_overrides(&mut self) {
+        let tabs = self.effective_tabs();
+        self.app.ui_mut().sync_tabs(&tabs);
+    }
+}
+
+pub(crate) fn decode_host_target(raw: u32) -> Result<AppHostTarget, FfiStatus> {
+    match raw {
+        BROWSER_APP_HOST_DESKTOP => Ok(AppHostTarget::Desktop),
+        BROWSER_APP_HOST_ANDROID => Ok(AppHostTarget::Android),
+        BROWSER_APP_HOST_IOS => Ok(AppHostTarget::Ios),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_execution_mode(raw: u32) -> Result<ExecutionMode, FfiStatus> {
+    match raw {
+        BROWSER_APP_MODE_HEADLESS => Ok(ExecutionMode::Headless),
+        BROWSER_APP_MODE_GUI => Ok(ExecutionMode::Gui),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_orientation(raw: u32) -> Result<&'static str, FfiStatus> {
+    match raw {
+        BROWSER_APP_ORIENTATION_PORTRAIT => Ok("portrait"),
+        BROWSER_APP_ORIENTATION_LANDSCAPE => Ok("landscape"),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_swipe_direction(raw: u32) -> Result<SwipeDirection, FfiStatus> {
+    match raw {
+        BROWSER_APP_SWIPE_LEFT => Ok(SwipeDirection::Left),
+        BROWSER_APP_SWIPE_RIGHT => Ok(SwipeDirection::Right),
+        BROWSER_APP_SWIPE_UP => Ok(SwipeDirection::Up),
+        BROWSER_APP_SWIPE_DOWN => Ok(SwipeDirection::Down),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_pointer_button(raw: u32) -> Result<PointerButton, FfiStatus> {
+    match raw {
+        BROWSER_APP_POINTER_PRIMARY => Ok(PointerButton::Primary),
+        BROWSER_APP_POINTER_SECONDARY => Ok(PointerButton::Secondary),
+        BROWSER_APP_POINTER_MIDDLE => Ok(PointerButton::Middle),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_risk_level(raw: u32) -> Result<ActionRiskLevel, FfiStatus> {
+    match raw {
+        BROWSER_APP_RISK_LOW => Ok(ActionRiskLevel::Low),
+        BROWSER_APP_RISK_MEDIUM => Ok(ActionRiskLevel::Medium),
+        BROWSER_APP_RISK_HIGH => Ok(ActionRiskLevel::High),
+        BROWSER_APP_RISK_CRITICAL => Ok(ActionRiskLevel::Critical),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn encode_handoff_mode(state: HandoffState) -> (u32, &'static str) {
+    match state {
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        } => (BROWSER_APP_HANDOFF_HUMAN, "human"),
+        HandoffState::Active {
+            mode: ControlMode::AutonomousAgent | ControlMode::HeadlessGrounding,
+        } => (BROWSER_APP_HANDOFF_AI_AGENT, "ai_agent"),
+        HandoffState::Active {
+            mode: ControlMode::Collaborative,
+        } => (BROWSER_APP_HANDOFF_COLLABORATIVE, "collaborative"),
+        HandoffState::WaitingForHuman { .. } => {
+            (BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN, "waiting_for_human")
+        }
+    }
+}
+
+pub(crate) fn map_core_error(err: &CoreError) -> FfiStatus {
+    match err {
+        CoreError::NavigationBlocked(_) => FfiStatus::NavigationBlocked,
+        CoreError::TabNotFound(_) => FfiStatus::TabNotFound,
+        CoreError::ConfigError(_) => FfiStatus::InvalidArgument,
+        _ => FfiStatus::InternalError,
+    }
+}
+
+pub(crate) fn run_ffi_boundary<F>(f: F) -> i32
+where
+    F: FnOnce() -> FfiStatus,
+{
+    match panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(status) => status as i32,
+        Err(_) => FfiStatus::Panic as i32,
+    }
+}

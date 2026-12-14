@@ -9,7 +9,8 @@ set -euo pipefail
 #   3. browser-migrator serialization format claims vs. Cargo dependencies
 #   4. Required root compliance files (PRIVACY.md, SECURITY.md, ACCESSIBILITY.md, THIRD_PARTY_LICENSES.md)
 #   5. PrivacyConfig::default() alignment with crates/web-engine/Cargo.toml default features
-#   6. THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
+#   6. repo-state.json, AGENTS.md, and README.md crate-count & milestone freshness alignment
+#   7. THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 README_PATH="${1:-$REPO_ROOT/README.md}"
@@ -30,6 +31,7 @@ METADATA_JSON="$(cd "$REPO_ROOT" && cargo metadata --no-deps --format-version 1)
 python3 - "$README_PATH" "$MAIN_RS_PATH" "$REPO_ROOT" <<'PY' "$METADATA_JSON"
 import json
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -225,6 +227,100 @@ else:
         if dnt_default is not False:
             errors.append(
                 f"`PrivacyConfig::default().send_do_not_track` must be `false` while outbound HTTP transport is not wired, got `{dnt_default}`."
+            )
+
+# ---------------------------------------------------------------------------
+# 6. Verify repo-state.json, AGENTS.md, and README.md crate counts & freshness
+# ---------------------------------------------------------------------------
+expected_crate_count = len(actual_internal_deps)
+expected_crate_names = sorted(actual_internal_deps.keys())
+
+repo_state_path = repo_root / "repo-state.json"
+if not repo_state_path.is_file():
+    errors.append("Missing `repo-state.json` manifest at repository root.")
+else:
+    try:
+        repo_state = json.loads(repo_state_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f"Invalid JSON in `repo-state.json`: {exc}")
+        repo_state = {}
+
+    manifest_crates = repo_state.get("workspace_crates", [])
+    if not isinstance(manifest_crates, list) or sorted(manifest_crates) != expected_crate_names:
+        errors.append(
+            f"`repo-state.json` workspace_crates ({len(manifest_crates) if isinstance(manifest_crates, list) else 'invalid'}) "
+            f"does not match Cargo workspace ({expected_crate_count} crates: {expected_crate_names})."
+        )
+
+    milestone_phase = repo_state.get("milestone_phase", "")
+    pr_commit_match = re.search(
+        r"PR\s*#(?P<pr>\d+)\s*\((?P<commit>[0-9a-fA-F]{7,64})\b",
+        str(milestone_phase),
+    )
+    if not pr_commit_match:
+        errors.append(
+            "`repo-state.json` `milestone_phase` must record a milestone PR and commit SHA (e.g. `PR #98 (46e585f6)`)."
+        )
+    elif (repo_root / ".git").exists():
+        commit_sha = pr_commit_match.group("commit")
+        pr_num = pr_commit_match.group("pr")
+        verify = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{commit_sha}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if verify.returncode == 0:
+            lag_proc = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-list", "--count", f"{commit_sha}..HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if lag_proc.returncode == 0:
+                lag = int(lag_proc.stdout.strip())
+                if lag > 3:
+                    errors.append(
+                        f"`repo-state.json` milestone PR #{pr_num} ({commit_sha}) lags HEAD by "
+                        f"{lag} commits (max allowed: 3)."
+                    )
+
+crate_count_patterns = (
+    re.compile(r"\b(?P<count>\d+)-crate\b", re.IGNORECASE),
+    re.compile(r"\b(?P<count>\d+)\s+workspace\s+crates?\b", re.IGNORECASE),
+)
+agents_row_re = re.compile(
+    r"^\|\s*(?:\[)?`crates/([a-z0-9_-]+)`(?:\]\([^)]+\))?\s*\|",
+    re.MULTILINE,
+)
+
+for doc_name, doc_text in (
+    ("README.md", readme),
+    (
+        "AGENTS.md",
+        (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+        if (repo_root / "AGENTS.md").is_file()
+        else None,
+    ),
+):
+    if doc_text is None:
+        errors.append(f"Missing `{doc_name}` at repository root.")
+        continue
+    for pat in crate_count_patterns:
+        for m in pat.finditer(doc_text):
+            if int(m.group("count")) != expected_crate_count:
+                errors.append(
+                    f"`{doc_name}` references stale crate count `{m.group(0)}` "
+                    f"(workspace has {expected_crate_count} crates)."
+                )
+    if doc_name == "AGENTS.md":
+        agents_crates = sorted(set(agents_row_re.findall(doc_text)))
+        if agents_crates != expected_crate_names:
+            errors.append(
+                f"`AGENTS.md` crate table ({len(agents_crates)} crates) does not match "
+                f"Cargo workspace ({expected_crate_count} crates): "
+                f"missing={sorted(set(expected_crate_names) - set(agents_crates))}, "
+                f"extra={sorted(set(agents_crates) - set(expected_crate_names))}."
             )
 
 if errors:

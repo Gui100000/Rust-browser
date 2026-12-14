@@ -793,6 +793,7 @@ fn pure_rust_engine_supports_custom_wasm_runtime_and_limits() {
                 kind,
                 runtime_kind: self.runtime_kind(),
                 module_bytes: wasm_bytes.len(),
+                fuel_consumed: 0,
                 output: Some("42".to_owned()),
                 diagnostics: Vec::new(),
             })

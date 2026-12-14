@@ -729,6 +729,7 @@ fn integration_pluggable_wasm_runtime_component_model_and_limits() {
                 kind,
                 runtime_kind: self.runtime_kind(),
                 module_bytes: wasm_bytes.len(),
+                fuel_consumed: 0,
                 output: Some("ok:core".to_owned()),
                 diagnostics: Vec::new(),
             })

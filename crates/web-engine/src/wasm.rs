@@ -207,6 +207,9 @@ pub struct WasmExecutionReport {
     pub runtime_kind: WasmRuntimeKind,
     /// Size of the input WebAssembly binary in bytes.
     pub module_bytes: usize,
+    /// Deterministic instruction fuel consumed during module execution (`0` for validation-only
+    /// runtimes or modules degraded gracefully without bytecode execution).
+    pub fuel_consumed: u64,
     /// Optional stringified execution output produced by an interpreter runtime.
     pub output: Option<String>,
     /// Structured compatibility diagnostics emitted during validation or execution.
@@ -335,6 +338,7 @@ impl WasmRuntime for WasmiRuntime {
                 kind,
                 runtime_kind: self.runtime_kind(),
                 module_bytes: wasm_bytes.len(),
+                fuel_consumed: 0,
                 output: None,
                 diagnostics: vec![component_model_diagnostic()],
             });
@@ -347,6 +351,7 @@ impl WasmRuntime for WasmiRuntime {
                 kind,
                 runtime_kind: self.runtime_kind(),
                 module_bytes: wasm_bytes.len(),
+                fuel_consumed: 0,
                 output: None,
                 diagnostics: vec![wasi_preview2_diagnostic(&scanned_wasi_imports)],
             });
@@ -377,6 +382,7 @@ impl WasmRuntime for WasmiRuntime {
                 kind,
                 runtime_kind: self.runtime_kind(),
                 module_bytes: wasm_bytes.len(),
+                fuel_consumed: 0,
                 output: None,
                 diagnostics: vec![wasi_preview2_diagnostic(&parsed_wasi_imports)],
             });
@@ -406,10 +412,16 @@ impl WasmRuntime for WasmiRuntime {
             None
         };
 
+        let remaining_fuel = store.get_fuel().map_err(|err| {
+            EngineError::WasmError(format!("failed to read wasmi remaining fuel: {err}"))
+        })?;
+        let fuel_consumed = limits.max_fuel.saturating_sub(remaining_fuel);
+
         Ok(WasmExecutionReport {
             kind,
             runtime_kind: self.runtime_kind(),
             module_bytes: wasm_bytes.len(),
+            fuel_consumed,
             output,
             diagnostics: Vec::new(),
         })
@@ -517,6 +529,7 @@ impl WasmRuntime for ValidatingWasmRuntime {
             kind,
             runtime_kind: self.runtime_kind(),
             module_bytes: wasm_bytes.len(),
+            fuel_consumed: 0,
             output: None,
             diagnostics,
         })
@@ -791,6 +804,7 @@ mod tests {
         assert_eq!(report.kind, WasmBinaryKind::CoreModule);
         assert_eq!(report.runtime_kind, WasmRuntimeKind::ValidatingStub);
         assert_eq!(report.module_bytes, 8);
+        assert_eq!(report.fuel_consumed, 0);
         assert_eq!(report.output, None);
         assert!(report.diagnostics.iter().any(|d| {
             d.category == WebFeatureCategory::WebAssembly && d.feature == "WebAssembly.instantiate"
@@ -959,14 +973,22 @@ mod tests {
             assert!(!runtime.supports_wasi_component_model());
 
             let wasm = build_add_42_module();
+            let limits = WasmExecutionLimits::default();
             let report = runtime
-                .execute_module(&wasm, &WasmExecutionLimits::default())
+                .execute_module(&wasm, &limits)
                 .expect("valid Core Wasm module should execute in wasmi");
             assert_eq!(report.kind, WasmBinaryKind::CoreModule);
             assert_eq!(report.runtime_kind, WasmRuntimeKind::PureRustInterpreter);
             assert_eq!(report.module_bytes, wasm.len());
+            assert!(report.fuel_consumed > 0);
+            assert!(report.fuel_consumed <= limits.max_fuel);
             assert_eq!(report.output.as_deref(), Some("42"));
             assert!(report.diagnostics.is_empty());
+
+            let repeat = runtime
+                .execute_module(&wasm, &limits)
+                .expect("repeated execution should succeed deterministically");
+            assert_eq!(repeat.fuel_consumed, report.fuel_consumed);
         }
 
         #[test]
@@ -1025,6 +1047,7 @@ mod tests {
                 comp_report.runtime_kind,
                 WasmRuntimeKind::PureRustInterpreter
             );
+            assert_eq!(comp_report.fuel_consumed, 0);
             assert!(comp_report.output.is_none());
             assert!(comp_report.diagnostics.iter().any(|d| {
                 d.category == WebFeatureCategory::WebAssembly
@@ -1040,6 +1063,7 @@ mod tests {
                 .execute_module(&wasi_module, &limits)
                 .expect("core module with wasi:* imports should degrade gracefully");
             assert_eq!(wasi_report.kind, WasmBinaryKind::CoreModule);
+            assert_eq!(wasi_report.fuel_consumed, 0);
             assert!(wasi_report.output.is_none());
             assert!(wasi_report.diagnostics.iter().any(|d| {
                 d.category == WebFeatureCategory::WebAssembly

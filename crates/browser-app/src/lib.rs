@@ -43,8 +43,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod action_log;
+mod ai_inspector;
 #[cfg(feature = "desktop-profiles")]
 mod audit_file;
+mod pre_auth;
+mod subsystems;
 #[cfg(feature = "desktop-profiles")]
 mod terminal_runner;
 pub mod tls_policy;
@@ -68,8 +72,11 @@ use browser_core::{
 #[cfg(feature = "desktop-profiles")]
 use browser_core::{DeviceFormFactor, PolicyCheckingTerminalBackend};
 
+pub use action_log::ActionLogCommandOutcome;
+pub use ai_inspector::AiInspectorExecutionOutcome;
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
+use browser_core::authorization::ZeroizingOAuthCookieVault;
 use browser_migrator::{
     ExportSelection, JsonPortableMigrator, PortableMigrationBundle, PortableMigrator,
 };
@@ -79,14 +86,19 @@ use browser_ui::{
     UiCommand, UiShell, ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds,
     ViewportNodeRole,
 };
+use file_normalizer::converter::BidirectionalFormatConverter;
 use file_normalizer::{
     DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer,
 };
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
+use pre_auth::PendingPreAuthRequest;
+pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome};
 use serde::{Deserialize, Serialize};
+pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_capture};
 #[cfg(feature = "desktop-profiles")]
 pub use terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
 pub use tls_policy::TlsProviderProfile;
+use web_engine::translation::WebPageTranslationEngine;
 use web_engine::{
     AriaLive, AriaRole, LayoutViewport, MockWebEngine, PureRustWebEngine, SemanticGraph,
     WebEngineBackend, WebFeatureCategory,
@@ -169,6 +181,11 @@ pub struct BrowserApp {
     normalizer: PlainTextNormalizer,
     migrator: JsonPortableMigrator,
     media_describer: MetadataFallbackDescriber,
+    oauth_cookie_vault: ZeroizingOAuthCookieVault,
+    pending_pre_auth: Option<PendingPreAuthRequest>,
+    translation_engine: WebPageTranslationEngine,
+    format_converter: BidirectionalFormatConverter,
+    inspector_entry_seq: u64,
 }
 
 impl BrowserApp {
@@ -267,6 +284,11 @@ impl BrowserApp {
             normalizer: PlainTextNormalizer,
             migrator: JsonPortableMigrator,
             media_describer: MetadataFallbackDescriber,
+            oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
+            pending_pre_auth: None,
+            translation_engine: WebPageTranslationEngine::with_default_dictionary(),
+            format_converter: BidirectionalFormatConverter::new(),
+            inspector_entry_seq: 0,
         }
     }
 
@@ -494,6 +516,7 @@ impl BrowserApp {
                     self.ui.sync_tabs(&self.tabs.list_tabs());
                 }
                 UiCommand::DismissSafetyPrompt => {
+                    self.pending_pre_auth = None;
                     self.ui.sync_handoff(self.orchestrator.handoff().state());
                     self.ui.sync_tabs(&self.tabs.list_tabs());
                 }
@@ -747,7 +770,17 @@ impl BrowserApp {
             Vec::new()
         };
 
+        let previous_session_id = self.tabs.session_id().0.clone();
         let receipt = self.tabs.clear_session_data(scope);
+        if receipt.session_rotated {
+            let _ = self
+                .orchestrator
+                .pre_authorization_store()
+                .revoke_session(&previous_session_id);
+        }
+        if scope.cookies {
+            let _ = self.oauth_cookie_vault.clear();
+        }
 
         if scope.open_tabs {
             for tab_id in existing_tab_ids {
@@ -794,7 +827,12 @@ impl BrowserApp {
     /// tab state synchronized, records a redacted [`AuditEventKind::DataErased`] audit entry,
     /// and returns the newly assigned [`SessionId`].
     pub fn rotate_session(&mut self) -> SessionId {
+        let previous_session_id = self.tabs.session_id().0.clone();
         let next_session = self.tabs.rotate_session();
+        let _ = self
+            .orchestrator
+            .pre_authorization_store()
+            .revoke_session(&previous_session_id);
         self.ui.sync_tabs(&self.tabs.list_tabs());
 
         let mut audit = AuditRecord::new(

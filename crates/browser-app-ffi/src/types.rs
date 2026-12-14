@@ -7,8 +7,8 @@ use browser_app::{
     AppHostTarget, BrowserApp, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
 };
 use browser_core::{
-    ActionRiskLevel, ControlMode, CoreError, ExecutionMode, HandoffState, PreAuthorizationStore,
-    TabContextMode, TabId, TabManager, TabSummary,
+    ActionRiskLevel, ControlMode, CoreError, ExecutionMode, HandoffState, TabContextMode, TabId,
+    TabManager, TabSummary,
 };
 use browser_ui::safety_prompt::PreAuthDecisionCommand;
 use browser_ui::{PointerButton, SwipeDirection};
@@ -166,7 +166,6 @@ pub struct BrowserAppHandle {
     pub(crate) tab_url_overrides: BTreeMap<TabId, String>,
     pub(crate) tab_translation_overrides: BTreeMap<TabId, FfiAgentTranslationOverride>,
     pub(crate) orientation: u32,
-    pub(crate) preauth_store: PreAuthorizationStore,
 }
 
 impl BrowserAppHandle {

@@ -14,8 +14,8 @@ use std::ptr;
 use std::thread;
 
 use browser_app_ffi::{
-    BROWSER_APP_HANDOFF_AI_AGENT, BROWSER_APP_HANDOFF_HUMAN, BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN,
-    BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP, BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI,
+    BROWSER_APP_HANDOFF_AI_AGENT, BROWSER_APP_HANDOFF_HUMAN, BROWSER_APP_HOST_ANDROID,
+    BROWSER_APP_HOST_DESKTOP, BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI,
     BROWSER_APP_MODE_HEADLESS, BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT,
     BROWSER_APP_POINTER_MIDDLE, BROWSER_APP_POINTER_PRIMARY, BROWSER_APP_POINTER_SECONDARY,
     BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION, BROWSER_APP_PREAUTH_ALLOW_ONCE,
@@ -1568,12 +1568,10 @@ fn multi_instance_concurrent_isolation_and_accessibility_integrity() {
                         unsafe { browser_app_handoff_mode(hc, &mut handoff_mode) },
                         FfiStatus::Ok as i32
                     );
-                    let expected_handoff = if spec.trigger_emergency_stop {
-                        if spec.preauth_decision == BROWSER_APP_PREAUTH_DENY {
-                            BROWSER_APP_HANDOFF_HUMAN
-                        } else {
-                            BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN
-                        }
+                    let expected_handoff = if spec.trigger_emergency_stop
+                        && spec.preauth_decision == BROWSER_APP_PREAUTH_DENY
+                    {
+                        BROWSER_APP_HANDOFF_HUMAN
                     } else if spec.initial_mode == BROWSER_APP_MODE_HEADLESS {
                         BROWSER_APP_HANDOFF_AI_AGENT
                     } else {

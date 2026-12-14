@@ -433,3 +433,279 @@ fn panic_containment_returns_panic_status_code() {
     });
     assert_eq!(code, FfiStatus::Panic as i32);
 }
+
+#[test]
+fn legacy_ffi_preauth_resolves_emergency_stop_and_persists_grant_in_unified_store() {
+    use crate::{
+        BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN, BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY,
+        BROWSER_APP_RISK_MEDIUM, browser_app_emergency_stop, browser_app_handoff_mode,
+        browser_app_submit_preauth_decision,
+    };
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_IOS,
+                BROWSER_APP_MODE_GUI,
+                390,
+                844,
+                3.0,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+
+    assert_eq!(
+        unsafe { browser_app_emergency_stop(handle) },
+        FfiStatus::Ok as i32
+    );
+    let mut mode = 99u32;
+    assert_eq!(
+        unsafe { browser_app_handoff_mode(handle, &mut mode) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(mode, BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN);
+
+    let origin = CString::new("https://docs.example").expect("valid C string");
+    let action = CString::new("form.submit").expect("valid C string");
+    let rationale = CString::new("Operator approved via legacy FFI").expect("valid C string");
+    let mut out_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_submit_preauth_decision(
+                handle,
+                origin.as_ptr(),
+                action.as_ptr(),
+                BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY,
+                0,
+                BROWSER_APP_RISK_MEDIUM,
+                rationale.as_ptr(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!out_ptr.is_null());
+    let parsed: serde_json::Value = serde_json::from_str(
+        unsafe { CStr::from_ptr(out_ptr) }
+            .to_str()
+            .expect("valid UTF-8"),
+    )
+    .expect("valid JSON");
+    assert_eq!(
+        unsafe { browser_app_string_free(out_ptr) },
+        FfiStatus::Ok as i32
+    );
+
+    assert_eq!(parsed["decision"], "allow_permanently");
+    assert_eq!(parsed["granted"], true);
+    assert_eq!(parsed["origin"], "https://docs.example");
+    assert_eq!(parsed["action_kind"], "form.submit");
+    let grant_id = parsed["grant"]["grant_id"]
+        .as_str()
+        .expect("grant_id must be present");
+
+    // Handoff mode must have transitioned out of WaitingForHuman.
+    assert_eq!(
+        unsafe { browser_app_handoff_mode(handle, &mut mode) },
+        FfiStatus::Ok as i32
+    );
+    assert_ne!(mode, BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN);
+
+    // Grant must live inside BrowserApp::pre_authorization_store.
+    {
+        let handle_ref = unsafe { &*handle };
+        let grants = handle_ref
+            .app
+            .pre_authorization_store()
+            .list_grants()
+            .expect("list grants");
+        assert!(
+            grants.iter().any(|g| {
+                g.grant_id == grant_id
+                    && g.scope.origin == "https://docs.example"
+                    && g.scope.action_kind == "form.submit"
+            }),
+            "grant must be stored in BrowserApp::pre_authorization_store"
+        );
+    }
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}
+
+#[test]
+fn ffi_prompt_replacement_attack_fails_closed_and_matching_approval_emits_stored_scope() {
+    use browser_app::PreAuthRequest;
+    use browser_core::{ActionRiskLevel, ActionSensitivity, PreAuthorizationDecision, TrustLevel};
+
+    use crate::{
+        BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_LOW,
+        browser_app_submit_preauth_decision, browser_app_submit_preauth_decision_with_message,
+    };
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                915,
+                2.75,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+
+    // 1. Open Low-risk prompt for https://docs.example / read.page, then replace with
+    //    Critical-risk prompt for https://bank.example / payment.confirm.
+    {
+        let handle_ref = unsafe { &mut *handle };
+        let low = handle_ref
+            .app
+            .evaluate_agent_action_pre_auth(PreAuthRequest::new(
+                "https://docs.example",
+                "read.page",
+                ActionSensitivity::ReadOnly,
+                TrustLevel::ExternalToolOutput,
+                "Read documentation",
+            ))
+            .expect("low evaluation");
+        assert!(matches!(
+            low,
+            PreAuthorizationDecision::RequiresHumanApproval { ref assessment }
+                if assessment.level == ActionRiskLevel::Low
+        ));
+
+        let critical = handle_ref
+            .app
+            .evaluate_agent_action_pre_auth(PreAuthRequest::new(
+                "https://bank.example",
+                "payment.confirm",
+                ActionSensitivity::PaymentOrDestructive,
+                TrustLevel::ExternalToolOutput,
+                "Confirm wire transfer",
+            ))
+            .expect("critical evaluation");
+        assert!(matches!(
+            critical,
+            PreAuthorizationDecision::RequiresHumanApproval { ref assessment }
+                if assessment.level == ActionRiskLevel::Critical
+        ));
+    }
+
+    // 2. Submitting AllowPermanently for the stale Low-risk prompt via BOTH FFI entrypoints
+    //    must fail closed with InvalidArgument, mint zero grants, and keep payment.confirm pending.
+    let docs_origin = CString::new("https://docs.example").expect("valid C string");
+    let read_action = CString::new("read.page").expect("valid C string");
+    let rationale = CString::new("Approve docs read").expect("valid C string");
+    let mut out_ptr: *mut c_char = ptr::null_mut();
+
+    assert_eq!(
+        unsafe {
+            browser_app_submit_preauth_decision(
+                handle,
+                docs_origin.as_ptr(),
+                read_action.as_ptr(),
+                BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY,
+                0,
+                BROWSER_APP_RISK_LOW,
+                rationale.as_ptr(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::InvalidArgument as i32
+    );
+    assert!(out_ptr.is_null());
+
+    assert_eq!(
+        unsafe {
+            browser_app_submit_preauth_decision_with_message(
+                handle,
+                docs_origin.as_ptr(),
+                read_action.as_ptr(),
+                BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY,
+                0,
+                BROWSER_APP_RISK_LOW,
+                rationale.as_ptr(),
+                ptr::null(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::InvalidArgument as i32
+    );
+    assert!(out_ptr.is_null());
+
+    {
+        let handle_ref = unsafe { &mut *handle };
+        assert!(
+            handle_ref
+                .app
+                .pre_authorization_store()
+                .list_grants()
+                .expect("list grants")
+                .is_empty(),
+            "zero grants may be minted for https://bank.example on mismatch"
+        );
+        let recheck = handle_ref
+            .app
+            .evaluate_agent_action_pre_auth(PreAuthRequest::new(
+                "https://bank.example",
+                "payment.confirm",
+                ActionSensitivity::PaymentOrDestructive,
+                TrustLevel::ExternalToolOutput,
+                "Confirm wire transfer",
+            ))
+            .expect("recheck evaluation");
+        assert!(matches!(
+            recheck,
+            PreAuthorizationDecision::RequiresHumanApproval { .. }
+        ));
+    }
+
+    // 3. Submitting a matching approval (with ASCII case-insensitive casing) succeeds and
+    //    emits the actual stored grant's canonical origin and action_kind in JSON.
+    let bank_origin_upper = CString::new("https://BANK.EXAMPLE").expect("valid C string");
+    let pay_action_upper = CString::new("PAYMENT.CONFIRM").expect("valid C string");
+    let msg = CString::new("Verified transfer amount").expect("valid C string");
+    assert_eq!(
+        unsafe {
+            browser_app_submit_preauth_decision_with_message(
+                handle,
+                bank_origin_upper.as_ptr(),
+                pay_action_upper.as_ptr(),
+                BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY,
+                0,
+                BROWSER_APP_RISK_CRITICAL,
+                rationale.as_ptr(),
+                msg.as_ptr(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!out_ptr.is_null());
+    let approved: serde_json::Value = serde_json::from_str(
+        unsafe { CStr::from_ptr(out_ptr) }
+            .to_str()
+            .expect("valid UTF-8"),
+    )
+    .expect("valid JSON");
+    assert_eq!(
+        unsafe { browser_app_string_free(out_ptr) },
+        FfiStatus::Ok as i32
+    );
+
+    assert_eq!(approved["decision"], "allow_permanently");
+    assert_eq!(approved["granted"], true);
+    assert_eq!(approved["origin"], "https://bank.example");
+    assert_eq!(approved["action_kind"], "payment.confirm");
+    assert_eq!(approved["grant"]["scope"]["origin"], "https://bank.example");
+    assert_eq!(approved["grant"]["scope"]["action_kind"], "payment.confirm");
+    assert_eq!(approved["human_message"], "Verified transfer amount");
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}

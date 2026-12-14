@@ -5,7 +5,7 @@ use std::ffi::c_char;
 use std::ptr;
 
 use browser_app::BrowserApp;
-use browser_core::{BrowserConfig, PreAuthorizationStore, ViewportSize};
+use browser_core::{BrowserConfig, ViewportSize};
 
 use crate::string_ffi::write_json_string;
 use crate::types::{
@@ -67,7 +67,6 @@ pub unsafe extern "C" fn browser_app_create(
             tab_url_overrides: BTreeMap::new(),
             tab_translation_overrides: BTreeMap::new(),
             orientation,
-            preauth_store: PreAuthorizationStore::new(),
         });
 
         // SAFETY: `out_handle` is non-null and writable per the safety contract.

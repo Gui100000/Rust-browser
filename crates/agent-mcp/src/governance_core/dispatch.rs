@@ -6,6 +6,7 @@ use browser_core::{
 };
 use serde_json::json;
 
+use crate::multi_agent_bridge::{BridgeError, ParticipantRole};
 use crate::protocol::{AgentError, McpToolCall, McpToolResponse};
 
 use super::{
@@ -490,31 +491,177 @@ impl GovernanceCore {
                 }
             }
             "bridge_register_participant" => {
-                match parse_bridge_register_arguments(&call.arguments)
-                    .and_then(|d| Ok(services.multi_agent_bridge.register_participant(d)?))
+                let descriptor = match parse_bridge_register_arguments(&call.arguments, call.trust)
+                {
+                    Ok(d) => d,
+                    Err(error) => {
+                        if let AgentError::TaintDenied(ref reason) = error {
+                            services.record_audit(
+                                actor.clone(),
+                                call.trust,
+                                correlation_id,
+                                Some(tab_id),
+                                AuditEventKind::TaintDecision,
+                                AuditOutcome::Denied {
+                                    reason: reason.clone(),
+                                },
+                                format!(
+                                    "bridge_register_participant denied: {}",
+                                    redact_sensitive_text(reason)
+                                ),
+                            );
+                        }
+                        return SansIoToolOutcome::Reject {
+                            error,
+                            trigger_handoff: None,
+                        };
+                    }
+                };
+                match services
+                    .multi_agent_bridge
+                    .register_participant_with_trust(descriptor, call.trust)
                 {
                     Ok(registered) => SansIoToolOutcome::Response(McpToolResponse {
                         success: true,
                         payload: json!({ "participant": registered }),
                     }),
-                    Err(error) => SansIoToolOutcome::Reject {
-                        error,
-                        trigger_handoff: None,
-                    },
+                    Err(err) => {
+                        let error = match err {
+                            BridgeError::HumanAuthorizationRequired(_)
+                            | BridgeError::TaintEscalationDenied { .. } => {
+                                AgentError::TaintDenied(err.to_string())
+                            }
+                            other => AgentError::Bridge(other),
+                        };
+                        SansIoToolOutcome::Reject {
+                            error,
+                            trigger_handoff: None,
+                        }
+                    }
                 }
             }
             "bridge_send_message" => {
-                match parse_bridge_send_arguments(&call.arguments, call.trust)
-                    .and_then(|r| Ok(services.multi_agent_bridge.send_message(r)?))
+                let request = match parse_bridge_send_arguments(&call.arguments, call.trust) {
+                    Ok(r) => r,
+                    Err(error) => {
+                        if let AgentError::TaintDenied(ref reason) = error {
+                            services.record_audit(
+                                actor.clone(),
+                                call.trust,
+                                correlation_id,
+                                Some(tab_id),
+                                AuditEventKind::TaintDecision,
+                                AuditOutcome::Denied {
+                                    reason: reason.clone(),
+                                },
+                                format!(
+                                    "bridge_send_message denied: {}",
+                                    redact_sensitive_text(reason)
+                                ),
+                            );
+                        }
+                        return SansIoToolOutcome::Reject {
+                            error,
+                            trigger_handoff: None,
+                        };
+                    }
+                };
+                let registered_role = services
+                    .multi_agent_bridge
+                    .participant_role(&request.sender_id);
+                let identity_violation: Option<String> = match actor {
+                    ActorIdentity::AnonymousUntrusted => Some(format!(
+                        "anonymous untrusted actor cannot send bridge messages as `{}`",
+                        redact_sensitive_text(&request.sender_id)
+                    )),
+                    ActorIdentity::Human => {
+                        if call.trust != TrustLevel::UserDirect {
+                            Some(format!(
+                                "human actor requires TrustLevel::UserDirect to send as `{}` (got {:?})",
+                                redact_sensitive_text(&request.sender_id),
+                                call.trust
+                            ))
+                        } else if registered_role.is_some_and(|r| r != ParticipantRole::Human) {
+                            Some(format!(
+                                "human actor cannot spoof non-human participant `{}`",
+                                redact_sensitive_text(&request.sender_id)
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    ActorIdentity::AutonomousAgent { agent_id } => {
+                        if agent_id != &request.sender_id {
+                            Some(format!(
+                                "autonomous agent `{}` cannot spoof sender_id `{}`",
+                                redact_sensitive_text(agent_id),
+                                redact_sensitive_text(&request.sender_id)
+                            ))
+                        } else if registered_role.is_some_and(|r| r != ParticipantRole::AiAgent) {
+                            Some(format!(
+                                "autonomous agent `{}` cannot send as non-AiAgent participant",
+                                redact_sensitive_text(agent_id)
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    ActorIdentity::HeadlessGrounding { client_id } => {
+                        if client_id != &request.sender_id {
+                            Some(format!(
+                                "headless grounding client `{}` cannot spoof sender_id `{}`",
+                                redact_sensitive_text(client_id),
+                                redact_sensitive_text(&request.sender_id)
+                            ))
+                        } else if registered_role
+                            .is_some_and(|r| r != ParticipantRole::NonAgenticLlm)
+                        {
+                            Some(format!(
+                                "headless grounding client `{}` cannot send as non-NonAgenticLlm participant",
+                                redact_sensitive_text(client_id)
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(reason) = identity_violation {
+                    services.record_audit(
+                        actor.clone(),
+                        call.trust,
+                        correlation_id,
+                        Some(tab_id),
+                        AuditEventKind::TaintDecision,
+                        AuditOutcome::Denied {
+                            reason: reason.clone(),
+                        },
+                        format!("bridge_send_message sender identity denied: {reason}"),
+                    );
+                    return SansIoToolOutcome::Reject {
+                        error: AgentError::TaintDenied(reason),
+                        trigger_handoff: None,
+                    };
+                }
+                match services
+                    .multi_agent_bridge
+                    .send_message_with_trust(request, call.trust)
                 {
                     Ok(message) => SansIoToolOutcome::Response(McpToolResponse {
                         success: true,
                         payload: json!({ "message": message }),
                     }),
-                    Err(error) => SansIoToolOutcome::Reject {
-                        error,
-                        trigger_handoff: None,
-                    },
+                    Err(err) => {
+                        let error = match err {
+                            BridgeError::HumanAuthorizationRequired(_) => {
+                                AgentError::TaintDenied(err.to_string())
+                            }
+                            other => AgentError::Bridge(other),
+                        };
+                        SansIoToolOutcome::Reject {
+                            error,
+                            trigger_handoff: None,
+                        }
+                    }
                 }
             }
             "bridge_inspect_stream" => match parse_bridge_inspect_arguments(&call.arguments) {

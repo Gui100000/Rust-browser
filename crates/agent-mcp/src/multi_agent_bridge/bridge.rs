@@ -155,18 +155,39 @@ impl MultiAgentBridge {
             .collect()
     }
 
-    /// Registers a participant on the bridge after validating identifier bounds and enforcing
-    /// [`ParticipantRole::NonAgenticLlm`] privilege boundaries.
+    /// Returns the registered [`ParticipantRole`] for `participant_id`, if active.
+    #[must_use]
+    pub fn participant_role(&self, participant_id: &str) -> Option<ParticipantRole> {
+        self.lock_state()
+            .participants
+            .get(participant_id)
+            .map(|p| p.role)
+    }
+
+    /// Registers a participant on the bridge as a local [`TrustLevel::UserDirect`] caller.
     ///
     /// # Errors
-    /// - Returns [`BridgeError::InvalidParticipant`] if fields fail validation.
-    /// - Returns [`BridgeError::NonAgenticPrivilegeDenied`] if a [`ParticipantRole::NonAgenticLlm`]
-    ///   requests any privileged browser mutation capability.
-    /// - Returns [`BridgeError::TaintEscalationDenied`] if a non-human participant declares a
-    ///   `max_trust_level` above [`TrustLevel::ExternalToolOutput`].
+    /// Returns a [`BridgeError`] if validation, privilege isolation, trust ceiling, ban,
+    /// termination, or anti-overwrite checks fail.
     pub fn register_participant(
         &self,
         descriptor: ParticipantDescriptor,
+    ) -> Result<ParticipantDescriptor, BridgeError> {
+        self.register_participant_with_trust(descriptor, TrustLevel::UserDirect)
+    }
+
+    /// Registers a participant under an explicit `caller_trust` ceiling, enforcing
+    /// `UserDirect`-only [`ParticipantRole::Human`] registration, `max_trust_level <= caller_trust`,
+    /// and anti-overwrite protection for active, banned, or terminated IDs.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::HumanAuthorizationRequired`], [`BridgeError::TaintEscalationDenied`],
+    /// [`BridgeError::NonAgenticPrivilegeDenied`], [`BridgeError::ParticipantPermanentlyBanned`],
+    /// [`BridgeError::ParticipantTerminated`], or [`BridgeError::InvalidParticipant`].
+    pub fn register_participant_with_trust(
+        &self,
+        mut descriptor: ParticipantDescriptor,
+        caller_trust: TrustLevel,
     ) -> Result<ParticipantDescriptor, BridgeError> {
         validate_identifier(
             "participant_id",
@@ -189,33 +210,55 @@ impl MultiAgentBridge {
             )));
         }
 
-        if descriptor.role != ParticipantRole::Human
+        if descriptor.role == ParticipantRole::Human && caller_trust != TrustLevel::UserDirect {
+            let err = BridgeError::HumanAuthorizationRequired(
+                "only TrustLevel::UserDirect callers may register Human bridge participants"
+                    .to_owned(),
+            );
+            let summary = format!(
+                "bridge denied non-UserDirect Human registration `{}` ({caller_trust:?})",
+                redact_sensitive_text(&descriptor.participant_id)
+            );
+            self.record_denied(
+                ActorIdentity::AnonymousUntrusted,
+                caller_trust,
+                AuditEventKind::TaintDecision,
+                &err,
+                summary,
+            );
+            return Err(err);
+        }
+
+        if (descriptor.role != ParticipantRole::Human || caller_trust != TrustLevel::UserDirect)
             && descriptor.max_trust_level > TrustLevel::ExternalToolOutput
         {
             let err = BridgeError::TaintEscalationDenied {
                 requested: descriptor.max_trust_level,
-                effective_max: TrustLevel::ExternalToolOutput,
+                effective_max: TrustLevel::ExternalToolOutput.min(caller_trust),
                 reason: format!(
                     "{} participants cannot originate UserDirect or TrustedSystem trust levels",
                     descriptor.role.as_str()
                 ),
             };
-            self.record_audit(
-                descriptor.role.to_actor_identity(&descriptor.participant_id),
-                descriptor.max_trust_level,
+            let summary = format!(
+                "bridge denied `{}` ({}) excessive max_trust_level {:?} ({caller_trust:?})",
+                redact_sensitive_text(&descriptor.participant_id),
+                descriptor.role.as_str(),
+                descriptor.max_trust_level
+            );
+            self.record_denied(
+                descriptor
+                    .role
+                    .to_actor_identity(&descriptor.participant_id),
+                caller_trust,
                 AuditEventKind::TaintDecision,
-                AuditOutcome::Denied {
-                    reason: err.to_string(),
-                },
-                format!(
-                    "bridge denied participant `{}` ({}) registration: excessive max_trust_level {:?}",
-                    descriptor.participant_id,
-                    descriptor.role.as_str(),
-                    descriptor.max_trust_level
-                ),
+                &err,
+                summary,
             );
             return Err(err);
         }
+
+        descriptor.max_trust_level = descriptor.max_trust_level.min(caller_trust);
 
         if descriptor.role == ParticipantRole::NonAgenticLlm {
             for capability in &descriptor.allowed_capabilities {
@@ -248,19 +291,18 @@ impl MultiAgentBridge {
                 reason: reason.clone(),
             };
             drop(state);
-            self.record_audit(
+            let summary = format!(
+                "bridge blocked re-registration of permanently banned participant `{}`",
+                descriptor.participant_id
+            );
+            self.record_denied(
                 descriptor
                     .role
                     .to_actor_identity(&descriptor.participant_id),
                 descriptor.max_trust_level,
                 AuditEventKind::SensitiveAction,
-                AuditOutcome::Denied {
-                    reason: err.to_string(),
-                },
-                format!(
-                    "bridge blocked re-registration of permanently banned participant `{}`",
-                    descriptor.participant_id
-                ),
+                &err,
+                summary,
             );
             return Err(err);
         }
@@ -271,6 +313,41 @@ impl MultiAgentBridge {
             return Err(BridgeError::ParticipantTerminated(
                 descriptor.participant_id,
             ));
+        }
+        if let Some(existing) = state.participants.get(&descriptor.participant_id) {
+            let err = if existing.role == ParticipantRole::Human
+                || existing.max_trust_level > caller_trust
+            {
+                BridgeError::TaintEscalationDenied {
+                    requested: existing.max_trust_level,
+                    effective_max: caller_trust,
+                    reason: format!(
+                        "cannot overwrite existing {} participant `{}`",
+                        existing.role.as_str(),
+                        descriptor.participant_id
+                    ),
+                }
+            } else {
+                BridgeError::InvalidParticipant(format!(
+                    "participant `{}` is already registered and cannot be overwritten",
+                    descriptor.participant_id
+                ))
+            };
+            drop(state);
+            let summary = format!(
+                "bridge blocked overwrite of existing participant `{}` ({caller_trust:?})",
+                redact_sensitive_text(&descriptor.participant_id)
+            );
+            self.record_denied(
+                descriptor
+                    .role
+                    .to_actor_identity(&descriptor.participant_id),
+                caller_trust,
+                AuditEventKind::SensitiveAction,
+                &err,
+                summary,
+            );
+            return Err(err);
         }
         state
             .participants
@@ -336,16 +413,15 @@ impl MultiAgentBridge {
                 participant_id: participant_id.to_owned(),
                 capability: tool_name.to_owned(),
             };
-            self.record_audit(
+            let summary = format!(
+                "bridge blocked non-agentic LLM `{participant_id}` from invoking privileged tool `{tool_name}`"
+            );
+            self.record_denied(
                 role.to_actor_identity(participant_id),
                 max_trust,
                 AuditEventKind::TaintDecision,
-                AuditOutcome::Denied {
-                    reason: err.to_string(),
-                },
-                format!(
-                    "bridge blocked non-agentic LLM `{participant_id}` from invoking privileged tool `{tool_name}`"
-                ),
+                &err,
+                summary,
             );
             return Err(err);
         }
@@ -353,34 +429,54 @@ impl MultiAgentBridge {
         Ok(())
     }
 
-    /// Sends a message over [`MultiAgentBridge`] using the current UTC clock, enforcing
-    /// text-only payloads, the [`super::MAX_BRIDGE_CHAT_MESSAGE_CHARS`] limit, strict
-    /// 1 message/second per-agent rate limiting with automatic permanent spam ban/eviction,
-    /// participant registration, payload byte limits, channel pause state, per-channel
-    /// ping-pong circuit breaking, [`ParticipantRole::NonAgenticLlm`] privilege isolation,
-    /// strict taint monotonicity, optional human approval for cross-agent writes, bounded
-    /// ring-buffer history, and non-pausable redacted [`AuditSink`] logging.
+    /// Sends a message using the current UTC clock as a local [`TrustLevel::UserDirect`] caller.
     ///
     /// # Errors
-    /// Returns a [`BridgeError`] variant if any text, length, rate-limit, ban, validation,
-    /// privilege, taint, pause, queue, or circuit-breaker policy is violated.
+    /// Returns a [`BridgeError`] if validation, rate-limit, ban, privilege, taint, pause, queue,
+    /// or circuit-breaker policy is violated.
     pub fn send_message(
         &self,
         request: BridgeMessageRequest,
     ) -> Result<BridgeMessage, BridgeError> {
-        self.send_message_at(request, current_utc_timestamp_ms())
+        self.send_message_at_with_trust(request, TrustLevel::UserDirect, current_utc_timestamp_ms())
     }
 
-    /// Sends a message over [`MultiAgentBridge`] at an explicit deterministic timestamp
-    /// `now_ms` (milliseconds since epoch), enabling instantaneous, deterministic verification
-    /// of the strict 1 message/second rate limit and permanent spam ban without sleeping.
+    /// Sends a message using the current UTC clock under an explicit `caller_trust` ceiling.
     ///
     /// # Errors
-    /// Returns a [`BridgeError`] variant if any text, length, rate-limit, ban, validation,
-    /// privilege, taint, pause, queue, or circuit-breaker policy is violated.
+    /// Returns [`BridgeError::HumanAuthorizationRequired`] if a non-`UserDirect` caller sends as a
+    /// [`ParticipantRole::Human`], or another [`BridgeError`] on policy violation.
+    pub fn send_message_with_trust(
+        &self,
+        request: BridgeMessageRequest,
+        caller_trust: TrustLevel,
+    ) -> Result<BridgeMessage, BridgeError> {
+        self.send_message_at_with_trust(request, caller_trust, current_utc_timestamp_ms())
+    }
+
+    /// Sends a message at an explicit deterministic timestamp `now_ms` as a local
+    /// [`TrustLevel::UserDirect`] caller.
+    ///
+    /// # Errors
+    /// Returns a [`BridgeError`] if validation, rate-limit, ban, privilege, taint, pause, queue,
+    /// or circuit-breaker policy is violated.
     pub fn send_message_at(
         &self,
         request: BridgeMessageRequest,
+        now_ms: u64,
+    ) -> Result<BridgeMessage, BridgeError> {
+        self.send_message_at_with_trust(request, TrustLevel::UserDirect, now_ms)
+    }
+
+    /// Sends a message at an explicit deterministic timestamp `now_ms` under `caller_trust`.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::HumanAuthorizationRequired`] if a non-`UserDirect` caller sends as a
+    /// [`ParticipantRole::Human`], or another [`BridgeError`] on policy violation.
+    pub fn send_message_at_with_trust(
+        &self,
+        request: BridgeMessageRequest,
+        caller_trust: TrustLevel,
         now_ms: u64,
     ) -> Result<BridgeMessage, BridgeError> {
         request.channel_id.validate()?;
@@ -406,15 +502,13 @@ impl MultiAgentBridge {
                 reason: reason.clone(),
             };
             drop(state);
-            self.record_audit(
+            self.record_denied(
                 ActorIdentity::AutonomousAgent {
                     agent_id: request.sender_id.clone(),
                 },
                 request.trust_level,
                 AuditEventKind::SensitiveAction,
-                AuditOutcome::Denied {
-                    reason: err.to_string(),
-                },
+                &err,
                 format!(
                     "bridge rejected message from permanently banned participant `{}` on channel `{}`",
                     request.sender_id, request.channel_id
@@ -430,6 +524,26 @@ impl MultiAgentBridge {
             .get(&request.sender_id)
             .cloned()
             .ok_or_else(|| BridgeError::ParticipantNotFound(request.sender_id.clone()))?;
+
+        if sender.role == ParticipantRole::Human && caller_trust != TrustLevel::UserDirect {
+            let err = BridgeError::HumanAuthorizationRequired(
+                "only TrustLevel::UserDirect callers may send messages as a Human participant"
+                    .to_owned(),
+            );
+            drop(state);
+            self.record_denied(
+                ActorIdentity::AnonymousUntrusted,
+                caller_trust,
+                AuditEventKind::TaintDecision,
+                &err,
+                format!(
+                    "bridge denied non-UserDirect send as Human `{}` on `{}` ({caller_trust:?})",
+                    redact_sensitive_text(&sender.participant_id),
+                    request.channel_id
+                ),
+            );
+            return Err(err);
+        }
 
         if let Some(ref recipient_id) = request.recipient_id {
             if let Some(reason) = state.banned_participants.get(recipient_id) {
@@ -456,17 +570,16 @@ impl MultiAgentBridge {
                     capability: cap.clone(),
                 };
                 drop(state);
-                self.record_audit(
+                let summary = format!(
+                    "bridge blocked non-agentic LLM `{}` requesting privileged capability `{cap}` on channel `{}`",
+                    sender.participant_id, request.channel_id
+                );
+                self.record_denied(
                     sender.role.to_actor_identity(&sender.participant_id),
                     request.trust_level,
                     AuditEventKind::TaintDecision,
-                    AuditOutcome::Denied {
-                        reason: err.to_string(),
-                    },
-                    format!(
-                        "bridge blocked non-agentic LLM `{}` requesting privileged capability `{cap}` on channel `{}`",
-                        sender.participant_id, request.channel_id
-                    ),
+                    &err,
+                    summary,
                 );
                 return Err(err);
             }
@@ -476,17 +589,16 @@ impl MultiAgentBridge {
                     capability: "browser_state_write".to_owned(),
                 };
                 drop(state);
-                self.record_audit(
+                let summary = format!(
+                    "bridge blocked non-agentic LLM `{}` from requesting state write on channel `{}`",
+                    sender.participant_id, request.channel_id
+                );
+                self.record_denied(
                     sender.role.to_actor_identity(&sender.participant_id),
                     request.trust_level,
                     AuditEventKind::TaintDecision,
-                    AuditOutcome::Denied {
-                        reason: err.to_string(),
-                    },
-                    format!(
-                        "bridge blocked non-agentic LLM `{}` from requesting state write on channel `{}`",
-                        sender.participant_id, request.channel_id
-                    ),
+                    &err,
+                    summary,
                 );
                 return Err(err);
             }
@@ -505,17 +617,16 @@ impl MultiAgentBridge {
                     limit: policy.max_consecutive_agent_turns,
                 };
                 drop(state);
-                self.record_audit(
+                let summary = format!(
+                    "bridge rejected message from `{}` on channel `{}`: circuit breaker already tripped",
+                    sender.participant_id, request.channel_id
+                );
+                self.record_denied(
                     sender.role.to_actor_identity(&sender.participant_id),
                     request.trust_level,
                     AuditEventKind::CircuitBreakerTrip,
-                    AuditOutcome::Denied {
-                        reason: err.to_string(),
-                    },
-                    format!(
-                        "bridge rejected message from `{}` on channel `{}`: circuit breaker already tripped",
-                        sender.participant_id, request.channel_id
-                    ),
+                    &err,
+                    summary,
                 );
                 return Err(err);
             }
@@ -524,17 +635,16 @@ impl MultiAgentBridge {
                     channel_id: request.channel_id.clone(),
                 };
                 drop(state);
-                self.record_audit(
+                let summary = format!(
+                    "bridge rejected message from `{}`: channel `{}` is paused",
+                    sender.participant_id, request.channel_id
+                );
+                self.record_denied(
                     sender.role.to_actor_identity(&sender.participant_id),
                     request.trust_level,
                     AuditEventKind::SensitiveAction,
-                    AuditOutcome::Denied {
-                        reason: err.to_string(),
-                    },
-                    format!(
-                        "bridge rejected message from `{}`: channel `{}` is paused",
-                        sender.participant_id, request.channel_id
-                    ),
+                    &err,
+                    summary,
                 );
                 return Err(err);
             }
@@ -581,30 +691,33 @@ impl MultiAgentBridge {
                     reason,
                 };
                 drop(state);
-                self.record_audit(
+                let summary = format!(
+                    "bridge permanently banned and evicted spamming participant `{}` ({}) on channel `{}`",
+                    sender.participant_id,
+                    sender.role.as_str(),
+                    request.channel_id
+                );
+                self.record_denied(
                     sender.role.to_actor_identity(&sender.participant_id),
                     request.trust_level,
                     AuditEventKind::EmergencyStop,
-                    AuditOutcome::Denied {
-                        reason: err.to_string(),
-                    },
-                    format!(
-                        "bridge permanently banned and evicted spamming participant `{}` ({}) on channel `{}`",
-                        sender.participant_id,
-                        sender.role.as_str(),
-                        request.channel_id
-                    ),
+                    &err,
+                    summary,
                 );
                 return Err(err);
             }
         }
 
         // Strict taint monotonicity evaluation.
-        let mut effective_max_trust = sender.max_trust_level;
-        let mut taint_reason = format!(
-            "sender `{}` max_trust_level is {:?}",
-            sender.participant_id, sender.max_trust_level
-        );
+        let mut effective_max_trust = sender.max_trust_level.min(caller_trust);
+        let mut taint_reason = if caller_trust < sender.max_trust_level {
+            format!("caller trust ceiling is {caller_trust:?}")
+        } else {
+            format!(
+                "sender `{}` max_trust_level is {:?}",
+                sender.participant_id, sender.max_trust_level
+            )
+        };
 
         if sender.role != ParticipantRole::Human {
             if effective_max_trust > TrustLevel::ExternalToolOutput {
@@ -677,20 +790,16 @@ impl MultiAgentBridge {
                 reason: taint_reason,
             };
             drop(state);
-            self.record_audit(
+            let summary = format!(
+                "bridge blocked taint escalation seq={blocked_seq} sender=`{}` channel=`{}` requested={:?} ceiling={:?}",
+                sender.participant_id, request.channel_id, request.trust_level, effective_max_trust
+            );
+            self.record_denied(
                 sender.role.to_actor_identity(&sender.participant_id),
                 request.trust_level,
                 AuditEventKind::TaintDecision,
-                AuditOutcome::Denied {
-                    reason: err.to_string(),
-                },
-                format!(
-                    "bridge blocked taint escalation seq={blocked_seq} sender=`{}` channel=`{}` requested={:?} ceiling={:?}",
-                    sender.participant_id,
-                    request.channel_id,
-                    request.trust_level,
-                    effective_max_trust
-                ),
+                &err,
+                summary,
             );
             return Err(err);
         }
@@ -803,37 +912,33 @@ impl MultiAgentBridge {
     #[must_use]
     pub fn inspect_live_stream(&self, since_seq: u64, limit: usize) -> LiveInspectionSnapshot {
         let state = self.lock_state();
-        let effective_limit = limit.min(state.policy.max_history_messages);
-        let messages: Vec<BridgeMessage> = state
+        let cap = limit.min(state.policy.max_history_messages);
+        let messages = state
             .history
             .iter()
-            .filter(|msg| msg.sequence_id > since_seq)
-            .take(effective_limit)
+            .filter(|m| m.sequence_id > since_seq)
+            .take(cap)
             .cloned()
             .collect();
-        let latest_sequence_id = state.next_sequence_id.saturating_sub(1);
-        let total_retained = state.history.len();
-        let paused_channels: Vec<BridgeChannelId> = state
+        let paused_channels = state
             .channels
             .iter()
             .filter(|(_, ch)| ch.paused)
             .map(|(id, _)| id.clone())
             .collect();
-        let tripped_channels: Vec<BridgeChannelId> = state
+        let tripped_channels = state
             .channels
             .iter()
             .filter(|(_, ch)| ch.circuit_breaker_tripped)
             .map(|(id, _)| id.clone())
             .collect();
-        let banned_participants: Vec<String> = state.banned_participants.keys().cloned().collect();
-
         LiveInspectionSnapshot {
             messages,
-            latest_sequence_id,
-            total_retained,
+            latest_sequence_id: state.next_sequence_id.saturating_sub(1),
+            total_retained: state.history.len(),
             paused_channels,
             tripped_channels,
-            banned_participants,
+            banned_participants: state.banned_participants.keys().cloned().collect(),
         }
     }
 
@@ -848,6 +953,25 @@ impl MultiAgentBridge {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         )
+    }
+
+    fn record_denied(
+        &self,
+        actor: ActorIdentity,
+        trust: TrustLevel,
+        event: AuditEventKind,
+        err: &BridgeError,
+        summary: String,
+    ) {
+        self.record_audit(
+            actor,
+            trust,
+            event,
+            AuditOutcome::Denied {
+                reason: err.to_string(),
+            },
+            summary,
+        );
     }
 
     pub(super) fn record_audit(

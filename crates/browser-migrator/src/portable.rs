@@ -16,6 +16,12 @@ pub enum MigrationError {
 
     #[error("validation error: {0}")]
     Validation(String),
+
+    #[error("unauthorized desktop profile access: {0}")]
+    Unauthorized(String),
+
+    #[error("invalid desktop profile path: {0}")]
+    InvalidProfilePath(String),
 }
 
 /// Cross-platform portable bookmark record.

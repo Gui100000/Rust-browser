@@ -18,5 +18,7 @@ pub use portable::{
 
 #[cfg(feature = "desktop-profiles")]
 pub use desktop::{
-    DesktopBrowserKind, DesktopProfileLocation, DesktopProfileScraper, StubDesktopProfileScraper,
+    DesktopBrowserKind, DesktopProfileLocation, DesktopProfileScraper, ProfileScrapeAuthorization,
+    SensitiveProfileBuffer, StubDesktopProfileScraper, allowed_profile_roots,
+    validate_profile_path, validate_scrape_authorization,
 };

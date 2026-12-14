@@ -2,9 +2,53 @@
 //! LLM web grounding endpoints.
 //!
 //! Concrete `rmcp` transport wiring is introduced in Phase 3; Phase 1 defines the
-//! protocol traits, Zero-Token Sleep enforcement, and circuit-breaker orchestration.
+//! protocol traits, Zero-Token Sleep enforcement, taint-firewall gating, and
+//! 3-action anti-loop circuit-breaker orchestration.
+//!
+//! # Example
+//!
+//! ```rust
+//! use agent_mcp::{AgentError, McpServerInterface, McpToolCall, SharedStateOrchestrator};
+//! use browser_core::{ControlMode, TrustLevel};
+//! use web_engine::MockWebEngine;
+//!
+//! let mut orchestrator =
+//!     SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+//!
+//! // Trusted user-directed navigation succeeds and returns a semantic diff payload.
+//! let response = orchestrator
+//!     .handle_tool_call(McpToolCall::navigate(
+//!         "https://www.rust-lang.org",
+//!         TrustLevel::UserDirect,
+//!     ))
+//!     .expect("trusted navigation should succeed");
+//! assert!(response.success);
+//!
+//! // Untrusted web content attempting navigation triggers fail-closed HITL gating
+//! // and Zero-Token Sleep with a pending MCP elicitation request.
+//! let err = orchestrator
+//!     .handle_tool_call(McpToolCall::navigate(
+//!         "https://example.org/next",
+//!         TrustLevel::UntrustedWebContent,
+//!     ))
+//!     .expect_err("untrusted navigation must require human approval");
+//! assert!(matches!(err, AgentError::HumanApprovalRequired(_)));
+//! assert!(orchestrator.pending_elicitation().is_some());
+//! assert!(!orchestrator.handoff().can_emit_agent_updates());
+//!
+//! // Resuming after human review clears the pending elicitation and restores agent mode.
+//! let resumed = orchestrator
+//!     .resume_from_human(Some(ControlMode::AutonomousAgent))
+//!     .expect("human resume should succeed");
+//! assert_eq!(resumed, ControlMode::AutonomousAgent);
+//! assert!(orchestrator.pending_elicitation().is_none());
+//! ```
 
+#![warn(missing_docs)]
+
+/// Shared-state orchestrator coordinating MCP, CDP, grounding, per-tab isolation, and safety gates.
 pub mod orchestrator;
+/// Protocol error types, request/response envelopes, and MCP/CDP/grounding trait boundaries.
 pub mod protocol;
 
 pub use orchestrator::SharedStateOrchestrator;

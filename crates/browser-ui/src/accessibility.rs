@@ -43,9 +43,13 @@ pub enum LivePoliteness {
 /// Live-region status announcement payload emitted without moving keyboard focus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusAnnouncement {
+    /// Semantic live-region role ([`AccessibleRole::Status`] or [`AccessibleRole::Alert`]).
     pub role: AccessibleRole,
+    /// Screen-reader announcement urgency (polite vs. assertive).
     pub politeness: LivePoliteness,
+    /// Human-readable message spoken or displayed by assistive technologies.
     pub message: String,
+    /// Monotonically increasing sequence identifier used to detect new announcements.
     pub sequence: u64,
 }
 
@@ -117,9 +121,13 @@ pub enum FocusVisibleMode {
 /// Current keyboard focus state across browser chrome and modal overlays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusState {
+    /// Landmark or control that currently holds keyboard focus.
     pub active_target: ChromeFocusTarget,
+    /// Prior landmark saved when entering a modal overlay so focus can be restored on dismiss.
     pub previous_target: Option<ChromeFocusTarget>,
+    /// Visibility policy for the focus indicator ring.
     pub focus_visible: FocusVisibleMode,
+    /// Whether keyboard focus is currently scoped inside an active modal overlay.
     pub overlay_active: bool,
 }
 
@@ -164,25 +172,40 @@ impl FocusState {
 /// Accessible representation of a single tab within [`TabTreeModel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabTreeNode {
+    /// Unique identifier of the tab.
     pub tab_id: TabId,
+    /// Effective parent tab identifier after cycle/orphan sanitization, if nested.
     pub parent_id: Option<TabId>,
+    /// Display title of the tab.
     pub title: String,
+    /// Current URL loaded in the tab.
     pub url: String,
+    /// Programmatically determinable accessible name (falls back from title to URL to `"Untitled tab"`).
     pub accessible_name: String,
+    /// Semantic role of the node ([`AccessibleRole::TreeItem`]).
     pub role: AccessibleRole,
+    /// Zero-based nesting depth within the tab tree.
     pub depth: usize,
+    /// Whether this tab's child branch is currently expanded.
     pub expanded: bool,
+    /// Whether this tab has one or more direct child tabs.
     pub has_children: bool,
+    /// Whether this tab is currently the active tab.
     pub active: bool,
+    /// Whether this tab is currently visible (i.e., no ancestor is collapsed).
     pub visible: bool,
 }
 
 /// Accessible hierarchical model of open browser tabs (WCAG 2.2 SC 1.3.1 & SC 4.1.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabTreeModel {
+    /// Semantic role of the container ([`AccessibleRole::Tree`]).
     pub role: AccessibleRole,
+    /// Programmatically determinable label for the tab tree landmark.
     pub accessible_name: String,
+    /// Flattened depth-first list of open tab nodes.
     pub nodes: Vec<TabTreeNode>,
+    /// Identifier of the currently active tab, if any.
     pub active_tab_id: Option<TabId>,
 }
 
@@ -388,11 +411,17 @@ impl TabTreeModel {
 /// Accessible model for the browser URL / address bar (WCAG 2.2 SC 4.1.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UrlBarModel {
+    /// Semantic role of the address bar ([`AccessibleRole::TextInput`]).
     pub role: AccessibleRole,
+    /// Programmatically determinable label for the address bar.
     pub accessible_name: String,
+    /// Current URL or query string displayed in the address bar.
     pub value: String,
+    /// Identifier of the active tab synchronized into the address bar, if any.
     pub active_tab_id: Option<TabId>,
+    /// Whether the address bar currently holds keyboard focus.
     pub is_focused: bool,
+    /// Whether the displayed URL uses the `https://` scheme.
     pub is_secure: bool,
 }
 

@@ -1,8 +1,7 @@
-//! Accessible Human-in-the-Loop safety confirmation prompt models.
-//!
-//! Represents blocking confirmation dialogs for both [`TaintDecision::RequireHumanApproval`]
-//! and [`HandoffReason`] human-intervention gates with keyboard-activatable options,
-//! a safe default focus target, assertive announcements, and safe Escape dismissal.
+//! Represents blocking confirmation dialogs for both
+//! [`browser_core::TaintDecision::RequireHumanApproval`] and [`browser_core::HandoffReason`]
+//! human-intervention gates with keyboard-activatable options, a safe default focus target,
+//! assertive announcements, and safe Escape dismissal.
 
 use browser_core::{HandoffReason, TaintDecision};
 use serde::{Deserialize, Serialize};
@@ -15,43 +14,65 @@ use crate::accessibility::{AccessibleRole, StatusAnnouncement};
 pub enum SafetyPromptSource {
     /// Triggered by a taint-firewall approval requirement.
     TaintApproval {
+        /// Policy reason explaining why human approval is required.
         reason: String,
+        /// Optional untrusted data provenance label (e.g., `"dom:form#checkout"`).
         provenance: Option<String>,
     },
     /// Triggered by a Human <-> AI handoff pause (`WaitingForHuman`).
-    HandoffIntervention { reason: HandoffReason },
+    HandoffIntervention {
+        /// Underlying [`HandoffReason`] that initiated the pause.
+        reason: HandoffReason,
+    },
 }
 
 /// Semantic action taken when the user activates an option in a [`SafetyPromptModel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyPromptActionKind {
+    /// Explicitly approves the gated taint-firewall action.
     Approve,
+    /// Denies the gated taint-firewall action (default safe option).
     Deny,
+    /// Resumes autonomous agent execution after human review.
     ResumeAgent,
+    /// Transfers control to the human operator (default safe option for handoff pauses).
     TakeManualControl,
+    /// Dismisses the dialog without approving or resuming.
     Dismiss,
 }
 
 /// Keyboard-activatable button option within a [`SafetyPromptModel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyPromptAction {
+    /// Visible and accessible button label.
     pub label: String,
+    /// Semantic role of the control (typically [`AccessibleRole::Button`]).
     pub role: AccessibleRole,
+    /// Semantic outcome emitted when the user activates this option.
     pub kind: SafetyPromptActionKind,
+    /// Whether this option represents the fail-safe default choice.
     pub is_default_safe: bool,
 }
 
 /// Toolkit-agnostic modal confirmation prompt (WCAG 2.2 SC 2.1.1, SC 2.1.2, SC 4.1.2, SC 4.1.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyPromptModel {
+    /// Semantic dialog role (typically [`AccessibleRole::AlertDialog`]).
     pub role: AccessibleRole,
+    /// Concise dialog heading announced to screen readers.
     pub title: String,
+    /// Detailed explanation of the paused action and operator choices.
     pub description: String,
+    /// Combined reason and provenance summary shown to the operator.
     pub provenance_or_reason: String,
+    /// Structured origin of the confirmation prompt.
     pub source: SafetyPromptSource,
+    /// Ordered list of keyboard-activatable action buttons.
     pub actions: Vec<SafetyPromptAction>,
+    /// Zero-based index into [`Self::actions`] currently holding keyboard focus.
     pub focused_action_index: usize,
+    /// Assertive live-region announcement emitted when the dialog opens.
     pub announcement: StatusAnnouncement,
 }
 

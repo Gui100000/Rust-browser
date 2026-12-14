@@ -1,3 +1,5 @@
+//! UI view model for the Human <-> AI Handoff switch and Emergency Stop indicator.
+
 use browser_core::{ControlMode, HandoffReason, HandoffState};
 use serde::{Deserialize, Serialize};
 
@@ -6,12 +8,19 @@ use crate::accessibility::StatusAnnouncement;
 /// UI view model for the Human <-> AI Handoff switch and Emergency Stop control.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffSwitchState {
+    /// Current or pre-pause [`ControlMode`] displayed by the mode switch.
     pub active_mode: ControlMode,
+    /// Whether autonomous execution is paused awaiting human intervention.
     pub waiting_for_human: bool,
+    /// Reason for the active human-intervention pause, if [`Self::waiting_for_human`] is `true`.
     pub waiting_reason: Option<HandoffReason>,
+    /// Whether Zero-Token Sleep has suspended outbound agent updates.
     pub zero_token_sleep_active: bool,
+    /// Whether the Emergency Stop control is armed (true whenever an agent/collaborative mode is active).
     pub emergency_stop_armed: bool,
+    /// Human-readable status badge text rendered in browser chrome.
     pub status_badge: String,
+    /// Live-region status or alert announcement emitted for screen readers on mode transitions.
     #[serde(default)]
     pub announcement: StatusAnnouncement,
 }

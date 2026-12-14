@@ -15,6 +15,7 @@ use crate::shell::{HeadlessUiShell, UiShell};
 use crate::wgpu_host::drawers::{
     ChromeDrawerInputState, render_settings_drawer, render_utility_drawer,
 };
+use crate::wgpu_host::tab_context::render_tab_context_drawer;
 use crate::wgpu_host::viewport::ViewportSurfaceBinding;
 
 /// Surface container low background (`#f2f3ff`) from the approved desktop design system.
@@ -177,9 +178,10 @@ pub fn render_desktop_chrome(
             });
     }
 
-    // 5. Right Collapsible Drawer (Settings OR active utility/inspector drawer)
+    // 5. Right Collapsible Drawer (Settings, Dual Tab Context, OR active utility/inspector drawer)
     let active_drawer = shell.active_drawer();
-    if drawer_state.settings_open || active_drawer.is_some() {
+    let tab_context_open = shell.is_tab_context_panel_open();
+    if drawer_state.settings_open || tab_context_open || active_drawer.is_some() {
         result.right_drawer_visible = true;
         egui::Panel::right("rust_browser_right_drawer")
             .default_size(280.0)
@@ -193,6 +195,8 @@ pub fn render_desktop_chrome(
             .show(ui, |ui| {
                 if drawer_state.settings_open {
                     render_settings_drawer(ui, shell, drawer_state);
+                } else if tab_context_open {
+                    render_tab_context_drawer(ui, shell);
                 } else if let Some(drawer) = active_drawer {
                     render_utility_drawer(ui, shell, drawer, drawer_state);
                 }
@@ -303,6 +307,26 @@ fn render_top_nav_bar(
                 .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX));
             if ui.add(settings_btn).on_hover_text("Settings").clicked() {
                 drawer_state.settings_open = !drawer_state.settings_open;
+            }
+
+            // Dual/Secondary Tab Context toggle button
+            let ctx_open = !drawer_state.settings_open && shell.is_tab_context_panel_open();
+            let ctx_tip = format!(
+                "Dual Tab Context: {} | {}",
+                shell.tab_context_panel().active_mode_badge(),
+                shell.tab_context_panel().sandbox_invariant_badge()
+            );
+            if ui
+                .add(
+                    egui::Button::new("Ctx")
+                        .selected(ctx_open)
+                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                )
+                .on_hover_text(ctx_tip)
+                .clicked()
+            {
+                drawer_state.settings_open = false;
+                shell.toggle_tab_context_panel();
             }
 
             // Utility & AI drawer toggles
@@ -501,6 +525,10 @@ fn render_safety_prompt_modal(
     };
 
     let mut chosen: Option<(SafetyPromptActionKind, Option<PreAuthDecisionCommand>)> = None;
+    let mut updated_human_draft: Option<String> = None;
+    let mut human_draft = prompt.human_message_draft.clone();
+    let is_over_limit = prompt.is_human_message_over_limit();
+    let counter_label = prompt.human_message_counter_label();
 
     egui::Modal::new(egui::Id::unique("rust_browser_safety_prompt_modal")).show(ctx, |ui| {
         ui.set_min_width(420.0);
@@ -511,6 +539,14 @@ fn render_safety_prompt_modal(
         ui.label(&prompt.description);
         ui.add_space(6.0);
         ui.weak(&prompt.provenance_or_reason);
+
+        if let Some(agent_msg) = &prompt.agent_message {
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.strong("Message from AI Agent");
+                ui.label(agent_msg);
+            });
+        }
 
         if let Some(details) = &prompt.pre_auth_details {
             ui.add_space(8.0);
@@ -540,6 +576,23 @@ fn render_safety_prompt_modal(
             });
         }
 
+        ui.add_space(8.0);
+        ui.strong("Optional Message to AI Agent (max 1,000 chars)");
+        let msg_resp = ui.add(
+            egui::TextEdit::multiline(&mut human_draft)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("Explain your decision or suggest an alternative for the agent..."),
+        );
+        if msg_resp.changed() {
+            updated_human_draft = Some(human_draft.clone());
+        }
+        if is_over_limit {
+            ui.colored_label(COLOR_EMERGENCY_CRIMSON, &counter_label);
+        } else {
+            ui.weak(&counter_label);
+        }
+
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             for action in &prompt.actions {
@@ -554,16 +607,34 @@ fn render_safety_prompt_modal(
                 } else {
                     egui::Button::new(&action.label).min_size(egui::vec2(MIN_TARGET_PX, 28.0))
                 };
-                if ui.add(btn).clicked() {
+                if ui.add_enabled(!is_over_limit, btn).clicked() {
                     chosen = Some((action.kind, action.pre_auth_decision));
                 }
             }
         });
     });
 
+    if let Some(draft) = updated_human_draft
+        && let Some(active) = shell.active_safety_prompt_mut()
+    {
+        active.update_human_message_draft_unvalidated(draft);
+    }
+
     if let Some((action_kind, pre_auth)) = chosen {
         if let Some(decision) = pre_auth {
-            let _ = shell.resolve_pre_auth_prompt(decision);
+            let has_draft = shell
+                .active_safety_prompt()
+                .is_some_and(|p| !p.human_message_draft.is_empty());
+            if has_draft {
+                if shell
+                    .resolve_pre_auth_prompt_with_message(decision, None)
+                    .is_err()
+                {
+                    return;
+                }
+            } else {
+                let _ = shell.resolve_pre_auth_prompt(decision);
+            }
         } else {
             shell.dismiss_safety_prompt();
         }

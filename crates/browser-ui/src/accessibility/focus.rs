@@ -126,6 +126,10 @@ pub enum ChromeFocusTarget {
     AiInspectorPanel,
     /// Segmented Action Log panel landmark.
     ActionLogPanel,
+    /// Per-tab Dual/Secondary Context control panel landmark.
+    TabContextPanel,
+    /// Optional **Human -> Agent** text input inside an active modal safety prompt.
+    SafetyPromptMessageInput,
 }
 
 /// Visibility mode for the keyboard focus indicator (WCAG 2.2 SC 2.4.7).

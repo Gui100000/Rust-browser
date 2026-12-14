@@ -61,6 +61,16 @@ impl AccessKitBridge {
     pub const AI_INSPECTOR_PANEL_NODE_ID: accesskit::NodeId = accesskit::NodeId(17);
     /// Deterministic [`accesskit::NodeId`] for the Segmented Action Log panel landmark.
     pub const ACTION_LOG_PANEL_NODE_ID: accesskit::NodeId = accesskit::NodeId(18);
+    /// Deterministic [`accesskit::NodeId`] for the Dual/Secondary Tab Context panel landmark.
+    pub const TAB_CONTEXT_PANEL_NODE_ID: accesskit::NodeId = accesskit::NodeId(19);
+    /// Deterministic [`accesskit::NodeId`] for the optional Agent -> Human message inside a safety prompt.
+    pub const SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID: accesskit::NodeId = accesskit::NodeId(20);
+    /// Deterministic [`accesskit::NodeId`] for the editable Human -> Agent message input inside a safety prompt.
+    pub const SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID: accesskit::NodeId = accesskit::NodeId(21);
+    /// Deterministic [`accesskit::NodeId`] for the active tab's context mode badge inside the Tab Context panel.
+    pub const TAB_CONTEXT_MODE_BADGE_NODE_ID: accesskit::NodeId = accesskit::NodeId(22);
+    /// Deterministic [`accesskit::NodeId`] for the un-bypassable Terminal Sandbox & HITL Gate status badge.
+    pub const TAB_CONTEXT_SANDBOX_BADGE_NODE_ID: accesskit::NodeId = accesskit::NodeId(23);
 
     /// Base offset for modal safety prompt action button node IDs.
     const SAFETY_PROMPT_ACTION_BASE: u64 = 1_000;
@@ -161,6 +171,13 @@ impl AccessKitBridge {
         ];
         if let Some(drawer) = snapshot.active_drawer {
             root_children.push(Self::drawer_node_id(drawer));
+        }
+        if snapshot
+            .tab_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.panel_open)
+        {
+            root_children.push(Self::TAB_CONTEXT_PANEL_NODE_ID);
         }
         if snapshot.safety_prompt.is_some() {
             root_children.push(Self::SAFETY_PROMPT_NODE_ID);
@@ -375,32 +392,55 @@ impl AccessKitBridge {
         live_node.set_language(snapshot.latest_announcement.lang.clone());
         nodes.push((Self::LIVE_ANNOUNCEMENT_NODE_ID, live_node));
 
-        // 9. Optional modal safety confirmation dialog and its action buttons.
+        // 9. Optional modal safety confirmation dialog, bidirectional message nodes, and action buttons.
         if let Some(prompt) = &snapshot.safety_prompt {
-            let action_ids: Vec<accesskit::NodeId> = (0..prompt.actions.len())
-                .map(Self::safety_prompt_action_node_id)
-                .collect();
+            let mut dialog_children = Vec::with_capacity(prompt.actions.len() + 2);
+            if let Some(agent_msg) = &prompt.agent_message {
+                let mut agent_msg_node = accesskit::Node::new(accesskit::Role::Label);
+                agent_msg_node.set_label("Message from AI Agent");
+                agent_msg_node.set_value(agent_msg.clone());
+                agent_msg_node.set_language(prompt.lang.clone());
+                nodes.push((Self::SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID, agent_msg_node));
+                dialog_children.push(Self::SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID);
+            }
 
-            let mut dialog_node = accesskit::Node::new(Self::map_role(prompt.role));
-            dialog_node.set_modal();
-            dialog_node.set_label(prompt.title.clone());
-            dialog_node.set_description(format!(
-                "{} {}",
-                prompt.description, prompt.provenance_or_reason
-            ));
-            dialog_node.set_language(prompt.lang.clone());
-            dialog_node.set_children(action_ids);
-            nodes.push((Self::SAFETY_PROMPT_NODE_ID, dialog_node));
+            let show_human_message_input = prompt.pre_auth_details.is_some()
+                || prompt.agent_message.is_some()
+                || !prompt.human_message_draft.is_empty();
+            if show_human_message_input {
+                let mut human_msg_node = accesskit::Node::new(accesskit::Role::MultilineTextInput);
+                human_msg_node.set_label("Optional message to AI Agent (max 1000 chars)");
+                human_msg_node.set_value(prompt.human_message_draft.clone());
+                human_msg_node.set_description(prompt.human_message_counter_label());
+                human_msg_node.set_language(prompt.lang.clone());
+                nodes.push((Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID, human_msg_node));
+                dialog_children.push(Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID);
+            }
 
             for (index, action) in prompt.actions.iter().enumerate() {
+                let action_id = Self::safety_prompt_action_node_id(index);
+                dialog_children.push(action_id);
                 let mut action_node = accesskit::Node::new(Self::map_role(action.role));
                 action_node.set_label(action.label.clone());
                 action_node.set_language(prompt.lang.clone());
                 if action.is_default_safe {
                     action_node.set_description("Default safe action");
                 }
-                nodes.push((Self::safety_prompt_action_node_id(index), action_node));
+                nodes.push((action_id, action_node));
             }
+
+            let mut dialog_node = accesskit::Node::new(Self::map_role(prompt.role));
+            dialog_node.set_modal();
+            dialog_node.set_label(prompt.title.clone());
+            let mut desc = format!("{} {}", prompt.description, prompt.provenance_or_reason);
+            if let Some(agent_msg) = &prompt.agent_message {
+                desc.push_str(" Agent message: ");
+                desc.push_str(agent_msg);
+            }
+            dialog_node.set_description(desc);
+            dialog_node.set_language(prompt.lang.clone());
+            dialog_node.set_children(dialog_children);
+            nodes.push((Self::SAFETY_PROMPT_NODE_ID, dialog_node));
         }
 
         // 10. Core browsing navigation controls (Back, Forward, Reload/Stop, New Tab).
@@ -440,6 +480,34 @@ impl AccessKitBridge {
             drawer_node.set_label(drawer.accessible_name());
             drawer_node.set_language(snapshot.lang.clone());
             nodes.push((Self::drawer_node_id(drawer), drawer_node));
+        }
+
+        // 12. Dual/Secondary Per-Tab Context panel landmark & un-bypassable sandbox badge.
+        if let Some(ctx) = snapshot.tab_context.as_ref().filter(|c| c.panel_open) {
+            let mut mode_badge = accesskit::Node::new(accesskit::Role::Status);
+            mode_badge.set_label("Tab Context Isolation Mode");
+            mode_badge.set_value(ctx.mode_badge.clone());
+            mode_badge.set_language(snapshot.lang.clone());
+            nodes.push((Self::TAB_CONTEXT_MODE_BADGE_NODE_ID, mode_badge));
+
+            let mut sandbox_badge = accesskit::Node::new(accesskit::Role::Status);
+            sandbox_badge.set_label("Terminal Security Boundary");
+            sandbox_badge.set_value(ctx.sandbox_invariant_badge.clone());
+            sandbox_badge.set_language(snapshot.lang.clone());
+            nodes.push((Self::TAB_CONTEXT_SANDBOX_BADGE_NODE_ID, sandbox_badge));
+
+            let mut panel_node = accesskit::Node::new(accesskit::Role::Region);
+            panel_node.set_label("Dual Tab Context Controls");
+            panel_node.set_description(format!(
+                "{} | {}",
+                ctx.mode_badge, ctx.sandbox_invariant_badge
+            ));
+            panel_node.set_language(snapshot.lang.clone());
+            panel_node.set_children(vec![
+                Self::TAB_CONTEXT_MODE_BADGE_NODE_ID,
+                Self::TAB_CONTEXT_SANDBOX_BADGE_NODE_ID,
+            ]);
+            nodes.push((Self::TAB_CONTEXT_PANEL_NODE_ID, panel_node));
         }
 
         let focus = Self::resolve_focus_node_id(snapshot, &known_tab_ids);
@@ -541,6 +609,31 @@ impl AccessKitBridge {
             ChromeFocusTarget::ActionLogPanel => {
                 if snapshot.active_drawer == Some(BrowserDrawerKind::ActionLog) {
                     Self::ACTION_LOG_PANEL_NODE_ID
+                } else {
+                    Self::ROOT_NODE_ID
+                }
+            }
+            ChromeFocusTarget::TabContextPanel => {
+                if snapshot
+                    .tab_context
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.panel_open)
+                {
+                    Self::TAB_CONTEXT_PANEL_NODE_ID
+                } else {
+                    Self::ROOT_NODE_ID
+                }
+            }
+            ChromeFocusTarget::SafetyPromptMessageInput => {
+                if let Some(prompt) = &snapshot.safety_prompt {
+                    if prompt.pre_auth_details.is_some()
+                        || prompt.agent_message.is_some()
+                        || !prompt.human_message_draft.is_empty()
+                    {
+                        Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID
+                    } else {
+                        Self::SAFETY_PROMPT_NODE_ID
+                    }
                 } else {
                     Self::ROOT_NODE_ID
                 }

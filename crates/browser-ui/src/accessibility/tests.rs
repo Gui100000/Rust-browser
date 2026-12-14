@@ -55,6 +55,7 @@ fn recording_accessibility_bridge_captures_published_snapshots() {
         viewport_subtree: None,
         navigation_state: TabNavigationState::default(),
         active_drawer: None,
+        tab_context: None,
     };
 
     let mut noop = NoopAccessibilityBridge;
@@ -120,6 +121,7 @@ fn accesskit_bridge_builds_deterministic_tree_update_with_roles_lang_and_focus()
         viewport_subtree: None,
         navigation_state: TabNavigationState::default(),
         active_drawer: None,
+        tab_context: None,
     };
 
     let update_a = AccessKitBridge::build_tree_update(&snapshot);
@@ -218,6 +220,7 @@ fn accesskit_bridge_records_published_updates_and_handles_focus_fallbacks() {
         viewport_subtree: None,
         navigation_state: TabNavigationState::default(),
         active_drawer: None,
+        tab_context: None,
     };
 
     bridge.publish(snapshot);
@@ -379,6 +382,7 @@ fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
         viewport_subtree: Some(subtree),
         navigation_state: TabNavigationState::default(),
         active_drawer: None,
+        tab_context: None,
     };
 
     let update = AccessKitBridge::build_tree_update(&snapshot);

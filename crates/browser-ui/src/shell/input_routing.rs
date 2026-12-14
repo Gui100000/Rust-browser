@@ -31,6 +31,9 @@ impl HeadlessUiShell {
             InputEvent::ArrowMove { direction } => self.handle_arrow_move(direction),
             InputEvent::ActivateFocused => self.handle_activate_focused(),
             InputEvent::DismissOverlay => self.handle_dismiss_overlay(),
+            InputEvent::SetSafetyPromptHumanMessage { message } => {
+                self.handle_set_safety_prompt_human_message(message)
+            }
             InputEvent::PointerClick { x, y, button } => {
                 self.focus_state.focus_visible = FocusVisibleMode::Pointer;
                 if button == PointerButton::Primary {
@@ -75,8 +78,24 @@ impl HeadlessUiShell {
             {
                 let action = action_entry.kind;
                 let pre_auth = action_entry.pre_auth_decision;
+                let has_draft = !prompt.human_message_draft.is_empty();
+                let pre_auth_with_msg = if let Some(decision) = pre_auth {
+                    if has_draft {
+                        match prompt.build_pre_auth_decision_with_message(decision) {
+                            Ok(payload) => Some(payload),
+                            Err(_) => return InputOutcome::Unhandled,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Pointer);
-                if let Some(decision) = pre_auth {
+                if let Some(payload) = pre_auth_with_msg {
+                    self.pending_shell_commands
+                        .push(ShellActionCommand::PreAuthDecisionWithMessage(payload));
+                } else if let Some(decision) = pre_auth {
                     self.pending_shell_commands
                         .push(ShellActionCommand::PreAuthDecision(decision));
                 }
@@ -454,6 +473,15 @@ impl HeadlessUiShell {
                     target: self.focus_state.active_target,
                 }
             }
+            Some(ShortcutAction::ToggleTabContextPanel) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.toggle_tab_context_panel();
+                InputOutcome::FocusChanged {
+                    target: self.focus_state.active_target,
+                }
+            }
             None => InputOutcome::Unhandled,
         }
     }
@@ -465,6 +493,12 @@ impl HeadlessUiShell {
         }
         if self.active_drawer.is_some() {
             self.close_drawer();
+            return InputOutcome::FocusChanged {
+                target: self.focus_state.active_target,
+            };
+        }
+        if self.tab_context_panel_open {
+            self.close_tab_context_panel();
             return InputOutcome::FocusChanged {
                 target: self.focus_state.active_target,
             };
@@ -747,16 +781,54 @@ impl HeadlessUiShell {
         }
     }
 
+    fn handle_set_safety_prompt_human_message(&mut self, message: String) -> InputOutcome {
+        let Some(prompt) = self.active_safety_prompt.as_mut() else {
+            return InputOutcome::Unhandled;
+        };
+        prompt.update_human_message_draft_unvalidated(message);
+        let char_count = prompt.human_message_char_count();
+        let remaining_chars = prompt.human_message_remaining_chars();
+        let valid = !prompt.is_human_message_over_limit();
+        self.publish_accessibility_snapshot();
+        InputOutcome::SafetyPromptMessageUpdated {
+            char_count,
+            remaining_chars,
+            valid,
+        }
+    }
+
     fn handle_activate_focused(&mut self) -> InputOutcome {
-        if let Some((action_kind, pre_auth)) =
+        if let Some((action_kind, pre_auth, has_draft)) =
             self.active_safety_prompt.as_ref().and_then(|prompt| {
-                prompt
-                    .focused_action()
-                    .map(|a| (a.kind, a.pre_auth_decision))
+                prompt.focused_action().map(|a| {
+                    (
+                        a.kind,
+                        a.pre_auth_decision,
+                        !prompt.human_message_draft.is_empty(),
+                    )
+                })
             })
         {
+            let pre_auth_with_msg = if let Some(decision) = pre_auth {
+                if has_draft {
+                    let Some(prompt) = self.active_safety_prompt.as_ref() else {
+                        return InputOutcome::Unhandled;
+                    };
+                    match prompt.build_pre_auth_decision_with_message(decision) {
+                        Ok(payload) => Some(payload),
+                        Err(_) => return InputOutcome::Unhandled,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             self.dismiss_safety_prompt();
-            if let Some(decision) = pre_auth {
+            if let Some(payload) = pre_auth_with_msg {
+                self.pending_shell_commands
+                    .push(ShellActionCommand::PreAuthDecisionWithMessage(payload));
+            } else if let Some(decision) = pre_auth {
                 self.pending_shell_commands
                     .push(ShellActionCommand::PreAuthDecision(decision));
             }

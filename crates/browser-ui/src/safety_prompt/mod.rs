@@ -1,11 +1,17 @@
 //! Represents blocking confirmation dialogs for both
 //! [`browser_core::TaintDecision::RequireHumanApproval`] and [`browser_core::HandoffReason`]
-//! human-intervention gates with keyboard-activatable options, a safe default focus target,
-//! assertive announcements, and safe Escape dismissal.
+//! human-intervention gates with keyboard-activatable options, bidirectional 1,000-char
+//! authorization messages, a safe default focus target, assertive announcements, and safe
+//! Escape dismissal.
+
+#[cfg(test)]
+mod tests;
 
 use browser_core::{
-    ActionRiskLevel, AuthorizationRiskAssessment, DeviceFormFactor, GrantDuration, HandoffReason,
+    ActionRiskLevel, AuthorizationRiskAssessment, CoreError, DeviceFormFactor, GrantDuration,
+    HandoffReason, HumanAuthorizationDecision, HumanAuthorizationResponse, MAX_AUTH_MESSAGE_CHARS,
     PreAuthorizationDecision, TaintDecision, TrustLevel, default_ui_language,
+    sanitize_auth_message, sanitize_optional_auth_message,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +20,8 @@ use crate::layout::{Rect, ResponsiveLayout};
 
 /// Granular human pre-authorization decision emitted when resolving an authorization prompt.
 ///
-/// Maps cleanly onto [`browser_core::GrantDuration`] while keeping [`crate::SafetyPromptActionKind`]
+/// Maps cleanly onto [`browser_core::GrantDuration`] and
+/// [`browser_core::HumanAuthorizationDecision`] while keeping [`crate::SafetyPromptActionKind`]
 /// backwards-compatible for downstream consumers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -47,6 +54,127 @@ impl PreAuthDecisionCommand {
             }),
             Self::AllowPermanently => Some(GrantDuration::AllowPermanently),
         }
+    }
+
+    /// Converts this UI decision command into a [`browser_core::HumanAuthorizationDecision`].
+    #[must_use]
+    pub fn to_human_authorization_decision(
+        self,
+        session_id: impl Into<String>,
+    ) -> HumanAuthorizationDecision {
+        match self {
+            Self::Deny => HumanAuthorizationDecision::Deny,
+            Self::AllowOnce => HumanAuthorizationDecision::AllowOnce,
+            Self::AllowTimes(count) => HumanAuthorizationDecision::AllowTimes {
+                remaining: count.max(1),
+            },
+            Self::AllowForSession => HumanAuthorizationDecision::AllowForSession {
+                session_id: session_id.into(),
+            },
+            Self::AllowPermanently => HumanAuthorizationDecision::AllowPermanently,
+        }
+    }
+
+    /// Converts this UI decision command and an optional **Human -> Agent** message (up to
+    /// [`MAX_AUTH_MESSAGE_CHARS`] chars) into a validated [`HumanAuthorizationResponse`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `human_message` exceeds
+    /// [`MAX_AUTH_MESSAGE_CHARS`] characters after sanitization or if the decision fails
+    /// core validation (for example, empty `session_id` for `AllowForSession`).
+    pub fn to_human_authorization_response(
+        self,
+        session_id: impl Into<String>,
+        human_message: Option<&str>,
+    ) -> Result<HumanAuthorizationResponse, CoreError> {
+        HumanAuthorizationResponse::with_optional_message(
+            self.to_human_authorization_decision(session_id),
+            human_message,
+        )
+    }
+
+    /// Pairs this decision with an optional sanitized **Human -> Agent** message (up to
+    /// [`MAX_AUTH_MESSAGE_CHARS`] chars).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `human_message` exceeds
+    /// [`MAX_AUTH_MESSAGE_CHARS`] characters after sanitization.
+    pub fn with_human_message(
+        self,
+        human_message: Option<&str>,
+    ) -> Result<PreAuthDecisionWithMessage, CoreError> {
+        PreAuthDecisionWithMessage::new(self, human_message)
+    }
+}
+
+/// Granular human pre-authorization decision paired with an optional sanitized
+/// **Human -> Agent** message (up to [`MAX_AUTH_MESSAGE_CHARS`] chars).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PreAuthDecisionWithMessage {
+    /// Granular pre-authorization decision (`Deny`, `AllowOnce`, `AllowTimes(n)`,
+    /// `AllowForSession`, or `AllowPermanently`).
+    pub decision: PreAuthDecisionCommand,
+    /// Optional validated & sanitized Human -> Agent message (up to 1,000 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_message: Option<String>,
+}
+
+impl PreAuthDecisionWithMessage {
+    /// Constructs a validated [`PreAuthDecisionWithMessage`], sanitizing `human_message` via
+    /// [`browser_core::sanitize_optional_auth_message`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `human_message` exceeds
+    /// [`MAX_AUTH_MESSAGE_CHARS`] characters after sanitization.
+    pub fn new(
+        decision: PreAuthDecisionCommand,
+        human_message: Option<&str>,
+    ) -> Result<Self, CoreError> {
+        let sanitized = sanitize_optional_auth_message(human_message)?;
+        Ok(Self {
+            decision,
+            human_message: sanitized,
+        })
+    }
+
+    /// Constructs a validated [`PreAuthDecisionWithMessage`] from an editable text-field draft,
+    /// treating an empty draft (or one that becomes empty after sanitization) as `None`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `draft` exceeds [`MAX_AUTH_MESSAGE_CHARS`]
+    /// characters after sanitization.
+    pub fn from_draft(decision: PreAuthDecisionCommand, draft: &str) -> Result<Self, CoreError> {
+        if draft.is_empty() {
+            return Ok(Self {
+                decision,
+                human_message: None,
+            });
+        }
+        let sanitized = sanitize_optional_auth_message(Some(draft))?;
+        let human_message = sanitized.filter(|msg| !msg.is_empty());
+        Ok(Self {
+            decision,
+            human_message,
+        })
+    }
+
+    /// Converts this UI payload into a validated [`browser_core::HumanAuthorizationResponse`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if the underlying decision or message fails validation.
+    pub fn to_human_authorization_response(
+        &self,
+        session_id: impl Into<String>,
+    ) -> Result<HumanAuthorizationResponse, CoreError> {
+        self.decision
+            .to_human_authorization_response(session_id, self.human_message.as_deref())
+    }
+
+    /// Converts this decision into a [`browser_core::GrantDuration`], returning `None` for
+    /// [`PreAuthDecisionCommand::Deny`].
+    #[must_use]
+    pub fn to_grant_duration(&self, session_id: impl Into<String>) -> Option<GrantDuration> {
+        self.decision.to_grant_duration(session_id)
     }
 }
 
@@ -167,6 +295,14 @@ pub struct SafetyPromptModel {
     /// Optional granular risk/trust details when constructed for pre-authorization prompts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_auth_details: Option<PreAuthRiskDetails>,
+    /// Optional sanitized **Agent -> Human** message (up to [`MAX_AUTH_MESSAGE_CHARS`] chars)
+    /// explaining context or proposed alternatives if denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_message: Option<String>,
+    /// Editable **Human -> Agent** message draft (validated/sanitized up to
+    /// [`MAX_AUTH_MESSAGE_CHARS`] chars when submitted).
+    #[serde(default)]
+    pub human_message_draft: String,
 }
 
 /// Deterministic screen-space bounds for an active [`SafetyPromptModel`] modal dialog
@@ -237,6 +373,8 @@ impl SafetyPromptModel {
             ),
             lang: default_ui_language(),
             pre_auth_details: None,
+            agent_message: None,
+            human_message_draft: String::new(),
         })
     }
 
@@ -349,7 +487,32 @@ impl SafetyPromptModel {
             ),
             lang: default_ui_language(),
             pre_auth_details: Some(details),
+            agent_message: None,
+            human_message_draft: String::new(),
         }
+    }
+
+    /// Builds a granular pre-authorization [`SafetyPromptModel`] with an optional validated
+    /// **Agent -> Human** message (up to [`MAX_AUTH_MESSAGE_CHARS`] chars).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `agent_message` exceeds
+    /// [`MAX_AUTH_MESSAGE_CHARS`] characters after sanitization.
+    pub fn from_pre_authorization_with_agent_message(
+        assessment: &AuthorizationRiskAssessment,
+        action_summary: impl Into<String>,
+        taint_source: Option<String>,
+        allow_times_count: u32,
+        agent_message: Option<&str>,
+    ) -> Result<Self, CoreError> {
+        let mut model = Self::from_pre_authorization(
+            assessment,
+            action_summary,
+            taint_source,
+            allow_times_count,
+        );
+        model.set_agent_message(agent_message)?;
+        Ok(model)
     }
 
     /// Builds a granular pre-authorization [`SafetyPromptModel`] from a
@@ -437,7 +600,111 @@ impl SafetyPromptModel {
             announcement: StatusAnnouncement::assertive(format!("{title}: {reason_text}"), 1),
             lang: default_ui_language(),
             pre_auth_details: None,
+            agent_message: None,
+            human_message_draft: String::new(),
         }
+    }
+
+    /// Attaches a sanitized **Agent -> Human** message (up to [`MAX_AUTH_MESSAGE_CHARS`] chars)
+    /// to this prompt.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `message` exceeds [`MAX_AUTH_MESSAGE_CHARS`]
+    /// characters after sanitization.
+    pub fn with_agent_message(mut self, message: impl AsRef<str>) -> Result<Self, CoreError> {
+        self.set_agent_message(Some(message.as_ref()))?;
+        Ok(self)
+    }
+
+    /// Sets or clears the sanitized **Agent -> Human** message on this prompt.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `message` exceeds [`MAX_AUTH_MESSAGE_CHARS`]
+    /// characters after sanitization.
+    pub fn set_agent_message(&mut self, message: Option<&str>) -> Result<(), CoreError> {
+        let sanitized = sanitize_optional_auth_message(message)?;
+        self.agent_message = sanitized.filter(|msg| !msg.is_empty());
+        Ok(())
+    }
+
+    /// Strictly validates and sets the **Human -> Agent** message draft via
+    /// [`browser_core::sanitize_auth_message`], returning the remaining character budget.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `draft` exceeds [`MAX_AUTH_MESSAGE_CHARS`]
+    /// characters after sanitization, leaving the existing draft unchanged.
+    pub fn set_human_message_draft(&mut self, draft: impl AsRef<str>) -> Result<usize, CoreError> {
+        let sanitized = sanitize_auth_message(draft.as_ref())?;
+        let remaining = MAX_AUTH_MESSAGE_CHARS.saturating_sub(sanitized.chars().count());
+        self.human_message_draft = sanitized;
+        Ok(remaining)
+    }
+
+    /// Updates the live editable **Human -> Agent** draft without rejecting over-limit input,
+    /// allowing interactive text boxes to display an inline character counter and validation error.
+    pub fn update_human_message_draft_unvalidated(&mut self, draft: impl Into<String>) {
+        self.human_message_draft = draft.into();
+    }
+
+    /// Returns the number of Unicode scalar characters in [`Self::human_message_draft`] after
+    /// stripping invisible control/bidi characters.
+    #[must_use]
+    pub fn human_message_char_count(&self) -> usize {
+        self.human_message_draft
+            .chars()
+            .filter(|ch| !ch.is_control() && !is_bidi_or_zero_width(*ch))
+            .count()
+    }
+
+    /// Returns the remaining character budget out of [`MAX_AUTH_MESSAGE_CHARS`] (`0` if at or
+    /// over the 1,000-char limit).
+    #[must_use]
+    pub fn human_message_remaining_chars(&self) -> usize {
+        MAX_AUTH_MESSAGE_CHARS.saturating_sub(self.human_message_char_count())
+    }
+
+    /// Returns `true` when [`Self::human_message_draft`] exceeds [`MAX_AUTH_MESSAGE_CHARS`].
+    #[must_use]
+    pub fn is_human_message_over_limit(&self) -> bool {
+        self.human_message_char_count() > MAX_AUTH_MESSAGE_CHARS
+    }
+
+    /// Returns a human-readable remaining character counter label for UI and screen readers.
+    #[must_use]
+    pub fn human_message_counter_label(&self) -> String {
+        let count = self.human_message_char_count();
+        if count > MAX_AUTH_MESSAGE_CHARS {
+            let over = count.saturating_sub(MAX_AUTH_MESSAGE_CHARS);
+            format!("Over limit by {over} chars ({count} / {MAX_AUTH_MESSAGE_CHARS} max)")
+        } else {
+            let remaining = MAX_AUTH_MESSAGE_CHARS.saturating_sub(count);
+            format!("{remaining} / {MAX_AUTH_MESSAGE_CHARS} chars remaining")
+        }
+    }
+
+    /// Validates and sanitizes [`Self::human_message_draft`] via
+    /// [`browser_core::sanitize_optional_auth_message`], returning `Ok(None)` when empty.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if the draft exceeds [`MAX_AUTH_MESSAGE_CHARS`] chars.
+    pub fn validated_human_message(&self) -> Result<Option<String>, CoreError> {
+        if self.human_message_draft.is_empty() {
+            return Ok(None);
+        }
+        let sanitized = sanitize_optional_auth_message(Some(&self.human_message_draft))?;
+        Ok(sanitized.filter(|msg| !msg.is_empty()))
+    }
+
+    /// Pairs `decision` with the validated [`Self::human_message_draft`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if [`Self::human_message_draft`] exceeds
+    /// [`MAX_AUTH_MESSAGE_CHARS`] chars after sanitization.
+    pub fn build_pre_auth_decision_with_message(
+        &self,
+        decision: PreAuthDecisionCommand,
+    ) -> Result<PreAuthDecisionWithMessage, CoreError> {
+        PreAuthDecisionWithMessage::from_draft(decision, &self.human_message_draft)
     }
 
     /// Returns this safety prompt with its BCP 47 `lang` tag (and announcement `lang`) updated.
@@ -713,192 +980,17 @@ impl SafetyPromptModel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use browser_core::{TaintDecision, ViewportSize};
-
-    use super::*;
-    use crate::layout::SafeAreaInsets;
-
-    fn sample_taint_prompt() -> SafetyPromptModel {
-        let decision = TaintDecision::RequireHumanApproval {
-            reason: "untrusted form submission".to_owned(),
-        };
-        SafetyPromptModel::from_taint_decision(&decision, "dom:form#checkout")
-            .expect("taint decision should build prompt")
-    }
-
-    #[test]
-    fn phone_safety_prompt_computes_bottom_sheet_above_chrome_bar_with_48px_buttons() {
-        let layout = ResponsiveLayout::from_viewport(
-            ViewportSize::new(390, 844, 3.0),
-            SafeAreaInsets {
-                top: 47,
-                bottom: 34,
-                left: 0,
-                right: 0,
-            },
-        );
-        let prompt = sample_taint_prompt();
-        let geom = prompt.compute_layout(&layout);
-
-        assert!(layout.safe_area_rect.contains_rect(&geom.dialog_rect));
-        assert_eq!(geom.dialog_rect.width, layout.safe_area_rect.width);
-        assert_eq!(geom.dialog_rect.bottom(), layout.chrome_bar_rect.y);
-        assert!(!geom.dialog_rect.intersects(&layout.chrome_bar_rect));
-        assert_eq!(geom.action_rects.len(), 2);
-
-        for rect in &geom.action_rects {
-            assert!(geom.dialog_rect.contains_rect(rect));
-            assert!(rect.width >= 48);
-            assert!(rect.height >= 48);
-        }
-        assert!(!geom.action_rects[0].intersects(&geom.action_rects[1]));
-        // Stacked vertically: Deny (0) above Approve (1).
-        assert!(geom.action_rects[0].bottom() <= geom.action_rects[1].y);
-
-        let (dx, dy) = geom.action_rects[0].center();
-        assert_eq!(prompt.hit_test_action(&layout, dx, dy), Some(0));
-        let (ax, ay) = geom.action_rects[1].center();
-        assert_eq!(prompt.hit_test_action(&layout, ax, ay), Some(1));
-    }
-
-    #[test]
-    fn desktop_and_tablet_safety_prompts_compute_centered_modals() {
-        for (viewport, expected_min_target) in [
-            (ViewportSize::new(1440, 900, 1.0), 32_u32),
-            (ViewportSize::new(820, 1180, 2.0), 44_u32),
-        ] {
-            let layout = ResponsiveLayout::from_viewport(viewport, SafeAreaInsets::default());
-            let prompt = SafetyPromptModel::from_handoff_reason(HandoffReason::PaymentConfirmation);
-            let geom = prompt.compute_layout(&layout);
-
-            assert!(layout.safe_area_rect.contains_rect(&geom.dialog_rect));
-            assert!(geom.dialog_rect.x > layout.safe_area_rect.x);
-            assert!(geom.dialog_rect.y > layout.safe_area_rect.y);
-            assert_eq!(geom.action_rects.len(), 2);
-
-            for rect in &geom.action_rects {
-                assert!(geom.dialog_rect.contains_rect(rect));
-                assert!(rect.width >= expected_min_target);
-                assert!(rect.height >= expected_min_target);
-            }
-            assert!(!geom.action_rects[0].intersects(&geom.action_rects[1]));
-        }
-    }
-
-    #[test]
-    fn safety_prompt_layout_handles_zero_and_tiny_viewports_without_panic() {
-        let zero = ResponsiveLayout::from_viewport(
-            ViewportSize {
-                width: 0,
-                height: 0,
-                scale_factor: 1.0,
-            },
-            SafeAreaInsets::default(),
-        );
-        let prompt = sample_taint_prompt();
-        let zero_geom = prompt.compute_layout(&zero);
-        assert!(zero_geom.dialog_rect.is_empty());
-        assert_eq!(zero_geom.action_rects.len(), 2);
-        assert_eq!(prompt.hit_test_action(&zero, 0.0, 0.0), None);
-
-        let tiny = ResponsiveLayout::from_viewport(
-            ViewportSize::new(1, 1, 1.0),
-            SafeAreaInsets::default(),
-        );
-        let tiny_geom = prompt.compute_layout(&tiny);
-        assert!(tiny.safe_area_rect.contains_rect(&tiny_geom.dialog_rect));
-        assert_eq!(prompt.hit_test_action(&tiny, f32::NAN, f32::INFINITY), None);
-    }
-
-    #[test]
-    fn pre_authorization_prompt_exposes_risk_details_and_all_five_human_choices() {
-        let assessment = AuthorizationRiskAssessment {
-            origin: "https://payments.example".to_owned(),
-            action_kind: "form_submit".to_owned(),
-            score: 82,
-            level: ActionRiskLevel::Critical,
-            source_trust: TrustLevel::UntrustedWebContent,
-            reasons: vec!["Untrusted origin attempting payment submission".to_owned()],
-        };
-        let prompt = SafetyPromptModel::from_pre_authorization_decision(
-            &PreAuthorizationDecision::RequiresHumanApproval { assessment },
-            "Submit wire transfer form",
-            Some("dom:form#wire".to_owned()),
-            3,
-        )
-        .expect("RequiresHumanApproval produces a safety prompt");
-
-        assert!(matches!(
-            prompt.source,
-            SafetyPromptSource::PreAuthorization { .. }
-        ));
-        let details = prompt.pre_auth_details.as_ref().expect("pre_auth_details");
-        assert_eq!(details.risk_level, ActionRiskLevel::Critical);
-        assert_eq!(details.risk_score, 82);
-        assert_eq!(details.trust_score, 18);
-        assert_eq!(details.origin, "https://payments.example");
-        assert_eq!(details.taint_source.as_deref(), Some("dom:form#wire"));
-        assert_eq!(prompt.actions.len(), 5);
-        assert!(prompt.actions[0].is_default_safe);
-        assert_eq!(
-            prompt
-                .actions
-                .iter()
-                .map(|a| a.pre_auth_decision)
-                .collect::<Vec<_>>(),
-            vec![
-                Some(PreAuthDecisionCommand::Deny),
-                Some(PreAuthDecisionCommand::AllowOnce),
-                Some(PreAuthDecisionCommand::AllowTimes(3)),
-                Some(PreAuthDecisionCommand::AllowForSession),
-                Some(PreAuthDecisionCommand::AllowPermanently),
-            ]
-        );
-
-        // Allowed and Denied core decisions do not open a prompt.
-        assert!(
-            SafetyPromptModel::from_pre_authorization_decision(
-                &PreAuthorizationDecision::Allowed {
-                    grant_id: "grant-1".to_owned(),
-                    remaining_uses: Some(1),
-                },
-                "Submit wire transfer form",
-                None,
-                3,
-            )
-            .is_none()
-        );
-        assert!(
-            SafetyPromptModel::from_pre_authorization_decision(
-                &PreAuthorizationDecision::Denied {
-                    reason: "blocked".to_owned(),
-                },
-                "Submit wire transfer form",
-                None,
-                3,
-            )
-            .is_none()
-        );
-
-        // Verify non-overlapping 5-button layout across Desktop, Tablet, and Phone.
-        for vp in [
-            ViewportSize::new(1440, 900, 1.0),
-            ViewportSize::new(820, 1180, 2.0),
-            ViewportSize::new(390, 844, 3.0),
-        ] {
-            let layout = ResponsiveLayout::from_viewport(vp, SafeAreaInsets::default());
-            let geom = prompt.compute_layout(&layout);
-            assert_eq!(geom.action_rects.len(), 5);
-            assert!(layout.safe_area_rect.contains_rect(&geom.dialog_rect));
-            for (i, rect) in geom.action_rects.iter().enumerate() {
-                assert!(geom.dialog_rect.contains_rect(rect));
-                assert!(rect.width >= 24 && rect.height >= 24);
-                for other in &geom.action_rects[i + 1..] {
-                    assert!(!rect.intersects(other));
-                }
-            }
-        }
-    }
+const fn is_bidi_or_zero_width(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{00AD}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+    )
 }

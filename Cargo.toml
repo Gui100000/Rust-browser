@@ -45,6 +45,14 @@ ocrs = { version = "0.14", default-features = false, features = ["rten"] }
 
 # Optional Pure-Rust desktop accessibility tree (feature-gated in browser-ui)
 accesskit = { version = "0.25", default-features = false }
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["accesskit_unix", "async-io", "rwh_06"] }
+
+# Optional Phase 4 Pure-Rust desktop GPU/GUI stack (ADR 0004, opt-in `gui-wgpu` in browser-ui)
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["x11"] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal", "dx12", "gles"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
 
 # Internal workspace crates
 browser-core = { path = "crates/browser-core" }

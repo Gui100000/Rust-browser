@@ -1,0 +1,247 @@
+//! AccessKit desktop adapter wiring for [`crate::AccessKitBridge`] and `accesskit_winit`.
+//!
+//! Bridges the thread-safe [`crate::AccessKitBridge`] update buffer produced by [`crate::HeadlessUiShell`]
+//! into a live desktop OS accessibility sink (`accesskit_winit::Adapter` on Linux/macOS/Windows,
+//! or an in-memory recording sink for headless CI verification).
+
+use std::fmt;
+
+use crate::accessibility::{AccessKitBridge, AccessibilitySnapshot};
+use crate::shell::HeadlessUiShell;
+
+/// Abstract sink receiving live [`accesskit::TreeUpdate`] payloads from [`DesktopAccessKitAdapter`].
+///
+/// Production desktop windows implement this trait over `accesskit_winit::Adapter`, while
+/// headless tests use [`RecordingAccessKitSink`] to verify attach/detach forwarding semantics
+/// without requiring an OS display server.
+pub trait AccessKitForwardingSink {
+    /// Forwards a single [`accesskit::TreeUpdate`] to the underlying OS accessibility layer.
+    fn push_tree_update(&mut self, update: accesskit::TreeUpdate);
+}
+
+/// Live OS accessibility sink wrapping [`accesskit_winit::Adapter`] for desktop `winit` windows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub struct WinitAccessKitSink {
+    adapter: accesskit_winit::Adapter,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl fmt::Debug for WinitAccessKitSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WinitAccessKitSink")
+            .field("adapter", &"<accesskit_winit::Adapter>")
+            .finish()
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl WinitAccessKitSink {
+    /// Constructs a [`WinitAccessKitSink`] from an initialized [`accesskit_winit::Adapter`].
+    #[must_use]
+    pub fn new(adapter: accesskit_winit::Adapter) -> Self {
+        Self { adapter }
+    }
+
+    /// Creates a [`WinitAccessKitSink`] attached to a desktop `winit` window and event-loop proxy.
+    #[must_use]
+    pub fn with_event_loop_proxy<T: From<accesskit_winit::Event> + Send + 'static>(
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        window: &winit::window::Window,
+        proxy: winit::event_loop::EventLoopProxy<T>,
+    ) -> Self {
+        let adapter = accesskit_winit::Adapter::with_event_loop_proxy(event_loop, window, proxy);
+        Self { adapter }
+    }
+
+    /// Forwards a `winit` window event into the underlying [`accesskit_winit::Adapter`].
+    pub fn process_window_event(
+        &mut self,
+        window: &winit::window::Window,
+        event: &winit::event::WindowEvent,
+    ) {
+        self.adapter.process_event(window, event);
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl AccessKitForwardingSink for WinitAccessKitSink {
+    fn push_tree_update(&mut self, update: accesskit::TreeUpdate) {
+        self.adapter.update_if_active(|| update);
+    }
+}
+
+/// Deterministic in-memory [`AccessKitForwardingSink`] for headless testing and diagnostics.
+#[derive(Debug, Default)]
+pub struct RecordingAccessKitSink {
+    forwarded: Vec<accesskit::TreeUpdate>,
+}
+
+impl RecordingAccessKitSink {
+    /// Creates an empty [`RecordingAccessKitSink`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all forwarded [`accesskit::TreeUpdate`] payloads in delivery order.
+    #[must_use]
+    pub fn updates(&self) -> &[accesskit::TreeUpdate] {
+        &self.forwarded
+    }
+
+    /// Returns the total count of forwarded [`accesskit::TreeUpdate`] payloads.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.forwarded.len()
+    }
+
+    /// Returns `true` when no updates have been forwarded yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.forwarded.is_empty()
+    }
+
+    /// Clears all recorded updates.
+    pub fn clear(&mut self) {
+        self.forwarded.clear();
+    }
+}
+
+impl AccessKitForwardingSink for RecordingAccessKitSink {
+    fn push_tree_update(&mut self, update: accesskit::TreeUpdate) {
+        self.forwarded.push(update);
+    }
+}
+
+/// Coordinates [`AccessKitBridge`] with a desktop [`AccessKitForwardingSink`] across
+/// `Headless <-> Gui` attach/detach transitions.
+///
+/// When attached, [`Self::flush_pending`] drains buffered [`accesskit::TreeUpdate`] events from
+/// [`AccessKitBridge`] and forwards them to the active sink. When detached, forwarding stops
+/// cleanly and any stale queued updates are discarded without dropping shell state.
+pub struct DesktopAccessKitAdapter {
+    bridge: AccessKitBridge,
+    attached: bool,
+    sink: Option<Box<dyn AccessKitForwardingSink>>,
+    forwarded_count: u64,
+}
+
+impl fmt::Debug for DesktopAccessKitAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopAccessKitAdapter")
+            .field("attached", &self.attached)
+            .field("has_sink", &self.sink.is_some())
+            .field("forwarded_count", &self.forwarded_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DesktopAccessKitAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopAccessKitAdapter {
+    /// Creates a new detached [`DesktopAccessKitAdapter`] with a fresh [`AccessKitBridge`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bridge: AccessKitBridge::new(),
+            attached: false,
+            sink: None,
+            forwarded_count: 0,
+        }
+    }
+
+    /// Returns a clone of the shared [`AccessKitBridge`] handle.
+    #[must_use]
+    pub fn bridge(&self) -> AccessKitBridge {
+        self.bridge.clone()
+    }
+
+    /// Installs this adapter's [`AccessKitBridge`] into `shell` so every published
+    /// [`AccessibilitySnapshot`] feeds this adapter.
+    pub fn install_on_shell(&self, shell: &mut HeadlessUiShell) {
+        shell.set_accessibility_bridge(Box::new(self.bridge.clone()));
+    }
+
+    /// Attaches a live [`AccessKitForwardingSink`], activates accessibility publishing on `shell`,
+    /// and immediately flushes the initial unified chrome + viewport [`accesskit::TreeUpdate`].
+    ///
+    /// Returns the number of updates forwarded during attachment.
+    pub fn attach_accessibility_adapter(
+        &mut self,
+        shell: &mut HeadlessUiShell,
+        sink: Box<dyn AccessKitForwardingSink>,
+    ) -> usize {
+        self.sink = Some(sink);
+        self.attached = true;
+        // Drain any stale pre-attach updates before publishing the fresh tree.
+        let _ = self.bridge.drain_updates();
+        shell.set_accessibility_bridge(Box::new(self.bridge.clone()));
+        shell.attach_accessibility_adapter();
+        self.flush_pending()
+    }
+
+    /// Detaches the active [`AccessKitForwardingSink`] and disables accessibility publishing on
+    /// `shell`, ensuring no further [`accesskit::TreeUpdate`] payloads are forwarded while
+    /// headless.
+    pub fn detach_accessibility_adapter(&mut self, shell: &mut HeadlessUiShell) {
+        shell.detach_accessibility_adapter();
+        self.attached = false;
+        self.sink = None;
+        let _ = self.bridge.drain_updates();
+    }
+
+    /// Drains any pending [`accesskit::TreeUpdate`] payloads from [`AccessKitBridge`] and forwards
+    /// them to the active sink when attached.
+    ///
+    /// Returns the number of updates forwarded in this call (`0` when detached).
+    pub fn flush_pending(&mut self) -> usize {
+        if !self.attached {
+            let _ = self.bridge.drain_updates();
+            return 0;
+        }
+        let Some(sink) = self.sink.as_mut() else {
+            return 0;
+        };
+        let updates = self.bridge.drain_updates();
+        let count = updates.len();
+        for update in updates {
+            sink.push_tree_update(update);
+            self.forwarded_count = self.forwarded_count.saturating_add(1);
+        }
+        count
+    }
+
+    /// Builds and forwards an immediate [`accesskit::TreeUpdate`] from `snapshot` (for example,
+    /// in response to `accesskit_winit::WindowEvent::InitialTreeRequested`).
+    ///
+    /// Returns `true` if the update was forwarded, or `false` if detached.
+    pub fn push_initial_tree(&mut self, snapshot: &AccessibilitySnapshot) -> bool {
+        if !self.attached {
+            return false;
+        }
+        let Some(sink) = self.sink.as_mut() else {
+            return false;
+        };
+        let update = AccessKitBridge::build_tree_update(snapshot);
+        sink.push_tree_update(update);
+        self.forwarded_count = self.forwarded_count.saturating_add(1);
+        true
+    }
+
+    /// Returns `true` when an OS accessibility sink is currently attached.
+    #[must_use]
+    pub const fn is_attached(&self) -> bool {
+        self.attached
+    }
+
+    /// Returns the cumulative number of [`accesskit::TreeUpdate`] payloads forwarded while
+    /// attached.
+    #[must_use]
+    pub const fn forwarded_count(&self) -> u64 {
+        self.forwarded_count
+    }
+}

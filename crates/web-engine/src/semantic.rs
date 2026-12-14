@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dom::{DomDocument, DomNodeData, DomNodeId, ElementData};
+use crate::dom::{DomDocument, DomNodeData, DomNodeId, ElementData, MAX_DOM_DEPTH};
 use crate::layout::LayoutBoundsMap;
 
 /// Stable semantic node identifier within a [`SemanticGraph`].
@@ -428,28 +428,76 @@ impl SemanticGraph {
 
     fn compute_subtree_hash(
         &self,
-        id: NodeId,
+        root_id: NodeId,
         cache: &mut BTreeMap<NodeId, u64>,
         visiting: &mut HashSet<NodeId>,
     ) -> Option<u64> {
-        if let Some(&cached) = cache.get(&id) {
-            return Some(cached);
-        }
-        let node = self.nodes.get(&id)?;
-        if !visiting.insert(id) {
-            // Guard against cycles in malformed graphs.
-            return Some(self.cached_node_hash(id, node));
+        enum HashFrame {
+            Enter { id: NodeId, depth: usize },
+            Exit { id: NodeId, descend: bool },
         }
 
-        let mut hash = self.cached_node_hash(id, node);
-        for &child_id in &node.children {
-            if let Some(child_hash) = self.compute_subtree_hash(child_id, cache, visiting) {
-                fnv_mix(&mut hash, &child_hash.to_le_bytes());
+        if let Some(&cached) = cache.get(&root_id) {
+            return Some(cached);
+        }
+        if !self.nodes.contains_key(&root_id) {
+            return None;
+        }
+
+        let mut stack = vec![HashFrame::Enter {
+            id: root_id,
+            depth: 0,
+        }];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                HashFrame::Enter { id, depth } => {
+                    if cache.contains_key(&id) {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(&id) else {
+                        continue;
+                    };
+                    if !visiting.insert(id) {
+                        // Guard against cycles in malformed graphs.
+                        continue;
+                    }
+                    let descend = depth < MAX_DOM_DEPTH;
+                    stack.push(HashFrame::Exit { id, descend });
+                    if descend {
+                        for &child_id in node.children.iter().rev() {
+                            stack.push(HashFrame::Enter {
+                                id: child_id,
+                                depth: depth + 1,
+                            });
+                        }
+                    }
+                }
+                HashFrame::Exit { id, descend } => {
+                    let Some(node) = self.nodes.get(&id) else {
+                        visiting.remove(&id);
+                        continue;
+                    };
+                    let mut hash = self.cached_node_hash(id, node);
+                    if descend {
+                        for &child_id in &node.children {
+                            if let Some(&child_hash) = cache.get(&child_id) {
+                                fnv_mix(&mut hash, &child_hash.to_le_bytes());
+                            } else if let Some(child_node) = self.nodes.get(&child_id) {
+                                fnv_mix(
+                                    &mut hash,
+                                    &self.cached_node_hash(child_id, child_node).to_le_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    visiting.remove(&id);
+                    cache.insert(id, hash);
+                }
             }
         }
-        visiting.remove(&id);
-        cache.insert(id, hash);
-        Some(hash)
+
+        cache.get(&root_id).copied()
     }
 
     fn merkle_root_hash_from_subtrees(&self, subtree_hashes: &BTreeMap<NodeId, u64>) -> u64 {
@@ -639,90 +687,161 @@ pub fn extract_semantic_graph_from_dom(
 
 fn extract_subtree(
     doc: &DomDocument,
-    dom_id: DomNodeId,
+    root_dom_id: DomNodeId,
     bounds: &LayoutBoundsMap,
     next_id: &mut u64,
     graph: &mut SemanticGraph,
 ) -> Vec<NodeId> {
-    let Some(node) = doc.node(dom_id) else {
-        return Vec::new();
-    };
-    if node.computed_style.is_hidden() {
-        return Vec::new();
+    enum ExtractFrame {
+        Enter {
+            dom_id: DomNodeId,
+            depth: usize,
+        },
+        FinishDocument {
+            dom_id: DomNodeId,
+            my_id: NodeId,
+        },
+        FinishElement {
+            dom_id: DomNodeId,
+            my_id: NodeId,
+            role: AriaRole,
+            direct_text: String,
+        },
     }
 
-    match &node.data {
-        DomNodeData::Document => {
-            let my_id = NodeId(*next_id);
-            *next_id += 1;
-            let mut child_ids = Vec::new();
-            for &c in &node.children {
-                child_ids.extend(extract_subtree(doc, c, bounds, next_id, graph));
-            }
-            graph.upsert_node(SemanticNode {
-                id: my_id,
-                role: AriaRole::Document,
-                text: doc.title().unwrap_or_default(),
-                attributes: BTreeMap::new(),
-                children: child_ids,
-                bounds: bounds.get(&dom_id).copied(),
-            });
-            vec![my_id]
-        }
-        DomNodeData::Element(el) => {
-            if matches!(
-                el.tag_name.as_str(),
-                "script" | "style" | "head" | "meta" | "link" | "noscript" | "template"
-            ) || el.attr("aria-hidden") == Some("true")
-            {
-                return Vec::new();
-            }
+    let mut accum: Vec<Vec<NodeId>> = vec![Vec::new()];
+    let mut stack = vec![ExtractFrame::Enter {
+        dom_id: root_dom_id,
+        depth: 0,
+    }];
 
-            let role = AriaRole::from_html_element(el);
-            let is_semantic = role != AriaRole::Generic
-                || el.attr("aria-label").is_some()
-                || el.attr("id").is_some()
-                || el.attr("tabindex").is_some();
-
-            // Collect direct text owned by this element (not descendant elements).
-            let direct_text = direct_element_text(doc, dom_id, role == AriaRole::CodeBlock);
-
-            if !is_semantic && direct_text.is_empty() {
-                // Transparent structural wrapper (`<div>`/`<span>` with no semantics or direct text):
-                // hoist semantic children to keep the graph compact.
-                let mut hoisted = Vec::new();
-                for &c in &node.children {
-                    hoisted.extend(extract_subtree(doc, c, bounds, next_id, graph));
+    while let Some(frame) = stack.pop() {
+        match frame {
+            ExtractFrame::Enter { dom_id, depth } => {
+                if depth > MAX_DOM_DEPTH {
+                    continue;
                 }
-                return hoisted;
-            }
+                let Some(node) = doc.node(dom_id) else {
+                    continue;
+                };
+                if node.computed_style.is_hidden() {
+                    continue;
+                }
 
-            let my_id = NodeId(*next_id);
-            *next_id += 1;
+                match &node.data {
+                    DomNodeData::Document => {
+                        let my_id = NodeId(*next_id);
+                        *next_id += 1;
+                        accum.push(Vec::new());
+                        stack.push(ExtractFrame::FinishDocument { dom_id, my_id });
+                        if depth < MAX_DOM_DEPTH {
+                            for &c in node.children.iter().rev() {
+                                stack.push(ExtractFrame::Enter {
+                                    dom_id: c,
+                                    depth: depth + 1,
+                                });
+                            }
+                        }
+                    }
+                    DomNodeData::Element(el) => {
+                        if matches!(
+                            el.tag_name.as_str(),
+                            "script" | "style" | "head" | "meta" | "link" | "noscript" | "template"
+                        ) || el.attr("aria-hidden") == Some("true")
+                        {
+                            continue;
+                        }
 
-            let mut child_ids = Vec::new();
-            // For CodeBlock (`<pre>`/`<code>`), keep code intact in `text` without fragmenting into span children.
-            if role != AriaRole::CodeBlock {
-                for &c in &node.children {
-                    child_ids.extend(extract_subtree(doc, c, bounds, next_id, graph));
+                        let role = AriaRole::from_html_element(el);
+                        let is_semantic = role != AriaRole::Generic
+                            || el.attr("aria-label").is_some()
+                            || el.attr("id").is_some()
+                            || el.attr("tabindex").is_some();
+
+                        // Collect direct text owned by this element (not descendant elements).
+                        let direct_text =
+                            direct_element_text(doc, dom_id, role == AriaRole::CodeBlock);
+
+                        if !is_semantic && direct_text.is_empty() {
+                            // Transparent structural wrapper (`<div>`/`<span>` with no semantics or direct text):
+                            // hoist semantic children to keep the graph compact.
+                            if depth < MAX_DOM_DEPTH {
+                                for &c in node.children.iter().rev() {
+                                    stack.push(ExtractFrame::Enter {
+                                        dom_id: c,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+
+                        let my_id = NodeId(*next_id);
+                        *next_id += 1;
+                        accum.push(Vec::new());
+                        let should_descend = role != AriaRole::CodeBlock && depth < MAX_DOM_DEPTH;
+                        stack.push(ExtractFrame::FinishElement {
+                            dom_id,
+                            my_id,
+                            role,
+                            direct_text,
+                        });
+                        // For CodeBlock (`<pre>`/`<code>`), keep code intact in `text` without fragmenting into span children.
+                        if should_descend {
+                            for &c in node.children.iter().rev() {
+                                stack.push(ExtractFrame::Enter {
+                                    dom_id: c,
+                                    depth: depth + 1,
+                                });
+                            }
+                        }
+                    }
+                    DomNodeData::Text(_)
+                    | DomNodeData::Doctype { .. }
+                    | DomNodeData::Comment(_) => {}
                 }
             }
-
-            let accessible_text = accessible_name(doc, dom_id, el, &role, &direct_text);
-            let attributes = extract_essential_attributes(el);
-
-            graph.upsert_node(SemanticNode {
-                id: my_id,
+            ExtractFrame::FinishDocument { dom_id, my_id } => {
+                let child_ids = accum.pop().unwrap_or_default();
+                graph.upsert_node(SemanticNode {
+                    id: my_id,
+                    role: AriaRole::Document,
+                    text: doc.title().unwrap_or_default(),
+                    attributes: BTreeMap::new(),
+                    children: child_ids,
+                    bounds: bounds.get(&dom_id).copied(),
+                });
+                if let Some(parent_children) = accum.last_mut() {
+                    parent_children.push(my_id);
+                }
+            }
+            ExtractFrame::FinishElement {
+                dom_id,
+                my_id,
                 role,
-                text: accessible_text,
-                attributes,
-                children: child_ids,
-                bounds: bounds.get(&dom_id).copied(),
-            });
-            vec![my_id]
+                direct_text,
+            } => {
+                let child_ids = accum.pop().unwrap_or_default();
+                if let Some(DomNodeData::Element(el)) = doc.node(dom_id).map(|n| &n.data) {
+                    let accessible_text = accessible_name(doc, dom_id, el, &role, &direct_text);
+                    let attributes = extract_essential_attributes(el);
+                    graph.upsert_node(SemanticNode {
+                        id: my_id,
+                        role,
+                        text: accessible_text,
+                        attributes,
+                        children: child_ids,
+                        bounds: bounds.get(&dom_id).copied(),
+                    });
+                    if let Some(parent_children) = accum.last_mut() {
+                        parent_children.push(my_id);
+                    }
+                }
+            }
         }
-        DomNodeData::Text(_) | DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => Vec::new(),
     }
+
+    accum.pop().unwrap_or_default()
 }
 
 fn direct_element_text(doc: &DomDocument, dom_id: DomNodeId, preserve_ws: bool) -> String {
@@ -1079,5 +1198,48 @@ mod tests {
             include_attributes: true,
         });
         assert!(interactive_only.nodes.len() < graph.nodes.len());
+    }
+
+    #[test]
+    fn deeply_nested_html_and_semantic_graph_do_not_overflow_stack() {
+        let depth = 5000;
+        let mut html = String::with_capacity(depth * 17 + 64);
+        html.push_str("<html><body>");
+        for _ in 0..depth {
+            html.push_str("<section>");
+        }
+        html.push_str("<button>Deep</button>");
+        for _ in 0..depth {
+            html.push_str("</section>");
+        }
+        html.push_str("</body></html>");
+
+        let doc = DomDocument::parse_html(&html);
+        let bounds = compute_layout(&doc, 1280, 720);
+        let graph = extract_semantic_graph_from_dom("https://deep.test", &doc, &bounds);
+        assert!(!graph.nodes.is_empty());
+        assert!(graph.nodes.len() <= MAX_DOM_DEPTH + 1);
+        let _ = graph.merkle_root_hash();
+
+        // Also test a 5000-node deep semantic graph directly for compute_subtree_hash.
+        let mut deep_graph = SemanticGraph::new("https://deep-graph.test", "Deep");
+        for i in 1..=depth as u64 {
+            let children = if i < depth as u64 {
+                vec![NodeId(i + 1)]
+            } else {
+                Vec::new()
+            };
+            deep_graph.upsert_node(SemanticNode {
+                id: NodeId(i),
+                role: AriaRole::Region,
+                text: String::new(),
+                attributes: BTreeMap::new(),
+                children,
+                bounds: None,
+            });
+        }
+        let hashes = deep_graph.subtree_hashes();
+        assert_eq!(hashes.len(), depth);
+        assert_ne!(deep_graph.merkle_root_hash(), 0);
     }
 }

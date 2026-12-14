@@ -5,6 +5,7 @@
 //! (GitHub code views, Monaco, CodeMirror, Google Colab / Jupyter) so code blocks never lose
 //! leading/trailing spaces, tabs, or line breaks.
 
+use web_engine::dom::MAX_DOM_DEPTH;
 use web_engine::{
     DomDocument, DomNodeData, DomNodeId, ElementData, compute_layout,
     extract_semantic_graph_from_dom,
@@ -14,7 +15,11 @@ use crate::bundle::{
     AudioManifestEntry, CodeBlock, CodeSourceStyle, FourChannelBundle, FourChannelManifests,
     ImageManifestEntry, MediaManifestEntry, NormalizedBundle, RawChannel, VideoManifestEntry,
 };
-use crate::normalizer::{DocumentNormalizer, NormalizationInput, NormalizerError};
+use crate::normalizer::{
+    DocumentNormalizer, FenceDelimiter, NormalizationInput, NormalizerError,
+    compute_backtick_fence, format_inline_code_span, is_closing_fence, parse_opening_fence,
+    sanitize_fence_lang,
+};
 
 /// Pure-Rust HTML document normalizer producing a 4-channel bundle and preserving 100%
 /// code indentation across `<pre>`, `<code>`, CSS `white-space`, and modern web editors.
@@ -115,270 +120,349 @@ struct ExtractContext {
     manifests: FourChannelManifests,
 }
 
-fn walk_dom(doc: &DomDocument, node_id: DomNodeId, ctx: &mut ExtractContext) {
-    let Some(node) = doc.node(node_id) else {
-        return;
-    };
-    if node.computed_style.is_hidden() {
-        return;
+fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
+    enum WalkFrame {
+        Enter { node_id: DomNodeId, depth: usize },
+        CloseLi,
+        ClosePara,
     }
 
-    match &node.data {
-        DomNodeData::Document => {
-            for &child in &node.children {
-                walk_dom(doc, child, ctx);
-            }
-        }
-        DomNodeData::Text(text) => {
-            let collapsed = collapse_prose(text);
-            if !collapsed.is_empty() {
-                if !ctx.markdown.is_empty()
-                    && !ctx.markdown.ends_with('\n')
-                    && !ctx.markdown.ends_with(' ')
-                {
-                    ctx.markdown.push(' ');
-                }
-                ctx.markdown.push_str(&collapsed);
-            }
-        }
-        DomNodeData::Element(el) => {
-            if matches!(
-                el.tag_name.as_str(),
-                "script" | "style" | "head" | "meta" | "link" | "noscript" | "template" | "title"
-            ) {
-                return;
-            }
+    let mut stack = vec![WalkFrame::Enter {
+        node_id: root_id,
+        depth: 0,
+    }];
 
-            // 1. Check for code / preformatted / web-editor containers FIRST so indentation is never lost.
-            if let Some(style_kind) = detect_code_container(doc, node_id, el) {
-                let language = detect_code_language(doc, node_id, el);
-                let content = extract_preserved_code(doc, node_id, style_kind);
-                if !content.is_empty() {
-                    let lang_tag = language.as_deref().unwrap_or("");
-                    push_block_break(&mut ctx.markdown);
-                    ctx.markdown.push_str("```");
-                    ctx.markdown.push_str(lang_tag);
+    while let Some(frame) = stack.pop() {
+        match frame {
+            WalkFrame::CloseLi => {
+                if !ctx.markdown.ends_with('\n') {
                     ctx.markdown.push('\n');
-                    ctx.markdown.push_str(&content);
-                    if !content.ends_with('\n') {
-                        ctx.markdown.push('\n');
-                    }
-                    ctx.markdown.push_str("```\n\n");
-
-                    ctx.code_blocks.push(CodeBlock {
-                        language,
-                        content,
-                        indentation_preserved: true,
-                        source_style: style_kind,
-                    });
                 }
-                return;
             }
-
-            // 2. Media elements (images, video, audio).
-            match el.tag_name.as_str() {
-                "img" => {
-                    if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty()) {
-                        let alt = el
-                            .attr("alt")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        let width = el.attr("width").and_then(|v| v.parse::<u32>().ok());
-                        let height = el.attr("height").and_then(|v| v.parse::<u32>().ok());
-                        let id = format!("img_{}", ctx.manifests.images.len() + 1);
-                        let mime_type = infer_media_mime(src, "image/png");
-                        ctx.manifests.images.push(ImageManifestEntry {
-                            id,
-                            uri: src.to_owned(),
-                            local_path: None,
-                            mime_type,
-                            width,
-                            height,
-                            alt_text: alt.clone(),
-                            ocr_text: None,
-                        });
-                        push_block_break(&mut ctx.markdown);
-                        ctx.markdown
-                            .push_str(&format!("![{}]({})\n\n", alt.as_deref().unwrap_or(""), src));
-                    }
-                    return;
+            WalkFrame::ClosePara => {
+                push_block_break(&mut ctx.markdown);
+            }
+            WalkFrame::Enter { node_id, depth } => {
+                if depth > MAX_DOM_DEPTH {
+                    continue;
                 }
-                "video" => {
-                    let poster = el.attr("poster").map(str::to_owned);
-                    let mut sources = Vec::new();
-                    if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty()) {
-                        sources.push((
-                            src.to_owned(),
-                            el.attr("type")
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| infer_media_mime(src, "video/mp4")),
-                        ));
+                let Some(node) = doc.node(node_id) else {
+                    continue;
+                };
+                if node.computed_style.is_hidden() {
+                    continue;
+                }
+
+                match &node.data {
+                    DomNodeData::Document => {
+                        if depth < MAX_DOM_DEPTH {
+                            for &child in node.children.iter().rev() {
+                                stack.push(WalkFrame::Enter {
+                                    node_id: child,
+                                    depth: depth + 1,
+                                });
+                            }
+                        }
                     }
-                    for &c in &node.children {
-                        if let Some(DomNodeData::Element(child_el)) = doc.node(c).map(|n| &n.data) {
-                            if child_el.tag_name == "source" {
-                                if let Some(src) =
-                                    child_el.attr("src").filter(|s| !s.trim().is_empty())
+                    DomNodeData::Text(text) => {
+                        let collapsed = collapse_prose(text);
+                        if !collapsed.is_empty() {
+                            if !ctx.markdown.is_empty()
+                                && !ctx.markdown.ends_with('\n')
+                                && !ctx.markdown.ends_with(' ')
+                            {
+                                ctx.markdown.push(' ');
+                            }
+                            ctx.markdown.push_str(&collapsed);
+                        }
+                    }
+                    DomNodeData::Element(el) => {
+                        if matches!(
+                            el.tag_name.as_str(),
+                            "script"
+                                | "style"
+                                | "head"
+                                | "meta"
+                                | "link"
+                                | "noscript"
+                                | "template"
+                                | "title"
+                        ) {
+                            continue;
+                        }
+
+                        // 1. Check for code / preformatted / web-editor containers FIRST so indentation is never lost.
+                        if let Some(style_kind) = detect_code_container(doc, node_id, el) {
+                            let language = detect_code_language(doc, node_id, el);
+                            let content = extract_preserved_code(doc, node_id, style_kind);
+                            if !content.is_empty() {
+                                let lang_tag = language
+                                    .as_deref()
+                                    .map(sanitize_fence_lang)
+                                    .unwrap_or_default();
+                                let fence = compute_backtick_fence(&content);
+                                push_block_break(&mut ctx.markdown);
+                                ctx.markdown.push_str(&fence);
+                                ctx.markdown.push_str(&lang_tag);
+                                ctx.markdown.push('\n');
+                                ctx.markdown.push_str(&content);
+                                if !content.ends_with('\n') {
+                                    ctx.markdown.push('\n');
+                                }
+                                ctx.markdown.push_str(&fence);
+                                ctx.markdown.push_str("\n\n");
+
+                                let clean_language = if lang_tag.is_empty() {
+                                    None
+                                } else {
+                                    Some(lang_tag)
+                                };
+                                ctx.code_blocks.push(CodeBlock {
+                                    language: clean_language,
+                                    content,
+                                    indentation_preserved: true,
+                                    source_style: style_kind,
+                                });
+                            }
+                            continue;
+                        }
+
+                        // 2. Media elements (images, video, audio).
+                        match el.tag_name.as_str() {
+                            "img" => {
+                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty())
+                                {
+                                    let alt = el
+                                        .attr("alt")
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                    let width =
+                                        el.attr("width").and_then(|v| v.parse::<u32>().ok());
+                                    let height =
+                                        el.attr("height").and_then(|v| v.parse::<u32>().ok());
+                                    let id = format!("img_{}", ctx.manifests.images.len() + 1);
+                                    let mime_type = infer_media_mime(src, "image/png");
+                                    ctx.manifests.images.push(ImageManifestEntry {
+                                        id,
+                                        uri: src.to_owned(),
+                                        local_path: None,
+                                        mime_type,
+                                        width,
+                                        height,
+                                        alt_text: alt.clone(),
+                                        ocr_text: None,
+                                    });
+                                    push_block_break(&mut ctx.markdown);
+                                    ctx.markdown.push_str(&format!(
+                                        "![{}]({})\n\n",
+                                        alt.as_deref().unwrap_or(""),
+                                        src
+                                    ));
+                                }
+                                continue;
+                            }
+                            "video" => {
+                                let poster = el.attr("poster").map(str::to_owned);
+                                let mut sources = Vec::new();
+                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty())
                                 {
                                     sources.push((
                                         src.to_owned(),
-                                        child_el
-                                            .attr("type")
+                                        el.attr("type")
                                             .map(str::to_owned)
                                             .unwrap_or_else(|| infer_media_mime(src, "video/mp4")),
                                     ));
                                 }
+                                for &c in &node.children {
+                                    if let Some(DomNodeData::Element(child_el)) =
+                                        doc.node(c).map(|n| &n.data)
+                                    {
+                                        if child_el.tag_name == "source" {
+                                            if let Some(src) = child_el
+                                                .attr("src")
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                sources.push((
+                                                    src.to_owned(),
+                                                    child_el
+                                                        .attr("type")
+                                                        .map(str::to_owned)
+                                                        .unwrap_or_else(|| {
+                                                            infer_media_mime(src, "video/mp4")
+                                                        }),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                for (src, mime) in sources {
+                                    let id = format!("vid_{}", ctx.manifests.videos.len() + 1);
+                                    let keyframes = poster.iter().cloned().collect();
+                                    ctx.manifests.videos.push(VideoManifestEntry {
+                                        id,
+                                        uri: src,
+                                        local_path: None,
+                                        mime_type: mime,
+                                        poster: poster.clone(),
+                                        duration_secs: None,
+                                        keyframes,
+                                    });
+                                }
+                                continue;
                             }
-                        }
-                    }
-                    for (src, mime) in sources {
-                        let id = format!("vid_{}", ctx.manifests.videos.len() + 1);
-                        let keyframes = poster.iter().cloned().collect();
-                        ctx.manifests.videos.push(VideoManifestEntry {
-                            id,
-                            uri: src,
-                            local_path: None,
-                            mime_type: mime,
-                            poster: poster.clone(),
-                            duration_secs: None,
-                            keyframes,
-                        });
-                    }
-                    return;
-                }
-                "audio" => {
-                    let title = el
-                        .attr("title")
-                        .or_else(|| el.attr("aria-label"))
-                        .map(str::to_owned);
-                    let mut sources = Vec::new();
-                    if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty()) {
-                        sources.push((
-                            src.to_owned(),
-                            el.attr("type")
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| infer_media_mime(src, "audio/mpeg")),
-                        ));
-                    }
-                    for &c in &node.children {
-                        if let Some(DomNodeData::Element(child_el)) = doc.node(c).map(|n| &n.data) {
-                            if child_el.tag_name == "source" {
-                                if let Some(src) =
-                                    child_el.attr("src").filter(|s| !s.trim().is_empty())
+                            "audio" => {
+                                let title = el
+                                    .attr("title")
+                                    .or_else(|| el.attr("aria-label"))
+                                    .map(str::to_owned);
+                                let mut sources = Vec::new();
+                                if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty())
                                 {
                                     sources.push((
                                         src.to_owned(),
-                                        child_el
-                                            .attr("type")
+                                        el.attr("type")
                                             .map(str::to_owned)
                                             .unwrap_or_else(|| infer_media_mime(src, "audio/mpeg")),
                                     ));
                                 }
+                                for &c in &node.children {
+                                    if let Some(DomNodeData::Element(child_el)) =
+                                        doc.node(c).map(|n| &n.data)
+                                    {
+                                        if child_el.tag_name == "source" {
+                                            if let Some(src) = child_el
+                                                .attr("src")
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                sources.push((
+                                                    src.to_owned(),
+                                                    child_el
+                                                        .attr("type")
+                                                        .map(str::to_owned)
+                                                        .unwrap_or_else(|| {
+                                                            infer_media_mime(src, "audio/mpeg")
+                                                        }),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                for (src, mime) in sources {
+                                    let id = format!("aud_{}", ctx.manifests.audios.len() + 1);
+                                    ctx.manifests.audios.push(AudioManifestEntry {
+                                        id,
+                                        uri: src,
+                                        local_path: None,
+                                        mime_type: mime,
+                                        duration_secs: None,
+                                        title: title.clone(),
+                                    });
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+
+                        // 3. Inline `<code>` (short inline snippet inside prose, not a multi-line code block).
+                        if el.tag_name == "code" {
+                            let raw = doc.collect_text(node_id);
+                            if !raw.is_empty() {
+                                if !ctx.markdown.is_empty()
+                                    && !ctx.markdown.ends_with('\n')
+                                    && !ctx.markdown.ends_with(' ')
+                                {
+                                    ctx.markdown.push(' ');
+                                }
+                                ctx.markdown.push_str(&format_inline_code_span(&raw));
+                            }
+                            continue;
+                        }
+
+                        // 4. Headings, links, lists, paragraphs, and structural elements.
+                        match el.tag_name.as_str() {
+                            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                                let level =
+                                    el.tag_name[1..].parse::<usize>().unwrap_or(1).clamp(1, 6);
+                                let text = collapse_prose(&doc.collect_text(node_id));
+                                if !text.is_empty() {
+                                    push_block_break(&mut ctx.markdown);
+                                    for _ in 0..level {
+                                        ctx.markdown.push('#');
+                                    }
+                                    ctx.markdown.push(' ');
+                                    ctx.markdown.push_str(&text);
+                                    ctx.markdown.push_str("\n\n");
+                                }
+                            }
+                            "a" => {
+                                let text = collapse_prose(&doc.collect_text(node_id));
+                                if let Some(href) = el.attr("href") {
+                                    if !ctx.markdown.is_empty()
+                                        && !ctx.markdown.ends_with('\n')
+                                        && !ctx.markdown.ends_with(' ')
+                                    {
+                                        ctx.markdown.push(' ');
+                                    }
+                                    let label = if text.is_empty() { href } else { &text };
+                                    ctx.markdown.push_str(&format!("[{label}]({href})"));
+                                } else if !text.is_empty() {
+                                    ctx.markdown.push_str(&text);
+                                }
+                            }
+                            "li" => {
+                                if !ctx.markdown.ends_with('\n') && !ctx.markdown.is_empty() {
+                                    ctx.markdown.push('\n');
+                                }
+                                ctx.markdown.push_str("- ");
+                                stack.push(WalkFrame::CloseLi);
+                                if depth < MAX_DOM_DEPTH {
+                                    for &child in node.children.iter().rev() {
+                                        stack.push(WalkFrame::Enter {
+                                            node_id: child,
+                                            depth: depth + 1,
+                                        });
+                                    }
+                                }
+                            }
+                            "br" => {
+                                ctx.markdown.push('\n');
+                            }
+                            "p" | "blockquote" | "section" | "article" | "main" | "div" | "ul"
+                            | "ol" => {
+                                let is_para = el.tag_name == "p" || el.tag_name == "blockquote";
+                                if is_para {
+                                    push_block_break(&mut ctx.markdown);
+                                    if el.tag_name == "blockquote" {
+                                        ctx.markdown.push_str("> ");
+                                    }
+                                    stack.push(WalkFrame::ClosePara);
+                                }
+                                if depth < MAX_DOM_DEPTH {
+                                    for &child in node.children.iter().rev() {
+                                        stack.push(WalkFrame::Enter {
+                                            node_id: child,
+                                            depth: depth + 1,
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {
+                                if depth < MAX_DOM_DEPTH {
+                                    for &child in node.children.iter().rev() {
+                                        stack.push(WalkFrame::Enter {
+                                            node_id: child,
+                                            depth: depth + 1,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
-                    for (src, mime) in sources {
-                        let id = format!("aud_{}", ctx.manifests.audios.len() + 1);
-                        ctx.manifests.audios.push(AudioManifestEntry {
-                            id,
-                            uri: src,
-                            local_path: None,
-                            mime_type: mime,
-                            duration_secs: None,
-                            title: title.clone(),
-                        });
-                    }
-                    return;
-                }
-                _ => {}
-            }
-
-            // 3. Inline `<code>` (short inline snippet inside prose, not a multi-line code block).
-            if el.tag_name == "code" {
-                let raw = doc.collect_text(node_id);
-                if !raw.is_empty() {
-                    if !ctx.markdown.is_empty()
-                        && !ctx.markdown.ends_with('\n')
-                        && !ctx.markdown.ends_with(' ')
-                    {
-                        ctx.markdown.push(' ');
-                    }
-                    ctx.markdown.push('`');
-                    ctx.markdown.push_str(&raw);
-                    ctx.markdown.push('`');
-                }
-                return;
-            }
-
-            // 4. Headings, links, lists, paragraphs, and structural elements.
-            match el.tag_name.as_str() {
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    let level = el.tag_name[1..].parse::<usize>().unwrap_or(1).clamp(1, 6);
-                    let text = collapse_prose(&doc.collect_text(node_id));
-                    if !text.is_empty() {
-                        push_block_break(&mut ctx.markdown);
-                        for _ in 0..level {
-                            ctx.markdown.push('#');
-                        }
-                        ctx.markdown.push(' ');
-                        ctx.markdown.push_str(&text);
-                        ctx.markdown.push_str("\n\n");
-                    }
-                }
-                "a" => {
-                    let text = collapse_prose(&doc.collect_text(node_id));
-                    if let Some(href) = el.attr("href") {
-                        if !ctx.markdown.is_empty()
-                            && !ctx.markdown.ends_with('\n')
-                            && !ctx.markdown.ends_with(' ')
-                        {
-                            ctx.markdown.push(' ');
-                        }
-                        let label = if text.is_empty() { href } else { &text };
-                        ctx.markdown.push_str(&format!("[{label}]({href})"));
-                    } else if !text.is_empty() {
-                        ctx.markdown.push_str(&text);
-                    }
-                }
-                "li" => {
-                    if !ctx.markdown.ends_with('\n') && !ctx.markdown.is_empty() {
-                        ctx.markdown.push('\n');
-                    }
-                    ctx.markdown.push_str("- ");
-                    for &child in &node.children {
-                        walk_dom(doc, child, ctx);
-                    }
-                    if !ctx.markdown.ends_with('\n') {
-                        ctx.markdown.push('\n');
-                    }
-                }
-                "br" => {
-                    ctx.markdown.push('\n');
-                }
-                "p" | "blockquote" | "section" | "article" | "main" | "div" | "ul" | "ol" => {
-                    let is_para = el.tag_name == "p" || el.tag_name == "blockquote";
-                    if is_para {
-                        push_block_break(&mut ctx.markdown);
-                        if el.tag_name == "blockquote" {
-                            ctx.markdown.push_str("> ");
-                        }
-                    }
-                    for &child in &node.children {
-                        walk_dom(doc, child, ctx);
-                    }
-                    if is_para {
-                        push_block_break(&mut ctx.markdown);
-                    }
-                }
-                _ => {
-                    for &child in &node.children {
-                        walk_dom(doc, child, ctx);
-                    }
+                    DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
                 }
             }
         }
-        DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
     }
 }
 
@@ -585,53 +669,75 @@ fn collect_editor_lines(doc: &DomDocument, node_id: DomNodeId, out: &mut Vec<Str
     }
 }
 
-fn find_explicit_editor_lines(doc: &DomDocument, node_id: DomNodeId, out: &mut Vec<String>) {
-    let Some(node) = doc.node(node_id) else {
+fn find_explicit_editor_lines(doc: &DomDocument, root_id: DomNodeId, out: &mut Vec<String>) {
+    let Some(root) = doc.node(root_id) else {
         return;
     };
-    for &child_id in &node.children {
-        if let Some(DomNodeData::Element(el)) = doc.node(child_id).map(|n| &n.data) {
+    let mut stack: Vec<(DomNodeId, usize)> = root
+        .children
+        .iter()
+        .rev()
+        .map(|&child_id| (child_id, 1usize))
+        .collect();
+
+    while let Some((curr_id, depth)) = stack.pop() {
+        if depth > MAX_DOM_DEPTH {
+            continue;
+        }
+        let Some(node) = doc.node(curr_id) else {
+            continue;
+        };
+        if let DomNodeData::Element(el) = &node.data {
             if EDITOR_LINE_CLASSES.iter().any(|cls| el.has_class(cls)) {
                 let mut line = String::new();
-                collect_verbatim_text(doc, child_id, &mut line);
+                collect_verbatim_text(doc, curr_id, &mut line);
                 // Convert non-breaking space `\u{00A0}` used by Monaco/CodeMirror indentation spans
                 // back to regular ASCII spaces while keeping exact count & tabs intact.
                 let line = line.replace('\u{00A0}', " ");
                 out.push(line);
-            } else {
-                find_explicit_editor_lines(doc, child_id, out);
+            } else if depth < MAX_DOM_DEPTH {
+                for &child_id in node.children.iter().rev() {
+                    stack.push((child_id, depth + 1));
+                }
             }
         }
     }
 }
 
-fn collect_verbatim_text(doc: &DomDocument, node_id: DomNodeId, out: &mut String) {
-    let Some(node) = doc.node(node_id) else {
-        return;
-    };
-    match &node.data {
-        DomNodeData::Text(t) => out.push_str(&t.replace('\u{00A0}', " ")),
-        DomNodeData::Element(el) => {
-            if el.tag_name == "br" {
-                out.push('\n');
-                return;
+fn collect_verbatim_text(doc: &DomDocument, root_id: DomNodeId, out: &mut String) {
+    let mut stack = vec![(root_id, 0usize)];
+    while let Some((curr_id, depth)) = stack.pop() {
+        let Some(node) = doc.node(curr_id) else {
+            continue;
+        };
+        match &node.data {
+            DomNodeData::Text(t) => out.push_str(&t.replace('\u{00A0}', " ")),
+            DomNodeData::Element(el) => {
+                if el.tag_name == "br" {
+                    out.push('\n');
+                    continue;
+                }
+                if matches!(el.tag_name.as_str(), "script" | "style")
+                    || el.has_class("blob-num")
+                    || el.has_class("line-numbers")
+                {
+                    continue;
+                }
+                if depth < MAX_DOM_DEPTH {
+                    for &c in node.children.iter().rev() {
+                        stack.push((c, depth + 1));
+                    }
+                }
             }
-            if matches!(el.tag_name.as_str(), "script" | "style")
-                || el.has_class("blob-num")
-                || el.has_class("line-numbers")
-            {
-                return;
+            DomNodeData::Document => {
+                if depth < MAX_DOM_DEPTH {
+                    for &c in node.children.iter().rev() {
+                        stack.push((c, depth + 1));
+                    }
+                }
             }
-            for &c in &node.children {
-                collect_verbatim_text(doc, c, out);
-            }
+            DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
         }
-        DomNodeData::Document => {
-            for &c in &node.children {
-                collect_verbatim_text(doc, c, out);
-            }
-        }
-        DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
     }
 }
 
@@ -661,17 +767,21 @@ fn normalize_markdown_spacing(md: &str) -> String {
     // Collapse 3+ consecutive blank lines outside fenced code blocks while keeping
     // fenced code block contents 100% untouched.
     let mut out = String::with_capacity(md.len());
-    let mut in_fence = false;
+    let mut open_fence: Option<FenceDelimiter> = None;
     let mut blank_run = 0usize;
 
     for line in md.split('\n') {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            blank_run = 0;
+        if let Some(fence) = open_fence {
+            // Preserve every single character inside code blocks verbatim.
             out.push_str(line);
             out.push('\n');
-        } else if in_fence {
-            // Preserve every single character inside code blocks verbatim.
+            if is_closing_fence(line, fence) {
+                open_fence = None;
+                blank_run = 0;
+            }
+        } else if let Some((fence, _)) = parse_opening_fence(line) {
+            open_fence = Some(fence);
+            blank_run = 0;
             out.push_str(line);
             out.push('\n');
         } else if line.trim().is_empty() {
@@ -901,5 +1011,70 @@ mod tests {
         assert!(imgs_json.contains("\"width\": 800"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_fences_prevent_breakout_and_sanitize_lang_tag_newlines() {
+        let html = "<html><body>\
+            <h1>Trusted Title</h1>\
+            <pre data-language=\"python\n# Injected Lang Heading\"><code class=\"language-python\">def show():\n    print(\"```\")\n\n\n    print(\"# Injected Heading\")\n```</code></pre>\
+            <p>Inline backtick snippet: <code>a``b</code> and <code>`edge`</code>.</p>\
+        </body></html>";
+
+        let bundle = HtmlNormalizer
+            .normalize(&html_input(html))
+            .expect("html with embedded fences should normalize");
+
+        // Dynamic fence must use 4 backticks because content contains 3 backticks.
+        assert!(
+            bundle.markdown.contains("````python# injected lang heading\n"),
+            "expected sanitized 4-backtick opening fence, got:\n{}",
+            bundle.markdown
+        );
+        assert!(
+            bundle.markdown.contains("\n````"),
+            "expected matching 4-backtick closing fence"
+        );
+        // Blank lines inside the code block must remain untouched by normalize_markdown_spacing.
+        assert!(bundle.markdown.contains("    print(\"```\")\n\n\n    print(\"# Injected Heading\")"));
+        // Inline code spans must dynamically escape backticks.
+        assert!(bundle.markdown.contains("```a``b```"));
+        assert!(bundle.markdown.contains("`` `edge` ``"));
+
+        // Round-trip through PlainTextNormalizer and slice_markdown_into_chunks must keep it as 1 code block.
+        let chunks = crate::search::slice_markdown_into_chunks(
+            "https://example.org/doc",
+            &bundle.markdown,
+            64,
+        );
+        let code_chunks: Vec<_> = chunks.iter().filter(|c| c.is_code).collect();
+        assert_eq!(code_chunks.len(), 1);
+        assert!(code_chunks[0].content.contains("    print(\"# Injected Heading\")"));
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.heading.as_deref() != Some("Injected Heading")),
+            "embedded heading inside code must not overwrite chunk heading"
+        );
+    }
+
+    #[test]
+    fn html_normalizer_handles_5000_deep_nested_html_without_stack_overflow() {
+        let depth = 5000;
+        let mut html = String::with_capacity(depth * 11 + 64);
+        html.push_str("<html><body><h1>Deep</h1>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("<p>leaf</p>");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+
+        let bundle = HtmlNormalizer
+            .normalize(&html_input(&html))
+            .expect("deep html should normalize without stack overflow");
+        assert!(bundle.markdown.contains("# Deep"));
     }
 }

@@ -1,7 +1,9 @@
 //! Pure-Rust document converters (`yolowdoc`, `yolowpdf`), optional image OCR (`ocrs`),
 //! and unified `file://` / byte-stream dispatcher ([`UniversalNormalizer`]).
 
-use std::path::Path;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::bundle::{FourChannelBundle, NormalizedBundle};
 use crate::html::HtmlNormalizer;
@@ -124,19 +126,172 @@ impl YolowPdfNormalizer {
     }
 }
 
+/// Default maximum payload size accepted by [`UniversalNormalizer`] (32 MiB).
+pub const DEFAULT_MAX_INGESTION_BYTES: usize = 32 * 1024 * 1024;
+
 /// Unified Pure-Rust dispatcher normalizing HTML, Markdown/plain text, Office/CSV (`yolowdoc`),
 /// PDF (`yolowpdf`), and `file://` local files into 4-channel bundles.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct UniversalNormalizer;
+///
+/// Enforces regular-file validation, a bounded maximum payload size (defaulting to
+/// [`DEFAULT_MAX_INGESTION_BYTES`]), and an optional canonical allowed-root directory boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniversalNormalizer {
+    max_bytes: usize,
+    allowed_root: Option<PathBuf>,
+}
+
+impl Default for UniversalNormalizer {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_INGESTION_BYTES,
+            allowed_root: None,
+        }
+    }
+}
 
 impl UniversalNormalizer {
+    /// Creates a [`UniversalNormalizer`] with default ingestion limits (32 MiB cap, no root restriction).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`UniversalNormalizer`] with an explicit byte limit and optional allowed root directory.
+    #[must_use]
+    pub fn with_limits(max_bytes: usize, allowed_root: Option<PathBuf>) -> Self {
+        Self {
+            max_bytes,
+            allowed_root,
+        }
+    }
+
+    /// Returns a copy of this normalizer with a custom maximum payload size in bytes.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns a copy of this normalizer restricted to files inside `root`.
+    #[must_use]
+    pub fn with_allowed_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.allowed_root = Some(root.into());
+        self
+    }
+
+    /// Returns the configured maximum payload size in bytes.
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Returns the configured allowed root directory, if any.
+    #[must_use]
+    pub fn allowed_root(&self) -> Option<&Path> {
+        self.allowed_root.as_deref()
+    }
+
     /// Normalizes a local filesystem path (or `file://` URI) by inferring its MIME type.
+    ///
+    /// Rejects non-regular files (directories, FIFOs, sockets, devices), paths escaping the
+    /// configured allowed root after canonicalization, and files exceeding `max_bytes`.
     pub fn normalize_file(&self, path: &Path) -> Result<FourChannelBundle, NormalizerError> {
-        let bytes = std::fs::read(path).map_err(|e| {
-            NormalizerError::ConversionFailed(format!("failed to read {}: {e}", path.display()))
+        let symlink_meta = std::fs::symlink_metadata(path).map_err(|e| {
+            NormalizerError::ConversionFailed(format!("failed to stat {}: {e}", path.display()))
         })?;
-        let uri = format!("file://{}", path.display());
-        let filename = path.file_name().and_then(|s| s.to_str());
+        if !symlink_meta.file_type().is_symlink() && !symlink_meta.is_file() {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "refusing to read non-regular file {}",
+                path.display()
+            )));
+        }
+
+        let canonical_path = std::fs::canonicalize(path).map_err(|e| {
+            NormalizerError::ConversionFailed(format!(
+                "failed to canonicalize {}: {e}",
+                path.display()
+            ))
+        })?;
+
+        let meta = std::fs::metadata(&canonical_path).map_err(|e| {
+            NormalizerError::ConversionFailed(format!(
+                "failed to inspect {}: {e}",
+                canonical_path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "refusing to read non-regular file {}",
+                canonical_path.display()
+            )));
+        }
+
+        if let Some(ref root) = self.allowed_root {
+            let canonical_root = std::fs::canonicalize(root).map_err(|e| {
+                NormalizerError::ConversionFailed(format!(
+                    "failed to canonicalize allowed root {}: {e}",
+                    root.display()
+                ))
+            })?;
+            if !canonical_path.starts_with(&canonical_root) {
+                return Err(NormalizerError::ConversionFailed(format!(
+                    "path {} is outside allowed root {}",
+                    canonical_path.display(),
+                    canonical_root.display()
+                )));
+            }
+        }
+
+        if meta.len() > self.max_bytes as u64 {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "file {} ({} bytes) exceeds maximum allowed size of {} bytes",
+                canonical_path.display(),
+                meta.len(),
+                self.max_bytes
+            )));
+        }
+
+        let file = File::open(&canonical_path).map_err(|e| {
+            NormalizerError::ConversionFailed(format!(
+                "failed to open {}: {e}",
+                canonical_path.display()
+            ))
+        })?;
+        let opened_meta = file.metadata().map_err(|e| {
+            NormalizerError::ConversionFailed(format!(
+                "failed to inspect opened file {}: {e}",
+                canonical_path.display()
+            ))
+        })?;
+        if !opened_meta.is_file() {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "refusing to read non-regular file {}",
+                canonical_path.display()
+            )));
+        }
+
+        let cap_hint = (opened_meta.len().min(self.max_bytes as u64) as usize).min(64 * 1024);
+        let mut bytes = Vec::with_capacity(cap_hint);
+        let limit = (self.max_bytes as u64).saturating_add(1);
+        file.take(limit).read_to_end(&mut bytes).map_err(|e| {
+            NormalizerError::ConversionFailed(format!(
+                "failed to read {}: {e}",
+                canonical_path.display()
+            ))
+        })?;
+        if bytes.len() > self.max_bytes {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "file {} exceeds maximum allowed size of {} bytes",
+                canonical_path.display(),
+                self.max_bytes
+            )));
+        }
+
+        let uri = format!("file://{}", canonical_path.display());
+        let filename = path
+            .file_name()
+            .or_else(|| canonical_path.file_name())
+            .and_then(|s| s.to_str());
         let mime = infer_mime_from_path(path);
         self.normalize_bytes(&uri, filename, &mime, &bytes)
     }
@@ -149,6 +304,13 @@ impl UniversalNormalizer {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<FourChannelBundle, NormalizerError> {
+        if bytes.len() > self.max_bytes {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "payload size {} bytes exceeds maximum allowed size of {} bytes",
+                bytes.len(),
+                self.max_bytes
+            )));
+        }
         let clean_mime = mime_type
             .split(';')
             .next()
@@ -263,7 +425,7 @@ mod tests {
     #[test]
     fn yolowdoc_normalizes_csv_into_markdown_table() {
         let csv = b"name,status\nRust,pure\n";
-        let fc = UniversalNormalizer
+        let fc = UniversalNormalizer::default()
             .normalize_bytes("file:///stats.csv", Some("stats.csv"), "text/csv", csv)
             .expect("csv should normalize via yolowdoc");
         assert!(
@@ -286,7 +448,7 @@ mod tests {
         )
         .unwrap();
 
-        let fc = UniversalNormalizer
+        let fc = UniversalNormalizer::default()
             .normalize_file(&path)
             .expect("local html file should normalize");
         assert!(fc.bundle.markdown.contains("# Local File"));
@@ -294,5 +456,79 @@ mod tests {
         assert_eq!(fc.bundle.code_blocks[0].content, "  indented()");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_oversized_bytes_and_files() {
+        let normalizer = UniversalNormalizer::default().with_max_bytes(16);
+        let err = normalizer
+            .normalize_bytes("https://example.org/big", None, "text/plain", &[b'a'; 17])
+            .expect_err("oversized byte slice should be rejected");
+        assert!(matches!(err, NormalizerError::ConversionFailed(_)));
+
+        let path = std::env::temp_dir().join(format!(
+            "rust_browser_oversized_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "0123456789abcdef_extra").unwrap();
+        let err = normalizer
+            .normalize_file(&path)
+            .expect_err("oversized file should be rejected");
+        assert!(matches!(err, NormalizerError::ConversionFailed(_)));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_directories_and_enforces_allowed_root_including_symlinks() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "rust_browser_root_guard_{}",
+            std::process::id()
+        ));
+        let allowed_dir = base_dir.join("allowed");
+        let outside_dir = base_dir.join("outside");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_file = allowed_dir.join("ok.txt");
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&inside_file, "hello").unwrap();
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        let normalizer = UniversalNormalizer::with_limits(
+            DEFAULT_MAX_INGESTION_BYTES,
+            Some(allowed_dir.clone()),
+        );
+
+        // Directory itself must be rejected as non-regular file.
+        let dir_err = normalizer
+            .normalize_file(&allowed_dir)
+            .expect_err("directory should be rejected");
+        assert!(matches!(dir_err, NormalizerError::ConversionFailed(_)));
+
+        // File inside allowed root succeeds.
+        let ok = normalizer
+            .normalize_file(&inside_file)
+            .expect("file inside allowed root should succeed");
+        assert!(ok.bundle.markdown.contains("hello"));
+
+        // File outside allowed root fails.
+        let out_err = normalizer
+            .normalize_file(&outside_file)
+            .expect_err("file outside allowed root should be rejected");
+        assert!(matches!(out_err, NormalizerError::ConversionFailed(_)));
+
+        // Symlink inside allowed root pointing outside allowed root must fail after canonicalization.
+        #[cfg(unix)]
+        {
+            let escape_link = allowed_dir.join("escape.txt");
+            std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+            let sym_err = normalizer
+                .normalize_file(&escape_link)
+                .expect_err("symlink escaping allowed root must be rejected");
+            assert!(matches!(sym_err, NormalizerError::ConversionFailed(_)));
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

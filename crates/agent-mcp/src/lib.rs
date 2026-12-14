@@ -76,9 +76,10 @@ pub use multi_agent_bridge::{
     DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS, DEFAULT_MAX_HISTORY_MESSAGES, DEFAULT_MAX_PAYLOAD_BYTES,
     DEFAULT_MAX_PENDING_PER_CHANNEL, HARD_MAX_HISTORY_MESSAGES, HumanInspectionPolicy,
     HumanInterventionAction, HumanInterventionOutcome, LiveInspectionSnapshot,
-    MAX_CAPABILITIES_PER_PARTICIPANT, MAX_CHANNEL_ID_LEN, MAX_DISPLAY_NAME_LEN,
-    MAX_PARTICIPANT_ID_LEN, MessageInspectionState, MultiAgentBridge, ParticipantDescriptor,
-    ParticipantRole, is_privileged_browser_capability,
+    MAX_BRIDGE_CHAT_MESSAGE_CHARS, MAX_CAPABILITIES_PER_PARTICIPANT, MAX_CHANNEL_ID_LEN,
+    MAX_DISPLAY_NAME_LEN, MAX_PARTICIPANT_ID_LEN, MIN_AGENT_MESSAGE_INTERVAL_MS,
+    MessageInspectionState, MultiAgentBridge, ParticipantDescriptor, ParticipantRole,
+    is_privileged_browser_capability,
 };
 pub use orchestrator::{
     MAX_ACTIVE_HANDOFF_TICKETS, MAX_SUBSCRIPTION_EVENTS, SharedStateOrchestrator,

@@ -27,13 +27,16 @@ pub(crate) fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
             | BridgeError::NonAgenticPrivilegeDenied { .. }
             | BridgeError::HumanAuthorizationRequired(_)
             | BridgeError::ChannelPaused { .. }
-            | BridgeError::ParticipantTerminated(_) => AuditOutcome::Denied {
+            | BridgeError::ParticipantTerminated(_)
+            | BridgeError::ParticipantPermanentlyBanned { .. }
+            | BridgeError::NonTextPayload(_) => AuditOutcome::Denied {
                 reason: err.to_string(),
             },
             BridgeError::CircuitBreakerTripped { .. } => AuditOutcome::HumanApprovalRequired,
             BridgeError::InvalidParticipant(_)
             | BridgeError::ParticipantNotFound(_)
             | BridgeError::InvalidChannelId(_)
+            | BridgeError::MessageTooLong { .. }
             | BridgeError::PayloadTooLarge { .. }
             | BridgeError::QueueFull { .. }
             | BridgeError::MessageNotFound { .. } => AuditOutcome::Error {
@@ -142,7 +145,9 @@ pub(crate) fn action_log_classification_for_error(
             | BridgeError::NonAgenticPrivilegeDenied { .. }
             | BridgeError::HumanAuthorizationRequired(_)
             | BridgeError::ChannelPaused { .. }
-            | BridgeError::ParticipantTerminated(_) => (
+            | BridgeError::ParticipantTerminated(_)
+            | BridgeError::ParticipantPermanentlyBanned { .. }
+            | BridgeError::NonTextPayload(_) => (
                 ActionSeverity::Blocked,
                 ActionOutcome::DeniedByPolicy,
                 "BRIDGE_POLICY_DENIED",
@@ -155,6 +160,7 @@ pub(crate) fn action_log_classification_for_error(
             BridgeError::InvalidParticipant(_)
             | BridgeError::ParticipantNotFound(_)
             | BridgeError::InvalidChannelId(_)
+            | BridgeError::MessageTooLong { .. }
             | BridgeError::PayloadTooLarge { .. }
             | BridgeError::QueueFull { .. }
             | BridgeError::MessageNotFound { .. } => {

@@ -1,0 +1,419 @@
+#[cfg(feature = "accesskit")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "accesskit")]
+use browser_core::TabId;
+use browser_core::{ControlMode, HandoffState, InMemoryTabManager, TabManager};
+
+use crate::browsing::TabNavigationState;
+use crate::handoff_ui::HandoffSwitchState;
+use crate::layout::ResponsiveLayout;
+#[cfg(feature = "accesskit")]
+use crate::safety_prompt::SafetyPromptModel;
+
+use super::*;
+
+#[test]
+fn accessibility_models_default_lang_and_support_with_lang_helpers() {
+    let ann = StatusAnnouncement::polite("Ready", 1);
+    assert_eq!(ann.lang, "en-US");
+    let ann_fr = ann.with_lang("fr-FR");
+    assert_eq!(ann_fr.lang, "fr-FR");
+
+    let url_bar = UrlBarModel::default();
+    assert_eq!(url_bar.lang, "en-US");
+    assert_eq!(url_bar.with_lang("de-DE").lang, "de-DE");
+
+    let mut tabs = InMemoryTabManager::new("lang-test");
+    let root = tabs.create_tab("https://example.org").expect("tab");
+    let mut tree = TabTreeModel::from_tabs_with_lang(&tabs.list_tabs(), "ja-JP");
+    assert_eq!(tree.lang, "ja-JP");
+    assert_eq!(tree.node(root).expect("root node").lang, "ja-JP");
+
+    tree.set_lang("es-ES");
+    assert_eq!(tree.lang, "es-ES");
+    assert_eq!(tree.node(root).expect("root node").lang, "es-ES");
+}
+
+#[test]
+fn recording_accessibility_bridge_captures_published_snapshots() {
+    let mut bridge = RecordingAccessibilityBridge::new();
+    let observer = bridge.clone();
+    assert!(observer.is_empty());
+
+    let snapshot = AccessibilitySnapshot {
+        lang: "en-US".to_owned(),
+        prefers_reduced_motion: true,
+        focus: FocusState::new(ChromeFocusTarget::UrlBar),
+        tab_tree: TabTreeModel::default(),
+        url_bar: UrlBarModel::default(),
+        handoff_switch: HandoffSwitchState::from_handoff_state(HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        }),
+        safety_prompt: None,
+        latest_announcement: StatusAnnouncement::default(),
+        viewport_subtree: None,
+        navigation_state: TabNavigationState::default(),
+        active_drawer: None,
+    };
+
+    let mut noop = NoopAccessibilityBridge;
+    noop.publish(snapshot.clone());
+
+    bridge.publish(snapshot.clone());
+    assert_eq!(observer.len(), 1);
+    assert_eq!(observer.latest(), Some(snapshot));
+
+    observer.clear();
+    assert!(observer.is_empty());
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_builds_deterministic_tree_update_with_roles_lang_and_focus() {
+    use browser_core::{HandoffReason, TaintDecision};
+
+    let mut tabs = InMemoryTabManager::new("accesskit-test");
+    let root_tab = tabs
+        .create_tab("https://www.rust-lang.org")
+        .expect("root tab");
+    let child_tab = tabs
+        .create_child_tab(root_tab, "https://doc.rust-lang.org")
+        .expect("child tab");
+    tabs.set_tab_expanded(root_tab, false)
+        .expect("collapse root tab");
+
+    let tab_tree = TabTreeModel::from_tabs_with_lang(&tabs.list_tabs(), "fr-FR");
+    let mut url_bar = UrlBarModel::default().with_lang("fr-FR");
+    url_bar.sync_from_active_tab(tabs.list_tabs().iter().find(|t| t.active));
+
+    let handoff_switch = HandoffSwitchState::from_handoff_state_with_sequence_and_lang(
+        HandoffState::WaitingForHuman {
+            reason: HandoffReason::ManualEmergencyStop,
+            previous_mode: ControlMode::AutonomousAgent,
+            token_emissions_suspended: true,
+        },
+        5,
+        "fr-FR",
+    );
+    let prompt = SafetyPromptModel::from_taint_decision(
+        &TaintDecision::RequireHumanApproval {
+            reason: "untrusted form".to_owned(),
+        },
+        "dom:form#pay",
+    )
+    .expect("prompt")
+    .with_lang("fr-FR");
+
+    let mut focus = FocusState::new(ChromeFocusTarget::UrlBar);
+    focus.enter_overlay(ChromeFocusTarget::SafetyPromptAction(0));
+
+    let snapshot = AccessibilitySnapshot {
+        lang: "fr-FR".to_owned(),
+        prefers_reduced_motion: true,
+        focus,
+        tab_tree,
+        url_bar,
+        handoff_switch: handoff_switch.clone(),
+        safety_prompt: Some(prompt),
+        latest_announcement: handoff_switch.announcement.clone(),
+        viewport_subtree: None,
+        navigation_state: TabNavigationState::default(),
+        active_drawer: None,
+    };
+
+    let update_a = AccessKitBridge::build_tree_update(&snapshot);
+    let update_b = AccessKitBridge::build_tree_update(&snapshot);
+    assert_eq!(update_a, update_b);
+    assert_eq!(update_a.tree_id, accesskit::TreeId::ROOT);
+    assert_eq!(
+        update_a.tree.as_ref().expect("tree info").root,
+        AccessKitBridge::ROOT_NODE_ID
+    );
+    assert_eq!(
+        update_a.focus,
+        AccessKitBridge::safety_prompt_action_node_id(0)
+    );
+
+    let by_id: BTreeMap<accesskit::NodeId, &accesskit::Node> =
+        update_a.nodes.iter().map(|(id, n)| (*id, n)).collect();
+
+    let root_node = by_id[&AccessKitBridge::ROOT_NODE_ID];
+    assert_eq!(root_node.role(), accesskit::Role::Window);
+    assert_eq!(root_node.language(), Some("fr-FR"));
+
+    let url_node = by_id[&AccessKitBridge::URL_BAR_NODE_ID];
+    assert_eq!(url_node.role(), accesskit::Role::TextInput);
+    assert_eq!(url_node.language(), Some("fr-FR"));
+
+    let tab_tree_node = by_id[&AccessKitBridge::TAB_TREE_NODE_ID];
+    assert_eq!(tab_tree_node.role(), accesskit::Role::Tree);
+    assert_eq!(tab_tree_node.language(), Some("fr-FR"));
+    assert_eq!(
+        tab_tree_node.children(),
+        &[AccessKitBridge::tab_node_id(root_tab)]
+    );
+
+    let root_tab_node = by_id[&AccessKitBridge::tab_node_id(root_tab)];
+    assert_eq!(root_tab_node.role(), accesskit::Role::TreeItem);
+    assert_eq!(root_tab_node.is_expanded(), Some(false));
+    assert_eq!(root_tab_node.level(), Some(0));
+    assert_eq!(root_tab_node.language(), Some("fr-FR"));
+    assert_eq!(
+        root_tab_node.children(),
+        &[AccessKitBridge::tab_node_id(child_tab)]
+    );
+
+    let child_tab_node = by_id[&AccessKitBridge::tab_node_id(child_tab)];
+    assert_eq!(child_tab_node.role(), accesskit::Role::TreeItem);
+    assert_eq!(child_tab_node.level(), Some(1));
+    assert!(child_tab_node.is_hidden());
+    assert_eq!(child_tab_node.language(), Some("fr-FR"));
+
+    let settings_node = by_id[&AccessKitBridge::SETTINGS_PANEL_NODE_ID];
+    assert_eq!(settings_node.role(), accesskit::Role::Region);
+    assert_eq!(settings_node.description(), Some("Reduced motion enabled"));
+
+    let live_node = by_id[&AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID];
+    assert_eq!(live_node.role(), accesskit::Role::Alert);
+    assert_eq!(live_node.live(), Some(accesskit::Live::Assertive));
+    assert!(live_node.is_live_atomic());
+    assert_eq!(live_node.language(), Some("fr-FR"));
+
+    let dialog_node = by_id[&AccessKitBridge::SAFETY_PROMPT_NODE_ID];
+    assert_eq!(dialog_node.role(), accesskit::Role::AlertDialog);
+    assert!(dialog_node.is_modal());
+    assert_eq!(dialog_node.language(), Some("fr-FR"));
+    assert_eq!(
+        dialog_node.children(),
+        &[
+            AccessKitBridge::safety_prompt_action_node_id(0),
+            AccessKitBridge::safety_prompt_action_node_id(1),
+        ]
+    );
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_records_published_updates_and_handles_focus_fallbacks() {
+    let mut bridge = AccessKitBridge::new();
+    let observer = bridge.clone();
+    assert!(observer.is_empty());
+
+    let snapshot = AccessibilitySnapshot {
+        lang: "de-DE".to_owned(),
+        prefers_reduced_motion: false,
+        focus: FocusState::new(ChromeFocusTarget::TabItem(TabId(999))),
+        tab_tree: TabTreeModel::default().with_lang("de-DE"),
+        url_bar: UrlBarModel::default().with_lang("de-DE"),
+        handoff_switch: HandoffSwitchState::from_handoff_state_with_sequence_and_lang(
+            HandoffState::Active {
+                mode: ControlMode::AutonomousAgent,
+            },
+            1,
+            "de-DE",
+        ),
+        safety_prompt: None,
+        latest_announcement: StatusAnnouncement::polite("Bereit", 1).with_lang("de-DE"),
+        viewport_subtree: None,
+        navigation_state: TabNavigationState::default(),
+        active_drawer: None,
+    };
+
+    bridge.publish(snapshot);
+    assert_eq!(observer.len(), 1);
+    let latest = observer.latest().expect("latest update");
+    // Missing TabId(999) falls back cleanly to the tab tree container node.
+    assert_eq!(latest.focus, AccessKitBridge::TAB_TREE_NODE_ID);
+    assert_eq!(observer.updates().len(), 1);
+
+    let live_node = latest
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID)
+        .map(|(_, node)| node)
+        .expect("live node");
+    assert_eq!(live_node.role(), accesskit::Role::Status);
+    assert_eq!(live_node.live(), Some(accesskit::Live::Polite));
+    assert_eq!(live_node.label(), Some("Bereit"));
+    assert_eq!(live_node.language(), Some("de-DE"));
+
+    observer.clear();
+    assert!(observer.is_empty());
+}
+
+#[test]
+fn viewport_bounds_translate_accurately_across_desktop_tablet_phone_and_hidpi() {
+    use crate::layout::SafeAreaInsets;
+    use browser_core::ViewportSize;
+
+    let local = ViewportBounds::new(16.0, 24.0, 120.0, 44.0);
+
+    let desktop = ResponsiveLayout::from_viewport(
+        ViewportSize::new(1440, 900, 1.0),
+        SafeAreaInsets::default(),
+    );
+    let desktop_win = local.translate_to_window(&desktop);
+    assert_eq!(desktop_win.x, desktop.web_viewport_rect.x as f32 + 16.0);
+    assert_eq!(desktop_win.y, desktop.web_viewport_rect.y as f32 + 24.0);
+    assert_eq!(desktop_win.width, 120.0);
+    assert_eq!(desktop_win.height, 44.0);
+
+    let tablet = ResponsiveLayout::from_viewport(
+        ViewportSize::new(820, 1180, 2.0),
+        SafeAreaInsets {
+            top: 24,
+            bottom: 20,
+            left: 8,
+            right: 8,
+        },
+    );
+    let tablet_phys = local.to_physical_window_bounds(&tablet);
+    assert_eq!(
+        tablet_phys.x,
+        (tablet.web_viewport_rect.x as f32 + 16.0) * 2.0
+    );
+    assert_eq!(
+        tablet_phys.y,
+        (tablet.web_viewport_rect.y as f32 + 24.0) * 2.0
+    );
+    assert_eq!(tablet_phys.width, 240.0);
+    assert_eq!(tablet_phys.height, 88.0);
+
+    let phone = ResponsiveLayout::from_viewport(
+        ViewportSize::new(390, 844, 3.0),
+        SafeAreaInsets {
+            top: 47,
+            bottom: 34,
+            left: 0,
+            right: 0,
+        },
+    );
+    let phone_win = local.translate_to_window(&phone);
+    assert_eq!(phone_win.x, 16.0);
+    assert_eq!(phone_win.y, 47.0 + 24.0);
+    let phone_phys = local.to_physical_window_bounds(&phone);
+    assert_eq!(phone_phys.x, 16.0 * 3.0);
+    assert_eq!(phone_phys.y, (47.0 + 24.0) * 3.0);
+
+    // Non-finite inputs sanitize safely without NaN/Inf propagation.
+    let sanitized = ViewportBounds::new(f32::NAN, f32::INFINITY, -10.0, f32::NEG_INFINITY);
+    assert_eq!(sanitized, ViewportBounds::new(0.0, 0.0, 0.0, 0.0));
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
+    use crate::layout::SafeAreaInsets;
+    use browser_core::ViewportSize;
+
+    let layout = ResponsiveLayout::from_viewport(
+        ViewportSize::new(1440, 900, 2.0),
+        SafeAreaInsets::default(),
+    );
+
+    let mut doc = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Login Page");
+    doc.children = vec![2, 3];
+    doc.lang = "en-US".to_owned();
+
+    let mut btn = ViewportAccessibilityNode::new(2, ViewportNodeRole::Button, "Sign In");
+    btn.viewport_bounds = Some(ViewportBounds::new(20.0, 40.0, 100.0, 36.0));
+    btn.lang = "en-US".to_owned();
+
+    let mut disabled_input =
+        ViewportAccessibilityNode::new(3, ViewportNodeRole::TextBox, "Locked Token");
+    disabled_input.disabled = true;
+    disabled_input.value = Some("read-only".to_owned());
+    disabled_input.viewport_bounds = Some(ViewportBounds::new(20.0, 90.0, 200.0, 32.0));
+    disabled_input.lang = "en-US".to_owned();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(1, doc);
+    nodes.insert(2, btn);
+    nodes.insert(3, disabled_input);
+
+    let mut subtree = ViewportAccessibilitySubtree {
+        url: "https://auth.example".to_owned(),
+        title: "Login Page".to_owned(),
+        root_ids: vec![1],
+        nodes,
+        focus_order: vec![2],
+        focused_node_id: Some(2),
+        viewport_rect: None,
+        scale_factor: 1.0,
+        lang: "en-US".to_owned(),
+    };
+    subtree.translate_bounds(&layout);
+
+    // Disjoint NodeId namespace partitioning: engine NodeId(1..3) never collides with chrome (1..9) or tabs.
+    for local_id in [0_u64, 1, 2, 3, 1_000, 1_000_000] {
+        let ak_id = AccessKitBridge::viewport_node_id(local_id);
+        assert!(AccessKitBridge::is_viewport_node_id(ak_id));
+        assert_eq!(
+            AccessKitBridge::extract_viewport_node_id(ak_id),
+            Some(local_id)
+        );
+        assert_ne!(ak_id, AccessKitBridge::ROOT_NODE_ID);
+        assert_ne!(ak_id, AccessKitBridge::WEB_VIEWPORT_NODE_ID);
+        assert_ne!(ak_id, AccessKitBridge::tab_node_id(TabId(local_id)));
+    }
+    assert!(!AccessKitBridge::is_viewport_node_id(
+        AccessKitBridge::ROOT_NODE_ID
+    ));
+    assert_eq!(
+        AccessKitBridge::extract_viewport_node_id(AccessKitBridge::URL_BAR_NODE_ID),
+        None
+    );
+
+    let snapshot = AccessibilitySnapshot {
+        lang: "en-US".to_owned(),
+        prefers_reduced_motion: false,
+        focus: FocusState::new(ChromeFocusTarget::ViewportNode(2)),
+        tab_tree: TabTreeModel::default(),
+        url_bar: UrlBarModel::default(),
+        handoff_switch: HandoffSwitchState::from_handoff_state(HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        }),
+        safety_prompt: None,
+        latest_announcement: StatusAnnouncement::default(),
+        viewport_subtree: Some(subtree),
+        navigation_state: TabNavigationState::default(),
+        active_drawer: None,
+    };
+
+    let update = AccessKitBridge::build_tree_update(&snapshot);
+    assert_eq!(update.focus, AccessKitBridge::viewport_node_id(2));
+
+    let by_id: BTreeMap<accesskit::NodeId, &accesskit::Node> =
+        update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+    let viewport_host = by_id[&AccessKitBridge::WEB_VIEWPORT_NODE_ID];
+    assert_eq!(viewport_host.label(), Some("Login Page"));
+    assert_eq!(
+        viewport_host.children(),
+        &[AccessKitBridge::viewport_node_id(1)]
+    );
+
+    let btn_node = by_id[&AccessKitBridge::viewport_node_id(2)];
+    assert_eq!(btn_node.role(), accesskit::Role::Button);
+    assert_eq!(btn_node.label(), Some("Sign In"));
+    assert_eq!(btn_node.language(), Some("en-US"));
+    assert!(btn_node.supports_action(accesskit::Action::Focus));
+    assert!(btn_node.supports_action(accesskit::Action::Click));
+    let expected_x0 = f64::from(layout.web_viewport_rect.x) + 20.0;
+    let expected_y0 = f64::from(layout.web_viewport_rect.y) + 40.0;
+    assert_eq!(
+        btn_node.bounds(),
+        Some(accesskit::Rect {
+            x0: expected_x0,
+            y0: expected_y0,
+            x1: expected_x0 + 100.0,
+            y1: expected_y0 + 36.0,
+        })
+    );
+
+    let disabled_node = by_id[&AccessKitBridge::viewport_node_id(3)];
+    assert_eq!(disabled_node.role(), accesskit::Role::TextInput);
+    assert!(disabled_node.is_disabled());
+    assert_eq!(disabled_node.value(), Some("read-only"));
+    assert!(!disabled_node.supports_action(accesskit::Action::Focus));
+}

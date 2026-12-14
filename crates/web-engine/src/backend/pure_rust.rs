@@ -1,0 +1,573 @@
+use crate::adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
+use crate::capture::{
+    CaptureError, GranularScreenshotRequest, GranularScreenshotResult, GranularVideoRequest,
+    ResolvedCaptureGeometry, render_granular_screenshot,
+};
+use crate::diagnostics::{CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity};
+use crate::dom::DomDocument;
+use crate::js::{JsPageContext, JsRuntime};
+use crate::layout::{LayoutViewport, compute_layout_with_scale};
+use crate::recorder::{
+    CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecorder, ViewportRecording,
+};
+use crate::render::{CpuSoftwareRenderer, RenderedFrame, ScreenshotRenderer};
+use crate::semantic::{
+    NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_from_dom,
+};
+use crate::translation::{
+    TranslatedPageResult, TranslationAudience, TranslationTargetLanguage, WebPageTranslationEngine,
+};
+#[cfg(not(feature = "wasmi"))]
+use crate::wasm::ValidatingWasmRuntime;
+#[cfg(feature = "wasmi")]
+use crate::wasm::WasmiRuntime;
+use crate::wasm::{WasmExecutionLimits, WasmRuntime, WasmRuntimeKind};
+
+use super::policy::{ValidatedTarget, escape_html};
+use super::{
+    DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal, MutationJournal,
+    SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay,
+    push_diagnostic_dedup,
+};
+
+/// Concrete 100% Pure-Rust [`WebEngineBackend`] combining `html5ever` DOM/CSS parsing,
+/// `taffy` layout bounding boxes, `boa_engine` JavaScript execution, optional `adblock`
+/// filtering, recursive Merkle `SemanticDiff` tracking, and explicit compatibility diagnostics.
+pub struct PureRustWebEngine {
+    url: String,
+    pub(super) viewport_width: u32,
+    pub(super) viewport_height: u32,
+    scale_factor: f32,
+    font_scale: f32,
+    dom: DomDocument,
+    pub(super) graph: SemanticGraph,
+    last_snapshot: Option<SemanticGraph>,
+    node_id_registry: NodeIdRegistry,
+    mutation_journal: InMemoryMutationJournal,
+    diagnostics: Vec<CompatibilityDiagnostic>,
+    js_runtime: Box<dyn JsRuntime>,
+    wasm_runtime: Box<dyn WasmRuntime>,
+    wasm_limits: WasmExecutionLimits,
+    content_blocker: Box<dyn ContentBlocker>,
+    adblock_enabled: bool,
+    navigation_policy: EngineNavigationPolicy,
+    viewport_recorder: ViewportRecorder,
+    active_granular_video: Option<GranularVideoRequest>,
+}
+
+impl Default for PureRustWebEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PureRustWebEngine {
+    /// Creates a new [`PureRustWebEngine`] positioned at `about:blank` with a 1280x720 viewport.
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(feature = "js")]
+        let js_runtime: Box<dyn JsRuntime> = Box::new(crate::js::BoaJsRuntime::new());
+        #[cfg(not(feature = "js"))]
+        let js_runtime: Box<dyn JsRuntime> = Box::new(crate::js::DisabledJsRuntime);
+
+        let dom =
+            DomDocument::parse_html("<html><head><title>Blank</title></head><body></body></html>");
+        let viewport = LayoutViewport::default();
+        let bounds = compute_layout_with_scale(&dom, viewport);
+        let graph = extract_semantic_graph_from_dom("about:blank", &dom, &bounds);
+        let node_id_registry = NodeIdRegistry::from_graph(&graph);
+
+        #[cfg(feature = "wasmi")]
+        let wasm_runtime: Box<dyn WasmRuntime> = Box::new(WasmiRuntime::new());
+        #[cfg(not(feature = "wasmi"))]
+        let wasm_runtime: Box<dyn WasmRuntime> = Box::new(ValidatingWasmRuntime::new());
+
+        Self {
+            url: "about:blank".to_owned(),
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
+            scale_factor: viewport.scale_factor,
+            font_scale: viewport.font_scale,
+            dom,
+            graph,
+            last_snapshot: None,
+            node_id_registry,
+            mutation_journal: InMemoryMutationJournal::new(),
+            diagnostics: Vec::new(),
+            js_runtime,
+            wasm_runtime,
+            wasm_limits: WasmExecutionLimits::default(),
+            content_blocker: Box::new(NoopContentBlocker),
+            adblock_enabled: true,
+            navigation_policy: EngineNavigationPolicy::default(),
+            viewport_recorder: ViewportRecorder::new(),
+            active_granular_video: None,
+        }
+    }
+
+    /// Configures whether adblock content-blocking is enabled at runtime.
+    #[must_use]
+    pub fn with_adblock(mut self, enabled: bool) -> Self {
+        self.adblock_enabled = enabled;
+        self
+    }
+
+    /// Configures the engine-level [`EngineNavigationPolicy`].
+    #[must_use]
+    pub fn with_navigation_policy(mut self, policy: EngineNavigationPolicy) -> Self {
+        self.navigation_policy = policy;
+        self
+    }
+
+    /// Configures a custom [`ContentBlocker`] (e.g., `AdblockContentBlocker` when `adblock` feature is enabled).
+    #[must_use]
+    pub fn with_content_blocker(mut self, blocker: Box<dyn ContentBlocker>) -> Self {
+        self.content_blocker = blocker;
+        self
+    }
+
+    /// Configures a custom [`JsRuntime`].
+    #[must_use]
+    pub fn with_js_runtime(mut self, runtime: Box<dyn JsRuntime>) -> Self {
+        self.js_runtime = runtime;
+        self
+    }
+
+    /// Configures a custom pluggable [`WasmRuntime`] (e.g., a Pure-Rust `wasmi` interpreter or
+    /// deterministic test double).
+    #[must_use]
+    pub fn with_wasm_runtime(mut self, runtime: Box<dyn WasmRuntime>) -> Self {
+        self.wasm_runtime = runtime;
+        self
+    }
+
+    /// Configures deterministic [`WasmExecutionLimits`] enforced when executing WebAssembly modules.
+    #[must_use]
+    pub fn with_wasm_limits(mut self, limits: WasmExecutionLimits) -> Self {
+        self.wasm_limits = limits;
+        self
+    }
+
+    /// Updates the deterministic [`WasmExecutionLimits`] enforced on subsequent
+    /// [`WebEngineBackend::execute_wasm`] calls.
+    pub fn set_wasm_limits(&mut self, limits: WasmExecutionLimits) {
+        self.wasm_limits = limits;
+    }
+
+    /// Returns the currently configured [`WasmExecutionLimits`].
+    #[must_use]
+    pub const fn wasm_limits(&self) -> WasmExecutionLimits {
+        self.wasm_limits
+    }
+
+    /// Returns the [`WasmRuntimeKind`] of the active pluggable [`WasmRuntime`].
+    #[must_use]
+    pub fn wasm_runtime_kind(&self) -> WasmRuntimeKind {
+        self.wasm_runtime.runtime_kind()
+    }
+
+    /// Returns the active [`LayoutViewport`] metrics (logical dimensions, display DPI scale
+    /// factor, and accessibility font scale).
+    #[must_use]
+    pub const fn viewport_metrics(&self) -> LayoutViewport {
+        LayoutViewport {
+            width: self.viewport_width,
+            height: self.viewport_height,
+            scale_factor: self.scale_factor,
+            font_scale: self.font_scale,
+        }
+    }
+
+    /// Updates the logical viewport dimensions while preserving the active display scale factor
+    /// and font scale, recomputing layout bounding boxes when dimensions change.
+    pub fn set_viewport(&mut self, width: u32, height: u32) {
+        self.set_viewport_metrics(width, height, self.scale_factor, self.font_scale);
+    }
+
+    /// Updates the logical viewport dimensions, display pixel density `scale_factor`, and text
+    /// zoom `font_scale`, recomputing cached layout and Set-of-Mark bounds when any metric changes.
+    ///
+    /// Non-finite or out-of-range values are sanitized via [`LayoutViewport::new`] (`width`/`height >= 1`,
+    /// `scale_factor` in `[1.0, 10.0]`, and `font_scale` in `[0.5, 3.0]`).
+    pub fn set_viewport_metrics(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        font_scale: f32,
+    ) {
+        let next = LayoutViewport::new(width, height, scale_factor, font_scale);
+        if self.viewport_metrics() == next {
+            return;
+        }
+        self.viewport_width = next.width;
+        self.viewport_height = next.height;
+        self.scale_factor = next.scale_factor;
+        self.font_scale = next.font_scale;
+        let bounds = compute_layout_with_scale(&self.dom, next);
+        self.graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+    }
+
+    /// Checks whether a subresource request should be blocked by the configured [`ContentBlocker`].
+    #[must_use]
+    pub fn check_request(&self, request_url: &str, request_type: &str) -> BlockDecision {
+        if !self.adblock_enabled {
+            return BlockDecision::allow();
+        }
+        self.content_blocker
+            .check_request(request_url, &self.url, request_type)
+    }
+
+    /// Loads raw HTML directly for `url`, updating DOM, computed styles, layout bounds,
+    /// semantic graph (reconciling stable [`crate::semantic::NodeId`] values on same-URL updates), and
+    /// compatibility diagnostics.
+    pub fn load_html(&mut self, url: &str, html: &str) {
+        let same_url = self.url == url;
+        self.url = url.to_owned();
+        let dom = DomDocument::parse_html(html);
+        let diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
+        let bounds = compute_layout_with_scale(&dom, self.viewport_metrics());
+        let extracted = extract_semantic_graph_from_dom(url, &dom, &bounds);
+        let graph = if same_url {
+            self.node_id_registry.reconcile_graph(&extracted)
+        } else {
+            self.node_id_registry = NodeIdRegistry::from_graph(&extracted);
+            extracted
+        };
+
+        self.dom = dom;
+        self.graph = graph;
+        let _ = self.mutation_journal.drain();
+        self.js_runtime.reset();
+        self.diagnostics = diagnostics;
+    }
+
+    /// Flushes all pending [`DomMutation`] entries from the internal [`InMemoryMutationJournal`]
+    /// into the active [`SemanticGraph`] and recomputes dirty ancestor Merkle hashes.
+    pub fn flush_mutations(&mut self) -> usize {
+        let pending = self.mutation_journal.drain();
+        if pending.is_empty() {
+            return 0;
+        }
+        self.graph.apply_mutations(&pending)
+    }
+
+    /// Returns the number of unflushed [`DomMutation`] records currently in the journal.
+    #[must_use]
+    pub fn pending_mutations_len(&self) -> usize {
+        self.mutation_journal.pending_len()
+    }
+
+    /// Returns a reference to the parsed [`DomDocument`].
+    #[must_use]
+    pub fn dom(&self) -> &DomDocument {
+        &self.dom
+    }
+
+    /// Computes an incremental [`SemanticDiff`] relative to the previous snapshot and advances
+    /// the stored snapshot watermark. Returns `None` on the very first call (when no baseline
+    /// snapshot existed yet; callers should fetch the full [`SemanticGraph`] first).
+    pub fn take_semantic_diff(&mut self) -> Option<SemanticDiff> {
+        let prev = self.last_snapshot.replace(self.graph.clone())?;
+        Some(prev.diff(&self.graph))
+    }
+
+    /// Starts an agent-requested GPU-free viewport video recording session on this engine.
+    pub fn start_viewport_recording(
+        &mut self,
+        config: VideoRecordingConfig,
+    ) -> Result<(), RecordingError> {
+        self.viewport_recorder.start(config)
+    }
+
+    /// Returns `true` if a viewport video recording session is currently active on this engine.
+    #[must_use]
+    pub const fn is_recording_viewport(&self) -> bool {
+        self.viewport_recorder.is_active()
+    }
+
+    /// Captures the current viewport state as a video frame at `elapsed_ms` milliseconds into the
+    /// engine's active recording session.
+    pub fn capture_recording_frame(
+        &mut self,
+        elapsed_ms: u64,
+    ) -> Result<CaptureOutcome, RecordingError> {
+        let include_som = self
+            .viewport_recorder
+            .active_config()
+            .ok_or(RecordingError::NotActive)?
+            .include_set_of_mark;
+        let semantic_root_hash = self.graph.merkle_root_hash();
+        let frame = self.render_viewport_png(include_som)?;
+        self.viewport_recorder.capture_rendered_frame(
+            &self.url,
+            semantic_root_hash,
+            frame,
+            elapsed_ms,
+        )
+    }
+
+    /// Stops the active viewport video recording session and returns the finalized
+    /// [`ViewportRecording`].
+    pub fn stop_viewport_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
+        let recording = self.viewport_recorder.stop()?;
+        self.active_granular_video = None;
+        Ok(recording)
+    }
+
+    /// Captures a granular Pure-Rust PNG screenshot with the requested device profile,
+    /// orientation, aspect ratio, dimensions, quality, optional Set-of-Mark overlay, crop region,
+    /// and zoom scale without mutating the engine's active viewport metrics.
+    pub fn capture_granular_screenshot(
+        &self,
+        request: &GranularScreenshotRequest,
+    ) -> Result<GranularScreenshotResult, CaptureError> {
+        let geometry = request.resolve_geometry()?;
+        let (screenshot, _root_hash) =
+            self.render_granular_for_geometry(&geometry, request.include_set_of_mark)?;
+        Ok(screenshot)
+    }
+
+    /// Starts a granular viewport video recording session configured with device profile,
+    /// orientation, aspect ratio, quality, crop, zoom, FPS (`1..=60`), and container format.
+    pub fn start_granular_video_recording(
+        &mut self,
+        request: GranularVideoRequest,
+    ) -> Result<ResolvedCaptureGeometry, CaptureError> {
+        let geometry = request.resolve_geometry()?;
+        let config = request.to_recording_config()?;
+        self.viewport_recorder.start(config)?;
+        self.active_granular_video = Some(request);
+        Ok(geometry)
+    }
+
+    /// Captures a single granular video frame at `elapsed_ms` milliseconds using the active
+    /// [`GranularVideoRequest`] started via [`Self::start_granular_video_recording`].
+    pub fn record_granular_video_frame(
+        &mut self,
+        elapsed_ms: u64,
+    ) -> Result<CaptureOutcome, CaptureError> {
+        let request = self
+            .active_granular_video
+            .ok_or(RecordingError::NotActive)?;
+        let geometry = request.resolve_geometry()?;
+        let (screenshot, semantic_root_hash) =
+            self.render_granular_for_geometry(&geometry, request.include_set_of_mark)?;
+        let outcome = self.viewport_recorder.capture_granular_screenshot(
+            &self.url,
+            semantic_root_hash,
+            screenshot,
+            elapsed_ms,
+        )?;
+        Ok(outcome)
+    }
+
+    /// Stops the active granular video recording session and returns the encoded
+    /// [`ViewportRecording`].
+    pub fn stop_granular_video_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
+        self.stop_viewport_recording()
+    }
+
+    /// Returns the active [`GranularVideoRequest`] if a granular video recording is running.
+    #[must_use]
+    pub const fn active_granular_video_request(&self) -> Option<&GranularVideoRequest> {
+        self.active_granular_video.as_ref()
+    }
+
+    fn render_granular_for_geometry(
+        &self,
+        geometry: &ResolvedCaptureGeometry,
+        include_som: bool,
+    ) -> Result<(GranularScreenshotResult, u64), CaptureError> {
+        let renderer = CpuSoftwareRenderer::new();
+        if geometry.viewport == self.viewport_metrics() {
+            let som = include_som.then(|| {
+                build_set_of_mark_overlay(
+                    &self.graph,
+                    geometry.viewport.width,
+                    geometry.viewport.height,
+                )
+            });
+            let result =
+                render_granular_screenshot(&renderer, &self.graph, som.as_ref(), geometry)?;
+            Ok((result, self.graph.merkle_root_hash()))
+        } else {
+            let bounds = compute_layout_with_scale(&self.dom, geometry.viewport);
+            let graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+            let som = include_som.then(|| {
+                build_set_of_mark_overlay(&graph, geometry.viewport.width, geometry.viewport.height)
+            });
+            let result = render_granular_screenshot(&renderer, &graph, som.as_ref(), geometry)?;
+            Ok((result, graph.merkle_root_hash()))
+        }
+    }
+
+    /// Translates the engine's current [`SemanticGraph`] via `translation_engine`, enforcing
+    /// exact English (`en`) for AI agents and any validated BCP-47 language for human users
+    /// without mutating the active page graph.
+    pub fn translate_semantic_graph(
+        &self,
+        translation_engine: &WebPageTranslationEngine,
+        audience: TranslationAudience,
+        requested_target_language: &TranslationTargetLanguage,
+        source_lang_hint: Option<&str>,
+    ) -> Result<TranslatedPageResult, EngineError> {
+        translation_engine.translate_graph(
+            &self.graph,
+            audience,
+            requested_target_language,
+            source_lang_hint,
+        )
+    }
+}
+
+impl WebEngineBackend for PureRustWebEngine {
+    fn navigate(&mut self, url: &str) -> Result<(), EngineError> {
+        let target = self.navigation_policy.validate_url(url)?;
+
+        match target {
+            ValidatedTarget::AboutBlank => {
+                self.load_html(
+                    "about:blank",
+                    "<html><head><title>Blank</title></head><body></body></html>",
+                );
+                Ok(())
+            }
+            ValidatedTarget::LocalFile {
+                url: canonical_url,
+                canonical_path,
+            } => {
+                let content = std::fs::read_to_string(&canonical_path).map_err(|e| {
+                    EngineError::NavigationFailed {
+                        url: "<redacted>".to_owned(),
+                        reason: format!("failed to read local file: {e}"),
+                    }
+                })?;
+                self.load_html(&canonical_url, &content);
+                Ok(())
+            }
+            ValidatedTarget::Network(validated_url) => {
+                if self.adblock_enabled {
+                    let decision =
+                        self.content_blocker
+                            .check_request(&validated_url, &self.url, "document");
+                    if decision.blocked {
+                        return Err(EngineError::NavigationFailed {
+                            url: validated_url,
+                            reason: format!(
+                                "blocked by content blocker ({})",
+                                decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
+                            ),
+                        });
+                    }
+                }
+
+                // For remote URLs when no network fetcher is injected yet, initialize a minimal
+                // document shell at `url` with HTML-escaped text so untrusted URLs cannot inject
+                // DOM elements into `SemanticGraph`.
+                let escaped = escape_html(&validated_url);
+                let fallback_html = format!(
+                    "<html><head><title>Page: {escaped}</title></head><body><main><h1>{escaped}</h1></main></body></html>"
+                );
+                self.load_html(&validated_url, &fallback_html);
+                Ok(())
+            }
+        }
+    }
+
+    fn current_url(&self) -> &str {
+        &self.url
+    }
+
+    fn extract_semantic_graph(&self) -> SemanticGraph {
+        self.graph.clone()
+    }
+
+    fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError> {
+        let ctx = JsPageContext {
+            url: self.url.clone(),
+            title: self.graph.title.clone(),
+        };
+        let extra_diags = CompatibilityAnalyzer::analyze_script(script);
+        for diag in extra_diags {
+            if !self
+                .diagnostics
+                .iter()
+                .any(|d| d.category == diag.category && d.feature == diag.feature)
+            {
+                self.diagnostics.push(diag);
+            }
+        }
+        let result = self
+            .js_runtime
+            .eval_with_journal(script, &ctx, &mut self.mutation_journal)?;
+        let _ = self.flush_mutations();
+        Ok(result)
+    }
+
+    fn capture_set_of_mark(&self, viewport_width: u32, viewport_height: u32) -> SetOfMarkOverlay {
+        if viewport_width == self.viewport_width && viewport_height == self.viewport_height {
+            return build_set_of_mark_overlay(&self.graph, viewport_width, viewport_height);
+        }
+        let target_viewport = LayoutViewport::new(
+            viewport_width,
+            viewport_height,
+            self.scale_factor,
+            self.font_scale,
+        );
+        let bounds = compute_layout_with_scale(&self.dom, target_viewport);
+        let graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+        build_set_of_mark_overlay(&graph, viewport_width, viewport_height)
+    }
+
+    fn diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
+        self.diagnostics.clone()
+    }
+
+    fn sync_mutations(&mut self) -> SemanticDiff {
+        let _ = self.flush_mutations();
+        let prev = self
+            .last_snapshot
+            .replace(self.graph.clone())
+            .unwrap_or_else(|| SemanticGraph::new(&self.url, &self.graph.title));
+        prev.diff(&self.graph)
+    }
+
+    fn record_mutation(&mut self, mutation: DomMutation) {
+        self.mutation_journal.record(mutation);
+    }
+
+    fn set_adblock_enabled(&mut self, enabled: bool) {
+        self.adblock_enabled = enabled;
+    }
+
+    fn adblock_enabled(&self) -> bool {
+        self.adblock_enabled
+    }
+
+    fn execute_wasm(&mut self, module_bytes: &[u8]) -> Result<WasmExecutionResult, EngineError> {
+        let report = self
+            .wasm_runtime
+            .execute_module(module_bytes, &self.wasm_limits)?;
+        let has_unsupported = report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == CompatibilitySeverity::Unsupported);
+        for diag in &report.diagnostics {
+            push_diagnostic_dedup(&mut self.diagnostics, diag.clone());
+        }
+        Ok(WasmExecutionResult {
+            executed: report.runtime_kind == WasmRuntimeKind::PureRustInterpreter
+                && !has_unsupported,
+            module_size_bytes: report.module_bytes,
+            output: report.output,
+            diagnostic: report.diagnostics.into_iter().next(),
+        })
+    }
+
+    fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
+        let viewport = self.viewport_metrics();
+        let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
+        CpuSoftwareRenderer::new().render_png(&self.graph, som.as_ref(), viewport)
+    }
+}

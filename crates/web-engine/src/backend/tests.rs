@@ -1,0 +1,1186 @@
+use std::path::{Path, PathBuf};
+
+use crate::adblock::{BlockDecision, ContentBlocker};
+use crate::diagnostics::CompatibilitySeverity;
+use crate::layout::LayoutViewport;
+use crate::render::RenderMode;
+use crate::wasm::{ValidatingWasmRuntime, WasmExecutionLimits, WasmRuntime, WasmRuntimeKind};
+
+use super::policy::{
+    format_canonical_file_url, normalize_canonical_path, parse_file_url_path,
+    strip_windows_verbatim_prefix,
+};
+use super::*;
+use crate::diagnostics::WebFeatureCategory;
+
+#[test]
+fn mock_engine_navigates_and_builds_set_of_mark() {
+    let mut engine = MockWebEngine::new();
+    engine
+        .navigate("https://rust-lang.org")
+        .expect("navigation should succeed");
+
+    assert_eq!(engine.current_url(), "https://rust-lang.org");
+    let graph = engine.extract_semantic_graph();
+    assert_eq!(graph.nodes.len(), 2);
+
+    let som = engine.capture_set_of_mark(1280, 720);
+    assert_eq!(som.items.len(), 1);
+    assert_eq!(som.items[0].mark_id, 1);
+    assert_eq!(som.items[0].node_id, NodeId(2));
+    assert_eq!(som.items[0].role, AriaRole::Button);
+    assert_eq!(som.items[0].label, "Continue");
+}
+
+#[test]
+fn pure_rust_engine_parses_html_emits_som_diffs_and_diagnostics() {
+    let mut engine = PureRustWebEngine::new();
+    let html_v1 = r#"<!doctype html>
+    <html>
+      <head>
+        <title>Checkout</title>
+        <style>.legacy { display: -webkit-box; }</style>
+      </head>
+      <body>
+        <main>
+          <h1>Order Summary</h1>
+          <a href="/cart">Back to Cart</a>
+          <button style="width: 160px; height: 44px;">Pay Now</button>
+        </main>
+      </body>
+    </html>"#;
+
+    engine.load_html("https://shop.example.org/checkout", html_v1);
+    assert!(engine.take_semantic_diff().is_none());
+
+    let som = engine.capture_set_of_mark(1280, 720);
+    assert_eq!(som.items.len(), 2);
+    assert!(
+        som.items
+            .iter()
+            .any(|i| i.role == AriaRole::Button && i.label == "Pay Now")
+    );
+    assert!(
+        som.items
+            .iter()
+            .any(|i| i.role == AriaRole::Link && i.label == "Back to Cart")
+    );
+
+    let diags = engine.diagnostics();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.category == WebFeatureCategory::NonStandardCss)
+    );
+
+    let html_v2 = html_v1.replace("Pay Now", "Processing...");
+    engine.load_html("https://shop.example.org/checkout", &html_v2);
+    let diff = engine
+        .take_semantic_diff()
+        .expect("second snapshot should emit incremental diff");
+    assert!(!diff.is_empty());
+    assert!(diff.modified.iter().any(|n| n.text == "Processing..."));
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn pure_rust_engine_evaluates_js_with_boa() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://example.org",
+        "<html><head><title>JS Page</title></head><body></body></html>",
+    );
+    let res = engine
+        .evaluate_script("document.title + ':' + (6 * 7)")
+        .expect("boa eval should succeed");
+    assert_eq!(res, "JS Page:42");
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn pure_rust_engine_persists_js_state_and_closures_and_resets_on_navigation() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://example.org/page-a",
+        "<html><head><title>Page A</title></head><body></body></html>",
+    );
+
+    // Global state persists across consecutive evaluate_script calls.
+    assert_eq!(
+        engine
+            .evaluate_script("globalThis.x = 41")
+            .expect("setting globalThis.x should succeed"),
+        "41"
+    );
+    assert_eq!(
+        engine
+            .evaluate_script("globalThis.x + 1")
+            .expect("reading globalThis.x should succeed"),
+        "42"
+    );
+
+    // Closures and functions persist across consecutive evaluations in the same document.
+    engine
+        .evaluate_script(
+            "function makeCounter(start) { let n = start; return () => ++n; } globalThis.counter = makeCounter(10);",
+        )
+        .expect("defining closure should succeed");
+    assert_eq!(
+        engine.evaluate_script("globalThis.counter()").unwrap(),
+        "11"
+    );
+    assert_eq!(
+        engine.evaluate_script("globalThis.counter()").unwrap(),
+        "12"
+    );
+
+    // Adversarial scripts fail cleanly and leave the persistent realm healthy.
+    assert!(matches!(
+        engine.evaluate_script("while (true) {}"),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert!(matches!(
+        engine.evaluate_script("(function f() { return f(); })()"),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert_eq!(
+        engine
+            .evaluate_script("globalThis.counter()")
+            .expect("realm should remain healthy after adversarial scripts"),
+        "13"
+    );
+
+    // Calling load_html resets the JS realm so state never leaks across pages.
+    engine.load_html(
+        "https://example.org/page-b",
+        "<html><head><title>Page B</title></head><body></body></html>",
+    );
+    assert_eq!(
+        engine.evaluate_script("typeof globalThis.x").unwrap(),
+        "undefined"
+    );
+    assert_eq!(
+        engine.evaluate_script("typeof globalThis.counter").unwrap(),
+        "undefined"
+    );
+    assert_eq!(engine.evaluate_script("document.title").unwrap(), "Page B");
+
+    // Top-level navigate also resets the JS realm.
+    engine
+        .evaluate_script("globalThis.secret = 'leak'")
+        .unwrap();
+    assert_eq!(engine.evaluate_script("globalThis.secret").unwrap(), "leak");
+    engine
+        .navigate("https://example.org/page-c")
+        .expect("navigation should succeed");
+    assert_eq!(
+        engine.evaluate_script("typeof globalThis.secret").unwrap(),
+        "undefined"
+    );
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn pure_rust_engine_enforces_default_js_limits_on_adversarial_scripts() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://example.org/\"quoted\"'single'\\\u{2028}\u{2029}",
+        "<html><head><title>Adversarial</title></head><body></body></html>",
+    );
+
+    assert!(matches!(
+        engine.evaluate_script("while (true) {}"),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert!(matches!(
+        engine.evaluate_script("(function f() { return f(); })()"),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert!(matches!(
+        engine.evaluate_script("({ toString() { while (true) {} } })"),
+        Err(EngineError::ScriptError(_))
+    ));
+    assert!(matches!(
+        engine.evaluate_script("({ [Symbol.toPrimitive]() { while (true) {} } })"),
+        Err(EngineError::ScriptError(_))
+    ));
+
+    let oversized = "1+".repeat(crate::js::JsExecutionLimits::DEFAULT_MAX_SCRIPT_BYTES);
+    assert!(matches!(
+        engine.evaluate_script(&oversized),
+        Err(EngineError::ScriptError(_))
+    ));
+}
+
+#[cfg(not(feature = "js"))]
+#[test]
+fn pure_rust_engine_uses_disabled_js_runtime_without_js_feature() {
+    let mut engine = PureRustWebEngine::new();
+    let err = engine.evaluate_script("1 + 1").unwrap_err();
+    assert!(matches!(err, EngineError::ScriptError(_)));
+}
+
+#[test]
+fn pure_rust_engine_supports_custom_disabled_js_runtime() {
+    let mut engine =
+        PureRustWebEngine::new().with_js_runtime(Box::new(crate::js::DisabledJsRuntime));
+    let err = engine.evaluate_script("1 + 1").unwrap_err();
+    assert!(matches!(err, EngineError::ScriptError(_)));
+}
+
+#[test]
+fn engines_block_ssrf_and_dangerous_schemes_without_mutating_state() {
+    let mut pure = PureRustWebEngine::new();
+    let mut mock = MockWebEngine::new();
+
+    let forbidden_urls = [
+        "http://169.254.169.254/ssrf-marker",
+        "http://127.0.0.1:1/ssrf-marker",
+        "http://[::1]/ssrf-marker",
+        "http://[::ffff:127.0.0.1]/ssrf-marker",
+        "http://10.0.0.1/ssrf-marker",
+        "http://172.16.0.1/ssrf-marker",
+        "http://192.168.1.1/ssrf-marker",
+        "http://localhost/admin",
+        "http://service.local/",
+        "http://metadata.google.internal/",
+        "file:///tmp/ssrf-marker",
+        "javascript:void(0)",
+        "data:text/html,<button>Injected</button>",
+        "http://example.com@127.0.0.1/",
+    ];
+
+    for bad_url in forbidden_urls {
+        assert!(
+            matches!(
+                pure.navigate(bad_url),
+                Err(EngineError::NavigationFailed { .. })
+            ),
+            "PureRustWebEngine::navigate must reject '{bad_url}'"
+        );
+        assert_eq!(pure.current_url(), "about:blank");
+
+        assert!(
+            matches!(
+                mock.navigate(bad_url),
+                Err(EngineError::NavigationFailed { .. })
+            ),
+            "MockWebEngine::navigate must reject '{bad_url}'"
+        );
+        assert_eq!(mock.current_url(), "about:blank");
+    }
+}
+
+#[test]
+fn pure_rust_engine_escapes_html_in_fallback_markup_preventing_dom_injection() {
+    let mut engine = PureRustWebEngine::new();
+    let payload_url =
+        "https://example.org/?q=<button>Injected</button><script>alert(1)</script>&a=\"b\"'c'";
+    engine
+        .navigate(payload_url)
+        .expect("public https URL should navigate");
+
+    let graph = engine.extract_semantic_graph();
+    assert!(
+        !graph.nodes.values().any(|n| n.role == AriaRole::Button),
+        "HTML-bearing URL must not inject interactive Button nodes into SemanticGraph"
+    );
+    assert!(
+        graph.title.contains("<button>Injected</button>"),
+        "escaped text should decode as plain title text, got: {}",
+        graph.title
+    );
+    let som = engine.capture_set_of_mark(1280, 720);
+    assert!(
+        som.items.is_empty(),
+        "no injected interactive Set-of-Mark items should appear"
+    );
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
+#[test]
+fn pure_rust_engine_enforces_canonical_file_root_containment_when_enabled() {
+    let base = std::env::temp_dir().join(format!(
+        "rust_browser_engine_file_root_test_{}",
+        std::process::id()
+    ));
+    let allowed_dir = base.join("allowed");
+    let outside_dir = base.join("outside");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&allowed_dir).expect("create allowed dir");
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    let allowed_file = allowed_dir.join("page.html");
+    let outside_file = outside_dir.join("secret.html");
+    std::fs::write(
+        &allowed_file,
+        "<html><head><title>Local OK</title></head><body><h1>Safe Local</h1></body></html>",
+    )
+    .expect("write allowed file");
+    std::fs::write(&outside_file, "<html><body>TOP SECRET</body></html>")
+        .expect("write outside file");
+
+    let policy =
+        EngineNavigationPolicy::default().with_allowed_file_roots(vec![allowed_dir.clone()]);
+    let mut engine = PureRustWebEngine::new().with_navigation_policy(policy);
+
+    // Allowed file inside root loads cleanly and produces an idempotent RFC 8089 file:/// URL
+    let ok_url = path_to_file_url(&allowed_file);
+    engine
+        .navigate(&ok_url)
+        .expect("allowlisted local file should load");
+    assert_eq!(engine.extract_semantic_graph().title, "Local OK");
+    let canonical_url = engine.current_url().to_owned();
+    assert!(
+        canonical_url.starts_with("file:///"),
+        "expected canonical file:/// URL, got: {canonical_url}"
+    );
+    engine
+        .navigate(&canonical_url)
+        .expect("canonical file:/// URL should be idempotent");
+    assert_eq!(engine.current_url(), canonical_url);
+
+    // RFC 8089 file://localhost/... for an allowlisted local file loads cleanly
+    let localhost_url = ok_url.replacen("file:///", "file://localhost/", 1);
+    engine
+        .navigate(&localhost_url)
+        .expect("allowlisted file://localhost/ URL should load");
+    assert_eq!(engine.extract_semantic_graph().title, "Local OK");
+
+    // Path traversal escaping root is blocked
+    let traversal_url = format!("{}/../outside/secret.html", path_to_file_url(&allowed_dir));
+    assert!(matches!(
+        engine.navigate(&traversal_url),
+        Err(EngineError::NavigationFailed { .. })
+    ));
+    assert_eq!(engine.extract_semantic_graph().title, "Local OK");
+
+    // Direct outside file is blocked
+    let outside_url = path_to_file_url(&outside_file);
+    assert!(matches!(
+        engine.navigate(&outside_url),
+        Err(EngineError::NavigationFailed { .. })
+    ));
+    assert_eq!(engine.extract_semantic_graph().title, "Local OK");
+
+    // Remote host, UNC network shares, and non-localhost authorities are blocked
+    for blocked in [
+        "file://evil.example/etc/passwd",
+        "file://server/share/page.html",
+        "file:////server/share/page.html",
+        "file://localhost//server/share/page.html",
+        "file://localhost:80/etc/passwd",
+        "file://127.0.0.1/etc/passwd",
+    ] {
+        assert!(
+            matches!(
+                engine.navigate(blocked),
+                Err(EngineError::NavigationFailed { .. })
+            ),
+            "expected '{blocked}' to be blocked"
+        );
+    }
+
+    // Symlink escaping root is blocked
+    #[cfg(unix)]
+    {
+        let link_path = allowed_dir.join("escape.html");
+        std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
+        let symlink_url = path_to_file_url(&link_path);
+        assert!(matches!(
+            engine.navigate(&symlink_url),
+            Err(EngineError::NavigationFailed { .. })
+        ));
+        assert_eq!(engine.extract_semantic_graph().title, "Local OK");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn windows_file_url_parsing_normalizes_drive_paths_and_rejects_unc_or_malformed() {
+    // Valid RFC 8089 Windows drive-letter file:// URLs
+    assert_eq!(
+        parse_file_url_path("///C:/Users/alice/index.html", true).unwrap(),
+        r"C:\Users\alice\index.html"
+    );
+    assert_eq!(
+        parse_file_url_path("///c:/Users/alice/index.html", true).unwrap(),
+        r"c:\Users\alice\index.html"
+    );
+    assert_eq!(
+        parse_file_url_path("//localhost/C:/Users/alice/index.html", true).unwrap(),
+        r"C:\Users\alice\index.html"
+    );
+    assert_eq!(
+        parse_file_url_path("//LOCALHOST/D:/docs/readme.md", true).unwrap(),
+        r"D:\docs\readme.md"
+    );
+    assert_eq!(parse_file_url_path("///C:/", true).unwrap(), r"C:\");
+
+    // Rejected UNC shares, device paths, non-localhost authorities, drive-relative paths, ADS, and backslashes
+    for rejected in [
+        "//server/share/file.txt",
+        "////server/share/file.txt",
+        "//localhost//server/share/file.txt",
+        "////?/C:/Windows/win.ini",
+        "////./PhysicalDrive0",
+        "//127.0.0.1/C:/file.txt",
+        "//localhost:80/C:/file.txt",
+        "//localhost",
+        "/C:/Users/alice/index.html",
+        "///C:relative/file.txt",
+        "///C:",
+        "///1:/Users/alice/index.html",
+        "///Windows/System32/cmd.exe",
+        "///C:/allowed/index.html:Zone.Identifier",
+        r"///C:\Users\alice\index.html",
+        "///C:/allowed/index.html?query=1",
+        "///C:/allowed/index.html#frag",
+        "///C:/allowed/index.html\0",
+    ] {
+        assert!(
+            matches!(
+                parse_file_url_path(rejected, true),
+                Err(EngineError::NavigationFailed { .. })
+            ),
+            "expected Windows file URL suffix '{rejected}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn windows_verbatim_prefix_normalization_and_url_formatting() {
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"\\?\C:\Users\alice\index.html").unwrap(),
+        r"C:\Users\alice\index.html"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"C:\Users\alice\index.html").unwrap(),
+        r"C:\Users\alice\index.html"
+    );
+    assert_eq!(
+        normalize_canonical_path(Path::new(r"\\?\C:\Users\alice\index.html"), true).unwrap(),
+        PathBuf::from(r"C:\Users\alice\index.html")
+    );
+    assert_eq!(
+        format_canonical_file_url(Path::new(r"\\?\C:\Users\alice\index.html"), true).unwrap(),
+        "file:///C:/Users/alice/index.html"
+    );
+    assert_eq!(
+        format_canonical_file_url(Path::new("/tmp/allowed/index.html"), false).unwrap(),
+        "file:///tmp/allowed/index.html"
+    );
+
+    for rejected in [
+        r"\\?\UNC\server\share\secret.txt",
+        r"\\?\unc\server\share\secret.txt",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\file.txt",
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file.txt",
+        r"\\.\PhysicalDrive0",
+        r"\\server\share\secret.txt",
+        "//server/share/secret.txt",
+    ] {
+        assert!(
+            matches!(
+                strip_windows_verbatim_prefix(rejected),
+                Err(EngineError::NavigationFailed { .. })
+            ),
+            "expected Windows canonical path '{rejected}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn capture_set_of_mark_reuses_cached_layout_and_recomputes_on_viewport_mismatch() {
+    let mut engine = PureRustWebEngine::new();
+    let html = r#"<!doctype html>
+    <html>
+      <head><title>Viewport Cache</title></head>
+      <body>
+        <button>Primary Action Button With Very Long Label For Width Clamping</button>
+        <div style="height: 400px;">Spacer</div>
+        <a href="/footer">Footer Link</a>
+      </body>
+    </html>"#;
+
+    engine.load_html("https://example.org/viewport", html);
+
+    // Cache hit: matching viewport (1280x720) reuses cached `self.graph` directly.
+    let cached_som = engine.capture_set_of_mark(1280, 720);
+    assert_eq!(cached_som.viewport_width, 1280);
+    assert_eq!(cached_som.viewport_height, 720);
+    assert_eq!(cached_som.items.len(), 2);
+    let expected_from_graph = build_set_of_mark_overlay(&engine.graph, 1280, 720);
+    assert_eq!(cached_som, expected_from_graph);
+    let wide_button_width = cached_som.items[0].bounds.width;
+    assert!(wide_button_width > 200.0);
+
+    // Cache miss: requesting a smaller viewport recomputes layout for 200x150
+    // without mutating the engine's cached viewport or graph.
+    let resized_som = engine.capture_set_of_mark(200, 150);
+    assert_eq!(resized_som.viewport_width, 200);
+    assert_eq!(resized_som.viewport_height, 150);
+    assert_eq!(resized_som.items.len(), 1);
+    assert!(resized_som.items[0].bounds.width <= 200.0);
+    assert!(resized_som.items[0].bounds.width < wide_button_width);
+
+    // Cached viewport remains unchanged after an ad-hoc resized capture.
+    assert_eq!(engine.viewport_width, 1280);
+    assert_eq!(engine.viewport_height, 720);
+    assert_eq!(engine.capture_set_of_mark(1280, 720), cached_som);
+
+    // Updating viewport via `set_viewport` refreshes the cache for 200x150.
+    engine.set_viewport(200, 150);
+    let after_resize_som = engine.capture_set_of_mark(200, 150);
+    assert_eq!(after_resize_som, resized_som);
+    assert_eq!(
+        after_resize_som,
+        build_set_of_mark_overlay(&engine.graph, 200, 150)
+    );
+}
+
+#[test]
+fn capture_set_of_mark_clips_to_viewport_excludes_hidden_and_marks_all_interactive_roles() {
+    use crate::semantic::AriaStates;
+
+    let mut engine = MockWebEngine::new();
+    let mut graph = SemanticGraph::new("https://example.org/som", "SoM");
+
+    // Partially visible on left/top edge -> clipped to (0, 0, 60, 30)
+    graph.upsert_node(
+        SemanticNode::new(NodeId(1), AriaRole::CheckBox, "Agree").with_bounds(BoundingBox {
+            x: -40.0,
+            y: -10.0,
+            width: 100.0,
+            height: 40.0,
+        }),
+    );
+    // Partially visible on right/bottom edge of 400x300 -> clipped to (350, 270, 50, 30)
+    graph.upsert_node(
+        SemanticNode::new(NodeId(2), AriaRole::Radio, "Option A").with_bounds(BoundingBox {
+            x: 350.0,
+            y: 270.0,
+            width: 120.0,
+            height: 60.0,
+        }),
+    );
+    // Fully visible ComboBox and Tab
+    graph.upsert_node(
+        SemanticNode::new(NodeId(3), AriaRole::ComboBox, "Country").with_bounds(BoundingBox {
+            x: 20.0,
+            y: 80.0,
+            width: 140.0,
+            height: 32.0,
+        }),
+    );
+    graph.upsert_node(
+        SemanticNode::new(NodeId(4), AriaRole::Tab, "General").with_bounds(BoundingBox {
+            x: 20.0,
+            y: 120.0,
+            width: 90.0,
+            height: 28.0,
+        }),
+    );
+    // Off-screen (negative) -> excluded
+    graph.upsert_node(
+        SemanticNode::new(NodeId(5), AriaRole::Button, "Scrolled Above").with_bounds(BoundingBox {
+            x: 10.0,
+            y: -80.0,
+            width: 100.0,
+            height: 40.0,
+        }),
+    );
+    // Off-screen (beyond viewport) -> excluded
+    graph.upsert_node(
+        SemanticNode::new(NodeId(6), AriaRole::Button, "Below Fold").with_bounds(BoundingBox {
+            x: 10.0,
+            y: 320.0,
+            width: 100.0,
+            height: 40.0,
+        }),
+    );
+    // Hidden interactive node -> excluded
+    graph.upsert_node(
+        SemanticNode::new(NodeId(7), AriaRole::Button, "Hidden CTA")
+            .with_bounds(BoundingBox {
+                x: 50.0,
+                y: 50.0,
+                width: 100.0,
+                height: 30.0,
+            })
+            .with_aria_states(&AriaStates {
+                hidden: true,
+                ..AriaStates::default()
+            }),
+    );
+
+    engine.set_graph(graph);
+    let som = engine.capture_set_of_mark(400, 300);
+
+    assert_eq!(som.items.len(), 4);
+    assert_eq!(som.items[0].role, AriaRole::CheckBox);
+    assert_eq!(
+        som.items[0].bounds,
+        BoundingBox {
+            x: 0.0,
+            y: 0.0,
+            width: 60.0,
+            height: 30.0,
+        }
+    );
+    assert_eq!(som.items[1].role, AriaRole::Radio);
+    assert_eq!(
+        som.items[1].bounds,
+        BoundingBox {
+            x: 350.0,
+            y: 270.0,
+            width: 50.0,
+            height: 30.0,
+        }
+    );
+    assert_eq!(som.items[2].role, AriaRole::ComboBox);
+    assert_eq!(som.items[3].role, AriaRole::Tab);
+}
+
+#[test]
+fn sync_mutations_tracks_incremental_diffs_on_pure_and_mock_engines() {
+    let mut pure = PureRustWebEngine::new();
+    pure.load_html(
+        "https://example.org/sync",
+        "<html><body><button>Initial</button></body></html>",
+    );
+    let first = pure.sync_mutations();
+    assert!(!first.added.is_empty());
+    assert!(pure.sync_mutations().is_empty());
+
+    pure.load_html(
+        "https://example.org/sync",
+        "<html><body><button>Updated</button></body></html>",
+    );
+    let second = pure.sync_mutations();
+    assert!(second.modified.iter().any(|n| n.text == "Updated"));
+
+    let mut mock = MockWebEngine::new();
+    mock.navigate("https://example.org/a").expect("nav");
+    let m1 = mock.sync_mutations();
+    assert_eq!(m1.added.len(), 2);
+    assert!(mock.sync_mutations().is_empty());
+
+    let mut updated = mock.extract_semantic_graph();
+    updated.upsert_node(SemanticNode::new(NodeId(2), AriaRole::Button, "Done"));
+    mock.set_graph(updated);
+    let m2 = mock.sync_mutations();
+    assert_eq!(m2.modified.len(), 1);
+    assert_eq!(m2.modified[0].text, "Done");
+}
+
+#[test]
+fn adblock_toggle_gates_and_bypasses_request_blocking() {
+    let mut mock = MockWebEngine::new()
+        .with_adblock(true)
+        .with_adblock_rules(vec!["ads.example.com".to_owned()]);
+    assert!(mock.adblock_enabled());
+    assert!(matches!(
+        mock.navigate("https://ads.example.com/banner"),
+        Err(EngineError::RequestBlocked { .. })
+    ));
+
+    mock.set_adblock_enabled(false);
+    assert!(!mock.adblock_enabled());
+    mock.navigate("https://ads.example.com/banner")
+        .expect("disabling adblock should bypass block rules");
+    assert_eq!(mock.current_url(), "https://ads.example.com/banner");
+
+    struct AlwaysBlock;
+    impl ContentBlocker for AlwaysBlock {
+        fn check_request(&self, _: &str, _: &str, _: &str) -> BlockDecision {
+            BlockDecision::block("always-block")
+        }
+    }
+
+    let mut pure = PureRustWebEngine::new().with_content_blocker(Box::new(AlwaysBlock));
+    assert!(pure.adblock_enabled());
+    assert!(
+        pure.check_request("https://ads.example.com/x.js", "script")
+            .blocked
+    );
+    assert!(pure.navigate("https://ads.example.com/page").is_err());
+
+    pure.set_adblock_enabled(false);
+    assert!(!pure.adblock_enabled());
+    assert!(
+        !pure
+            .check_request("https://ads.example.com/x.js", "script")
+            .blocked
+    );
+    pure.navigate("https://ads.example.com/page")
+        .expect("disabling adblock on PureRustWebEngine should allow navigation");
+}
+
+#[test]
+fn execute_wasm_validates_magic_header_and_records_unsupported_diagnostic() {
+    let valid_wasm = b"\0asm\x01\x00\x00\x00";
+
+    let mut pure =
+        PureRustWebEngine::new().with_wasm_runtime(Box::new(ValidatingWasmRuntime::new()));
+    assert!(matches!(
+        pure.execute_wasm(b""),
+        Err(EngineError::WasmError(_))
+    ));
+    assert!(matches!(
+        pure.execute_wasm(b"not-wasm"),
+        Err(EngineError::WasmError(_))
+    ));
+    let pure_res = pure
+        .execute_wasm(valid_wasm)
+        .expect("valid wasm magic header should return structured result");
+    assert!(!pure_res.executed);
+    assert_eq!(pure_res.module_size_bytes, valid_wasm.len());
+    assert!(pure.diagnostics().iter().any(|d| {
+        d.category == WebFeatureCategory::WebAssembly
+            && d.severity == CompatibilitySeverity::Unsupported
+    }));
+
+    let mut mock = MockWebEngine::new();
+    assert!(matches!(
+        mock.execute_wasm(b"\0as"),
+        Err(EngineError::WasmError(_))
+    ));
+    let mock_res = mock
+        .execute_wasm(valid_wasm)
+        .expect("valid wasm magic header should return structured result");
+    assert!(!mock_res.executed);
+    assert_eq!(mock_res.module_size_bytes, valid_wasm.len());
+    assert!(mock.diagnostics().iter().any(|d| {
+        d.category == WebFeatureCategory::WebAssembly
+            && d.severity == CompatibilitySeverity::Unsupported
+    }));
+}
+
+#[test]
+fn pure_rust_engine_supports_custom_wasm_runtime_and_limits() {
+    use crate::wasm::{WasmBinaryKind, WasmExecutionReport, detect_wasm_binary_kind};
+
+    struct MockInterpreterRuntime;
+
+    impl WasmRuntime for MockInterpreterRuntime {
+        fn runtime_kind(&self) -> WasmRuntimeKind {
+            WasmRuntimeKind::PureRustInterpreter
+        }
+
+        fn execute_module(
+            &self,
+            wasm_bytes: &[u8],
+            limits: &WasmExecutionLimits,
+        ) -> Result<WasmExecutionReport, EngineError> {
+            if wasm_bytes.len() > limits.max_module_bytes {
+                return Err(EngineError::WasmError("module exceeds limit".to_owned()));
+            }
+            let kind = detect_wasm_binary_kind(wasm_bytes)?;
+            assert_eq!(kind, WasmBinaryKind::CoreModule);
+            Ok(WasmExecutionReport {
+                kind,
+                runtime_kind: self.runtime_kind(),
+                module_bytes: wasm_bytes.len(),
+                output: Some("42".to_owned()),
+                diagnostics: Vec::new(),
+            })
+        }
+    }
+
+    let mut engine = PureRustWebEngine::new().with_wasm_runtime(Box::new(MockInterpreterRuntime));
+    assert_eq!(
+        engine.wasm_runtime_kind(),
+        WasmRuntimeKind::PureRustInterpreter
+    );
+
+    let res = engine
+        .execute_wasm(b"\0asm\x01\x00\x00\x00")
+        .expect("custom interpreter runtime should execute core module");
+    assert!(res.executed);
+    assert_eq!(res.module_size_bytes, 8);
+    assert_eq!(res.output.as_deref(), Some("42"));
+    assert!(res.diagnostic.is_none());
+
+    engine.set_wasm_limits(WasmExecutionLimits::default().with_max_module_bytes(8));
+    assert_eq!(engine.wasm_limits().max_module_bytes, 8);
+    assert!(matches!(
+        engine.execute_wasm(b"\0asm\x01\x00\x00\x00\x00"),
+        Err(EngineError::WasmError(_))
+    ));
+}
+
+#[test]
+fn mock_engine_evaluate_script_plays_back_dom_mutation_journal_and_emits_incremental_diff() {
+    let mut mock = MockWebEngine::new();
+    mock.navigate("https://app.example.org/form")
+        .expect("nav should succeed");
+    let _ = mock.sync_mutations(); // establish baseline snapshot
+
+    // Queue InsertNode, SetAttribute, SetText, and MoveNode via MutationJournal playback.
+    let mut feedback_panel = SemanticNode::new(NodeId(10), AriaRole::Region, "Feedback");
+    feedback_panel
+        .attributes
+        .insert("id".to_owned(), "feedback".to_owned());
+    let alert_node = SemanticNode::new(NodeId(11), AriaRole::Alert, "Saving...");
+
+    mock.queue_script_mutations(vec![
+        DomMutation::InsertNode {
+            parent_id: Some(NodeId(1)),
+            index: None,
+            node: feedback_panel,
+        },
+        DomMutation::InsertNode {
+            parent_id: Some(NodeId(10)),
+            index: None,
+            node: alert_node,
+        },
+        DomMutation::SetText {
+            node_id: NodeId(2),
+            text: "Submitting...".to_owned(),
+        },
+        DomMutation::SetAttribute {
+            node_id: NodeId(2),
+            name: "disabled".to_owned(),
+            value: Some("true".to_owned()),
+        },
+    ]);
+
+    let out = mock
+        .evaluate_script("submitForm()")
+        .expect("script eval should succeed");
+    assert!(out.contains("submitForm()"));
+    assert_eq!(mock.pending_mutations_len(), 0);
+
+    let diff1 = mock.sync_mutations();
+    assert_eq!(diff1.added.len(), 2);
+    assert!(diff1.added.iter().any(|n| n.id == NodeId(10)));
+    assert!(diff1.added.iter().any(|n| n.id == NodeId(11)));
+    assert!(
+        diff1
+            .modified
+            .iter()
+            .any(|n| n.id == NodeId(2) && n.text == "Submitting...")
+    );
+
+    // MoveNode and RemoveNode via apply_mutations.
+    let diff2 = mock.apply_mutations(vec![
+        DomMutation::MoveNode {
+            node_id: NodeId(11),
+            new_parent_id: NodeId(1),
+            index: Some(0),
+        },
+        DomMutation::RemoveNode {
+            node_id: NodeId(10),
+        },
+    ]);
+    assert_eq!(diff2.removed, vec![NodeId(10)]);
+    let graph = mock.extract_semantic_graph();
+    assert!(graph.nodes.contains_key(&NodeId(11)));
+    assert_eq!(graph.nodes[&NodeId(1)].children.first(), Some(&NodeId(11)));
+    assert!(!graph.nodes.contains_key(&NodeId(10)));
+}
+
+#[test]
+fn pure_rust_engine_applies_mutation_journal_and_updates_ancestor_hashes() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/items",
+        "<html><head><title>Items</title></head><body><main><button id=\"go\">Go</button></main></body></html>",
+    );
+    let _ = engine.sync_mutations();
+
+    let btn_id = engine
+        .extract_semantic_graph()
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("go"))
+        .expect("button should exist")
+        .id;
+
+    engine.record_mutation(DomMutation::SetText {
+        node_id: btn_id,
+        text: "Running".to_owned(),
+    });
+    assert_eq!(engine.pending_mutations_len(), 1);
+
+    let diff = engine.sync_mutations();
+    assert_eq!(engine.pending_mutations_len(), 0);
+    assert_eq!(diff.modified.len(), 1);
+    assert_eq!(diff.modified[0].id, btn_id);
+    assert_eq!(diff.modified[0].text, "Running");
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn pure_rust_engine_js_host_bindings_flush_mutations_into_semantic_graph() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/js-dom",
+        "<html><head><title>JS DOM</title></head><body><button id=\"cta\">Click</button></body></html>",
+    );
+    let _ = engine.sync_mutations();
+
+    let btn_id = engine
+        .extract_semantic_graph()
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("cta"))
+        .expect("cta button should exist")
+        .id;
+
+    let script = format!(
+        "document.setText({}, 'Clicked'); document.setAttribute({}, 'aria-pressed', 'true'); 'ok'",
+        btn_id.0, btn_id.0
+    );
+    let res = engine
+        .evaluate_script(&script)
+        .expect("script with host bindings should succeed");
+    assert_eq!(res, "ok");
+
+    let diff = engine.sync_mutations();
+    assert_eq!(diff.modified.len(), 1);
+    assert_eq!(diff.modified[0].id, btn_id);
+    assert_eq!(diff.modified[0].text, "Clicked");
+    assert_eq!(
+        diff.modified[0]
+            .attributes
+            .get("aria-pressed")
+            .map(String::as_str),
+        Some("true")
+    );
+}
+
+#[test]
+fn pure_rust_engine_set_viewport_metrics_recomputes_layout_and_set_of_mark_bounds() {
+    let mut engine = PureRustWebEngine::new();
+    assert_eq!(
+        engine.viewport_metrics(),
+        LayoutViewport::new(1280, 720, 1.0, 1.0)
+    );
+
+    engine.load_html(
+        "https://example.org/zoom",
+        r#"<html><body>
+            <h1>Zoom Test</h1>
+            <button>Submit</button>
+        </body></html>"#,
+    );
+    let som_1x = engine.capture_set_of_mark(1280, 720);
+    assert_eq!(som_1x.items.len(), 1);
+    let btn_1x = som_1x.items[0].bounds;
+
+    // Increasing scale_factor and font_scale with the same (width, height) must invalidate
+    // and recompute cached layout & Set-of-Mark bounds immediately.
+    engine.set_viewport_metrics(1280, 720, 2.0, 2.0);
+    assert_eq!(
+        engine.viewport_metrics(),
+        LayoutViewport::new(1280, 720, 2.0, 2.0)
+    );
+
+    let som_2x = engine.capture_set_of_mark(1280, 720);
+    assert_eq!(som_2x.items.len(), 1);
+    let btn_2x = som_2x.items[0].bounds;
+    assert!(btn_2x.height > btn_1x.height);
+    assert!(btn_2x.width > btn_1x.width);
+
+    // Calling backwards-compatible set_viewport preserves scale_factor and font_scale.
+    engine.set_viewport(800, 600);
+    assert_eq!(
+        engine.viewport_metrics(),
+        LayoutViewport::new(800, 600, 2.0, 2.0)
+    );
+
+    // Non-finite and out-of-range inputs are sanitized cleanly.
+    engine.set_viewport_metrics(0, 0, f32::NAN, f32::INFINITY);
+    assert_eq!(
+        engine.viewport_metrics(),
+        LayoutViewport::new(1, 1, 1.0, 1.0)
+    );
+}
+
+fn poll_immediate<T>(mut fut: BoxFuture<'_, T>) -> T {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("expected immediate BoxFuture resolution"),
+    }
+}
+
+#[test]
+fn async_engine_traits_and_adapters_are_send_sync_and_object_safe() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<AsyncMockWebEngine>();
+    assert_send_sync::<AsyncMockWebEngineFactory>();
+    assert_send_sync::<SyncToAsyncEngine<PureRustWebEngine>>();
+    assert_send_sync::<AsyncPureRustWebEngine>();
+    assert_send_sync::<AsyncPureRustWebEngineFactory>();
+    assert_send_sync::<Box<dyn AsyncWebEngineBackend>>();
+    assert_send_sync::<std::sync::Arc<dyn AsyncWebEngineBackend>>();
+
+    let boxed: Box<dyn AsyncWebEngineBackend> = Box::new(AsyncMockWebEngine::new());
+    assert_eq!(
+        poll_immediate(boxed.current_url()).as_deref(),
+        Some("about:blank")
+    );
+}
+
+#[test]
+fn async_mock_and_sync_to_async_recover_cleanly_from_poisoned_locks() {
+    let mock = std::sync::Arc::new(AsyncMockWebEngine::new());
+    let mock_clone = std::sync::Arc::clone(&mock);
+    let _ = std::thread::spawn(move || {
+        mock_clone.with_inner(|_| panic!("intentional poison for test"));
+    })
+    .join();
+    assert!(mock.inner.is_poisoned());
+
+    poll_immediate(mock.navigate("https://example.org/recovered"))
+        .expect("poisoned AsyncMockWebEngine should recover cleanly");
+    assert_eq!(
+        poll_immediate(mock.current_url()).as_deref(),
+        Some("https://example.org/recovered")
+    );
+    assert_eq!(poll_immediate(mock.extract_semantic_graph()).nodes.len(), 2);
+    assert_eq!(
+        poll_immediate(mock.evaluate_script("1 + 1")).expect("script eval"),
+        "mock_eval(1 + 1)"
+    );
+    assert_eq!(poll_immediate(mock.capture_set_of_mark()).items.len(), 1);
+    assert!(poll_immediate(mock.diagnostics()).is_empty());
+
+    let pure = std::sync::Arc::new(AsyncPureRustWebEngine::default());
+    let pure_clone = std::sync::Arc::clone(&pure);
+    let _ = std::thread::spawn(move || {
+        pure_clone.with_inner(|_| panic!("intentional poison for pure engine"));
+    })
+    .join();
+    assert!(pure.inner.is_poisoned());
+
+    poll_immediate(pure.navigate("https://example.org/pure-recovered"))
+        .expect("poisoned AsyncPureRustWebEngine should recover cleanly");
+    assert_eq!(
+        poll_immediate(pure.current_url()).as_deref(),
+        Some("https://example.org/pure-recovered")
+    );
+}
+
+#[test]
+fn async_mock_engine_supports_sync_mutations_and_render_viewport_png() {
+    let engine = AsyncMockWebEngine::new();
+    poll_immediate(engine.navigate("https://example.org/async-mock"))
+        .expect("navigate should succeed");
+
+    let applied = poll_immediate(engine.sync_mutations(&[DomMutation::SetText {
+        node_id: NodeId(2),
+        text: "Updated Async".to_owned(),
+    }]))
+    .expect("sync_mutations should succeed");
+    assert_eq!(applied, 1);
+
+    let graph = poll_immediate(engine.extract_semantic_graph());
+    assert_eq!(graph.nodes[&NodeId(2)].text, "Updated Async");
+
+    let frame = poll_immediate(engine.render_viewport_png(RenderMode::Auto, true))
+        .expect("render_viewport_png should succeed");
+    assert_eq!(frame.width, 1280);
+    assert_eq!(frame.height, 720);
+    assert_eq!(frame.mode_used, RenderMode::CpuSoftware);
+    assert!(frame.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(frame.som_marker_count, 1);
+}
+
+#[test]
+fn concurrent_16_tab_isolation_across_async_mock_and_pure_rust_factories() {
+    const TAB_COUNT: usize = 16;
+
+    let mock_factory = AsyncMockWebEngineFactory::new();
+    let mock_engines: Vec<AsyncMockWebEngine> = (0..TAB_COUNT)
+        .map(|idx| mock_factory.create_engine(idx as u64 + 1))
+        .collect();
+
+    std::thread::scope(|scope| {
+        for (idx, engine) in mock_engines.iter().enumerate() {
+            scope.spawn(move || {
+                let url = format!("https://mock.example.org/tab-{idx}");
+                poll_immediate(engine.navigate(&url)).expect("mock navigate");
+                assert_eq!(
+                    poll_immediate(engine.current_url()).as_deref(),
+                    Some(url.as_str())
+                );
+                let graph = poll_immediate(engine.extract_semantic_graph());
+                assert_eq!(graph.url, url);
+                let res = poll_immediate(engine.evaluate_script(&format!("tab_{idx}")))
+                    .expect("mock eval");
+                assert_eq!(res, format!("mock_eval(tab_{idx})"));
+            });
+        }
+    });
+
+    let pure_factory = AsyncPureRustWebEngineFactory::new();
+    let pure_engines: Vec<AsyncPureRustWebEngine> = (0..TAB_COUNT)
+        .map(|idx| pure_factory.create_engine(idx as u64 + 100))
+        .collect();
+
+    std::thread::scope(|scope| {
+        for (idx, engine) in pure_engines.iter().enumerate() {
+            scope.spawn(move || {
+                let url = format!("https://pure.example.org/tab-{idx}");
+                poll_immediate(engine.navigate(&url)).expect("pure navigate");
+                assert_eq!(
+                    poll_immediate(engine.current_url()).as_deref(),
+                    Some(url.as_str())
+                );
+                let graph = poll_immediate(engine.extract_semantic_graph());
+                assert_eq!(graph.url, url);
+
+                #[cfg(feature = "js")]
+                {
+                    let setup = format!("globalThis.tabKey = {idx}; globalThis.tabKey");
+                    assert_eq!(
+                        poll_immediate(engine.evaluate_script(&setup)).expect("js set"),
+                        idx.to_string()
+                    );
+                    assert_eq!(
+                        poll_immediate(engine.evaluate_script("globalThis.tabKey"))
+                            .expect("js read"),
+                        idx.to_string()
+                    );
+                }
+                #[cfg(not(feature = "js"))]
+                {
+                    assert!(matches!(
+                        poll_immediate(engine.evaluate_script("1 + 1")),
+                        Err(EngineError::ScriptError(_))
+                    ));
+                }
+            });
+        }
+    });
+
+    // Verify post-concurrency isolation: every tab still retains its own URL and state.
+    for (idx, engine) in pure_engines.iter().enumerate() {
+        let expected = format!("https://pure.example.org/tab-{idx}");
+        assert_eq!(
+            poll_immediate(engine.current_url()).as_deref(),
+            Some(expected.as_str())
+        );
+        #[cfg(feature = "js")]
+        assert_eq!(
+            poll_immediate(engine.evaluate_script("globalThis.tabKey")).expect("js verify"),
+            idx.to_string()
+        );
+    }
+}

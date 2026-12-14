@@ -22,12 +22,18 @@ pub const MAX_DOM_DEPTH: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CssWhiteSpace {
+    /// Collapse whitespace sequences and wrap lines normally (`normal`).
     #[default]
     Normal,
+    /// Collapse whitespace sequences without wrapping lines (`nowrap`).
     Nowrap,
+    /// Preserve whitespace and line breaks literally without wrapping (`pre`).
     Pre,
+    /// Preserve whitespace and line breaks while allowing line wrapping (`pre-wrap`).
     PreWrap,
+    /// Collapse horizontal spaces while preserving explicit line breaks (`pre-line`).
     PreLine,
+    /// Preserve all whitespace and allow line breaks after any space (`break-spaces`).
     BreakSpaces,
 }
 
@@ -57,12 +63,18 @@ impl CssWhiteSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CssDisplay {
+    /// Block-level box (`block`, `list-item`, `table`, etc.).
     #[default]
     Block,
+    /// Inline box (`inline`).
     Inline,
+    /// Inline-level block container (`inline-block`).
     InlineBlock,
+    /// Flexible box container (`flex`, `inline-flex`).
     Flex,
+    /// CSS Grid container (`grid`, `inline-grid`).
     Grid,
+    /// Element and subtree are omitted from layout and semantic trees (`none`).
     None,
 }
 
@@ -85,14 +97,23 @@ impl CssDisplay {
 /// Computed CSS properties for a DOM element.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputedStyle {
+    /// Computed `display` box mode.
     pub display: CssDisplay,
+    /// Whether `visibility: hidden` or `visibility: collapse` is active.
     pub visibility_hidden: bool,
+    /// Computed `white-space` handling mode (inherited).
     pub white_space: CssWhiteSpace,
+    /// Computed `font-family` stack, if specified or inherited.
     pub font_family: Option<String>,
+    /// Explicit computed `width` in CSS pixels, if specified.
     pub width_px: Option<f32>,
+    /// Explicit computed `height` in CSS pixels, if specified.
     pub height_px: Option<f32>,
+    /// `true` for row flex direction; `false` for column flex direction.
     pub flex_direction_row: bool,
+    /// Uniform computed `padding` in CSS pixels.
     pub padding_px: f32,
+    /// Uniform computed `margin` in CSS pixels.
     pub margin_px: f32,
 }
 
@@ -154,8 +175,11 @@ impl ComputedStyle {
 /// Element payload inside a [`DomNode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementData {
+    /// Lowercased HTML tag name (e.g., `"div"`, `"button"`, `"a"`).
     pub tag_name: String,
+    /// Element attributes keyed by lowercased attribute name.
     pub attributes: BTreeMap<String, String>,
+    /// Optional document-fragment root ID for `<template>` elements.
     pub template_contents: Option<DomNodeId>,
 }
 
@@ -183,37 +207,57 @@ impl ElementData {
 /// Kind of node stored in [`DomDocument`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomNodeData {
+    /// Root document container node.
     Document,
-    Doctype { name: String },
+    /// HTML DOCTYPE declaration node.
+    Doctype {
+        /// Declared document type name (e.g., `"html"`).
+        name: String,
+    },
+    /// HTML element node with tag name and attributes.
     Element(ElementData),
+    /// Character data text node.
     Text(String),
+    /// HTML comment node.
     Comment(String),
 }
 
 /// Arena-allocated DOM node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DomNode {
+    /// Unique arena index of this node within [`DomDocument::nodes`].
     pub id: DomNodeId,
+    /// Parent node index, or `None` for the document root.
     pub parent: Option<DomNodeId>,
+    /// Ordered child node indices.
     pub children: Vec<DomNodeId>,
+    /// Node payload distinguishing elements, text, comments, and document roots.
     pub data: DomNodeData,
+    /// Cascaded and inherited CSS [`ComputedStyle`] for this node.
     pub computed_style: ComputedStyle,
 }
 
 /// Simple parsed CSS rule (`selector { prop: val; ... }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssRule {
+    /// Raw CSS selector list preceding the declaration block.
     pub selector: String,
+    /// Ordered `(property, value)` declarations parsed from the rule body.
     pub declarations: Vec<(String, String)>,
 }
 
 /// Arena-backed Pure-Rust HTML5 document with computed CSS styles.
 #[derive(Debug, Clone)]
 pub struct DomDocument {
+    /// Arena index of the root [`DomNodeData::Document`] node.
     pub root: DomNodeId,
+    /// Flat arena storage of all parsed [`DomNode`] instances.
     pub nodes: Vec<DomNode>,
+    /// Raw CSS text collected from `<style>` elements.
     pub stylesheets: Vec<String>,
+    /// Raw JavaScript source text collected from inline `<script>` elements.
     pub scripts: Vec<String>,
+    /// Non-fatal HTML5 parse errors reported by `html5ever`.
     pub parse_errors: Vec<String>,
 }
 

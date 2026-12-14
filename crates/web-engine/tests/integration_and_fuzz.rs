@@ -1,3 +1,5 @@
+//! Integration and deterministic fuzz tests for the `web-engine` crate.
+
 #[cfg(feature = "adblock")]
 use web_engine::{AdblockContentBlocker, ContentBlocker};
 #[cfg(feature = "js")]

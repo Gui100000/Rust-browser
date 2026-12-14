@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 /// Result of checking a network request against a [`ContentBlocker`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockDecision {
+    /// Whether the network request should be blocked.
     pub blocked: bool,
+    /// Optional filter rule or fail-closed reason that triggered a block.
     pub matched_filter: Option<String>,
+    /// Optional exception rule that overrode a matching block filter.
     pub exception: Option<String>,
 }
 

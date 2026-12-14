@@ -1,3 +1,7 @@
+//! AI-native DOM/ARIA semantic graph, canonical [`AriaStates`], quantized bounds hashing,
+//! deterministic recursive Merkle [`SemanticDiff`], and token-budgeted [`SemanticGraph::project_compact`]
+//! views.
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -14,38 +18,69 @@ pub struct NodeId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AriaRole {
+    /// Root document or page body (`<html>`, `<body>`, `role="document"`).
     Document,
+    /// Section heading (`<h1>`–`<h6>`, `role="heading"`).
     Heading,
+    /// Paragraph text block (`<p>`, `role="paragraph"`).
     Paragraph,
+    /// Hyperlink (`<a href="...">`, `role="link"`).
     Link,
+    /// Interactive push button (`<button>`, `<input type="submit">`, `role="button"`).
     Button,
+    /// Editable text input (`<input type="text">`, `<textarea>`, `role="textbox"`).
     TextBox,
+    /// Preformatted or inline source code block (`<pre>`, `<code>`, `role="code"`).
     CodeBlock,
+    /// Graphical image (`<img>`, `role="img"`).
     Image,
+    /// Navigation landmark (`<nav>`, `role="navigation"`).
     Navigation,
+    /// Generic landmark region (`<section>`, `<aside>`, `role="region"`).
     Region,
+    /// Generic structural container with no stronger semantic role (`<div>`, `<span>`).
     #[default]
     Generic,
+    /// Ordered or unordered list container (`<ul>`, `<ol>`, `role="list"`).
     List,
+    /// Single item within a list (`<li>`, `role="listitem"`).
     ListItem,
+    /// Two-state or tri-state checkable control (`<input type="checkbox">`, `role="checkbox"`).
     #[serde(alias = "checkbox")]
     CheckBox,
+    /// Mutually exclusive radio button (`<input type="radio">`, `role="radio"`).
     Radio,
+    /// Dropdown or composite selection control (`<select>`, `role="combobox"`, `role="listbox"`).
     ComboBox,
+    /// Tabular data container (`<table>`, `role="table"`, `role="grid"`).
     Table,
+    /// Row within a table or grid (`<tr>`, `role="row"`).
     Row,
+    /// Data or header cell within a table row (`<td>`, `<th>`, `role="cell"`).
     Cell,
+    /// Form landmark container (`<form>`, `role="form"`).
     Form,
+    /// Primary content landmark (`<main>`, `role="main"`).
     Main,
+    /// Site-wide header landmark (`<header>`, `role="banner"`).
     Banner,
+    /// Site-wide footer landmark (`<footer>`, `role="contentinfo"`).
     ContentInfo,
+    /// Search landmark (`<search>`, `role="search"`).
     Search,
+    /// Self-contained composition (`<article>`, `role="article"`).
     Article,
+    /// Modal or non-modal dialog (`<dialog>`, `role="dialog"`, `role="alertdialog"`).
     Dialog,
+    /// Assertive live alert message (`role="alert"`).
     Alert,
+    /// Polite live status message (`<output>`, `role="status"`).
     Status,
+    /// Interactive tab header within a tab list (`role="tab"`).
     Tab,
+    /// Container of [`AriaRole::Tab`] controls (`role="tablist"`).
     TabList,
+    /// Content panel associated with an active tab (`role="tabpanel"`).
     TabPanel,
 }
 
@@ -220,9 +255,12 @@ impl AriaRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AriaLive {
+    /// Updates are not announced automatically (`aria-live="off"`).
     #[default]
     Off,
+    /// Updates are announced at the next graceful pause (`aria-live="polite"`).
     Polite,
+    /// Updates interrupt immediately to alert the user (`aria-live="assertive"`).
     Assertive,
 }
 
@@ -261,24 +299,34 @@ const fn is_false(value: &bool) -> bool {
 /// Typed WAI-ARIA states and properties for a [`SemanticNode`] (WCAG 2.2 SC 4.1.2 & 4.1.3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct AriaStates {
+    /// Checked state for checkboxes, switches, or radio buttons (`aria-checked` / `checked`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
+    /// Expansion state for collapsible controls (`aria-expanded`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded: Option<bool>,
+    /// Whether the control is disabled (`aria-disabled` / `disabled`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
+    /// Whether the node currently holds keyboard focus (`aria-focused` / `focused`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub focused: bool,
+    /// Selection state for tabs, options, or grid cells (`aria-selected`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<bool>,
+    /// Whether user input is required before form submission (`aria-required` / `required`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub required: bool,
+    /// Whether the node is hidden from assistive technologies (`aria-hidden` / `hidden`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
+    /// Hierarchical heading or tree level (`aria-level`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<u8>,
+    /// Current control value (`aria-valuenow` / `value`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Live region politeness level (`aria-live`, or implicit from [`AriaRole::Alert`]/[`AriaRole::Status`]).
     #[serde(default, skip_serializing_if = "AriaLive::is_off")]
     pub live: AriaLive,
 }
@@ -370,18 +418,26 @@ fn parse_html_bool(value: &str) -> bool {
 /// Logical layout bounding box used for Set-of-Mark visual grounding.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BoundingBox {
+    /// Horizontal offset from the viewport origin in CSS pixels.
     pub x: f32,
+    /// Vertical offset from the viewport origin in CSS pixels.
     pub y: f32,
+    /// Box width in CSS pixels.
     pub width: f32,
+    /// Box height in CSS pixels.
     pub height: f32,
 }
 
 /// Extracted navigation hyperlink from a [`SemanticGraph`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavigationLink {
+    /// Stable [`NodeId`] of the link node in the [`SemanticGraph`].
     pub node_id: NodeId,
+    /// Target `href` attribute value.
     pub href: String,
+    /// Accessible link text.
     pub text: String,
+    /// Optional `rel` link relationship attribute.
     pub rel: Option<String>,
 }
 
@@ -414,11 +470,17 @@ impl TokenBudgetFilter {
 /// Compact semantic node containing ARIA role, text, essential attributes, and children.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticNode {
+    /// Stable identifier of this node within its owning [`SemanticGraph`].
     pub id: NodeId,
+    /// Canonical [`AriaRole`] inferred from HTML semantics or explicit `role` attributes.
     pub role: AriaRole,
+    /// Accessible name, label, or preserved code text of this node.
     pub text: String,
+    /// Essential HTML and canonical ARIA attributes retained for agents and accessibility.
     pub attributes: BTreeMap<String, String>,
+    /// Ordered child [`NodeId`] references.
     pub children: Vec<NodeId>,
+    /// Optional logical layout [`BoundingBox`] for Set-of-Mark visual grounding.
     pub bounds: Option<BoundingBox>,
 }
 
@@ -562,10 +624,15 @@ impl SemanticNode {
 /// Incremental diff between two [`SemanticGraph`] snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticDiff {
+    /// Deterministic Merkle root hash of the previous [`SemanticGraph`].
     pub previous_root_hash: u64,
+    /// Deterministic Merkle root hash of the current [`SemanticGraph`].
     pub current_root_hash: u64,
+    /// Nodes present in the current graph that were absent in the previous graph.
     pub added: Vec<SemanticNode>,
+    /// Identifiers of nodes present in the previous graph that were removed.
     pub removed: Vec<NodeId>,
+    /// Nodes whose content, [`AriaStates`], or quantized [`BoundingBox`] changed.
     pub modified: Vec<SemanticNode>,
 }
 
@@ -609,14 +676,36 @@ impl SemanticDiff {
 /// Prefer [`SemanticGraph::upsert_node`] and [`SemanticGraph::remove_node`] when mutating nodes so
 /// the internal per-node hash cache stays synchronized. After direct mutations to `nodes`, call
 /// [`SemanticGraph::rebuild_hash_cache`] to refresh cached hashes.
+///
+/// # Examples
+///
+/// ```rust
+/// use web_engine::{AriaRole, NodeId, SemanticGraph, SemanticNode};
+///
+/// let mut v1 = SemanticGraph::new("https://example.org", "Inbox");
+/// v1.upsert_node(SemanticNode::new(NodeId(1), AriaRole::Button, "Refresh"));
+///
+/// let mut v2 = v1.clone();
+/// v2.upsert_node(SemanticNode::new(NodeId(1), AriaRole::Button, "Refreshing..."));
+///
+/// let diff = v1.diff(&v2);
+/// assert!(!diff.is_empty());
+/// assert_eq!(diff.modified.len(), 1);
+/// assert_eq!(diff.modified[0].text, "Refreshing...");
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SemanticGraph {
+    /// Active page URL associated with this semantic snapshot.
     pub url: String,
+    /// Document title associated with this semantic snapshot.
     pub title: String,
+    /// Optional root [`NodeId`] of the extracted semantic tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<NodeId>,
+    /// Optional [`NodeId`] of the currently focused semantic node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_id: Option<NodeId>,
+    /// All semantic nodes in deterministic [`NodeId`] order.
     pub nodes: BTreeMap<NodeId, SemanticNode>,
     #[serde(skip)]
     node_hashes: BTreeMap<NodeId, u64>,
@@ -1021,6 +1110,23 @@ impl SemanticGraph {
     /// Projects a compact, token-budgeted [`SemanticGraph`] by omitting hidden nodes, stripping
     /// default ARIA attributes, and pruning low-priority non-interactive subtrees when over
     /// `budget_tokens`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use web_engine::{AriaRole, AriaStates, NodeId, SemanticGraph, SemanticNode};
+    ///
+    /// let mut graph = SemanticGraph::new("https://example.org", "Checkout");
+    /// graph.upsert_node(SemanticNode::new(NodeId(1), AriaRole::Button, "Pay Now"));
+    /// graph.upsert_node(
+    ///     SemanticNode::new(NodeId(2), AriaRole::Generic, "Hidden helper")
+    ///         .with_aria_states(&AriaStates { hidden: true, ..AriaStates::default() }),
+    /// );
+    ///
+    /// let compact = graph.project_compact(256);
+    /// assert!(compact.nodes.contains_key(&NodeId(1)));
+    /// assert!(!compact.nodes.contains_key(&NodeId(2)));
+    /// ```
     #[must_use]
     pub fn project_compact(&self, budget_tokens: usize) -> Self {
         let mut view = Self::new(self.url.clone(), self.title.clone());

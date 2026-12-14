@@ -51,7 +51,9 @@ impl Default for JsExecutionLimits {
 /// Page metadata exposed to the JavaScript execution context.
 #[derive(Debug, Clone, Default)]
 pub struct JsPageContext {
+    /// Active document URL exposed via `location.href` and `document.URL`.
     pub url: String,
+    /// Active document title exposed via `document.title`.
     pub title: String,
 }
 

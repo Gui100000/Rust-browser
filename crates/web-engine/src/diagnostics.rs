@@ -1,3 +1,8 @@
+//! Structured web platform compatibility diagnostics for parsed HTML, CSS, and scripts.
+//!
+//! Ensures unsupported legacy APIs, non-standard CSS, proprietary DRM/EME calls, and
+//! WebAssembly references are surfaced explicitly rather than failing silently.
+
 use serde::{Deserialize, Serialize};
 
 use crate::dom::{DomDocument, DomNodeData};
@@ -6,8 +11,11 @@ use crate::dom::{DomDocument, DomNodeData};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompatibilitySeverity {
+    /// Informational notice about an optional or notable web platform feature.
     Info,
+    /// Deprecated or degraded feature that may render or behave differently.
     Warning,
+    /// Unsupported feature that cannot be executed by the Pure-Rust engine.
     Unsupported,
 }
 
@@ -15,23 +23,55 @@ pub enum CompatibilitySeverity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebFeatureCategory {
+    /// Legacy or removed browser APIs and plugin elements (e.g., `document.write`, `<embed>`).
     LegacyWebApi,
+    /// Vendor-prefixed or non-standard CSS syntax (e.g., `-webkit-box`, `expression(`).
     NonStandardCss,
+    /// Proprietary Encrypted Media Extensions (EME) / DRM key systems (Widevine, FairPlay, PlayReady).
     ProprietaryDrm,
+    /// WebAssembly module references or instantiation calls.
     WebAssembly,
 }
 
 /// Structured diagnostic emitted when a page relies on unsupported or degraded features.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompatibilityDiagnostic {
+    /// High-level feature category that triggered this diagnostic.
     pub category: WebFeatureCategory,
+    /// Impact severity of the detected feature.
     pub severity: CompatibilitySeverity,
+    /// Specific API, CSS token, or element name that matched.
     pub feature: String,
+    /// Human-readable explanation and remediation guidance.
     pub message: String,
 }
 
 /// Analyzes parsed HTML documents, CSS stylesheets, and inline scripts for unsupported
 /// or non-standard web platform features so the engine never fails silently.
+///
+/// # Examples
+///
+/// ```rust
+/// use web_engine::{
+///     CompatibilityAnalyzer, CompatibilitySeverity, DomDocument, WebFeatureCategory,
+/// };
+///
+/// let html = r#"<html><head>
+///     <style>.legacy { display: -webkit-box; }</style>
+///     <script>navigator.requestMediaKeySystemAccess("com.widevine.alpha", []);</script>
+/// </head><body></body></html>"#;
+///
+/// let doc = DomDocument::parse_html(html);
+/// let diagnostics = CompatibilityAnalyzer::analyze_document(&doc);
+///
+/// assert!(diagnostics.iter().any(|d| {
+///     d.category == WebFeatureCategory::NonStandardCss && d.feature == "-webkit-box"
+/// }));
+/// assert!(diagnostics.iter().any(|d| {
+///     d.category == WebFeatureCategory::ProprietaryDrm
+///         && d.severity == CompatibilitySeverity::Unsupported
+/// }));
+/// ```
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CompatibilityAnalyzer;
 

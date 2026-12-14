@@ -1,3 +1,7 @@
+//! Pure-Rust web engine backend trait ([`WebEngineBackend`]), concrete implementation
+//! ([`PureRustWebEngine`]), deterministic test double ([`MockWebEngine`]), SSRF-hardened
+//! [`EngineNavigationPolicy`], and viewport-clipped [`SetOfMarkOverlay`] visual grounding.
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -20,15 +24,29 @@ use crate::semantic::{
 /// Errors produced by a [`WebEngineBackend`] implementation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EngineError {
+    /// Navigation to a target URL was rejected by policy, blocked, or failed to load.
     #[error("navigation failed for {url}: {reason}")]
-    NavigationFailed { url: String, reason: String },
+    NavigationFailed {
+        /// Target URL (or `"<redacted>"` when blocked by SSRF/navigation policy).
+        url: String,
+        /// Human-readable reason explaining why navigation failed.
+        reason: String,
+    },
 
+    /// A network or document request was blocked by an active content-blocking rule.
     #[error("request blocked for {url} by rule {rule}")]
-    RequestBlocked { url: String, rule: String },
+    RequestBlocked {
+        /// Request URL that matched the blocking rule.
+        url: String,
+        /// Filter rule or identifier that blocked the request.
+        rule: String,
+    },
 
+    /// JavaScript evaluation failed due to a syntax error, runtime exception, limit breach, or disabled runtime.
     #[error("script evaluation failed: {0}")]
     ScriptError(String),
 
+    /// WebAssembly module validation or execution failed.
     #[error("WebAssembly execution failed: {0}")]
     WasmError(String),
 }
@@ -82,6 +100,22 @@ fn push_diagnostic_dedup(
 /// Enforces scheme allowlists (`http://`, `https://`, and exact `about:blank` by default),
 /// blocks private/loopback/metadata/CGNAT/ULA/IPv4-mapped-IPv6 targets, and optionally allows
 /// canonicalized `file://` paths contained within explicitly allowlisted directories.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::net::{IpAddr, Ipv4Addr};
+/// use web_engine::{EngineNavigationPolicy, PureRustWebEngine, WebEngineBackend};
+///
+/// let policy = EngineNavigationPolicy::default();
+/// assert!(policy.validate_resolved_ip(&IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))).is_ok());
+/// assert!(policy.validate_resolved_ip(&IpAddr::V4(Ipv4Addr::LOCALHOST)).is_err());
+/// assert!(policy.validate_resolved_ip(&IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))).is_err());
+///
+/// let mut engine = PureRustWebEngine::new().with_navigation_policy(policy);
+/// assert!(engine.navigate("http://127.0.0.1/admin").is_err());
+/// assert!(engine.navigate("https://example.org").is_ok());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineNavigationPolicy {
     /// Whether exact `about:blank` navigation is permitted.
@@ -372,24 +406,76 @@ fn escape_html(input: &str) -> String {
 /// Single Set-of-Mark visual grounding label linking a numeric mark ID to a semantic node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetOfMarkItem {
+    /// 1-based sequential overlay badge index rendered for visual grounding.
     pub mark_id: u32,
+    /// Stable [`NodeId`] of the corresponding node in the active [`SemanticGraph`].
     pub node_id: NodeId,
+    /// Viewport-clipped logical bounding box of the interactive element.
     pub bounds: BoundingBox,
+    /// Canonical [`AriaRole`] of the interactive element.
     #[serde(default)]
     pub role: AriaRole,
+    /// Accessible label or text content associated with the element.
     #[serde(default)]
     pub label: String,
 }
 
-/// Visual grounding overlay containing indexed bounding boxes for interactive elements.
+/// Visual grounding overlay containing indexed, viewport-clipped bounding boxes for interactive elements.
+///
+/// # Examples
+///
+/// ```rust
+/// use web_engine::{AriaRole, PureRustWebEngine, WebEngineBackend};
+///
+/// let mut engine = PureRustWebEngine::new();
+/// engine.load_html(
+///     "https://example.org",
+///     r#"<html><body>
+///         <button style="width: 140px; height: 40px;">Continue</button>
+///         <a href="/docs">Docs</a>
+///     </body></html>"#,
+/// );
+///
+/// let overlay = engine.capture_set_of_mark(1280, 720);
+/// assert_eq!(overlay.viewport_width, 1280);
+/// assert_eq!(overlay.viewport_height, 720);
+/// assert_eq!(overlay.items.len(), 2);
+/// assert!(overlay.items.iter().any(|item| item.role == AriaRole::Button && item.label == "Continue"));
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SetOfMarkOverlay {
+    /// Logical viewport width in CSS pixels used when clipping mark boxes.
     pub viewport_width: u32,
+    /// Logical viewport height in CSS pixels used when clipping mark boxes.
     pub viewport_height: u32,
+    /// Ordered list of visible interactive [`SetOfMarkItem`] entries within the viewport.
     pub items: Vec<SetOfMarkItem>,
 }
 
 /// Modular trait encapsulating concrete Pure-Rust web engines (`html5ever` + `taffy` + `boa_engine`).
+///
+/// # Examples
+///
+/// ```rust
+/// use web_engine::{PureRustWebEngine, WebEngineBackend};
+///
+/// let mut engine = PureRustWebEngine::new();
+/// engine.load_html(
+///     "https://example.org/app",
+///     r#"<html><head><title>Demo</title></head><body><button>Save</button></body></html>"#,
+/// );
+///
+/// // Synchronize initial snapshot and verify adblock toggle & Wasm magic validation.
+/// let initial_diff = engine.sync_mutations();
+/// assert!(!initial_diff.is_empty());
+///
+/// engine.set_adblock_enabled(false);
+/// assert!(!engine.adblock_enabled());
+///
+/// let wasm = engine.execute_wasm(b"\0asm\x01\x00\x00\x00").expect("valid wasm header");
+/// assert!(!wasm.executed);
+/// assert_eq!(wasm.module_size_bytes, 8);
+/// ```
 pub trait WebEngineBackend: Send + Sync {
     /// Navigates the active engine instance to `url`.
     fn navigate(&mut self, url: &str) -> Result<(), EngineError>;

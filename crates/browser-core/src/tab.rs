@@ -3,13 +3,17 @@
 //! Provides the [`TabManager`] trait and pure in-memory [`InMemoryTabManager`] implementation
 //! enforcing [`NavigationPolicy`] validation on every tab creation and URL update.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::current_utc_timestamp_ms;
 use crate::error::CoreError;
 use crate::url_policy::NavigationPolicy;
+
+/// Default maximum number of navigation history entries retained per tab.
+pub const DEFAULT_MAX_TAB_HISTORY_ENTRIES: usize = 128;
 
 /// Unique identifier for a browser tab within a shared session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -69,6 +73,30 @@ pub struct TabSummary {
     /// Isolated storage and cookie-jar partition identifier assigned to this tab.
     #[serde(default = "default_storage_partition")]
     pub storage_partition: StoragePartitionId,
+}
+
+/// Single navigation entry recorded in a tab's back/forward history stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabHistoryEntry {
+    /// Validated URL recorded for this navigation entry.
+    pub url: String,
+    /// Display title associated with this navigation entry.
+    pub title: String,
+    /// UTC timestamp in milliseconds when this entry was recorded.
+    pub visited_at_ms: u64,
+}
+
+/// Point-in-time snapshot of a tab's back/forward navigation stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabHistorySnapshot {
+    /// Retained navigation entries ordered from oldest to newest.
+    pub entries: Vec<TabHistoryEntry>,
+    /// Zero-based index of the active entry within [`Self::entries`].
+    pub current_index: usize,
+    /// Whether navigating backward is currently possible.
+    pub can_go_back: bool,
+    /// Whether navigating forward is currently possible.
+    pub can_go_forward: bool,
 }
 
 /// Category selection for scoped browsing data erasure.
@@ -208,6 +236,92 @@ pub trait TabManager: Send + Sync {
     /// Validates and updates the URL of the tab identified by `id`.
     fn update_tab_url(&mut self, id: TabId, url: impl Into<String>) -> Result<(), CoreError>;
 
+    /// Navigates the tab identified by `id` to `url`, validating the target against the
+    /// active [`NavigationPolicy`], clearing forward history entries, and appending to the
+    /// bounded per-tab history stack.
+    ///
+    /// Default implementation delegates to [`Self::update_tab_url`] for backwards compatibility
+    /// with external [`TabManager`] implementations.
+    fn navigate_tab(&mut self, id: TabId, url: impl Into<String>) -> Result<(), CoreError> {
+        self.update_tab_url(id, url)
+    }
+
+    /// Moves the tab identified by `id` one step backward in its navigation history stack.
+    ///
+    /// Returns `Ok(Some(url))` with the newly active URL when backward navigation succeeds,
+    /// `Ok(None)` when already at the oldest entry, or `Err(CoreError::TabNotFound)` if the
+    /// tab does not exist.
+    fn go_back(&mut self, id: TabId) -> Result<Option<String>, CoreError> {
+        if self.get_tab(id).is_none() {
+            return Err(CoreError::TabNotFound(id));
+        }
+        Ok(None)
+    }
+
+    /// Moves the tab identified by `id` one step forward in its navigation history stack.
+    ///
+    /// Returns `Ok(Some(url))` with the newly active URL when forward navigation succeeds,
+    /// `Ok(None)` when already at the newest entry, or `Err(CoreError::TabNotFound)` if the
+    /// tab does not exist.
+    fn go_forward(&mut self, id: TabId) -> Result<Option<String>, CoreError> {
+        if self.get_tab(id).is_none() {
+            return Err(CoreError::TabNotFound(id));
+        }
+        Ok(None)
+    }
+
+    /// Returns `true` if the tab identified by `id` can navigate backward.
+    fn can_go_back(&self, _id: TabId) -> bool {
+        false
+    }
+
+    /// Returns `true` if the tab identified by `id` can navigate forward.
+    fn can_go_forward(&self, _id: TabId) -> bool {
+        false
+    }
+
+    /// Returns a point-in-time [`TabHistorySnapshot`] for the tab identified by `id`, if it exists.
+    fn tab_history_snapshot(&self, id: TabId) -> Option<TabHistorySnapshot> {
+        let tab = self.get_tab(id)?;
+        Some(TabHistorySnapshot {
+            entries: vec![TabHistoryEntry {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                visited_at_ms: 0,
+            }],
+            current_index: 0,
+            can_go_back: false,
+            can_go_forward: false,
+        })
+    }
+
+    /// Updates whether the tab identified by `id` is currently loading.
+    ///
+    /// Setting `loading = true` transitions the tab to [`TabState::Loading`]. Setting
+    /// `loading = false` transitions a [`TabState::Loading`] tab back to [`TabState::Ready`]
+    /// without overwriting non-loading states such as [`TabState::WaitingForHuman`] or
+    /// [`TabState::Error`].
+    fn set_tab_loading(&mut self, id: TabId, loading: bool) -> Result<(), CoreError> {
+        let current_state = self
+            .get_tab(id)
+            .ok_or(CoreError::TabNotFound(id))?
+            .state
+            .clone();
+        if loading {
+            self.set_tab_state(id, TabState::Loading)
+        } else if current_state == TabState::Loading {
+            self.set_tab_state(id, TabState::Ready)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Returns `true` if the tab identified by `id` exists and is currently in [`TabState::Loading`].
+    fn is_tab_loading(&self, id: TabId) -> bool {
+        self.get_tab(id)
+            .is_some_and(|tab| tab.state == TabState::Loading)
+    }
+
     /// Updates the [`TabState`] of the tab identified by `id`.
     fn set_tab_state(&mut self, id: TabId, state: TabState) -> Result<(), CoreError>;
 
@@ -259,6 +373,79 @@ pub trait TabManager: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TabHistoryStack {
+    entries: VecDeque<TabHistoryEntry>,
+    current_index: usize,
+}
+
+impl TabHistoryStack {
+    fn new(url: String, title: String) -> Self {
+        let mut entries = VecDeque::with_capacity(8);
+        entries.push_back(TabHistoryEntry {
+            url,
+            title,
+            visited_at_ms: current_utc_timestamp_ms(),
+        });
+        Self {
+            entries,
+            current_index: 0,
+        }
+    }
+
+    fn navigate(&mut self, url: String, max_entries: usize) {
+        let cap = max_entries.max(1);
+        // Clear any forward history entries beyond the current cursor.
+        self.entries.truncate(self.current_index.saturating_add(1));
+        self.entries.push_back(TabHistoryEntry {
+            title: url.clone(),
+            url,
+            visited_at_ms: current_utc_timestamp_ms(),
+        });
+        while self.entries.len() > cap {
+            self.entries.pop_front();
+        }
+        self.current_index = self.entries.len().saturating_sub(1);
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.current_index > 0
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.current_index.saturating_add(1) < self.entries.len()
+    }
+
+    fn go_back(&mut self) -> Option<String> {
+        if !self.can_go_back() {
+            return None;
+        }
+        self.current_index -= 1;
+        self.entries
+            .get(self.current_index)
+            .map(|entry| entry.url.clone())
+    }
+
+    fn go_forward(&mut self) -> Option<String> {
+        if !self.can_go_forward() {
+            return None;
+        }
+        self.current_index += 1;
+        self.entries
+            .get(self.current_index)
+            .map(|entry| entry.url.clone())
+    }
+
+    fn snapshot(&self) -> TabHistorySnapshot {
+        TabHistorySnapshot {
+            entries: self.entries.iter().cloned().collect(),
+            current_index: self.current_index,
+            can_go_back: self.can_go_back(),
+            can_go_forward: self.can_go_forward(),
+        }
+    }
+}
+
 /// Pure in-memory [`TabManager`] suitable for Desktop, Tablet, Phone, and Headless runtimes.
 #[derive(Debug, Clone)]
 pub struct InMemoryTabManager {
@@ -268,6 +455,8 @@ pub struct InMemoryTabManager {
     next_id: u64,
     active_tab_id: Option<TabId>,
     tabs: BTreeMap<TabId, TabSummary>,
+    history: BTreeMap<TabId, TabHistoryStack>,
+    max_history_per_tab: usize,
     navigation_policy: NavigationPolicy,
 }
 
@@ -283,6 +472,8 @@ impl InMemoryTabManager {
             next_id: 1,
             active_tab_id: None,
             tabs: BTreeMap::new(),
+            history: BTreeMap::new(),
+            max_history_per_tab: DEFAULT_MAX_TAB_HISTORY_ENTRIES,
             navigation_policy: NavigationPolicy::default(),
         }
     }
@@ -292,6 +483,19 @@ impl InMemoryTabManager {
     pub fn with_navigation_policy(mut self, policy: NavigationPolicy) -> Self {
         self.navigation_policy = policy;
         self
+    }
+
+    /// Configures the maximum number of history entries retained per tab (clamped to at least 1).
+    #[must_use]
+    pub fn with_max_history_per_tab(mut self, max_entries: usize) -> Self {
+        self.max_history_per_tab = max_entries.max(1);
+        self
+    }
+
+    /// Returns the configured per-tab navigation history capacity.
+    #[must_use]
+    pub const fn max_history_per_tab(&self) -> usize {
+        self.max_history_per_tab
     }
 
     /// Returns a shared reference to the active [`NavigationPolicy`].
@@ -320,13 +524,15 @@ impl InMemoryTabManager {
         let summary = TabSummary {
             id,
             title: url.clone(),
-            url,
+            url: url.clone(),
             state: TabState::Ready,
             active: true,
             parent_id,
             expanded: true,
             storage_partition,
         };
+        self.history
+            .insert(id, TabHistoryStack::new(url.clone(), url));
         self.tabs.insert(id, summary);
         self.active_tab_id = Some(id);
         Ok(id)
@@ -364,6 +570,7 @@ impl TabManager for InMemoryTabManager {
 
     fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
         let removed = self.tabs.remove(&id).ok_or(CoreError::TabNotFound(id))?;
+        self.history.remove(&id);
         for tab in self.tabs.values_mut() {
             if tab.parent_id == Some(id) {
                 tab.parent_id = removed.parent_id;
@@ -394,9 +601,75 @@ impl TabManager for InMemoryTabManager {
     fn update_tab_url(&mut self, id: TabId, url: impl Into<String>) -> Result<(), CoreError> {
         let raw_url = url.into();
         let validated = self.navigation_policy.validate_url(&raw_url)?;
+        let url = validated.into_inner();
         let tab = self.tabs.get_mut(&id).ok_or(CoreError::TabNotFound(id))?;
-        tab.url = validated.into_inner();
+        tab.url = url.clone();
+        if let Some(stack) = self.history.get_mut(&id)
+            && let Some(entry) = stack.entries.get_mut(stack.current_index)
+        {
+            entry.url = url;
+        }
         Ok(())
+    }
+
+    fn navigate_tab(&mut self, id: TabId, url: impl Into<String>) -> Result<(), CoreError> {
+        let raw_url = url.into();
+        let validated = self.navigation_policy.validate_url(&raw_url)?;
+        let url = validated.into_inner();
+        let tab = self.tabs.get_mut(&id).ok_or(CoreError::TabNotFound(id))?;
+        tab.url = url.clone();
+        let max_entries = self.max_history_per_tab;
+        self.history
+            .entry(id)
+            .and_modify(|stack| stack.navigate(url.clone(), max_entries))
+            .or_insert_with(|| TabHistoryStack::new(url.clone(), url));
+        Ok(())
+    }
+
+    fn go_back(&mut self, id: TabId) -> Result<Option<String>, CoreError> {
+        if !self.tabs.contains_key(&id) {
+            return Err(CoreError::TabNotFound(id));
+        }
+        let Some(url) = self.history.get_mut(&id).and_then(TabHistoryStack::go_back) else {
+            return Ok(None);
+        };
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.url = url.clone();
+        }
+        Ok(Some(url))
+    }
+
+    fn go_forward(&mut self, id: TabId) -> Result<Option<String>, CoreError> {
+        if !self.tabs.contains_key(&id) {
+            return Err(CoreError::TabNotFound(id));
+        }
+        let Some(url) = self
+            .history
+            .get_mut(&id)
+            .and_then(TabHistoryStack::go_forward)
+        else {
+            return Ok(None);
+        };
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.url = url.clone();
+        }
+        Ok(Some(url))
+    }
+
+    fn can_go_back(&self, id: TabId) -> bool {
+        self.history
+            .get(&id)
+            .is_some_and(TabHistoryStack::can_go_back)
+    }
+
+    fn can_go_forward(&self, id: TabId) -> bool {
+        self.history
+            .get(&id)
+            .is_some_and(TabHistoryStack::can_go_forward)
+    }
+
+    fn tab_history_snapshot(&self, id: TabId) -> Option<TabHistorySnapshot> {
+        self.history.get(&id).map(TabHistoryStack::snapshot)
     }
 
     fn set_tab_state(&mut self, id: TabId, state: TabState) -> Result<(), CoreError> {
@@ -430,9 +703,18 @@ impl TabManager for InMemoryTabManager {
         let tabs_closed = if scope.open_tabs {
             let closed = self.tabs.len();
             self.tabs.clear();
+            self.history.clear();
             self.active_tab_id = None;
             closed
         } else {
+            if scope.history {
+                for (id, tab) in &self.tabs {
+                    self.history.insert(
+                        *id,
+                        TabHistoryStack::new(tab.url.clone(), tab.title.clone()),
+                    );
+                }
+            }
             0
         };
 
@@ -778,5 +1060,222 @@ mod tests {
         assert_eq!(r1, SessionId("sess-r1".to_owned()));
         assert_eq!(r2, SessionId("sess-r2".to_owned()));
         assert_ne!(r1, r2);
+    }
+
+    #[test]
+    fn navigate_tab_back_forward_and_branching_clears_forward_stack() {
+        let mut manager = InMemoryTabManager::new("session-nav");
+        let tab = manager
+            .create_tab("https://example.org/a")
+            .expect("tab created");
+
+        assert!(!manager.can_go_back(tab));
+        assert!(!manager.can_go_forward(tab));
+        assert_eq!(manager.go_back(tab).expect("go_back at start"), None);
+        assert_eq!(manager.go_forward(tab).expect("go_forward at end"), None);
+
+        manager
+            .navigate_tab(tab, "https://example.org/b")
+            .expect("navigate to b");
+        manager
+            .navigate_tab(tab, "https://example.org/c")
+            .expect("navigate to c");
+
+        assert!(manager.can_go_back(tab));
+        assert!(!manager.can_go_forward(tab));
+        assert_eq!(
+            manager.get_tab(tab).expect("tab exists").url,
+            "https://example.org/c"
+        );
+
+        assert_eq!(
+            manager.go_back(tab).expect("go_back to b"),
+            Some("https://example.org/b".to_owned())
+        );
+        assert!(manager.can_go_back(tab));
+        assert!(manager.can_go_forward(tab));
+        assert_eq!(
+            manager.get_tab(tab).expect("tab exists").url,
+            "https://example.org/b"
+        );
+
+        assert_eq!(
+            manager.go_back(tab).expect("go_back to a"),
+            Some("https://example.org/a".to_owned())
+        );
+        assert!(!manager.can_go_back(tab));
+        assert!(manager.can_go_forward(tab));
+
+        assert_eq!(
+            manager.go_forward(tab).expect("go_forward to b"),
+            Some("https://example.org/b".to_owned())
+        );
+
+        // Branching from 'b' to 'd' must discard 'c' from the forward stack.
+        manager
+            .navigate_tab(tab, "https://example.org/d")
+            .expect("branch to d");
+        assert!(manager.can_go_back(tab));
+        assert!(!manager.can_go_forward(tab));
+
+        let snap = manager
+            .tab_history_snapshot(tab)
+            .expect("history snapshot exists");
+        let urls: Vec<&str> = snap.entries.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.org/a",
+                "https://example.org/b",
+                "https://example.org/d",
+            ]
+        );
+        assert_eq!(snap.current_index, 2);
+        assert!(snap.can_go_back);
+        assert!(!snap.can_go_forward);
+    }
+
+    #[test]
+    fn navigate_tab_enforces_bounded_history_cap_eviction() {
+        let mut manager = InMemoryTabManager::new("session-cap").with_max_history_per_tab(3);
+        assert_eq!(manager.max_history_per_tab(), 3);
+
+        let tab = manager
+            .create_tab("https://example.org/1")
+            .expect("tab created");
+        manager
+            .navigate_tab(tab, "https://example.org/2")
+            .expect("nav 2");
+        manager
+            .navigate_tab(tab, "https://example.org/3")
+            .expect("nav 3");
+        manager
+            .navigate_tab(tab, "https://example.org/4")
+            .expect("nav 4");
+
+        let snap = manager.tab_history_snapshot(tab).expect("snapshot");
+        let urls: Vec<&str> = snap.entries.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.org/2",
+                "https://example.org/3",
+                "https://example.org/4",
+            ]
+        );
+        assert_eq!(snap.current_index, 2);
+        assert!(snap.can_go_back);
+        assert!(!snap.can_go_forward);
+    }
+
+    #[test]
+    fn navigate_tab_rejects_ssrf_and_invalid_urls_without_mutating_history() {
+        let mut manager = InMemoryTabManager::new("session-nav-ssrf");
+        let tab = manager
+            .create_tab("https://example.org/start")
+            .expect("tab created");
+        manager
+            .navigate_tab(tab, "https://example.org/next")
+            .expect("nav next");
+        manager.go_back(tab).expect("back to start");
+        assert!(manager.can_go_forward(tab));
+
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/admin",
+            "http://[::1]/secret",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    manager.navigate_tab(tab, bad_url),
+                    Err(CoreError::NavigationBlocked(_))
+                ),
+                "navigate_tab must reject '{bad_url}'"
+            );
+        }
+
+        // Neither the active URL nor the forward history entry should have been mutated.
+        assert_eq!(
+            manager.get_tab(tab).expect("tab exists").url,
+            "https://example.org/start"
+        );
+        assert!(manager.can_go_forward(tab));
+        assert_eq!(
+            manager.go_forward(tab).expect("forward preserved"),
+            Some("https://example.org/next".to_owned())
+        );
+    }
+
+    #[test]
+    fn loading_state_helpers_and_missing_tab_errors() {
+        let mut manager = InMemoryTabManager::new("session-load");
+        let missing = TabId(404);
+
+        assert!(!manager.can_go_back(missing));
+        assert!(!manager.can_go_forward(missing));
+        assert!(!manager.is_tab_loading(missing));
+        assert!(manager.tab_history_snapshot(missing).is_none());
+        assert_eq!(
+            manager.go_back(missing),
+            Err(CoreError::TabNotFound(missing))
+        );
+        assert_eq!(
+            manager.go_forward(missing),
+            Err(CoreError::TabNotFound(missing))
+        );
+        assert_eq!(
+            manager.set_tab_loading(missing, true),
+            Err(CoreError::TabNotFound(missing))
+        );
+
+        let tab = manager
+            .create_tab("https://example.org")
+            .expect("tab created");
+        assert!(!manager.is_tab_loading(tab));
+
+        manager.set_tab_loading(tab, true).expect("set loading");
+        assert!(manager.is_tab_loading(tab));
+        assert_eq!(manager.get_tab(tab).expect("tab").state, TabState::Loading);
+
+        manager.set_tab_loading(tab, false).expect("clear loading");
+        assert!(!manager.is_tab_loading(tab));
+        assert_eq!(manager.get_tab(tab).expect("tab").state, TabState::Ready);
+
+        // Clearing loading must not overwrite WaitingForHuman.
+        manager
+            .set_tab_state(tab, TabState::WaitingForHuman)
+            .expect("waiting for human");
+        manager.set_tab_loading(tab, false).expect("no-op");
+        assert_eq!(
+            manager.get_tab(tab).expect("tab").state,
+            TabState::WaitingForHuman
+        );
+    }
+
+    #[test]
+    fn clear_history_scope_erases_per_tab_back_forward_stack() {
+        let mut manager = InMemoryTabManager::new("session-erase-hist");
+        let tab = manager
+            .create_tab("https://example.org/1")
+            .expect("tab created");
+        manager
+            .navigate_tab(tab, "https://example.org/2")
+            .expect("nav 2");
+        assert!(manager.can_go_back(tab));
+
+        let scope = ClearBrowsingDataScope {
+            history: true,
+            ..ClearBrowsingDataScope::default()
+        };
+        manager.clear_session_data(scope);
+
+        assert!(!manager.can_go_back(tab));
+        assert!(!manager.can_go_forward(tab));
+        let snap = manager.tab_history_snapshot(tab).expect("snapshot");
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].url, "https://example.org/2");
     }
 }

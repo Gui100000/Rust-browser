@@ -2,66 +2,74 @@
 
 **Rust-browser** is a **100% Pure Rust** AI-native hybrid browser built around a single shared-state core that serves three operating modes—**Human GUI**, **Autonomous MCP/CDP Agent**, and **Headless LLM Web Grounding**—across **Desktop, Tablet, and Phone** form factors.
 
-> **Implementation Status:** Phases 1 and 2 are implemented and verified on `main`. Phases 3–6 remain behind clean trait boundaries as documented in [`docs/roadmap.md`](./roadmap.md).
+> **Implementation Status:** Phases 1 and 2 are implemented and verified on `main`, along with Phases 3–5 core foundations merged through PR #79 (`823f5aa7`). Concrete `rmcp`/CDP/HTTP network transports, live GPU/GUI chrome, full desktop profile scrapers, and Phase 6 local ML remain behind clean trait boundaries as documented in [`docs/roadmap.md`](./roadmap.md).
 
 ---
 
-## 1. 8-Crate Workspace Dependency DAG
+## 1. 9-Crate Workspace Dependency DAG
 
 The workspace defined in [`Cargo.toml`](../Cargo.toml) is a strict **Directed Acyclic Graph (DAG)** with zero circular dependencies, continuously verified by [`scripts/check_docs_sync.sh`](../scripts/check_docs_sync.sh):
 
 ```text
                          ┌─────────────────────────────────────┐
+                         │           browser-app-ffi           │
+                         │  Panic-safe C-ABI FFI bridge (C99)  │
+                         │  (depends on browser-app/core/ui)   │
+                         └──────────────────┬──────────────────┘
+                                            ▼
+                         ┌─────────────────────────────────────┐
                          │             browser-app             │
                          │  Embeddable lib + CLI entrypoint    │
-                         │  (depends on all 7 workspace crates)│
+                         │ (depends on all 7 core/domain crates)│
                          └──┬──────┬──────────┬──────────┬─────┘
                             │      │          │          │
         ┌───────────────────┘      │          │          └──────────────────┐
         ▼                          ▼          ▼                             ▼
 ┌──────────────┐  ┌──────────────────┐  ┌───────────┐              ┌─────────────────┐
 │  browser-ui  │  │ browser-migrator │  │ agent-mcp │              │ media-describer │
-└──────┬───────┘  └────────┬─────────┘  └─┬───┬───┬─┘              │  (0 internal)   │
-       │                   │              │   │   │                └─────────────────┘
-       │                   │    ┌─────────┘   │   └──────────────┐
-       │                   │    │             ▼                  │
-       │                   │    │      ┌─────────────────┐       │
-       │                   │    │      │ file-normalizer │       │
-       │                   │    │      └────────┬────────┘       │
-       ▼                   ▼    ▼               ▼                ▼
-     ┌────────────────────────────┐      ┌────────────────────────────┐
-     │        browser-core        │      │         web-engine         │
-     │        (0 internal)        │      │        (0 internal)        │
-     └────────────────────────────┘      └────────────────────────────┘
+└──────┬───────┘  └────────┬─────────┘  └─┬───┬───┬─┘              └────────┬────────┘
+       │                   │              │   │   │                         │
+       │                   │    ┌─────────┘   │   └──────────────┐          │
+       │                   │    │             ▼                  │          │
+       │                   │    │      ┌─────────────────┐       │          │
+       │                   │    │      │ file-normalizer │       │          │
+       │                   │    │      └───┬─────────┬───┘       │          │
+       ▼                   ▼    ▼          ▼         ▼           ▼          │
+     ┌────────────────────────────────────────┐  ┌────────────────────────────┐
+     │              browser-core              │◄─┘        web-engine          │
+     │              (0 internal)              │  │        (0 internal)        │
+     └────────────────────────────────────────┘  └────────────────────────────┘
 ```
 
 ### Layering Principles
 
-1. **Zero-Dependency Leaf Crates (`browser-core`, `web-engine`, `media-describer`):**
-   - `browser-core` owns domain policies, handoff state machines, security primitives, and device abstractions with zero GUI or web-engine dependencies.
-   - `web-engine` encapsulates HTML/CSS parsing, layout, JS execution, optional adblocking, semantic graph extraction, and Merkle diffing behind `WebEngineBackend`.
-   - `media-describer` defines the async `MediaDescriber` boundary with zero heavy ML dependencies until Phase 6.
-2. **Domain & Adapter Layer (`file-normalizer`, `browser-migrator`, `browser-ui`, `agent-mcp`):**
-   - `file-normalizer` depends only on `web-engine` to transform documents and web pages into 4-channel bundles (`NormalizedBundle` / `FourChannelBundle`) and BM25 search chunks.
-   - `browser-migrator` and `browser-ui` depend only on `browser-core`, keeping migration and responsive layout logic decoupled from web engines and GUI toolkits.
-   - `agent-mcp` bridges `browser-core`, `web-engine`, and `file-normalizer` to orchestrate MCP, CDP, and headless grounding over shared state.
-3. **Composition Root (`browser-app`):**
-   - `browser-app` wires all 7 workspace crates into an embeddable library (`BrowserApp`) and a thin desktop CLI entrypoint (`crates/browser-app/src/main.rs`).
+1. **Zero-Dependency Leaf Crates (`browser-core`, `web-engine`):**
+   - `browser-core` (`#![forbid(unsafe_code)]`) owns domain policies, handoff state machines, security primitives (`taint`, `audit`, `vault`, `sandbox`, `rights`), and device abstractions with zero GUI or web-engine dependencies.
+   - `web-engine` (`#![forbid(unsafe_code)]`) encapsulates HTML/CSS parsing, layout, worker-thread JS execution, GPU-free CPU PNG/Set-of-Mark rendering, pluggable Wasm validation, optional adblocking, semantic graph extraction, and Merkle diffing behind `WebEngineBackend` and `AsyncWebEngineBackend`.
+2. **Domain & Adapter Layer (`media-describer`, `file-normalizer`, `browser-migrator`, `browser-ui`, `agent-mcp`):**
+   - `media-describer` depends only on `browser-core` to define the async `MediaDescriber` boundary with zero heavy ML dependencies until Phase 6.
+   - `file-normalizer` depends on `browser-core` and `web-engine` to transform documents and web pages into 4-channel bundles (`NormalizedBundle` / `FourChannelBundle`) and BM25 search chunks.
+   - `browser-migrator` (`#![forbid(unsafe_code)]`) and `browser-ui` (`#![forbid(unsafe_code)]`) depend only on `browser-core`, keeping migration, SQLite 3 B-tree reading, encrypted exports, responsive layout, AccessKit `0.25.2` bridging, and main-thread `UiHost` state decoupled from web engines and GUI toolkits.
+   - `agent-mcp` (`#![forbid(unsafe_code)]`) bridges `browser-core`, `web-engine`, and `file-normalizer` to orchestrate synchronous and runtime-agnostic async per-tab MCP, CDP, and headless grounding over shared state.
+3. **Composition Root & C-ABI FFI Layer (`browser-app`, `browser-app-ffi`):**
+   - `browser-app` (`#![forbid(unsafe_code)]`) wires all 7 workspace crates into an embeddable library (`BrowserApp`) and a thin desktop CLI entrypoint (`crates/browser-app/src/main.rs`), adding desktop-gated `FileAuditSink`, scoped erasure, WASI/terminal sandbox wiring, and Pure-Rust `TlsProviderProfile` governance.
+   - `browser-app-ffi` wraps `BrowserApp` behind an opaque `BrowserAppHandle` and C99 header (`include/browser_app_ffi.h`) for Desktop, Android, and iOS host shells, confining minimal `unsafe` code strictly to validated `extern "C"` entrypoints guarded by `std::panic::catch_unwind`.
 
 ---
 
 ## 2. Core Trait Boundaries & Implementations
 
-| Crate | Core Trait(s) | Implemented on `main` (Phases 1–2) | Planned (Phases 3–6) |
+| Crate | Core Trait(s) | Implemented on `main` (through PR #79) | Planned (Remaining Phases 3–6) |
 | --- | --- | --- | --- |
-| [`browser-core`](../crates/browser-core/README.md) | `TabManager`, `TaintFirewall`, `AntiLoopCircuitBreaker` | `InMemoryTabManager`, `DefaultTaintFirewall`, `MerkleCircuitBreaker`, `HandoffController`, `BrowserConfig` (TOML) | Per-tab isolated async runtime & partitioned cookie jars (Phase 3–4) |
-| [`web-engine`](../crates/web-engine/README.md) | `WebEngineBackend`, `JsRuntime`, `ContentBlocker` | `PureRustWebEngine` (`html5ever`, `taffy`, `boa_engine`, optional `adblock`), `MockWebEngine`, `BoaJsRuntime`, `DisabledJsRuntime`, `AdblockContentBlocker`, `NoopContentBlocker` | GPU rendering (`vello`/`wgpu`/`blitz`) and Wasm/WASI hooks (Phase 4) |
+| [`browser-core`](../crates/browser-core/README.md) | `TabManager`, `TaintFirewall`, `AntiLoopCircuitBreaker`, `AuditSink`, `ApiKeyVault`, `WasiSandbox`, `TerminalBackend`, `RightsOriginFetcher` | `InMemoryTabManager` (with `rotate_session`), `DefaultTaintFirewall`, `MerkleCircuitBreaker`, `HandoffController`, `BrowserConfig`, `InMemoryAuditSink`, `AgentDisclosure`, `ZeroizingMemoryVault`, `TaintGuardedVault`, `PolicyCheckingWasiSandbox`, `DisabledTerminalBackend`, `PolicyCheckingTerminalBackend`, `RightsPolicyEvaluator` | Partitioned persistent cookie/storage backends (Phase 3–4) |
+| [`web-engine`](../crates/web-engine/README.md) | `WebEngineBackend`, `AsyncWebEngineBackend`, `WebEngineFactory`, `JsRuntime`, `ScreenshotRenderer`, `WasmRuntime`, `ContentBlocker` | `PureRustWebEngine`, `AsyncPureRustWebEngine`, `AsyncPureRustWebEngineFactory`, `SyncToAsyncEngine`, `MockWebEngine`, `AsyncMockWebEngine`, persistent worker-thread `BoaJsRuntime` (per-page realm reset), `DisabledJsRuntime`, `CpuSoftwareRenderer`, `AutoFallbackRenderer`, `ValidatingWasmRuntime`, `AdblockContentBlocker`, `NoopContentBlocker` | GPU rendering (`wgpu 30`/`anyrender_vello`/`blitz-dom`, ADR 0004) and full `wasmi` execution (Phase 4) |
 | [`file-normalizer`](../crates/file-normalizer/README.md) | `DocumentNormalizer`, `OcrTranscriber` | `PlainTextNormalizer`, `HtmlNormalizer`, `UniversalNormalizer`, optional `YolowDocNormalizer` (`yolowdoc`), `YolowPdfNormalizer` (`yolowpdf`), `OcrsTranscriber` (`ocrs`), `Bm25ChunkIndex` (`tantivy`) | Streaming download pipeline integration with live browser tabs (Phase 3–4) |
-| [`media-describer`](../crates/media-describer/README.md) | `MediaDescriber` | `MetadataFallbackDescriber` (alt-text & metadata fallback) | Local Pure-Rust ML backends via `candle` + `symphonia` (Phase 6) |
-| [`agent-mcp`](../crates/agent-mcp/README.md) | `McpServerInterface`, `CdpBridge`, `GroundingEndpoint` | `SharedStateOrchestrator<E: WebEngineBackend>` with Zero-Token Sleep, 3-action circuit breaker, and bounded `browser://` subscriptions | Concrete `rmcp` transport (Elicitation + Subscriptions), live CDP socket, HTTP/CLI grounding server (Phase 3) |
-| [`browser-migrator`](../crates/browser-migrator/README.md) | `PortableMigrator`, `DesktopProfileScraper` (`desktop-profiles`) | `JsonPortableMigrator` (`PortableMigrationBundle`), `StubDesktopProfileScraper` | TOML bundle support, concrete scrapers for top 25–30 browsers, OS keyring decryption with `zeroize` (Phase 5) |
-| [`browser-ui`](../crates/browser-ui/README.md) | `UiShell` | `HeadlessUiShell`, `ResponsiveLayout`, `HandoffSwitchState`, `GranularSettingsModel`, `InputEvent` | Concrete native GUI (`iced`/`egui`) with `AccessKit` accessibility and GPU web viewport (Phase 4) |
-| [`browser-app`](../crates/browser-app/README.md) | — (Composition root) | `BrowserApp` (`AppHostTarget::{Desktop, Android, Ios}`), Headless <-> GUI state hot-swap (`MockWebEngine`, `PlainTextNormalizer`, `HeadlessUiShell`) | Live `PureRustWebEngine`/`HtmlNormalizer` wiring, GUI window hot-swap, Android/iOS host embedding (Phases 4–5) |
+| [`media-describer`](../crates/media-describer/README.md) | `MediaDescriber` | `MetadataFallbackDescriber` (alt-text & metadata fallback with taint provenance) | Local Pure-Rust ML backends via `candle` + `symphonia` (Phase 6) |
+| [`agent-mcp`](../crates/agent-mcp/README.md) | `McpServerInterface`, `CdpBridge`, `GroundingEndpoint` | `SharedStateOrchestrator<E>`, runtime-agnostic per-tab `AsyncSharedStateOrchestrator<F>`, MCP `2026-07-28` non-blocking `HandoffTicket`, zero-polling `HandoffWaitGate`, non-pausable `AuditSink` & `AgentDisclosure`, `RightsPolicyEvaluator` opt-out gate, BYOK vault governance, bounded `browser://` subscriptions | Concrete `rmcp` transport, live CDP WebSocket, HTTP/CLI grounding server (Phase 3) |
+| [`browser-migrator`](../crates/browser-migrator/README.md) | `PortableMigrator`, `DesktopProfileScraper` (`desktop-profiles`) | `JsonPortableMigrator`, Argon2id + XChaCha20Poly1305 `EncryptedPortableBundle`, Pure-Rust Netscape HTML & RFC 4180 CSV (`formats`), zero-dependency read-only SQLite 3 B-tree parser (`SqliteReader`), `StubDesktopProfileScraper` | TOML bundle support, concrete scrapers for top 25–30 browsers, OS keyring decryption with `zeroize` (Phase 5) |
+| [`browser-ui`](../crates/browser-ui/README.md) | `UiShell`, `UiHost`, `AccessibilityBridge` | `HeadlessUiShell`, `ResponsiveLayout`, `HandoffSwitchState`, `GranularSettingsModel`, `InputEvent`, `AccessKitBridge` (AccessKit `0.25.2` unified chrome+viewport tree), WCAG 2.2 preferences (`prefers_reduced_motion`, `font_scale`, BCP 47 `lang`), HiDPI `scale_factor`, `HostBridgeState` (`Send + Sync`) & `!Send + !Sync` `HeadlessStubUiHost` (ADR 0004) | Concrete native `egui 0.38` GUI chrome with `wgpu 30` viewport composition (Phase 4) |
+| [`browser-app`](../crates/browser-app/README.md) | — (Composition root) | `BrowserApp` (`AppHostTarget::{Desktop, Android, Ios}`), Headless <-> GUI state hot-swap, scoped `clear_browsing_data` / `rotate_session`, desktop-gated `FileAuditSink`, DPI/font-scale forwarding, WASI/terminal sandbox wiring, `TlsProviderProfile` (ADR 0005) | Live `PureRustWebEngine`/`UniversalNormalizer` wiring and persistent main-thread GUI loop (Phases 4–5) |
+| [`browser-app-ffi`](../crates/browser-app-ffi/README.md) | — (C-ABI FFI surface) | Opaque `BrowserAppHandle`, `FfiStatus` error codes, `std::panic::catch_unwind` FFI guards, checked-in C99 header (`include/browser_app_ffi.h`), 8-target Android/iOS/ARM64 CI cross-check matrix | Concrete Android JNI/Kotlin & iOS Swift host shell wrappers (Phase 5) |
 
 ---
 
@@ -88,15 +96,44 @@ All three operating modes share one in-memory session, tab manager, and web engi
 
 ---
 
-## 5. Module Ownership Summary
+## 5. New Architectural Modules & Memory-Safety Invariants (PR #52–#79)
 
-- **Core policies & security:** [`crates/browser-core/`](../crates/browser-core/README.md)
-- **Web parsing, layout, JS, adblock & semantic diffing:** [`crates/web-engine/`](../crates/web-engine/README.md)
+All core, engine, UI, migration, orchestration, and application crates (`browser-core`, `web-engine`, `browser-migrator`, `browser-ui`, `agent-mcp`, `browser-app`) enforce `#![forbid(unsafe_code)]` at the crate root. Only `browser-app-ffi` uses minimal `unsafe` code at its validated C-ABI boundary.
+
+- **`browser_core::{audit, vault, sandbox, rights}` (`#![forbid(unsafe_code)]`):**
+  - `audit`: Non-pausable `AuditSink` / `InMemoryAuditSink`, `ActorIdentity`, `AgentDisclosure`, and `redact_sensitive_text` so compliance records continue during Zero-Token Sleep without leaking secrets.
+  - `vault`: Zero-on-drop `SecretApiKey` (redacted `Debug`, no `Serialize`/`Deserialize`/`Clone`/`Display`), `ApiKeyVault`, `ZeroizingMemoryVault`, and fail-closed `TaintGuardedVault`.
+  - `sandbox`: Deterministic `WasiSandbox` / `PolicyCheckingWasiSandbox` (fuel, memory, timeout, virtual directory bounds) and desktop-gated `TerminalBackend` (`DisabledTerminalBackend` by default, `PolicyCheckingTerminalBackend` requiring `TerminalApprovalToken` from human approval).
+  - `rights`: Zero-FFI RFC 9309 `robots.txt` and W3C `tdmrep.json` / `X-Robots-Tag` / HTML `<meta>` `RightsPolicyEvaluator`.
+- **`web_engine::{render, wasm, js, backend}` (`#![forbid(unsafe_code)]`):**
+  - `render`: GPU-free Pure-Rust CPU PNG screenshot & Set-of-Mark rasterizer (`ScreenshotRenderer`, `CpuSoftwareRenderer`, `AutoFallbackRenderer`).
+  - `wasm`: Pluggable `WasmRuntime` trait and iOS W^X-safe `ValidatingWasmRuntime` (zero JIT, zero `dep:cc`).
+  - `js`: Persistent `BoaJsRuntime` isolated on a dedicated worker thread with per-page realm reset.
+  - `backend`: Runtime-agnostic `AsyncWebEngineBackend` and per-tab `WebEngineFactory` (`AsyncPureRustWebEngineFactory`, `AsyncMockWebEngineFactory`).
+- **`browser_ui::{host, accessibility}` (`#![forbid(unsafe_code)]`):**
+  - `host`: Splits thread-safe `HostBridgeState` (`Send + Sync`) from main-thread-only `!Send + !Sync` `UiHost` (`HeadlessStubUiHost`), preventing `winit::EventLoop` re-creation panics across repeated `Headless <-> Gui` hot-swaps ([ADR 0004](./adr/0004-gui-gpu-stack-alignment.md)).
+  - `accessibility`: Unified AccessKit `0.25.2` chrome + viewport tree bridge (`AccessKitBridge`), focus-boundary traversal, and WCAG 2.2 preferences (`prefers_reduced_motion`, `font_scale`, BCP 47 `lang`).
+- **`agent_mcp::{handoff_gate, async_orchestrator}` (`#![forbid(unsafe_code)]`):**
+  - `handoff_gate`: Runtime-agnostic, cancellation-safe, zero-polling `HandoffWaitGate` backed solely by `std::sync::Mutex` and `std::task::Waker`.
+  - `async_orchestrator`: Per-tab `AsyncSharedStateOrchestrator` pairing `WebEngineFactory` with isolated `AsyncTabSession` entries (`StoragePartitionId`, `HandoffController`, `HandoffWaitGate`, `MerkleCircuitBreaker`).
+- **`browser_app::{audit_file, tls_policy}` (`#![forbid(unsafe_code)]`):**
+  - `audit_file`: Desktop-gated (`feature = "desktop-profiles"`) append-only JSONL `FileAuditSink`.
+  - `tls_policy`: Runtime `TlsProviderProfile` governance defaulting to `PureRustOfflineDefault` and enforcing the decoupled `rustls-no-provider` seam ([ADR 0005](./adr/0005-tls-crypto-provider-policy.md)).
+- **`browser-app-ffi` (Panic-Safe C-ABI Boundary):**
+  - Exposes `BrowserAppHandle` and C99 header `include/browser_app_ffi.h`; every `extern "C"` entrypoint validates pointers and enum discriminants, catches Rust panics via `std::panic::catch_unwind`, and returns explicit `FfiStatus` codes.
+
+---
+
+## 6. Module Ownership Summary
+
+- **Core policies, audit, vault, sandbox & rights:** [`crates/browser-core/`](../crates/browser-core/README.md)
+- **Web parsing, layout, worker-thread JS, CPU render, Wasm & semantic diffing:** [`crates/web-engine/`](../crates/web-engine/README.md)
 - **4-channel normalization, indentation preservation & BM25 indexing:** [`crates/file-normalizer/`](../crates/file-normalizer/README.md)
 - **Multimodal media description boundary:** [`crates/media-describer/`](../crates/media-describer/README.md)
-- **MCP / CDP / Grounding orchestration:** [`crates/agent-mcp/`](../crates/agent-mcp/README.md)
-- **Cross-platform & desktop browser migration:** [`crates/browser-migrator/`](../crates/browser-migrator/README.md)
-- **Responsive UI layout, input & handoff view models:** [`crates/browser-ui/`](../crates/browser-ui/README.md)
-- **Application assembly & host embedding:** [`crates/browser-app/`](../crates/browser-app/README.md)
+- **Sync & async per-tab MCP / CDP / Grounding orchestration:** [`crates/agent-mcp/`](../crates/agent-mcp/README.md)
+- **Cross-platform SQLite/HTML/CSV/encrypted migration & desktop scrapers:** [`crates/browser-migrator/`](../crates/browser-migrator/README.md)
+- **Responsive UI layout, AccessKit bridge, input & main-thread `UiHost`:** [`crates/browser-ui/`](../crates/browser-ui/README.md)
+- **Application assembly, `FileAuditSink`, TLS policy & host embedding:** [`crates/browser-app/`](../crates/browser-app/README.md)
+- **Panic-safe C-ABI FFI bridge for Desktop, Android & iOS:** [`crates/browser-app-ffi/`](../crates/browser-app-ffi/README.md)
 
-See [`docs/adr/0001-pure-rust-workspace-boundaries.md`](./adr/0001-pure-rust-workspace-boundaries.md) for workspace boundary rationale, [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./adr/0003-pure-rust-policy-and-exception-registry.md) for canonical Pure-Rust/`deny.toml` policy and exception governance, and [`repo-state.json`](../repo-state.json) for the machine-readable workspace manifest.
+See [`docs/adr/0001-pure-rust-workspace-boundaries.md`](./adr/0001-pure-rust-workspace-boundaries.md) for workspace boundary rationale, [`docs/adr/0002-four-channel-bundle-contract.md`](./adr/0002-four-channel-bundle-contract.md) for the 4-channel bundle contract, [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./adr/0003-pure-rust-policy-and-exception-registry.md) for canonical Pure-Rust/`deny.toml` policy, [`docs/adr/0004-gui-gpu-stack-alignment.md`](./adr/0004-gui-gpu-stack-alignment.md) for GPU/GUI stack alignment and main-thread `UiHost`, [`docs/adr/0005-tls-crypto-provider-policy.md`](./adr/0005-tls-crypto-provider-policy.md) for Pure-Rust TLS provider governance, and [`repo-state.json`](../repo-state.json) for the machine-readable workspace manifest.

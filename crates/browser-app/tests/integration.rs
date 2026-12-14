@@ -185,7 +185,8 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
     assert_eq!(resumed, ControlMode::AutonomousAgent);
     assert!(orchestrator.handoff().can_emit_agent_updates());
 
-    // 1 initial observation + 3 consecutive identical repeats trips the anti-loop circuit breaker
+    // resume_from_human resets and re-seeds the current root hash, so 3 consecutive identical
+    // actions trip the anti-loop circuit breaker.
     let req = || GroundingRequest {
         url: "https://docs.example.org/guide".to_owned(),
         include_set_of_mark: false,
@@ -193,7 +194,6 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
         viewport_height: 720,
         trust: TrustLevel::UserDirect,
     };
-    assert!(orchestrator.ground(req()).is_ok());
     assert!(orchestrator.ground(req()).is_ok());
     assert!(orchestrator.ground(req()).is_ok());
     assert!(matches!(

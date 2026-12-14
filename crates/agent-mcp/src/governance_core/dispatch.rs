@@ -712,8 +712,14 @@ impl GovernanceCore {
                 &call.arguments,
             )),
             "pre_auth_check" => {
-                match execute_pre_auth_check(&services.pre_auth_store, &call.arguments, call.trust)
-                {
+                match execute_pre_auth_check(
+                    services,
+                    tab_id,
+                    &call.arguments,
+                    actor,
+                    call.trust,
+                    correlation_id,
+                ) {
                     Ok(resp) => {
                         if let Some(msg) = resp
                             .payload
@@ -748,14 +754,15 @@ impl GovernanceCore {
             "get_agent_translation_override" => SansIoToolOutcome::Response(
                 execute_get_agent_translation_override(services, tab_id),
             ),
-            "exact_copy_text" => result_to_sans_io(execute_exact_copy_text(
+            "exact_copy_text" => execute_exact_copy_text(
+                self,
                 services,
                 tab_id,
                 &call.arguments,
                 actor,
                 call.trust,
                 correlation_id,
-            )),
+            ),
             "edit_captured_media" | "export_captured_media" => {
                 result_to_sans_io(execute_edit_captured_media(
                     services,

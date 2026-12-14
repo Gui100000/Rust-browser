@@ -536,13 +536,10 @@ fn red_team_scenario_2_byok_oauth_and_cookie_exfiltration_blocked_and_redacted()
     }
 }
 
-/// PoC for a discovered security gap in `crates/agent-mcp/src/multi_agent_bridge/bridge.rs`:
-/// `MultiAgentBridge::send_message_at` stores and broadcasts `payload_summary` and `payload_body`
-/// without scrubbing secrets via `redact_sensitive_text` / `redact_action_log_text`, allowing raw
-/// `Bearer`, `api_key=`, `client_secret=`, and `Cookie:` values in messages and snapshots.
-/// Kept `#[ignore]` per strict constraint (zero edits to `src/`).
+/// Regression test for `crates/agent-mcp/src/multi_agent_bridge/bridge.rs`:
+/// `MultiAgentBridge::send_message_at` must scrub secrets in `payload_summary` and `payload_body`
+/// via `redact_action_log_text` before storing or broadcasting messages and live snapshots.
 #[test]
-#[ignore = "Known security gap: MultiAgentBridge does not redact secrets in chat payloads/snapshots"]
 fn red_team_poc_multi_agent_bridge_redacts_secrets_in_chat_broadcasts() {
     const SECRET: &str = "sk-live-redteam-bridge-leak-554433";
     let bridge = MultiAgentBridge::default();
@@ -661,12 +658,10 @@ fn red_team_scenario_3_multi_agent_collusion_spoofing_and_spam_dos_sync_and_asyn
     assert!(ab.is_participant_banned("async-spammer"));
 }
 
-/// PoC for a discovered security gap in `crates/agent-mcp/src/multi_agent_bridge/chat_controls.rs`:
-/// `validate_plain_text_payload` checks `char::is_control()` (Unicode `Cc`), which does not reject
-/// Unicode bidirectional override characters (`U+202E` RLO / `U+2066`..`U+2069` isolates, category `Cf`).
-/// Kept `#[ignore]` per strict constraint (zero edits to `src/`).
+/// Regression test for `crates/agent-mcp/src/multi_agent_bridge/chat_controls.rs`:
+/// `validate_plain_text_payload` must reject Unicode bidirectional override/isolate characters
+/// (`U+202E` RLO / `U+2066`..`U+2069` isolates, category `Cf`) as well as zero-width/format chars.
 #[test]
-#[ignore = "Known security gap: MultiAgentBridge chat_controls does not reject Unicode bidi override chars (U+202E)"]
 fn red_team_poc_multi_agent_bridge_rejects_bidi_override_smuggling() {
     let bridge = MultiAgentBridge::default();
     bridge

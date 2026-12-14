@@ -1,8 +1,7 @@
-use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, TrustLevel, redact_sensitive_text,
-};
+use browser_core::{ActorIdentity, AuditEventKind, AuditOutcome, TrustLevel};
 
-use super::bridge::{MultiAgentBridge, push_bounded_history};
+use super::bridge::MultiAgentBridge;
+use super::chat_controls::{push_bounded_history, scrub_bridge_text, validate_plain_text_payload};
 use super::{
     BridgeChannelId, BridgeError, BridgeMessage, HumanInterventionAction, HumanInterventionOutcome,
     MessageInspectionState, ParticipantRole, current_utc_timestamp_ms, truncate_for_debug,
@@ -106,7 +105,7 @@ impl MultiAgentBridge {
                 let sanitized_replacement = if replacement.trim().is_empty() {
                     "[REDACTED BY HUMAN]".to_owned()
                 } else {
-                    redact_sensitive_text(&replacement)
+                    scrub_bridge_text(&replacement)
                 };
                 msg.payload_summary.clone_from(&sanitized_replacement);
                 msg.payload_body = sanitized_replacement;
@@ -118,6 +117,22 @@ impl MultiAgentBridge {
                     format!("human redacted message seq={sequence_id} on channel `{channel_id}`");
             }
             HumanInterventionAction::InjectHumanDirective { message } => {
+                if let Err(err) = validate_plain_text_payload("message", &message) {
+                    drop(state);
+                    let safe_channel = scrub_bridge_text(channel_id.as_str());
+                    self.record_audit(
+                        actor,
+                        trust,
+                        AuditEventKind::TaintDecision,
+                        AuditOutcome::Denied {
+                            reason: err.to_string(),
+                        },
+                        format!(
+                            "bridge rejected invalid plain-text human directive on channel `{safe_channel}`: {err}"
+                        ),
+                    );
+                    return Err(err);
+                }
                 if message.trim().is_empty() {
                     return Err(BridgeError::InvalidParticipant(
                         "human directive message must not be empty".to_owned(),
@@ -129,6 +144,7 @@ impl MultiAgentBridge {
                         max: policy.max_payload_bytes,
                     });
                 }
+                let scrubbed_message = scrub_bridge_text(&message);
                 let seq = state.next_sequence_id;
                 state.next_sequence_id = state.next_sequence_id.saturating_add(1);
                 let directive = BridgeMessage {
@@ -138,8 +154,8 @@ impl MultiAgentBridge {
                     sender_role: ParticipantRole::Human,
                     recipient_id: None,
                     timestamp_ms: current_utc_timestamp_ms(),
-                    payload_summary: truncate_for_debug(&message, 120),
-                    payload_body: message,
+                    payload_summary: truncate_for_debug(&scrubbed_message, 120),
+                    payload_body: scrubbed_message,
                     trust_level: TrustLevel::UserDirect,
                     inspection_state: MessageInspectionState::Visible,
                 };
@@ -157,7 +173,7 @@ impl MultiAgentBridge {
                 audit_outcome = AuditOutcome::Approved;
                 audit_summary = format!(
                     "human injected directive seq={seq} into channel `{channel_id}`: {}",
-                    redact_sensitive_text(&directive.payload_summary)
+                    scrub_bridge_text(&directive.payload_summary)
                 );
                 injected_message = Some(directive);
             }

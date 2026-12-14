@@ -8,14 +8,15 @@ use browser_core::{
 };
 
 use super::chat_controls::{
-    check_rate_limit_interval, validate_message_char_length, validate_plain_text_payload,
+    check_rate_limit_interval, push_bounded_history, scrub_bridge_text,
+    validate_message_char_length, validate_message_payloads, validate_participant_descriptor,
+    validate_payload_byte_budget,
 };
 use super::{
     BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest, HumanInspectionPolicy,
-    LiveInspectionSnapshot, MAX_CAPABILITIES_PER_PARTICIPANT, MAX_DISPLAY_NAME_LEN,
-    MAX_PARTICIPANT_ID_LEN, MIN_AGENT_MESSAGE_INTERVAL_MS, MessageInspectionState,
+    LiveInspectionSnapshot, MIN_AGENT_MESSAGE_INTERVAL_MS, MessageInspectionState,
     ParticipantDescriptor, ParticipantRole, current_utc_timestamp_ms,
-    is_privileged_browser_capability, validate_identifier,
+    is_privileged_browser_capability,
 };
 
 #[derive(Debug, Default)]
@@ -189,26 +190,7 @@ impl MultiAgentBridge {
         mut descriptor: ParticipantDescriptor,
         caller_trust: TrustLevel,
     ) -> Result<ParticipantDescriptor, BridgeError> {
-        validate_identifier(
-            "participant_id",
-            &descriptor.participant_id,
-            MAX_PARTICIPANT_ID_LEN,
-        )?;
-        if descriptor.display_name.trim().is_empty() {
-            return Err(BridgeError::InvalidParticipant(
-                "display_name must not be empty".to_owned(),
-            ));
-        }
-        if descriptor.display_name.len() > MAX_DISPLAY_NAME_LEN {
-            return Err(BridgeError::InvalidParticipant(format!(
-                "display_name exceeds maximum length of {MAX_DISPLAY_NAME_LEN} bytes"
-            )));
-        }
-        if descriptor.allowed_capabilities.len() > MAX_CAPABILITIES_PER_PARTICIPANT {
-            return Err(BridgeError::InvalidParticipant(format!(
-                "allowed_capabilities exceeds maximum of {MAX_CAPABILITIES_PER_PARTICIPANT} entries"
-            )));
-        }
+        validate_participant_descriptor(&descriptor)?;
 
         if descriptor.role == ParticipantRole::Human && caller_trust != TrustLevel::UserDirect {
             let err = BridgeError::HumanAuthorizationRequired(
@@ -480,21 +462,33 @@ impl MultiAgentBridge {
         now_ms: u64,
     ) -> Result<BridgeMessage, BridgeError> {
         request.channel_id.validate()?;
-        validate_plain_text_payload("payload_summary", &request.payload_summary)?;
-        validate_plain_text_payload("payload_body", &request.payload_body)?;
+        if let Err(err) = validate_message_payloads(&request.payload_summary, &request.payload_body)
+        {
+            let safe_sender = scrub_bridge_text(&request.sender_id);
+            let safe_channel = scrub_bridge_text(request.channel_id.as_str());
+            self.record_denied(
+                ActorIdentity::AutonomousAgent {
+                    agent_id: safe_sender.clone(),
+                },
+                request.trust_level.min(caller_trust),
+                AuditEventKind::TaintDecision,
+                &err,
+                format!(
+                    "bridge rejected invalid plain-text payload from `{safe_sender}` on channel `{safe_channel}`: {err}"
+                ),
+            );
+            return Err(err);
+        }
         validate_message_char_length(&request.payload_summary)?;
         validate_message_char_length(&request.payload_body)?;
 
         let mut state = self.lock_state();
         let policy = state.policy;
-
-        let payload_len = request.payload_summary.len() + request.payload_body.len();
-        if payload_len > policy.max_payload_bytes {
-            return Err(BridgeError::PayloadTooLarge {
-                len: payload_len,
-                max: policy.max_payload_bytes,
-            });
-        }
+        validate_payload_byte_budget(
+            &request.payload_summary,
+            &request.payload_body,
+            policy.max_payload_bytes,
+        )?;
 
         if let Some(reason) = state.banned_participants.get(&request.sender_id) {
             let err = BridgeError::ParticipantPermanentlyBanned {
@@ -771,7 +765,7 @@ impl MultiAgentBridge {
                 timestamp_ms: now_ms,
                 payload_summary: format!(
                     "[BLOCKED BY TAINT] {}",
-                    redact_sensitive_text(&request.payload_summary)
+                    scrub_bridge_text(&request.payload_summary)
                 ),
                 payload_body: "[blocked: taint escalation attempt denied]".to_owned(),
                 trust_level: effective_max_trust,
@@ -836,6 +830,9 @@ impl MultiAgentBridge {
         let seq = state.next_sequence_id;
         state.next_sequence_id = state.next_sequence_id.saturating_add(1);
 
+        let scrubbed_summary = scrub_bridge_text(&request.payload_summary);
+        let scrubbed_body = scrub_bridge_text(&request.payload_body);
+
         let message = BridgeMessage {
             sequence_id: seq,
             channel_id: request.channel_id.clone(),
@@ -843,8 +840,8 @@ impl MultiAgentBridge {
             sender_role: sender.role,
             recipient_id: request.recipient_id.clone(),
             timestamp_ms: now_ms,
-            payload_summary: request.payload_summary,
-            payload_body: request.payload_body,
+            payload_summary: scrubbed_summary,
+            payload_body: scrubbed_body,
             trust_level: request.trust_level,
             inspection_state,
         };
@@ -900,7 +897,7 @@ impl MultiAgentBridge {
                 message.sender_role.as_str(),
                 message.trust_level,
                 message.inspection_state,
-                redact_sensitive_text(&message.payload_summary)
+                scrub_bridge_text(&message.payload_summary)
             ),
         );
 
@@ -985,15 +982,4 @@ impl MultiAgentBridge {
         let record = AuditRecord::new(actor, trust, event, outcome, summary);
         self.current_audit_sink().record(record);
     }
-}
-
-pub(super) fn push_bounded_history(
-    history: &mut VecDeque<BridgeMessage>,
-    message: BridgeMessage,
-    max_history: usize,
-) {
-    while history.len() >= max_history {
-        history.pop_front();
-    }
-    history.push_back(message);
 }

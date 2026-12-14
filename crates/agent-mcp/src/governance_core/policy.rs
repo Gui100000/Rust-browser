@@ -144,11 +144,14 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "list_byok_providers"
         | "list_action_checkpoints"
         | "run_wasi_tool"
-        // Bridge registration/messaging enforce dedicated caller-trust clamping,
-        // UserDirect-only Human gates, anti-overwrite, and ActorIdentity binding in
-        // `GovernanceCore::execute_sans_io_mcp_tool` and `MultiAgentBridge`, so
-        // legitimate `ExternalToolOutput`/`UserDirect` agent and human workflows
-        // are not blocked by `DefaultTaintFirewall`'s generic approval tier.
+        // Bridge registration/messaging and handoff workspace mutations enforce
+        // dedicated caller-trust clamping, UserDirect-only Human gates, anti-overwrite,
+        // trust-tier deletion/clear bounds (`delete_packet_with_trust`/`clear_with_trust`
+        // plus explicit `UntrustedWebContent` rejection in `execute_handoff_delete`),
+        // and ActorIdentity binding in `GovernanceCore` / `MultiAgentBridge` /
+        // `SessionHandoffWorkspace`, so legitimate `ExternalToolOutput`/`UserDirect`
+        // agent and human workflows are not blocked by `DefaultTaintFirewall`'s
+        // generic approval tier.
         | "bridge_register_participant"
         | "bridge_send_message"
         | "bridge_inspect_stream"

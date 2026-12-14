@@ -200,6 +200,7 @@ impl JsonRpcError {
             AgentError::SessionHandoff(
                 err @ (SessionHandoffError::TaintEscalationDenied { .. }
                 | SessionHandoffError::TrustDowngradeOverwriteDenied { .. }
+                | SessionHandoffError::TrustBoundaryDeleteDenied { .. }
                 | SessionHandoffError::EvictionTrustBoundaryDenied { .. }),
             ) => Self::new(
                 MCP_ERR_TAINT_DENIED,

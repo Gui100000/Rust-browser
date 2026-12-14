@@ -18,6 +18,7 @@ documents = ["file-normalizer/documents"]
 pdf = ["file-normalizer/pdf"]
 search = ["file-normalizer/search"]
 ocr = ["file-normalizer/ocr"]
+accesskit = ["browser-ui/accesskit"]
 
 [dependencies]
 agent-mcp.workspace = true

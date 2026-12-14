@@ -10,7 +10,7 @@ This file lists all third-party Rust crates resolved in `Cargo.lock` across all 
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `301`
+- **Total Third-Party Crates:** `302`
 - **Generator Script:** [`scripts/generate_third_party_licenses.py`](./scripts/generate_third_party_licenses.py) (deterministic `cargo metadata --format-version 1 --all-features --locked`)
 
 ---
@@ -35,7 +35,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | SPDX License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 150 |
+| `MIT OR Apache-2.0` | 151 |
 | `MIT` | 50 |
 | `Apache-2.0 OR MIT` | 31 |
 | `Unicode-3.0` | 18 |
@@ -67,6 +67,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | Crate | Version | License | Source / Repository |
 | --- | --- | --- | --- |
+| `accesskit` | `0.25.2` | `MIT OR Apache-2.0` | [https://github.com/AccessKit/accesskit](https://github.com/AccessKit/accesskit) |
 | `adblock` | `0.13.7` | `MPL-2.0` | [https://github.com/brave/adblock-rust/](https://github.com/brave/adblock-rust/) |
 | `addr` | `0.15.6` | `MIT/Apache-2.0` | [https://github.com/addr-rs/addr](https://github.com/addr-rs/addr) |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | [https://github.com/oyvindln/adler2](https://github.com/oyvindln/adler2) |

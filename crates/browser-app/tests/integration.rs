@@ -805,3 +805,92 @@ fn browser_app_file_audit_sink_integration_writes_append_only_jsonl() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn browser_app_headless_ui_shell_accesskit_bridge_emits_tree_updates() {
+    use browser_ui::{AccessKitBridge, AccessibleRole, InputEvent, LivePoliteness};
+
+    let mut config = BrowserConfig {
+        execution_mode: ExecutionMode::Gui,
+        ..BrowserConfig::default()
+    };
+    config.accessibility.prefers_reduced_motion = true;
+    config.accessibility.ui_language = "es-ES".to_owned();
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    let bridge = AccessKitBridge::new();
+    app.ui_mut()
+        .set_accessibility_bridge(Box::new(bridge.clone()));
+
+    // Opening a tab emits a deterministic TreeUpdate carrying BCP 47 `es-ES` and the new tab node.
+    let new_tab = app
+        .open_tab("https://www.rust-lang.org")
+        .expect("public tab opens");
+    assert!(!bridge.is_empty());
+
+    let after_open = bridge.latest().expect("tree update after open_tab");
+    assert_eq!(after_open.focus, AccessKitBridge::URL_BAR_NODE_ID);
+    assert_eq!(
+        after_open.tree.as_ref().expect("tree info").root,
+        AccessKitBridge::ROOT_NODE_ID
+    );
+
+    let root_node = after_open
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::ROOT_NODE_ID)
+        .map(|(_, node)| node)
+        .expect("root node");
+    assert_eq!(root_node.language(), Some("es-ES"));
+
+    let new_tab_node = after_open
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::tab_node_id(new_tab))
+        .map(|(_, node)| node)
+        .expect("new tab node");
+    assert_eq!(
+        new_tab_node.role(),
+        AccessKitBridge::map_role(AccessibleRole::TreeItem)
+    );
+    assert_eq!(new_tab_node.language(), Some("es-ES"));
+
+    let settings_node = after_open
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::SETTINGS_PANEL_NODE_ID)
+        .map(|(_, node)| node)
+        .expect("settings node");
+    assert_eq!(settings_node.description(), Some("Reduced motion enabled"));
+
+    // Keyboard focus movement updates TreeUpdate.focus deterministically.
+    let _ = app.handle_input(InputEvent::FocusNext);
+    let after_focus = bridge.latest().expect("tree update after FocusNext");
+    assert_eq!(after_focus.focus, AccessKitBridge::TAB_TREE_NODE_ID);
+
+    // Emergency stop emits an assertive live-region Alert with BCP 47 `es-ES`.
+    let _ = app.handle_input(InputEvent::EmergencyStopHotkey);
+    let after_stop = bridge.latest().expect("tree update after emergency stop");
+    let live_node = after_stop
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID)
+        .map(|(_, node)| node)
+        .expect("live announcement node");
+    assert_eq!(
+        live_node.role(),
+        AccessKitBridge::map_role(AccessibleRole::Alert)
+    );
+    assert_eq!(
+        live_node.live(),
+        Some(AccessKitBridge::map_live(LivePoliteness::Assertive))
+    );
+    assert!(live_node.is_live_atomic());
+    assert_eq!(live_node.language(), Some("es-ES"));
+}
+

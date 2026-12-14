@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
 use browser_core::config::validate_safe_url;
+use sqlparser::ast::Statement;
+use sqlparser::dialect::SQLiteDialect;
+use sqlparser::parser::Parser;
 
 use crate::portable::{MigrationError, PortableBookmark, PortableHistoryEntry};
 
@@ -282,75 +285,24 @@ impl<'a> SqliteReader<'a> {
     }
 }
 
-/// Parses column names (lowercased) to 0-based indices from a `CREATE TABLE ... (...)` SQL string.
+/// Parses column names (lowercased) to 0-based indices from a `CREATE TABLE ... (...)` SQL string
+/// using Pure-Rust `sqlparser` with [`SQLiteDialect`].
 pub(super) fn parse_create_table_columns(sql: Option<&str>) -> HashMap<String, usize> {
     let mut map = HashMap::new();
     let Some(sql) = sql else {
         return map;
     };
-    let Some(open_paren) = sql.find('(') else {
+    let dialect = SQLiteDialect {};
+    let Ok(statements) = Parser::parse_sql(&dialect, sql) else {
         return map;
     };
-    let Some(close_paren) = sql.rfind(')') else {
-        return map;
-    };
-    if close_paren <= open_paren {
-        return map;
-    }
-
-    let body = &sql[open_paren + 1..close_paren];
-    let mut col_idx = 0usize;
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut start = 0usize;
-
-    let bytes = body.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'(' if !in_single && !in_double => depth += 1,
-            b')' if !in_single && !in_double => depth = depth.saturating_sub(1),
-            b',' if depth == 0 && !in_single && !in_double => {
-                if let Some(name) = extract_column_name(&body[start..i]) {
-                    map.insert(name, col_idx);
-                    col_idx += 1;
-                }
-                start = i + 1;
+    for stmt in statements {
+        if let Statement::CreateTable(create_table) = stmt {
+            for (idx, col) in create_table.columns.iter().enumerate() {
+                map.insert(col.name.value.to_ascii_lowercase(), idx);
             }
-            _ => {}
+            break;
         }
     }
-    if start < body.len()
-        && let Some(name) = extract_column_name(&body[start..])
-    {
-        map.insert(name, col_idx);
-    }
     map
-}
-
-fn extract_column_name(segment: &str) -> Option<String> {
-    let trimmed = segment.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let first_token = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next()?
-    } else if let Some(rest) = trimmed.strip_prefix('`') {
-        rest.split('`').next()?
-    } else if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next()?
-    } else {
-        trimmed.split_whitespace().next()?
-    };
-    let lower = first_token.to_ascii_lowercase();
-    // Skip table-level constraints.
-    if matches!(
-        lower.as_str(),
-        "constraint" | "primary" | "unique" | "check" | "foreign"
-    ) {
-        return None;
-    }
-    Some(lower)
 }

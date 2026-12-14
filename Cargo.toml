@@ -60,6 +60,15 @@ egui-winit = { version = "0.38", default-features = false, features = ["x11"] }
 wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal", "dx12", "gles"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
 
+# Opt-in Pure-Rust persistence & desktop keyring dependencies (browser-core)
+redb = { version = "5.0.1", default-features = false, features = ["std"] }
+keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
+oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
+futures-lite = { version = "2.6", default-features = false, features = ["std"] }
+
+# Pure-Rust SQLite DDL parser (browser-migrator, #![forbid(unsafe_code)])
+sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
+
 # Internal workspace crates
 browser-core = { path = "crates/browser-core" }
 web-engine = { path = "crates/web-engine", default-features = false }

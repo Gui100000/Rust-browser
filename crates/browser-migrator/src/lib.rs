@@ -36,12 +36,14 @@ pub use portable::{
 pub use sqlite_reader::{
     MAX_BTREE_DEPTH, MAX_OVERFLOW_PAGES, MAX_RECORD_PAYLOAD_BYTES, MAX_SQLITE_DB_BYTES,
     MAX_TABLE_ROWS, SQLITE_HEADER_LEN, SQLITE_HEADER_MAGIC, SqliteHeader, SqliteReader, SqliteRow,
-    SqliteSchemaEntry, SqliteValue, TextEncoding, decode_varint,
+    SqliteSchemaEntry, SqliteValue, TextEncoding, WAL_FORMAT_VERSION, WAL_FRAME_HEADER_LEN,
+    WAL_HEADER_LEN, WAL_MAGIC_BE, WAL_MAGIC_LE, decode_varint,
 };
 
 #[cfg(feature = "desktop-profiles")]
 pub use desktop::{
-    DesktopBrowserKind, DesktopProfileLocation, DesktopProfileScraper, ProfileScrapeAuthorization,
-    SensitiveProfileBuffer, StubDesktopProfileScraper, allowed_profile_roots,
-    read_profile_sqlite_snapshot, validate_profile_path, validate_scrape_authorization,
+    DesktopBrowserKind, DesktopProfileLocation, DesktopProfileScraper, LocalDesktopProfileScraper,
+    ProfileScrapeAuthorization, SensitiveProfileBuffer, StubDesktopProfileScraper,
+    allowed_profile_roots, read_profile_sqlite_snapshot, validate_profile_path,
+    validate_scrape_authorization,
 };

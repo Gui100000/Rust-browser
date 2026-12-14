@@ -17,6 +17,9 @@ impl<'a> SqliteReader<'a> {
                 self.header.page_count
             )));
         }
+        if let Some(wal_page) = self.wal_pages.get(&page_num) {
+            return Ok(wal_page);
+        }
         let start = usize::try_from(page_num - 1)
             .ok()
             .and_then(|idx| idx.checked_mul(self.header.page_size))

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use browser_core::{
@@ -127,9 +128,14 @@ fn integration_url_policy_trait_validates_urls_and_resolved_ips() {
 #[test]
 fn fuzz_merkle_circuit_breaker_invariants() {
     let mut rng = SplitMix64::new(0xC1BC_0001_5EED_CAFE);
+    let mut saw_repeat_trip = false;
+    let mut saw_oscillation_trip = false;
+
     for threshold in 0..=6u32 {
         let effective = threshold.max(1);
+        let max_history = (effective as usize).saturating_add(1).max(4);
         let mut breaker = MerkleCircuitBreaker::new(threshold);
+        let mut expected_history: VecDeque<u64> = VecDeque::with_capacity(max_history);
         let mut expected_last: Option<u64> = None;
         let mut expected_repeats: u32 = 0;
         let mut expected_tripped = false;
@@ -137,13 +143,15 @@ fn fuzz_merkle_circuit_breaker_invariants() {
         for step in 0usize..300 {
             if step.is_multiple_of(47) && expected_tripped {
                 breaker.reset();
+                expected_history.clear();
                 expected_last = None;
                 expected_repeats = 0;
                 expected_tripped = false;
                 assert!(!breaker.is_tripped());
             }
 
-            // Pick from a small pool so repeats occur frequently alongside random hashes.
+            // Pick from a small pool so repeats and 2-state oscillations occur frequently
+            // alongside random hashes.
             let hash = if rng.gen_range(4) == 0 {
                 rng.next_u64()
             } else {
@@ -162,37 +170,66 @@ fn fuzz_merkle_circuit_breaker_invariants() {
                 continue;
             }
 
+            if expected_history.len() == max_history {
+                expected_history.pop_front();
+            }
+            expected_history.push_back(hash);
+
             if expected_last == Some(hash) {
                 expected_repeats += 1;
                 if expected_repeats >= effective {
                     expected_tripped = true;
+                    saw_repeat_trip = true;
                     assert_eq!(
                         status,
                         CircuitBreakerStatus::Tripped {
                             consecutive_no_op_actions: expected_repeats
                         }
                     );
-                } else {
-                    assert_eq!(
-                        status,
-                        CircuitBreakerStatus::Closed {
-                            consecutive_no_op_actions: expected_repeats
-                        }
-                    );
+                    assert!(breaker.is_tripped());
+                    continue;
                 }
             } else {
                 expected_last = Some(hash);
                 expected_repeats = 0;
+            }
+
+            let is_two_state_oscillation = expected_history.len() >= max_history
+                && expected_history.len() >= 4
+                && expected_history[0] != expected_history[1]
+                && (2..expected_history.len())
+                    .all(|idx| expected_history[idx] == expected_history[idx - 2]);
+
+            if is_two_state_oscillation {
+                expected_repeats = effective;
+                expected_tripped = true;
+                saw_oscillation_trip = true;
+                assert_eq!(
+                    status,
+                    CircuitBreakerStatus::Tripped {
+                        consecutive_no_op_actions: expected_repeats
+                    }
+                );
+            } else {
                 assert_eq!(
                     status,
                     CircuitBreakerStatus::Closed {
-                        consecutive_no_op_actions: 0
+                        consecutive_no_op_actions: expected_repeats
                     }
                 );
             }
             assert_eq!(breaker.is_tripped(), expected_tripped);
         }
     }
+
+    assert!(
+        saw_repeat_trip,
+        "fuzz test should exercise consecutive-repeat trips"
+    );
+    assert!(
+        saw_oscillation_trip,
+        "fuzz test should exercise 2-state oscillation trips"
+    );
 }
 
 #[test]

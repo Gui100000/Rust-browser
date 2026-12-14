@@ -58,6 +58,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
 
 /// Toolkit-agnostic WCAG 2.2 accessibility roles, focus state, live announcements, and tab/URL models.
 pub mod accessibility;

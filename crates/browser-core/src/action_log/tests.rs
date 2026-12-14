@@ -1,0 +1,711 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::serialization::MAX_JSON_NESTING_DEPTH;
+use super::*;
+use crate::taint::TrustLevel;
+
+fn temp_file_path(suffix: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "rust_browser_action_log_{}_{}_{suffix}",
+        std::process::id(),
+        nanos
+    ))
+}
+
+#[test]
+fn actor_segments_expose_labels_and_parse_round_trip() {
+    assert_eq!(ActionActorSegment::Human.label(), "Human");
+    assert_eq!(ActionActorSegment::AiAgent.label(), "AI Agent");
+    assert_eq!(ActionActorSegment::NonAgenticLlm.label(), "Non-Agentic LLM");
+    assert_eq!(format!("{}", ActionActorSegment::AiAgent), "AI Agent");
+
+    for segment in ActionActorSegment::ALL {
+        assert_eq!(
+            ActionActorSegment::parse_str(segment.as_str()),
+            Some(segment)
+        );
+        assert_eq!(
+            ActionActorSegment::parse_str(segment.label()),
+            Some(segment)
+        );
+    }
+    assert_eq!(ActionActorSegment::parse_str("unknown"), None);
+}
+
+#[test]
+fn redacts_api_keys_oauth_secrets_cookies_jwts_and_auth_query_params() {
+    let raw = "GET https://alice:s3cr3t@api.example/cb?access_token=at_123&oauth_secret=os_456&x-api-key=k_789&page=2 \
+               Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sigValue99 \
+               Cookie: sid=cookie_val_999; theme=dark \
+               sk-proj-abc123456789 ghp_abcdef1234567890";
+
+    let safe = redact_action_log_text(raw);
+    for secret in [
+        "s3cr3t",
+        "at_123",
+        "os_456",
+        "k_789",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "sigValue99",
+        "cookie_val_999",
+        "sk-proj-abc123456789",
+        "ghp_abcdef1234567890",
+    ] {
+        assert!(
+            !safe.contains(secret),
+            "secret `{secret}` leaked in `{safe}`"
+        );
+    }
+    assert!(safe.contains("page=2"));
+    assert!(safe.contains("[REDACTED]"));
+}
+
+#[test]
+fn debug_representation_is_redacted_and_bounded() {
+    let mut entry = BrowserActionLogEntry::new(
+        ActionActorSegment::AiAgent,
+        "fetch",
+        "initial",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    );
+    entry.summary = format!("oauth_token=late_leak {}", "x".repeat(300));
+    entry.target = Some("https://bob:pw123@example.com/private".to_owned());
+
+    let dbg = format!("{entry:?}");
+    assert!(!dbg.contains("late_leak"));
+    assert!(!dbg.contains("pw123"));
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(dbg.contains("..."));
+}
+
+#[test]
+fn store_enforces_ring_buffer_capacity_and_monotonic_ids() {
+    let store = BrowserActionLogStore::with_capacity(3);
+    assert_eq!(store.capacity(), 3);
+    assert!(store.is_empty());
+
+    for idx in 1..=5u64 {
+        let recorded = store.record(
+            BrowserActionLogEntry::new(
+                ActionActorSegment::Human,
+                "navigate",
+                format!("step-{idx}"),
+                ActionSeverity::Info,
+                ActionOutcome::Succeeded,
+            )
+            .with_timestamp_ms(idx * 1_000),
+        );
+        assert_eq!(recorded.entry_id, idx);
+    }
+
+    let snap = store.snapshot();
+    assert_eq!(snap.len(), 3);
+    assert_eq!(snap[0].entry_id, 3);
+    assert_eq!(snap[1].entry_id, 4);
+    assert_eq!(snap[2].entry_id, 5);
+    assert!(store.get(2).is_none());
+    assert_eq!(store.get(4).map(|e| e.summary), Some("step-4".to_owned()));
+}
+
+#[test]
+fn zero_capacity_store_does_not_panic() {
+    let store = BrowserActionLogStore::with_capacity(0);
+    let entry = store.record(BrowserActionLogEntry::new(
+        ActionActorSegment::NonAgenticLlm,
+        "summarize",
+        "summary",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    ));
+    assert_eq!(entry.entry_id, 1);
+    assert!(store.is_empty());
+}
+
+#[test]
+fn filtering_and_pagination_cover_all_dimensions() {
+    let store = BrowserActionLogStore::new();
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "navigate",
+            "Opened dashboard",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(1_000)
+        .with_actor_id("user-1")
+        .with_session_id("sess-a")
+        .with_tab_id(10)
+        .with_tag("nav"),
+    );
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "click",
+            "Clicked checkout button",
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+        )
+        .with_timestamp_ms(2_000)
+        .with_actor_id("agent-7")
+        .with_session_id("sess-a")
+        .with_tab_id(10)
+        .with_target("#checkout")
+        .with_trust_level(TrustLevel::UntrustedWebContent)
+        .with_tags(["security", "taint"]),
+    );
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::NonAgenticLlm,
+            "ground",
+            "Extracted checkout summary",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(3_000)
+        .with_actor_id("llm-2")
+        .with_session_id("sess-b")
+        .with_tab_id(20)
+        .with_tag("grounding"),
+    );
+
+    let agent_blocked = store.query(
+        &ActionLogFilter::all()
+            .with_segment(ActionActorSegment::AiAgent)
+            .with_severity(ActionSeverity::Blocked)
+            .with_outcome(ActionOutcome::DeniedByPolicy)
+            .with_session_id("sess-a")
+            .with_tab_id(10)
+            .with_tag("taint")
+            .with_text_contains("checkout"),
+    );
+    assert_eq!(agent_blocked.len(), 1);
+    assert_eq!(agent_blocked[0].actor_id.as_deref(), Some("agent-7"));
+
+    let time_window =
+        store.query(&ActionLogFilter::all().with_time_range(Some(1_500), Some(3_000)));
+    assert_eq!(time_window.len(), 2);
+
+    let paged = store.query(&ActionLogFilter::all().with_offset(1).with_limit(1));
+    assert_eq!(paged.len(), 1);
+    assert_eq!(paged[0].segment, ActionActorSegment::AiAgent);
+    assert_eq!(store.count(&ActionLogFilter::all()), 3);
+}
+
+#[test]
+fn partial_and_full_deletion_preserve_monotonic_ids() {
+    let store = BrowserActionLogStore::new();
+    let e1 = store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "navigate",
+            "human nav",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(1_000)
+        .with_session_id("s1"),
+    );
+    let e2 = store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::NonAgenticLlm,
+            "ground",
+            "llm 1",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(2_000)
+        .with_session_id("s1"),
+    );
+    let _e3 = store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::NonAgenticLlm,
+            "ground",
+            "llm 2",
+            ActionSeverity::Warning,
+            ActionOutcome::Failed,
+        )
+        .with_timestamp_ms(3_000)
+        .with_session_id("s2"),
+    );
+    let e4 = store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "click",
+            "agent click",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(4_000)
+        .with_session_id("s2"),
+    );
+
+    // Delete by IDs.
+    assert_eq!(store.delete_by_ids(&[e1.entry_id, 999]), 1);
+    assert_eq!(store.len(), 3);
+
+    // Delete by filter (all NonAgenticLlm entries).
+    let deleted_llm = store
+        .delete_by_filter(&ActionLogFilter::all().with_segment(ActionActorSegment::NonAgenticLlm));
+    assert_eq!(deleted_llm, 2);
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.snapshot()[0].entry_id, e4.entry_id);
+    assert!(store.get(e2.entry_id).is_none());
+
+    // Full deletion.
+    assert_eq!(store.clear_all(), 1);
+    assert!(store.is_empty());
+
+    // Monotonic ID continues after clear_all.
+    let next = store.record(BrowserActionLogEntry::new(
+        ActionActorSegment::Human,
+        "reload",
+        "reloaded",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    ));
+    assert_eq!(next.entry_id, 5);
+}
+
+#[test]
+fn analyzer_detects_failure_loops_high_error_rates_policy_denials_and_rollbacks() {
+    let store = BrowserActionLogStore::new();
+
+    // 3 repeated failures on AI Agent within 5s -> RepeatedFailureLoop + HighSegmentErrorRate.
+    for offset in [1_000u64, 2_500, 4_000] {
+        store.record(
+            BrowserActionLogEntry::new(
+                ActionActorSegment::AiAgent,
+                "click",
+                "Element not interactable",
+                ActionSeverity::Error,
+                ActionOutcome::Failed,
+            )
+            .with_timestamp_ms(offset)
+            .with_target("#pay-btn")
+            .with_error_code("ERR_NOT_INTERACTABLE"),
+        );
+    }
+
+    // Security policy denial with taint provenance.
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "submit_form",
+            "Blocked by taint firewall",
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+        )
+        .with_timestamp_ms(5_000)
+        .with_error_code("TAINT_DENIED")
+        .with_trust_level(TrustLevel::UntrustedWebContent),
+    );
+
+    // Rollback cluster (2 rollbacks within 3s).
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::NonAgenticLlm,
+            "autofill",
+            "Reverted stale autofill",
+            ActionSeverity::Warning,
+            ActionOutcome::RolledBack,
+        )
+        .with_timestamp_ms(6_000)
+        .with_error_code("ERR_STALE_DOM"),
+    );
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::NonAgenticLlm,
+            "autofill",
+            "Reverted second stale autofill",
+            ActionSeverity::Warning,
+            ActionOutcome::RolledBack,
+        )
+        .with_timestamp_ms(8_000)
+        .with_error_code("ERR_STALE_DOM"),
+    );
+
+    // Healthy human actions.
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "navigate",
+            "Visited docs",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(9_000),
+    );
+
+    let analyzer = ActionLogAnalyzer::new();
+    let report = analyzer.analyze_store(&store, &ActionLogFilter::all());
+
+    assert_eq!(report.total_entries_analyzed, 7);
+    assert_eq!(report.policy_denial_count, 1);
+    assert_eq!(report.rollback_count, 2);
+    assert_eq!(report.top_error_codes[0].error_code, "ERR_NOT_INTERACTABLE");
+    assert_eq!(report.top_error_codes[0].count, 3);
+
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == ActionLogFindingKind::RepeatedFailureLoop)
+    );
+    assert!(report.findings.iter().any(|f| {
+        f.kind == ActionLogFindingKind::HighSegmentErrorRate
+            && f.segment == Some(ActionActorSegment::AiAgent)
+    }));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == ActionLogFindingKind::SecurityPolicyDenial)
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == ActionLogFindingKind::RollbackCluster)
+    );
+
+    let summary = report.to_human_summary();
+    assert!(summary.contains("AI Agent"));
+    assert!(summary.contains("Repeated failure loop"));
+}
+
+#[test]
+fn json_and_ndjson_round_trip_with_append_replace_and_re_redaction() {
+    let source = BrowserActionLogStore::new();
+    source.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "navigate",
+            "Line1\nLine2 \"quoted\" token=super_secret_1",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(12_345)
+        .with_actor_id("agent-alpha")
+        .with_session_id("sess-1")
+        .with_tab_id(42)
+        .with_target("https://user:pw@example.com/path?api_key=raw_key&ok=1")
+        .with_tags(["nav", "unicode-\u{2713}"]),
+    );
+    source.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "click",
+            "Clicked save",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(12_500),
+    );
+
+    let json = source
+        .export_json(&ActionLogFilter::all())
+        .expect("JSON export succeeds");
+    assert!(json.contains("\"schema_version\":1"));
+    assert!(!json.contains("super_secret_1"));
+    assert!(!json.contains("raw_key"));
+    assert!(!json.contains("user:pw@"));
+
+    let dest = BrowserActionLogStore::new();
+    let first_import = dest
+        .import_json(&json, ImportMode::Replace)
+        .expect("JSON import succeeds");
+    assert_eq!(first_import.imported_count, 2);
+    assert_eq!(first_import.replaced_count, 0);
+    assert_eq!(dest.len(), 2);
+
+    let snap = dest.snapshot();
+    assert_eq!(snap[0].actor_id.as_deref(), Some("agent-alpha"));
+    assert_eq!(snap[0].tab_id, Some(42));
+    assert!(snap[0].summary.contains("Line1\nLine2 \"quoted\""));
+    assert_eq!(snap[0].tags, vec!["nav", "unicode-\u{2713}"]);
+
+    // Export NDJSON and import in Append mode.
+    let ndjson = dest
+        .export_ndjson(&ActionLogFilter::all())
+        .expect("NDJSON export succeeds");
+    assert_eq!(ndjson.lines().count(), 2);
+
+    let append_report = dest
+        .import_ndjson(&ndjson, ImportMode::Append)
+        .expect("NDJSON append succeeds");
+    assert_eq!(append_report.imported_count, 2);
+    assert_eq!(dest.len(), 4);
+
+    // Import raw untrusted JSON containing unredacted secrets -> must be re-redacted.
+    let untrusted_json = r#"{"schema_version":1,"entries":[{"entry_id":99,"timestamp_ms":500,"segment":"non_agentic_llm","actor_id":"llm-1","session_id":null,"tab_id":null,"action_kind":"prompt","target":"https://example.com?oauth_token=leak_me_now","summary":"Authorization: Bearer secret_jwt_token sk-live12345678","severity":"info","outcome":"succeeded","error_code":null,"taint_label":null,"tags":["password=rawpw"]}]}"#;
+    let replace_report = dest
+        .import_json(untrusted_json, ImportMode::Replace)
+        .expect("untrusted JSON import succeeds");
+    assert_eq!(replace_report.imported_count, 1);
+    assert_eq!(replace_report.replaced_count, 4);
+
+    let imported = &dest.snapshot()[0];
+    assert!(!imported.summary.contains("secret_jwt_token"));
+    assert!(!imported.summary.contains("sk-live12345678"));
+    assert!(
+        !imported
+            .target
+            .as_deref()
+            .unwrap_or_default()
+            .contains("leak_me_now")
+    );
+    assert!(!imported.tags[0].contains("rawpw"));
+}
+
+#[test]
+fn import_enforces_schema_version_and_entry_cap() {
+    let store = BrowserActionLogStore::new();
+    let bad_schema = r#"{"schema_version":99,"entries":[]}"#;
+    assert_eq!(
+        store.import_json(bad_schema, ImportMode::Append),
+        Err(ActionLogError::UnsupportedSchemaVersion {
+            found: 99,
+            supported: ACTION_LOG_SCHEMA_VERSION,
+        })
+    );
+
+    let two_lines = format!(
+        "{}\n{}",
+        BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "a",
+            "one",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded
+        )
+        .to_json_line(),
+        BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "b",
+            "two",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded
+        )
+        .to_json_line()
+    );
+    assert_eq!(
+        store.import_ndjson_with_cap(&two_lines, ImportMode::Append, 1),
+        Err(ActionLogError::ImportLimitExceeded { max_entries: 1 })
+    );
+}
+
+#[test]
+fn file_export_and_bounded_import_work_and_reject_oversized_files() {
+    let store = BrowserActionLogStore::new();
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "navigate",
+            "Loaded https://example.com?token=secret_file_tok",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(77_777),
+    );
+
+    let json_path = temp_file_path("bundle.json");
+    let ndjson_path = temp_file_path("stream.ndjson");
+
+    let written_json = store
+        .export_to_file(
+            &json_path,
+            ActionLogFileFormat::Json,
+            &ActionLogFilter::all(),
+        )
+        .expect("export json file succeeds");
+    assert!(written_json > 0);
+
+    let written_ndjson = store
+        .export_to_file(
+            &ndjson_path,
+            ActionLogFileFormat::Ndjson,
+            &ActionLogFilter::all(),
+        )
+        .expect("export ndjson file succeeds");
+    assert!(written_ndjson > 0);
+
+    // Oversized file rejection (cap smaller than file size).
+    let dest = BrowserActionLogStore::new();
+    assert_eq!(
+        dest.import_from_file_with_limits(
+            &json_path,
+            ActionLogFileFormat::Json,
+            ImportMode::Replace,
+            16,
+            100,
+        ),
+        Err(ActionLogError::FileTooLarge { max_bytes: 16 })
+    );
+
+    // Normal bounded file imports succeed.
+    let r1 = dest
+        .import_from_file(&json_path, ActionLogFileFormat::Json, ImportMode::Replace)
+        .expect("import json file succeeds");
+    assert_eq!(r1.imported_count, 1);
+
+    let r2 = dest
+        .import_from_file(
+            &ndjson_path,
+            ActionLogFileFormat::Ndjson,
+            ImportMode::Append,
+        )
+        .expect("import ndjson file succeeds");
+    assert_eq!(r2.imported_count, 1);
+    assert_eq!(dest.len(), 2);
+    assert!(!dest.snapshot()[0].summary.contains("secret_file_tok"));
+
+    let _ = std::fs::remove_file(&json_path);
+    let _ = std::fs::remove_file(&ndjson_path);
+}
+
+#[test]
+fn store_is_thread_safe_under_concurrent_writes_and_reads() {
+    let store = BrowserActionLogStore::with_capacity(64);
+    std::thread::scope(|scope| {
+        for worker in 0..4u64 {
+            let store_ref = &store;
+            scope.spawn(move || {
+                for step in 0..10u64 {
+                    store_ref.record(
+                        BrowserActionLogEntry::new(
+                            ActionActorSegment::AiAgent,
+                            "click",
+                            format!("worker-{worker}-step-{step}"),
+                            ActionSeverity::Info,
+                            ActionOutcome::Succeeded,
+                        )
+                        .with_tab_id(worker),
+                    );
+                    let _ = store_ref.query(&ActionLogFilter::all().with_tab_id(worker));
+                }
+            });
+        }
+    });
+    assert_eq!(store.len(), 40);
+}
+
+#[test]
+fn json_parser_handles_surrogate_pairs_unknown_fields_and_rejects_excessive_depth() {
+    let store = BrowserActionLogStore::new();
+    let payload = r#"{"schema_version":1,"future_meta":{"nested":[1,true,null]},"entries":[{"entry_id":1,"timestamp_ms":10,"segment":"human","action_kind":"note","summary":"Rocket \uD83D\uDE80 launched","severity":"info","outcome":"succeeded","unknown_extra":{"a":1},"tags":[]}]}"#;
+    let report = store
+        .import_json(payload, ImportMode::Replace)
+        .expect("forward-compatible JSON with surrogate pair should parse");
+    assert_eq!(report.imported_count, 1);
+    assert_eq!(store.snapshot()[0].summary, "Rocket \u{1F680} launched");
+
+    // Deeply nested unknown field exceeds MAX_JSON_NESTING_DEPTH.
+    let deep_open = "[".repeat(MAX_JSON_NESTING_DEPTH + 4);
+    let deep_close = "]".repeat(MAX_JSON_NESTING_DEPTH + 4);
+    let deep_payload =
+        format!(r#"{{"schema_version":1,"deep":{deep_open}1{deep_close},"entries":[]}}"#);
+    assert!(matches!(
+        store.import_json(&deep_payload, ImportMode::Append),
+        Err(ActionLogError::InvalidJson(_))
+    ));
+}
+
+#[test]
+fn analyzer_clean_baseline_and_out_of_order_window_detection() {
+    let analyzer = ActionLogAnalyzer::new();
+    let clean = vec![
+        BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "navigate",
+            "ok",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(1_000),
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "extract",
+            "ok",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(2_000),
+    ];
+    let clean_report = analyzer.analyze(&clean);
+    assert!(clean_report.findings.is_empty());
+    assert_eq!(clean_report.policy_denial_count, 0);
+    assert_eq!(clean_report.rollback_count, 0);
+
+    // Out-of-order failures within 60s window still trigger RepeatedFailureLoop.
+    let out_of_order = vec![
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "fill",
+            "fail 3",
+            ActionSeverity::Error,
+            ActionOutcome::Failed,
+        )
+        .with_timestamp_ms(5_000)
+        .with_target("#email"),
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "fill",
+            "fail 1",
+            ActionSeverity::Error,
+            ActionOutcome::Failed,
+        )
+        .with_timestamp_ms(1_000)
+        .with_target("#email"),
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "fill",
+            "fail 2",
+            ActionSeverity::Error,
+            ActionOutcome::Failed,
+        )
+        .with_timestamp_ms(3_000)
+        .with_target("#email"),
+    ];
+    let report = analyzer.analyze(&out_of_order);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == ActionLogFindingKind::RepeatedFailureLoop)
+    );
+}
+
+#[test]
+fn delete_by_filter_supports_timestamp_and_tab_pruning() {
+    let store = BrowserActionLogStore::new();
+    for (ts, tab) in [(1_000u64, 1u64), (2_000, 1), (5_000, 2), (6_000, 2)] {
+        store.record(
+            BrowserActionLogEntry::new(
+                ActionActorSegment::Human,
+                "navigate",
+                format!("ts-{ts}"),
+                ActionSeverity::Info,
+                ActionOutcome::Succeeded,
+            )
+            .with_timestamp_ms(ts)
+            .with_tab_id(tab),
+        );
+    }
+
+    // Delete entries before or at timestamp 2_000.
+    let removed_old =
+        store.delete_by_filter(&ActionLogFilter::all().with_time_range(None, Some(2_000)));
+    assert_eq!(removed_old, 2);
+    assert_eq!(store.len(), 2);
+
+    // Delete remaining entries for tab 2.
+    let removed_tab = store.delete_by_filter(&ActionLogFilter::all().with_tab_id(2));
+    assert_eq!(removed_tab, 2);
+    assert!(store.is_empty());
+}

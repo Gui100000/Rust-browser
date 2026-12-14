@@ -1,0 +1,41 @@
+//! Granular human pre-authorization policies, deterministic risk/trust scoring, and dedicated
+//! agent OAuth & persistent authorized cookie vault abstractions.
+//!
+//! This module extends `browser-core` with three strictly additive, 100% Pure-Rust security
+//! primitives:
+//!
+//! - **Risk & Trust Scoring**: [`ActionRiskLevel`], [`AuthorizationRiskAssessment`], and
+//!   [`assess_action_risk`] deterministically score proposed browser/agent actions from `0..=100`
+//!   based on [`crate::taint::ActionSensitivity`], [`crate::taint::TrustLevel`], origin hygiene, and high-impact action
+//!   semantics.
+//! - **Granular Human Pre-Authorizations**: [`GrantDuration`] (`AllowOnce`, `AllowTimes`,
+//!   `AllowForSession`, `AllowPermanently`), [`PreAuthorizationScope`], [`PreAuthorizationGrant`],
+//!   [`PreAuthorizationDecision`], and [`PreAuthorizationStore`] enforce fail-closed human
+//!   pre-authorization grants so untrusted web content can never self-grant or exceed the
+//!   human-approved risk ceiling.
+//! - **Dedicated Agent OAuth & Persistent Authorized Cookie Vault**: [`SecretOAuthClientSecret`]
+//!   and [`SecretCookieValue`] follow the exact zero-on-drop, redacted-`Debug`, `!Serialize`,
+//!   `!Clone` invariants of [`crate::SecretApiKey`]. [`OAuthClientRegistration`],
+//!   [`OAuthClientSummary`], [`AuthorizedCookieMetadata`], [`AgentOAuthCookieVault`],
+//!   [`ZeroizingOAuthCookieVault`], and [`TaintGuardedOAuthAccess`] isolate agent OAuth client
+//!   credentials and grant-bound cookies behind fail-closed [`crate::taint::TaintFirewall`] checks while
+//!   exposing metadata-only listings.
+
+mod oauth_vault;
+mod risk;
+mod store;
+
+#[cfg(test)]
+mod tests;
+
+pub use self::oauth_vault::{
+    AgentOAuthCookieVault, AuthorizedCookieMetadata, CookieSameSite, MAX_COOKIE_IDENTIFIER_LEN,
+    MAX_OAUTH_CLIENT_ID_LEN, MAX_OAUTH_PROVIDER_ID_LEN, OAuthClientRegistration,
+    OAuthClientSummary, SecretCookieValue, SecretOAuthClientSecret, TaintGuardedOAuthAccess,
+    ZeroizingOAuthCookieVault, validate_oauth_redirect_uri,
+};
+pub use self::risk::{ActionRiskLevel, AuthorizationRiskAssessment, assess_action_risk};
+pub use self::store::{
+    GrantDuration, PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope,
+    PreAuthorizationStore,
+};

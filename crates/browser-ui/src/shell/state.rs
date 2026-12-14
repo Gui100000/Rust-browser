@@ -12,6 +12,8 @@ use crate::browsing::{
 };
 use crate::handoff_ui::HandoffSwitchState;
 use crate::layout::{ResponsiveLayout, SafeAreaInsets};
+use crate::media_editor_ui::PostCaptureMediaEditorModel;
+use crate::metadata_inspector_ui::FileMetadataInspectorModel;
 use crate::safety_prompt::SafetyPromptModel;
 use crate::settings::GranularSettingsModel;
 use crate::tab_context_ui::TabContextPanelModel;
@@ -71,6 +73,10 @@ impl HeadlessUiShell {
         tab_context_panel.lang.clone_from(&lang);
         let mut translation_override = TranslationOverrideModel::default();
         translation_override.lang.clone_from(&lang);
+        let mut media_editor = PostCaptureMediaEditorModel::default();
+        media_editor.lang.clone_from(&lang);
+        let mut metadata_inspector = FileMetadataInspectorModel::default();
+        metadata_inspector.lang.clone_from(&lang);
 
         Self {
             viewport,
@@ -89,6 +95,8 @@ impl HeadlessUiShell {
             tab_context_panel,
             tab_context_panel_open: false,
             translation_override,
+            media_editor,
+            metadata_inspector,
             pending_shell_commands: Vec::new(),
             handoff_switch,
             settings,
@@ -206,6 +214,8 @@ impl HeadlessUiShell {
             ),
             translation_override: Some(self.translation_override.accessibility_summary()),
             multi_agent_chat: Some(self.ai_inspector.chat_controls_accessibility_summary()),
+            media_editor: Some(self.media_editor.accessibility_summary()),
+            metadata_inspector: Some(self.metadata_inspector.accessibility_summary()),
         }
     }
 

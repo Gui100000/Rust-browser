@@ -516,3 +516,98 @@ fn desktop_chrome_renders_translation_override_and_multi_agent_chat_controls() {
             .any(|(id, _)| *id == AccessKitBridge::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID)
     );
 }
+
+#[test]
+fn desktop_chrome_renders_media_editor_and_metadata_inspector_drawers_and_accesskit_nodes() {
+    use crate::media_editor_ui::{LoadedMediaCaptureSummary, MediaCaptureKind};
+    use crate::metadata_inspector_ui::{
+        InspectedFileSummary, MetadataPropertyEntry, SanitizedEmbeddedMetadataEntry,
+    };
+    use crate::wgpu_host::{ChromeDrawerInputState, render_desktop_chrome};
+
+    let mut shell = sample_desktop_shell();
+    shell.load_media_capture(LoadedMediaCaptureSummary {
+        capture_id: "vid-7".to_owned(),
+        kind: MediaCaptureKind::Video,
+        source_format: "avi_png".to_owned(),
+        source_width: 1280,
+        source_height: 720,
+        source_fps: Some(24),
+        frame_count: Some(48),
+    });
+    shell.sync_inspected_file_metadata(InspectedFileSummary {
+        file_name: "payload.png".to_owned(),
+        detected_format: "zip".to_owned(),
+        canonical_extension: "zip".to_owned(),
+        mime_type: "application/zip".to_owned(),
+        extension_mismatch: true,
+        byte_size: 16_384,
+        sha256_hex: "c".repeat(64),
+        trust_level: TrustLevel::UntrustedWebContent,
+        provenance_label: "download:https://example.org/payload.png".to_owned(),
+        properties: vec![MetadataPropertyEntry::new("Entries", "4")],
+        embedded_metadata: vec![SanitizedEmbeddedMetadataEntry::new(
+            "Comment",
+            "[REDACTED]",
+            "zip:comment",
+            true,
+        )],
+    });
+
+    let ctx = egui::Context::default();
+    let mut drawer_state = ChromeDrawerInputState {
+        media_editor_open: true,
+        ..ChromeDrawerInputState::default()
+    };
+    let mut media_result = None;
+    let mut output = ctx.run_ui(desktop_raw_input(1280.0, 800.0), |ui| {
+        media_result = Some(render_desktop_chrome(
+            ui,
+            &mut shell,
+            SurfaceAttachmentState::Detached,
+            None,
+            &mut drawer_state,
+        ));
+    });
+    output.textures_delta.clear();
+    assert!(
+        media_result
+            .expect("chrome should render with Media Editor drawer")
+            .right_drawer_visible
+    );
+
+    drawer_state.media_editor_open = false;
+    drawer_state.metadata_inspector_open = true;
+    let mut meta_result = None;
+    let mut output = ctx.run_ui(desktop_raw_input(1280.0, 800.0), |ui| {
+        meta_result = Some(render_desktop_chrome(
+            ui,
+            &mut shell,
+            SurfaceAttachmentState::Detached,
+            None,
+            &mut drawer_state,
+        ));
+    });
+    output.textures_delta.clear();
+    assert!(
+        meta_result
+            .expect("chrome should render with File Metadata Inspector drawer")
+            .right_drawer_visible
+    );
+
+    let sink = SharedRecordingSink::default();
+    let mut adapter = DesktopAccessKitAdapter::new();
+    let _ = adapter.attach_accessibility_adapter(&mut shell, Box::new(sink.clone()));
+    let tree = sink.snapshot().pop().expect("forwarded TreeUpdate");
+    for expected_id in [
+        AccessKitBridge::MEDIA_EDITOR_SECTION_NODE_ID,
+        AccessKitBridge::MEDIA_EDITOR_STATUS_NODE_ID,
+        AccessKitBridge::METADATA_INSPECTOR_SECTION_NODE_ID,
+        AccessKitBridge::METADATA_INSPECTOR_STATUS_NODE_ID,
+    ] {
+        assert!(
+            tree.nodes.iter().any(|(id, _)| *id == expected_id),
+            "expected AccessKit node {expected_id:?} to be forwarded"
+        );
+    }
+}

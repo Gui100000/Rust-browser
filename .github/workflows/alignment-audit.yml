@@ -111,11 +111,12 @@ jobs:
                       )
 
           if setup_rust_action.is_file():
+              expr_prefix = "$" + "{{"
               for lineno, line in iter_non_block_lines(setup_rust_action):
                   tc_match = toolchain_re.match(line)
                   if tc_match:
                       val = tc_match.group(1).strip().strip("\"'")
-                      if not val.startswith("${{"):
+                      if not val.startswith(expr_prefix):
                           errors.append(
                               f"{setup_rust_action}:{lineno}: `toolchain:` must be dynamically "
                               f"resolved from rust-toolchain.toml, not hardcoded (`{val}`)."

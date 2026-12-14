@@ -17,14 +17,13 @@ use web_engine::SemanticGraph;
 use crate::protocol::{
     AgentError, ClientCapabilities, HandoffTicket, InputRequestDescriptor, InputRequestMode,
     MAX_HANDOFF_WAIT_CAP_SECS, McpToolOutcome, McpToolResponse, SubscriptionEvent,
-    SubscriptionFilter,
 };
 
 use super::{
     ActiveHandoffEntry, CompletedHandoffRecord, DEFAULT_AGENT_DISCLOSURE_NAME, GateOutcome,
     GovernanceCore, GovernanceServices, HandoffTriggerRequest, MAX_ACTIVE_HANDOFF_TICKETS,
-    MAX_SUBSCRIPTION_EVENTS, TabGovernanceState, bounded_semantic_diff_json, handoff_reason_slug,
-    parse_capped_wait_secs, parse_max_diff_nodes,
+    TabGovernanceState, bounded_semantic_diff_json, handoff_reason_slug, parse_capped_wait_secs,
+    parse_max_diff_nodes,
 };
 
 impl GovernanceCore {
@@ -59,7 +58,6 @@ impl GovernanceCore {
             completed_handoffs: BTreeMap::new(),
             completed_handoff_order: VecDeque::new(),
             next_handoff_id: 1,
-            subscription_events: VecDeque::new(),
         }
     }
 
@@ -375,18 +373,6 @@ impl GovernanceCore {
         GateOutcome::Proceed(())
     }
 
-    pub(crate) fn enqueue_subscription_event(&mut self, event: SubscriptionEvent) {
-        if self.subscription_events.len() >= MAX_SUBSCRIPTION_EVENTS {
-            let _ = self.subscription_events.pop_front();
-        }
-        self.subscription_events.push_back(event);
-    }
-
-    pub(crate) fn clear_subscription_events_for_tab(&mut self, tab_id: TabId) {
-        self.subscription_events
-            .retain(|event| event.tab_id() != tab_id);
-    }
-
     pub(crate) fn issue_handoff_ticket(
         &mut self,
         tab_id: TabId,
@@ -459,10 +445,8 @@ impl GovernanceCore {
         post_origin: &str,
         post_graph: Option<&SemanticGraph>,
         can_emit: bool,
-    ) {
-        let Some(entry) = self.active_handoff_tickets.remove(&tab_id) else {
-            return;
-        };
+    ) -> Option<SubscriptionEvent> {
+        let entry = self.active_handoff_tickets.remove(&tab_id)?;
         let post_diff = post_graph.map(|graph| {
             if entry.pre_handoff_origin.is_empty() || entry.pre_handoff_origin != post_origin {
                 SemanticGraph::default().diff(graph)
@@ -490,34 +474,11 @@ impl GovernanceCore {
                 semantic_diff: post_diff.clone(),
             },
         );
-        if can_emit {
-            self.enqueue_subscription_event(SubscriptionEvent::HandoffResumed {
-                handoff_id,
-                tab_id,
-                semantic_diff: post_diff,
-            });
-        }
-    }
-
-    pub(crate) fn drain_subscription_events_with<F>(
-        &mut self,
-        filter: &SubscriptionFilter,
-        mut can_emit_for_tab: F,
-    ) -> Vec<SubscriptionEvent>
-    where
-        F: FnMut(TabId) -> bool,
-    {
-        let mut matched = Vec::new();
-        let mut remaining = VecDeque::with_capacity(self.subscription_events.len());
-        while let Some(event) = self.subscription_events.pop_front() {
-            if can_emit_for_tab(event.tab_id()) && filter.matches(&event) {
-                matched.push(event);
-            } else {
-                remaining.push_back(event);
-            }
-        }
-        self.subscription_events = remaining;
-        matched
+        can_emit.then_some(SubscriptionEvent::HandoffResumed {
+            handoff_id,
+            tab_id,
+            semantic_diff: post_diff,
+        })
     }
 
     pub(crate) fn handle_handoff_status(

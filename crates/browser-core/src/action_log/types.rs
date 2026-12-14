@@ -878,7 +878,6 @@ impl ActionLogFilter {
             }
         }
         if let Some(needle) = &self.text_contains {
-            let needle_lower = needle.to_ascii_lowercase();
             let haystacks = [
                 Some(entry.action_kind.as_str()),
                 entry.target.as_deref(),
@@ -890,15 +889,30 @@ impl ActionLogFilter {
             let in_fields = haystacks
                 .into_iter()
                 .flatten()
-                .any(|field| field.to_ascii_lowercase().contains(&needle_lower));
-            let in_tags = entry
-                .tags
-                .iter()
-                .any(|tag| tag.to_ascii_lowercase().contains(&needle_lower));
-            if !in_fields && !in_tags {
+                .any(|field| contains_ascii_case_insensitive(field, needle));
+            if !in_fields
+                && !entry
+                    .tags
+                    .iter()
+                    .any(|tag| contains_ascii_case_insensitive(tag, needle))
+            {
                 return false;
             }
         }
         true
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    let haystack_bytes = haystack.as_bytes();
+    if needle_bytes.len() > haystack_bytes.len() {
+        return false;
+    }
+    haystack_bytes
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
 }

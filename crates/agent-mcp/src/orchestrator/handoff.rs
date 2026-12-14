@@ -139,7 +139,8 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         if !self.handoff.can_emit_agent_updates() {
             return Vec::new();
         }
-        self.core.drain_subscription_events_with(filter, |_| true)
+        self.services
+            .drain_subscription_events_with(filter, |_| true)
     }
 
     /// Navigates interactively on behalf of a human operator in [`ControlMode::HumanGui`]
@@ -258,7 +259,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             tab.handoff_gate.suspend();
         }
         self.core.hook_bus.set_paused(true);
-        self.core.subscription_events.clear();
+        self.services.clear_subscription_events();
         for sub in &mut self.subscriptions {
             sub.paused_for_human = true;
         }
@@ -314,7 +315,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             tab.handoff_gate.suspend();
         }
         self.core.hook_bus.set_paused(true);
-        self.core.subscription_events.clear();
+        self.services.clear_subscription_events();
         for sub in &mut self.subscriptions {
             sub.paused_for_human = true;
         }
@@ -445,13 +446,15 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 } else {
                     (String::new(), String::new(), None)
                 };
-            self.core.complete_handoff_ticket_for_tab(
+            if let Some(event) = self.core.complete_handoff_ticket_for_tab(
                 ticket_tab_id,
                 post_url,
                 &post_origin,
                 post_graph.as_ref(),
                 can_emit,
-            );
+            ) {
+                self.services.enqueue_subscription_event(event);
+            }
         }
 
         for tab in self.tabs.values() {

@@ -6,7 +6,7 @@
 
 mod async_adapter;
 mod mock;
-mod policy;
+pub(crate) mod policy;
 mod pure_rust;
 
 #[cfg(test)]

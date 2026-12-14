@@ -1,0 +1,639 @@
+//! Pure-Rust HTTP/1.1 wire codec and bounded `miniz_oxide` gzip/deflate decompression.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+
+use super::url_util::ParsedHttpUrl;
+use super::{HttpFetchError, HttpFetchLimits, HttpMethod};
+
+/// Raw parsed HTTP/1.1 response head (status code + normalized lowercase headers).
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedResponseHead {
+    pub(crate) status_code: u16,
+    pub(crate) headers: BTreeMap<String, String>,
+}
+
+/// Writes an HTTP/1.1 request to `writer`, rejecting CRLF header injection.
+pub(crate) fn write_http1_request<W: Write>(
+    writer: &mut W,
+    method: HttpMethod,
+    url: &ParsedHttpUrl,
+    user_agent: &str,
+    extra_headers: &BTreeMap<String, String>,
+) -> Result<(), HttpFetchError> {
+    if has_crlf(user_agent) {
+        return Err(HttpFetchError::ProtocolError {
+            redacted_url: url.redacted(),
+            reason: "User-Agent header contains forbidden CR/LF characters".to_owned(),
+        });
+    }
+
+    let mut request_buf = String::with_capacity(256);
+    request_buf.push_str(method.as_str());
+    request_buf.push(' ');
+    request_buf.push_str(&url.request_target);
+    request_buf.push_str(" HTTP/1.1\r\n");
+    request_buf.push_str("Host: ");
+    request_buf.push_str(&url.host_header());
+    request_buf.push_str("\r\n");
+
+    let mut has_user_agent = false;
+    let mut has_accept = false;
+    let mut has_accept_encoding = false;
+    let mut has_connection = false;
+
+    for (name, value) in extra_headers {
+        if name.is_empty() || has_crlf(name) || has_crlf(value) || name.contains(':') {
+            return Err(HttpFetchError::ProtocolError {
+                redacted_url: url.redacted(),
+                reason: "request header contains forbidden characters".to_owned(),
+            });
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower == "host" {
+            continue;
+        }
+        if lower == "user-agent" {
+            has_user_agent = true;
+        } else if lower == "accept" {
+            has_accept = true;
+        } else if lower == "accept-encoding" {
+            has_accept_encoding = true;
+        } else if lower == "connection" {
+            has_connection = true;
+        }
+        request_buf.push_str(name);
+        request_buf.push_str(": ");
+        request_buf.push_str(value);
+        request_buf.push_str("\r\n");
+    }
+
+    if !has_user_agent {
+        request_buf.push_str("User-Agent: ");
+        request_buf.push_str(user_agent);
+        request_buf.push_str("\r\n");
+    }
+    if !has_accept {
+        request_buf
+            .push_str("Accept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8\r\n");
+    }
+    if !has_accept_encoding {
+        request_buf.push_str("Accept-Encoding: gzip, deflate\r\n");
+    }
+    if !has_connection {
+        request_buf.push_str("Connection: close\r\n");
+    }
+    request_buf.push_str("\r\n");
+
+    writer
+        .write_all(request_buf.as_bytes())
+        .map_err(|err| HttpFetchError::Io {
+            redacted_url: url.redacted(),
+            reason: format!("failed to write HTTP/1.1 request: {err}"),
+        })?;
+    writer.flush().map_err(|err| HttpFetchError::Io {
+        redacted_url: url.redacted(),
+        reason: format!("failed to flush HTTP/1.1 request: {err}"),
+    })?;
+    Ok(())
+}
+
+/// Reads and parses an HTTP/1.1 response head and bounded, optionally decompressed body.
+pub(crate) fn read_http1_response<R: Read>(
+    reader: R,
+    method: HttpMethod,
+    redacted_url: &str,
+    limits: &HttpFetchLimits,
+) -> Result<(ParsedResponseHead, Vec<u8>), HttpFetchError> {
+    let mut buf_reader = BufReader::new(reader);
+    let head = read_response_head(&mut buf_reader, redacted_url, limits)?;
+
+    // Responses to HEAD, 1xx, 204 No Content, and 304 Not Modified carry no message body.
+    let no_body = method == HttpMethod::Head
+        || (100..200).contains(&head.status_code)
+        || head.status_code == 204
+        || head.status_code == 304;
+
+    if no_body {
+        return Ok((head, Vec::new()));
+    }
+
+    let is_chunked = head
+        .headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+
+    let raw_body = if is_chunked {
+        read_chunked_body(&mut buf_reader, redacted_url, limits.max_body_bytes)?
+    } else if let Some(cl_val) = head.headers.get("content-length") {
+        let declared_len = parse_content_length(cl_val, redacted_url)?;
+        if declared_len > limits.max_body_bytes {
+            return Err(HttpFetchError::ResponseTooLarge {
+                redacted_url: redacted_url.to_owned(),
+                limit_bytes: limits.max_body_bytes,
+            });
+        }
+        read_exact_bounded(&mut buf_reader, declared_len, redacted_url)?
+    } else {
+        read_eof_bounded(&mut buf_reader, redacted_url, limits.max_body_bytes)?
+    };
+
+    let body = match head.headers.get("content-encoding") {
+        Some(enc) => decode_content_encoding(&raw_body, enc, redacted_url, limits.max_body_bytes)?,
+        None => raw_body,
+    };
+
+    Ok((head, body))
+}
+
+fn read_response_head<R: BufRead>(
+    reader: &mut R,
+    redacted_url: &str,
+    limits: &HttpFetchLimits,
+) -> Result<ParsedResponseHead, HttpFetchError> {
+    let mut total_bytes = 0usize;
+    let status_line = read_bounded_line(
+        reader,
+        limits.max_header_bytes,
+        &mut total_bytes,
+        redacted_url,
+    )?;
+    let status_code = parse_status_line(&status_line, redacted_url)?;
+
+    let mut headers = BTreeMap::new();
+    let mut header_count = 0usize;
+
+    loop {
+        let line = read_bounded_line(
+            reader,
+            limits.max_header_bytes,
+            &mut total_bytes,
+            redacted_url,
+        )?;
+        if line.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > limits.max_header_count {
+            return Err(HttpFetchError::HeaderLimitExceeded {
+                redacted_url: redacted_url.to_owned(),
+                reason: format!(
+                    "response exceeded max header count ({})",
+                    limits.max_header_count
+                ),
+            });
+        }
+
+        let Some((raw_name, raw_val)) = line.split_once(':') else {
+            return Err(HttpFetchError::ProtocolError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "malformed HTTP response header line".to_owned(),
+            });
+        };
+        let name = raw_name.trim().to_ascii_lowercase();
+        let value = raw_val.trim().to_owned();
+        if name.is_empty() {
+            return Err(HttpFetchError::ProtocolError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "empty HTTP response header name".to_owned(),
+            });
+        }
+
+        headers
+            .entry(name)
+            .and_modify(|existing: &mut String| {
+                existing.push_str(", ");
+                existing.push_str(&value);
+            })
+            .or_insert(value);
+    }
+
+    Ok(ParsedResponseHead {
+        status_code,
+        headers,
+    })
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_total_bytes: usize,
+    total_bytes: &mut usize,
+    redacted_url: &str,
+) -> Result<String, HttpFetchError> {
+    let mut line_bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|err| HttpFetchError::Io {
+            redacted_url: redacted_url.to_owned(),
+            reason: format!("failed reading HTTP headers: {err}"),
+        })?;
+        if available.is_empty() {
+            return Err(HttpFetchError::ProtocolError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "unexpected EOF while reading HTTP response headers".to_owned(),
+            });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..=pos];
+            *total_bytes = total_bytes.saturating_add(chunk.len());
+            if *total_bytes > max_total_bytes {
+                return Err(HttpFetchError::HeaderLimitExceeded {
+                    redacted_url: redacted_url.to_owned(),
+                    reason: format!("response headers exceeded {max_total_bytes} bytes"),
+                });
+            }
+            line_bytes.extend_from_slice(chunk);
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = available.len();
+        *total_bytes = total_bytes.saturating_add(len);
+        if *total_bytes > max_total_bytes {
+            return Err(HttpFetchError::HeaderLimitExceeded {
+                redacted_url: redacted_url.to_owned(),
+                reason: format!("response headers exceeded {max_total_bytes} bytes"),
+            });
+        }
+        line_bytes.extend_from_slice(available);
+        reader.consume(len);
+    }
+
+    while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+        line_bytes.pop();
+    }
+    Ok(String::from_utf8_lossy(&line_bytes).into_owned())
+}
+
+fn parse_status_line(line: &str, redacted_url: &str) -> Result<u16, HttpFetchError> {
+    let mut parts = line.split_whitespace();
+    let Some(version) = parts.next() else {
+        return Err(HttpFetchError::ProtocolError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "empty HTTP status line".to_owned(),
+        });
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(HttpFetchError::ProtocolError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "unsupported HTTP response version".to_owned(),
+        });
+    }
+    let Some(code_str) = parts.next() else {
+        return Err(HttpFetchError::ProtocolError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "missing HTTP status code".to_owned(),
+        });
+    };
+    let status_code = code_str
+        .parse::<u16>()
+        .map_err(|_| HttpFetchError::ProtocolError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "invalid HTTP status code".to_owned(),
+        })?;
+    if !(100..=599).contains(&status_code) {
+        return Err(HttpFetchError::ProtocolError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "HTTP status code out of valid range".to_owned(),
+        });
+    }
+    Ok(status_code)
+}
+
+fn parse_content_length(value: &str, redacted_url: &str) -> Result<usize, HttpFetchError> {
+    // Handle duplicate identical Content-Length values joined with ", " per RFC 9112 §6.3.
+    let mut parsed: Option<usize> = None;
+    for part in value.split(',') {
+        let trimmed = part.trim();
+        let len = trimmed
+            .parse::<usize>()
+            .map_err(|_| HttpFetchError::ProtocolError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "invalid Content-Length header".to_owned(),
+            })?;
+        match parsed {
+            None => parsed = Some(len),
+            Some(prev) if prev == len => {}
+            Some(_) => {
+                return Err(HttpFetchError::ProtocolError {
+                    redacted_url: redacted_url.to_owned(),
+                    reason: "conflicting Content-Length headers".to_owned(),
+                });
+            }
+        }
+    }
+    parsed.ok_or_else(|| HttpFetchError::ProtocolError {
+        redacted_url: redacted_url.to_owned(),
+        reason: "empty Content-Length header".to_owned(),
+    })
+}
+
+fn read_exact_bounded<R: Read>(
+    reader: &mut R,
+    expected_len: usize,
+    redacted_url: &str,
+) -> Result<Vec<u8>, HttpFetchError> {
+    let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
+    let mut remaining = expected_len;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        let n = reader
+            .read(&mut chunk[..to_read])
+            .map_err(|err| HttpFetchError::Io {
+                redacted_url: redacted_url.to_owned(),
+                reason: format!("failed reading HTTP response body: {err}"),
+            })?;
+        if n == 0 {
+            return Err(HttpFetchError::ProtocolError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "unexpected EOF before Content-Length bytes were received".to_owned(),
+            });
+        }
+        body.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
+    Ok(body)
+}
+
+fn read_eof_bounded<R: Read>(
+    reader: &mut R,
+    redacted_url: &str,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, HttpFetchError> {
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|err| HttpFetchError::Io {
+            redacted_url: redacted_url.to_owned(),
+            reason: format!("failed reading HTTP response body: {err}"),
+        })?;
+        if n == 0 {
+            break;
+        }
+        if body.len().saturating_add(n) > max_body_bytes {
+            return Err(HttpFetchError::ResponseTooLarge {
+                redacted_url: redacted_url.to_owned(),
+                limit_bytes: max_body_bytes,
+            });
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok(body)
+}
+
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    redacted_url: &str,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, HttpFetchError> {
+    let mut body = Vec::new();
+    let mut meta_bytes = 0usize;
+    let max_chunk_meta = 64 * 1024;
+
+    loop {
+        let size_line = read_bounded_line(reader, max_chunk_meta, &mut meta_bytes, redacted_url)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size =
+            usize::from_str_radix(size_hex, 16).map_err(|_| HttpFetchError::ProtocolError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "invalid chunked transfer-encoding size".to_owned(),
+            })?;
+
+        if chunk_size == 0 {
+            // Consume optional trailer lines until empty line.
+            loop {
+                let trailer =
+                    read_bounded_line(reader, max_chunk_meta, &mut meta_bytes, redacted_url)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+
+        if body.len().saturating_add(chunk_size) > max_body_bytes {
+            return Err(HttpFetchError::ResponseTooLarge {
+                redacted_url: redacted_url.to_owned(),
+                limit_bytes: max_body_bytes,
+            });
+        }
+
+        let chunk_data = read_exact_bounded(reader, chunk_size, redacted_url)?;
+        body.extend_from_slice(&chunk_data);
+
+        // Expect trailing CRLF after each chunk payload.
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|err| HttpFetchError::Io {
+                redacted_url: redacted_url.to_owned(),
+                reason: format!("failed reading chunk terminator: {err}"),
+            })?;
+        if crlf != *b"\r\n" {
+            return Err(HttpFetchError::ProtocolError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "missing CRLF after chunk payload".to_owned(),
+            });
+        }
+    }
+
+    Ok(body)
+}
+
+/// Decodes `gzip` / `x-gzip` / `deflate` / `identity` content encodings with a strict upper bound
+/// on decompressed size to prevent zip-bomb memory exhaustion.
+pub(crate) fn decode_content_encoding(
+    raw: &[u8],
+    encoding_header: &str,
+    redacted_url: &str,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, HttpFetchError> {
+    let encodings: Vec<String> = encoding_header
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Apply decoders in reverse order of Content-Encoding application (RFC 9110 §8.4).
+    let mut current = raw.to_vec();
+    for enc in encodings.iter().rev() {
+        current = match enc.as_str() {
+            "identity" => current,
+            "gzip" | "x-gzip" => decompress_gzip_bounded(&current, redacted_url, max_body_bytes)?,
+            "deflate" => decompress_deflate_bounded(&current, redacted_url, max_body_bytes)?,
+            other => {
+                return Err(HttpFetchError::DecompressionError {
+                    redacted_url: redacted_url.to_owned(),
+                    reason: format!("unsupported Content-Encoding '{other}'"),
+                });
+            }
+        };
+    }
+    Ok(current)
+}
+
+/// Pure-Rust RFC 1952 gzip decompression using `miniz_oxide` with strict output size bound and
+/// CRC-32 / ISIZE integrity verification.
+pub(crate) fn decompress_gzip_bounded(
+    data: &[u8],
+    redacted_url: &str,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, HttpFetchError> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
+        return Err(HttpFetchError::DecompressionError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "invalid gzip header".to_owned(),
+        });
+    }
+
+    let flags = data[3];
+    // Reserved flag bits (bits 5..7) must be zero per RFC 1952.
+    if (flags & 0xe0) != 0 {
+        return Err(HttpFetchError::DecompressionError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "invalid gzip header flags".to_owned(),
+        });
+    }
+
+    let mut pos = 10usize;
+    let trailer_start = data.len() - 8;
+
+    // FEXTRA
+    if (flags & 0x04) != 0 {
+        if pos + 2 > trailer_start {
+            return Err(HttpFetchError::DecompressionError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "truncated gzip FEXTRA header".to_owned(),
+            });
+        }
+        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if pos + xlen > trailer_start {
+            return Err(HttpFetchError::DecompressionError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "truncated gzip FEXTRA payload".to_owned(),
+            });
+        }
+        pos += xlen;
+    }
+
+    // FNAME (null-terminated)
+    if (flags & 0x08) != 0 {
+        let Some(nul) = data[pos..trailer_start].iter().position(|&b| b == 0) else {
+            return Err(HttpFetchError::DecompressionError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "unterminated gzip FNAME field".to_owned(),
+            });
+        };
+        pos += nul + 1;
+    }
+
+    // FCOMMENT (null-terminated)
+    if (flags & 0x10) != 0 {
+        let Some(nul) = data[pos..trailer_start].iter().position(|&b| b == 0) else {
+            return Err(HttpFetchError::DecompressionError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "unterminated gzip FCOMMENT field".to_owned(),
+            });
+        };
+        pos += nul + 1;
+    }
+
+    // FHCRC (2-byte header CRC16)
+    if (flags & 0x02) != 0 {
+        if pos + 2 > trailer_start {
+            return Err(HttpFetchError::DecompressionError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "truncated gzip FHCRC field".to_owned(),
+            });
+        }
+        pos += 2;
+    }
+
+    let deflate_slice = &data[pos..trailer_start];
+    let decompressed =
+        miniz_oxide::inflate::decompress_to_vec_with_limit(deflate_slice, max_output_bytes)
+            .map_err(|err| match err.status {
+                miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                    HttpFetchError::ResponseTooLarge {
+                        redacted_url: redacted_url.to_owned(),
+                        limit_bytes: max_output_bytes,
+                    }
+                }
+                _ => HttpFetchError::DecompressionError {
+                    redacted_url: redacted_url.to_owned(),
+                    reason: format!("gzip inflate failed ({:?})", err.status),
+                },
+            })?;
+
+    let expected_crc = u32::from_le_bytes([
+        data[trailer_start],
+        data[trailer_start + 1],
+        data[trailer_start + 2],
+        data[trailer_start + 3],
+    ]);
+    let expected_isize = u32::from_le_bytes([
+        data[trailer_start + 4],
+        data[trailer_start + 5],
+        data[trailer_start + 6],
+        data[trailer_start + 7],
+    ]);
+
+    let actual_crc = crc32_ieee(&decompressed);
+    let actual_isize = (decompressed.len() as u64 & 0xffff_ffff) as u32;
+    if actual_crc != expected_crc || actual_isize != expected_isize {
+        return Err(HttpFetchError::DecompressionError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "gzip trailer CRC32/ISIZE mismatch".to_owned(),
+        });
+    }
+
+    Ok(decompressed)
+}
+
+/// Pure-Rust bounded `deflate` decompression using `miniz_oxide` (RFC 1950 zlib-wrapped first,
+/// falling back to RFC 1951 raw deflate for non-compliant servers).
+pub(crate) fn decompress_deflate_bounded(
+    data: &[u8],
+    redacted_url: &str,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, HttpFetchError> {
+    match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, max_output_bytes) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+            Err(HttpFetchError::ResponseTooLarge {
+                redacted_url: redacted_url.to_owned(),
+                limit_bytes: max_output_bytes,
+            })
+        }
+        Err(_) => miniz_oxide::inflate::decompress_to_vec_with_limit(data, max_output_bytes)
+            .map_err(|err| match err.status {
+                miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                    HttpFetchError::ResponseTooLarge {
+                        redacted_url: redacted_url.to_owned(),
+                        limit_bytes: max_output_bytes,
+                    }
+                }
+                _ => HttpFetchError::DecompressionError {
+                    redacted_url: redacted_url.to_owned(),
+                    reason: format!("deflate inflate failed ({:?})", err.status),
+                },
+            }),
+    }
+}
+
+/// Computes standard IEEE 802.3 CRC-32 (used for RFC 1952 gzip trailer verification).
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn has_crlf(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}

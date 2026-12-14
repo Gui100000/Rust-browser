@@ -10,6 +10,7 @@ use crate::dom::{
 };
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
+use crate::net::{FetchedPageMetadata, HttpFetcher, origin_robots_txt_url, redact_url_for_error};
 use crate::recorder::{
     CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecorder, ViewportRecording,
 };
@@ -66,6 +67,8 @@ pub struct PureRustWebEngine {
     content_blocker: Box<dyn ContentBlocker>,
     adblock_enabled: bool,
     navigation_policy: EngineNavigationPolicy,
+    http_fetcher: Option<Box<dyn HttpFetcher>>,
+    last_page_metadata: Option<FetchedPageMetadata>,
     viewport_recorder: ViewportRecorder,
     active_granular_video: Option<GranularVideoRequest>,
     last_granular_capture: Option<GranularCaptureCacheKey>,
@@ -126,6 +129,8 @@ impl PureRustWebEngine {
             content_blocker: Box::new(NoopContentBlocker),
             adblock_enabled: true,
             navigation_policy: EngineNavigationPolicy::default(),
+            http_fetcher: None,
+            last_page_metadata: None,
             viewport_recorder: ViewportRecorder::new(),
             active_granular_video: None,
             last_granular_capture: None,
@@ -144,6 +149,116 @@ impl PureRustWebEngine {
     pub fn with_navigation_policy(mut self, policy: EngineNavigationPolicy) -> Self {
         self.navigation_policy = policy;
         self
+    }
+
+    /// Configures a pluggable [`HttpFetcher`] (for example [`crate::PureRustHttpFetcher`] or
+    /// [`crate::InMemoryHttpFetcher`]) used by [`Self::fetch_and_load_url`] and network
+    /// [`WebEngineBackend::navigate`] calls.
+    #[must_use]
+    pub fn with_http_fetcher(mut self, fetcher: Box<dyn HttpFetcher>) -> Self {
+        self.http_fetcher = Some(fetcher);
+        self
+    }
+
+    /// Replaces or clears the configured [`HttpFetcher`].
+    pub fn set_http_fetcher(&mut self, fetcher: Option<Box<dyn HttpFetcher>>) {
+        self.http_fetcher = fetcher;
+    }
+
+    /// Returns `true` when an [`HttpFetcher`] is attached to this engine.
+    #[must_use]
+    pub fn has_http_fetcher(&self) -> bool {
+        self.http_fetcher.is_some()
+    }
+
+    /// Returns the [`FetchedPageMetadata`] (`final_url`, `status_code`, `Content-Type`,
+    /// `Content-Language`, `X-Robots-Tag`, `TDM-Reservation`, `TDM-Policy`, and optional
+    /// `robots.txt`) captured by the most recent [`Self::fetch_and_load_url`] call.
+    #[must_use]
+    pub fn last_page_metadata(&self) -> Option<&FetchedPageMetadata> {
+        self.last_page_metadata.as_ref()
+    }
+
+    /// Fetches `url` via the configured [`HttpFetcher`], loads the HTML response through the full
+    /// `html5ever` + CSS `@media` + `taffy` + [`SemanticGraph`] pipeline, and surfaces
+    /// `robots.txt`, `X-Robots-Tag`, `TDM-Reservation`, and content headers as
+    /// [`FetchedPageMetadata`].
+    pub fn fetch_and_load_url(&mut self, url: &str) -> Result<FetchedPageMetadata, EngineError> {
+        let target = self.navigation_policy.validate_url(url)?;
+        let validated_url = match target {
+            ValidatedTarget::Network(net_url) => net_url,
+            ValidatedTarget::AboutBlank | ValidatedTarget::LocalFile { .. } => {
+                return Err(EngineError::NavigationFailed {
+                    url: "<redacted>".to_owned(),
+                    reason: "fetch_and_load_url only accepts http:// and https:// URLs".to_owned(),
+                });
+            }
+        };
+
+        if self.adblock_enabled {
+            let decision =
+                self.content_blocker
+                    .check_request(&validated_url, &self.url, "document");
+            if decision.blocked {
+                return Err(EngineError::NavigationFailed {
+                    url: redact_url_for_error(&validated_url),
+                    reason: format!(
+                        "blocked by content blocker ({})",
+                        decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
+                    ),
+                });
+            }
+        }
+
+        let Some(fetcher) = self.http_fetcher.as_deref() else {
+            return Err(EngineError::NavigationFailed {
+                url: redact_url_for_error(&validated_url),
+                reason: "no HttpFetcher configured on PureRustWebEngine".to_owned(),
+            });
+        };
+
+        let response =
+            fetcher
+                .get(&validated_url)
+                .map_err(|err| EngineError::NavigationFailed {
+                    url: redact_url_for_error(&validated_url),
+                    reason: err.to_string(),
+                })?;
+
+        if self.adblock_enabled && response.metadata.final_url != validated_url {
+            let decision = self.content_blocker.check_request(
+                &response.metadata.final_url,
+                &self.url,
+                "document",
+            );
+            if decision.blocked {
+                return Err(EngineError::NavigationFailed {
+                    url: redact_url_for_error(&response.metadata.final_url),
+                    reason: format!(
+                        "redirect target blocked by content blocker ({})",
+                        decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
+                    ),
+                });
+            }
+        }
+
+        // Best-effort fetch of origin `robots.txt` for publisher rights & crawler opt-out metadata.
+        let robots_txt =
+            origin_robots_txt_url(&response.metadata.final_url).and_then(|robots_url| {
+                fetcher.get(&robots_url).ok().and_then(|robots_resp| {
+                    (robots_resp.metadata.status_code == 200).then(|| robots_resp.body_text_lossy())
+                })
+            });
+
+        let html = response.body_text_lossy();
+        let page_metadata = FetchedPageMetadata {
+            response: response.metadata,
+            robots_txt,
+        };
+
+        self.load_html(&page_metadata.response.final_url, &html);
+        self.last_page_metadata = Some(page_metadata.clone());
+        Ok(page_metadata)
     }
 
     /// Configures a custom [`ContentBlocker`] (e.g., `AdblockContentBlocker` when `adblock` feature is enabled).
@@ -647,6 +762,11 @@ impl WebEngineBackend for PureRustWebEngine {
                     }
                 }
 
+                if self.http_fetcher.is_some() {
+                    self.fetch_and_load_url(&validated_url)?;
+                    return Ok(());
+                }
+
                 // For remote URLs when no network fetcher is injected yet, initialize a minimal
                 // document shell at `url` with HTML-escaped text so untrusted URLs cannot inject
                 // DOM elements into `SemanticGraph`.
@@ -655,6 +775,7 @@ impl WebEngineBackend for PureRustWebEngine {
                     "<html><head><title>Page: {escaped}</title></head><body><main><h1>{escaped}</h1></main></body></html>"
                 );
                 self.load_html(&validated_url, &fallback_html);
+                self.last_page_metadata = None;
                 Ok(())
             }
         }

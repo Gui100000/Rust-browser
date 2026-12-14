@@ -44,6 +44,11 @@ yolowdoc = { version = "0.2", default-features = false }
 yolowpdf = { version = "0.3", default-features = false }
 ocrs = { version = "0.14", default-features = false, features = ["rten"] }
 
+# Opt-in Pure-Rust TLS / HTTPS transport dependencies (ADR 0005, feature `net` in web-engine)
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
+webpki-roots = { version = "1.0", default-features = false }
+
 # Optional Pure-Rust desktop accessibility tree (feature-gated in browser-ui)
 accesskit = { version = "0.25", default-features = false }
 accesskit_winit = { version = "0.34.3", default-features = false, features = ["accesskit_unix", "async-io", "rwh_06"] }

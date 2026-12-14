@@ -1,0 +1,460 @@
+//! Opt-in, 100% Pure-Rust HTTP/1.1 & HTTPS networking transport layer (`crates/web-engine`).
+//!
+//! Strictly follows `docs/adr/0005-tls-crypto-provider-policy.md` and `deny.toml`:
+//! - The [`HttpFetcher`] trait, [`HttpRequest`], [`HttpResponse`], [`HttpResponseMetadata`],
+//!   [`FetchedPageMetadata`], [`HttpFetchLimits`], [`HttpFetchError`], [`DisabledHttpFetcher`],
+//!   [`InMemoryHttpFetcher`], and [`PureRustHttpFetcher`] (HTTP/1.1) are always available,
+//!   including under `--no-default-features`, with zero new dependencies.
+//! - Enabling the opt-in `net` Cargo feature activates 100% Pure-Rust HTTPS/TLS via `rustls`
+//!   (`default-features = false`, zero `ring` / `aws-lc-sys`), `rustls-rustcrypto`, and
+//!   `webpki-roots`.
+//! - Every initial URL, redirect target, and resolved socket `IpAddr` is validated against
+//!   [`crate::EngineNavigationPolicy`] before connecting.
+
+#![warn(missing_docs)]
+
+mod client;
+mod codec;
+#[cfg(feature = "net")]
+mod tls;
+mod url_util;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub use self::client::PureRustHttpFetcher;
+#[cfg(feature = "net")]
+pub use self::tls::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
+pub use self::url_util::redact_url_for_error;
+
+/// Default maximum number of HTTP redirects followed per request (`5`).
+pub const DEFAULT_MAX_REDIRECTS: usize = 5;
+
+/// Default maximum HTTP response body size in bytes (`10 MiB`), applied to both raw wire bytes
+/// and decompressed gzip/deflate payloads.
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+/// Default maximum total size of HTTP response status line + headers (`64 KiB`).
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// Default maximum number of HTTP response header lines (`128`).
+pub const DEFAULT_MAX_HEADER_COUNT: usize = 128;
+
+/// Default TCP connect timeout (`10s`).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default socket read timeout (`15s`).
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default socket write timeout (`10s`).
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default `User-Agent` header advertised by [`PureRustHttpFetcher`].
+pub const DEFAULT_USER_AGENT: &str = "RustBrowser/0.1 (Pure-Rust)";
+
+/// Supported HTTP request methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum HttpMethod {
+    /// HTTP `GET` request.
+    #[default]
+    Get,
+    /// HTTP `HEAD` request (headers only, no response body).
+    Head,
+}
+
+impl HttpMethod {
+    /// Returns the uppercase HTTP method token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+        }
+    }
+}
+
+/// Outbound HTTP/HTTPS request descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    /// HTTP method (`GET` or `HEAD`).
+    pub method: HttpMethod,
+    /// Target `http://` or `https://` URL.
+    pub url: String,
+    /// Optional additional request headers.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl HttpRequest {
+    /// Creates an HTTP `GET` request for `url`.
+    #[must_use]
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            method: HttpMethod::Get,
+            url: url.into(),
+            headers: BTreeMap::new(),
+        }
+    }
+
+    /// Creates an HTTP `HEAD` request for `url`.
+    #[must_use]
+    pub fn head(url: impl Into<String>) -> Self {
+        Self {
+            method: HttpMethod::Head,
+            url: url.into(),
+            headers: BTreeMap::new(),
+        }
+    }
+
+    /// Inserts an additional request header and returns `self`.
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+}
+
+/// Security and resource limits enforced by [`PureRustHttpFetcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpFetchLimits {
+    /// Maximum number of HTTP redirects followed per request (default: `5`).
+    pub max_redirects: usize,
+    /// Maximum response body size in bytes, both raw and decompressed (default: `10 MiB`).
+    pub max_body_bytes: usize,
+    /// Maximum total bytes for status line + response headers (default: `64 KiB`).
+    pub max_header_bytes: usize,
+    /// Maximum number of response header lines (default: `128`).
+    pub max_header_count: usize,
+    /// TCP connection establishment timeout (default: `10s`).
+    pub connect_timeout: Duration,
+    /// Socket read timeout (default: `15s`).
+    pub read_timeout: Duration,
+    /// Socket write timeout (default: `10s`).
+    pub write_timeout: Duration,
+}
+
+impl Default for HttpFetchLimits {
+    fn default() -> Self {
+        Self {
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            max_header_count: DEFAULT_MAX_HEADER_COUNT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+        }
+    }
+}
+
+/// Structured HTTP response metadata captured from response headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpResponseMetadata {
+    /// Final canonical URL after following any validated redirects.
+    pub final_url: String,
+    /// HTTP status code (e.g., `200`, `404`).
+    pub status_code: u16,
+    /// Captured `Content-Type` header value, if present.
+    pub content_type: Option<String>,
+    /// Captured `Content-Language` header value, if present.
+    pub content_language: Option<String>,
+    /// Captured `X-Robots-Tag` header value, if present.
+    pub x_robots_tag: Option<String>,
+    /// Captured `TDM-Reservation` header value, if present.
+    pub tdm_reservation: Option<String>,
+    /// Captured `TDM-Policy` header value, if present.
+    pub tdm_policy: Option<String>,
+    /// All captured response headers normalized to lowercase header names.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl HttpResponseMetadata {
+    /// Constructs [`HttpResponseMetadata`] from normalized lowercase response headers.
+    #[must_use]
+    pub fn from_headers(
+        final_url: String,
+        status_code: u16,
+        headers: BTreeMap<String, String>,
+    ) -> Self {
+        let content_type = headers.get("content-type").cloned();
+        let content_language = headers.get("content-language").cloned();
+        let x_robots_tag = headers.get("x-robots-tag").cloned();
+        let tdm_reservation = headers.get("tdm-reservation").cloned();
+        let tdm_policy = headers.get("tdm-policy").cloned();
+        Self {
+            final_url,
+            status_code,
+            content_type,
+            content_language,
+            x_robots_tag,
+            tdm_reservation,
+            tdm_policy,
+            headers,
+        }
+    }
+}
+
+/// Complete HTTP response containing decoded body bytes and structured [`HttpResponseMetadata`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// Structured response status, final URL, and captured compliance/content headers.
+    pub metadata: HttpResponseMetadata,
+    /// Decoded response body bytes (already decompressed if `gzip` or `deflate`).
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Decodes the response body as UTF-8, replacing invalid byte sequences lossily.
+    #[must_use]
+    pub fn body_text_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Page-level fetch metadata surfaced by [`crate::PureRustWebEngine::fetch_and_load_url`],
+/// combining HTTP response headers with optional origin `robots.txt` text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedPageMetadata {
+    /// Structured HTTP response metadata (`final_url`, `status_code`, `Content-Type`,
+    /// `Content-Language`, `X-Robots-Tag`, `TDM-Reservation`, `TDM-Policy`, and `headers`).
+    pub response: HttpResponseMetadata,
+    /// Origin `robots.txt` body fetched alongside the page when available (`200 OK`).
+    pub robots_txt: Option<String>,
+}
+
+/// Redacted errors returned by [`HttpFetcher`] implementations.
+///
+/// All `redacted_url` fields strip userinfo credentials, query strings, and fragments so secrets
+/// are never leaked in error messages or logs.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum HttpFetchError {
+    /// The target URL was syntactically invalid or contained forbidden characters/userinfo.
+    #[error("invalid URL ({redacted_url}): {reason}")]
+    InvalidUrl {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Human-readable validation error.
+        reason: String,
+    },
+
+    /// The URL used a scheme other than `http://` or `https://`.
+    #[error("disallowed URL scheme ({redacted_url}): only http:// and https:// are permitted")]
+    DisallowedScheme {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+    },
+
+    /// The URL, redirect target, or resolved socket IP was blocked by SSRF policy.
+    #[error("SSRF policy blocked request ({redacted_url}): {reason}")]
+    SsrfBlocked {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Policy rejection reason.
+        reason: String,
+    },
+
+    /// Hostname DNS resolution failed or returned no addresses.
+    #[error("DNS resolution failed ({redacted_url}): {reason}")]
+    DnsResolutionFailed {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Redacted resolution failure detail.
+        reason: String,
+    },
+
+    /// Maximum redirect hop count was exceeded.
+    #[error("too many redirects ({redacted_url}): exceeded limit of {max_redirects}")]
+    TooManyRedirects {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Configured maximum redirects.
+        max_redirects: usize,
+    },
+
+    /// A redirect cycle was detected.
+    #[error("redirect loop detected ({redacted_url})")]
+    RedirectLoop {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+    },
+
+    /// A redirect response had a missing or invalid `Location` header.
+    #[error("invalid redirect ({redacted_url}): {reason}")]
+    InvalidRedirect {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Human-readable redirect error.
+        reason: String,
+    },
+
+    /// Response headers exceeded configured byte or header count limits.
+    #[error("HTTP header limit exceeded ({redacted_url}): {reason}")]
+    HeaderLimitExceeded {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Limit detail.
+        reason: String,
+    },
+
+    /// Raw or decompressed response body exceeded configured `max_body_bytes`.
+    #[error("HTTP response body exceeded limit of {limit_bytes} bytes ({redacted_url})")]
+    ResponseTooLarge {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Maximum allowed body size in bytes.
+        limit_bytes: usize,
+    },
+
+    /// Response `gzip` or `deflate` decoding failed.
+    #[error("HTTP response decompression failed ({redacted_url}): {reason}")]
+    DecompressionError {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Decompression failure reason.
+        reason: String,
+    },
+
+    /// Malformed HTTP/1.1 wire framing or status line.
+    #[error("HTTP/1.1 protocol error ({redacted_url}): {reason}")]
+    ProtocolError {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Protocol violation detail.
+        reason: String,
+    },
+
+    /// Pure-Rust TLS configuration or handshake error.
+    #[error("TLS error ({redacted_url}): {reason}")]
+    TlsError {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// TLS failure detail.
+        reason: String,
+    },
+
+    /// HTTPS was requested while the opt-in `net` Cargo feature is disabled.
+    #[error("HTTPS transport requires the opt-in `web-engine/net` Cargo feature ({redacted_url})")]
+    TlsFeatureDisabled {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+    },
+
+    /// Underlying socket I/O or timeout failure.
+    #[error("network I/O error ({redacted_url}): {reason}")]
+    Io {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// I/O error detail.
+        reason: String,
+    },
+
+    /// Outbound networking is explicitly disabled by configuration.
+    #[error("HTTP fetching is disabled ({redacted_url})")]
+    Disabled {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+    },
+}
+
+/// Object-safe synchronous HTTP/HTTPS transport trait.
+///
+/// Available in all feature configurations (including `--no-default-features`) so engine logic and
+/// deterministic test doubles remain decoupled from concrete TLS/network implementations.
+pub trait HttpFetcher: Send + Sync {
+    /// Executes an [`HttpRequest`] and returns the bounded, decoded [`HttpResponse`].
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError>;
+
+    /// Convenience helper issuing an HTTP `GET` request for `url`.
+    fn get(&self, url: &str) -> Result<HttpResponse, HttpFetchError> {
+        self.fetch(&HttpRequest::get(url))
+    }
+}
+
+/// Fail-closed [`HttpFetcher`] that rejects all outbound requests (default offline mode).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DisabledHttpFetcher;
+
+impl HttpFetcher for DisabledHttpFetcher {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        Err(HttpFetchError::Disabled {
+            redacted_url: redact_url_for_error(&request.url),
+        })
+    }
+}
+
+/// Deterministic in-memory [`HttpFetcher`] for offline unit tests and reproducible fixtures.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryHttpFetcher {
+    responses: BTreeMap<String, HttpResponse>,
+}
+
+impl InMemoryHttpFetcher {
+    /// Creates an empty [`InMemoryHttpFetcher`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a canned [`HttpResponse`] for exact `url`.
+    #[must_use]
+    pub fn with_response(mut self, url: impl Into<String>, response: HttpResponse) -> Self {
+        self.responses.insert(url.into(), response);
+        self
+    }
+
+    /// Registers a canned `200 OK` `text/html; charset=utf-8` response for `url`.
+    #[must_use]
+    pub fn with_html(
+        mut self,
+        url: impl Into<String>,
+        html: impl Into<String>,
+        extra_headers: BTreeMap<String, String>,
+    ) -> Self {
+        let url_str = url.into();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "content-type".to_owned(),
+            "text/html; charset=utf-8".to_owned(),
+        );
+        for (k, v) in extra_headers {
+            headers.insert(k.to_ascii_lowercase(), v);
+        }
+        let metadata = HttpResponseMetadata::from_headers(url_str.clone(), 200, headers);
+        self.responses.insert(
+            url_str,
+            HttpResponse {
+                metadata,
+                body: html.into().into_bytes(),
+            },
+        );
+        self
+    }
+}
+
+impl HttpFetcher for InMemoryHttpFetcher {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        self.responses
+            .get(&request.url)
+            .cloned()
+            .ok_or_else(|| HttpFetchError::Io {
+                redacted_url: redact_url_for_error(&request.url),
+                reason: "no canned in-memory response registered for URL".to_owned(),
+            })
+    }
+}
+
+/// Derives the origin `robots.txt` URL (`scheme://host[:port]/robots.txt`) for a valid HTTP/HTTPS
+/// URL, returning `None` if `url` is not a valid `http://` or `https://` URL.
+#[must_use]
+pub fn origin_robots_txt_url(url: &str) -> Option<String> {
+    url_util::ParsedHttpUrl::parse(url)
+        .ok()
+        .map(|parsed| parsed.origin_robots_txt_url())
+}

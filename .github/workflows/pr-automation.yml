@@ -119,7 +119,46 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
+
+          merge_state="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
+          echo "PR #$PR_NUMBER mergeStateStatus: $merge_state"
+
+          case "$merge_state" in
+            BLOCKED|UNSTABLE|BEHIND)
+              echo "Branch protection or status checks are gating PR #$PR_NUMBER ($merge_state); enabling GitHub auto-merge."
+              ;;
+            CLEAN)
+              check_runs_json="$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" --jq '.check_runs' | jq -s 'add // []')"
+              ci_ready="$(printf '%s' "$check_runs_json" | jq -r '
+                def required_checks: [
+                  "Workspace Check & Test",
+                  "Clippy Lint",
+                  "Cross-Device Portable Checks",
+                  "Cargo Deny (Licenses & Pure-Rust Bans)",
+                  "Cargo Audit (Security Advisories)"
+                ];
+                (group_by(.name) | map(max_by(.id))) as $latest |
+                ($latest | map({ (.name): . }) | add // {}) as $by_name |
+                (required_checks | all(. as $req | ($by_name[$req] != null) and ($by_name[$req].status == "completed") and ($by_name[$req].conclusion == "success"))) as $all_required_green |
+                ($latest | map(select(.name != "Auto-Merge Readiness")) | all(.status == "completed" and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))) as $no_other_pending_or_failed |
+                if $all_required_green and $no_other_pending_or_failed then "true" else "false" end
+              ')"
+
+              if [ "$ci_ready" != "true" ]; then
+                echo "::notice::PR #$PR_NUMBER has mergeStateStatus=CLEAN, but CI check runs on $HEAD_SHA have not all completed with success. Skipping auto-merge to prevent merging before CI finishes. Configure branch protection required status checks on 'main' (see docs/github-automation.md) so auto-merge waits for green CI."
+                exit 0
+              fi
+              echo "All CI check runs on $HEAD_SHA completed with success; proceeding to enable auto-merge."
+              ;;
+            *)
+              echo "::notice::PR #$PR_NUMBER has mergeStateStatus=$merge_state; skipping auto-merge."
+              exit 0
+              ;;
+          esac
+
           set +e
           output="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash 2>&1)"
           status=$?

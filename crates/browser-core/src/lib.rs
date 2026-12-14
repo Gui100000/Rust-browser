@@ -31,10 +31,12 @@ pub use audit::{
     current_utc_timestamp_ms, redact_sensitive_text,
 };
 pub use authorization::{
-    AgentOAuthCookieJar, AuthorizationRiskAssessment, AuthorizedAgentCookie,
-    AuthorizedCookieParams, CookieSameSite, MAX_AUTH_IDENTIFIER_LEN, OAuthClientConfig,
-    OAuthClientMetadata, PersistentPreAuthorizationSnapshot, PreAuthorizationDecision,
-    PreAuthorizationRule, PreAuthorizationScope, PreAuthorizationStore, RiskLevel, TrustScore,
+    ActionRiskLevel, AgentOAuthCookieVault, AuthorizationRiskAssessment, AuthorizedCookieMetadata,
+    CookieSameSite, GrantDuration, MAX_COOKIE_IDENTIFIER_LEN, MAX_OAUTH_CLIENT_ID_LEN,
+    MAX_OAUTH_PROVIDER_ID_LEN, OAuthClientRegistration, OAuthClientSummary,
+    PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope, PreAuthorizationStore,
+    SecretCookieValue, SecretOAuthClientSecret, TaintGuardedOAuthAccess, ZeroizingOAuthCookieVault,
+    assess_action_risk, validate_oauth_redirect_uri,
 };
 pub use builtin_skills::{
     MODERN_WEB_GUIDANCE_AGENT_NAME, MODERN_WEB_GUIDANCE_AGENT_SKILL_MD,

@@ -41,7 +41,15 @@ All functions are declared in [`include/browser_app_ffi.h`](./include/browser_ap
 | `browser_app_handoff_state_json` | Serializes full handoff control state, status badge, and token-emission status as UTF-8 JSON. |
 | `browser_app_emergency_stop` | Triggers instant Emergency Stop ("Stop Agent / Take Control") under Zero-Token Sleep. |
 | `browser_app_submit_preauth_decision` | Submits granular human safety/pre-authorization decisions (`Deny`, `AllowOnce`, `AllowTimes(n)`, `AllowForSession`, `AllowPermanently`). |
+| `browser_app_submit_preauth_decision_with_message` | Submits granular human pre-authorization decisions paired with an optional sanitized 1,000-char Human -> Agent message. |
+| `browser_app_active_tab_context_mode` | Queries the active tab's `TabContextMode` (`DualIsolated` default ON vs `UnifiedShared`). |
+| `browser_app_tab_context_summary_json` | Serializes a redacted, metadata-only `TabContextInspection` JSON snapshot for the active tab. |
+| `browser_app_set_tab_context_mode` | Switches a tab's `TabContextMode` under `UserDirect` provenance (enforcing explicit risk acknowledgment for `UnifiedShared`). |
+| `browser_app_selective_copy_to_agent` | Performs selective Human -> Agent copy (`Setting`, `CookiePartitionEntry`, `OAuthHandleRef`, `StorageEntry`) and returns a redacted audit record JSON. |
+| `browser_app_set_agent_translation_override` | Sets the active tab's `AgentTranslationOverride` (`DefaultEnglish`, `OriginalLanguage`, or validated BCP-47 `UserRequestedLanguage`). |
+| `browser_app_get_agent_translation_override_json` | Queries the active tab's `AgentTranslationOverride` discriminant and structured JSON snapshot. |
 | `browser_app_accessibility_snapshot_json` | Serializes the WCAG 2.2 accessibility tree and mounted semantic nodes as UTF-8 JSON for Android TalkBack and iOS VoiceOver hosts. |
+| `browser_app_set_media_preferences` | Synchronizes WCAG 2.2 user media preferences (`prefers-color-scheme`, `prefers-contrast`, `prefers-reduced-motion`). |
 | `browser_app_status_summary_json` | Serializes `AppStatusSummary` as a heap-allocated UTF-8 JSON C string. |
 | `browser_app_string_free` | Frees any heap-allocated UTF-8 JSON C string returned by `browser_app_*` FFI functions. |
 

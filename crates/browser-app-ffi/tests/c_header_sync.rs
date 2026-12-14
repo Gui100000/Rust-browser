@@ -17,16 +17,25 @@ use browser_app_ffi::{
     BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY, BROWSER_APP_PREAUTH_ALLOW_TIMES,
     BROWSER_APP_PREAUTH_DENY, BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
     BROWSER_APP_REDUCED_MOTION_REDUCE, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_HIGH,
-    BROWSER_APP_RISK_LOW, BROWSER_APP_RISK_MEDIUM, BROWSER_APP_SWIPE_DOWN, BROWSER_APP_SWIPE_LEFT,
-    BROWSER_APP_SWIPE_RIGHT, BROWSER_APP_SWIPE_UP, BrowserAppHandle, FfiStatus,
-    browser_app_accessibility_snapshot_json, browser_app_active_tab_json, browser_app_close_tab,
-    browser_app_create, browser_app_destroy, browser_app_dismiss_overlay,
-    browser_app_dispatch_pointer_click, browser_app_dispatch_touch_swipe,
-    browser_app_dispatch_touch_tap, browser_app_emergency_stop, browser_app_handle_viewport_resize,
+    BROWSER_APP_RISK_LOW, BROWSER_APP_RISK_MEDIUM, BROWSER_APP_SELECTIVE_COPY_COOKIE,
+    BROWSER_APP_SELECTIVE_COPY_OAUTH_HANDLE, BROWSER_APP_SELECTIVE_COPY_SETTING,
+    BROWSER_APP_SELECTIVE_COPY_STORAGE, BROWSER_APP_SWIPE_DOWN, BROWSER_APP_SWIPE_LEFT,
+    BROWSER_APP_SWIPE_RIGHT, BROWSER_APP_SWIPE_UP, BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED,
+    BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED, BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH,
+    BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE,
+    BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, BrowserAppHandle, FfiStatus,
+    browser_app_accessibility_snapshot_json, browser_app_active_tab_context_mode,
+    browser_app_active_tab_json, browser_app_close_tab, browser_app_create, browser_app_destroy,
+    browser_app_dismiss_overlay, browser_app_dispatch_pointer_click,
+    browser_app_dispatch_touch_swipe, browser_app_dispatch_touch_tap, browser_app_emergency_stop,
+    browser_app_get_agent_translation_override_json, browser_app_handle_viewport_resize,
     browser_app_handoff_mode, browser_app_handoff_state_json, browser_app_hot_swap_mode,
-    browser_app_navigate_tab, browser_app_open_tab, browser_app_set_media_preferences,
-    browser_app_status_summary_json, browser_app_string_free, browser_app_submit_preauth_decision,
-    browser_app_switch_tab, browser_app_tab_count, browser_app_update_viewport_geometry_json,
+    browser_app_navigate_tab, browser_app_open_tab, browser_app_selective_copy_to_agent,
+    browser_app_set_agent_translation_override, browser_app_set_media_preferences,
+    browser_app_set_tab_context_mode, browser_app_status_summary_json, browser_app_string_free,
+    browser_app_submit_preauth_decision, browser_app_submit_preauth_decision_with_message,
+    browser_app_switch_tab, browser_app_tab_context_summary_json, browser_app_tab_count,
+    browser_app_update_viewport_geometry_json,
 };
 
 fn header_contents() -> String {
@@ -117,6 +126,46 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         *const c_char,
         *mut *mut c_char,
     ) -> i32 = browser_app_submit_preauth_decision;
+    let _preauth_with_msg: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        *const c_char,
+        *const c_char,
+        u32,
+        u32,
+        u32,
+        *const c_char,
+        *const c_char,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_submit_preauth_decision_with_message;
+    let _tab_ctx_mode: unsafe extern "C" fn(*const BrowserAppHandle, *mut u32) -> i32 =
+        browser_app_active_tab_context_mode;
+    let _tab_ctx_summary: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
+        browser_app_tab_context_summary_json;
+    let _set_tab_ctx_mode: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        u64,
+        u32,
+        *const c_char,
+    ) -> i32 = browser_app_set_tab_context_mode;
+    let _selective_copy: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        u64,
+        u32,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_selective_copy_to_agent;
+    let _set_translation_override: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        u32,
+        *const c_char,
+    ) -> i32 = browser_app_set_agent_translation_override;
+    let _get_translation_override: unsafe extern "C" fn(
+        *const BrowserAppHandle,
+        *mut u32,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_get_agent_translation_override_json;
     let _a11y: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
         browser_app_accessibility_snapshot_json;
     let _media_prefs: unsafe extern "C" fn(*mut BrowserAppHandle, u32, u32, u32) -> i32 =
@@ -149,6 +198,13 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         "int32_t browser_app_handoff_state_json(",
         "int32_t browser_app_emergency_stop(BrowserAppHandle *handle);",
         "int32_t browser_app_submit_preauth_decision(",
+        "int32_t browser_app_submit_preauth_decision_with_message(",
+        "int32_t browser_app_active_tab_context_mode(",
+        "int32_t browser_app_tab_context_summary_json(",
+        "int32_t browser_app_set_tab_context_mode(",
+        "int32_t browser_app_selective_copy_to_agent(",
+        "int32_t browser_app_set_agent_translation_override(",
+        "int32_t browser_app_get_agent_translation_override_json(",
         "int32_t browser_app_accessibility_snapshot_json(",
         "int32_t browser_app_set_media_preferences(",
         "int32_t browser_app_status_summary_json(",
@@ -279,6 +335,42 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         (
             "BROWSER_APP_REDUCED_MOTION_REDUCE",
             i64::from(BROWSER_APP_REDUCED_MOTION_REDUCE),
+        ),
+        (
+            "BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED",
+            i64::from(BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED),
+        ),
+        (
+            "BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED",
+            i64::from(BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED),
+        ),
+        (
+            "BROWSER_APP_SELECTIVE_COPY_SETTING",
+            i64::from(BROWSER_APP_SELECTIVE_COPY_SETTING),
+        ),
+        (
+            "BROWSER_APP_SELECTIVE_COPY_COOKIE",
+            i64::from(BROWSER_APP_SELECTIVE_COPY_COOKIE),
+        ),
+        (
+            "BROWSER_APP_SELECTIVE_COPY_OAUTH_HANDLE",
+            i64::from(BROWSER_APP_SELECTIVE_COPY_OAUTH_HANDLE),
+        ),
+        (
+            "BROWSER_APP_SELECTIVE_COPY_STORAGE",
+            i64::from(BROWSER_APP_SELECTIVE_COPY_STORAGE),
+        ),
+        (
+            "BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH",
+            i64::from(BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH),
+        ),
+        (
+            "BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE",
+            i64::from(BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE),
+        ),
+        (
+            "BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED",
+            i64::from(BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED),
         ),
         ("BROWSER_APP_FFI_OK", i64::from(FfiStatus::Ok as i32)),
         (

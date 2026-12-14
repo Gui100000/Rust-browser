@@ -79,6 +79,8 @@ mod handoff;
 mod lifecycle;
 mod navigation;
 mod string_ffi;
+mod tab_context;
+mod translation;
 mod types;
 mod viewport;
 
@@ -90,7 +92,7 @@ pub use accessibility::{
 };
 pub use handoff::{
     browser_app_emergency_stop, browser_app_handoff_mode, browser_app_handoff_state_json,
-    browser_app_submit_preauth_decision,
+    browser_app_submit_preauth_decision, browser_app_submit_preauth_decision_with_message,
 };
 pub use lifecycle::{
     browser_app_create, browser_app_destroy, browser_app_hot_swap_mode,
@@ -101,6 +103,13 @@ pub use navigation::{
     browser_app_open_tab, browser_app_switch_tab, browser_app_tab_count,
 };
 pub use string_ffi::browser_app_string_free;
+pub use tab_context::{
+    browser_app_active_tab_context_mode, browser_app_selective_copy_to_agent,
+    browser_app_set_tab_context_mode, browser_app_tab_context_summary_json,
+};
+pub use translation::{
+    browser_app_get_agent_translation_override_json, browser_app_set_agent_translation_override,
+};
 pub use types::{
     BROWSER_APP_COLOR_SCHEME_DARK, BROWSER_APP_COLOR_SCHEME_LIGHT,
     BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE, BROWSER_APP_CONTRAST_LESS, BROWSER_APP_CONTRAST_MORE,
@@ -114,8 +123,13 @@ pub use types::{
     BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY, BROWSER_APP_PREAUTH_ALLOW_TIMES,
     BROWSER_APP_PREAUTH_DENY, BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE,
     BROWSER_APP_REDUCED_MOTION_REDUCE, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_HIGH,
-    BROWSER_APP_RISK_LOW, BROWSER_APP_RISK_MEDIUM, BROWSER_APP_SWIPE_DOWN, BROWSER_APP_SWIPE_LEFT,
-    BROWSER_APP_SWIPE_RIGHT, BROWSER_APP_SWIPE_UP, BrowserAppHandle, FfiStatus,
+    BROWSER_APP_RISK_LOW, BROWSER_APP_RISK_MEDIUM, BROWSER_APP_SELECTIVE_COPY_COOKIE,
+    BROWSER_APP_SELECTIVE_COPY_OAUTH_HANDLE, BROWSER_APP_SELECTIVE_COPY_SETTING,
+    BROWSER_APP_SELECTIVE_COPY_STORAGE, BROWSER_APP_SWIPE_DOWN, BROWSER_APP_SWIPE_LEFT,
+    BROWSER_APP_SWIPE_RIGHT, BROWSER_APP_SWIPE_UP, BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED,
+    BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED, BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH,
+    BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE,
+    BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, BrowserAppHandle, FfiStatus,
 };
 pub use viewport::{
     browser_app_dismiss_overlay, browser_app_dispatch_pointer_click,

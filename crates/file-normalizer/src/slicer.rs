@@ -30,6 +30,18 @@ pub struct SlicedChunk {
     pub score: f64,
 }
 
+impl SlicedChunk {
+    /// Returns a compact copy of this chunk with `code_block` cleared to `None`.
+    ///
+    /// Useful when serializing chunks to compact JSON without duplicating fenced code blocks
+    /// already preserved verbatim in [`Self::content`].
+    #[must_use]
+    pub fn into_compact(mut self) -> Self {
+        self.code_block = None;
+        self
+    }
+}
+
 /// Pure-Rust zero-dependency Okapi BM25 Markdown slicer using `std` collections only.
 ///
 /// # Examples
@@ -265,53 +277,102 @@ impl Bm25Slicer {
             return packed;
         }
 
-        // Precompute term frequencies and document lengths across all chunks.
-        let mut doc_term_freqs: Vec<HashMap<String, usize>> = Vec::with_capacity(chunks.len());
-        let mut doc_lengths: Vec<usize> = Vec::with_capacity(chunks.len());
-        let mut df: HashMap<String, usize> = HashMap::new();
-
-        for chunk in &chunks {
-            let mut freqs: HashMap<String, usize> = HashMap::new();
-            let mut dl = 0usize;
-            for term in tokenize(&chunk.content) {
-                *freqs.entry(term).or_insert(0) += 1;
-                dl += 1;
-            }
-            if let Some(heading) = &chunk.heading {
-                for term in tokenize(heading) {
-                    *freqs.entry(term).or_insert(0) += 1;
-                    dl += 1;
-                }
-            }
-            for term in freqs.keys() {
-                *df.entry(term.clone()).or_insert(0) += 1;
-            }
-            doc_term_freqs.push(freqs);
-            doc_lengths.push(dl);
+        struct CandidateChunk {
+            chunk_idx: usize,
+            dl: usize,
+            matched: Vec<(usize, usize)>,
         }
 
-        let total_len: usize = doc_lengths.iter().sum();
-        if total_len == 0 {
+        let num_terms = query_terms.len();
+        let mut term_to_idx: HashMap<String, usize> = HashMap::with_capacity(num_terms);
+        let mut min_query_len = usize::MAX;
+        let mut max_query_len = 0usize;
+        for (idx, term) in query_terms.into_iter().enumerate() {
+            let len = term.len();
+            if len < min_query_len {
+                min_query_len = len;
+            }
+            if len > max_query_len {
+                max_query_len = len;
+            }
+            term_to_idx.insert(term, idx);
+        }
+
+        let mut df = vec![0usize; num_terms];
+        let mut tf_scratch = vec![0usize; num_terms];
+        let mut touched: Vec<usize> = Vec::with_capacity(num_terms);
+        let mut candidates: Vec<CandidateChunk> = Vec::new();
+        let mut total_len = 0usize;
+        let mut token_buf = String::with_capacity(max_query_len);
+
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let mut dl = 0usize;
+            scan_chunk_tokens(
+                &chunk.content,
+                &term_to_idx,
+                min_query_len,
+                max_query_len,
+                &mut token_buf,
+                &mut tf_scratch,
+                &mut touched,
+                &mut dl,
+            );
+            if let Some(heading) = &chunk.heading {
+                scan_chunk_tokens(
+                    heading,
+                    &term_to_idx,
+                    min_query_len,
+                    max_query_len,
+                    &mut token_buf,
+                    &mut tf_scratch,
+                    &mut touched,
+                    &mut dl,
+                );
+            }
+            total_len += dl;
+
+            if !touched.is_empty() {
+                touched.sort_unstable();
+                let mut matched = Vec::with_capacity(touched.len());
+                for &term_idx in &touched {
+                    let tf = tf_scratch[term_idx];
+                    tf_scratch[term_idx] = 0;
+                    df[term_idx] += 1;
+                    matched.push((term_idx, tf));
+                }
+                touched.clear();
+                candidates.push(CandidateChunk {
+                    chunk_idx,
+                    dl,
+                    matched,
+                });
+            }
+        }
+
+        if total_len == 0 || candidates.is_empty() {
             return Vec::new();
         }
 
         let n = chunks.len() as f64;
         let avg_dl = total_len as f64 / n;
+        let idfs: Vec<f64> = df
+            .iter()
+            .map(|&doc_freq| {
+                let doc_freq = doc_freq as f64;
+                ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln()
+            })
+            .collect();
 
-        for (idx, chunk) in chunks.iter_mut().enumerate() {
-            let freqs = &doc_term_freqs[idx];
-            let dl = doc_lengths[idx] as f64;
+        for candidate in &candidates {
+            let dl = candidate.dl as f64;
             let mut score = 0.0_f64;
-            for term in &query_terms {
-                let tf = freqs.get(term).copied().unwrap_or(0) as f64;
-                if tf > 0.0 {
-                    let doc_freq = df.get(term).copied().unwrap_or(0) as f64;
-                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
-                    let denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / avg_dl));
-                    score += idf * (tf * (self.k1 + 1.0)) / denom;
-                }
+            for &(term_idx, tf_count) in &candidate.matched {
+                let tf = tf_count as f64;
+                let idf = idfs[term_idx];
+                let denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / avg_dl));
+                score += idf * (tf * (self.k1 + 1.0)) / denom;
             }
-            chunk.score = score;
+            chunks[candidate.chunk_idx].score = score;
         }
 
         let mut ranked: Vec<SlicedChunk> = chunks.into_iter().filter(|c| c.score > 0.0).collect();
@@ -340,6 +401,43 @@ fn is_markdown_heading(trimmed_start: &str) -> bool {
             .as_bytes()
             .get(hashes)
             .is_some_and(|&b| b == b' ' || b == b'\t')
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_chunk_tokens(
+    text: &str,
+    term_to_idx: &HashMap<String, usize>,
+    min_query_len: usize,
+    max_query_len: usize,
+    token_buf: &mut String,
+    tf_scratch: &mut [usize],
+    touched: &mut Vec<usize>,
+    dl: &mut usize,
+) {
+    for raw_token in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        *dl += 1;
+        let token_len = raw_token.len();
+        if token_len < min_query_len || token_len > max_query_len {
+            continue;
+        }
+        let matched_idx = if raw_token.bytes().any(|b| b.is_ascii_uppercase()) {
+            token_buf.clear();
+            token_buf.push_str(raw_token);
+            token_buf.make_ascii_lowercase();
+            term_to_idx.get(token_buf.as_str()).copied()
+        } else {
+            term_to_idx.get(raw_token).copied()
+        };
+        if let Some(term_idx) = matched_idx {
+            if tf_scratch[term_idx] == 0 {
+                touched.push(term_idx);
+            }
+            tf_scratch[term_idx] += 1;
+        }
+    }
 }
 
 fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -448,5 +546,180 @@ def compute(items):
         assert!(!fallback.is_empty());
         let total: usize = fallback.iter().map(|c| c.byte_len).sum();
         assert!(total <= 32);
+    }
+
+    fn reference_bm25_slice(
+        slicer: &Bm25Slicer,
+        markdown: &str,
+        query: &str,
+        max_bytes: usize,
+    ) -> Vec<SlicedChunk> {
+        if max_bytes == 0 || markdown.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut chunks = slicer.split_chunks(markdown);
+        if chunks.is_empty() {
+            return Vec::new();
+        }
+        let query_terms = unique_terms(query);
+        if query_terms.is_empty() {
+            let mut packed = Vec::new();
+            let mut used_bytes = 0usize;
+            for chunk in chunks {
+                if used_bytes + chunk.byte_len <= max_bytes {
+                    used_bytes += chunk.byte_len;
+                    packed.push(chunk);
+                }
+            }
+            return packed;
+        }
+
+        let mut doc_term_freqs: Vec<HashMap<String, usize>> = Vec::with_capacity(chunks.len());
+        let mut doc_lengths: Vec<usize> = Vec::with_capacity(chunks.len());
+        let mut df: HashMap<String, usize> = HashMap::new();
+        for chunk in &chunks {
+            let mut freqs: HashMap<String, usize> = HashMap::new();
+            let mut dl = 0usize;
+            for term in tokenize(&chunk.content) {
+                *freqs.entry(term).or_insert(0) += 1;
+                dl += 1;
+            }
+            if let Some(heading) = &chunk.heading {
+                for term in tokenize(heading) {
+                    *freqs.entry(term).or_insert(0) += 1;
+                    dl += 1;
+                }
+            }
+            for term in freqs.keys() {
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+            doc_term_freqs.push(freqs);
+            doc_lengths.push(dl);
+        }
+
+        let total_len: usize = doc_lengths.iter().sum();
+        if total_len == 0 {
+            return Vec::new();
+        }
+        let n = chunks.len() as f64;
+        let avg_dl = total_len as f64 / n;
+
+        for (idx, chunk) in chunks.iter_mut().enumerate() {
+            let freqs = &doc_term_freqs[idx];
+            let dl = doc_lengths[idx] as f64;
+            let mut score = 0.0_f64;
+            for term in &query_terms {
+                let tf = freqs.get(term).copied().unwrap_or(0) as f64;
+                if tf > 0.0 {
+                    let doc_freq = df.get(term).copied().unwrap_or(0) as f64;
+                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+                    let denom = tf + slicer.k1 * (1.0 - slicer.b + slicer.b * (dl / avg_dl));
+                    score += idf * (tf * (slicer.k1 + 1.0)) / denom;
+                }
+            }
+            chunk.score = score;
+        }
+
+        let mut ranked: Vec<SlicedChunk> = chunks.into_iter().filter(|c| c.score > 0.0).collect();
+        ranked.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+
+        let mut packed = Vec::new();
+        let mut used_bytes = 0usize;
+        for chunk in ranked {
+            if used_bytes + chunk.byte_len <= max_bytes {
+                used_bytes += chunk.byte_len;
+                packed.push(chunk);
+            }
+        }
+        packed
+    }
+
+    #[test]
+    fn optimized_bm25_matches_reference_scores_and_ranking_exactly() {
+        let md = "\
+# Café Architecture & TAINT Firewall
+
+The Taint Firewall blocks UntrustedWebContent payloads before mutating local tools.
+Café résumé naïve tokens test non-ASCII alphanumeric boundaries.
+
+```rust
+fn enforce_Taint_Firewall(input: &str) -> bool {
+    // Mixed-CASE identifier with exact indentation
+    if input.contains(\"TAINT\") {
+        return false;
+    }
+    true
+}
+```
+
+# Tie Break Alpha
+
+Identical tie term alpha bravo.
+
+# Tie Break Beta
+
+Identical tie term alpha bravo.
+
+# Rendering Pipeline
+
+GPU rendering schedules layout at 120Hz with zero FFI overhead.
+";
+        let slicer = Bm25Slicer::new();
+        for query in [
+            "TAINT firewall café",
+            "alpha bravo",
+            "enforce_Taint_Firewall 120Hz",
+            "nonexistent_term_xyz",
+            "   ",
+            "Café résumé",
+        ] {
+            let actual = slicer.slice(md, query, 4096);
+            let expected = reference_bm25_slice(&slicer, md, query, 4096);
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "length mismatch for '{query}'"
+            );
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert_eq!(a.index, e.index, "index mismatch for '{query}'");
+                assert_eq!(
+                    a.score.to_bits(),
+                    e.score.to_bits(),
+                    "exact f64 score mismatch for '{query}' on chunk {}: {} vs {}",
+                    a.index,
+                    a.score,
+                    e.score
+                );
+                assert_eq!(a.content, e.content);
+                assert_eq!(a.heading, e.heading);
+                assert_eq!(a.code_block, e.code_block);
+            }
+        }
+    }
+
+    #[test]
+    fn sliced_chunk_into_compact_clears_code_block_and_omits_from_json() {
+        let md = "# Example\n\n```python\ndef run():\n    return 42\n```\n";
+        let slicer = Bm25Slicer::new();
+        let chunks = slicer.slice(md, "run 42", 512);
+        let code_chunk = chunks
+            .into_iter()
+            .find(|c| c.code_block.is_some())
+            .expect("expected code chunk");
+        assert!(code_chunk.content.contains("    return 42"));
+
+        let compact = code_chunk.into_compact();
+        assert!(compact.code_block.is_none());
+        assert!(compact.content.contains("    return 42"));
+
+        let json = serde_json::to_string(&compact).expect("compact chunk should serialize");
+        assert!(
+            !json.contains("code_block"),
+            "compact SlicedChunk JSON must omit code_block key"
+        );
     }
 }

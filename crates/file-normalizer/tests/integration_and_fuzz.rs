@@ -104,12 +104,18 @@ fn integration_html_four_channel_bundle_projection_and_bm25() {
     assert_eq!(four_channel.manifests.videos.len(), 1);
     assert_eq!(four_channel.manifests.audios.len(), 1);
 
-    // Compact LLM projection omits raw and semantic_graph.
+    // Compact LLM projection omits raw, semantic_graph, and duplicate code_blocks.
     let projected = four_channel.bundle.project(ChannelSelection::llm_compact());
     assert!(projected.raw.is_none());
     assert!(projected.semantic_graph.is_none());
     assert!(projected.markdown.is_some());
-    assert!(projected.code_blocks.is_some());
+    assert!(projected.code_blocks.is_none());
+
+    let projected_with_code = four_channel
+        .bundle
+        .project(ChannelSelection::llm_compact_with_code_blocks());
+    assert!(projected_with_code.markdown.is_some());
+    assert!(projected_with_code.code_blocks.is_some());
 
     // Write 4-channel directory to a unique temp dir and verify layout.
     let unique = SystemTime::now()

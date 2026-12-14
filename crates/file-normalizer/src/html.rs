@@ -964,8 +964,10 @@ fn normalize_markdown_spacing_in_place(md: &mut String) {
         // Safe because `bytes` originated from a valid `String`, we only split on ASCII `\n`,
         // and `write_pos <= line_start` ensures unread slices are never overwritten.
         let action = {
-            let line = std::str::from_utf8(&bytes[line_start..line_end])
-                .expect("markdown slice between newlines is valid UTF-8");
+            let Ok(line) = std::str::from_utf8(&bytes[line_start..line_end]) else {
+                *md = String::from_utf8_lossy(&bytes).into_owned();
+                return;
+            };
             if let Some(fence) = open_fence {
                 if is_closing_fence(line, fence) {
                     open_fence = None;
@@ -1021,7 +1023,8 @@ fn normalize_markdown_spacing_in_place(md: &mut String) {
         bytes.pop();
     }
 
-    *md = String::from_utf8(bytes).expect("compacted markdown remains valid UTF-8");
+    *md = String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
 }
 
 fn infer_media_mime(uri: &str, default_mime: &str) -> String {

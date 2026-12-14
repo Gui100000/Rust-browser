@@ -26,10 +26,24 @@ All functions are declared in [`include/browser_app_ffi.h`](./include/browser_ap
 | `browser_app_destroy` | Destroys a `BrowserAppHandle` created by `browser_app_create`. |
 | `browser_app_hot_swap_mode` | Hot-swaps between `Headless` (`0`) and `Gui` (`1`) without losing tabs. |
 | `browser_app_handle_viewport_resize` | Updates logical viewport dimensions, scale factor, and mobile `SafeAreaInsets`. |
+| `browser_app_update_viewport_geometry_json` | Validates and updates viewport dimensions, DPR, safe-area insets (`top/right/bottom/left`), and orientation (`Portrait`/`Landscape`), returning computed responsive layout geometry JSON. |
 | `browser_app_open_tab` | Validates a UTF-8 URL against `NavigationPolicy` and opens a new tab. |
+| `browser_app_navigate_tab` | Validates a UTF-8 URL against `NavigationPolicy` and navigates an existing tab. |
+| `browser_app_switch_tab` | Switches the active tab across the tab manager, orchestrator, and UI shell. |
 | `browser_app_close_tab` | Closes an open tab by numeric tab ID. |
+| `browser_app_tab_count` | Queries the current open tab count. |
+| `browser_app_active_tab_json` | Serializes active tab metadata, tab count, and open tab list as UTF-8 JSON. |
+| `browser_app_dispatch_touch_tap` | Dispatches a bounds/finiteness-validated touch tap event and returns outcome JSON. |
+| `browser_app_dispatch_touch_swipe` | Dispatches a directional touch swipe/scroll gesture and returns outcome JSON. |
+| `browser_app_dispatch_pointer_click` | Dispatches a bounds/finiteness-validated pointer click event and returns outcome JSON. |
+| `browser_app_dismiss_overlay` | Dismisses an active modal safety prompt or open phone tab drawer (backdrop dismissal). |
+| `browser_app_handoff_mode` | Queries the current handoff control mode (`Human`, `AiAgent`, `Collaborative`, `WaitingForHuman`). |
+| `browser_app_handoff_state_json` | Serializes full handoff control state, status badge, and token-emission status as UTF-8 JSON. |
+| `browser_app_emergency_stop` | Triggers instant Emergency Stop ("Stop Agent / Take Control") under Zero-Token Sleep. |
+| `browser_app_submit_preauth_decision` | Submits granular human safety/pre-authorization decisions (`Deny`, `AllowOnce`, `AllowTimes(n)`, `AllowForSession`, `AllowPermanently`). |
+| `browser_app_accessibility_snapshot_json` | Serializes the WCAG 2.2 accessibility tree and mounted semantic nodes as UTF-8 JSON for Android TalkBack and iOS VoiceOver hosts. |
 | `browser_app_status_summary_json` | Serializes `AppStatusSummary` as a heap-allocated UTF-8 JSON C string. |
-| `browser_app_string_free` | Frees a UTF-8 C string returned by `browser_app_status_summary_json`. |
+| `browser_app_string_free` | Frees any heap-allocated UTF-8 JSON C string returned by `browser_app_*` FFI functions. |
 
 ## Header Maintenance Note
 

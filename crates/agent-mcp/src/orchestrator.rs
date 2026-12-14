@@ -11,6 +11,46 @@ use crate::protocol::{
     McpToolCall, McpToolResponse,
 };
 
+/// Maximum number of concurrent active MCP resource subscriptions per orchestrator.
+pub const MAX_SUBSCRIPTIONS: usize = 64;
+
+/// Maximum byte length allowed for an MCP resource URI.
+pub const MAX_RESOURCE_URI_LEN: usize = 256;
+
+const ALLOWED_RESOURCE_SCHEME: &str = "browser://";
+
+fn validate_resource_uri(resource_uri: &str) -> Result<(), AgentError> {
+    if resource_uri.is_empty() {
+        return Err(AgentError::Protocol(
+            "resource URI must not be empty".to_owned(),
+        ));
+    }
+    if resource_uri.len() > MAX_RESOURCE_URI_LEN {
+        return Err(AgentError::Protocol(format!(
+            "resource URI exceeds maximum length of {MAX_RESOURCE_URI_LEN} bytes"
+        )));
+    }
+    if resource_uri
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(AgentError::Protocol(
+            "resource URI must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    let Some(path) = resource_uri.strip_prefix(ALLOWED_RESOURCE_SCHEME) else {
+        return Err(AgentError::Protocol(format!(
+            "resource URI must use the `{ALLOWED_RESOURCE_SCHEME}` scheme"
+        )));
+    };
+    if path.is_empty() || path.trim_matches('/').is_empty() {
+        return Err(AgentError::Protocol(format!(
+            "resource URI must include a non-empty path after `{ALLOWED_RESOURCE_SCHEME}`"
+        )));
+    }
+    Ok(())
+}
+
 /// Coordinates shared browser state across MCP, CDP, and headless grounding while enforcing
 /// Zero-Token Sleep and the 3-action anti-loop circuit breaker.
 pub struct SharedStateOrchestrator<E: WebEngineBackend> {
@@ -19,6 +59,7 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     circuit_breaker: MerkleCircuitBreaker,
     last_graph: SemanticGraph,
     subscriptions: Vec<McpResourceSubscription>,
+    next_subscription_id: u64,
     pending_elicitation: Option<McpElicitationRequest>,
 }
 
@@ -33,6 +74,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             circuit_breaker: MerkleCircuitBreaker::default(),
             last_graph: initial_graph,
             subscriptions: Vec::new(),
+            next_subscription_id: 1,
             pending_elicitation: None,
         }
     }
@@ -132,13 +174,36 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
         &mut self,
         resource_uri: &str,
     ) -> Result<McpResourceSubscription, AgentError> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+        validate_resource_uri(resource_uri)?;
+        if self.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            return Err(AgentError::Protocol(format!(
+                "maximum active MCP resource subscriptions ({MAX_SUBSCRIPTIONS}) reached"
+            )));
+        }
+
+        let id = self.next_subscription_id;
+        self.next_subscription_id = self
+            .next_subscription_id
+            .checked_add(1)
+            .ok_or_else(|| AgentError::Protocol("subscription ID counter exhausted".to_owned()))?;
+
         let sub = McpResourceSubscription {
-            subscription_id: format!("sub-{}", self.subscriptions.len() + 1),
+            subscription_id: format!("sub-{id}"),
             resource_uri: resource_uri.to_owned(),
-            paused_for_human: !self.handoff.can_emit_agent_updates(),
+            paused_for_human: false,
         };
         self.subscriptions.push(sub.clone());
         Ok(sub)
+    }
+
+    fn unsubscribe_resource(&mut self, subscription_id: &str) -> Result<bool, AgentError> {
+        let before = self.subscriptions.len();
+        self.subscriptions
+            .retain(|sub| sub.subscription_id != subscription_id);
+        Ok(self.subscriptions.len() < before)
     }
 
     fn pending_elicitation(&self) -> Option<&McpElicitationRequest> {
@@ -316,5 +381,122 @@ mod tests {
             Some(HandoffReason::CircuitBreakerTripped)
         );
         assert!(!orch.handoff().can_emit_agent_updates());
+    }
+
+    #[test]
+    fn subscribe_resource_rejected_during_waiting_for_human_and_human_gui() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+        let active_sub = orch
+            .subscribe_resource("browser://session/semantic-diff")
+            .expect("valid browser:// subscription should succeed in active mode");
+        assert!(!active_sub.paused_for_human);
+
+        orch.trigger_human_handoff(TabId(1), HandoffReason::CaptchaDetected, "Solve CAPTCHA");
+        assert!(orch.subscriptions.iter().all(|s| s.paused_for_human));
+
+        assert_eq!(
+            orch.subscribe_resource("browser://session/dom-events"),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+        assert_eq!(
+            orch.subscribe_resource("file:///tmp/marker"),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+        assert_eq!(
+            orch.subscribe_resource(""),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+
+        let mut human_orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::HumanGui);
+        assert_eq!(
+            human_orch.subscribe_resource("browser://session/semantic-diff"),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+        assert_eq!(
+            human_orch.subscribe_resource("file:///tmp/marker"),
+            Err(AgentError::ZeroTokenSleepActive)
+        );
+
+        orch.resume_from_human(None).expect("resume should succeed");
+        assert!(orch.subscriptions.iter().all(|s| !s.paused_for_human));
+        assert!(orch
+            .subscribe_resource("browser://session/dom-events")
+            .is_ok());
+    }
+
+    #[test]
+    fn subscribe_resource_validates_scheme_length_and_characters() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        let overlong = format!(
+            "browser://{}",
+            "a".repeat(MAX_RESOURCE_URI_LEN - "browser://".len() + 1)
+        );
+        let invalid_uris = [
+            "",
+            "browser://",
+            "browser:///",
+            "file:///tmp/marker",
+            "https://example.org/resource",
+            "BROWSER://session/semantic-diff",
+            "browser://session/has space",
+            "browser://session/has\nnewline",
+            "browser://session/has\0null",
+            overlong.as_str(),
+        ];
+
+        for uri in invalid_uris {
+            let err = orch
+                .subscribe_resource(uri)
+                .expect_err(&format!("expected invalid URI `{uri}` to fail"));
+            assert!(
+                matches!(err, AgentError::Protocol(_)),
+                "expected Protocol error for `{uri}`, got {err:?}"
+            );
+        }
+        assert!(orch.subscriptions.is_empty());
+
+        let exact_max = format!(
+            "browser://{}",
+            "a".repeat(MAX_RESOURCE_URI_LEN - "browser://".len())
+        );
+        assert_eq!(exact_max.len(), MAX_RESOURCE_URI_LEN);
+        assert!(orch.subscribe_resource(&exact_max).is_ok());
+    }
+
+    #[test]
+    fn subscribe_resource_caps_active_subscriptions_and_unsubscribe_uses_monotonic_ids() {
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+        let mut ids = Vec::with_capacity(MAX_SUBSCRIPTIONS);
+        for i in 0..MAX_SUBSCRIPTIONS {
+            let sub = orch
+                .subscribe_resource(&format!("browser://session/topic-{i}"))
+                .expect("subscription within cap should succeed");
+            assert_eq!(sub.subscription_id, format!("sub-{}", i + 1));
+            ids.push(sub.subscription_id);
+        }
+
+        let err = orch
+            .subscribe_resource("browser://session/overflow")
+            .expect_err("subscribing past MAX_SUBSCRIPTIONS must fail");
+        assert!(matches!(err, AgentError::Protocol(_)));
+
+        assert_eq!(orch.unsubscribe_resource("sub-unknown"), Ok(false));
+        assert_eq!(orch.unsubscribe_resource(&ids[0]), Ok(true));
+        assert_eq!(orch.unsubscribe_resource(&ids[0]), Ok(false));
+
+        let next_sub = orch
+            .subscribe_resource("browser://session/replacement")
+            .expect("unsubscribing should free a slot");
+        assert_eq!(
+            next_sub.subscription_id,
+            format!("sub-{}", MAX_SUBSCRIPTIONS + 1)
+        );
+        assert!(!ids.contains(&next_sub.subscription_id));
     }
 }

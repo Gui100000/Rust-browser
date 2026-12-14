@@ -57,6 +57,7 @@ pub struct McpToolResponse {
 pub trait McpServerInterface: Send + Sync {
     fn handle_tool_call(&mut self, call: McpToolCall) -> Result<McpToolResponse, AgentError>;
     fn subscribe_resource(&mut self, resource_uri: &str) -> Result<McpResourceSubscription, AgentError>;
+    fn unsubscribe_resource(&mut self, subscription_id: &str) -> Result<bool, AgentError>;
     fn pending_elicitation(&self) -> Option<&McpElicitationRequest>;
 }
 

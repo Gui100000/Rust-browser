@@ -2,13 +2,17 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use browser_core::{
-    ActionClass, ActionSensitivity, ActionSignature, AntiLoopCircuitBreaker, BrowserConfig,
-    ByokProviderRef, CircuitBreakerStatus, CompositeProgressFingerprint, ControlMode, CoreError,
-    DefaultTaintFirewall, DeviceFormFactor, DeviceProfile, ExecutionMode, HandoffController,
-    HandoffReason, HandoffState, InMemoryTabManager, LlmProviderId, MerkleCircuitBreaker,
-    MutationOrigin, NavigationPolicy, SecretApiKey, TabManager, TabState, TaintDecision,
-    TaintFirewall, TaintGuardedVault, TaintedValue, TrustLevel, UrlPolicy, VaultAccessOutcome,
-    VaultKeyHandle, ViewportSize, ZeroizingMemoryVault,
+    mint_terminal_approval_from_human, ActionClass, ActionSensitivity, ActionSignature,
+    AntiLoopCircuitBreaker, BrowserConfig, ByokProviderRef, CircuitBreakerStatus,
+    CompositeProgressFingerprint, ControlMode, CoreError, DefaultTaintFirewall, DeviceFormFactor,
+    DeviceProfile, DisabledTerminalBackend, ExecutionMode, HandoffController, HandoffReason,
+    HandoffResolution, HandoffState, InMemoryTabManager, LlmProviderId, MerkleCircuitBreaker,
+    MutationOrigin, NavigationPolicy, PolicyCheckingTerminalBackend, PolicyCheckingWasiSandbox,
+    SandboxDecision, SandboxExecutionPolicy, SandboxTarget, SecretApiKey, TabId, TabManager,
+    TabState, TaintDecision, TaintFirewall, TaintGuardedVault, TaintedValue,
+    TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
+    TrustLevel, UrlPolicy, VaultAccessOutcome, VaultKeyHandle, ViewportSize, WasiExecutionRequest,
+    WasiResourceLimits, WasiSandbox, ZeroizingMemoryVault,
 };
 
 struct SplitMix64 {
@@ -458,4 +462,161 @@ fn integration_byok_vault_config_and_taint_guarded_access() {
         .expect("key present");
     assert_eq!(format!("{secret:?}"), "SecretApiKey(\"[REDACTED]\")");
     assert_eq!(secret.expose_secret(), raw_secret);
+}
+
+struct StubDesktopTerminalBackend;
+
+impl TerminalBackend for StubDesktopTerminalBackend {
+    fn execute_command(
+        &self,
+        request: &TerminalCommandRequest,
+        approval: &TerminalApprovalToken,
+    ) -> Result<TerminalCommandResult, CoreError> {
+        approval.verify(approval.tab_id(), request)?;
+        Ok(TerminalCommandResult::with_bounded_output(
+            format!("ok:{}", request.program),
+            String::new(),
+            0,
+            request.max_output_bytes,
+        ))
+    }
+}
+
+#[test]
+fn integration_wasi_sandbox_and_desktop_gated_terminal_handoff() {
+    let policy = SandboxExecutionPolicy::default();
+    let limits = WasiResourceLimits::new(
+        500_000,
+        8 * 1024 * 1024,
+        2_000,
+        vec!["/workspace/project".to_owned()],
+    )
+    .expect("valid WASI limits");
+
+    // 1. WASI sandbox executes uniformly across Desktop, Tablet, and Phone.
+    let wasi_req = WasiExecutionRequest::new("markdown-formatter", TrustLevel::ExternalToolOutput);
+    for form_factor in [
+        DeviceFormFactor::Desktop,
+        DeviceFormFactor::Tablet,
+        DeviceFormFactor::Phone,
+    ] {
+        let sandbox = PolicyCheckingWasiSandbox::with_noop(form_factor, policy);
+        let result = sandbox
+            .execute_wasi(&wasi_req, &limits)
+            .expect("WASI sandbox must work across all device form factors");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.fuel_consumed <= limits.fuel_budget);
+    }
+
+    // 2. TerminalCommand is unconditionally denied on Tablet and Phone (directs to WasiSandbox).
+    let term_req = TerminalCommandRequest::new(
+        "cargo",
+        vec!["check".to_owned()],
+        TrustLevel::ExternalToolOutput,
+    );
+    for mobile in [DeviceFormFactor::Tablet, DeviceFormFactor::Phone] {
+        match policy
+            .evaluate_terminal(mobile, &term_req)
+            .expect("valid request")
+        {
+            SandboxDecision::Deny { reason } => assert!(reason.contains("WasiSandbox")),
+            other => panic!("expected Deny on {mobile:?}, got {other:?}"),
+        }
+    }
+
+    // 3. UntrustedWebContent is always denied for TerminalCommand even when strict = false.
+    let relaxed = SandboxExecutionPolicy::new(false);
+    let untrusted_cmd = TerminalCommandRequest::new(
+        "sh",
+        vec!["-c".to_owned(), "echo pwned".to_owned()],
+        TrustLevel::UntrustedWebContent,
+    );
+    assert!(matches!(
+        relaxed.evaluate(
+            DeviceFormFactor::Desktop,
+            SandboxTarget::TerminalCommand,
+            TrustLevel::UntrustedWebContent,
+        ),
+        SandboxDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        mint_terminal_approval_from_human(
+            &HandoffResolution::Approved,
+            TabId(1),
+            &untrusted_cmd,
+        ),
+        Err(CoreError::TaintBlocked(_))
+    ));
+
+    // 4. ExternalToolOutput on Desktop pauses in WaitingForHuman (Zero-Token Sleep),
+    //    then mints a non-forgeable TerminalApprovalToken only upon HandoffResolution::Approved.
+    assert!(matches!(
+        policy
+            .evaluate_terminal(DeviceFormFactor::Desktop, &term_req)
+            .expect("valid request"),
+        SandboxDecision::RequireHumanApproval { .. }
+    ));
+
+    let mut handoff = HandoffController::new(ControlMode::AutonomousAgent, true);
+    handoff.request_human_intervention(HandoffReason::UserRequested);
+    assert!(!handoff.can_emit_agent_updates());
+
+    // Denied human resolution cannot mint a token.
+    handoff
+        .resolve_from_human(
+            HandoffResolution::Denied {
+                reason: Some("operator declined".to_owned()),
+            },
+            ControlMode::HumanGui,
+        )
+        .expect("resolve denied");
+    assert!(matches!(
+        mint_terminal_approval_from_human(
+            handoff.last_resolution().expect("resolution recorded"),
+            TabId(42),
+            &term_req,
+        ),
+        Err(CoreError::TaintBlocked(_))
+    ));
+
+    // Approved human resolution mints a TabId- and command-hash-bound token.
+    handoff.request_human_intervention(HandoffReason::UserRequested);
+    assert!(!handoff.can_emit_agent_updates());
+    handoff
+        .resolve_from_human(HandoffResolution::Approved, ControlMode::AutonomousAgent)
+        .expect("resolve approved");
+    assert!(handoff.can_emit_agent_updates());
+
+    let token = policy
+        .authorize_terminal_with_human(
+            DeviceFormFactor::Desktop,
+            handoff.last_resolution().expect("resolution recorded"),
+            TabId(42),
+            &term_req,
+        )
+        .expect("approved desktop resolution should mint token");
+
+    let desktop_backend =
+        PolicyCheckingTerminalBackend::new(DeviceFormFactor::Desktop, policy, StubDesktopTerminalBackend);
+    let output = desktop_backend
+        .execute_for_tab(TabId(42), &term_req, &token)
+        .expect("desktop execution with verified token should succeed");
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(output.stdout, "ok:cargo");
+
+    // Reusing the same token on a different tab or on a mobile/disabled backend fails closed.
+    assert!(matches!(
+        desktop_backend.execute_for_tab(TabId(99), &term_req, &token),
+        Err(CoreError::TaintBlocked(_))
+    ));
+    let mobile_backend =
+        PolicyCheckingTerminalBackend::new(DeviceFormFactor::Phone, policy, StubDesktopTerminalBackend);
+    assert!(matches!(
+        mobile_backend.execute_for_tab(TabId(42), &term_req, &token),
+        Err(CoreError::TaintBlocked(_))
+    ));
+    assert!(matches!(
+        DisabledTerminalBackend.execute_command(&term_req, &token),
+        Err(CoreError::TaintBlocked(_))
+    ));
 }

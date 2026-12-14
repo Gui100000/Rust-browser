@@ -56,8 +56,14 @@ impl BrowserApp {
             ExecutionMode::Headless => ControlMode::HeadlessGrounding,
             ExecutionMode::Gui => ControlMode::HumanGui,
         };
+        let initial_url =
+            if browser_core::config::validate_safe_url(&config.default_homepage).is_ok() {
+                config.default_homepage.trim().to_owned()
+            } else {
+                "about:blank".to_owned()
+            };
         let mut tabs = InMemoryTabManager::new("default-session");
-        tabs.create_tab(config.default_homepage.clone());
+        tabs.create_tab(initial_url);
 
         let orchestrator = SharedStateOrchestrator::new(MockWebEngine::new(), initial_control_mode);
         let ui = HeadlessUiShell::new(viewport, orchestrator.handoff().state());
@@ -262,5 +268,45 @@ mod tests {
                 .evaluate(TrustLevel::UserDirect, ActionSensitivity::LocalFileUpload),
             TaintDecision::Allow
         );
+    }
+
+    #[test]
+    fn browser_app_new_falls_back_to_about_blank_for_unsafe_homepage() {
+        for unsafe_homepage in [
+            "file:///etc/passwd",
+            "  JavaScript:alert(1)  ",
+            "http://127.0.0.1:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
+        ] {
+            let cfg = BrowserConfig {
+                default_homepage: unsafe_homepage.to_owned(),
+                ..BrowserConfig::default()
+            };
+            let app = BrowserApp::new(
+                AppHostTarget::Desktop,
+                cfg,
+                ViewportSize::new(1280, 800, 1.0),
+            );
+            let tabs = app.tabs.list_tabs();
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(
+                tabs[0].url, "about:blank",
+                "expected '{unsafe_homepage}' to fall back to about:blank"
+            );
+        }
+
+        let safe_cfg = BrowserConfig {
+            default_homepage: "  https://www.rust-lang.org  ".to_owned(),
+            ..BrowserConfig::default()
+        };
+        let app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            safe_cfg,
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        let tabs = app.tabs.list_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].url, "https://www.rust-lang.org");
     }
 }

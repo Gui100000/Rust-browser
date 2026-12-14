@@ -277,31 +277,22 @@ impl NavigationPolicy {
                 "file:// navigation is disabled by policy".to_owned(),
             ));
         }
-        let Some(path_part) = after_scheme.strip_prefix("//") else {
-            return Err(CoreError::NavigationBlocked(
-                "file:// URL must use standard file:///path syntax".to_owned(),
-            ));
-        };
-        if !path_part.starts_with('/') {
-            return Err(CoreError::NavigationBlocked(
-                "file:// URL must not specify a remote host".to_owned(),
-            ));
-        }
-        if path_part.contains(['?', '#', '\\', '\0']) {
-            return Err(CoreError::NavigationBlocked(
-                "file:// URL contains invalid path characters".to_owned(),
-            ));
-        }
 
-        let canonical_target = std::fs::canonicalize(Path::new(path_part)).map_err(|_| {
+        let parsed_path = parse_file_url_path(after_scheme, cfg!(windows))?;
+        let canonical_target = std::fs::canonicalize(Path::new(&parsed_path)).map_err(|_| {
             CoreError::NavigationBlocked(
                 "file:// target does not exist or cannot be canonicalized".to_owned(),
             )
         })?;
+        let normalized_target = normalize_canonical_path(&canonical_target, cfg!(windows))?;
 
         let contained = self.allowed_file_roots.iter().any(|root| {
             std::fs::canonicalize(root)
-                .is_ok_and(|canonical_root| canonical_target.starts_with(&canonical_root))
+                .ok()
+                .and_then(|canonical_root| {
+                    normalize_canonical_path(&canonical_root, cfg!(windows)).ok()
+                })
+                .is_some_and(|normalized_root| normalized_target.starts_with(&normalized_root))
         });
 
         if !contained {
@@ -310,8 +301,131 @@ impl NavigationPolicy {
             ));
         }
 
-        Ok(ValidatedUrl(format!("file://{}", canonical_target.display())))
+        let canonical_url = format_canonical_file_url(&normalized_target, cfg!(windows))?;
+        Ok(ValidatedUrl(canonical_url))
     }
+}
+
+/// Returns `true` if `s` starts with an ASCII Windows drive prefix (`<letter>:/` or `<letter>:\`).
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+/// Parses the portion of a `file:` URL after the `file:` scheme into a local filesystem path.
+///
+/// Enforces fail-closed authority checks (only empty authority `file:///...` or exact
+/// `file://localhost/...` are permitted), blocks UNC/network share and device namespace forms
+/// (`file://server/share`, `file:////server/share`, `file://localhost//server/share`), and when
+/// `windows_semantics` is `true`, enforces RFC 8089 Windows drive-letter paths (`/C:/...`).
+fn parse_file_url_path(after_scheme: &str, windows_semantics: bool) -> Result<String, CoreError> {
+    let Some(rest) = after_scheme.strip_prefix("//") else {
+        return Err(CoreError::NavigationBlocked(
+            "file:// URL must use standard file:///path syntax".to_owned(),
+        ));
+    };
+
+    let path_part = if rest.starts_with('/') {
+        rest
+    } else {
+        let Some((authority, _)) = rest.split_once('/') else {
+            return Err(CoreError::NavigationBlocked(
+                "file:// URL must not specify a remote host".to_owned(),
+            ));
+        };
+        if !authority.eq_ignore_ascii_case("localhost") {
+            return Err(CoreError::NavigationBlocked(
+                "file:// URL must not specify a remote host".to_owned(),
+            ));
+        }
+        &rest[authority.len()..]
+    };
+
+    if path_part.starts_with("//") {
+        return Err(CoreError::NavigationBlocked(
+            "file:// URL must not target a UNC or network share path".to_owned(),
+        ));
+    }
+    if path_part.contains(['?', '#', '\\', '\0']) {
+        return Err(CoreError::NavigationBlocked(
+            "file:// URL contains invalid path characters".to_owned(),
+        ));
+    }
+
+    if windows_semantics {
+        let stripped = path_part.strip_prefix('/').ok_or_else(|| {
+            CoreError::NavigationBlocked(
+                "file:// URL must use standard file:///C:/path syntax on Windows".to_owned(),
+            )
+        })?;
+        if !is_windows_drive_prefix(stripped) {
+            return Err(CoreError::NavigationBlocked(
+                "file:// URL must specify an absolute Windows drive path".to_owned(),
+            ));
+        }
+        // Reject additional colons after `<drive>:` to block NTFS Alternate Data Streams (ADS).
+        if stripped[2..].contains(':') {
+            return Err(CoreError::NavigationBlocked(
+                "file:// URL contains invalid path characters".to_owned(),
+            ));
+        }
+        return Ok(stripped.replace('/', "\\"));
+    }
+
+    Ok(path_part.to_owned())
+}
+
+/// Strips the Windows `\\?\` verbatim drive prefix while rejecting UNC and device namespace paths.
+fn strip_windows_verbatim_prefix(path: &str) -> Result<&str, CoreError> {
+    if let Some(stripped) = path.strip_prefix(r"\\?\") {
+        if stripped.len() >= 4 && stripped[..4].eq_ignore_ascii_case(r"UNC\") {
+            return Err(CoreError::NavigationBlocked(
+                "file:// target must not resolve to a UNC network path".to_owned(),
+            ));
+        }
+        if !is_windows_drive_prefix(stripped) {
+            return Err(CoreError::NavigationBlocked(
+                "file:// target must resolve to a local drive path".to_owned(),
+            ));
+        }
+        return Ok(stripped);
+    }
+
+    if path.starts_with(r"\\") || path.starts_with("//") {
+        return Err(CoreError::NavigationBlocked(
+            "file:// target must not resolve to a UNC network path".to_owned(),
+        ));
+    }
+
+    Ok(path)
+}
+
+/// Normalizes a canonicalized filesystem path for consistent root containment checks.
+fn normalize_canonical_path(path: &Path, windows_semantics: bool) -> Result<PathBuf, CoreError> {
+    if !windows_semantics {
+        return Ok(path.to_path_buf());
+    }
+    let path_str = path.to_str().ok_or_else(|| {
+        CoreError::NavigationBlocked("file:// target path is not valid UTF-8".to_owned())
+    })?;
+    let stripped = strip_windows_verbatim_prefix(path_str)?;
+    Ok(PathBuf::from(stripped))
+}
+
+/// Formats a normalized canonical filesystem path as a valid RFC 8089 `file:///` URL.
+fn format_canonical_file_url(path: &Path, windows_semantics: bool) -> Result<String, CoreError> {
+    if !windows_semantics {
+        return Ok(format!("file://{}", path.display()));
+    }
+    let path_str = path.to_str().ok_or_else(|| {
+        CoreError::NavigationBlocked("file:// target path is not valid UTF-8".to_owned())
+    })?;
+    let stripped = strip_windows_verbatim_prefix(path_str)?;
+    let normalized = stripped.replace('\\', "/");
+    Ok(format!("file:///{normalized}"))
 }
 
 impl UrlPolicy for NavigationPolicy {
@@ -514,6 +628,17 @@ mod tests {
         }
     }
 
+    fn path_to_file_url(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let normalized = trimmed.replace('\\', "/");
+        if normalized.starts_with('/') {
+            format!("file://{normalized}")
+        } else {
+            format!("file:///{normalized}")
+        }
+    }
+
     #[test]
     fn allowlisted_file_roots_enforce_canonical_containment_and_block_traversal() {
         let base = std::env::temp_dir().join(format!(
@@ -533,39 +658,61 @@ mod tests {
 
         let policy = NavigationPolicy::default().with_allowed_file_roots(vec![allowed_dir.clone()]);
 
-        // Direct file inside allowlisted root succeeds
-        let ok_url = format!("file://{}", allowed_file.display());
-        assert!(policy.validate_url(&ok_url).is_ok());
+        // Direct file inside allowlisted root succeeds and produces an idempotent file:/// URL
+        let ok_url = path_to_file_url(&allowed_file);
+        let validated = policy
+            .validate_url(&ok_url)
+            .expect("expected allowlisted file URL to succeed");
+        assert!(validated.as_str().starts_with("file:///"));
+        assert_eq!(
+            policy
+                .validate_url(validated.as_str())
+                .expect("validated file URL should be idempotent"),
+            validated
+        );
+
+        // RFC 8089 file://localhost/... for an allowlisted local file succeeds
+        let localhost_url = ok_url.replacen("file:///", "file://localhost/", 1);
+        assert!(policy.validate_url(&localhost_url).is_ok());
 
         // Path traversal escaping allowlisted root is blocked
-        let traversal_url = format!(
-            "file://{}/../outside/secret.txt",
-            allowed_dir.display()
-        );
+        let traversal_url = format!("{}/../outside/secret.txt", path_to_file_url(&allowed_dir));
         assert!(matches!(
             policy.validate_url(&traversal_url),
             Err(CoreError::NavigationBlocked(_))
         ));
 
         // Direct outside file is blocked
-        let outside_url = format!("file://{}", outside_file.display());
+        let outside_url = path_to_file_url(&outside_file);
         assert!(matches!(
             policy.validate_url(&outside_url),
             Err(CoreError::NavigationBlocked(_))
         ));
 
-        // Remote host in file:// authority is blocked
-        assert!(matches!(
-            policy.validate_url("file://evil.example/etc/passwd"),
-            Err(CoreError::NavigationBlocked(_))
-        ));
+        // Remote host, UNC network shares, and non-localhost authorities are blocked
+        for blocked in [
+            "file://evil.example/etc/passwd",
+            "file://server/share/index.html",
+            "file:////server/share/index.html",
+            "file://localhost//server/share/index.html",
+            "file://localhost:80/etc/passwd",
+            "file://127.0.0.1/etc/passwd",
+        ] {
+            assert!(
+                matches!(
+                    policy.validate_url(blocked),
+                    Err(CoreError::NavigationBlocked(_))
+                ),
+                "expected '{blocked}' to be blocked"
+            );
+        }
 
         // Symlink inside allowlisted root pointing outside is blocked
         #[cfg(unix)]
         {
             let link_path = allowed_dir.join("escape_link.html");
             std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
-            let symlink_url = format!("file://{}", link_path.display());
+            let symlink_url = path_to_file_url(&link_path);
             assert!(matches!(
                 policy.validate_url(&symlink_url),
                 Err(CoreError::NavigationBlocked(_))
@@ -573,5 +720,95 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_file_url_parsing_normalizes_drive_paths_and_rejects_unc_or_malformed() {
+        // Valid RFC 8089 Windows drive-letter file:// URLs
+        assert_eq!(
+            parse_file_url_path("///C:/Users/alice/index.html", true).unwrap(),
+            r"C:\Users\alice\index.html"
+        );
+        assert_eq!(
+            parse_file_url_path("///c:/Users/alice/index.html", true).unwrap(),
+            r"c:\Users\alice\index.html"
+        );
+        assert_eq!(
+            parse_file_url_path("//localhost/C:/Users/alice/index.html", true).unwrap(),
+            r"C:\Users\alice\index.html"
+        );
+        assert_eq!(
+            parse_file_url_path("//LOCALHOST/D:/docs/readme.md", true).unwrap(),
+            r"D:\docs\readme.md"
+        );
+        assert_eq!(parse_file_url_path("///C:/", true).unwrap(), r"C:\");
+
+        // Rejected UNC shares, non-localhost authorities, drive-relative paths, ADS, and backslashes
+        for rejected in [
+            "//server/share/file.txt",
+            "////server/share/file.txt",
+            "//localhost//server/share/file.txt",
+            "////?/C:/Windows/win.ini",
+            "////./PhysicalDrive0",
+            "//127.0.0.1/C:/file.txt",
+            "//localhost:80/C:/file.txt",
+            "//localhost",
+            "/C:/Users/alice/index.html",
+            "///C:relative/file.txt",
+            "///C:",
+            "///1:/Users/alice/index.html",
+            "///Windows/System32/cmd.exe",
+            "///C:/allowed/index.html:Zone.Identifier",
+            r"///C:\Users\alice\index.html",
+            "///C:/allowed/index.html?query=1",
+            "///C:/allowed/index.html#frag",
+            "///C:/allowed/index.html\0",
+        ] {
+            assert!(
+                matches!(
+                    parse_file_url_path(rejected, true),
+                    Err(CoreError::NavigationBlocked(_))
+                ),
+                "expected Windows file URL suffix '{rejected}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_normalization_and_url_formatting() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\alice\index.html").unwrap(),
+            r"C:\Users\alice\index.html"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Users\alice\index.html").unwrap(),
+            r"C:\Users\alice\index.html"
+        );
+        assert_eq!(
+            format_canonical_file_url(Path::new(r"\\?\C:\Users\alice\index.html"), true).unwrap(),
+            "file:///C:/Users/alice/index.html"
+        );
+        assert_eq!(
+            format_canonical_file_url(Path::new("/tmp/allowed/index.html"), false).unwrap(),
+            "file:///tmp/allowed/index.html"
+        );
+
+        for rejected in [
+            r"\\?\UNC\server\share\secret.txt",
+            r"\\?\unc\server\share\secret.txt",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\file.txt",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file.txt",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\secret.txt",
+            "//server/share/secret.txt",
+        ] {
+            assert!(
+                matches!(
+                    strip_windows_verbatim_prefix(rejected),
+                    Err(CoreError::NavigationBlocked(_))
+                ),
+                "expected Windows canonical path '{rejected}' to be rejected"
+            );
+        }
     }
 }

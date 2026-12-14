@@ -16,6 +16,8 @@
 
 /// Two-layer 4-channel bundle, channel projection, and on-disk manifest types.
 pub mod bundle;
+/// 100% Pure-Rust bidirectional media and file format conversion pipeline.
+pub mod converter;
 pub mod converters;
 pub mod html;
 /// Core [`DocumentNormalizer`] trait, [`NormalizationInput`], [`NormalizerError`], and
@@ -31,6 +33,14 @@ pub use bundle::{
     FourChannelBundleDir, FourChannelManifests, ImageManifestEntry, MediaManifestEntry,
     NormalizedBundle, ProjectedNormalizedBundle, RawChannel, VideoManifestEntry,
     serialize_video_manifests_json, write_video_manifests_json,
+};
+pub use converter::{
+    BidirectionalFormatConverter, ConversionDirection, ConversionError, ConversionLimits,
+    ConversionRequest, ConversionResult, ConversionRoute, DeviceClass, ExtractedMediaFrame,
+    MAX_CONVERSION_INPUT_BYTES, MAX_CONVERSION_OUTPUT_BYTES, MAX_CSV_COLUMNS, MAX_CSV_ROWS,
+    MAX_EXTERNAL_FORMAT_LEN, MAX_IMAGE_DIMENSION, MAX_MEDIA_FRAMES, MAX_WAV_CHANNELS,
+    MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, MediaFormat, MediaMetadata, ParsedWav, WavHeader,
+    decode_wav_pcm, encode_wav_pcm,
 };
 #[cfg(feature = "ocr")]
 pub use converters::OcrsTranscriber;

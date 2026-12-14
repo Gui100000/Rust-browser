@@ -166,6 +166,7 @@ impl BrowserApp {
             .with_desktop_terminal(desktop_terminal_enabled);
         orchestrator.set_device_form_factor(initial_layout.form_factor);
         orchestrator.set_sandbox_policy(sandbox_policy);
+        orchestrator.set_wasi_sandbox_boxed(agent_mcp::default_wasi_sandbox());
 
         #[cfg(feature = "desktop-profiles")]
         if host_target == AppHostTarget::Desktop {
@@ -223,7 +224,9 @@ impl BrowserApp {
     }
 
     /// Configures a custom Pure-Rust [`WasiSandbox`] backend (defaulting to
-    /// [`browser_core::PolicyCheckingWasiSandbox`]).
+    /// [`agent_mcp::default_wasi_sandbox`], which selects `WasmiWasiSandbox` when the
+    /// `wasmi` feature is enabled or fail-closed [`agent_mcp::UnavailableWasiSandbox`]
+    /// otherwise).
     #[must_use]
     pub fn with_wasi_sandbox(mut self, wasi_sandbox: Box<dyn WasiSandbox>) -> Self {
         self.orchestrator.set_wasi_sandbox_boxed(wasi_sandbox);

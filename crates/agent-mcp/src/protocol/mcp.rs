@@ -352,6 +352,19 @@ impl McpToolCall {
         }
     }
 
+    /// Attaches a standard RFC 4648 base64-encoded WebAssembly `module_bytes` payload to a
+    /// `run_wasi_tool` call.
+    #[must_use]
+    pub fn with_wasi_module_bytes_base64(mut self, module_bytes_base64: impl Into<String>) -> Self {
+        if let Some(obj) = self.arguments.as_object_mut() {
+            obj.insert(
+                "module_bytes".to_owned(),
+                serde_json::Value::String(module_bytes_base64.into()),
+            );
+        }
+        self
+    }
+
     /// Creates an MCP `run_terminal_command` call targeting `program` and `args` with explicit [`TrustLevel`].
     #[must_use]
     pub fn run_terminal_command(

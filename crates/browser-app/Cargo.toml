@@ -19,6 +19,7 @@ default = ["desktop-profiles", "js", "layout", "documents", "pdf", "search", "oc
 desktop-profiles = ["browser-migrator/desktop-profiles"]
 js = ["web-engine/js"]
 layout = ["web-engine/layout"]
+wasmi = ["web-engine/wasmi", "agent-mcp/wasmi"]
 adblock = ["web-engine/adblock"]
 documents = ["file-normalizer/documents"]
 pdf = ["file-normalizer/pdf"]

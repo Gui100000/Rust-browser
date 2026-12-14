@@ -1655,6 +1655,13 @@ fn unified_accesskit_tree_bridge_mounts_projected_semantic_graph_with_disjoint_i
 
 #[test]
 fn wasi_sandbox_runs_across_desktop_android_and_ios_and_records_redacted_audit() {
+    // Core Wasm module exporting `main() -> i32` computing `20 + 22 = 42`.
+    let add_42_wasm = vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00, 0x0a,
+        0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
+    ];
+
     for (target, viewport) in [
         (AppHostTarget::Desktop, ViewportSize::new(1440, 900, 1.0)),
         (AppHostTarget::Android, ViewportSize::new(840, 1180, 2.0)),
@@ -1662,20 +1669,36 @@ fn wasi_sandbox_runs_across_desktop_android_and_ios_and_records_redacted_audit()
     ] {
         let mut app = BrowserApp::new(target, BrowserConfig::default(), viewport);
         let mut req = WasiExecutionRequest::new("html-cleaner", TrustLevel::ExternalToolOutput);
+        req.module_bytes = add_42_wasm.clone();
         req.env
             .insert("API_KEY".to_owned(), "sk-secret-wasi-env-token".to_owned());
 
-        let res = app
-            .run_wasi_tool(req)
-            .expect("WASI sandbox must execute on Desktop, Tablet, and Phone");
-        assert_eq!(res.exit_code, 0);
-        assert_eq!(res.fuel_consumed, 1);
-
+        let result = app.run_wasi_tool(req);
         let records = app.audit_sink().snapshot();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].outcome, AuditOutcome::Allowed);
         assert!(!records[0].summary.contains("sk-secret-wasi-env-token"));
         assert!(records[0].summary.contains("html-cleaner"));
+
+        #[cfg(feature = "wasmi")]
+        {
+            let res = result
+                .expect("WASI sandbox must execute on Desktop, Tablet, and Phone with `wasmi`");
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.stdout, "42");
+            assert!(res.fuel_consumed > 0);
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        }
+        #[cfg(not(feature = "wasmi"))]
+        {
+            let err = result.expect_err(
+                "WASI sandbox must fail closed via UnavailableWasiSandbox without `wasmi`",
+            );
+            assert!(
+                matches!(err, CoreError::ConfigError(ref msg) if msg.contains("wasmi")),
+                "expected ConfigError mentioning wasmi, got: {err:?}"
+            );
+            assert!(matches!(records[0].outcome, AuditOutcome::Error { .. }));
+        }
     }
 
     // Untrusted web content requesting virtual directory mounts pauses for human approval.

@@ -94,16 +94,28 @@ impl BrowserApp {
     ///
     /// ```rust
     /// use browser_app::{AppHostTarget, BrowserApp};
-    /// use browser_core::{BrowserConfig, TrustLevel, ViewportSize, WasiExecutionRequest};
+    /// use browser_core::{BrowserConfig, CoreError, TrustLevel, ViewportSize, WasiExecutionRequest};
     ///
     /// let mut app = BrowserApp::new(
     ///     AppHostTarget::Ios,
     ///     BrowserConfig::default(),
     ///     ViewportSize::new(390, 844, 3.0),
     /// );
-    /// let req = WasiExecutionRequest::new("markdown-helper", TrustLevel::ExternalToolOutput);
-    /// let result = app.run_wasi_tool(req).expect("WASI runs on Phone/iOS");
-    /// assert_eq!(result.exit_code, 0);
+    /// let mut req = WasiExecutionRequest::new("add-42", TrustLevel::ExternalToolOutput);
+    /// // Core Wasm module exporting `main() -> i32` computing `20 + 22 = 42`.
+    /// req.module_bytes = vec![
+    ///     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
+    ///     0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00,
+    ///     0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 20, 0x41, 22, 0x6a, 0x0b,
+    /// ];
+    /// let result = app.run_wasi_tool(req);
+    /// if cfg!(feature = "wasmi") {
+    ///     let output = result.expect("WASI runs on Phone/iOS with `wasmi` enabled");
+    ///     assert_eq!(output.exit_code, 0);
+    ///     assert_eq!(output.stdout, "42");
+    /// } else {
+    ///     assert!(matches!(result, Err(CoreError::ConfigError(_))));
+    /// }
     /// ```
     pub fn run_wasi_tool(
         &mut self,

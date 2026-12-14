@@ -1,0 +1,55 @@
+name: Setup Pinned Rust Toolchain
+description: >-
+  Reads the pinned Rust channel from rust-toolchain.toml and installs it via
+  dtolnay/rust-toolchain@master with optional components, targets, and Cargo
+  artifact caching.
+
+inputs:
+  components:
+    description: Optional comma-separated rustup components to install (e.g. "clippy" or "rustfmt, clippy")
+    required: false
+    default: ""
+  targets:
+    description: Optional comma-separated rustup targets to install (e.g. "aarch64-linux-android")
+    required: false
+    default: ""
+  cache:
+    description: Whether to cache Cargo artifacts with Swatinem/rust-cache@v2 ("true" or "false")
+    required: false
+    default: "true"
+
+outputs:
+  toolchain:
+    description: Resolved Rust toolchain channel from rust-toolchain.toml
+    value: ${{ steps.read-toolchain.outputs.channel }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned Rust channel from rust-toolchain.toml
+      id: read-toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -f rust-toolchain.toml ]; then
+          echo "::error::rust-toolchain.toml not found in workspace root."
+          exit 1
+        fi
+        channel="$(tr -d '\r' < rust-toolchain.toml | sed -nE "s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'][[:space:]]*(#.*)?$/\1/p" | head -n 1)"
+        if [ -z "${channel}" ]; then
+          echo "::error::Could not parse toolchain channel from rust-toolchain.toml."
+          exit 1
+        fi
+        echo "Resolved pinned Rust toolchain channel: ${channel}"
+        echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+
+    - name: Install pinned Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.read-toolchain.outputs.channel }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
+
+    - name: Cache Cargo artifacts
+      if: ${{ inputs.cache == 'true' }}
+      uses: Swatinem/rust-cache@v2

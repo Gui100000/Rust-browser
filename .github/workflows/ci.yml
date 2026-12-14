@@ -37,13 +37,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
 
       - name: Check workspace
         run: cargo check --workspace
@@ -71,14 +66,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install pinned Rust toolchain with clippy
-        uses: dtolnay/rust-toolchain@master
+      - name: Setup pinned Rust toolchain with clippy
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.100.1"
           components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
 
       - name: Check, test, and lint ${{ matrix.crate }} (--no-default-features)
         run: |
@@ -117,14 +108,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install pinned Rust toolchain with clippy
-        uses: dtolnay/rust-toolchain@master
+      - name: Setup pinned Rust toolchain with clippy
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.100.1"
           components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
 
       - name: Check, test, and lint ${{ matrix.crate }} (--features ${{ matrix.feature }})
         run: |
@@ -139,14 +126,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install pinned Rust toolchain with rustfmt and clippy
-        uses: dtolnay/rust-toolchain@master
+      - name: Setup pinned Rust toolchain with rustfmt and clippy
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.100.1"
           components: rustfmt, clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
 
       - name: Verify workspace formatting
         run: cargo fmt --all -- --check
@@ -167,13 +150,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
 
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
@@ -210,16 +188,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.100.1"
-
-      - name: Add cross-compilation target stdlib
-        run: rustup target add ${{ matrix.target }}
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+          targets: ${{ matrix.target }}
 
       - name: Check browser-app and browser-app-ffi (--no-default-features)
         run: cargo check -p browser-app -p browser-app-ffi --no-default-features --target ${{ matrix.target }}
@@ -255,13 +227,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
 
       - name: Verify THIRD_PARTY_LICENSES.md freshness
         run: python3 scripts/generate_third_party_licenses.py --check

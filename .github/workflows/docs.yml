@@ -152,11 +152,8 @@ jobs:
           git check-ignore -q vendor_reference/test-repo/README.md
           echo ".gitignore properly ignores vendor_reference/."
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
 
       - name: Verify THIRD_PARTY_LICENSES.md freshness
         run: python3 scripts/generate_third_party_licenses.py --check
@@ -188,7 +185,7 @@ jobs:
 
       - name: Upload rustdoc GitHub Pages artifact
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: target/doc
 
@@ -224,4 +221,4 @@ jobs:
       - name: Deploy rustdoc artifact to GitHub Pages
         id: deployment
         if: steps.check-pages.outputs.enabled == 'true'
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

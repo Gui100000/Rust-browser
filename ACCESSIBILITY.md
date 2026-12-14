@@ -2,41 +2,42 @@
 
 This document describes the current accessibility capabilities of **Rust-browser** (`Gui100000/Rust-browser`), our **WCAG 2.2** design targets, and the roadmap for native assistive technology support.
 
-> **Current Implementation Status (Phases 1–2 Implemented, Phase 4 Planned for Native GUI & `AccessKit`):** Rust-browser currently ships headless/library domain models, DOM/ARIA semantic extraction, and persisted WCAG 2.2 configuration primitives. **No native desktop GUI window or OS screen-reader bridge is shipped yet** — concrete GUI rendering (`iced`/`egui`) and native desktop accessibility (`AccessKit`) are planned for **Phase 4** ([`docs/roadmap.md`](./docs/roadmap.md)).
+> **Current Implementation Status (Phases 1–2 Implemented; Phase 4 Accessibility Foundations Merged through PR #164 / `90b7d08a`; GPU Web Viewport & Mobile Host Wrappers Planned):** Rust-browser ships persisted WCAG 2.2 configuration primitives, DOM/ARIA semantic extraction, end-to-end Pure-Rust CSS `@media` preference cascade (`prefers-color-scheme`, `prefers-contrast`, `prefers-reduced-motion`) wired across `web-engine`, `browser-app`, and `browser-app-ffi` (`browser_app_set_media_preferences` C-ABI; PR #140, #147, #160), a unified **AccessKit `0.25.2`** chrome+viewport tree bridge (`AccessKitBridge`), an opt-in `gui-wgpu` desktop host (`WgpuEguiUiHost` with `egui 0.38`/`wgpu 30`/`winit 0.30`/`accesskit_winit`), and mobile FFI `AccessibilitySnapshot` support. GPU web viewport composition (`anyrender_vello`/`blitz-dom`), concrete Android/iOS native assistive host wrappers, and Phase 6 offline ML media descriptions remain planned ([`docs/roadmap.md`](./docs/roadmap.md)).
 
 ---
 
-## 1. Implemented Accessibility Capabilities (Phases 1–2)
+## 1. Implemented Accessibility Capabilities (through PR #164)
 
 | Area | Crate / File | Implemented Behavior | WCAG 2.2 Reference |
 | --- | --- | --- | --- |
-| **High-Contrast Mode Preference** | [`crates/browser-core/src/config.rs`](./crates/browser-core/src/config.rs) (`AccessibilityConfig::high_contrast_mode`) | Persisted in TOML `BrowserConfig` (defaults to `false`) and mirrored in `browser-ui::GranularSettingsModel`. | SC 1.4.3 Contrast (Minimum) / Technique G174 |
-| **Text Scaling (200%+ Resize)** | [`crates/browser-core/src/config.rs`](./crates/browser-core/src/config.rs) (`AccessibilityConfig::font_scale`, `clamped_font_scale()`) | Persisted scaling factor (defaults to `1.0`) sanitized to `0.5..=3.0` (up to 300%, exceeding the 200% requirement) with non-finite (`NaN`, `±inf`) fallback to `1.0`. | SC 1.4.4 Resize Text / Technique G178 |
-| **Remappable & Disableable Shortcuts** | `crates/browser-ui/src/input.rs` & `crates/browser-ui/src/settings.rs` (`ShortcutMap`, `GranularSettingsModel::remap_shortcut`, `disable_shortcut`) | Allows users to remap or disable single-key or conflicting keyboard shortcuts so they do not interfere with assistive tools or speech input. | SC 2.1.4 Character Key Shortcuts |
-| **Responsive Multi-Device Layouts** | [`crates/browser-ui/src/layout/mod.rs`](./crates/browser-ui/src/layout/mod.rs) (`ResponsiveLayout`, `ChromePlacement`, `SafeAreaInsets`) | Adapts layout breakpoints across Phone (`< 600px`), Tablet (`600..1024px`), and Desktop (`>= 1024px`) with reachable chrome placement and safe-area insets. | SC 1.4.10 Reflow / SC 1.3.4 Orientation |
-| **DOM / ARIA Semantic Tree Extraction** | [`crates/web-engine/README.md`](./crates/web-engine/README.md) (`SemanticGraph`, `SemanticNode`) | Extracts structured ARIA roles, labels, landmarks, and interactive element metadata from HTML documents for both AI agents and future accessibility tree bridging. | SC 4.1.2 Name, Role, Value |
+| **High-Contrast Mode & Media Preferences** | [`crates/browser-core/src/config.rs`](./crates/browser-core/src/config.rs) (`AccessibilityConfig::high_contrast_mode`, `prefers_reduced_motion`, BCP 47 `lang`) | Persisted in TOML `BrowserConfig` and mirrored in `browser-ui::GranularSettingsModel`. | SC 1.4.3 Contrast (Minimum) / SC 2.3.3 Animation from Interactions / SC 3.1.1 Language of Page |
+| **End-to-End CSS `@media` Preference Cascade & C-ABI** | [`crates/web-engine/src/dom/media.rs`](./crates/web-engine/src/dom/media.rs), [`crates/browser-app/src/handoff_ui.rs`](./crates/browser-app/src/handoff_ui.rs), [`crates/browser-app-ffi/include/browser_app_ffi.h`](./crates/browser-app-ffi/include/browser_app_ffi.h) (`browser_app_set_media_preferences`) | Evaluates live responsive & WCAG 2.2 CSS `@media` queries (`prefers-color-scheme`, `prefers-contrast`, `prefers-reduced-motion`) in `PureRustWebEngine` and propagates updates end-to-end through `BrowserApp` and the fail-closed `browser_app_set_media_preferences` C-ABI entrypoint (PR #140, #147, #160). | SC 1.4.3 Contrast / SC 1.4.11 Non-text Contrast / SC 2.3.3 Animation from Interactions |
+| **Text Scaling (200%+ Resize) & HiDPI** | [`crates/browser-core/src/config.rs`](./crates/browser-core/src/config.rs) (`AccessibilityConfig::font_scale`, `clamped_font_scale()`) | Persisted scaling factor (defaults to `1.0`) sanitized to `0.5..=3.0` (up to 300%, exceeding the 200% requirement) with non-finite (`NaN`, `±inf`) fallback to `1.0`, propagated alongside HiDPI `scale_factor` across `browser-app`, `browser-ui`, and `web-engine`. | SC 1.4.4 Resize Text / Technique G178 |
+| **Remappable & Disableable Shortcuts** | [`crates/browser-ui/src/input.rs`](./crates/browser-ui/src/input.rs) & [`crates/browser-ui/src/settings.rs`](./crates/browser-ui/src/settings.rs) (`ShortcutMap`, `GranularSettingsModel::remap_shortcut`, `disable_shortcut`) | Allows users to remap or disable single-key or conflicting keyboard shortcuts so they do not interfere with assistive tools or speech input. | SC 2.1.4 Character Key Shortcuts |
+| **Responsive Multi-Device Layouts** | [`crates/browser-ui/src/layout/mod.rs`](./crates/browser-ui/src/layout/mod.rs) (`ResponsiveLayout`, `ChromePlacement`, `SafeAreaInsets`) | Adapts layout breakpoints and Landscape/Portrait ergonomics across Phone (`< 600px`), Tablet (`600..1024px`), and Desktop (`>= 1024px`) with reachable chrome placement and safe-area insets. | SC 1.4.10 Reflow / SC 1.3.4 Orientation |
+| **Unified AccessKit `0.25.2` Bridge & Desktop `gui-wgpu` Host** | [`crates/browser-ui/src/accessibility/mod.rs`](./crates/browser-ui/src/accessibility/mod.rs) (`AccessKitBridge`), [`crates/browser-ui/src/wgpu_host/accessibility.rs`](./crates/browser-ui/src/wgpu_host/accessibility.rs) | Builds a unified chrome + viewport AccessKit `0.25.2` tree with focus-boundary traversal and wires `accesskit_winit` forwarding into the opt-in `gui-wgpu` `WgpuEguiUiHost` (`egui 0.38`/`wgpu 30`/`winit 0.30`). | SC 4.1.2 Name, Role, Value / SC 2.4.3 Focus Order |
+| **Mobile FFI Assistive Snapshots** | [`crates/browser-app-ffi/src/accessibility.rs`](./crates/browser-app-ffi/src/accessibility.rs) (`AccessibilitySnapshot`, `browser_app_set_media_preferences`) | Exposes panic-safe C-ABI accessibility snapshots and WCAG 2.2 media preference setters for Desktop, Android, and iOS host shells. | SC 4.1.2 Name, Role, Value |
+| **DOM / ARIA Semantic Tree Extraction** | [`crates/web-engine/README.md`](./crates/web-engine/README.md) (`SemanticGraph`, `SemanticNode`) | Extracts structured ARIA roles, labels, landmarks, and interactive element metadata from HTML documents for both AI agents and accessibility tree bridging. | SC 4.1.2 Name, Role, Value |
 
 ---
 
-## 2. Planned Accessibility Milestones (Phase 4 & Beyond)
+## 2. Planned Accessibility Milestones (Remaining Phase 4–6)
 
 As defined in [`docs/roadmap.md`](./docs/roadmap.md):
 
-- **Phase 4 — Native Desktop Accessibility (`AccessKit`):**
-  - Integrate Pure-Rust **`AccessKit`** in `browser-ui` and `browser-app` to expose a live native accessibility tree to platform screen readers (NVDA / Narrator on Windows, VoiceOver on macOS, Orca / AT-SPI on Linux).
-  - Bind `AccessibilityConfig::high_contrast_mode` and `AccessibilityConfig::clamped_font_scale()` directly into the concrete `iced`/`egui` GUI theme and `wgpu`/`vello` viewport renderer.
-  - Ensure full keyboard navigation, visible focus indicators (WCAG 2.2 SC 2.4.11 / SC 2.4.13), and accessible announcements for Human <-> AI Handoff state transitions (`WaitingForHuman`, emergency stop).
-- **Phase 5 — Mobile Host Accessibility:**
-  - Bridge semantic roles and focus order into Android (`AccessibilityNodeInfo`) and iOS (`UIAccessibility`) host shells via the embeddable `BrowserApp` library boundary.
+- **Phase 4 — GPU Web Viewport Composition & Full Desktop Accessibility:**
+  - Integrate `anyrender_vello`/`blitz-dom` GPU web viewport rendering into `WgpuEguiUiHost` with live focus indicators (WCAG 2.2 SC 2.4.11 / SC 2.4.13) and accessible announcements for Human <-> AI Handoff state transitions (`WaitingForHuman`, emergency stop) in the live event loop.
+- **Phase 5 — Mobile Host Accessibility Wrappers:**
+  - Connect `browser-app-ffi`'s `AccessibilitySnapshot` and `browser_app_set_media_preferences` into concrete Android (`AccessibilityNodeInfo`) and iOS (`UIAccessibility`) host shell wrappers.
 - **Phase 6 — Local Offline Media Descriptions:**
   - Use local Pure-Rust multimodal models (`candle`, `ocrs`, `symphonia`) in `media-describer` to generate offline alt-text, OCR transcriptions, and audio captions without requiring cloud services.
 
 ---
 
-## 3. Known Limitations (Phases 1–2)
+## 3. Known Limitations
 
-- **No Native GUI or Screen Reader Output Yet:** `browser-app` currently runs as a CLI/library harness (`HeadlessUiShell`) and does not open a native window or emit OS accessibility events.
-- **Settings Are Persisted, Not Visually Rendered Yet:** `high_contrast_mode` and `font_scale` are validated and round-tripped through TOML and `GranularSettingsModel`, but visual rendering awaits the Phase 4 GUI toolkit integration.
+- **Default Build Is Headless; Desktop GUI Is Opt-In (`gui-wgpu`):** Default builds run `HeadlessUiShell` without opening a native window. Native desktop chrome and `accesskit_winit` forwarding require `--features gui-wgpu` with an active display server.
+- **GPU Web Viewport & Mobile Host Wrappers Pending:** Live `anyrender_vello`/`blitz-dom` GPU web viewport composition (Phase 4) and concrete Android/iOS native assistive host wrappers (Phase 5) are not yet shipped.
 
 ---
 

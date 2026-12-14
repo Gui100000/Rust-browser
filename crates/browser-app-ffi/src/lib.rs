@@ -85,7 +85,7 @@ use browser_core::{
     TabManager, TabSummary, TrustLevel, ViewportSize,
 };
 use browser_ui::{
-    InputEvent, InputOutcome, PointerButton, SafeAreaInsets, SwipeDirection, UiShell,
+    InputEvent, InputOutcome, PointerButton, SafeAreaInsets, SwipeDirection, UiCommand, UiShell,
 };
 use serde_json::json;
 
@@ -1014,17 +1014,37 @@ pub unsafe extern "C" fn browser_app_dismiss_overlay(
 
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
+        let had_safety_prompt = handle_ref.app.ui().active_safety_prompt().is_some();
+        let had_active_drawer = handle_ref.app.ui().active_drawer().is_some();
+        let tab_drawer_open_before = handle_ref.app.ui().is_tab_drawer_open();
+
         let outcome = handle_ref
             .app
             .handle_input_command(InputEvent::DismissOverlay);
 
-        let (consumed, dismissed_target) = if !matches!(outcome, InputOutcome::Unhandled) {
-            (true, Some("safety_prompt"))
-        } else if handle_ref.app.ui().is_tab_drawer_open() {
-            handle_ref.app.ui_mut().set_tab_drawer_open(false);
-            (true, Some("tab_drawer"))
-        } else {
-            (false, None)
+        let (consumed, dismissed_target) = match &outcome {
+            InputOutcome::Command(UiCommand::DismissSafetyPrompt) => (true, Some("safety_prompt")),
+            InputOutcome::Unhandled => {
+                if handle_ref.app.ui().is_tab_drawer_open() {
+                    handle_ref.app.ui_mut().set_tab_drawer_open(false);
+                    (true, Some("tab_drawer"))
+                } else {
+                    (false, None)
+                }
+            }
+            _ => {
+                let target =
+                    if had_safety_prompt && handle_ref.app.ui().active_safety_prompt().is_none() {
+                        "safety_prompt"
+                    } else if had_active_drawer && handle_ref.app.ui().active_drawer().is_none() {
+                        "drawer"
+                    } else if tab_drawer_open_before && !handle_ref.app.ui().is_tab_drawer_open() {
+                        "tab_drawer"
+                    } else {
+                        "overlay"
+                    };
+                (true, Some(target))
+            }
         };
 
         let payload = json!({
@@ -1629,6 +1649,89 @@ mod tests {
             unsafe { browser_app_close_tab(handle, 999_999) },
             FfiStatus::TabNotFound as i32
         );
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn dismiss_overlay_reports_accurate_target_for_prompt_drawer_and_tab_drawer() {
+        use browser_core::HandoffReason;
+        use browser_ui::{BrowserDrawerKind, SafetyPromptModel};
+
+        let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_IOS,
+                    BROWSER_APP_MODE_GUI,
+                    390,
+                    844,
+                    3.0,
+                    &mut handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+
+        let take_dismiss_json = |handle: *mut BrowserAppHandle| -> serde_json::Value {
+            let mut out_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                unsafe { browser_app_dismiss_overlay(handle, &mut out_ptr) },
+                FfiStatus::Ok as i32
+            );
+            let parsed: serde_json::Value = serde_json::from_str(
+                unsafe { CStr::from_ptr(out_ptr) }
+                    .to_str()
+                    .expect("valid UTF-8"),
+            )
+            .expect("valid JSON");
+            assert_eq!(
+                unsafe { browser_app_string_free(out_ptr) },
+                FfiStatus::Ok as i32
+            );
+            parsed
+        };
+
+        // Open a browsing drawer and a modal safety prompt simultaneously to verify priority.
+        {
+            let handle_ref = unsafe { &mut *handle };
+            handle_ref
+                .app
+                .ui_mut()
+                .open_drawer(BrowserDrawerKind::Bookmarks);
+            handle_ref
+                .app
+                .ui_mut()
+                .open_safety_prompt(SafetyPromptModel::from_handoff_reason(
+                    HandoffReason::PaymentConfirmation,
+                ));
+        }
+
+        let first = take_dismiss_json(handle);
+        assert_eq!(first["consumed"], true);
+        assert_eq!(first["dismissed_target"], "safety_prompt");
+        assert_eq!(first["tab_drawer_open"], false);
+
+        let second = take_dismiss_json(handle);
+        assert_eq!(second["consumed"], true);
+        assert_eq!(second["dismissed_target"], "drawer");
+        assert_eq!(second["tab_drawer_open"], false);
+
+        // Open the phone slide-over tab drawer and verify dismissal reports "tab_drawer".
+        {
+            let handle_ref = unsafe { &mut *handle };
+            handle_ref.app.ui_mut().set_tab_drawer_open(true);
+        }
+
+        let third = take_dismiss_json(handle);
+        assert_eq!(third["consumed"], true);
+        assert_eq!(third["dismissed_target"], "tab_drawer");
+        assert_eq!(third["tab_drawer_open"], false);
+
+        let fourth = take_dismiss_json(handle);
+        assert_eq!(fourth["consumed"], false);
+        assert!(fourth["dismissed_target"].is_null());
+        assert_eq!(fourth["tab_drawer_open"], false);
 
         assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }

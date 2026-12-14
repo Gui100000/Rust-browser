@@ -160,6 +160,7 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
             viewport_width: 1280,
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
+            tab_id: None,
         })
         .expect("trusted grounding should succeed");
     assert_ne!(response.semantic_diff.current_root_hash, 0);
@@ -173,6 +174,7 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
             viewport_width: 1280,
             viewport_height: 720,
             trust: TrustLevel::UntrustedWebContent,
+            tab_id: None,
         })
         .expect_err("untrusted grounding must require human approval");
     assert!(matches!(hitl_err, AgentError::HumanApprovalRequired(_)));
@@ -185,15 +187,15 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
     assert_eq!(resumed, ControlMode::AutonomousAgent);
     assert!(orchestrator.handoff().can_emit_agent_updates());
 
-    // 1 initial observation + 3 consecutive identical repeats trips the anti-loop circuit breaker
+    // resume_from_human seeds the current graph hash; 2 repeats stay closed and the 3rd trips
     let req = || GroundingRequest {
         url: "https://docs.example.org/guide".to_owned(),
         include_set_of_mark: false,
         viewport_width: 1280,
         viewport_height: 720,
         trust: TrustLevel::UserDirect,
+        tab_id: None,
     };
-    assert!(orchestrator.ground(req()).is_ok());
     assert!(orchestrator.ground(req()).is_ok());
     assert!(orchestrator.ground(req()).is_ok());
     assert!(matches!(
@@ -208,4 +210,94 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
             ..
         }
     ));
+}
+
+#[test]
+fn browser_app_per_tab_isolation_tab2_breaker_and_emergency_stop_wiring() {
+    use agent_mcp::{McpServerInterface, McpToolCall};
+    use browser_core::{TabId, TabManager};
+    use browser_ui::InputEvent;
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        },
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    let tab1 = app.tabs().active_tab().expect("initial tab").id;
+    let tab2 = app
+        .open_tab("https://untrusted.example")
+        .expect("tab 2 opens");
+    assert_eq!(tab1, TabId(1));
+    assert_eq!(tab2, TabId(2));
+
+    // Distinct storage partitions per tab
+    assert_ne!(
+        app.tabs().get_tab(tab1).unwrap().storage_partition,
+        app.tabs().get_tab(tab2).unwrap().storage_partition
+    );
+
+    // Tab 1 bank navigation never leaks root hash into Tab 2 grounding diff
+    let bank_resp = app
+        .orchestrator_mut()
+        .handle_tool_call(
+            McpToolCall::navigate("https://bank.example", TrustLevel::UserDirect).with_tab_id(tab1),
+        )
+        .expect("tab 1 navigate");
+    let bank_hash = bank_resp.payload["root_hash"].as_u64().unwrap();
+
+    let untrusted = app
+        .orchestrator_mut()
+        .ground(GroundingRequest {
+            url: "https://untrusted.example".to_owned(),
+            include_set_of_mark: false,
+            viewport_width: 1280,
+            viewport_height: 720,
+            trust: TrustLevel::UserDirect,
+            tab_id: Some(tab2),
+        })
+        .expect("tab 2 ground");
+    assert_ne!(untrusted.semantic_diff.previous_root_hash, bank_hash);
+    assert!(!untrusted.semantic_diff.added.is_empty());
+    assert!(untrusted.normalized_bundle.is_some());
+
+    // Tripping breaker on Tab 2 emits elicitation targeting TabId(2)
+    let probe2 = McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(tab2);
+    assert!(app.orchestrator_mut().handle_tool_call(probe2.clone()).is_ok());
+    assert!(app.orchestrator_mut().handle_tool_call(probe2.clone()).is_ok());
+    assert_eq!(
+        app.orchestrator_mut().handle_tool_call(probe2),
+        Err(AgentError::CircuitBreakerTripped)
+    );
+    assert_eq!(
+        app.orchestrator()
+            .pending_elicitation()
+            .map(|req| req.tab_id),
+        Some(TabId(2))
+    );
+
+    // Resume and test EmergencyStopHotkey wiring through BrowserApp::handle_input
+    app.orchestrator_mut()
+        .resume_from_human(Some(ControlMode::HeadlessGrounding))
+        .expect("resume should succeed");
+    assert!(app.handle_input(InputEvent::EmergencyStopHotkey));
+    assert_eq!(
+        app.orchestrator().handoff().state(),
+        HandoffState::WaitingForHuman {
+            reason: HandoffReason::ManualEmergencyStop,
+            previous_mode: ControlMode::HeadlessGrounding,
+            token_emissions_suspended: true,
+        }
+    );
+    assert_eq!(
+        app.status_summary().handoff_badge,
+        "Waiting for Human (Zero-Token Sleep)"
+    );
+    assert_eq!(
+        app.orchestrator_mut()
+            .handle_tool_call(McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(tab1)),
+        Err(AgentError::ZeroTokenSleepActive)
+    );
 }

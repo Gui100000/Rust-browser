@@ -87,6 +87,11 @@ impl HeadlessUiShell {
         self.emergency_stop_triggered
     }
 
+    /// Resets the latched emergency stop indicator after human acknowledgement.
+    pub fn reset_emergency_stop(&mut self) {
+        self.emergency_stop_triggered = false;
+    }
+
     /// Synchronizes the accessible [`TabTreeModel`] and [`UrlBarModel`] from core [`TabSummary`] records.
     ///
     /// Guarantees that if the currently focused tab is hidden by a collapsed ancestor or closed,
@@ -628,6 +633,8 @@ mod tests {
             InputOutcome::Command(UiCommand::EmergencyStop)
         );
         assert!(shell.emergency_stop_triggered());
+        shell.reset_emergency_stop();
+        assert!(!shell.emergency_stop_triggered());
     }
 
     #[test]

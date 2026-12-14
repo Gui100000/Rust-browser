@@ -10,11 +10,14 @@ use agent_mcp::SharedStateOrchestrator;
 use browser_core::{
     ActionSensitivity, BrowserConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode,
     HookDecision, InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent,
-    LifecycleHook, SkillManifest, SkillRegistry, TabId, TabManager, TaintDecision, TaintFirewall,
-    TrustLevel, ViewportSize,
+    LifecycleHook, SkillManifest, SkillRegistry, TabId, TabManager, TabState, TaintDecision,
+    TaintFirewall, TrustLevel, ViewportSize,
 };
 use browser_migrator::{JsonPortableMigrator, PortableMigrationBundle, PortableMigrator};
-use browser_ui::{GranularSettingsModel, HeadlessUiShell, LayoutMode, SafeAreaInsets, UiShell};
+use browser_ui::{
+    GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome, LayoutMode, SafeAreaInsets,
+    UiCommand, UiShell,
+};
 use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use serde::{Deserialize, Serialize};
@@ -67,20 +70,23 @@ impl BrowserApp {
         };
         let mut tabs = InMemoryTabManager::new("default-session")
             .with_navigation_policy(config.navigation.clone());
-        tabs.create_tab(initial_url)
+        let initial_tab_id = tabs
+            .create_tab(initial_url)
             .expect("validated initial homepage or about:blank should open");
 
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
         let hook_bus = InMemoryHookBus::with_enabled(config.agent.hooks_enabled);
-        #[cfg_attr(not(feature = "desktop-profiles"), allow(unused_mut))]
-        let mut orchestrator = SharedStateOrchestrator::with_policies(
+        let mut orchestrator = SharedStateOrchestrator::with_policies_and_config(
             MockWebEngine::new(),
             initial_control_mode,
             taint_firewall,
             config.navigation.clone(),
+            config.agent.clone(),
         )
         .with_hook_bus(hook_bus)
         .with_skills_enabled(config.agent.skills_enabled);
+        orchestrator.register_tab(initial_tab_id);
+        let _ = orchestrator.set_active_tab(initial_tab_id);
 
         #[cfg(feature = "desktop-profiles")]
         if config.agent.skills_enabled {
@@ -96,7 +102,8 @@ impl BrowserApp {
             }
         }
 
-        let ui = HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
+        let mut ui = HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
+        ui.sync_tabs(&tabs.list_tabs());
 
         Self {
             host_target,
@@ -123,10 +130,62 @@ impl BrowserApp {
         self.ui.settings()
     }
 
-    /// Updates UI settings and synchronizes them back onto [`BrowserConfig`].
+    /// Updates UI settings and synchronizes them back onto [`BrowserConfig`] and runtime subsystems.
     pub fn update_settings(&mut self, settings: GranularSettingsModel) {
         settings.apply_to_config(&mut self.config);
+        self.taint_firewall = DefaultTaintFirewall::new(self.config.privacy.strict_taint_firewall);
+        self.orchestrator
+            .set_taint_firewall(DefaultTaintFirewall::new(
+                self.config.privacy.strict_taint_firewall,
+            ));
         self.ui.update_settings(settings);
+    }
+
+    /// Forwards a UI [`InputEvent`] to [`HeadlessUiShell`], invoking
+    /// [`SharedStateOrchestrator::emergency_stop`] on [`InputEvent::EmergencyStopHotkey`]
+    /// (or any shortcut/button mapped to [`UiCommand::EmergencyStop`]) and synchronizing
+    /// the UI handoff state.
+    pub fn handle_input(&mut self, event: InputEvent) -> bool {
+        let outcome = self.ui.handle_input_command(event);
+        if matches!(outcome, InputOutcome::Command(UiCommand::EmergencyStop)) {
+            self.orchestrator.emergency_stop();
+            if let Some(active_tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                let _ = self
+                    .tabs
+                    .set_tab_state(active_tab_id, TabState::WaitingForHuman);
+            }
+            self.ui.sync_handoff(self.orchestrator.handoff().state());
+            self.ui.sync_tabs(&self.tabs.list_tabs());
+        }
+        !matches!(outcome, InputOutcome::Unhandled)
+    }
+
+    /// Resets the latched emergency-stop flag on the UI shell.
+    pub fn reset_emergency_stop(&mut self) {
+        self.ui.reset_emergency_stop();
+    }
+
+    /// Returns a shared reference to the wired [`SharedStateOrchestrator`].
+    #[must_use]
+    pub const fn orchestrator(&self) -> &SharedStateOrchestrator<MockWebEngine> {
+        &self.orchestrator
+    }
+
+    /// Returns a mutable reference to the wired [`SharedStateOrchestrator`].
+    pub fn orchestrator_mut(&mut self) -> &mut SharedStateOrchestrator<MockWebEngine> {
+        &mut self.orchestrator
+    }
+
+    /// Returns a shared reference to the [`InMemoryTabManager`].
+    #[must_use]
+    pub const fn tabs(&self) -> &InMemoryTabManager {
+        &self.tabs
+    }
+
+    /// Returns a shared reference to the [`HeadlessUiShell`].
+    #[must_use]
+    pub const fn ui(&self) -> &HeadlessUiShell {
+        &self.ui
     }
 
     /// Hot-swaps between [`ExecutionMode::Headless`] and [`ExecutionMode::Gui`] without losing tabs or session state.
@@ -146,14 +205,25 @@ impl BrowserApp {
     }
 
     /// Opens a new tab in the shared session manager after validating `url` against the
-    /// configured [`browser_core::NavigationPolicy`].
+    /// configured [`browser_core::NavigationPolicy`], registering its isolated runtime context
+    /// in [`SharedStateOrchestrator`].
     pub fn open_tab(&mut self, url: impl Into<String>) -> Result<TabId, CoreError> {
-        self.tabs.create_tab(url)
+        let tab_id = self.tabs.create_tab(url)?;
+        self.orchestrator.register_tab(tab_id);
+        let _ = self.orchestrator.set_active_tab(tab_id);
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        Ok(tab_id)
     }
 
-    /// Closes a tab by ID.
+    /// Closes a tab by ID and tears down its isolated runtime context in [`SharedStateOrchestrator`].
     pub fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
-        self.tabs.close_tab(id)
+        self.tabs.close_tab(id)?;
+        let _ = self.orchestrator.close_tab(id);
+        if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+            let _ = self.orchestrator.set_active_tab(active_id);
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        Ok(())
     }
 
     /// Normalizes a text/Markdown document through the workspace `file-normalizer` boundary
@@ -561,6 +631,7 @@ mod tests {
                 viewport_width: 1440,
                 viewport_height: 900,
                 trust: TrustLevel::UntrustedWebContent,
+                tab_id: None,
             })
             .expect_err("wired orchestrator must gate untrusted navigation");
         assert!(matches!(err, AgentError::HumanApprovalRequired(_)));
@@ -825,5 +896,109 @@ mod tests {
             reloaded_app.settings().autonomy_level,
             AgentAutonomyLevel::Autonomous
         );
+    }
+
+    #[test]
+    fn handle_input_emergency_stop_triggers_zero_token_sleep_and_updates_badge() {
+        use agent_mcp::{AgentError, McpServerInterface, McpToolCall};
+        use browser_core::{HandoffReason, HandoffState};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        assert!(app.orchestrator().handoff().can_emit_agent_updates());
+
+        let handled = app.handle_input(InputEvent::EmergencyStopHotkey);
+        assert!(handled);
+        assert!(app.ui().emergency_stop_triggered());
+        assert_eq!(
+            app.orchestrator().handoff().state(),
+            HandoffState::WaitingForHuman {
+                reason: HandoffReason::ManualEmergencyStop,
+                previous_mode: ControlMode::HeadlessGrounding,
+                token_emissions_suspended: true,
+            }
+        );
+        assert_eq!(
+            app.status_summary().handoff_badge,
+            "Waiting for Human (Zero-Token Sleep)"
+        );
+
+        let blocked = app
+            .orchestrator_mut()
+            .handle_tool_call(McpToolCall::noop_probe(TrustLevel::UserDirect))
+            .expect_err("agent calls must be blocked after emergency stop");
+        assert_eq!(blocked, AgentError::ZeroTokenSleepActive);
+
+        app.reset_emergency_stop();
+        assert!(!app.ui().emergency_stop_triggered());
+    }
+
+    #[test]
+    fn open_and_close_tab_isolates_orchestrator_contexts_and_partitions() {
+        use agent_mcp::{AgentError, GroundingEndpoint, GroundingRequest, McpServerInterface, McpToolCall};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let tab1 = app.tabs().active_tab().expect("initial tab exists").id;
+        let tab2 = app
+            .open_tab("https://untrusted.example")
+            .expect("second tab opens");
+
+        let p1 = &app.tabs().get_tab(tab1).expect("tab1").storage_partition;
+        let p2 = &app.tabs().get_tab(tab2).expect("tab2").storage_partition;
+        assert_ne!(p1, p2);
+
+        let bank_resp = app
+            .orchestrator_mut()
+            .handle_tool_call(
+                McpToolCall::navigate("https://bank.example", TrustLevel::UserDirect)
+                    .with_tab_id(tab1),
+            )
+            .expect("tab1 bank navigation should succeed");
+        let bank_root_hash = bank_resp.payload["root_hash"].as_u64().unwrap();
+
+        let grounding_resp = app
+            .orchestrator_mut()
+            .ground(GroundingRequest {
+                url: "https://untrusted.example".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(tab2),
+            })
+            .expect("tab2 grounding should succeed");
+        assert_ne!(
+            grounding_resp.semantic_diff.previous_root_hash,
+            bank_root_hash
+        );
+        assert!(!grounding_resp.semantic_diff.added.is_empty());
+        assert!(grounding_resp.normalized_bundle.is_some());
+
+        app.close_tab(tab2).expect("tab2 closes cleanly");
+        let err = app
+            .orchestrator_mut()
+            .ground(GroundingRequest {
+                url: "https://untrusted.example".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(tab2),
+            })
+            .expect_err("closed tab must be rejected");
+        assert_eq!(err, AgentError::Core(CoreError::TabNotFound(tab2)));
     }
 }

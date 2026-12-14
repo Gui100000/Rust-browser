@@ -110,6 +110,10 @@ jobs:
             feature: wasmi
           - crate: browser-migrator
             feature: desktop-profiles
+          - crate: media-describer
+            feature: ocr
+          - crate: media-describer
+            feature: candle
           - crate: browser-ui
             feature: accesskit
           - crate: browser-ui
@@ -178,8 +182,8 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|tantivy|yolowdoc|yolowpdf|ocrs|rten|adblock|rustls|rustls-rustcrypto|webpki-roots|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite) '
-          for pkg in browser-core web-engine file-normalizer agent-mcp browser-ui browser-app browser-app-ffi; do
+          banned='^(boa_engine|taffy|wasmi|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|adblock|rustls|rustls-rustcrypto|webpki-roots|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite) '
+          for pkg in browser-core web-engine file-normalizer agent-mcp media-describer browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then
               echo "ERROR: Optional engine crate leaked into minimal build of $pkg" >&2

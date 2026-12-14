@@ -44,6 +44,7 @@
 //! assert!(orchestrator.pending_elicitation().is_none());
 //! ```
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 /// Shared-state orchestrator coordinating MCP, CDP, grounding, per-tab isolation, and safety gates.
@@ -51,9 +52,13 @@ pub mod orchestrator;
 /// Protocol error types, request/response envelopes, and MCP/CDP/grounding trait boundaries.
 pub mod protocol;
 
-pub use orchestrator::SharedStateOrchestrator;
+pub use orchestrator::{
+    SharedStateOrchestrator, MAX_ACTIVE_HANDOFF_TICKETS, MAX_SUBSCRIPTION_EVENTS,
+};
 pub use protocol::{
-    AgentError, CdpBridge, CdpCommand, CdpResponse, GroundingEndpoint, GroundingRequest,
-    GroundingResponse, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
-    McpToolCall, McpToolResponse,
+    AgentError, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities, GroundingEndpoint,
+    GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor, InputRequestMode,
+    McpElicitationRequest, McpResourceSubscription, McpServerInterface, McpToolCall,
+    McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionEventKind, SubscriptionFilter,
+    MAX_HANDOFF_WAIT_CAP_SECS,
 };

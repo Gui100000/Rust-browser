@@ -1,7 +1,7 @@
 //! Shared-state orchestrator coordinating MCP, CDP, headless grounding, per-tab isolation,
 //! fail-closed taint policy enforcement, Zero-Token Sleep, and anti-loop circuit breaking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use browser_core::{
     ActionSensitivity, AgentConfig, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode,
@@ -15,13 +15,21 @@ use serde_json::json;
 use web_engine::{CompatibilityDiagnostic, SemanticDiff, SemanticGraph, WebEngineBackend};
 
 use crate::protocol::{
-    AgentError, CdpBridge, CdpCommand, CdpResponse, GroundingEndpoint, GroundingRequest,
-    GroundingResponse, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
-    McpToolCall, McpToolResponse,
+    AgentError, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities, GroundingEndpoint,
+    GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor, InputRequestMode,
+    McpElicitationRequest, McpResourceSubscription, McpServerInterface, McpToolCall,
+    McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionFilter,
+    MAX_HANDOFF_WAIT_CAP_SECS,
 };
 
 /// Maximum number of concurrent active MCP resource subscriptions per orchestrator.
 pub const MAX_SUBSCRIPTIONS: usize = 64;
+
+/// Maximum number of tracked active or recently completed non-blocking handoff tickets.
+pub const MAX_ACTIVE_HANDOFF_TICKETS: usize = 64;
+
+/// Maximum number of queued `subscriptions/listen` events retained in memory.
+pub const MAX_SUBSCRIPTION_EVENTS: usize = 256;
 
 /// Maximum byte length allowed for an MCP resource URI.
 pub const MAX_RESOURCE_URI_LEN: usize = 256;
@@ -116,6 +124,68 @@ fn validate_resource_uri(resource_uri: &str) -> Result<(), AgentError> {
         )));
     }
     Ok(())
+}
+
+fn validate_resource_uri_prefix(prefix: &str) -> Result<(), AgentError> {
+    if prefix.is_empty() {
+        return Err(AgentError::Protocol(
+            "subscription resource URI prefix must not be empty".to_owned(),
+        ));
+    }
+    if prefix.len() > MAX_RESOURCE_URI_LEN {
+        return Err(AgentError::Protocol(format!(
+            "subscription resource URI prefix exceeds maximum length of {MAX_RESOURCE_URI_LEN} bytes"
+        )));
+    }
+    if prefix.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AgentError::Protocol(
+            "subscription resource URI prefix must not contain whitespace or control characters"
+                .to_owned(),
+        ));
+    }
+    if !prefix.starts_with(ALLOWED_RESOURCE_SCHEME) {
+        return Err(AgentError::Protocol(format!(
+            "subscription resource URI prefix must use the `{ALLOWED_RESOURCE_SCHEME}` scheme"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_capped_wait_secs(arguments: &serde_json::Value) -> Result<u64, AgentError> {
+    match arguments.get("wait_secs") {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                AgentError::Protocol("`wait_secs` must be a non-negative integer".to_owned())
+            })?;
+            Ok(raw.min(MAX_HANDOFF_WAIT_CAP_SECS))
+        }
+    }
+}
+
+const fn handoff_reason_slug(reason: HandoffReason) -> &'static str {
+    match reason {
+        HandoffReason::CaptchaDetected => "captcha",
+        HandoffReason::TwoFactorAuth => "two_factor_auth",
+        HandoffReason::PaymentConfirmation => "payment_confirmation",
+        HandoffReason::CircuitBreakerTripped => "circuit_breaker",
+        HandoffReason::ManualEmergencyStop => "emergency_stop",
+        HandoffReason::UserRequested => "user_requested",
+    }
+}
+
+/// Internal active handoff ticket paired with the pre-handoff semantic baseline.
+struct ActiveHandoffEntry {
+    ticket: HandoffTicket,
+    pre_handoff_origin: String,
+    pre_handoff_graph: SemanticGraph,
+}
+
+/// Completed handoff record awaiting one-time `resume_handoff` correlation.
+struct CompletedHandoffRecord {
+    ticket: HandoffTicket,
+    url: String,
+    semantic_diff: Option<SemanticDiff>,
 }
 
 /// Classifies an MCP tool name into its [`ActionSensitivity`] tier, failing closed to
@@ -292,6 +362,12 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     subscriptions: Vec<McpResourceSubscription>,
     next_subscription_id: u64,
     pending_elicitation: Option<McpElicitationRequest>,
+    client_capabilities: ClientCapabilities,
+    active_handoff_tickets: BTreeMap<TabId, ActiveHandoffEntry>,
+    completed_handoffs: BTreeMap<String, CompletedHandoffRecord>,
+    completed_handoff_order: VecDeque<String>,
+    next_handoff_id: u64,
+    subscription_events: VecDeque<SubscriptionEvent>,
 }
 
 impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
@@ -389,6 +465,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             subscriptions: Vec::new(),
             next_subscription_id: 1,
             pending_elicitation: None,
+            client_capabilities: ClientCapabilities::default(),
+            active_handoff_tickets: BTreeMap::new(),
+            completed_handoffs: BTreeMap::new(),
+            completed_handoff_order: VecDeque::new(),
+            next_handoff_id: 1,
+            subscription_events: VecDeque::new(),
         }
     }
 
@@ -412,6 +494,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         if self.tabs.remove(&tab_id).is_none() {
             return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
         }
+        self.active_handoff_tickets.remove(&tab_id);
         if self.active_tab_id == tab_id {
             if let Some(&next_id) = self.tabs.keys().next() {
                 self.active_tab_id = next_id;
@@ -544,6 +627,340 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     #[must_use]
     pub const fn handoff(&self) -> &HandoffController {
         &self.handoff
+    }
+
+    /// Configures negotiated MCP `2026-07-28` [`ClientCapabilities`] for this session.
+    pub const fn set_client_capabilities(&mut self, capabilities: ClientCapabilities) {
+        self.client_capabilities = capabilities;
+    }
+
+    /// Returns the currently negotiated MCP `2026-07-28` [`ClientCapabilities`].
+    #[must_use]
+    pub const fn client_capabilities(&self) -> ClientCapabilities {
+        self.client_capabilities
+    }
+
+    /// Returns the currently active non-blocking [`HandoffTicket`] for `tab_id`, if any.
+    #[must_use]
+    pub fn active_handoff_ticket(&self, tab_id: TabId) -> Option<&HandoffTicket> {
+        self.active_handoff_tickets
+            .get(&tab_id)
+            .map(|entry| &entry.ticket)
+    }
+
+    fn enqueue_subscription_event(&mut self, event: SubscriptionEvent) {
+        if self.subscription_events.len() >= MAX_SUBSCRIPTION_EVENTS {
+            let _ = self.subscription_events.pop_front();
+        }
+        self.subscription_events.push_back(event);
+    }
+
+    fn issue_handoff_ticket(
+        &mut self,
+        tab_id: TabId,
+        reason: HandoffReason,
+        local_ui_notice: &str,
+    ) -> HandoffTicket {
+        let id = self.next_handoff_id;
+        self.next_handoff_id = self.next_handoff_id.saturating_add(1);
+
+        let ticket = HandoffTicket {
+            handoff_id: format!("handoff-{id}"),
+            request_state: format!("rs-{id}-tab-{}-{}", tab_id.0, handoff_reason_slug(reason)),
+            tab_id,
+            reason,
+            local_ui_notice: local_ui_notice.to_owned(),
+            wait_cap_secs: MAX_HANDOFF_WAIT_CAP_SECS,
+        };
+
+        let (pre_handoff_origin, pre_handoff_graph) =
+            if let Some(existing) = self.active_handoff_tickets.get(&tab_id) {
+                (
+                    existing.pre_handoff_origin.clone(),
+                    existing.pre_handoff_graph.clone(),
+                )
+            } else if let Some(tab) = self.tabs.get(&tab_id) {
+                (tab.last_origin.clone(), tab.last_graph.clone())
+            } else {
+                (String::new(), SemanticGraph::default())
+            };
+
+        if self.active_handoff_tickets.len() >= MAX_ACTIVE_HANDOFF_TICKETS
+            && !self.active_handoff_tickets.contains_key(&tab_id)
+        {
+            if let Some(&oldest_tab) = self.active_handoff_tickets.keys().next() {
+                self.active_handoff_tickets.remove(&oldest_tab);
+            }
+        }
+
+        self.active_handoff_tickets.insert(
+            tab_id,
+            ActiveHandoffEntry {
+                ticket: ticket.clone(),
+                pre_handoff_origin,
+                pre_handoff_graph,
+            },
+        );
+        ticket
+    }
+
+    fn build_handoff_outcome(&self, ticket: HandoffTicket) -> McpToolOutcome {
+        if self.client_capabilities.supports_input_required {
+            let request_id = format!("input-{}", ticket.handoff_id);
+            let prompt = ticket.local_ui_notice.clone();
+            McpToolOutcome::InputRequired {
+                ticket,
+                input_requests: vec![InputRequestDescriptor {
+                    request_id,
+                    prompt,
+                    mode: InputRequestMode::LocalUiHandoff,
+                }],
+            }
+        } else {
+            McpToolOutcome::WaitingForHumanFallback { ticket }
+        }
+    }
+
+    fn current_or_issued_ticket_for_waiting(&mut self, preferred_tab: TabId) -> HandoffTicket {
+        if let Some(entry) = self.active_handoff_tickets.get(&preferred_tab) {
+            return entry.ticket.clone();
+        }
+        if let Some(entry) = self.active_handoff_tickets.values().next() {
+            return entry.ticket.clone();
+        }
+        let reason = match self.handoff.state() {
+            HandoffState::WaitingForHuman { reason, .. } => reason,
+            HandoffState::Active { .. } => HandoffReason::UserRequested,
+        };
+        let notice = self
+            .pending_elicitation
+            .as_ref()
+            .map_or("Human intervention required in local browser UI.", |req| {
+                req.prompt.as_str()
+            })
+            .to_owned();
+        self.issue_handoff_ticket(preferred_tab, reason, &notice)
+    }
+
+    /// Validates a [`SubscriptionFilter`] for MCP `2026-07-28` `subscriptions/listen`.
+    ///
+    /// Enforces the `browser://` URI prefix scheme, byte-length and character bounds, and
+    /// ensures any targeted [`TabId`] refers to a registered tab.
+    pub fn accepted_subscription_filter(
+        &self,
+        filter: &SubscriptionFilter,
+    ) -> Result<(), AgentError> {
+        if let Some(ref prefix) = filter.resource_uri_prefix {
+            validate_resource_uri_prefix(prefix)?;
+        }
+        if let Some(tab_id) = filter.tab_id {
+            if !self.tabs.contains_key(&tab_id) {
+                return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains queued [`SubscriptionEvent`] values matching `filter` in FIFO order.
+    ///
+    /// Strictly enforces **Zero-Token Sleep**: while [`HandoffController::can_emit_agent_updates`]
+    /// is `false` (including [`HandoffState::WaitingForHuman`] and [`ControlMode::HumanGui`]),
+    /// this method unconditionally returns an empty `Vec` so zero screenshots, semantic graphs,
+    /// or DOM diffs leave the orchestrator.
+    pub fn drain_subscription_events(
+        &mut self,
+        filter: &SubscriptionFilter,
+    ) -> Vec<SubscriptionEvent> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Vec::new();
+        }
+        let mut matched = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.subscription_events.len());
+        while let Some(event) = self.subscription_events.pop_front() {
+            if filter.matches(&event) {
+                matched.push(event);
+            } else {
+                remaining.push_back(event);
+            }
+        }
+        self.subscription_events = remaining;
+        matched
+    }
+
+    /// Dispatches an inbound [`McpToolCall`] using the non-blocking MCP `2026-07-28`
+    /// [`McpToolOutcome`] contract.
+    ///
+    /// - Supports built-in `handoff_status` (with `wait_secs` strictly capped to `<= 25` seconds)
+    ///   and `resume_handoff` (correlating `handoff_id` + opaque `request_state` after human
+    ///   completion and returning the post-handoff semantic diff tagged untrusted).
+    /// - Never blocks on server-to-client `elicit` calls: when [`HandoffState::WaitingForHuman`]
+    ///   is active or triggered (circuit breaker trip, taint `HumanApprovalRequired`, or active
+    ///   handoff), immediately returns [`McpToolOutcome::InputRequired`] (if
+    ///   `supports_input_required == true`) or [`McpToolOutcome::WaitingForHumanFallback`]
+    ///   (for minimal clients).
+    pub fn call_tool_v2(&mut self, call: McpToolCall) -> Result<McpToolOutcome, AgentError> {
+        match call.tool_name.as_str() {
+            "handoff_status" => return self.handle_handoff_status(call),
+            "resume_handoff" => return self.handle_resume_handoff(call),
+            _ => {}
+        }
+
+        let target_tab = self.resolve_tab_id(call.tab_id)?;
+
+        if matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. }) {
+            let ticket = self.current_or_issued_ticket_for_waiting(target_tab);
+            return Ok(self.build_handoff_outcome(ticket));
+        }
+
+        match self.handle_tool_call(call) {
+            Ok(response) => Ok(McpToolOutcome::Complete(response)),
+            Err(AgentError::CircuitBreakerTripped | AgentError::HumanApprovalRequired(_)) => {
+                let ticket = self.current_or_issued_ticket_for_waiting(target_tab);
+                Ok(self.build_handoff_outcome(ticket))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn handle_handoff_status(&self, call: McpToolCall) -> Result<McpToolOutcome, AgentError> {
+        let target_tab = self.resolve_tab_id(call.tab_id)?;
+        let effective_wait_secs = parse_capped_wait_secs(&call.arguments)?;
+
+        if matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. }) {
+            let ticket = self
+                .active_handoff_tickets
+                .get(&target_tab)
+                .or_else(|| self.active_handoff_tickets.values().next())
+                .map(|entry| &entry.ticket);
+            return Ok(McpToolOutcome::Complete(McpToolResponse {
+                success: true,
+                payload: json!({
+                    "status": "waiting_for_human",
+                    "tab_id": target_tab,
+                    "wait_cap_secs": MAX_HANDOFF_WAIT_CAP_SECS,
+                    "effective_wait_secs": effective_wait_secs,
+                    "ticket": ticket,
+                }),
+            }));
+        }
+
+        let requested_id = call
+            .arguments
+            .get("handoff_id")
+            .and_then(serde_json::Value::as_str);
+        let resumed_record = requested_id
+            .and_then(|id| self.completed_handoffs.get(id))
+            .or_else(|| {
+                self.completed_handoffs
+                    .values()
+                    .find(|rec| rec.ticket.tab_id == target_tab)
+            });
+
+        if let Some(record) = resumed_record {
+            Ok(McpToolOutcome::Complete(McpToolResponse {
+                success: true,
+                payload: json!({
+                    "status": "resumed",
+                    "tab_id": record.ticket.tab_id,
+                    "handoff_id": record.ticket.handoff_id,
+                    "wait_cap_secs": MAX_HANDOFF_WAIT_CAP_SECS,
+                    "effective_wait_secs": effective_wait_secs,
+                }),
+            }))
+        } else {
+            Ok(McpToolOutcome::Complete(McpToolResponse {
+                success: true,
+                payload: json!({
+                    "status": "active",
+                    "tab_id": target_tab,
+                    "wait_cap_secs": MAX_HANDOFF_WAIT_CAP_SECS,
+                    "effective_wait_secs": effective_wait_secs,
+                }),
+            }))
+        }
+    }
+
+    fn handle_resume_handoff(&mut self, call: McpToolCall) -> Result<McpToolOutcome, AgentError> {
+        let handoff_id = call
+            .arguments
+            .get("handoff_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                AgentError::Protocol("resume_handoff requires string argument `handoff_id`".to_owned())
+            })?;
+        let request_state = call
+            .arguments
+            .get("request_state")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                AgentError::Protocol(
+                    "resume_handoff requires string argument `request_state`".to_owned(),
+                )
+            })?;
+        let max_diff_nodes = parse_max_diff_nodes(&call.arguments)?;
+
+        if matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. }) {
+            let matched_active = self
+                .active_handoff_tickets
+                .values()
+                .find(|entry| entry.ticket.handoff_id == handoff_id)
+                .map(|entry| entry.ticket.clone());
+            return match matched_active {
+                Some(ticket) if ticket.request_state == request_state => {
+                    Ok(self.build_handoff_outcome(ticket))
+                }
+                Some(_) => Err(AgentError::Protocol(
+                    "resume_handoff `request_state` does not match active handoff ticket"
+                        .to_owned(),
+                )),
+                None => Err(AgentError::Protocol(format!(
+                    "unknown active handoff_id `{handoff_id}`"
+                ))),
+            };
+        }
+
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+
+        let Some(existing) = self.completed_handoffs.get(handoff_id) else {
+            return Err(AgentError::Protocol(format!(
+                "unknown or already consumed handoff_id `{handoff_id}`"
+            )));
+        };
+        if existing.ticket.request_state != request_state {
+            return Err(AgentError::Protocol(
+                "resume_handoff `request_state` does not match completed handoff ticket".to_owned(),
+            ));
+        }
+
+        let record = self
+            .completed_handoffs
+            .remove(handoff_id)
+            .expect("verified completed handoff record exists");
+        self.completed_handoff_order.retain(|id| id != handoff_id);
+
+        let (semantic_diff_json, truncated, total_changed_nodes) =
+            if let Some(ref diff) = record.semantic_diff {
+                bounded_semantic_diff_json(diff, max_diff_nodes)
+            } else {
+                (serde_json::Value::Null, false, 0)
+            };
+
+        Ok(McpToolOutcome::Complete(McpToolResponse {
+            success: true,
+            payload: json!({
+                "status": "resumed",
+                "handoff_id": record.ticket.handoff_id,
+                "tab_id": record.ticket.tab_id,
+                "url": record.url,
+                "trust": TrustLevel::UntrustedWebContent,
+                "content_tag": "UntrustedData",
+                "semantic_diff": semantic_diff_json,
+                "truncated": truncated,
+                "total_changed_nodes": total_changed_nodes,
+            }),
+        }))
     }
 
     /// Returns a shared reference to the configured [`TaintFirewall`].
@@ -708,9 +1125,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         }
         self.handoff.request_human_intervention(reason);
         self.hook_bus.set_paused(true);
+        self.subscription_events.clear();
         for sub in &mut self.subscriptions {
             sub.paused_for_human = true;
         }
+        let _ = self.issue_handoff_ticket(tab_id, reason, prompt);
         self.pending_elicitation = Some(McpElicitationRequest {
             tab_id,
             reason,
@@ -735,9 +1154,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         }
         self.handoff.emergency_stop();
         self.hook_bus.set_paused(true);
+        self.subscription_events.clear();
         for sub in &mut self.subscriptions {
             sub.paused_for_human = true;
         }
+        let _ = self.issue_handoff_ticket(tab_id, HandoffReason::ManualEmergencyStop, prompt);
         self.pending_elicitation = Some(McpElicitationRequest {
             tab_id,
             reason: HandoffReason::ManualEmergencyStop,
@@ -769,10 +1190,59 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         }
         self.pending_elicitation = None;
         self.hook_bus.set_paused(false);
-        let paused = !self.handoff.can_emit_agent_updates();
+        let can_emit = self.handoff.can_emit_agent_updates();
+        let paused = !can_emit;
         for sub in &mut self.subscriptions {
             sub.paused_for_human = paused;
         }
+
+        let completed_entries = std::mem::take(&mut self.active_handoff_tickets);
+        for (ticket_tab_id, entry) in completed_entries {
+            let (post_url, post_diff) = if let Some(tab) = self.tabs.get(&ticket_tab_id) {
+                let url = if tab.last_url.is_empty() {
+                    "about:blank".to_owned()
+                } else {
+                    tab.last_url.clone()
+                };
+                let diff = if entry.pre_handoff_origin.is_empty()
+                    || entry.pre_handoff_origin != tab.last_origin
+                {
+                    SemanticGraph::default().diff(&tab.last_graph)
+                } else {
+                    entry.pre_handoff_graph.diff(&tab.last_graph)
+                };
+                (url, Some(diff))
+            } else {
+                ("about:blank".to_owned(), None)
+            };
+
+            let handoff_id = entry.ticket.handoff_id.clone();
+            if self.completed_handoffs.len() >= MAX_ACTIVE_HANDOFF_TICKETS
+                && !self.completed_handoffs.contains_key(&handoff_id)
+            {
+                if let Some(oldest_id) = self.completed_handoff_order.pop_front() {
+                    self.completed_handoffs.remove(&oldest_id);
+                }
+            }
+            self.completed_handoff_order.push_back(handoff_id.clone());
+            self.completed_handoffs.insert(
+                handoff_id.clone(),
+                CompletedHandoffRecord {
+                    ticket: entry.ticket,
+                    url: post_url,
+                    semantic_diff: post_diff.clone(),
+                },
+            );
+
+            if can_emit {
+                self.enqueue_subscription_event(SubscriptionEvent::HandoffResumed {
+                    handoff_id,
+                    tab_id: ticket_tab_id,
+                    semantic_diff: post_diff,
+                });
+            }
+        }
+
         Ok(mode)
     }
 
@@ -881,7 +1351,13 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                     tab.last_url = current_url.clone();
                     tab.last_origin = new_origin;
                     tab.last_graph = current;
-                    tab.last_diff = Some(diff);
+                    tab.last_diff = Some(diff.clone());
+                    if self.handoff.can_emit_agent_updates() {
+                        self.enqueue_subscription_event(SubscriptionEvent::SemanticDiffAvailable {
+                            tab_id: target_tab,
+                            diff,
+                        });
+                    }
                     let compatibility_diagnostics = self.engine.diagnostics();
                     Ok(McpToolResponse {
                         success: true,

@@ -8,6 +8,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(missing_docs)]
 
+pub mod action_log;
 pub mod audit;
 pub mod authorization;
 pub mod builtin_skills;
@@ -25,6 +26,14 @@ pub mod taint;
 pub mod url_policy;
 pub mod vault;
 
+pub use action_log::{
+    ACTION_LOG_SCHEMA_VERSION, ActionActorSegment, ActionLogAnalysisReport, ActionLogAnalyzer,
+    ActionLogAnalyzerConfig, ActionLogError, ActionLogFileFormat, ActionLogFilter,
+    ActionLogFinding, ActionLogFindingKind, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
+    BrowserActionLogStore, DEFAULT_ACTION_LOG_CAPACITY, DEFAULT_MAX_IMPORT_ENTRIES,
+    DEFAULT_MAX_IMPORT_FILE_BYTES, ErrorCodeCount, ImportMode, ImportReport, SegmentActionStats,
+    redact_action_log_text,
+};
 pub use audit::{
     ActorIdentity, AgentDisclosure, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
     DEFAULT_AUDIT_SINK_CAPACITY, InMemoryAuditSink, MAX_DEBUG_SUMMARY_CHARS,

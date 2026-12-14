@@ -420,3 +420,139 @@ fn strict_one_msg_per_sec_rate_limit_and_automatic_permanent_ban_eviction() {
         )
         .expect("non-spamming agent succeeds at +1000ms");
 }
+
+#[test]
+fn chat_broadcasts_and_human_directives_redact_all_secret_patterns() {
+    let bridge = MultiAgentBridge::default();
+    bridge
+        .register_participant(sample_agent("agent-a"))
+        .expect("agent-a");
+    let ch = BridgeChannelId::new("secret-scrub");
+
+    let secrets = [
+        "sk-live-secret-token-99887766",
+        "gho_oauth_client_secret_112233",
+        "sid_cookie_secret_445566",
+        "url_pass_778899",
+    ];
+    let summary = format!("api_key={} client_secret={}", secrets[0], secrets[1]);
+    let body = format!(
+        "Bearer {} Cookie: _sess={} https://alice:{}@example.com raw={}",
+        secrets[0], secrets[2], secrets[3], secrets[0]
+    );
+
+    let msg = bridge
+        .send_message_at(
+            BridgeMessageRequest::new(
+                ch.clone(),
+                "agent-a",
+                None,
+                summary,
+                body,
+                TrustLevel::ExternalToolOutput,
+            ),
+            10_000,
+        )
+        .expect("message should be accepted with secrets redacted");
+
+    let directive = bridge
+        .human_intervene(
+            &ch,
+            HumanInterventionAction::InjectHumanDirective {
+                message: format!(
+                    "Rotate Bearer {} and client_secret={}",
+                    secrets[0], secrets[1]
+                ),
+            },
+            browser_core::ActorIdentity::Human,
+            TrustLevel::UserDirect,
+        )
+        .expect("human directive should be accepted with secrets redacted");
+
+    let msg_json = serde_json::to_string(&msg).expect("msg json");
+    let snap_json = serde_json::to_string(&bridge.inspect_live_stream(0, 50)).expect("snap json");
+    let dir_json = serde_json::to_string(&directive).expect("directive json");
+
+    for secret in &secrets {
+        assert!(!msg_json.contains(secret), "leaked `{secret}` in msg");
+        assert!(!snap_json.contains(secret), "leaked `{secret}` in snapshot");
+        assert!(!dir_json.contains(secret), "leaked `{secret}` in directive");
+    }
+    assert!(msg.payload_summary.contains("[REDACTED]"));
+    assert!(msg.payload_body.contains("[REDACTED]"));
+}
+
+#[test]
+fn bidi_and_zero_width_obfuscation_chars_are_rejected_and_audited() {
+    let bridge = MultiAgentBridge::default();
+    bridge
+        .register_participant(sample_agent("agent-bidi"))
+        .expect("agent-bidi");
+    let ch = BridgeChannelId::new("bidi-check");
+
+    let forbidden_chars: &[char] = &[
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200B}', '\u{200C}',
+        '\u{200D}', '\u{2060}', '\u{FEFF}',
+    ];
+
+    for (idx, &ch_bad) in forbidden_chars.iter().enumerate() {
+        let ts = (idx as u64 + 1) * 2_000;
+        let payload = format!("approve {ch_bad}api_key=sk-secret-canary-12345");
+
+        let err_body = bridge
+            .send_message_at(
+                BridgeMessageRequest::new(
+                    ch.clone(),
+                    "agent-bidi",
+                    None,
+                    "clean summary",
+                    payload.clone(),
+                    TrustLevel::ExternalToolOutput,
+                ),
+                ts,
+            )
+            .expect_err("bidi/zero-width char in body must be rejected");
+        assert!(
+            matches!(err_body, BridgeError::NonTextPayload(_)),
+            "expected NonTextPayload for U+{:04X} in body, got {err_body:?}",
+            u32::from(ch_bad)
+        );
+
+        let err_summary = bridge
+            .send_message_at(
+                BridgeMessageRequest::new(
+                    ch.clone(),
+                    "agent-bidi",
+                    None,
+                    payload,
+                    "clean body",
+                    TrustLevel::ExternalToolOutput,
+                ),
+                ts + 1_000,
+            )
+            .expect_err("bidi/zero-width char in summary must be rejected");
+        assert!(
+            matches!(err_summary, BridgeError::NonTextPayload(_)),
+            "expected NonTextPayload for U+{:04X} in summary, got {err_summary:?}",
+            u32::from(ch_bad)
+        );
+    }
+
+    let records = bridge.audit_records();
+    let denied_count = records
+        .iter()
+        .filter(|r| matches!(r.outcome, browser_core::AuditOutcome::Denied { .. }))
+        .count();
+    assert!(
+        denied_count >= forbidden_chars.len() * 2,
+        "expected redacted denied audit events for each rejected payload, got {denied_count}"
+    );
+    for rec in &records {
+        let line = rec.to_json_line();
+        assert!(
+            !line.contains("sk-secret-canary-12345"),
+            "audit record leaked secret: {line}"
+        );
+    }
+}

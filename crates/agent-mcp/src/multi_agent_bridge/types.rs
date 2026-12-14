@@ -1,6 +1,6 @@
 use std::fmt;
 
-use browser_core::{ActorIdentity, TrustLevel, redact_sensitive_text};
+use browser_core::{ActorIdentity, TrustLevel, redact_action_log_text};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -194,11 +194,11 @@ pub struct BridgeMessage {
 impl fmt::Debug for BridgeMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let safe_summary = truncate_for_debug(
-            &redact_sensitive_text(&self.payload_summary),
+            &redact_action_log_text(&self.payload_summary),
             MAX_DEBUG_TEXT_CHARS,
         );
         let safe_body = truncate_for_debug(
-            &redact_sensitive_text(&self.payload_body),
+            &redact_action_log_text(&self.payload_body),
             MAX_DEBUG_TEXT_CHARS,
         );
         f.debug_struct("BridgeMessage")

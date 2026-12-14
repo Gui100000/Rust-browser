@@ -33,7 +33,11 @@ pub struct RawChannel {
     pub content: String,
 }
 
-/// Lightweight manifest entry for associated image/video/audio media channels.
+/// Lightweight in-memory manifest entry for associated image/video/audio media channels.
+///
+/// Maps to [`ImageManifestEntry`], [`VideoManifestEntry`], and [`AudioManifestEntry`] when
+/// lifted into Layer 1 on-disk manifests via [`NormalizedBundle::default_manifests`].
+/// See `docs/adr/0002-four-channel-bundle-contract.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaManifestEntry {
     pub uri: String,
@@ -98,7 +102,10 @@ pub struct FourChannelBundleDir {
     pub audio_dir: PathBuf,
 }
 
-/// Complete 4-channel bundle pairing the core [`NormalizedBundle`] with rich media manifests.
+/// Complete 4-channel bundle pairing the in-memory [`NormalizedBundle`] (Layer 2) with rich
+/// on-disk media manifests ([`FourChannelManifests`], Layer 1).
+///
+/// See `docs/adr/0002-four-channel-bundle-contract.md`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FourChannelBundle {
     pub bundle: NormalizedBundle,
@@ -114,7 +121,10 @@ impl FourChannelBundle {
     }
 }
 
-/// Selects which channels to include in a [`ProjectedNormalizedBundle`].
+/// Selects which Layer 2 fields of a [`NormalizedBundle`] to include in a
+/// [`ProjectedNormalizedBundle`].
+///
+/// See `docs/adr/0002-four-channel-bundle-contract.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelSelection {
     pub raw: bool,
@@ -178,7 +188,23 @@ pub struct ProjectedNormalizedBundle {
     pub audios: Option<Vec<MediaManifestEntry>>,
 }
 
-/// 4-channel normalized document bundle (`raw`, `markdown`, `semantic_graph`, `code_blocks`).
+/// In-memory normalized document bundle (Layer 2 of the two-layer 4-channel bundle contract).
+///
+/// Combines the four Layer 1 persisted channels with three in-memory enrichment fields
+/// (see `docs/adr/0002-four-channel-bundle-contract.md`):
+///
+/// - **Layer 1 (On-disk 4-channel directory layout):**
+///   - `markdown` -> `content.md`
+///   - `images` -> `images_manifest.json` + `images/`
+///   - `videos` -> `video_manifest.json` + `video/`
+///   - `audios` -> `audio_manifest.json` + `audio/`
+/// - **Layer 2 (In-memory enrichment, omitted from the 4-channel directory):**
+///   - `raw` ([`RawChannel`]): original URI, MIME type, and unmodified source text
+///   - `semantic_graph` ([`SemanticGraph`]): DOM/ARIA structure for agentic grounding
+///   - `code_blocks` (`Vec<CodeBlock>`): extracted code blocks with 100% indentation preservation
+///
+/// Use [`NormalizedBundle::project`] with [`ChannelSelection`] to construct a compact
+/// [`ProjectedNormalizedBundle`] when sending subsets over IPC, MCP, or LLM grounding endpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedBundle {
     pub raw: RawChannel,

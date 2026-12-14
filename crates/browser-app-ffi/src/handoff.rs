@@ -3,20 +3,15 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use browser_core::{
-    ControlMode, GrantDuration, HandoffResolution, HandoffState, PreAuthorizationScope, TabManager,
-    TrustLevel,
-};
+use browser_core::{HandoffState, PreAuthorizationScope, TabManager, TrustLevel};
 use browser_ui::safety_prompt::{PreAuthDecisionCommand, PreAuthDecisionWithMessage};
 use browser_ui::{InputEvent, UiShell};
 use serde_json::json;
 
 use crate::string_ffi::{read_c_str_utf8, write_json_string};
 use crate::types::{
-    BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION, BROWSER_APP_PREAUTH_ALLOW_ONCE,
-    BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY, BROWSER_APP_PREAUTH_ALLOW_TIMES,
-    BROWSER_APP_PREAUTH_DENY, BrowserAppHandle, FfiStatus, decode_preauth_decision_command,
-    decode_risk_level, encode_handoff_mode, map_core_error, run_ffi_boundary,
+    BrowserAppHandle, FfiStatus, decode_preauth_decision_command, decode_risk_level,
+    encode_handoff_mode, map_core_error, run_ffi_boundary,
 };
 
 /// Queries the current handoff control mode as an integer constant:
@@ -133,8 +128,13 @@ pub unsafe extern "C" fn browser_app_emergency_stop(handle: *mut BrowserAppHandl
 /// - `allow_times_count` must be `>= 1` when `decision == BROWSER_APP_PREAUTH_ALLOW_TIMES`.
 /// - `max_risk_level` must be one of `BROWSER_APP_RISK_*` (`0..=3`).
 /// - On `Deny`, any active modal safety prompt is dismissed fail-closed and any pending
-///   `WaitingForHuman` handoff is resolved with [`HandoffResolution::Denied`] back to human
-///   control.
+///   `WaitingForHuman` handoff is resolved with [`browser_core::HandoffResolution::Denied`] back
+///   to human control.
+/// - Whenever a pending pre-authorization prompt or [`HandoffState::WaitingForHuman`] handoff is
+///   active, routes through
+///   [`browser_app::BrowserApp::handle_pre_auth_decision_with_message_checked`] under
+///   [`TrustLevel::UserDirect`] provenance and fails closed with [`FfiStatus::InvalidArgument`]
+///   if the pending prompt mismatches `origin`, `action_kind`, or `max_risk_level`.
 /// - On success, writes a heap-allocated UTF-8 JSON result C string into `out_result_json` that
 ///   the caller must free with [`browser_app_string_free`](crate::browser_app_string_free).
 ///
@@ -157,133 +157,21 @@ pub unsafe extern "C" fn browser_app_submit_preauth_decision(
     rationale_utf8: *const c_char,
     out_result_json: *mut *mut c_char,
 ) -> i32 {
-    run_ffi_boundary(|| {
-        if out_result_json.is_null() {
-            return FfiStatus::NullPointer;
-        }
-        // SAFETY: `out_result_json` was verified non-null and writable per the safety contract.
-        unsafe {
-            *out_result_json = ptr::null_mut();
-        }
-        if handle.is_null()
-            || origin_utf8.is_null()
-            || action_kind_utf8.is_null()
-            || rationale_utf8.is_null()
-        {
-            return FfiStatus::NullPointer;
-        }
-
-        // SAFETY: String pointers were verified non-null and point to NUL-terminated C strings.
-        let origin = match unsafe { read_c_str_utf8(origin_utf8) } {
-            Ok(s) => s,
-            Err(status) => return status,
-        };
-        // SAFETY: String pointer was verified non-null and points to a NUL-terminated C string.
-        let action_kind = match unsafe { read_c_str_utf8(action_kind_utf8) } {
-            Ok(s) => s,
-            Err(status) => return status,
-        };
-        // SAFETY: String pointer was verified non-null and points to a NUL-terminated C string.
-        let rationale = match unsafe { read_c_str_utf8(rationale_utf8) } {
-            Ok(s) => s,
-            Err(status) => return status,
-        };
-
-        let risk_level = match decode_risk_level(max_risk_level) {
-            Ok(level) => level,
-            Err(status) => return status,
-        };
-
-        let scope = match PreAuthorizationScope::new(origin, action_kind, None) {
-            Ok(scope) => scope,
-            Err(ref err) => return map_core_error(err),
-        };
-        let trimmed_rationale = rationale.trim();
-        if trimmed_rationale.is_empty() || trimmed_rationale.chars().any(char::is_control) {
-            return FfiStatus::InvalidArgument;
-        }
-
-        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
-        let handle_ref = unsafe { &mut *handle };
-
-        if decision == BROWSER_APP_PREAUTH_DENY {
-            if handle_ref.app.ui().active_safety_prompt().is_some() {
-                handle_ref.app.ui_mut().dismiss_safety_prompt();
-            }
-            if matches!(
-                handle_ref.app.orchestrator().handoff().state(),
-                HandoffState::WaitingForHuman { .. }
-            ) {
-                let _ = handle_ref.app.orchestrator_mut().resolve_handoff(
-                    HandoffResolution::Denied {
-                        reason: Some(trimmed_rationale.to_owned()),
-                    },
-                    Some(ControlMode::HumanGui),
-                );
-                let handoff_state = handle_ref.app.orchestrator().handoff().state();
-                handle_ref.app.ui_mut().sync_handoff(handoff_state);
-            }
-            let payload = json!({
-                "decision": "deny",
-                "granted": false,
-                "origin": scope.origin,
-                "action_kind": scope.action_kind,
-                "rationale": trimmed_rationale,
-            });
-            // SAFETY: `out_result_json` was verified non-null and writable.
-            return unsafe { write_json_string(serde_json::to_string(&payload), out_result_json) };
-        }
-
-        let (decision_name, duration) = match decision {
-            BROWSER_APP_PREAUTH_ALLOW_ONCE => ("allow_once", GrantDuration::AllowOnce),
-            BROWSER_APP_PREAUTH_ALLOW_TIMES => {
-                if allow_times_count == 0 {
-                    return FfiStatus::InvalidArgument;
-                }
-                (
-                    "allow_times",
-                    GrantDuration::AllowTimes {
-                        remaining: allow_times_count,
-                    },
-                )
-            }
-            BROWSER_APP_PREAUTH_ALLOW_FOR_SESSION => (
-                "allow_for_session",
-                GrantDuration::AllowForSession {
-                    session_id: handle_ref.app.tabs().session_id().0.clone(),
-                },
-            ),
-            BROWSER_APP_PREAUTH_ALLOW_PERMANENTLY => {
-                ("allow_permanently", GrantDuration::AllowPermanently)
-            }
-            _ => return FfiStatus::InvalidArgument,
-        };
-
-        let grant = match handle_ref.preauth_store.grant(
-            TrustLevel::UserDirect,
-            scope,
-            duration,
-            risk_level,
-            trimmed_rationale,
-        ) {
-            Ok(grant) => grant,
-            Err(ref err) => return map_core_error(err),
-        };
-
-        if handle_ref.app.ui().active_safety_prompt().is_some() {
-            handle_ref.app.ui_mut().dismiss_safety_prompt();
-        }
-        let handoff_state = handle_ref.app.orchestrator().handoff().state();
-        handle_ref.app.ui_mut().sync_handoff(handoff_state);
-
-        let payload = json!({
-            "decision": decision_name,
-            "granted": true,
-            "grant": grant,
-        });
-        // SAFETY: `out_result_json` was verified non-null and writable.
-        unsafe { write_json_string(serde_json::to_string(&payload), out_result_json) }
-    })
+    // SAFETY: Caller upholds all pointer validity contracts documented above.
+    unsafe {
+        submit_preauth_decision_impl(
+            handle,
+            origin_utf8,
+            action_kind_utf8,
+            decision,
+            allow_times_count,
+            max_risk_level,
+            rationale_utf8,
+            ptr::null(),
+            false,
+            out_result_json,
+        )
+    }
 }
 
 /// Submits a granular human safety/pre-authorization decision (`Deny`, `AllowOnce`,
@@ -296,8 +184,9 @@ pub unsafe extern "C" fn browser_app_submit_preauth_decision(
 ///   [`FfiStatus::InvalidArgument`].
 /// - Whenever a pre-authorization safety prompt or [`HandoffState::WaitingForHuman`] handoff is
 ///   active, routes directly through
-///   [`browser_app::BrowserApp::handle_pre_auth_decision_with_message`] under
-///   [`TrustLevel::UserDirect`] provenance.
+///   [`browser_app::BrowserApp::handle_pre_auth_decision_with_message_checked`] under
+///   [`TrustLevel::UserDirect`] provenance and fails closed with [`FfiStatus::InvalidArgument`]
+///   on any scope or risk mismatch.
 /// - Preserves full backwards compatibility with [`browser_app_submit_preauth_decision`].
 /// - On success, writes a heap-allocated UTF-8 JSON result C string into `out_result_json` that
 ///   the caller must free with [`browser_app_string_free`](crate::browser_app_string_free).
@@ -320,6 +209,36 @@ pub unsafe extern "C" fn browser_app_submit_preauth_decision_with_message(
     max_risk_level: u32,
     rationale_utf8: *const c_char,
     human_message_utf8: *const c_char,
+    out_result_json: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Caller upholds all pointer validity contracts documented above.
+    unsafe {
+        submit_preauth_decision_impl(
+            handle,
+            origin_utf8,
+            action_kind_utf8,
+            decision,
+            allow_times_count,
+            max_risk_level,
+            rationale_utf8,
+            human_message_utf8,
+            true,
+            out_result_json,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn submit_preauth_decision_impl(
+    handle: *mut BrowserAppHandle,
+    origin_utf8: *const c_char,
+    action_kind_utf8: *const c_char,
+    decision: u32,
+    allow_times_count: u32,
+    max_risk_level: u32,
+    rationale_utf8: *const c_char,
+    human_message_utf8: *const c_char,
+    include_message_fields: bool,
     out_result_json: *mut *mut c_char,
 ) -> i32 {
     run_ffi_boundary(|| {
@@ -390,7 +309,7 @@ pub unsafe extern "C" fn browser_app_submit_preauth_decision_with_message(
 
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        let has_pending_pre_auth = handle_ref.app.pending_pre_auth_details().is_some();
+        let has_pending_pre_auth = handle_ref.app.has_pending_pre_auth();
         let in_handoff = matches!(
             handle_ref.app.orchestrator().handoff().state(),
             HandoffState::WaitingForHuman { .. }
@@ -398,11 +317,16 @@ pub unsafe extern "C" fn browser_app_submit_preauth_decision_with_message(
 
         let (sanitized_human_message, mut minted_grant, handoff_receipt) =
             if has_pending_pre_auth || in_handoff {
-                match handle_ref.app.handle_pre_auth_decision_with_message(
-                    decision_payload.clone(),
-                    TrustLevel::UserDirect,
-                    trimmed_rationale,
-                ) {
+                match handle_ref
+                    .app
+                    .handle_pre_auth_decision_with_message_checked(
+                        decision_payload.clone(),
+                        TrustLevel::UserDirect,
+                        &scope.origin,
+                        &scope.action_kind,
+                        risk_level,
+                        trimmed_rationale,
+                    ) {
                     Ok(outcome) => (
                         outcome.human_message,
                         outcome.grant,
@@ -418,16 +342,28 @@ pub unsafe extern "C" fn browser_app_submit_preauth_decision_with_message(
             if handle_ref.app.ui().active_safety_prompt().is_some() {
                 handle_ref.app.ui_mut().dismiss_safety_prompt();
             }
-            let payload = json!({
-                "decision": decision_name,
-                "granted": false,
-                "origin": scope.origin,
-                "action_kind": scope.action_kind,
-                "rationale": trimmed_rationale,
-                "human_message": sanitized_human_message,
-                "grant": null,
-                "handoff_receipt": handoff_receipt,
-            });
+            let handoff_state = handle_ref.app.orchestrator().handoff().state();
+            handle_ref.app.ui_mut().sync_handoff(handoff_state);
+            let payload = if include_message_fields {
+                json!({
+                    "decision": decision_name,
+                    "granted": false,
+                    "origin": scope.origin,
+                    "action_kind": scope.action_kind,
+                    "rationale": trimmed_rationale,
+                    "human_message": sanitized_human_message,
+                    "grant": null,
+                    "handoff_receipt": handoff_receipt,
+                })
+            } else {
+                json!({
+                    "decision": decision_name,
+                    "granted": false,
+                    "origin": scope.origin,
+                    "action_kind": scope.action_kind,
+                    "rationale": trimmed_rationale,
+                })
+            };
             // SAFETY: `out_result_json` was verified non-null and writable.
             return unsafe { write_json_string(serde_json::to_string(&payload), out_result_json) };
         }
@@ -456,16 +392,34 @@ pub unsafe extern "C" fn browser_app_submit_preauth_decision_with_message(
         let handoff_state = handle_ref.app.orchestrator().handoff().state();
         handle_ref.app.ui_mut().sync_handoff(handoff_state);
 
-        let payload = json!({
-            "decision": decision_name,
-            "granted": true,
-            "origin": scope.origin,
-            "action_kind": scope.action_kind,
-            "rationale": trimmed_rationale,
-            "human_message": sanitized_human_message,
-            "grant": minted_grant,
-            "handoff_receipt": handoff_receipt,
-        });
+        let (resolved_origin, resolved_action_kind) = match minted_grant.as_ref() {
+            Some(grant) => (
+                grant.scope.origin.as_str(),
+                grant.scope.action_kind.as_str(),
+            ),
+            None => (scope.origin.as_str(), scope.action_kind.as_str()),
+        };
+
+        let payload = if include_message_fields {
+            json!({
+                "decision": decision_name,
+                "granted": true,
+                "origin": resolved_origin,
+                "action_kind": resolved_action_kind,
+                "rationale": trimmed_rationale,
+                "human_message": sanitized_human_message,
+                "grant": minted_grant,
+                "handoff_receipt": handoff_receipt,
+            })
+        } else {
+            json!({
+                "decision": decision_name,
+                "granted": true,
+                "origin": resolved_origin,
+                "action_kind": resolved_action_kind,
+                "grant": minted_grant,
+            })
+        };
         // SAFETY: `out_result_json` was verified non-null and writable.
         unsafe { write_json_string(serde_json::to_string(&payload), out_result_json) }
     })

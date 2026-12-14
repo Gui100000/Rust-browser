@@ -290,6 +290,13 @@ impl BrowserApp {
         assess_action_risk(origin, action_kind, sensitivity, source_trust)
     }
 
+    /// Returns `true` when a pending pre-authorization request is currently awaiting human
+    /// resolution.
+    #[must_use]
+    pub const fn has_pending_pre_auth(&self) -> bool {
+        self.pending_pre_auth.is_some()
+    }
+
     /// Returns the structured [`PreAuthRiskDetails`] from the active pre-authorization safety
     /// prompt in [`browser_ui::HeadlessUiShell`], if one is currently open.
     #[must_use]
@@ -783,6 +790,55 @@ impl BrowserApp {
         approver_trust: TrustLevel,
         human_rationale: &str,
     ) -> Result<PreAuthWithMessageResolutionOutcome, AgentError> {
+        self.resolve_pre_auth_decision_with_message_inner(
+            payload,
+            approver_trust,
+            None,
+            human_rationale,
+        )
+    }
+
+    /// Resolves a pending pre-authorization prompt and/or an active
+    /// [`HandoffState::WaitingForHuman`] pause with a [`PreAuthDecisionWithMessage`] after
+    /// verifying that any active pending pre-authorization request matches `expected_origin`,
+    /// `expected_action_kind`, and `max_risk_level`.
+    ///
+    /// - Enforces [`TrustLevel::UserDirect`] provenance first.
+    /// - Enforces ASCII case-insensitive equality on `origin` and `action_kind` and requires
+    ///   `pending.assessment.level <= max_risk_level`.
+    /// - Fails closed with [`AgentError::Core`] (`CoreError::ConfigError`) and records a redacted
+    ///   audit entry when any scope or risk mismatch is detected, leaving `pending_pre_auth`
+    ///   intact and minting zero grants.
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::TaintDenied`] if `approver_trust != TrustLevel::UserDirect`.
+    /// - Returns [`AgentError::Core`] if message validation fails, neither a pre-authorization
+    ///   prompt nor a human handoff is pending, or the pending prompt mismatches the expected
+    ///   scope or risk cap.
+    pub fn handle_pre_auth_decision_with_message_checked(
+        &mut self,
+        payload: PreAuthDecisionWithMessage,
+        approver_trust: TrustLevel,
+        expected_origin: &str,
+        expected_action_kind: &str,
+        max_risk_level: ActionRiskLevel,
+        human_rationale: &str,
+    ) -> Result<PreAuthWithMessageResolutionOutcome, AgentError> {
+        self.resolve_pre_auth_decision_with_message_inner(
+            payload,
+            approver_trust,
+            Some((expected_origin, expected_action_kind, max_risk_level)),
+            human_rationale,
+        )
+    }
+
+    fn resolve_pre_auth_decision_with_message_inner(
+        &mut self,
+        payload: PreAuthDecisionWithMessage,
+        approver_trust: TrustLevel,
+        expected_scope: Option<(&str, &str, ActionRiskLevel)>,
+        human_rationale: &str,
+    ) -> Result<PreAuthWithMessageResolutionOutcome, AgentError> {
         if approver_trust != TrustLevel::UserDirect {
             let reason = "only direct local human users (TrustLevel::UserDirect) may resolve authorization prompts with messages".to_owned();
             let mut audit = AuditRecord::new(
@@ -827,6 +883,44 @@ impl BrowserApp {
             return Err(AgentError::Core(CoreError::ConfigError(
                 "no active pre-authorization prompt or human handoff is pending".to_owned(),
             )));
+        }
+
+        if let (Some(pending_req), Some((expected_origin, expected_action_kind, max_risk_level))) =
+            (pending.as_ref(), expected_scope)
+        {
+            let caller_origin = expected_origin.trim();
+            let caller_action = expected_action_kind.trim();
+            let pending_origin = pending_req.request.origin.trim();
+            let pending_action = pending_req.request.action_kind.trim();
+            let origin_matches =
+                !caller_origin.is_empty() && pending_origin.eq_ignore_ascii_case(caller_origin);
+            let action_matches =
+                !caller_action.is_empty() && pending_action.eq_ignore_ascii_case(caller_action);
+            let risk_allowed = pending_req.assessment.level <= max_risk_level;
+            if !origin_matches || !action_matches || !risk_allowed {
+                let redacted_expected_origin = redact_sensitive_text(caller_origin);
+                let redacted_expected_action = redact_sensitive_text(caller_action);
+                let redacted_pending_origin = redact_sensitive_text(pending_origin);
+                let redacted_pending_action = redact_sensitive_text(pending_action);
+                let reason = format!(
+                    "pending pre-authorization scope or risk mismatch (expected origin={redacted_expected_origin} action={redacted_expected_action} max_risk={max_risk_level}, pending origin={redacted_pending_origin} action={redacted_pending_action} risk={})",
+                    pending_req.assessment.level
+                );
+                let mut audit = AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: reason.clone(),
+                    },
+                    format!("pre_auth scope/risk verification blocked: {reason}"),
+                );
+                if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                    audit = audit.with_tab_id(tab_id);
+                }
+                self.orchestrator.audit_sink().record(audit);
+                return Err(AgentError::Core(CoreError::ConfigError(reason)));
+            }
         }
 
         let grant = if let Some(pending_req) = pending {

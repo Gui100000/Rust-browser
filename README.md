@@ -2,44 +2,62 @@
 
 A **100% Pure Rust** AI-native hybrid browser designed for **PC, Tablet, and Phone** with triple-mode shared-state orchestration (Human GUI, Autonomous MCP/CDP Agent, and Headless LLM Grounding), Zero-Token Sleep handoff, and strict permissive licensing.
 
-> **Phase 1 Status:** Establishes the 8-crate Cargo workspace, trait and cross-device architectural boundaries, Pure-Rust & license governance (`deny.toml`), and baseline smoke tests across all crates. Heavy Phase 2+ engine/GUI/protocol crates (`blitz`, `boa_engine`, `iced`, `rmcp`, etc.) are intentionally deferred behind clean traits.
+> **Current Workspace Status (Phases 1–2 Implemented, Phases 3–6 Planned):** Phase 1 established the 8-crate Cargo workspace, cross-device architectural boundaries, Pure-Rust & license governance (`deny.toml`), and baseline smoke tests. Phase 2 implemented the Pure-Rust `web-engine` (`html5ever`, `taffy`, `boa_engine`, optional `adblock`) and 4-channel `file-normalizer` (`PlainTextNormalizer`, `HtmlNormalizer`, optional `yolowdoc`/`yolowpdf`/`ocrs`, and `tantivy` BM25 search). Concrete `rmcp` transport wiring (Phase 3), GUI toolkits (`iced`/`egui`, Phase 4), TOML/desktop migration (Phase 5), and local multimodal ML backends (`candle`/`symphonia`, Phase 6) remain deferred behind clean traits.
 
 ---
 
 ## 8-Crate Architecture & Dependency Flow
 
-The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **zero circular dependencies**.
+The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **zero circular dependencies**, verified by `cargo metadata --no-deps --format-version 1` and [`scripts/check_docs_sync.sh`](./scripts/check_docs_sync.sh).
 
 ```text
-                             ┌──────────────────┐
-                             │   browser-app    │  Unified lib + desktop binary
-                             └────────┬─────────┘  (Headless <-> GUI hot-swap;
-                                      │             embeddable on Android/iOS)
-       ┌───────────┬────────────┬─────┴─────┬───────────────┬──────────────┐
-       ▼           ▼            ▼           ▼               ▼              ▼
-  browser-ui   agent-mcp  file-normalizer media-describer browser-migrator web-engine
-       │           │            │           │               │              │
-       │           ├────────────┘           │               │              │
-       │           ├────────────────────────┼───────────────┼──────────────┤
-       │           │            └───────────┼───────────────┼──────────────┤
-       │           │                        │               │              │
-       └───────────┴────────────────────────┴───────────────┴──────────────┘
-                                            ▼
-                                    ┌──────────────┐
-                                    │ browser-core │  Pure domain types & policies
-                                    └──────────────┘  (Zero GUI/Engine/Desktop-FS)
+                         ┌─────────────────────────────────────┐
+                         │             browser-app             │
+                         │  Unified lib + desktop entrypoint   │
+                         │  (depends on all 7 workspace crates)│
+                         └──┬──────┬──────────┬──────────┬─────┘
+                            │      │          │          │
+        ┌───────────────────┘      │          │          └──────────────────┐
+        ▼                          ▼          ▼                             ▼
+┌──────────────┐  ┌──────────────────┐  ┌───────────┐              ┌─────────────────┐
+│  browser-ui  │  │ browser-migrator │  │ agent-mcp │              │ media-describer │
+└──────┬───────┘  └────────┬─────────┘  └─┬───┬───┬─┘              │  (0 internal)   │
+       │                   │              │   │   │                └─────────────────┘
+       │                   │    ┌─────────┘   │   └──────────────┐
+       │                   │    │             ▼                  │
+       │                   │    │      ┌─────────────────┐       │
+       │                   │    │      │ file-normalizer │       │
+       │                   │    │      └────────┬────────┘       │
+       ▼                   ▼    ▼               ▼                ▼
+     ┌────────────────────────────┐      ┌────────────────────────────┐
+     │        browser-core        │      │         web-engine         │
+     │        (0 internal)        │      │        (0 internal)        │
+     └────────────────────────────┘      └────────────────────────────┘
 ```
 
-| Crate | Responsibility | Key Boundaries |
+| Crate | Internal Workspace Deps | Responsibility | Key Boundaries |
+| --- | --- | --- | --- |
+| `crates/browser-core` | `none` | Core domain types, TOML config, in-memory tab/session manager, triple-mode Handoff state machine (with Zero-Token Sleep), 3-action anti-loop circuit breaker, taint firewall, and `DeviceFormFactor` (`Desktop`, `Tablet`, `Phone`). | Free of GUI (`iced`/`egui`), concrete web engines (`blitz`/`boa_engine`), and desktop-only process/filesystem assumptions. |
+| `crates/web-engine` | `none` | `WebEngineBackend` trait, `PureRustWebEngine` (`html5ever` DOM/CSS cascade, `taffy` layout, `boa_engine` JS runtime, optional `adblock`), `MockWebEngine`, DOM/ARIA semantic graph, deterministic Merkle hashing & incremental `SemanticDiff`, Set-of-Mark overlays, and compatibility diagnostics. | Zero internal workspace dependencies; optional `js`, `layout`, and `adblock` (`MPL-2.0` isolated) Cargo features; compiles cleanly with `--no-default-features`. |
+| `crates/media-describer` | `none` | Object-safe async `MediaDescriber` trait and `MetadataFallbackDescriber` scaffolding (`Image`, `Video`, `Audio`). | Zero internal workspace dependencies and zero heavy ML dependencies; ready for `candle`/`symphonia` in Phase 6. |
+| `crates/file-normalizer` | `web-engine` | 4-channel document normalization bundle (`raw`, `markdown`, `semantic_graph`, `code_blocks`), `PlainTextNormalizer` (`text/plain`, `text/markdown`, `CodeSourceStyle::FencedMarkdown`), `HtmlNormalizer` (`text/html`, `application/xhtml+xml`, `PreTag`, `CodeTag`, `CssWhiteSpacePre`, `MonospaceEditor`), optional Pure-Rust converters (`yolowdoc`, `yolowpdf`, `ocrs`), and `Bm25ChunkIndex` (`tantivy`). | Preserves 100% code indentation across fenced Markdown, `<pre>`, `<code>`, CSS `white-space`, and monospace web editors; optional converters/search gated behind Cargo features (`documents`, `pdf`, `ocr`, `search`). |
+| `crates/browser-migrator` | `browser-core` | Bidirectional migration interfaces with explicit platform-gated Cargo features: portable JSON bundles via `JsonPortableMigrator` (all targets; TOML bundle serialization planned for Phase 5) and `desktop-profiles` local scraping scaffolding (desktop only). | Compiles cleanly with `--no-default-features` for Android/iOS without desktop FS or keyring assumptions; zero `toml` dependency in Phase 1. |
+| `crates/browser-ui` | `browser-core` | Responsive PC/Tablet/Phone layout breakpoints, unified touch/pointer/keyboard input abstraction, Handoff switch view model, granular settings model, and `HeadlessUiShell`. | Decoupled from concrete GUI toolkits (`iced`/`egui` planned for Phase 4). |
+| `crates/agent-mcp` | `browser-core`, `file-normalizer`, `web-engine` | Shared-state orchestration (`SharedStateOrchestrator`) for MCP (`rmcp`-ready traits), CDP bridge, and headless LLM web grounding endpoints. | Enforces Zero-Token Sleep (`WaitingForHuman`) and 3-action anti-loop circuit breaker; concrete `rmcp` transport wiring planned for Phase 3. |
+| `crates/browser-app` | `agent-mcp`, `browser-core`, `browser-migrator`, `browser-ui`, `file-normalizer`, `media-describer`, `web-engine` | Unified entrypoint (`src/lib.rs` + `src/main.rs`) supporting `Headless` and `Gui` mode state hot-swap and host-target embedding (`Desktop`, `Android`, `Ios`). | Phase 1 entrypoint currently wires `MockWebEngine`, `PlainTextNormalizer`, and `HeadlessUiShell` (no GUI window yet); full Phase 2+ engine/GUI wiring planned for Phases 4–5. |
+
+---
+
+## Roadmap: Implemented vs. Planned (Phases 1–6)
+
+| Phase | Status | Scope & Key Crates |
 | --- | --- | --- |
-| `crates/browser-core` | Core domain types, TOML config, in-memory tab/session manager, triple-mode Handoff state machine (with Zero-Token Sleep), 3-action anti-loop circuit breaker, taint firewall, and `DeviceFormFactor` (`Desktop`, `Tablet`, `Phone`). | Free of GUI (`iced`/`egui`), concrete web engines (`blitz`/`boa`), and desktop-only process/filesystem assumptions. |
-| `crates/web-engine` | `WebEngineBackend` trait, DOM/ARIA semantic graph, deterministic pure-Rust Merkle hashing & incremental `SemanticDiff`, Set-of-Mark overlays, and structured compatibility diagnostics. | Decoupled from concrete `blitz`/`boa_engine` implementations (Phase 2). |
-| `crates/file-normalizer` | 4-channel document normalization bundle (`raw`, `markdown`, `semantic_graph`, `code_blocks` with 100% indentation preservation) and `DocumentNormalizer` trait. | Preserves whitespace/indentation across `<pre>`, `<code>`, CSS `white-space: pre`, and monospace editors. |
-| `crates/agent-mcp` | Shared-state orchestration interfaces for MCP (`rmcp`-ready elicitation & subscriptions), CDP bridge, and headless LLM web grounding endpoints. | Enforces Zero-Token Sleep (`WaitingForHuman`) and 3-action circuit breaker on shared session state. |
-| `crates/browser-migrator` | Bidirectional migration interfaces with explicit platform-gated Cargo features: portable JSON/TOML bundles (all targets) and `desktop-profiles` local scraping (desktop only). | Compiles cleanly with `--no-default-features` for Android/iOS without desktop FS or keyring assumptions. |
-| `crates/media-describer` | Object-safe async `MediaDescriber` trait and metadata/alt-text description scaffolding (`Image`, `Video`, `Audio`). | Zero heavy runtime/ML dependencies in Phase 1; ready for `ocrs`/`candle`/`symphonia` in later phases. |
-| `crates/browser-ui` | Responsive PC/Tablet/Phone layout breakpoints, unified touch/pointer/keyboard input abstraction, Handoff switch view model, and granular settings model. | Decoupled from concrete GUI toolkits (`iced`/`egui`). |
-| `crates/browser-app` | Unified entrypoint (`src/lib.rs` + `src/main.rs`) supporting `Headless` and `Gui` modes with hot-swap and host-target embedding (`Desktop`, `Android`, `Ios`). | Library boundary allows desktop binaries and mobile host shells to embed the same browser core. |
+| **Phase 1** | **Implemented** | 8-crate Cargo workspace, `browser-core` (config, tab manager, Handoff state machine, Zero-Token Sleep, circuit breaker, taint firewall, device form factors), `browser-migrator` JSON portable bundles (`JsonPortableMigrator`) + `desktop-profiles` feature gate, `browser-ui` layout/input/handoff models + `HeadlessUiShell`, `agent-mcp` `SharedStateOrchestrator` traits & circuit breaker, `media-describer` `MetadataFallbackDescriber`, `browser-app` unified library/CLI entrypoint, and `deny.toml` Pure-Rust governance. |
+| **Phase 2** | **Implemented** | `web-engine` Pure-Rust engine (`PureRustWebEngine` with `html5ever`, `taffy`, `boa_engine`, optional `adblock`, Merkle semantic diffing, Set-of-Mark overlays) and `file-normalizer` 4-channel pipeline (`PlainTextNormalizer`, `HtmlNormalizer` with 100% indentation preservation across `<pre>`, `<code>`, CSS `white-space`, and monospace editors, optional `yolowdoc`/`yolowpdf`/`ocrs` converters, and `tantivy` `Bm25ChunkIndex`). |
+| **Phase 3** | **Planned** | `agent-mcp` concrete `rmcp` transport wiring (elicitation & resource subscriptions), live CDP bridge, and headless grounding server backed by `PureRustWebEngine`. |
+| **Phase 4** | **Planned** | `browser-ui` concrete GUI shell (`iced`/`egui`), GPU rendering (`wgpu`/`vello`), native desktop accessibility (`AccessKit`), and live Headless <-> GUI window hot-swap in `browser-app`. |
+| **Phase 5** | **Planned** | `browser-migrator` TOML bundle serialization and concrete desktop profile scrapers, full `PureRustWebEngine`/`HtmlNormalizer` integration in `browser-app`, and Android/iOS host shell embedding. |
+| **Phase 6** | **Planned** | `media-describer` local multimodal ML backends (`candle`, `symphonia`) for offline image/video/audio description and transcription. |
 
 ---
 
@@ -48,7 +66,7 @@ The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **
 - **Form-Factor & Breakpoints:** `browser-core::device::DeviceFormFactor` (`Desktop`, `Tablet`, `Phone`) and `browser-ui::layout::LayoutMode` adapt chrome placement (`TopAddressBar` on Desktop/Tablet, `BottomReachableBar` on Phone) and safe-area insets dynamically from viewport dimensions (`< 600px` Phone, `600..1024px` Tablet, `>= 1024px` Desktop).
 - **Embeddable App Boundary:** `browser-app` exposes a library crate (`BrowserApp`) so desktop executables (`src/main.rs`) and mobile host shells (Android JNI/NDK or iOS Swift/FFI) share the exact same runtime, tab state, and handoff machine.
 - **Platform-Gated Features:** `browser-migrator` splits functionality into:
-  - **Portable API (always enabled):** Cross-platform bookmarks, history, and settings import/export (`PortableMigrationBundle`) with zero desktop filesystem or OS keyring dependencies.
+  - **Portable API (always enabled):** Cross-platform bookmarks, history, and settings JSON import/export (`PortableMigrationBundle` via `JsonPortableMigrator`) with zero desktop filesystem or OS keyring dependencies.
   - **Desktop Local Profile Scraping (`feature = "desktop-profiles"`):** Enabled by default for desktop Linux/Windows/macOS builds; disabled cleanly via `--no-default-features` on mobile targets.
 
 ---
@@ -60,7 +78,7 @@ Governance is enforced via [`deny.toml`](./deny.toml):
 - **100% Pure Rust:** Zero C/C++ `-sys` crates in `Cargo.lock`. Known FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`) are explicitly denied in `[bans]`.
 - **Dependency Hygiene:** Workspace dependencies use `default-features = false` with minimal Pure-Rust features enabled explicitly.
 - **Permissive Licensing:** Only `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense` are globally allowed. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected.
-- **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `deny.toml` `[licenses.exceptions]` for future adblock (`adblock`) and audio (`symphonia`) components only.
+- **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `deny.toml` `[licenses.exceptions]` for optional adblock (`adblock`) and future audio (`symphonia`) components only.
 
 ---
 
@@ -80,9 +98,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Run all unit and workspace integration smoke tests
 cargo test --workspace
 
-# Run the unified application binary in Headless or GUI mode
+# Run the unified application binary:
+# - Default (no flags): selects ExecutionMode::Gui and prints a Phase 1 status line
+#   (does not launch a GUI window yet):
+#   Rust-browser Phase 1 initialized | host=Desktop mode=Gui layout=DesktopMultiPane tabs=1 desktop_profiles=true handoff="Human Mode"
+cargo run -p browser-app
+
+# - Headless mode (--headless): selects ExecutionMode::Headless and prints:
+#   Rust-browser Phase 1 initialized | host=Desktop mode=Headless layout=DesktopMultiPane tabs=1 desktop_profiles=true handoff="Headless Grounding"
 cargo run -p browser-app -- --headless
-cargo run -p browser-app -- --gui
+
+# Verify README documentation stays synced with Cargo manifests and browser-app CLI
+./scripts/check_docs_sync.sh
 
 # Verify Pure-Rust and license governance (requires cargo-deny)
 cargo deny check licenses bans

@@ -5,7 +5,7 @@ use crate::input::InputEvent;
 use crate::layout::{ResponsiveLayout, SafeAreaInsets};
 use crate::settings::GranularSettingsModel;
 
-/// Toolkit-agnostic UI shell boundary (`iced`/`egui` wired in Phase 2+).
+/// Toolkit-agnostic UI shell boundary (`iced`/`egui` wired in Phase 4).
 pub trait UiShell: Send + Sync {
     fn update_viewport(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets);
     fn layout(&self) -> ResponsiveLayout;

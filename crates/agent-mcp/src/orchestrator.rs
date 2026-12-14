@@ -7,8 +7,8 @@ use browser_core::{
     ActionSensitivity, AgentConfig, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode,
     CoreError, DefaultTaintFirewall, HandoffController, HandoffReason, HandoffState, HookDecision,
     InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook, MerkleCircuitBreaker,
-    NavigationPolicy, SkillManifest, SkillRegistry, TabId, TaintDecision, TaintFirewall,
-    TrustLevel, ValidatedUrl,
+    NavigationPolicy, RightsDecision, RightsMetadata, RightsPolicyEvaluator, SkillManifest,
+    SkillRegistry, TabId, TaintDecision, TaintFirewall, TrustLevel, ValidatedUrl,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
@@ -282,6 +282,7 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     handoff: HandoffController,
     taint_firewall: Box<dyn TaintFirewall>,
     navigation_policy: NavigationPolicy,
+    rights_evaluator: RightsPolicyEvaluator,
     normalizer: Box<dyn DocumentNormalizer>,
     hook_bus: InMemoryHookBus,
     skill_registry: InMemorySkillRegistry,
@@ -378,6 +379,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             handoff: HandoffController::new(initial_mode, zero_token_sleep),
             taint_firewall: Box::new(taint_firewall),
             navigation_policy,
+            rights_evaluator: RightsPolicyEvaluator::default(),
             normalizer: Box::new(PlainTextNormalizer),
             hook_bus: InMemoryHookBus::with_enabled(hooks_enabled),
             skill_registry: InMemorySkillRegistry::new(),
@@ -458,6 +460,25 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     pub fn with_navigation_policy(mut self, policy: NavigationPolicy) -> Self {
         self.navigation_policy = policy;
         self
+    }
+
+    /// Overrides the configured [`RightsPolicyEvaluator`] used to enforce `robots.txt`,
+    /// `tdmrep.json`, and page-level rights/TDM opt-outs.
+    #[must_use]
+    pub fn with_rights_evaluator(mut self, evaluator: RightsPolicyEvaluator) -> Self {
+        self.rights_evaluator = evaluator;
+        self
+    }
+
+    /// Replaces the configured [`RightsPolicyEvaluator`] at runtime.
+    pub fn set_rights_evaluator(&mut self, evaluator: RightsPolicyEvaluator) {
+        self.rights_evaluator = evaluator;
+    }
+
+    /// Returns a shared reference to the configured [`RightsPolicyEvaluator`].
+    #[must_use]
+    pub const fn rights_evaluator(&self) -> &RightsPolicyEvaluator {
+        &self.rights_evaluator
     }
 
     /// Overrides the configured [`InMemoryHookBus`].
@@ -550,6 +571,71 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 CoreError::NavigationBlocked(reason) => AgentError::NavigationBlocked(reason),
                 other => AgentError::Core(other),
             })
+    }
+
+    const fn current_control_mode(&self) -> ControlMode {
+        match self.handoff.state() {
+            HandoffState::Active { mode } => mode,
+            HandoffState::WaitingForHuman { previous_mode, .. } => previous_mode,
+        }
+    }
+
+    /// Evaluates the configured [`RightsPolicyEvaluator`] for `url` and optional page-level
+    /// [`RightsMetadata`] under the orchestrator's active [`ControlMode`].
+    ///
+    /// Interactive [`ControlMode::HumanGui`] is never blocked by crawler or TDM opt-outs.
+    #[must_use]
+    pub fn evaluate_rights_for_url(
+        &self,
+        url: &str,
+        page_metadata: Option<&RightsMetadata>,
+    ) -> RightsDecision {
+        self.rights_evaluator
+            .evaluate_url(url, self.current_control_mode(), page_metadata)
+    }
+
+    fn enforce_rights_policy(
+        &self,
+        url: &str,
+        page_metadata: Option<&RightsMetadata>,
+    ) -> Result<RightsDecision, AgentError> {
+        match self.evaluate_rights_for_url(url, page_metadata) {
+            RightsDecision::BlockAutomatedIngestion { reason } => {
+                Err(AgentError::RightsOptOutBlocked { reason })
+            }
+            decision => Ok(decision),
+        }
+    }
+
+    /// Navigates interactively on behalf of a human operator in [`ControlMode::HumanGui`]
+    /// (or during human intervention).
+    ///
+    /// Enforces [`NavigationPolicy`] (scheme/SSRF protection), but is never blocked by automated
+    /// crawler (`robots.txt`) or Text and Data Mining (`tdmrep.json`, `noai`) opt-outs.
+    pub fn navigate_human(
+        &mut self,
+        url: &str,
+        tab_id: Option<TabId>,
+    ) -> Result<String, AgentError> {
+        let target_tab = self.resolve_tab_id(tab_id)?;
+        let validated = self.validate_navigation_url(url)?;
+        // Interactive human browsing in ControlMode::HumanGui is never blocked by crawler/TDM opt-outs.
+        let _ = self
+            .rights_evaluator
+            .evaluate_url(validated.as_str(), ControlMode::HumanGui, None);
+        self.engine.navigate(validated.as_str())?;
+        let current_url = self.engine.current_url().to_owned();
+        let new_origin = extract_origin(&current_url);
+        let current = self.engine.extract_semantic_graph();
+        let tab = self
+            .tabs
+            .get_mut(&target_tab)
+            .expect("resolved tab exists");
+        tab.last_url = current_url.clone();
+        tab.last_origin = new_origin;
+        tab.last_graph = current;
+        tab.last_diff = None;
+        Ok(current_url)
     }
 
     /// Transitions the active [`ControlMode`] and synchronizes MCP resource subscription pause flags.
@@ -750,6 +836,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                     self.config.incremental_semantic_diff,
                 )?;
                 let max_diff_nodes = parse_max_diff_nodes(&call.arguments)?;
+                self.enforce_rights_policy(validated.as_str(), None)?;
                 self.dispatch_hook(
                     LifecycleEvent::OnNavigate {
                         tab_id: target_tab,
@@ -760,6 +847,9 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                 )?;
                 self.engine.navigate(validated.as_str())?;
                 let current_url = self.engine.current_url().to_owned();
+                if current_url != validated.as_str() {
+                    self.enforce_rights_policy(&current_url, None)?;
+                }
                 let new_origin = extract_origin(&current_url);
                 let current = self.engine.extract_semantic_graph();
                 if include_diff {
@@ -1070,6 +1160,7 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
                 let validated = validated_nav_url.ok_or_else(|| {
                     AgentError::Protocol("Page.navigate requires `url`".to_owned())
                 })?;
+                self.enforce_rights_policy(validated.as_str(), None)?;
                 self.dispatch_hook(
                     LifecycleEvent::OnNavigate {
                         tab_id: target_tab,
@@ -1080,6 +1171,9 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
                 )?;
                 self.engine.navigate(validated.as_str())?;
                 let current_url = self.engine.current_url().to_owned();
+                if current_url != validated.as_str() {
+                    self.enforce_rights_policy(&current_url, None)?;
+                }
                 let new_origin = extract_origin(&current_url);
                 let current = self.engine.extract_semantic_graph();
                 let root_hash = current.merkle_root_hash();
@@ -1123,6 +1217,7 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
 
         let sensitivity = classify_grounding_request(&request);
         self.enforce_taint_policy(request.trust, sensitivity, target_tab)?;
+        self.enforce_rights_policy(validated.as_str(), None)?;
 
         self.dispatch_hook(
             LifecycleEvent::OnNavigate {
@@ -1154,7 +1249,7 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
         )?;
         self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
 
-        let normalized_bundle = build_page_text_for_normalization(&current).and_then(|content| {
+        let mut normalized_bundle = build_page_text_for_normalization(&current).and_then(|content| {
             self.normalizer
                 .normalize(&NormalizationInput {
                     source_uri: current_url.clone(),
@@ -1163,6 +1258,18 @@ impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
                 })
                 .ok()
         });
+
+        let page_rights = normalized_bundle
+            .as_ref()
+            .and_then(|bundle| bundle.rights_metadata.as_ref());
+        if current_url != validated.as_str() || page_rights.is_some() {
+            let decision = self.enforce_rights_policy(&current_url, page_rights)?;
+            if decision == RightsDecision::DisallowImageAi {
+                if let Some(bundle) = normalized_bundle.as_mut() {
+                    bundle.images.clear();
+                }
+            }
+        }
 
         let tab = self
             .tabs
@@ -2850,5 +2957,294 @@ mod tests {
             "real semantic DomMutation must reset the 3-action circuit breaker"
         );
         assert!(orch.pending_elicitation().is_none());
+    }
+
+    #[test]
+    fn rights_policy_gate_blocks_robots_and_tdmrep_across_mcp_cdp_and_grounding() {
+        use std::sync::Arc;
+
+        use browser_core::{DEFAULT_RIGHTS_USER_AGENT, OfflineRightsFetcher, OriginRightsBundle};
+
+        let fetcher = OfflineRightsFetcher::new()
+            .with_origin(
+                "https://blocked.example",
+                OriginRightsBundle {
+                    robots_txt: Some("User-agent: *\nDisallow: /private/\nAllow: /public/\n".to_owned()),
+                    tdmrep_json: Some(
+                        r#"[{"location":"/tdm-reserved/","tdm-reservation":1,"tdm-policy":"https://blocked.example/policy"}]"#
+                            .to_owned(),
+                    ),
+                },
+            );
+
+        for mode in [
+            ControlMode::AutonomousAgent,
+            ControlMode::HeadlessGrounding,
+            ControlMode::Collaborative,
+        ] {
+            let evaluator =
+                RightsPolicyEvaluator::new(DEFAULT_RIGHTS_USER_AGENT, Arc::new(fetcher.clone()));
+            let mut orch =
+                SharedStateOrchestrator::new(MockWebEngine::new(), mode).with_rights_evaluator(evaluator);
+            let initial_url = orch.engine.current_url().to_owned();
+
+            // 1. Disallowed robots.txt path blocked across MCP, CDP, and Grounding.
+            let mcp_robots_err = orch
+                .handle_tool_call(McpToolCall::navigate(
+                    "https://blocked.example/private/secret",
+                    TrustLevel::UserDirect,
+                ))
+                .expect_err("MCP navigate must block robots.txt-disallowed path");
+            assert!(
+                matches!(mcp_robots_err, AgentError::RightsOptOutBlocked { .. }),
+                "expected RightsOptOutBlocked for MCP robots.txt in {mode:?}, got {mcp_robots_err:?}"
+            );
+
+            let cdp_robots_err = orch
+                .dispatch_cdp(CdpCommand {
+                    id: 10,
+                    method: "Page.navigate".to_owned(),
+                    params: json!({ "url": "https://blocked.example/private/secret" }),
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                })
+                .expect_err("CDP Page.navigate must block robots.txt-disallowed path");
+            assert!(
+                matches!(cdp_robots_err, AgentError::RightsOptOutBlocked { .. }),
+                "expected RightsOptOutBlocked for CDP robots.txt in {mode:?}, got {cdp_robots_err:?}"
+            );
+
+            let ground_robots_err = orch
+                .ground(GroundingRequest {
+                    url: "https://blocked.example/private/secret".to_owned(),
+                    include_set_of_mark: false,
+                    viewport_width: 1280,
+                    viewport_height: 720,
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                })
+                .expect_err("GroundingEndpoint::ground must block robots.txt-disallowed path");
+            assert!(
+                matches!(ground_robots_err, AgentError::RightsOptOutBlocked { .. }),
+                "expected RightsOptOutBlocked for ground robots.txt in {mode:?}, got {ground_robots_err:?}"
+            );
+
+            // 2. TDM-reserved path blocked across MCP, CDP, and Grounding.
+            let mcp_tdm_err = orch
+                .handle_tool_call(McpToolCall::navigate(
+                    "https://blocked.example/tdm-reserved/article",
+                    TrustLevel::UserDirect,
+                ))
+                .expect_err("MCP navigate must block tdmrep.json-reserved path");
+            assert!(matches!(mcp_tdm_err, AgentError::RightsOptOutBlocked { .. }));
+
+            let cdp_tdm_err = orch
+                .dispatch_cdp(CdpCommand {
+                    id: 11,
+                    method: "Page.navigate".to_owned(),
+                    params: json!({ "url": "https://blocked.example/tdm-reserved/article" }),
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                })
+                .expect_err("CDP Page.navigate must block tdmrep.json-reserved path");
+            assert!(matches!(cdp_tdm_err, AgentError::RightsOptOutBlocked { .. }));
+
+            let ground_tdm_err = orch
+                .ground(GroundingRequest {
+                    url: "https://blocked.example/tdm-reserved/article".to_owned(),
+                    include_set_of_mark: false,
+                    viewport_width: 1280,
+                    viewport_height: 720,
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                })
+                .expect_err("GroundingEndpoint::ground must block tdmrep.json-reserved path");
+            assert!(matches!(ground_tdm_err, AgentError::RightsOptOutBlocked { .. }));
+
+            // Engine never navigated to any blocked URL.
+            assert_eq!(orch.engine.current_url(), initial_url);
+
+            // 3. Permitted path succeeds across MCP, CDP, and Grounding.
+            let mcp_ok = orch
+                .handle_tool_call(McpToolCall::navigate(
+                    "https://blocked.example/public/docs",
+                    TrustLevel::UserDirect,
+                ))
+                .expect("permitted path must succeed via MCP");
+            assert!(mcp_ok.success);
+
+            let cdp_ok = orch
+                .dispatch_cdp(CdpCommand {
+                    id: 12,
+                    method: "Page.navigate".to_owned(),
+                    params: json!({ "url": "https://blocked.example/public/api" }),
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                })
+                .expect("permitted path must succeed via CDP");
+            assert_eq!(cdp_ok.result["url"], "https://blocked.example/public/api");
+
+            let ground_ok = orch
+                .ground(GroundingRequest {
+                    url: "https://blocked.example/public/guide".to_owned(),
+                    include_set_of_mark: false,
+                    viewport_width: 1280,
+                    viewport_height: 720,
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                })
+                .expect("permitted path must succeed via GroundingEndpoint");
+            assert_eq!(ground_ok.url, "https://blocked.example/public/guide");
+        }
+    }
+
+    #[test]
+    fn grounding_blocks_when_normalized_bundle_carries_noai_or_tdm_reservation() {
+        use file_normalizer::{MediaManifestEntry, NormalizedBundle, NormalizerError};
+
+        struct RightsInjectingNormalizer {
+            rights: RightsMetadata,
+        }
+
+        impl DocumentNormalizer for RightsInjectingNormalizer {
+            fn supports_mime(&self, mime_type: &str) -> bool {
+                PlainTextNormalizer.supports_mime(mime_type)
+            }
+
+            fn normalize(
+                &self,
+                input: &NormalizationInput,
+            ) -> Result<NormalizedBundle, NormalizerError> {
+                let mut bundle = PlainTextNormalizer.normalize(input)?;
+                bundle.images.push(MediaManifestEntry {
+                    uri: "https://example.org/hero.png".to_owned(),
+                    alt_text: Some("Hero".to_owned()),
+                    mime_type: "image/png".to_owned(),
+                });
+                bundle.rights_metadata = Some(self.rights.clone());
+                Ok(bundle)
+            }
+        }
+
+        // 1. `noai` blocks GroundingResponse fail-closed.
+        let mut noai_meta = RightsMetadata::default();
+        noai_meta.apply_meta_tag("robots", "noai", browser_core::DEFAULT_RIGHTS_USER_AGENT);
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::HeadlessGrounding)
+                .with_normalizer(RightsInjectingNormalizer { rights: noai_meta });
+        let err = orch
+            .ground(GroundingRequest {
+                url: "https://publisher.example/noai-article".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: None,
+            })
+            .expect_err("bundle with noai rights_metadata must fail closed");
+        assert!(
+            matches!(err, AgentError::RightsOptOutBlocked { ref reason } if reason.contains("noai")),
+            "expected RightsOptOutBlocked mentioning noai, got {err:?}"
+        );
+
+        // 2. `tdm-reservation=1` blocks GroundingResponse fail-closed.
+        let mut tdm_meta = RightsMetadata::default();
+        tdm_meta.apply_meta_tag(
+            "tdm-reservation",
+            "1",
+            browser_core::DEFAULT_RIGHTS_USER_AGENT,
+        );
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::HeadlessGrounding)
+                .with_normalizer(RightsInjectingNormalizer { rights: tdm_meta });
+        let err = orch
+            .ground(GroundingRequest {
+                url: "https://publisher.example/tdm-article".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: None,
+            })
+            .expect_err("bundle with tdm-reservation=1 rights_metadata must fail closed");
+        assert!(
+            matches!(err, AgentError::RightsOptOutBlocked { ref reason } if reason.contains("tdm-reservation=1")),
+            "expected RightsOptOutBlocked mentioning tdm-reservation=1, got {err:?}"
+        );
+
+        // 3. `noimageai` permits text grounding but redacts bundle images.
+        let mut noimageai_meta = RightsMetadata::default();
+        noimageai_meta.apply_meta_tag(
+            "robots",
+            "noimageai",
+            browser_core::DEFAULT_RIGHTS_USER_AGENT,
+        );
+        let mut orch =
+            SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::HeadlessGrounding)
+                .with_normalizer(RightsInjectingNormalizer {
+                    rights: noimageai_meta,
+                });
+        let resp = orch
+            .ground(GroundingRequest {
+                url: "https://publisher.example/gallery".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: None,
+            })
+            .expect("noimageai should allow textual grounding");
+        let bundle = resp
+            .normalized_bundle
+            .expect("normalized_bundle should be present");
+        assert!(
+            bundle.images.is_empty(),
+            "noimageai must redact normalized_bundle images"
+        );
+    }
+
+    #[test]
+    fn human_gui_mode_is_never_blocked_by_robots_or_tdm_opt_outs() {
+        use std::sync::Arc;
+
+        use browser_core::{DEFAULT_RIGHTS_USER_AGENT, OfflineRightsFetcher, OriginRightsBundle};
+
+        let fetcher = OfflineRightsFetcher::new().with_origin(
+            "https://publisher.example",
+            OriginRightsBundle {
+                robots_txt: Some("User-agent: *\nDisallow: /\n".to_owned()),
+                tdmrep_json: Some(r#"[{"location":"/","tdm-reservation":1}]"#.to_owned()),
+            },
+        );
+        let evaluator = RightsPolicyEvaluator::new(DEFAULT_RIGHTS_USER_AGENT, Arc::new(fetcher));
+        let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::HumanGui);
+        orch.set_rights_evaluator(evaluator);
+
+        let mut noai_meta = RightsMetadata::default();
+        noai_meta.apply_meta_tag("robots", "noai", DEFAULT_RIGHTS_USER_AGENT);
+        assert_eq!(
+            orch.evaluate_rights_for_url("https://publisher.example/article", Some(&noai_meta)),
+            RightsDecision::Allow
+        );
+
+        let landed = orch
+            .navigate_human("https://publisher.example/article", None)
+            .expect("interactive HumanGui navigation must not be blocked by robots.txt/tdmrep.json");
+        assert_eq!(landed, "https://publisher.example/article");
+        assert_eq!(orch.engine.current_url(), "https://publisher.example/article");
+
+        // Switching to AutonomousAgent and attempting automated grounding of the same URL blocks.
+        orch.switch_control_mode(ControlMode::AutonomousAgent);
+        let err = orch
+            .ground(GroundingRequest {
+                url: "https://publisher.example/article".to_owned(),
+                include_set_of_mark: false,
+                viewport_width: 1280,
+                viewport_height: 720,
+                trust: TrustLevel::UserDirect,
+                tab_id: None,
+            })
+            .expect_err("automated grounding must still block opted-out URL after HumanGui browse");
+        assert!(matches!(err, AgentError::RightsOptOutBlocked { .. }));
     }
 }

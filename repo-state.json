@@ -9,7 +9,8 @@
     "browser-migrator",
     "media-describer",
     "browser-ui",
-    "browser-app"
+    "browser-app",
+    "browser-app-ffi"
   ],
   "governance_files": [
     "Cargo.toml",

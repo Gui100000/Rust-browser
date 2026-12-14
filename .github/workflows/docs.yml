@@ -55,6 +55,7 @@ jobs:
               "crates/browser-migrator/README.md",
               "crates/browser-ui/README.md",
               "crates/browser-app/README.md",
+              "crates/browser-app-ffi/README.md",
           ]
 
           missing = [path for path in required_files if not Path(path).is_file()]

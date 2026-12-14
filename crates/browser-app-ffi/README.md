@@ -1,0 +1,52 @@
+# `browser-app-ffi`
+
+Pure-Rust, panic-safe **C-ABI FFI bridge** for embedding [`browser-app`](../browser-app/README.md) in Desktop, Android (JNI/NDK), and iOS (Swift/Objective-C) host shells.
+
+> **Status:** Exposes `rlib`, `staticlib`, and `cdylib` library artifacts alongside a checked-in C99 header at [`include/browser_app_ffi.h`](./include/browser_app_ffi.h) with zero additional third-party dependencies. Full Kotlin/AAR and Swift/XCFramework packaging remains planned for Phase 5.
+
+## Internal Workspace Dependencies
+
+- [`browser-app`](../browser-app/README.md) (`default-features = false`)
+- [`browser-core`](../browser-core/README.md)
+- [`browser-ui`](../browser-ui/README.md)
+
+## Cargo Features
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `desktop-profiles` | No | Opts into `browser-app/desktop-profiles` for desktop embeddings. Omit (or pass `--no-default-features`) on Android and iOS builds. |
+
+## Exported C-ABI Entrypoints
+
+All functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
+
+| Symbol | Responsibility |
+| --- | --- |
+| `browser_app_create` | Allocates an opaque `BrowserAppHandle` for `Desktop` (`0`), `Android` (`1`), or `Ios` (`2`). |
+| `browser_app_destroy` | Destroys a `BrowserAppHandle` created by `browser_app_create`. |
+| `browser_app_hot_swap_mode` | Hot-swaps between `Headless` (`0`) and `Gui` (`1`) without losing tabs. |
+| `browser_app_handle_viewport_resize` | Updates logical viewport dimensions, scale factor, and mobile `SafeAreaInsets`. |
+| `browser_app_open_tab` | Validates a UTF-8 URL against `NavigationPolicy` and opens a new tab. |
+| `browser_app_close_tab` | Closes an open tab by numeric tab ID. |
+| `browser_app_status_summary_json` | Serializes `AppStatusSummary` as a heap-allocated UTF-8 JSON C string. |
+| `browser_app_string_free` | Frees a UTF-8 C string returned by `browser_app_status_summary_json`. |
+
+## Header Maintenance Note
+
+`include/browser_app_ffi.h` is maintained directly as a checked-in C99 header and verified against the Rust exports by `tests/c_header_sync.rs`. If contributors run `cbindgen` externally to inspect or regenerate bindings, keep it strictly outside `Cargo.toml` so its `MPL-2.0` license never enters the Cargo dependency graph.
+
+## Verification Commands
+
+```bash
+cargo check -p browser-app-ffi --no-default-features
+cargo test -p browser-app-ffi --no-default-features
+cargo build -p browser-app-ffi --no-default-features
+cargo clippy -p browser-app-ffi --all-targets --no-default-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc -p browser-app-ffi --no-deps
+```
+
+## Related Documentation
+
+- [`docs/cross-device.md`](../../docs/cross-device.md)
+- [`docs/architecture.md`](../../docs/architecture.md)
+- [`docs/roadmap.md`](../../docs/roadmap.md)

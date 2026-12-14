@@ -39,6 +39,7 @@ A **100% Pure Rust** AI-native hybrid browser designed for **PC, Tablet, and Pho
 - [`browser-migrator`](./crates/browser-migrator/README.md) — Cross-platform JSON portable migration (`JsonPortableMigrator`) and feature-gated `desktop-profiles` scraping.
 - [`browser-ui`](./crates/browser-ui/README.md) — Responsive PC/Tablet/Phone layout breakpoints, unified input, Handoff switch view model, and `HeadlessUiShell`.
 - [`browser-app`](./crates/browser-app/README.md) — Embeddable `BrowserApp` library and unified Headless + GUI desktop CLI entrypoint.
+- [`browser-app-ffi`](./crates/browser-app-ffi/README.md) — Panic-safe C-ABI FFI bridge (`rlib`, `staticlib`, `cdylib`) and C99 header (`include/browser_app_ffi.h`) for Desktop, Android, and iOS host shells.
 
 ---
 
@@ -81,6 +82,7 @@ The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **
 | `crates/browser-ui` | `browser-core` | Responsive PC/Tablet/Phone layout breakpoints, unified touch/pointer/keyboard input abstraction, Handoff switch view model, granular settings model, and `HeadlessUiShell`. | Decoupled from concrete GUI toolkits (`iced`/`egui` planned for Phase 4). |
 | `crates/agent-mcp` | `browser-core`, `file-normalizer`, `web-engine` | Shared-state orchestration (`SharedStateOrchestrator`) for MCP (`rmcp`-ready traits), CDP bridge, and headless LLM web grounding endpoints. | Enforces Zero-Token Sleep (`WaitingForHuman`) and 3-action anti-loop circuit breaker; concrete `rmcp` transport wiring planned for Phase 3. |
 | `crates/browser-app` | `agent-mcp`, `browser-core`, `browser-migrator`, `browser-ui`, `file-normalizer`, `media-describer`, `web-engine` | Unified entrypoint (`src/lib.rs` + `src/main.rs`) supporting `Headless` and `Gui` mode state hot-swap and host-target embedding (`Desktop`, `Android`, `Ios`). | Phase 1 entrypoint currently wires `MockWebEngine`, `PlainTextNormalizer`, and `HeadlessUiShell` (no GUI window yet); full Phase 2+ engine/GUI wiring planned for Phases 4–5. |
+| `crates/browser-app-ffi` | `browser-app`, `browser-core`, `browser-ui` | Pure-Rust, panic-safe C-ABI FFI bridge (`rlib`, `staticlib`, `cdylib`) over an opaque `BrowserAppHandle` with checked-in C99 header (`include/browser_app_ffi.h`). | Zero new third-party dependencies; defaults to minimal portable features (`default = []`) so Android/iOS host shells link cleanly without desktop filesystem scraping. |
 
 ---
 

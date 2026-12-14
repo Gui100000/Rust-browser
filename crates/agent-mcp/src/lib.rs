@@ -56,9 +56,9 @@ pub use orchestrator::{
     SharedStateOrchestrator, MAX_ACTIVE_HANDOFF_TICKETS, MAX_SUBSCRIPTION_EVENTS,
 };
 pub use protocol::{
-    AgentError, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities, GroundingEndpoint,
-    GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor, InputRequestMode,
-    McpElicitationRequest, McpResourceSubscription, McpServerInterface, McpToolCall,
-    McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionEventKind, SubscriptionFilter,
-    MAX_HANDOFF_WAIT_CAP_SECS,
+    AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
+    GroundingEndpoint, GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor,
+    InputRequestMode, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
+    McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionEventKind,
+    SubscriptionFilter, MAX_HANDOFF_WAIT_CAP_SECS,
 };

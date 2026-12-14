@@ -4,21 +4,23 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use browser_core::{
-    ActionSensitivity, AgentConfig, AntiLoopCircuitBreaker, CircuitBreakerStatus, ControlMode,
-    CoreError, DefaultTaintFirewall, HandoffController, HandoffReason, HandoffState, HookDecision,
-    InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LifecycleHook, MerkleCircuitBreaker,
-    NavigationPolicy, RightsDecision, RightsMetadata, RightsPolicyEvaluator, SkillManifest,
-    SkillRegistry, TabId, TaintDecision, TaintFirewall, TrustLevel, ValidatedUrl,
+    ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
+    AuditEventKind, AuditOutcome, AuditRecord, AuditSink, CircuitBreakerStatus, ControlMode,
+    CoreError, DefaultTaintFirewall, HandoffController, HandoffReason, HandoffResolution,
+    HandoffState, HookDecision, InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry,
+    LifecycleEvent, LifecycleHook, MerkleCircuitBreaker, NavigationPolicy, RightsDecision,
+    RightsMetadata, RightsPolicyEvaluator, SkillManifest, SkillRegistry, TabId, TaintDecision,
+    TaintFirewall, TrustLevel, ValidatedUrl,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
 use web_engine::{CompatibilityDiagnostic, SemanticDiff, SemanticGraph, WebEngineBackend};
 
 use crate::protocol::{
-    AgentError, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities, GroundingEndpoint,
-    GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor, InputRequestMode,
-    McpElicitationRequest, McpResourceSubscription, McpServerInterface, McpToolCall,
-    McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionFilter,
+    AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
+    GroundingEndpoint, GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor,
+    InputRequestMode, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
+    McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionFilter,
     MAX_HANDOFF_WAIT_CAP_SECS,
 };
 
@@ -41,6 +43,30 @@ pub const DEFAULT_MAX_DIFF_NODES: usize = 256;
 pub const HARD_MAX_DIFF_NODES: usize = 2048;
 
 const ALLOWED_RESOURCE_SCHEME: &str = "browser://";
+
+const DEFAULT_AGENT_DISCLOSURE_NAME: &str = "RustBrowserAgent";
+
+fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
+    match err {
+        AgentError::HumanApprovalRequired(_) | AgentError::CircuitBreakerTripped => {
+            AuditOutcome::HumanApprovalRequired
+        }
+        AgentError::TaintDenied(reason)
+        | AgentError::NavigationBlocked(reason)
+        | AgentError::HookBlocked(reason)
+        | AgentError::RightsOptOutBlocked { reason } => AuditOutcome::Denied {
+            reason: reason.clone(),
+        },
+        AgentError::ZeroTokenSleepActive => AuditOutcome::Denied {
+            reason: "zero-token sleep active".to_owned(),
+        },
+        AgentError::Core(_) | AgentError::Engine(_) | AgentError::Protocol(_) => {
+            AuditOutcome::Error {
+                message: err.to_string(),
+            }
+        }
+    }
+}
 
 fn parse_optional_bool(
     arguments: &serde_json::Value,
@@ -354,6 +380,7 @@ pub struct SharedStateOrchestrator<E: WebEngineBackend> {
     navigation_policy: NavigationPolicy,
     rights_evaluator: RightsPolicyEvaluator,
     normalizer: Box<dyn DocumentNormalizer>,
+    audit_sink: Box<dyn AuditSink>,
     hook_bus: InMemoryHookBus,
     skill_registry: InMemorySkillRegistry,
     skills_enabled: bool,
@@ -457,6 +484,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             navigation_policy,
             rights_evaluator: RightsPolicyEvaluator::default(),
             normalizer: Box::new(PlainTextNormalizer),
+            audit_sink: Box::new(InMemoryAuditSink::default()),
             hook_bus: InMemoryHookBus::with_enabled(hooks_enabled),
             skill_registry: InMemorySkillRegistry::new(),
             skills_enabled,
@@ -479,6 +507,89 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     pub fn with_normalizer<N: DocumentNormalizer + 'static>(mut self, normalizer: N) -> Self {
         self.normalizer = Box::new(normalizer);
         self
+    }
+
+    /// Overrides the configured non-pausable compliance [`AuditSink`].
+    ///
+    /// Unlike [`InMemoryHookBus`], the audit sink is never paused during Zero-Token Sleep.
+    #[must_use]
+    pub fn with_audit_sink<S: AuditSink + 'static>(mut self, sink: S) -> Self {
+        self.audit_sink = Box::new(sink);
+        self
+    }
+
+    /// Returns a shared reference to the non-pausable compliance [`AuditSink`].
+    #[must_use]
+    pub fn audit_sink(&self) -> &dyn AuditSink {
+        self.audit_sink.as_ref()
+    }
+
+    /// Returns a point-in-time snapshot of all recorded compliance [`AuditRecord`] entries.
+    #[must_use]
+    pub fn audit_records(&self) -> Vec<AuditRecord> {
+        self.audit_sink.snapshot()
+    }
+
+    /// Returns structured outbound AI [`AgentDisclosure`] metadata when the orchestrator is
+    /// actively operating in an autonomous or collaborative mode (`AutonomousAgent`,
+    /// `HeadlessGrounding`, or `Collaborative`), and `None` in [`ControlMode::HumanGui`] or
+    /// while paused in [`HandoffState::WaitingForHuman`].
+    #[must_use]
+    pub fn active_agent_disclosure(&self) -> Option<AgentDisclosure> {
+        match self.handoff.state() {
+            HandoffState::Active {
+                mode: ControlMode::AutonomousAgent,
+            } => Some(AgentDisclosure::new(
+                DEFAULT_AGENT_DISCLOSURE_NAME,
+                env!("CARGO_PKG_VERSION"),
+                ActorIdentity::AutonomousAgent {
+                    agent_id: "shared-state-orchestrator".to_owned(),
+                },
+            )),
+            HandoffState::Active {
+                mode: ControlMode::HeadlessGrounding,
+            } => Some(AgentDisclosure::new(
+                DEFAULT_AGENT_DISCLOSURE_NAME,
+                env!("CARGO_PKG_VERSION"),
+                ActorIdentity::HeadlessGrounding {
+                    client_id: "headless-grounding".to_owned(),
+                },
+            )),
+            HandoffState::Active {
+                mode: ControlMode::Collaborative,
+            } => Some(AgentDisclosure::new(
+                DEFAULT_AGENT_DISCLOSURE_NAME,
+                env!("CARGO_PKG_VERSION"),
+                ActorIdentity::AutonomousAgent {
+                    agent_id: "collaborative-agent".to_owned(),
+                },
+            )),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            }
+            | HandoffState::WaitingForHuman { .. } => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit(
+        &self,
+        actor: ActorIdentity,
+        trust: TrustLevel,
+        correlation_id: Option<&str>,
+        tab_id: Option<TabId>,
+        event: AuditEventKind,
+        outcome: AuditOutcome,
+        summary: impl Into<String>,
+    ) {
+        let mut record = AuditRecord::new(actor, trust, event, outcome, summary);
+        if let Some(id) = correlation_id {
+            record = record.with_correlation_id(id);
+        }
+        if let Some(tab) = tab_id {
+            record = record.with_tab_id(tab);
+        }
+        self.audit_sink.record(record);
     }
 
     /// Registers an isolated per-tab runtime context if not already present.
@@ -799,16 +910,84 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     ///   `supports_input_required == true`) or [`McpToolOutcome::WaitingForHumanFallback`]
     ///   (for minimal clients).
     pub fn call_tool_v2(&mut self, call: McpToolCall) -> Result<McpToolOutcome, AgentError> {
+        let actor = call.effective_actor();
+        let trust = call.trust;
+        let correlation_id = call.correlation_id.clone();
+        let tool_name = call.tool_name.clone();
+        let requested_tab = call.tab_id;
+
         match call.tool_name.as_str() {
-            "handoff_status" => return self.handle_handoff_status(call),
-            "resume_handoff" => return self.handle_resume_handoff(call),
+            "handoff_status" => {
+                let result = self.handle_handoff_status(call);
+                let outcome = match &result {
+                    Ok(_) => AuditOutcome::Allowed,
+                    Err(err) => audit_outcome_for_error(err),
+                };
+                self.record_audit(
+                    actor,
+                    trust,
+                    correlation_id.as_deref(),
+                    requested_tab.or(Some(self.active_tab_id)),
+                    AuditEventKind::McpToolCall,
+                    outcome,
+                    "mcp v2 tool `handoff_status`",
+                );
+                return result;
+            }
+            "resume_handoff" => {
+                let result = self.handle_resume_handoff(call);
+                let outcome = match &result {
+                    Ok(McpToolOutcome::Complete(_)) => AuditOutcome::Allowed,
+                    Ok(
+                        McpToolOutcome::InputRequired { .. }
+                        | McpToolOutcome::WaitingForHumanFallback { .. },
+                    ) => AuditOutcome::HumanApprovalRequired,
+                    Err(err) => audit_outcome_for_error(err),
+                };
+                self.record_audit(
+                    actor,
+                    trust,
+                    correlation_id.as_deref(),
+                    requested_tab.or(Some(self.active_tab_id)),
+                    AuditEventKind::McpToolCall,
+                    outcome,
+                    "mcp v2 tool `resume_handoff`",
+                );
+                return result;
+            }
             _ => {}
         }
 
-        let target_tab = self.resolve_tab_id(call.tab_id)?;
+        let target_tab = match self.resolve_tab_id(call.tab_id) {
+            Ok(tab) => tab,
+            Err(err) => {
+                self.record_audit(
+                    actor,
+                    trust,
+                    correlation_id.as_deref(),
+                    requested_tab,
+                    AuditEventKind::McpToolCall,
+                    audit_outcome_for_error(&err),
+                    format!("mcp v2 tool `{tool_name}` failed tab resolution"),
+                );
+                return Err(err);
+            }
+        };
 
         if matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. }) {
             let ticket = self.current_or_issued_ticket_for_waiting(target_tab);
+            self.record_audit(
+                actor,
+                trust,
+                correlation_id.as_deref(),
+                Some(target_tab),
+                AuditEventKind::McpToolCall,
+                AuditOutcome::HumanApprovalRequired,
+                format!(
+                    "mcp v2 tool `{tool_name}` paused under WaitingForHuman (ticket={})",
+                    ticket.handoff_id
+                ),
+            );
             return Ok(self.build_handoff_outcome(ticket));
         }
 
@@ -1034,13 +1213,53 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         url: &str,
         tab_id: Option<TabId>,
     ) -> Result<String, AgentError> {
-        let target_tab = self.resolve_tab_id(tab_id)?;
-        let validated = self.validate_navigation_url(url)?;
+        let target_tab = match self.resolve_tab_id(tab_id) {
+            Ok(tab) => tab,
+            Err(err) => {
+                self.record_audit(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    None,
+                    tab_id,
+                    AuditEventKind::Navigation,
+                    audit_outcome_for_error(&err),
+                    format!("human navigation to {url} failed tab resolution"),
+                );
+                return Err(err);
+            }
+        };
+        let validated = match self.validate_navigation_url(url) {
+            Ok(v) => v,
+            Err(err) => {
+                self.record_audit(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    None,
+                    Some(target_tab),
+                    AuditEventKind::Navigation,
+                    audit_outcome_for_error(&err),
+                    format!("human navigation blocked for {url}"),
+                );
+                return Err(err);
+            }
+        };
         // Interactive human browsing in ControlMode::HumanGui is never blocked by crawler/TDM opt-outs.
         let _ = self
             .rights_evaluator
             .evaluate_url(validated.as_str(), ControlMode::HumanGui, None);
-        self.engine.navigate(validated.as_str())?;
+        if let Err(err) = self.engine.navigate(validated.as_str()) {
+            let agent_err = AgentError::Engine(err);
+            self.record_audit(
+                ActorIdentity::Human,
+                TrustLevel::UserDirect,
+                None,
+                Some(target_tab),
+                AuditEventKind::Navigation,
+                audit_outcome_for_error(&agent_err),
+                format!("human navigation error for {}", validated.as_str()),
+            );
+            return Err(agent_err);
+        }
         let current_url = self.engine.current_url().to_owned();
         let new_origin = extract_origin(&current_url);
         let current = self.engine.extract_semantic_graph();
@@ -1052,6 +1271,15 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         tab.last_origin = new_origin;
         tab.last_graph = current;
         tab.last_diff = None;
+        self.record_audit(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            None,
+            Some(target_tab),
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            format!("human navigated to {current_url}"),
+        );
         Ok(current_url)
     }
 
@@ -1076,11 +1304,46 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         trust: TrustLevel,
         sensitivity: ActionSensitivity,
         tab_id: TabId,
+        actor: &ActorIdentity,
+        correlation_id: Option<&str>,
     ) -> Result<(), AgentError> {
         match self.taint_firewall.evaluate(trust, sensitivity) {
-            TaintDecision::Allow => Ok(()),
-            TaintDecision::Deny { reason } => Err(AgentError::TaintDenied(reason)),
+            TaintDecision::Allow => {
+                self.record_audit(
+                    actor.clone(),
+                    trust,
+                    correlation_id,
+                    Some(tab_id),
+                    AuditEventKind::TaintDecision,
+                    AuditOutcome::Allowed,
+                    format!("taint firewall allowed {sensitivity:?}"),
+                );
+                Ok(())
+            }
+            TaintDecision::Deny { reason } => {
+                self.record_audit(
+                    actor.clone(),
+                    trust,
+                    correlation_id,
+                    Some(tab_id),
+                    AuditEventKind::TaintDecision,
+                    AuditOutcome::Denied {
+                        reason: reason.clone(),
+                    },
+                    format!("taint firewall denied {sensitivity:?}: {reason}"),
+                );
+                Err(AgentError::TaintDenied(reason))
+            }
             TaintDecision::RequireHumanApproval { reason } => {
+                self.record_audit(
+                    actor.clone(),
+                    trust,
+                    correlation_id,
+                    Some(tab_id),
+                    AuditEventKind::TaintDecision,
+                    AuditOutcome::HumanApprovalRequired,
+                    format!("taint firewall escalated {sensitivity:?} to human approval: {reason}"),
+                );
                 let handoff_reason = match sensitivity {
                     ActionSensitivity::PaymentOrDestructive => HandoffReason::PaymentConfirmation,
                     ActionSensitivity::CredentialAccess => HandoffReason::TwoFactorAuth,
@@ -1089,32 +1352,76 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     | ActionSensitivity::FormSubmission
                     | ActionSensitivity::LocalFileUpload => HandoffReason::UserRequested,
                 };
-                self.trigger_human_handoff(tab_id, handoff_reason, &reason);
+                self.trigger_human_handoff_with_context(
+                    tab_id,
+                    handoff_reason,
+                    &reason,
+                    Some(actor.clone()),
+                    correlation_id.map(str::to_owned),
+                );
                 Err(AgentError::HumanApprovalRequired(reason))
             }
         }
     }
 
     /// Dispatches an agent-facing lifecycle event on the hook bus and enforces blocking or HITL decisions.
-    fn dispatch_hook(&mut self, event: LifecycleEvent, tab_id: TabId) -> Result<(), AgentError> {
+    fn dispatch_hook(
+        &mut self,
+        event: LifecycleEvent,
+        tab_id: TabId,
+        actor: &ActorIdentity,
+        trust: TrustLevel,
+        correlation_id: Option<&str>,
+    ) -> Result<(), AgentError> {
         if !self.handoff.can_emit_agent_updates() {
             return Err(AgentError::ZeroTokenSleepActive);
         }
         match self.hook_bus.dispatch(&event) {
             HookDecision::Continue => Ok(()),
-            HookDecision::Block { reason } => Err(AgentError::HookBlocked(reason)),
+            HookDecision::Block { reason } => {
+                self.record_audit(
+                    actor.clone(),
+                    trust,
+                    correlation_id,
+                    Some(tab_id),
+                    AuditEventKind::HookBlock,
+                    AuditOutcome::Denied {
+                        reason: reason.clone(),
+                    },
+                    format!("lifecycle hook blocked action: {reason}"),
+                );
+                Err(AgentError::HookBlocked(reason))
+            }
             HookDecision::RequireHumanApproval { reason } => {
-                self.trigger_human_handoff(tab_id, HandoffReason::UserRequested, &reason);
+                self.record_audit(
+                    actor.clone(),
+                    trust,
+                    correlation_id,
+                    Some(tab_id),
+                    AuditEventKind::HookBlock,
+                    AuditOutcome::HumanApprovalRequired,
+                    format!("lifecycle hook required human approval: {reason}"),
+                );
+                self.trigger_human_handoff_with_context(
+                    tab_id,
+                    HandoffReason::UserRequested,
+                    &reason,
+                    Some(actor.clone()),
+                    correlation_id.map(str::to_owned),
+                );
                 Err(AgentError::HumanApprovalRequired(reason))
             }
         }
     }
 
-    /// Triggers human intervention (Zero-Token Sleep) and records an MCP elicitation request.
-    ///
-    /// Emits [`LifecycleEvent::OnHandoff`] once during the transition into
-    /// [`HandoffState::WaitingForHuman`], then pauses the hook bus until [`Self::resume_from_human`] completes.
-    pub fn trigger_human_handoff(&mut self, tab_id: TabId, reason: HandoffReason, prompt: &str) {
+    fn trigger_human_handoff_with_context(
+        &mut self,
+        tab_id: TabId,
+        reason: HandoffReason,
+        prompt: &str,
+        actor: Option<ActorIdentity>,
+        correlation_id: Option<String>,
+    ) {
         let entering_waiting = !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
         if entering_waiting {
             let _ = self.hook_bus.dispatch(&LifecycleEvent::OnHandoff {
@@ -1130,17 +1437,40 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             sub.paused_for_human = true;
         }
         let _ = self.issue_handoff_ticket(tab_id, reason, prompt);
+        let audit_actor = actor.clone().unwrap_or_default();
+        self.record_audit(
+            audit_actor.clone(),
+            audit_actor.default_trust_level(),
+            correlation_id.as_deref(),
+            Some(tab_id),
+            AuditEventKind::HandoffTriggered,
+            AuditOutcome::HumanApprovalRequired,
+            format!("human handoff triggered ({reason:?}): {prompt}"),
+        );
         self.pending_elicitation = Some(McpElicitationRequest {
             tab_id,
             reason,
             prompt: prompt.to_owned(),
+            actor,
+            correlation_id,
         });
+    }
+
+    /// Triggers human intervention (Zero-Token Sleep) and records an MCP elicitation request.
+    ///
+    /// Emits [`LifecycleEvent::OnHandoff`] once during the transition into
+    /// [`HandoffState::WaitingForHuman`], pauses the hook bus until [`Self::resume_from_human`]
+    /// or [`Self::resolve_handoff`] completes, and always records an immutable
+    /// [`AuditEventKind::HandoffTriggered`] entry on the non-pausable [`AuditSink`].
+    pub fn trigger_human_handoff(&mut self, tab_id: TabId, reason: HandoffReason, prompt: &str) {
+        self.trigger_human_handoff_with_context(tab_id, reason, prompt, None, None);
     }
 
     /// Immediately halts agent execution ("Stop Agent / Take Control"), transitions
     /// [`HandoffController`] into [`HandoffState::WaitingForHuman`] with
     /// [`HandoffReason::ManualEmergencyStop`], pauses active hooks and resource subscriptions,
-    /// and records an MCP elicitation request.
+    /// records an MCP elicitation request, and always emits an [`AuditEventKind::EmergencyStop`]
+    /// compliance audit record.
     pub fn emergency_stop(&mut self) {
         let tab_id = self.active_tab_id;
         let prompt = "Emergency stop activated by human operator; agent execution halted.";
@@ -1159,20 +1489,95 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             sub.paused_for_human = true;
         }
         let _ = self.issue_handoff_ticket(tab_id, HandoffReason::ManualEmergencyStop, prompt);
+        self.record_audit(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            None,
+            Some(tab_id),
+            AuditEventKind::EmergencyStop,
+            AuditOutcome::HumanApprovalRequired,
+            prompt,
+        );
         self.pending_elicitation = Some(McpElicitationRequest {
             tab_id,
             reason: HandoffReason::ManualEmergencyStop,
             prompt: prompt.to_owned(),
+            actor: Some(ActorIdentity::Human),
+            correlation_id: None,
         });
     }
 
-    /// Resumes agent execution after human intervention, resets and re-seeds per-tab circuit
-    /// breakers with each tab's current semantic graph root hash, and unpauses hooks and subscriptions.
-    pub fn resume_from_human(
+    /// Resolves a pending [`HandoffState::WaitingForHuman`] pause with an explicit
+    /// [`HandoffResolution`] (`Approved`, `Denied`, or `Cancelled`), resets per-tab circuit
+    /// breakers, unpauses hooks and subscriptions according to the resulting mode, and always
+    /// records an [`AuditEventKind::HandoffResolved`] entry on the non-pausable [`AuditSink`].
+    ///
+    /// When `override_mode` is `None`:
+    /// - [`HandoffResolution::Approved`] restores the `previous_mode` active prior to handoff.
+    /// - [`HandoffResolution::Denied`] and [`HandoffResolution::Cancelled`] default fail-closed
+    ///   to [`ControlMode::HumanGui`].
+    pub fn resolve_handoff(
         &mut self,
+        resolution: HandoffResolution,
         override_mode: Option<ControlMode>,
     ) -> Result<ControlMode, AgentError> {
-        let mode = self.handoff.resume_from_human(override_mode)?;
+        let (pending_tab_id, pending_corr_id) = match self.pending_elicitation.as_ref() {
+            Some(req) => (req.tab_id, req.correlation_id.clone()),
+            None => (self.active_tab_id, None),
+        };
+
+        let next_mode = match self.handoff.state() {
+            HandoffState::WaitingForHuman { previous_mode, .. } => match (&resolution, override_mode)
+            {
+                (_, Some(explicit)) => explicit,
+                (HandoffResolution::Approved, None) => previous_mode,
+                (HandoffResolution::Denied { .. } | HandoffResolution::Cancelled, None) => {
+                    ControlMode::HumanGui
+                }
+            },
+            HandoffState::Active { .. } => {
+                let err = CoreError::InvalidTransition(
+                    "cannot resolve_handoff when not in WaitingForHuman state".to_owned(),
+                );
+                self.record_audit(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    pending_corr_id.as_deref(),
+                    Some(pending_tab_id),
+                    AuditEventKind::HandoffResolved,
+                    AuditOutcome::Error {
+                        message: err.to_string(),
+                    },
+                    format!("handoff resolution failed ({resolution:?}): {err}"),
+                );
+                return Err(AgentError::Core(err));
+            }
+        };
+
+        let audit_outcome = match &resolution {
+            HandoffResolution::Approved => AuditOutcome::Approved,
+            HandoffResolution::Denied { reason } => AuditOutcome::Denied {
+                reason: reason
+                    .clone()
+                    .unwrap_or_else(|| "human operator denied handoff".to_owned()),
+            },
+            HandoffResolution::Cancelled => AuditOutcome::Denied {
+                reason: "human operator cancelled handoff".to_owned(),
+            },
+        };
+        let summary = format!("human resolved handoff ({resolution:?}) -> {next_mode:?}");
+
+        self.handoff.resolve_from_human(resolution, next_mode)?;
+        self.record_audit(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            pending_corr_id.as_deref(),
+            Some(pending_tab_id),
+            AuditEventKind::HandoffResolved,
+            audit_outcome,
+            summary,
+        );
+
         let active_id = self.active_tab_id;
         let engine_url = self.engine.current_url().to_owned();
         let engine_graph = self.engine.extract_semantic_graph();
@@ -1243,11 +1648,29 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             }
         }
 
-        Ok(mode)
+        Ok(next_mode)
+    }
+
+    /// Resumes agent execution after human intervention with [`HandoffResolution::Approved`],
+    /// resets and re-seeds per-tab circuit breakers with each tab's current semantic graph root
+    /// hash, unpauses hooks and subscriptions, and records an [`AuditEventKind::HandoffResolved`]
+    /// audit entry.
+    pub fn resume_from_human(
+        &mut self,
+        override_mode: Option<ControlMode>,
+    ) -> Result<ControlMode, AgentError> {
+        self.resolve_handoff(HandoffResolution::Approved, override_mode)
     }
 
     /// Records the latest semantic graph root hash against the target tab's anti-loop circuit breaker.
-    fn check_circuit_breaker(&mut self, tab_id: TabId, root_hash: u64) -> Result<(), AgentError> {
+    fn check_circuit_breaker(
+        &mut self,
+        tab_id: TabId,
+        root_hash: u64,
+        actor: &ActorIdentity,
+        trust: TrustLevel,
+        correlation_id: Option<&str>,
+    ) -> Result<(), AgentError> {
         let status = self
             .tabs
             .get_mut(&tab_id)
@@ -1258,24 +1681,80 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             consecutive_no_op_actions,
         } = status
         {
+            self.record_audit(
+                actor.clone(),
+                trust,
+                correlation_id,
+                Some(tab_id),
+                AuditEventKind::CircuitBreakerTrip,
+                AuditOutcome::HumanApprovalRequired,
+                format!(
+                    "circuit breaker tripped after {consecutive_no_op_actions} consecutive non-mutating actions (root_hash={root_hash})"
+                ),
+            );
             let _ = self.hook_bus.dispatch(&LifecycleEvent::OnCircuitBreakerTrip {
                 tab_id,
                 root_hash,
                 consecutive_repeats: consecutive_no_op_actions,
             });
-            self.trigger_human_handoff(
+            self.trigger_human_handoff_with_context(
                 tab_id,
                 HandoffReason::CircuitBreakerTripped,
                 "Agent repeated 3 actions without DOM/semantic mutation; human handoff required.",
+                Some(actor.clone()),
+                correlation_id.map(str::to_owned),
             );
             return Err(AgentError::CircuitBreakerTripped);
         }
         Ok(())
     }
-}
 
-impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
-    fn handle_tool_call(&mut self, call: McpToolCall) -> Result<McpToolResponse, AgentError> {
+    /// Executes a headless grounding request with explicit audit attribution metadata.
+    pub fn ground_with_attribution(
+        &mut self,
+        request: GroundingRequest,
+        actor: Option<ActorIdentity>,
+        correlation_id: Option<String>,
+    ) -> Result<GroundingResponse, AgentError> {
+        let effective_actor = actor.unwrap_or_default();
+        let trust = request.trust;
+        let requested_tab = request.tab_id;
+        let requested_url = request.url.clone();
+        let result = self.ground_inner(request, &effective_actor, correlation_id.as_deref());
+        let outcome = match &result {
+            Ok(_) => AuditOutcome::Allowed,
+            Err(err) => audit_outcome_for_error(err),
+        };
+        let summary = match &result {
+            Ok(resp) => format!("grounding completed for {}", resp.url),
+            Err(_) => format!("grounding failed for {requested_url}"),
+        };
+        self.record_audit(
+            effective_actor,
+            trust,
+            correlation_id.as_deref(),
+            requested_tab.or(Some(self.active_tab_id)),
+            AuditEventKind::GroundingRequest,
+            outcome,
+            summary,
+        );
+        result
+    }
+
+    /// Executes an [`AttributedGroundingRequest`] carrying explicit actor and correlation metadata.
+    pub fn ground_attributed(
+        &mut self,
+        request: AttributedGroundingRequest,
+    ) -> Result<GroundingResponse, AgentError> {
+        self.ground_with_attribution(request.request, request.actor, request.correlation_id)
+    }
+
+    fn handle_tool_call_inner(
+        &mut self,
+        call: McpToolCall,
+        actor: &ActorIdentity,
+        correlation_id: Option<&str>,
+    ) -> Result<McpToolResponse, AgentError> {
         if !self.handoff.can_emit_agent_updates() {
             return Err(AgentError::ZeroTokenSleepActive);
         }
@@ -1293,7 +1772,7 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
         };
 
         let sensitivity = classify_mcp_tool(call.tool_name.as_str());
-        self.enforce_taint_policy(call.trust, sensitivity, target_tab)?;
+        self.enforce_taint_policy(call.trust, sensitivity, target_tab, actor, correlation_id)?;
 
         match call.tool_name.as_str() {
             "navigate" => {
@@ -1314,6 +1793,9 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                         trust: call.trust,
                     },
                     target_tab,
+                    actor,
+                    call.trust,
+                    correlation_id,
                 )?;
                 self.engine.navigate(validated.as_str())?;
                 let current_url = self.engine.current_url().to_owned();
@@ -1338,8 +1820,17 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                             root_hash: diff.current_root_hash,
                         },
                         target_tab,
+                        actor,
+                        call.trust,
+                        correlation_id,
                     )?;
-                    self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
+                    self.check_circuit_breaker(
+                        target_tab,
+                        current.stability_root_hash(),
+                        actor,
+                        call.trust,
+                        correlation_id,
+                    )?;
                     let (semantic_diff_json, truncated, total_changed_nodes) =
                         bounded_semantic_diff_json(&diff, max_diff_nodes);
                     let root_hash = diff.current_root_hash;
@@ -1358,6 +1849,15 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                             diff,
                         });
                     }
+                    self.record_audit(
+                        actor.clone(),
+                        call.trust,
+                        correlation_id,
+                        Some(target_tab),
+                        AuditEventKind::Navigation,
+                        AuditOutcome::Allowed,
+                        format!("mcp navigated to {current_url}"),
+                    );
                     let compatibility_diagnostics = self.engine.diagnostics();
                     Ok(McpToolResponse {
                         success: true,
@@ -1390,8 +1890,17 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                             root_hash: current_root_hash,
                         },
                         target_tab,
+                        actor,
+                        call.trust,
+                        correlation_id,
                     )?;
-                    self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
+                    self.check_circuit_breaker(
+                        target_tab,
+                        current.stability_root_hash(),
+                        actor,
+                        call.trust,
+                        correlation_id,
+                    )?;
                     let tab = self
                         .tabs
                         .get_mut(&target_tab)
@@ -1400,6 +1909,15 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                     tab.last_origin = new_origin;
                     tab.last_graph = current;
                     tab.last_diff = None;
+                    self.record_audit(
+                        actor.clone(),
+                        call.trust,
+                        correlation_id,
+                        Some(target_tab),
+                        AuditEventKind::Navigation,
+                        AuditOutcome::Allowed,
+                        format!("mcp navigated to {current_url}"),
+                    );
                     let compatibility_diagnostics = self.engine.diagnostics();
                     Ok(McpToolResponse {
                         success: true,
@@ -1474,6 +1992,9 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                         trust: call.trust,
                     },
                     target_tab,
+                    actor,
+                    call.trust,
+                    correlation_id,
                 )?;
                 Ok(McpToolResponse {
                     success: true,
@@ -1552,7 +2073,13 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
                         )
                     }
                 };
-                self.check_circuit_breaker(target_tab, stability_hash)?;
+                self.check_circuit_breaker(
+                    target_tab,
+                    stability_hash,
+                    actor,
+                    call.trust,
+                    correlation_id,
+                )?;
                 Ok(McpToolResponse {
                     success: true,
                     payload: json!({ "tab_id": target_tab, "root_hash": root_hash }),
@@ -1560,6 +2087,256 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             }
             other => Err(AgentError::Protocol(format!("unknown MCP tool: {other}"))),
         }
+    }
+
+    fn dispatch_cdp_inner(
+        &mut self,
+        command: CdpCommand,
+        actor: &ActorIdentity,
+        correlation_id: Option<&str>,
+    ) -> Result<CdpResponse, AgentError> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+
+        let target_tab = self.resolve_tab_id(command.tab_id)?;
+
+        let validated_nav_url = if command.method == "Page.navigate" {
+            if let Some(url) = command.params.get("url").and_then(serde_json::Value::as_str) {
+                Some(self.validate_navigation_url(url)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let sensitivity = classify_cdp_method(command.method.as_str());
+        self.enforce_taint_policy(command.trust, sensitivity, target_tab, actor, correlation_id)?;
+
+        match command.method.as_str() {
+            "Page.navigate" => {
+                let validated = validated_nav_url.ok_or_else(|| {
+                    AgentError::Protocol("Page.navigate requires `url`".to_owned())
+                })?;
+                self.enforce_rights_policy(validated.as_str(), None)?;
+                self.dispatch_hook(
+                    LifecycleEvent::OnNavigate {
+                        tab_id: target_tab,
+                        url: validated.as_str().to_owned(),
+                        trust: command.trust,
+                    },
+                    target_tab,
+                    actor,
+                    command.trust,
+                    correlation_id,
+                )?;
+                self.engine.navigate(validated.as_str())?;
+                let current_url = self.engine.current_url().to_owned();
+                if current_url != validated.as_str() {
+                    self.enforce_rights_policy(&current_url, None)?;
+                }
+                let new_origin = extract_origin(&current_url);
+                let current = self.engine.extract_semantic_graph();
+                let root_hash = current.merkle_root_hash();
+                self.dispatch_hook(
+                    LifecycleEvent::OnDomReady {
+                        tab_id: target_tab,
+                        url: current_url.clone(),
+                        root_hash,
+                    },
+                    target_tab,
+                    actor,
+                    command.trust,
+                    correlation_id,
+                )?;
+                self.check_circuit_breaker(
+                    target_tab,
+                    current.stability_root_hash(),
+                    actor,
+                    command.trust,
+                    correlation_id,
+                )?;
+                let tab = self
+                    .tabs
+                    .get_mut(&target_tab)
+                    .expect("resolved tab exists");
+                tab.last_url = current_url.clone();
+                tab.last_origin = new_origin;
+                tab.last_graph = current;
+                tab.last_diff = None;
+                self.record_audit(
+                    actor.clone(),
+                    command.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::Navigation,
+                    AuditOutcome::Allowed,
+                    format!("cdp Page.navigate to {current_url}"),
+                );
+                Ok(CdpResponse {
+                    id: command.id,
+                    result: json!({ "frameId": "main", "tabId": target_tab, "url": current_url }),
+                })
+            }
+            other => Err(AgentError::Protocol(format!(
+                "unsupported CDP method: {other}"
+            ))),
+        }
+    }
+
+    fn ground_inner(
+        &mut self,
+        request: GroundingRequest,
+        actor: &ActorIdentity,
+        correlation_id: Option<&str>,
+    ) -> Result<GroundingResponse, AgentError> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Err(AgentError::ZeroTokenSleepActive);
+        }
+
+        let target_tab = self.resolve_tab_id(request.tab_id)?;
+        let validated = self.validate_navigation_url(&request.url)?;
+
+        let sensitivity = classify_grounding_request(&request);
+        self.enforce_taint_policy(request.trust, sensitivity, target_tab, actor, correlation_id)?;
+        self.enforce_rights_policy(validated.as_str(), None)?;
+
+        self.dispatch_hook(
+            LifecycleEvent::OnNavigate {
+                tab_id: target_tab,
+                url: validated.as_str().to_owned(),
+                trust: request.trust,
+            },
+            target_tab,
+            actor,
+            request.trust,
+            correlation_id,
+        )?;
+        self.engine.navigate(validated.as_str())?;
+        let current_url = self.engine.current_url().to_owned();
+        let new_origin = extract_origin(&current_url);
+        let current = self.engine.extract_semantic_graph();
+        let diff = {
+            let tab = self.tabs.get(&target_tab).expect("resolved tab exists");
+            if tab.last_origin.is_empty() || tab.last_origin != new_origin {
+                SemanticGraph::default().diff(&current)
+            } else {
+                tab.last_graph.diff(&current)
+            }
+        };
+        self.dispatch_hook(
+            LifecycleEvent::OnDomReady {
+                tab_id: target_tab,
+                url: current_url.clone(),
+                root_hash: diff.current_root_hash,
+            },
+            target_tab,
+            actor,
+            request.trust,
+            correlation_id,
+        )?;
+        self.check_circuit_breaker(
+            target_tab,
+            current.stability_root_hash(),
+            actor,
+            request.trust,
+            correlation_id,
+        )?;
+
+        let mut normalized_bundle = build_page_text_for_normalization(&current).and_then(|content| {
+            self.normalizer
+                .normalize(&NormalizationInput {
+                    source_uri: current_url.clone(),
+                    mime_type: "text/markdown".to_owned(),
+                    content,
+                })
+                .ok()
+        });
+
+        let page_rights = normalized_bundle
+            .as_ref()
+            .and_then(|bundle| bundle.rights_metadata.as_ref());
+        if current_url != validated.as_str() || page_rights.is_some() {
+            let decision = self.enforce_rights_policy(&current_url, page_rights)?;
+            if decision == RightsDecision::DisallowImageAi {
+                if let Some(bundle) = normalized_bundle.as_mut() {
+                    bundle.images.clear();
+                }
+            }
+        }
+
+        let tab = self
+            .tabs
+            .get_mut(&target_tab)
+            .expect("resolved tab exists");
+        tab.last_url = current_url.clone();
+        tab.last_origin = new_origin;
+        tab.last_graph = current;
+        tab.last_diff = None;
+
+        let set_of_mark = if request.include_set_of_mark {
+            Some(
+                self.engine
+                    .capture_set_of_mark(request.viewport_width, request.viewport_height),
+            )
+        } else {
+            None
+        };
+
+        let compatibility_diagnostics = self.engine.diagnostics();
+        self.record_audit(
+            actor.clone(),
+            request.trust,
+            correlation_id,
+            Some(target_tab),
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            format!("grounding navigated to {current_url}"),
+        );
+
+        Ok(GroundingResponse {
+            url: current_url,
+            semantic_diff: diff,
+            set_of_mark,
+            normalized_bundle,
+            compatibility_diagnostics,
+        })
+    }
+}
+
+impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
+    fn handle_tool_call(&mut self, call: McpToolCall) -> Result<McpToolResponse, AgentError> {
+        let actor = call.effective_actor();
+        let trust = call.trust;
+        let correlation_id = call.correlation_id.clone();
+        let tool_name = call.tool_name.clone();
+        let requested_tab = call.tab_id;
+        let url_hint = call
+            .arguments
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        let result = self.handle_tool_call_inner(call, &actor, correlation_id.as_deref());
+        let outcome = match &result {
+            Ok(_) => AuditOutcome::Allowed,
+            Err(err) => audit_outcome_for_error(err),
+        };
+        let summary = match url_hint {
+            Some(url) => format!("mcp tool `{tool_name}` ({url})"),
+            None => format!("mcp tool `{tool_name}`"),
+        };
+        self.record_audit(
+            actor,
+            trust,
+            correlation_id.as_deref(),
+            requested_tab.or(Some(self.active_tab_id)),
+            AuditEventKind::McpToolCall,
+            outcome,
+            summary,
+        );
+        result
     }
 
     fn subscribe_resource(
@@ -1612,168 +2389,42 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
 
 impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
     fn dispatch_cdp(&mut self, command: CdpCommand) -> Result<CdpResponse, AgentError> {
-        if !self.handoff.can_emit_agent_updates() {
-            return Err(AgentError::ZeroTokenSleepActive);
-        }
+        let actor = command.effective_actor();
+        let trust = command.trust;
+        let correlation_id = command.correlation_id.clone();
+        let method = command.method.clone();
+        let requested_tab = command.tab_id;
+        let url_hint = command
+            .params
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
 
-        let target_tab = self.resolve_tab_id(command.tab_id)?;
-
-        let validated_nav_url = if command.method == "Page.navigate" {
-            if let Some(url) = command.params.get("url").and_then(serde_json::Value::as_str) {
-                Some(self.validate_navigation_url(url)?)
-            } else {
-                None
-            }
-        } else {
-            None
+        let result = self.dispatch_cdp_inner(command, &actor, correlation_id.as_deref());
+        let outcome = match &result {
+            Ok(_) => AuditOutcome::Allowed,
+            Err(err) => audit_outcome_for_error(err),
         };
-
-        let sensitivity = classify_cdp_method(command.method.as_str());
-        self.enforce_taint_policy(command.trust, sensitivity, target_tab)?;
-
-        match command.method.as_str() {
-            "Page.navigate" => {
-                let validated = validated_nav_url.ok_or_else(|| {
-                    AgentError::Protocol("Page.navigate requires `url`".to_owned())
-                })?;
-                self.enforce_rights_policy(validated.as_str(), None)?;
-                self.dispatch_hook(
-                    LifecycleEvent::OnNavigate {
-                        tab_id: target_tab,
-                        url: validated.as_str().to_owned(),
-                        trust: command.trust,
-                    },
-                    target_tab,
-                )?;
-                self.engine.navigate(validated.as_str())?;
-                let current_url = self.engine.current_url().to_owned();
-                if current_url != validated.as_str() {
-                    self.enforce_rights_policy(&current_url, None)?;
-                }
-                let new_origin = extract_origin(&current_url);
-                let current = self.engine.extract_semantic_graph();
-                let root_hash = current.merkle_root_hash();
-                self.dispatch_hook(
-                    LifecycleEvent::OnDomReady {
-                        tab_id: target_tab,
-                        url: current_url.clone(),
-                        root_hash,
-                    },
-                    target_tab,
-                )?;
-                self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
-                let tab = self
-                    .tabs
-                    .get_mut(&target_tab)
-                    .expect("resolved tab exists");
-                tab.last_url = current_url.clone();
-                tab.last_origin = new_origin;
-                tab.last_graph = current;
-                tab.last_diff = None;
-                Ok(CdpResponse {
-                    id: command.id,
-                    result: json!({ "frameId": "main", "tabId": target_tab, "url": current_url }),
-                })
-            }
-            other => Err(AgentError::Protocol(format!(
-                "unsupported CDP method: {other}"
-            ))),
-        }
+        let summary = match url_hint {
+            Some(url) => format!("cdp `{method}` ({url})"),
+            None => format!("cdp `{method}`"),
+        };
+        self.record_audit(
+            actor,
+            trust,
+            correlation_id.as_deref(),
+            requested_tab.or(Some(self.active_tab_id)),
+            AuditEventKind::CdpCommand,
+            outcome,
+            summary,
+        );
+        result
     }
 }
 
 impl<E: WebEngineBackend> GroundingEndpoint for SharedStateOrchestrator<E> {
     fn ground(&mut self, request: GroundingRequest) -> Result<GroundingResponse, AgentError> {
-        if !self.handoff.can_emit_agent_updates() {
-            return Err(AgentError::ZeroTokenSleepActive);
-        }
-
-        let target_tab = self.resolve_tab_id(request.tab_id)?;
-        let validated = self.validate_navigation_url(&request.url)?;
-
-        let sensitivity = classify_grounding_request(&request);
-        self.enforce_taint_policy(request.trust, sensitivity, target_tab)?;
-        self.enforce_rights_policy(validated.as_str(), None)?;
-
-        self.dispatch_hook(
-            LifecycleEvent::OnNavigate {
-                tab_id: target_tab,
-                url: validated.as_str().to_owned(),
-                trust: request.trust,
-            },
-            target_tab,
-        )?;
-        self.engine.navigate(validated.as_str())?;
-        let current_url = self.engine.current_url().to_owned();
-        let new_origin = extract_origin(&current_url);
-        let current = self.engine.extract_semantic_graph();
-        let diff = {
-            let tab = self.tabs.get(&target_tab).expect("resolved tab exists");
-            if tab.last_origin.is_empty() || tab.last_origin != new_origin {
-                SemanticGraph::default().diff(&current)
-            } else {
-                tab.last_graph.diff(&current)
-            }
-        };
-        self.dispatch_hook(
-            LifecycleEvent::OnDomReady {
-                tab_id: target_tab,
-                url: current_url.clone(),
-                root_hash: diff.current_root_hash,
-            },
-            target_tab,
-        )?;
-        self.check_circuit_breaker(target_tab, current.stability_root_hash())?;
-
-        let mut normalized_bundle = build_page_text_for_normalization(&current).and_then(|content| {
-            self.normalizer
-                .normalize(&NormalizationInput {
-                    source_uri: current_url.clone(),
-                    mime_type: "text/markdown".to_owned(),
-                    content,
-                })
-                .ok()
-        });
-
-        let page_rights = normalized_bundle
-            .as_ref()
-            .and_then(|bundle| bundle.rights_metadata.as_ref());
-        if current_url != validated.as_str() || page_rights.is_some() {
-            let decision = self.enforce_rights_policy(&current_url, page_rights)?;
-            if decision == RightsDecision::DisallowImageAi {
-                if let Some(bundle) = normalized_bundle.as_mut() {
-                    bundle.images.clear();
-                }
-            }
-        }
-
-        let tab = self
-            .tabs
-            .get_mut(&target_tab)
-            .expect("resolved tab exists");
-        tab.last_url = current_url.clone();
-        tab.last_origin = new_origin;
-        tab.last_graph = current;
-        tab.last_diff = None;
-
-        let set_of_mark = if request.include_set_of_mark {
-            Some(
-                self.engine
-                    .capture_set_of_mark(request.viewport_width, request.viewport_height),
-            )
-        } else {
-            None
-        };
-
-        let compatibility_diagnostics = self.engine.diagnostics();
-
-        Ok(GroundingResponse {
-            url: current_url,
-            semantic_diff: diff,
-            set_of_mark,
-            normalized_bundle,
-            compatibility_diagnostics,
-        })
+        self.ground_with_attribution(request, None, None)
     }
 }
 
@@ -1800,6 +2451,8 @@ mod tests {
                 arguments: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("MCP must reject tool calls during Zero-Token Sleep");
         assert_eq!(err, AgentError::ZeroTokenSleepActive);
@@ -1811,6 +2464,8 @@ mod tests {
                 arguments: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("MCP should work after resume");
         assert!(resp.success);
@@ -1825,6 +2480,8 @@ mod tests {
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         };
 
         // Initial graph hash is seeded as baseline; 2 repeats stay closed, 3rd repeat trips breaker
@@ -1849,6 +2506,8 @@ mod tests {
                 params: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             };
             assert!(orch.dispatch_cdp(cmd).is_ok());
         }
@@ -1860,6 +2519,8 @@ mod tests {
                 params: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("4th consecutive identical Page.navigate call must trip breaker");
         assert_eq!(tripped, AgentError::CircuitBreakerTripped);
@@ -1915,6 +2576,8 @@ mod tests {
             arguments: json!({ "url": "https://example.org" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         };
         for _ in 0..3 {
             assert!(orch.handle_tool_call(nav.clone()).is_ok());
@@ -2122,6 +2785,8 @@ mod tests {
                     arguments: json!({}),
                     trust: TrustLevel::UntrustedWebContent,
                     tab_id: None,
+                    actor: None,
+                    correlation_id: None,
                 })
                 .expect_err("untrusted sensitive/unknown MCP tool must be denied");
             assert!(
@@ -2138,6 +2803,8 @@ mod tests {
                     params: json!({}),
                     trust: TrustLevel::UntrustedWebContent,
                     tab_id: None,
+                    actor: None,
+                    correlation_id: None,
                 })
                 .expect_err("untrusted sensitive/unknown CDP method must be denied");
             assert!(
@@ -2167,6 +2834,8 @@ mod tests {
                 arguments: json!({ "selector": "#checkout" }),
                 trust: TrustLevel::UntrustedWebContent,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("untrusted form submission must require human approval");
         assert!(matches!(mcp_form_err, AgentError::HumanApprovalRequired(_)));
@@ -2182,6 +2851,8 @@ mod tests {
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("Zero-Token Sleep must block subsequent calls");
         assert_eq!(sleep_err, AgentError::ZeroTokenSleepActive);
@@ -2196,6 +2867,8 @@ mod tests {
                 arguments: json!({ "url": "https://untrusted.invalid/marker-mcp" }),
                 trust: TrustLevel::UntrustedWebContent,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("untrusted MCP navigate must require human approval");
         assert!(matches!(mcp_nav_err, AgentError::HumanApprovalRequired(_)));
@@ -2211,6 +2884,8 @@ mod tests {
                 params: json!({ "url": "https://untrusted.invalid/marker-cdp" }),
                 trust: TrustLevel::UntrustedWebContent,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("untrusted CDP navigate must require human approval");
         assert!(matches!(cdp_err, AgentError::HumanApprovalRequired(_)));
@@ -2246,6 +2921,8 @@ mod tests {
                 arguments: json!({}),
                 trust: TrustLevel::UntrustedWebContent,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .is_ok());
 
@@ -2256,6 +2933,8 @@ mod tests {
                 arguments: json!({ "url": "https://trusted.example" }),
                 trust: TrustLevel::TrustedSystem,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .is_ok());
         assert_eq!(orch.engine.current_url(), "https://trusted.example");
@@ -2281,6 +2960,8 @@ mod tests {
                 arguments: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -2291,6 +2972,8 @@ mod tests {
                 params: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -2363,6 +3046,8 @@ mod tests {
                         arguments: json!({ "url": bad_url }),
                         trust,
                         tab_id: None,
+                        actor: None,
+                        correlation_id: None,
                     })
                     .expect_err(&format!("MCP navigate must block '{bad_url}'"));
                 assert!(
@@ -2377,6 +3062,8 @@ mod tests {
                         params: json!({ "url": bad_url }),
                         trust,
                         tab_id: None,
+                        actor: None,
+                        correlation_id: None,
                     })
                     .expect_err(&format!("CDP Page.navigate must block '{bad_url}'"));
                 assert!(
@@ -2442,6 +3129,8 @@ mod tests {
             arguments: json!({ "url": "https://example.org/page1" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect("MCP navigate should succeed");
 
@@ -2452,6 +3141,8 @@ mod tests {
             params: json!({ "url": "https://example.org/page2" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect("CDP Page.navigate should succeed");
 
@@ -2476,6 +3167,8 @@ mod tests {
                 }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("MCP download should succeed");
         assert!(dl_resp.success);
@@ -2487,6 +3180,8 @@ mod tests {
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         };
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
@@ -2559,6 +3254,8 @@ mod tests {
             arguments: json!({ "url": "https://example.org/resumed" }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         })
         .expect("navigate after resume should succeed");
         assert_eq!(events.lock().expect("mutex").len(), count_at_handoff + 2);
@@ -2599,6 +3296,8 @@ mod tests {
                 arguments: json!({ "url": "https://blocked.example/secret" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("blocking hook must prevent navigation");
         assert_eq!(
@@ -2613,6 +3312,8 @@ mod tests {
                 arguments: json!({ "url": "https://example.org/setup.exe" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("HITL hook must pause and require human approval");
         assert_eq!(
@@ -2639,6 +3340,8 @@ mod tests {
                 arguments: json!({}),
                 trust: TrustLevel::UntrustedWebContent,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("list_skills is ReadOnly and should succeed");
         assert!(list_resp.success);
@@ -2655,6 +3358,8 @@ mod tests {
                 arguments: json!({ "name": "extract-invoice" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("get_skill should return registered skill");
         assert!(get_resp.success);
@@ -2667,6 +3372,8 @@ mod tests {
                 arguments: json!({ "name": "does-not-exist" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect_err("unknown skill must return Protocol error");
         assert!(matches!(missing, AgentError::Protocol(_)));
@@ -2679,6 +3386,8 @@ mod tests {
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -2688,6 +3397,8 @@ mod tests {
                 arguments: json!({ "name": "extract-invoice" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -2704,6 +3415,8 @@ mod tests {
                 arguments: json!({ "url": "https://example.org/docs" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("navigate with default AgentConfig should emit semantic_diff");
         assert!(resp.success);
@@ -2743,6 +3456,8 @@ mod tests {
                 }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("navigate with include_diff: false should succeed");
         assert!(minimal.success);
@@ -2769,6 +3484,8 @@ mod tests {
                 arguments: json!({ "url": "https://example.org/minimal" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("navigate with incremental_semantic_diff=false should succeed");
         assert!(cfg_resp.payload.get("semantic_diff").is_none());
@@ -2807,6 +3524,8 @@ mod tests {
                 }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("bounded navigate should succeed");
         assert_eq!(nav.payload["truncated"], true);
@@ -2835,6 +3554,8 @@ mod tests {
                 arguments: json!({ "max_diff_nodes": 5000 }),
                 trust: TrustLevel::UntrustedWebContent,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("get_semantic_diff is ReadOnly and should return cached diff");
         assert_eq!(cached.payload["truncated"], false);
@@ -2847,6 +3568,8 @@ mod tests {
                 arguments: json!({ "refresh": true }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("get_semantic_diff refresh should succeed");
         assert_eq!(refreshed.payload["changed"], false);
@@ -2861,6 +3584,8 @@ mod tests {
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -2877,12 +3602,16 @@ mod tests {
             arguments: json!({ "url": "https://example.org/a", "include_diff": false }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         };
         let nav_b = McpToolCall {
             tool_name: "navigate".to_owned(),
             arguments: json!({ "url": "https://example.org/b", "include_diff": false }),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         };
 
         assert!(orch.handle_tool_call(nav_a.clone()).is_ok());
@@ -2904,6 +3633,8 @@ mod tests {
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         };
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
         assert!(orch.handle_tool_call(probe.clone()).is_ok());
@@ -2982,6 +3713,8 @@ mod tests {
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::ZeroTokenSleepActive)
         );
@@ -3007,6 +3740,8 @@ mod tests {
                     arguments: json!({ "url": "https://bank.example" }),
                     trust: TrustLevel::UserDirect,
                     tab_id: None,
+                    actor: None,
+                    correlation_id: None,
                 }
                 .with_tab_id(TabId(1)),
             )
@@ -3055,6 +3790,8 @@ mod tests {
                 arguments: json!({ "url": "https://bank.example/account" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: Some(TabId(1)),
+                actor: None,
+                correlation_id: None,
             })
             .expect("initial bank navigation");
         let bank_hash = bank.payload["root_hash"].as_u64().unwrap();
@@ -3123,6 +3860,8 @@ mod tests {
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
                 tab_id: Some(TabId(99)),
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::Core(CoreError::TabNotFound(TabId(99))))
         );
@@ -3133,6 +3872,8 @@ mod tests {
                 params: json!({ "url": "https://example.org" }),
                 trust: TrustLevel::UserDirect,
                 tab_id: Some(TabId(99)),
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::Core(CoreError::TabNotFound(TabId(99))))
         );
@@ -3160,6 +3901,8 @@ mod tests {
                 arguments: json!({}),
                 trust: TrustLevel::UserDirect,
                 tab_id: Some(TabId(2)),
+                actor: None,
+                correlation_id: None,
             }),
             Err(AgentError::Core(CoreError::TabNotFound(TabId(2))))
         );
@@ -3176,6 +3919,8 @@ mod tests {
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
             tab_id: Some(TabId(2)),
+            actor: None,
+            correlation_id: None,
         };
         assert!(orch.handle_tool_call(probe_tab2.clone()).is_ok());
         assert!(orch.handle_tool_call(probe_tab2.clone()).is_ok());
@@ -3252,6 +3997,8 @@ mod tests {
                 arguments: json!({ "url": "https://stream.example/video-1", "include_diff": true }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("navigate with diff should succeed");
         let diags_with_diff: Vec<CompatibilityDiagnostic> = serde_json::from_value(
@@ -3272,6 +4019,8 @@ mod tests {
                 arguments: json!({ "url": "https://stream.example/video-2", "include_diff": false }),
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                actor: None,
+                correlation_id: None,
             })
             .expect("navigate without diff should succeed");
         let diags_no_diff: Vec<CompatibilityDiagnostic> =
@@ -3357,6 +4106,8 @@ mod tests {
             arguments: json!({}),
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            actor: None,
+            correlation_id: None,
         };
 
         // Tick 1: volatile timer + style + nonce + polite live region update (no semantic mutation).
@@ -3483,6 +4234,8 @@ mod tests {
                     params: json!({ "url": "https://blocked.example/private/secret" }),
                     trust: TrustLevel::UserDirect,
                     tab_id: None,
+                    actor: None,
+                    correlation_id: None,
                 })
                 .expect_err("CDP Page.navigate must block robots.txt-disallowed path");
             assert!(
@@ -3521,6 +4274,8 @@ mod tests {
                     params: json!({ "url": "https://blocked.example/tdm-reserved/article" }),
                     trust: TrustLevel::UserDirect,
                     tab_id: None,
+                    actor: None,
+                    correlation_id: None,
                 })
                 .expect_err("CDP Page.navigate must block tdmrep.json-reserved path");
             assert!(matches!(cdp_tdm_err, AgentError::RightsOptOutBlocked { .. }));
@@ -3556,6 +4311,8 @@ mod tests {
                     params: json!({ "url": "https://blocked.example/public/api" }),
                     trust: TrustLevel::UserDirect,
                     tab_id: None,
+                    actor: None,
+                    correlation_id: None,
                 })
                 .expect("permitted path must succeed via CDP");
             assert_eq!(cdp_ok.result["url"], "https://blocked.example/public/api");

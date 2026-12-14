@@ -32,13 +32,106 @@ jobs:
       - name: Audit repo-state.json, deny.toml bans, doc crate counts, and milestone freshness
         run: python3 scripts/audit_repo_state.py --require-git-history
 
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Verify workflow hygiene (centralized Rust toolchain & Node 24 actions)
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          workflows_dir = Path(".github/workflows")
+          workflow_files = sorted(
+              [*workflows_dir.glob("*.yml"), *workflows_dir.glob("*.yaml")]
+          )
+          setup_rust_action = Path(".github/actions/setup-rust/action.yml")
+
+          errors = []
+
+          if not setup_rust_action.is_file():
+              errors.append(f"Missing centralized composite action: {setup_rust_action}")
+
+          uses_re = re.compile(r"^(?:-\s+)?uses\s*:\s*[\"']?([^\"'#\s]+)[\"']?")
+          toolchain_re = re.compile(r"^(?:-\s+)?toolchain\s*:\s*(.+?)\s*$")
+          run_block_re = re.compile(r"^(?:-\s+)?run\s*:\s*[|>][+-]?\s*(?:#.*)?$")
+
+          deprecated_node20_patterns = [
+              (re.compile(r"^actions/setup-java@v[1-4]$"), "actions/setup-java@v6"),
+              (re.compile(r"^gradle/actions/setup-gradle@v[1-4]$"), "gradle/actions/setup-gradle@v6"),
+              (re.compile(r"^actions/upload-pages-artifact@v[1-3]$"), "actions/upload-pages-artifact@v5"),
+              (re.compile(r"^actions/deploy-pages@v[1-4]$"), "actions/deploy-pages@v5"),
+              (re.compile(r"^actions/checkout@v[1-4]$"), "actions/checkout@v7"),
+              (re.compile(r"^actions/upload-artifact@v[1-4]$"), "actions/upload-artifact@v7"),
+              (re.compile(r"^actions/download-artifact@v[1-4]$"), "actions/download-artifact@v8"),
+              (re.compile(r"^actions/labeler@v[1-5]$"), "actions/labeler@v7"),
+          ]
+
+          def iter_non_block_lines(path: Path):
+              in_run_block = False
+              run_indent = 0
+              for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                  stripped = raw_line.strip()
+                  indent = len(raw_line) - len(raw_line.lstrip(" "))
+                  if in_run_block:
+                      if stripped == "" or indent > run_indent:
+                          continue
+                      in_run_block = False
+                  if not stripped or stripped.startswith("#"):
+                      continue
+                  if run_block_re.match(stripped):
+                      in_run_block = True
+                      run_indent = indent
+                      continue
+                  yield lineno, stripped
+
+          for wf in workflow_files:
+              for lineno, line in iter_non_block_lines(wf):
+                  uses_match = uses_re.match(line)
+                  if uses_match:
+                      action_ref = uses_match.group(1)
+                      if action_ref.startswith("dtolnay/rust-toolchain@"):
+                          errors.append(
+                              f"{wf}:{lineno}: direct `{action_ref}` is disallowed in workflows; "
+                              "use `./.github/actions/setup-rust` instead."
+                          )
+                      for pat, replacement in deprecated_node20_patterns:
+                          if pat.match(action_ref):
+                              errors.append(
+                                  f"{wf}:{lineno}: deprecated Node 20 action `{action_ref}`; "
+                                  f"upgrade to `{replacement}`."
+                              )
+
+                  tc_match = toolchain_re.match(line)
+                  if tc_match:
+                      errors.append(
+                          f"{wf}:{lineno}: hardcoded `toolchain:` input (`{tc_match.group(1)}`) "
+                          "is disallowed in workflows; use `./.github/actions/setup-rust`."
+                      )
+
+          if setup_rust_action.is_file():
+              for lineno, line in iter_non_block_lines(setup_rust_action):
+                  tc_match = toolchain_re.match(line)
+                  if tc_match:
+                      val = tc_match.group(1).strip().strip("\"'")
+                      if not val.startswith("${{"):
+                          errors.append(
+                              f"{setup_rust_action}:{lineno}: `toolchain:` must be dynamically "
+                              f"resolved from rust-toolchain.toml, not hardcoded (`{val}`)."
+                          )
+
+          if errors:
+              print("ERROR: Workflow hygiene audit FAILED:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"Workflow hygiene audit PASSED ({len(workflow_files)} workflow files checked, "
+              f"{setup_rust_action} verified)."
+          )
+          PY
 
       - name: Verify documentation, workspace crate sync, and license notices
         run: ./scripts/check_docs_sync.sh

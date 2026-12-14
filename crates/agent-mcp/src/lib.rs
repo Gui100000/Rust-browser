@@ -48,6 +48,8 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(missing_docs)]
 
+/// Runtime-agnostic asynchronous per-tab orchestrator for MCP, CDP, and headless grounding.
+pub mod async_orchestrator;
 /// Runtime-agnostic, cancellation-safe, zero-polling handoff wait gate and `BoxFuture` alias.
 pub mod handoff_gate;
 /// Shared-state orchestrator coordinating MCP, CDP, grounding, per-tab isolation, and safety gates.
@@ -55,6 +57,7 @@ pub mod orchestrator;
 /// Protocol error types, request/response envelopes, and MCP/CDP/grounding trait boundaries.
 pub mod protocol;
 
+pub use async_orchestrator::{AsyncSharedStateOrchestrator, AsyncTabSession};
 pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
 pub use orchestrator::{
     SharedStateOrchestrator, MAX_ACTIVE_HANDOFF_TICKETS, MAX_SUBSCRIPTION_EVENTS,

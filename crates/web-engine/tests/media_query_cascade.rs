@@ -3,7 +3,8 @@ use web_engine::{
     CssDisplay, CssWhiteSpace, DomDocument, DomNodeData, MAX_MEDIA_CSS_BYTES,
     MAX_MEDIA_NESTING_DEPTH, MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation,
     MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
-    evaluate_media_query_list, parse_stylesheet_for_media,
+    PureRustWebEngine, SemanticGraph, WebEngineBackend, evaluate_media_query_list,
+    parse_stylesheet_for_media,
 };
 
 fn find_element_by_id<'a>(doc: &'a DomDocument, id: &str) -> &'a web_engine::DomNode {
@@ -446,4 +447,201 @@ fn backwards_compatibility_parse_css_rules_still_ignores_at_rules() {
     assert_eq!(media_rules.len(), 2);
     assert_eq!(media_rules[0].selector, ".base");
     assert_eq!(media_rules[1].selector, ".media-only");
+}
+
+fn find_semantic_node_by_id<'a>(
+    graph: &'a SemanticGraph,
+    html_id: &str,
+) -> Option<&'a web_engine::SemanticNode> {
+    graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some(html_id))
+}
+
+#[test]
+fn pure_rust_engine_responsive_viewport_and_orientation_updates_graph_layout_and_render() {
+    let html = r#"<!doctype html>
+    <html>
+      <head>
+        <title>Responsive App</title>
+        <style>
+          #desktop-nav { display: block; width: 300px; height: 48px; }
+          #mobile-nav { display: none; width: 200px; height: 44px; }
+          #portrait-banner { display: none; width: 320px; height: 36px; }
+          #hero { display: block; width: 960px; height: 120px; }
+
+          @media (max-width: 600px) {
+            #desktop-nav { display: none; }
+            #mobile-nav { display: block; width: 240px; height: 44px; }
+            #hero { width: 340px; height: 80px; }
+          }
+
+          @media (orientation: portrait) {
+            #portrait-banner { display: block; }
+          }
+        </style>
+      </head>
+      <body>
+        <nav id="desktop-nav"><button id="desktop-btn">Desktop Menu</button></nav>
+        <nav id="mobile-nav"><button id="mobile-btn">Mobile Menu</button></nav>
+        <div id="portrait-banner">Portrait Mode</div>
+        <main id="hero">Hero Content</main>
+      </body>
+    </html>"#;
+
+    let mut engine = PureRustWebEngine::new();
+    let initial_ctx = engine.media_query_context();
+    assert_eq!(initial_ctx.viewport_width_px, 1280.0);
+    assert_eq!(initial_ctx.viewport_height_px, 720.0);
+    assert_eq!(initial_ctx.orientation, Some(MediaOrientation::Landscape));
+    assert_eq!(
+        initial_ctx.effective_orientation(),
+        MediaOrientation::Landscape
+    );
+
+    engine.load_html("https://example.org/responsive", html);
+
+    // 1. Desktop landscape (1280x720): desktop nav visible, mobile nav & portrait banner hidden.
+    let desktop_graph = engine.extract_semantic_graph();
+    assert!(find_semantic_node_by_id(&desktop_graph, "desktop-nav").is_some());
+    assert!(find_semantic_node_by_id(&desktop_graph, "desktop-btn").is_some());
+    assert!(find_semantic_node_by_id(&desktop_graph, "mobile-nav").is_none());
+    assert!(find_semantic_node_by_id(&desktop_graph, "portrait-banner").is_none());
+    let desktop_hero = find_semantic_node_by_id(&desktop_graph, "hero")
+        .expect("desktop hero should be present in semantic graph");
+    let desktop_hero_bounds = desktop_hero
+        .bounds
+        .expect("desktop hero should have computed layout bounds");
+    assert_eq!(desktop_hero_bounds.width, 960.0);
+    assert_eq!(desktop_hero_bounds.height, 120.0);
+
+    // 2. Resize & rotate to portrait phone (390x844): triggers max-width: 600px and orientation: portrait.
+    engine.set_viewport(390, 844);
+    let phone_ctx = engine.media_query_context();
+    assert_eq!(phone_ctx.viewport_width_px, 390.0);
+    assert_eq!(phone_ctx.viewport_height_px, 844.0);
+    assert_eq!(phone_ctx.orientation, Some(MediaOrientation::Portrait));
+    assert_eq!(
+        phone_ctx.effective_orientation(),
+        MediaOrientation::Portrait
+    );
+
+    let phone_graph = engine.extract_semantic_graph();
+    assert!(find_semantic_node_by_id(&phone_graph, "desktop-nav").is_none());
+    assert!(find_semantic_node_by_id(&phone_graph, "desktop-btn").is_none());
+    assert!(find_semantic_node_by_id(&phone_graph, "mobile-nav").is_some());
+    assert!(find_semantic_node_by_id(&phone_graph, "mobile-btn").is_some());
+    assert!(find_semantic_node_by_id(&phone_graph, "portrait-banner").is_some());
+
+    let phone_hero = find_semantic_node_by_id(&phone_graph, "hero")
+        .expect("phone hero should be present in semantic graph");
+    let phone_hero_bounds = phone_hero
+        .bounds
+        .expect("phone hero should have computed layout bounds");
+    assert_eq!(phone_hero_bounds.width, 340.0);
+    assert_eq!(phone_hero_bounds.height, 80.0);
+
+    // CPU software screenshot rendering reflects the updated viewport without error.
+    let phone_frame = engine
+        .render_viewport_png(true)
+        .expect("CPU screenshot render should succeed on phone viewport");
+    assert_eq!(phone_frame.width, 390);
+    assert_eq!(phone_frame.height, 844);
+    assert!(!phone_frame.png_bytes.is_empty());
+
+    // 3. Rotate phone to landscape (844x390): desktop nav returns, mobile nav & portrait banner hide.
+    engine.set_viewport(844, 390);
+    let landscape_ctx = engine.media_query_context();
+    assert_eq!(landscape_ctx.orientation, Some(MediaOrientation::Landscape));
+    let landscape_graph = engine.extract_semantic_graph();
+    assert!(find_semantic_node_by_id(&landscape_graph, "desktop-nav").is_some());
+    assert!(find_semantic_node_by_id(&landscape_graph, "mobile-nav").is_none());
+    assert!(find_semantic_node_by_id(&landscape_graph, "portrait-banner").is_none());
+}
+
+#[test]
+fn pure_rust_engine_set_media_preferences_updates_styles_and_visibility_without_refetch() {
+    let html = r#"<!doctype html>
+    <html>
+      <head>
+        <title>Accessible Theme</title>
+        <style>
+          #spinner { display: block; width: 40px; height: 40px; }
+          #dark-badge { display: none; width: 120px; height: 32px; }
+          #card { display: block; width: 200px; height: 60px; padding: 8px; }
+
+          @media (prefers-reduced-motion: reduce) {
+            #spinner { display: none; }
+          }
+          @media (prefers-color-scheme: dark) {
+            #dark-badge { display: block; }
+            #card { font-family: "JetBrains Mono", monospace; }
+          }
+          @media (prefers-contrast: more) {
+            #card { width: 320px; padding: 20px; }
+          }
+        </style>
+      </head>
+      <body>
+        <div id="spinner">Animated Spinner</div>
+        <div id="dark-badge">Dark Mode Active</div>
+        <section id="card">Accessible Card</section>
+      </body>
+    </html>"#;
+
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html("https://example.org/a11y", html);
+
+    // Baseline: light, no-preference contrast, no-preference reduced motion.
+    let base_graph = engine.extract_semantic_graph();
+    assert!(find_semantic_node_by_id(&base_graph, "spinner").is_some());
+    assert!(find_semantic_node_by_id(&base_graph, "dark-badge").is_none());
+    let base_card =
+        find_semantic_node_by_id(&base_graph, "card").expect("card should be visible in baseline");
+    assert_eq!(base_card.bounds.expect("base card bounds").width, 200.0);
+    assert_eq!(
+        find_element_by_id(engine.dom(), "card")
+            .computed_style
+            .padding_px,
+        8.0
+    );
+    assert!(
+        !find_element_by_id(engine.dom(), "card")
+            .computed_style
+            .is_monospace()
+    );
+
+    // Apply WCAG 2.2 dark + more contrast + reduced motion preferences without re-fetching.
+    engine.set_media_preferences(
+        PreferredColorScheme::Dark,
+        PreferredContrast::More,
+        PreferredReducedMotion::Reduce,
+    );
+    let ctx = engine.media_query_context();
+    assert_eq!(ctx.prefers_color_scheme, PreferredColorScheme::Dark);
+    assert_eq!(ctx.prefers_contrast, PreferredContrast::More);
+    assert_eq!(ctx.prefers_reduced_motion, PreferredReducedMotion::Reduce);
+    assert_eq!(ctx.viewport_width_px, 1280.0);
+    assert_eq!(ctx.viewport_height_px, 720.0);
+
+    let updated_graph = engine.extract_semantic_graph();
+    assert!(find_semantic_node_by_id(&updated_graph, "spinner").is_none());
+    assert!(find_semantic_node_by_id(&updated_graph, "dark-badge").is_some());
+    let updated_card = find_semantic_node_by_id(&updated_graph, "card")
+        .expect("card should remain visible after media preference update");
+    assert_eq!(
+        updated_card.bounds.expect("updated card bounds").width,
+        320.0
+    );
+
+    let card_style = &find_element_by_id(engine.dom(), "card").computed_style;
+    assert_eq!(card_style.padding_px, 20.0);
+    assert!(card_style.is_monospace());
+
+    // Loading a new document while preferences are active applies them immediately on parse.
+    engine.load_html("https://example.org/a11y-next", html);
+    let reloaded_graph = engine.extract_semantic_graph();
+    assert!(find_semantic_node_by_id(&reloaded_graph, "spinner").is_none());
+    assert!(find_semantic_node_by_id(&reloaded_graph, "dark-badge").is_some());
 }

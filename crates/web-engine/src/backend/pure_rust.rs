@@ -4,7 +4,10 @@ use crate::capture::{
     ResolvedCaptureGeometry, render_granular_screenshot,
 };
 use crate::diagnostics::{CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity};
-use crate::dom::DomDocument;
+use crate::dom::{
+    DEFAULT_ROOT_FONT_SIZE_PX, DomDocument, MediaOrientation, MediaQueryContext,
+    PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+};
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
 use crate::recorder::{
@@ -39,6 +42,7 @@ pub struct PureRustWebEngine {
     pub(super) viewport_height: u32,
     scale_factor: f32,
     font_scale: f32,
+    media_query_context: MediaQueryContext,
     dom: DomDocument,
     pub(super) graph: SemanticGraph,
     last_snapshot: Option<SemanticGraph>,
@@ -70,9 +74,17 @@ impl PureRustWebEngine {
         #[cfg(not(feature = "js"))]
         let js_runtime: Box<dyn JsRuntime> = Box::new(crate::js::DisabledJsRuntime);
 
-        let dom =
-            DomDocument::parse_html("<html><head><title>Blank</title></head><body></body></html>");
         let viewport = LayoutViewport::default();
+        let media_query_context = Self::media_context_for_viewport(
+            viewport,
+            PreferredColorScheme::default(),
+            PreferredContrast::default(),
+            PreferredReducedMotion::default(),
+        );
+        let dom = DomDocument::parse_html_with_media(
+            "<html><head><title>Blank</title></head><body></body></html>",
+            &media_query_context,
+        );
         let bounds = compute_layout_with_scale(&dom, viewport);
         let graph = extract_semantic_graph_from_dom("about:blank", &dom, &bounds);
         let node_id_registry = NodeIdRegistry::from_graph(&graph);
@@ -88,6 +100,7 @@ impl PureRustWebEngine {
             viewport_height: viewport.height,
             scale_factor: viewport.scale_factor,
             font_scale: viewport.font_scale,
+            media_query_context,
             dom,
             graph,
             last_snapshot: None,
@@ -204,8 +217,91 @@ impl PureRustWebEngine {
         self.viewport_height = next.height;
         self.scale_factor = next.scale_factor;
         self.font_scale = next.font_scale;
-        let bounds = compute_layout_with_scale(&self.dom, next);
-        self.graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+        self.media_query_context.viewport_width_px = next.width as f32;
+        self.media_query_context.viewport_height_px = next.height as f32;
+        self.media_query_context.orientation =
+            Some(Self::derived_orientation(next.width, next.height));
+        self.media_query_context.root_font_size_px = DEFAULT_ROOT_FONT_SIZE_PX * next.font_scale;
+        self.recompute_styles_layout_and_graph();
+    }
+
+    /// Returns the active [`MediaQueryContext`] synchronized with the engine's viewport
+    /// dimensions, derived [`MediaOrientation`], root font size, and WCAG 2.2 user media
+    /// preferences.
+    #[must_use]
+    pub fn media_query_context(&self) -> MediaQueryContext {
+        self.media_query_context.clone()
+    }
+
+    /// Updates the active WCAG 2.2 user media preferences (`prefers-color-scheme`,
+    /// `prefers-contrast`, and `prefers-reduced-motion`) and immediately recomputes CSS styles,
+    /// layout bounding boxes, and the cached [`SemanticGraph`] for the currently loaded document.
+    pub fn set_media_preferences(
+        &mut self,
+        color_scheme: PreferredColorScheme,
+        contrast: PreferredContrast,
+        reduced_motion: PreferredReducedMotion,
+    ) {
+        if self.media_query_context.prefers_color_scheme == color_scheme
+            && self.media_query_context.prefers_contrast == contrast
+            && self.media_query_context.prefers_reduced_motion == reduced_motion
+        {
+            return;
+        }
+        self.media_query_context.prefers_color_scheme = color_scheme;
+        self.media_query_context.prefers_contrast = contrast;
+        self.media_query_context.prefers_reduced_motion = reduced_motion;
+        self.recompute_styles_layout_and_graph();
+    }
+
+    #[must_use]
+    fn derived_orientation(width: u32, height: u32) -> MediaOrientation {
+        if height > width {
+            MediaOrientation::Portrait
+        } else {
+            MediaOrientation::Landscape
+        }
+    }
+
+    #[must_use]
+    fn media_context_for_viewport(
+        viewport: LayoutViewport,
+        color_scheme: PreferredColorScheme,
+        contrast: PreferredContrast,
+        reduced_motion: PreferredReducedMotion,
+    ) -> MediaQueryContext {
+        MediaQueryContext::new(viewport.width as f32, viewport.height as f32)
+            .with_orientation(Self::derived_orientation(viewport.width, viewport.height))
+            .with_color_scheme(color_scheme)
+            .with_contrast(contrast)
+            .with_reduced_motion(reduced_motion)
+            .with_root_font_size_px(DEFAULT_ROOT_FONT_SIZE_PX * viewport.font_scale)
+    }
+
+    fn recompute_styles_layout_and_graph(&mut self) {
+        self.dom
+            .compute_styles_with_media(&self.media_query_context);
+        let bounds = compute_layout_with_scale(&self.dom, self.viewport_metrics());
+        let extracted = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+        self.graph = self.node_id_registry.reconcile_graph(&extracted);
+    }
+
+    fn extract_graph_for_viewport(&self, viewport: LayoutViewport) -> SemanticGraph {
+        if self.dom.stylesheets.is_empty() {
+            let bounds = compute_layout_with_scale(&self.dom, viewport);
+            return extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+        }
+        let target_media = Self::media_context_for_viewport(
+            viewport,
+            self.media_query_context.prefers_color_scheme,
+            self.media_query_context.prefers_contrast,
+            self.media_query_context.prefers_reduced_motion,
+        )
+        .with_print(self.media_query_context.is_print);
+        let mut temp_dom = self.dom.clone();
+        temp_dom.compute_styles_with_media(&target_media);
+        let bounds = compute_layout_with_scale(&temp_dom, viewport);
+        extract_semantic_graph_from_dom(&self.url, &temp_dom, &bounds)
     }
 
     /// Checks whether a subresource request should be blocked by the configured [`ContentBlocker`].
@@ -224,7 +320,7 @@ impl PureRustWebEngine {
     pub fn load_html(&mut self, url: &str, html: &str) {
         let same_url = self.url == url;
         self.url = url.to_owned();
-        let dom = DomDocument::parse_html(html);
+        let dom = DomDocument::parse_html_with_media(html, &self.media_query_context);
         let diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
         let bounds = compute_layout_with_scale(&dom, self.viewport_metrics());
         let extracted = extract_semantic_graph_from_dom(url, &dom, &bounds);
@@ -392,8 +488,7 @@ impl PureRustWebEngine {
                 render_granular_screenshot(&renderer, &self.graph, som.as_ref(), geometry)?;
             Ok((result, self.graph.merkle_root_hash()))
         } else {
-            let bounds = compute_layout_with_scale(&self.dom, geometry.viewport);
-            let graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+            let graph = self.extract_graph_for_viewport(geometry.viewport);
             let som = include_som.then(|| {
                 build_set_of_mark_overlay(&graph, geometry.viewport.width, geometry.viewport.height)
             });
@@ -515,8 +610,7 @@ impl WebEngineBackend for PureRustWebEngine {
             self.scale_factor,
             self.font_scale,
         );
-        let bounds = compute_layout_with_scale(&self.dom, target_viewport);
-        let graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+        let graph = self.extract_graph_for_viewport(target_viewport);
         build_set_of_mark_overlay(&graph, viewport_width, viewport_height)
     }
 

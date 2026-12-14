@@ -3,11 +3,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use browser_core::{
     ActionClass, ActionSensitivity, ActionSignature, AntiLoopCircuitBreaker, BrowserConfig,
-    CircuitBreakerStatus, CompositeProgressFingerprint, ControlMode, CoreError,
+    ByokProviderRef, CircuitBreakerStatus, CompositeProgressFingerprint, ControlMode, CoreError,
     DefaultTaintFirewall, DeviceFormFactor, DeviceProfile, ExecutionMode, HandoffController,
-    HandoffReason, HandoffState, InMemoryTabManager, MerkleCircuitBreaker, MutationOrigin,
-    NavigationPolicy, TabManager, TabState, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,
-    UrlPolicy, ViewportSize,
+    HandoffReason, HandoffState, InMemoryTabManager, LlmProviderId, MerkleCircuitBreaker,
+    MutationOrigin, NavigationPolicy, SecretApiKey, TabManager, TabState, TaintDecision,
+    TaintFirewall, TaintGuardedVault, TaintedValue, TrustLevel, UrlPolicy, VaultAccessOutcome,
+    VaultKeyHandle, ViewportSize, ZeroizingMemoryVault,
 };
 
 struct SplitMix64 {
@@ -385,4 +386,76 @@ fn integration_composite_progress_circuit_breaker_end_to_end() {
 
     breaker.reset();
     assert!(!breaker.is_tripped());
+}
+
+#[test]
+fn integration_byok_vault_config_and_taint_guarded_access() {
+    let provider = LlmProviderId::new("openai").expect("valid provider slug");
+    let handle = VaultKeyHandle::for_provider(&provider, "default").expect("valid handle");
+    let raw_secret = "sk-live-integration-secret-do-not-serialize";
+
+    let mut cfg = BrowserConfig::default();
+    cfg.vault.providers.push(
+        ByokProviderRef::new(
+            provider.clone(),
+            Some("https://api.openai.com/v1".to_owned()),
+            handle.clone(),
+        )
+        .expect("valid provider ref"),
+    );
+
+    let toml_text = cfg.to_toml().expect("config serializes");
+    assert!(toml_text.contains(handle.as_str()));
+    assert!(!toml_text.contains(raw_secret));
+    let parsed_cfg = BrowserConfig::from_toml(&toml_text).expect("config round-trips");
+    assert_eq!(parsed_cfg, cfg);
+
+    let resolved_handle = &parsed_cfg
+        .vault
+        .find_by_provider(&provider)
+        .expect("provider exists")
+        .key_handle;
+
+    let guarded = TaintGuardedVault::new(
+        ZeroizingMemoryVault::new(),
+        DefaultTaintFirewall::default(),
+    );
+
+    // User directly stores the BYOK key.
+    assert_eq!(
+        guarded
+            .store_key(
+                TrustLevel::UserDirect,
+                resolved_handle,
+                SecretApiKey::new(raw_secret).expect("valid key"),
+            )
+            .expect("store allowed"),
+        VaultAccessOutcome::Allowed(())
+    );
+
+    // Untrusted web prompt injection attempting to read or delete the key is denied.
+    assert!(matches!(
+        guarded.get_key(TrustLevel::UntrustedWebContent, resolved_handle),
+        Err(CoreError::TaintBlocked(_))
+    ));
+    assert!(matches!(
+        guarded.delete_key(TrustLevel::UntrustedWebContent, resolved_handle),
+        Err(CoreError::TaintBlocked(_))
+    ));
+
+    // External tool output must pause for human approval rather than exposing the key.
+    let pending = guarded
+        .get_key(TrustLevel::ExternalToolOutput, resolved_handle)
+        .expect("approval required outcome");
+    assert!(pending.requires_human_approval());
+
+    // Trusted system runtime resolves the key inside a short-lived scope and redacts Debug.
+    let secret = guarded
+        .get_key(TrustLevel::TrustedSystem, resolved_handle)
+        .expect("trusted read succeeds")
+        .into_allowed()
+        .expect("outcome allowed")
+        .expect("key present");
+    assert_eq!(format!("{secret:?}"), "SecretApiKey(\"[REDACTED]\")");
+    assert_eq!(secret.expose_secret(), raw_secret);
 }

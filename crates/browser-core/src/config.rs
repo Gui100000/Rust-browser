@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::device::DeviceFormFactor;
 use crate::error::CoreError;
 use crate::url_policy::NavigationPolicy;
+use crate::vault::VaultConfig;
 
 /// Minimum permitted consecutive non-mutating repeats before tripping the circuit breaker.
 pub const MIN_CIRCUIT_BREAKER_REPEATS: u32 = 1;
@@ -262,6 +263,9 @@ pub struct BrowserConfig {
     /// Persisted keyboard shortcut overrides and disabled states keyed by action name.
     #[serde(default)]
     pub shortcuts: BTreeMap<String, ShortcutBindingConfig>,
+    /// Non-secret BYOK LLM provider references and opaque vault key handles.
+    #[serde(default)]
+    pub vault: VaultConfig,
 }
 
 impl Default for BrowserConfig {
@@ -275,6 +279,7 @@ impl Default for BrowserConfig {
             accessibility: AccessibilityConfig::default(),
             navigation: NavigationPolicy::default(),
             shortcuts: BTreeMap::new(),
+            vault: VaultConfig::default(),
         }
     }
 }
@@ -321,6 +326,8 @@ impl BrowserConfig {
                 self.accessibility.ui_language
             )));
         }
+
+        self.vault.validate()?;
 
         Ok(())
     }
@@ -849,6 +856,95 @@ mod tests {
                     Err(CoreError::ConfigError(_))
                 ),
                 "expected from_toml() to reject ui_language '{bad_tag}'"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_vault_config_handles_without_secrets() {
+        use crate::vault::{ByokProviderRef, LlmProviderId, VaultKeyHandle};
+
+        let openai = LlmProviderId::new("openai").expect("valid provider");
+        let anthropic = LlmProviderId::new("anthropic").expect("valid provider");
+        let openai_handle =
+            VaultKeyHandle::for_provider(&openai, "default").expect("valid handle");
+        let anthropic_handle =
+            VaultKeyHandle::for_provider(&anthropic, "work").expect("valid handle");
+
+        let mut cfg = BrowserConfig::default();
+        cfg.vault.providers.push(
+            ByokProviderRef::new(
+                openai.clone(),
+                Some("https://api.openai.com/v1".to_owned()),
+                openai_handle.clone(),
+            )
+            .expect("valid openai ref"),
+        );
+        cfg.vault.providers.push(
+            ByokProviderRef::new(anthropic.clone(), None, anthropic_handle.clone())
+                .expect("valid anthropic ref"),
+        );
+
+        let serialized = cfg.to_toml().expect("config with vault should serialize");
+        assert!(serialized.contains("byok:openai:default"));
+        assert!(serialized.contains("byok:anthropic:work"));
+        assert!(serialized.contains("https://api.openai.com/v1"));
+
+        let parsed =
+            BrowserConfig::from_toml(&serialized).expect("config with vault should deserialize");
+        assert_eq!(parsed, cfg);
+        assert_eq!(
+            parsed.vault.find_by_provider(&openai).map(|p| &p.key_handle),
+            Some(&openai_handle)
+        );
+        assert_eq!(
+            parsed
+                .vault
+                .find_by_handle(&anthropic_handle)
+                .map(|p| &p.provider),
+            Some(&anthropic)
+        );
+    }
+
+    #[test]
+    fn from_toml_rejects_unsafe_or_non_https_vault_endpoint_urls() {
+        for bad_url in [
+            "http://api.openai.com/v1",
+            "about:blank",
+            "file:///etc/passwd",
+            "https://127.0.0.1/v1",
+            "https://localhost/v1",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/v1",
+            "https://[::1]/v1",
+        ] {
+            let toml = format!(
+                r#"
+                execution_mode = "gui"
+                default_homepage = "about:blank"
+
+                [privacy]
+                adblock_enabled = false
+                strict_taint_firewall = true
+                send_do_not_track = false
+
+                [agent]
+                circuit_breaker_max_repeats = 3
+                zero_token_sleep_enabled = true
+                incremental_semantic_diff = true
+
+                [[vault.providers]]
+                provider = "openai"
+                endpoint_url = "{bad_url}"
+                key_handle = "byok:openai:default"
+                "#
+            );
+            assert!(
+                matches!(
+                    BrowserConfig::from_toml(&toml),
+                    Err(CoreError::ConfigError(_))
+                ),
+                "expected vault endpoint '{bad_url}' to be rejected"
             );
         }
     }

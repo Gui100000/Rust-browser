@@ -4,6 +4,7 @@
 //! concrete web engines (`blitz`, `boa_engine`), and desktop-only filesystem or
 //! process assumptions so it can run identically on Desktop, Tablet, and Phone targets.
 
+#![forbid(unsafe_code)]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(missing_docs)]
 
@@ -19,6 +20,7 @@ pub mod skills;
 pub mod tab;
 pub mod taint;
 pub mod url_policy;
+pub mod vault;
 
 pub use audit::{
     current_utc_timestamp_ms, redact_sensitive_text, ActorIdentity, AgentDisclosure,
@@ -57,3 +59,8 @@ pub use taint::{
     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,
 };
 pub use url_policy::{NavigationPolicy, UrlPolicy, ValidatedUrl};
+pub use vault::{
+    ApiKeyVault, ByokProviderRef, LlmProviderId, SecretApiKey, TaintGuardedVault,
+    VaultAccessOutcome, VaultConfig, VaultKeyHandle, ZeroizingMemoryVault, MAX_PROVIDER_ID_LEN,
+    MAX_VAULT_KEY_HANDLE_LEN,
+};

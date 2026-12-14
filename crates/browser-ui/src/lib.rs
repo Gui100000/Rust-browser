@@ -81,6 +81,9 @@ pub mod safety_prompt;
 pub mod settings;
 /// Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
 pub mod shell;
+/// Main-thread `wgpu 30` + `egui 0.38` + `winit 0.30` + `AccessKit 0.25` desktop [`UiHost`].
+#[cfg(feature = "gui-wgpu")]
+pub mod wgpu_host;
 
 #[cfg(feature = "accesskit")]
 pub use accessibility::AccessKitBridge;
@@ -120,3 +123,14 @@ pub use safety_prompt::{
 };
 pub use settings::{AgentAutonomyLevel, GranularSettingsModel};
 pub use shell::{CompatibilityNotice, HeadlessUiShell, UiShell};
+#[cfg(feature = "gui-wgpu")]
+pub use wgpu_host::{
+    AccessKitForwardingSink, ChromeDrawerInputState, ChromeRenderAction, ChromeRenderResult,
+    DesktopAccessKitAdapter, RecordingAccessKitSink, ViewportSurfaceBinding, ViewportTextureStore,
+    WgpuEguiUiHost, WgpuHostConfig, WgpuHostError, render_desktop_chrome,
+};
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub use wgpu_host::{WgpuHostEvent, WinitAccessKitSink};

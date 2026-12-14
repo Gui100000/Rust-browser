@@ -17,12 +17,29 @@ categories = ["gui", "accessibility"]
 [features]
 default = []
 accesskit = ["dep:accesskit"]
+gui-wgpu = [
+    "accesskit",
+    "dep:accesskit_winit",
+    "dep:egui",
+    "dep:egui-wgpu",
+    "dep:egui-winit",
+    "dep:wgpu",
+    "dep:winit",
+]
 
 [dependencies]
 accesskit = { workspace = true, optional = true }
 browser-core.workspace = true
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+accesskit_winit = { workspace = true, optional = true }
+egui-winit = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
 
 [lints]
 workspace = true

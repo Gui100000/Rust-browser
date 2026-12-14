@@ -83,7 +83,7 @@ impl AccessKitBridge {
     }
 
     /// Returns the deterministic [`accesskit::NodeId`] assigned to the `index`-th action button
-    /// inside an active [`SafetyPromptModel`].
+    /// inside an active [`crate::SafetyPromptModel`].
     #[must_use]
     pub const fn safety_prompt_action_node_id(index: usize) -> accesskit::NodeId {
         accesskit::NodeId(Self::SAFETY_PROMPT_ACTION_BASE.saturating_add(index as u64))
@@ -588,6 +588,16 @@ impl AccessKitBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    /// Drains and returns all buffered [`accesskit::TreeUpdate`] payloads in FIFO order.
+    #[must_use]
+    pub fn drain_updates(&self) -> Vec<accesskit::TreeUpdate> {
+        let mut guard = self
+            .updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
     }
 }
 

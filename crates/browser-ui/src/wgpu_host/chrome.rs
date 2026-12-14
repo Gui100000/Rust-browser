@@ -1,0 +1,610 @@
+//! Desktop multi-pane `egui 0.38` chrome renderer driven directly from [`HeadlessUiShell`].
+//!
+//! Layout and visual hierarchy follow the approved Stitch desktop mockup
+//! (`1cbda7d404984d098b36f89545d06853`) and WCAG 2.2 Level AA guardrails (minimum 24 logical
+//! pixel interactive targets, high-contrast option, font scaling, and safe Escape dismissal
+//! of blocking safety prompts).
+
+use browser_core::{ControlMode, TabId};
+
+use crate::browsing::BrowserDrawerKind;
+use crate::host::SurfaceAttachmentState;
+use crate::input::{InputEvent, InputOutcome, UiCommand};
+use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
+use crate::shell::{HeadlessUiShell, UiShell};
+use crate::wgpu_host::drawers::{
+    ChromeDrawerInputState, render_settings_drawer, render_utility_drawer,
+};
+use crate::wgpu_host::viewport::ViewportSurfaceBinding;
+
+/// Surface container low background (`#f2f3ff`) from the approved desktop design system.
+const COLOR_SURFACE_CONTAINER_LOW: egui::Color32 = egui::Color32::from_rgb(0xf2, 0xf3, 0xff);
+/// Surface container background (`#eaedff`) for address bar and segmented controls.
+const COLOR_SURFACE_CONTAINER: egui::Color32 = egui::Color32::from_rgb(0xea, 0xed, 0xff);
+/// Primary brand indigo (`#3525cd`).
+const COLOR_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0x35, 0x25, 0xcd);
+/// Crimson Emergency Stop fill (`#bb0112`).
+const COLOR_EMERGENCY_CRIMSON: egui::Color32 = egui::Color32::from_rgb(0xbb, 0x01, 0x12);
+/// Primary text on light surfaces (`#131b2e`).
+const COLOR_ON_SURFACE: egui::Color32 = egui::Color32::from_rgb(0x13, 0x1b, 0x2e);
+/// Muted secondary text (`#464555`).
+const COLOR_ON_SURFACE_VARIANT: egui::Color32 = egui::Color32::from_rgb(0x46, 0x45, 0x55);
+/// Subtle outline border (`#c7c4d8`).
+const COLOR_OUTLINE_VARIANT: egui::Color32 = egui::Color32::from_rgb(0xc7, 0xc4, 0xd8);
+/// Soft compatibility warning banner fill.
+const COLOR_NOTICE_BG: egui::Color32 = egui::Color32::from_rgb(0xff, 0xf4, 0xe5);
+/// Warning banner border color.
+const COLOR_NOTICE_BORDER: egui::Color32 = egui::Color32::from_rgb(0xb4, 0x53, 0x09);
+
+/// Minimum WCAG 2.2 SC 2.5.8 target size in logical pixels.
+const MIN_TARGET_PX: f32 = 24.0;
+
+/// User-triggered desktop chrome action emitted during an `egui` frame for consumption by the
+/// application coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChromeRenderAction {
+    /// Operator selected a different tab in the vertical Tab Tree sidebar.
+    SelectTab(TabId),
+    /// Operator requested toggling between Human GUI mode and Autonomous AI Agent mode.
+    RequestControlMode(ControlMode),
+    /// Operator activated the crimson Emergency Stop control.
+    EmergencyStop,
+    /// Operator resolved an active [`crate::SafetyPromptModel`] modal action.
+    ResolveSafetyPrompt {
+        /// Semantic action kind chosen by the operator.
+        action: SafetyPromptActionKind,
+        /// Optional granular pre-authorization decision.
+        pre_auth: Option<PreAuthDecisionCommand>,
+    },
+    /// Operator dismissed an active [`crate::SafetyPromptModel`] via Escape.
+    DismissSafetyPrompt,
+}
+
+/// Summary returned after rendering one desktop chrome frame in `egui 0.38`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChromeRenderResult {
+    /// High-level chrome actions triggered by pointer/keyboard interaction during this frame.
+    pub actions: Vec<ChromeRenderAction>,
+    /// Computed logical rectangle of the central web content viewport in `egui` points.
+    pub viewport_rect_points: Option<[f32; 4]>,
+    /// Whether a blocking [`crate::SafetyPromptModel`] modal was rendered in this frame.
+    pub safety_prompt_visible: bool,
+    /// Whether any non-blocking [`crate::CompatibilityNotice`] banners were rendered.
+    pub compatibility_notice_count: usize,
+    /// Whether a right-hand drawer (Settings or utility drawer) was rendered.
+    pub right_drawer_visible: bool,
+}
+
+/// Applies the approved Stitch desktop light (or high-contrast) theme and `font_scale` to `ctx`.
+pub fn apply_desktop_theme(ctx: &egui::Context, shell: &HeadlessUiShell) {
+    let settings = shell.settings();
+    let mut visuals = if settings.high_contrast_mode {
+        let mut hc = egui::Visuals::light();
+        hc.panel_fill = egui::Color32::WHITE;
+        hc.window_fill = egui::Color32::WHITE;
+        hc.override_text_color = Some(egui::Color32::BLACK);
+        hc.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.5, egui::Color32::BLACK);
+        hc.widgets.inactive.bg_stroke = egui::Stroke::new(1.5, egui::Color32::BLACK);
+        hc
+    } else {
+        let mut light = egui::Visuals::light();
+        light.panel_fill = COLOR_SURFACE_CONTAINER_LOW;
+        light.window_fill = egui::Color32::WHITE;
+        light.extreme_bg_color = COLOR_SURFACE_CONTAINER;
+        light.override_text_color = Some(COLOR_ON_SURFACE);
+        light.selection.bg_fill = COLOR_PRIMARY;
+        light.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, COLOR_OUTLINE_VARIANT);
+        light
+    };
+    visuals.window_corner_radius = egui::CornerRadius::same(8);
+    ctx.set_visuals(visuals);
+    ctx.set_zoom_factor(settings.sanitized_font_scale());
+}
+
+/// Renders the complete multi-pane desktop browser chrome directly from [`HeadlessUiShell`] state.
+///
+/// This function is pure `egui 0.38` UI construction and runs identically inside a live `wgpu 30`
+/// window or inside a headless `egui::Context::run_ui` CI test.
+pub fn render_desktop_chrome(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    attachment: SurfaceAttachmentState,
+    viewport_binding: Option<ViewportSurfaceBinding>,
+    drawer_state: &mut ChromeDrawerInputState,
+) -> ChromeRenderResult {
+    apply_desktop_theme(ui.ctx(), shell);
+
+    let mut result = ChromeRenderResult {
+        compatibility_notice_count: shell.compatibility_notices().len(),
+        ..ChromeRenderResult::default()
+    };
+
+    // 1. Top Navigation Bar (URL/omnibox, Back/Forward/Reload-Stop, Handoff switch, Emergency Stop, Drawers)
+    egui::Panel::top("rust_browser_top_bar")
+        .frame(
+            egui::Frame::side_top_panel(ui.style())
+                .fill(COLOR_SURFACE_CONTAINER_LOW)
+                .inner_margin(egui::Margin::symmetric(10, 6)),
+        )
+        .show(ui, |ui| {
+            render_top_nav_bar(ui, shell, drawer_state, &mut result);
+        });
+
+    // 2. Non-blocking CompatibilityNotice banners (never steal keyboard focus)
+    if !shell.compatibility_notices().is_empty() {
+        egui::Panel::top("rust_browser_compatibility_notices")
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .fill(COLOR_NOTICE_BG)
+                    .stroke(egui::Stroke::new(1.0, COLOR_NOTICE_BORDER))
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ui, |ui| {
+                for notice in shell.compatibility_notices() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!("Compatibility notice ({}):", notice.feature));
+                        ui.label(&notice.message);
+                        ui.weak(&notice.non_circumvention_disclosure);
+                    });
+                }
+            });
+    }
+
+    // 3. Bottom Status Bar (GPU/CPU surface status + Accessibility Tree status)
+    egui::Panel::bottom("rust_browser_status_bar")
+        .frame(
+            egui::Frame::side_top_panel(ui.style())
+                .fill(COLOR_SURFACE_CONTAINER_LOW)
+                .inner_margin(egui::Margin::symmetric(12, 4)),
+        )
+        .show(ui, |ui| {
+            render_status_bar(ui, shell, attachment, viewport_binding);
+        });
+
+    // 4. Left Vertical Tab Tree Sidebar (240px wide, matching Stitch mockup)
+    if shell.layout().show_tab_sidebar && !shell.is_tab_sidebar_collapsed() {
+        egui::Panel::left("rust_browser_tab_tree_sidebar")
+            .default_size(240.0)
+            .min_size(180.0)
+            .max_size(360.0)
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .fill(COLOR_SURFACE_CONTAINER_LOW)
+                    .inner_margin(egui::Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                render_tab_tree_sidebar(ui, shell, &mut result);
+            });
+    }
+
+    // 5. Right Collapsible Drawer (Settings OR active utility/inspector drawer)
+    let active_drawer = shell.active_drawer();
+    if drawer_state.settings_open || active_drawer.is_some() {
+        result.right_drawer_visible = true;
+        egui::Panel::right("rust_browser_right_drawer")
+            .default_size(280.0)
+            .min_size(240.0)
+            .max_size(440.0)
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .fill(COLOR_SURFACE_CONTAINER_LOW)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ui, |ui| {
+                if drawer_state.settings_open {
+                    render_settings_drawer(ui, shell, drawer_state);
+                } else if let Some(drawer) = active_drawer {
+                    render_utility_drawer(ui, shell, drawer, drawer_state);
+                }
+            });
+    }
+
+    // 6. Central Elevated White Web Content Viewport
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::central_panel(ui.style())
+                .fill(egui::Color32::WHITE)
+                .inner_margin(egui::Margin::same(0)),
+        )
+        .show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            result.viewport_rect_points =
+                Some([rect.min.x, rect.min.y, rect.width(), rect.height()]);
+            render_central_viewport(ui, shell, viewport_binding);
+        });
+
+    // 7. Blocking SafetyPromptModel Modal Overlay (Granular Pre-Auth / Taint / Handoff)
+    if shell.active_safety_prompt().is_some() {
+        result.safety_prompt_visible = true;
+        render_safety_prompt_modal(ui.ctx(), shell, &mut result);
+    }
+
+    result
+}
+
+fn render_top_nav_bar(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
+) {
+    ui.horizontal(|ui| {
+        ui.strong("Rust-browser");
+        ui.add_space(4.0);
+
+        let nav = shell.navigation_state();
+        if ui
+            .add_enabled(
+                nav.can_go_back,
+                egui::Button::new("←").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+            )
+            .on_hover_text("Back")
+            .clicked()
+        {
+            let _ = shell.navigate_back();
+        }
+        if ui
+            .add_enabled(
+                nav.can_go_forward,
+                egui::Button::new("→").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+            )
+            .on_hover_text("Forward")
+            .clicked()
+        {
+            let _ = shell.navigate_forward();
+        }
+        let reload_label = if nav.is_loading { "×" } else { "↻" };
+        let reload_tip = if nav.is_loading {
+            "Stop loading"
+        } else {
+            "Reload"
+        };
+        if ui
+            .add(egui::Button::new(reload_label).min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)))
+            .on_hover_text(reload_tip)
+            .clicked()
+        {
+            let _ = shell.reload_or_stop();
+        }
+
+        // Security lock indicator + Address Bar omnibox
+        let lock_text = if shell.url_bar().is_secure {
+            "HTTPS"
+        } else {
+            "URL"
+        };
+        ui.colored_label(
+            if shell.url_bar().is_secure {
+                COLOR_PRIMARY
+            } else {
+                COLOR_ON_SURFACE_VARIANT
+            },
+            lock_text,
+        );
+
+        let mut url_draft = shell.url_bar().value.clone();
+        let address_width = (ui.available_width() - 420.0).max(160.0);
+        let url_resp = ui.add_sized(
+            [address_width, 28.0],
+            egui::TextEdit::singleline(&mut url_draft).hint_text("Enter URL or search..."),
+        );
+        if url_resp.changed() {
+            shell.set_url_bar_draft(url_draft);
+        }
+        if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let _ = shell.submit_url_bar();
+        }
+
+        // Right-aligned Handoff Switch, Crimson Emergency Stop, Drawers, and Settings
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Settings toggle button
+            let settings_btn = egui::Button::new("⚙")
+                .selected(drawer_state.settings_open)
+                .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX));
+            if ui.add(settings_btn).on_hover_text("Settings").clicked() {
+                drawer_state.settings_open = !drawer_state.settings_open;
+            }
+
+            // Utility & AI drawer toggles
+            for (drawer, short_label) in [
+                (BrowserDrawerKind::ActionLog, "Log"),
+                (BrowserDrawerKind::AiInspector, "AI"),
+                (BrowserDrawerKind::Downloads, "DL"),
+                (BrowserDrawerKind::History, "Hist"),
+                (BrowserDrawerKind::Bookmarks, "BM"),
+            ] {
+                let is_open = !drawer_state.settings_open && shell.active_drawer() == Some(drawer);
+                if ui
+                    .add(
+                        egui::Button::new(short_label)
+                            .selected(is_open)
+                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                    )
+                    .on_hover_text(drawer.accessible_name())
+                    .clicked()
+                {
+                    drawer_state.settings_open = false;
+                    shell.toggle_drawer(drawer);
+                }
+            }
+
+            // Crimson Emergency Stop button
+            let stop_btn = egui::Button::new(
+                egui::RichText::new("Emergency Stop")
+                    .color(egui::Color32::WHITE)
+                    .strong(),
+            )
+            .fill(COLOR_EMERGENCY_CRIMSON)
+            .min_size(egui::vec2(MIN_TARGET_PX, 28.0));
+            if ui
+                .add(stop_btn)
+                .on_hover_text("Halt AI agent immediately and activate Zero-Token Sleep")
+                .clicked()
+            {
+                let _ = shell.handle_input_command(InputEvent::EmergencyStopHotkey);
+                result.actions.push(ChromeRenderAction::EmergencyStop);
+            }
+
+            // Segmented Handoff Switch (Human vs AI Agent Mode)
+            let is_human = shell.handoff_switch().active_mode == ControlMode::HumanGui;
+            let ai_btn =
+                egui::Button::new(egui::RichText::new("AI Agent Mode").color(if !is_human {
+                    COLOR_PRIMARY
+                } else {
+                    COLOR_ON_SURFACE_VARIANT
+                }))
+                .selected(!is_human)
+                .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
+            if ui.add(ai_btn).clicked() && is_human {
+                result.actions.push(ChromeRenderAction::RequestControlMode(
+                    ControlMode::AutonomousAgent,
+                ));
+            }
+
+            let human_btn = egui::Button::new(egui::RichText::new("Human").color(if is_human {
+                COLOR_PRIMARY
+            } else {
+                COLOR_ON_SURFACE_VARIANT
+            }))
+            .selected(is_human)
+            .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
+            if ui.add(human_btn).clicked() && !is_human {
+                result.actions.push(ChromeRenderAction::RequestControlMode(
+                    ControlMode::HumanGui,
+                ));
+            }
+        });
+    });
+}
+
+fn render_tab_tree_sidebar(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    result: &mut ChromeRenderResult,
+) {
+    let total_tabs = shell.tab_tree().nodes.len();
+    ui.horizontal(|ui| {
+        ui.strong("Tab Tree");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let suffix = if total_tabs == 1 { "Tab" } else { "Tabs" };
+            ui.weak(format!("{total_tabs} Open {suffix}"));
+        });
+    });
+    ui.separator();
+
+    let visible_tabs: Vec<(TabId, String, usize, bool)> = shell
+        .tab_tree()
+        .visible_nodes()
+        .into_iter()
+        .map(|n| (n.tab_id, n.title.clone(), n.depth, n.active))
+        .collect();
+
+    let mut close_tab_id: Option<TabId> = None;
+    let scroll_height = (ui.available_height() - 40.0).max(40.0);
+    egui::ScrollArea::vertical()
+        .max_height(scroll_height)
+        .show(ui, |ui| {
+            for (tab_id, title, depth, active) in visible_tabs {
+                let indent_px = f32::from(u16::try_from(depth).unwrap_or(8).min(8)) * 14.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(indent_px);
+                    let display_title = if title.trim().is_empty() {
+                        "New Tab".to_owned()
+                    } else {
+                        title
+                    };
+                    let label = if active {
+                        egui::RichText::new(display_title)
+                            .color(COLOR_PRIMARY)
+                            .strong()
+                    } else {
+                        egui::RichText::new(display_title).color(COLOR_ON_SURFACE_VARIANT)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::selectable(active, label)
+                                .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                        )
+                        .clicked()
+                    {
+                        result.actions.push(ChromeRenderAction::SelectTab(tab_id));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized([MIN_TARGET_PX, MIN_TARGET_PX], egui::Button::new("×"))
+                            .on_hover_text("Close tab")
+                            .clicked()
+                        {
+                            close_tab_id = Some(tab_id);
+                        }
+                    });
+                });
+            }
+        });
+
+    if let Some(tab_id) = close_tab_id {
+        let _ = shell.close_tab(tab_id);
+    }
+
+    ui.separator();
+    if ui
+        .add_sized([ui.available_width(), 32.0], egui::Button::new("+ New Tab"))
+        .clicked()
+    {
+        let _ = shell.new_tab();
+    }
+}
+
+fn render_central_viewport(
+    ui: &mut egui::Ui,
+    shell: &HeadlessUiShell,
+    viewport_binding: Option<ViewportSurfaceBinding>,
+) {
+    if let Some(binding) = viewport_binding {
+        let size = ui.available_size();
+        ui.add(
+            egui::Image::new(egui::load::SizedTexture::new(binding.texture_id(), size))
+                .fit_to_exact_size(size),
+        );
+    } else {
+        ui.centered_and_justified(|ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.heading(if shell.url_bar().value.is_empty() {
+                    "Rust-browser"
+                } else {
+                    shell.url_bar().value.as_str()
+                });
+                ui.weak("Waiting for web engine frame surface (GPU zero-copy or CPU fallback)...");
+            });
+        });
+    }
+}
+
+fn render_safety_prompt_modal(
+    ctx: &egui::Context,
+    shell: &mut HeadlessUiShell,
+    result: &mut ChromeRenderResult,
+) {
+    // Allow Escape key to safely dismiss the modal and restore prior focus.
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if shell.handle_input_command(InputEvent::DismissOverlay)
+            == InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+        {
+            result.actions.push(ChromeRenderAction::DismissSafetyPrompt);
+        }
+        return;
+    }
+
+    let Some(prompt) = shell.active_safety_prompt().cloned() else {
+        return;
+    };
+
+    let mut chosen: Option<(SafetyPromptActionKind, Option<PreAuthDecisionCommand>)> = None;
+
+    egui::Modal::new(egui::Id::unique("rust_browser_safety_prompt_modal")).show(ctx, |ui| {
+        ui.set_min_width(420.0);
+        ui.set_max_width(560.0);
+
+        ui.heading(&prompt.title);
+        ui.separator();
+        ui.label(&prompt.description);
+        ui.add_space(6.0);
+        ui.weak(&prompt.provenance_or_reason);
+
+        if let Some(details) = &prompt.pre_auth_details {
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!(
+                        "Risk: {} ({}/100)",
+                        details.risk_level, details.risk_score
+                    ));
+                    ui.separator();
+                    ui.label(format!(
+                        "Trust: {}/100 ({:?})",
+                        details.trust_score, details.source_trust
+                    ));
+                });
+                ui.label(format!("Origin: {}", details.origin));
+                ui.label(format!("Action: {}", details.action_kind));
+                if let Some(taint) = &details.taint_source {
+                    ui.colored_label(
+                        COLOR_EMERGENCY_CRIMSON,
+                        format!("Taint provenance: {taint}"),
+                    );
+                }
+                for reason in &details.risk_reasons {
+                    ui.weak(format!("• {reason}"));
+                }
+            });
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            for action in &prompt.actions {
+                let btn = if action.is_default_safe {
+                    egui::Button::new(
+                        egui::RichText::new(&action.label)
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(COLOR_EMERGENCY_CRIMSON)
+                    .min_size(egui::vec2(MIN_TARGET_PX, 28.0))
+                } else {
+                    egui::Button::new(&action.label).min_size(egui::vec2(MIN_TARGET_PX, 28.0))
+                };
+                if ui.add(btn).clicked() {
+                    chosen = Some((action.kind, action.pre_auth_decision));
+                }
+            }
+        });
+    });
+
+    if let Some((action_kind, pre_auth)) = chosen {
+        if let Some(decision) = pre_auth {
+            let _ = shell.resolve_pre_auth_prompt(decision);
+        } else {
+            shell.dismiss_safety_prompt();
+        }
+        result
+            .actions
+            .push(ChromeRenderAction::ResolveSafetyPrompt {
+                action: action_kind,
+                pre_auth,
+            });
+    }
+}
+
+fn render_status_bar(
+    ui: &mut egui::Ui,
+    shell: &HeadlessUiShell,
+    attachment: SurfaceAttachmentState,
+    viewport_binding: Option<ViewportSurfaceBinding>,
+) {
+    ui.horizontal(|ui| {
+        let (dot_color, surface_label) = match (attachment, viewport_binding) {
+            (
+                SurfaceAttachmentState::Attached { .. },
+                Some(ViewportSurfaceBinding::CpuFallback { .. }),
+            ) => (COLOR_NOTICE_BORDER, "CPU Fallback Surface Attached"),
+            (SurfaceAttachmentState::Attached { .. }, _) => {
+                (COLOR_PRIMARY, "Zero-Copy GPU Surface Attached")
+            }
+            (SurfaceAttachmentState::Detached, _) => {
+                (COLOR_ON_SURFACE_VARIANT, "Surface Detached (Headless)")
+            }
+        };
+        ui.colored_label(dot_color, "●");
+        ui.weak(surface_label);
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let a11y_label = if shell.is_accessibility_attached() {
+                "Accessibility Tree Active"
+            } else {
+                "Accessibility Tree Detached"
+            };
+            ui.weak(a11y_label);
+        });
+    });
+}

@@ -1,0 +1,251 @@
+name: Repo Metadata Sync
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/repo-metadata.json"
+      - ".github/social-preview.png"
+      - ".github/social-preview.svg"
+      - ".github/workflows/repo-metadata-sync.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/repo-metadata.json"
+      - ".github/social-preview.png"
+      - ".github/social-preview.svg"
+      - ".github/workflows/repo-metadata-sync.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  validate:
+    name: Validate Repo Metadata & Social Preview
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate .github/repo-metadata.json and social preview assets
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import struct
+          import sys
+          import urllib.parse
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          errors = []
+
+          metadata_path = Path(".github/repo-metadata.json")
+          png_path = Path(".github/social-preview.png")
+          svg_path = Path(".github/social-preview.svg")
+
+          # 1. Validate .github/repo-metadata.json
+          if not metadata_path.is_file():
+              errors.append(f"Missing required metadata file: {metadata_path}")
+              metadata = None
+          else:
+              try:
+                  metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+              except json.JSONDecodeError as exc:
+                  errors.append(f"Invalid JSON in {metadata_path}: {exc}")
+                  metadata = None
+
+          if isinstance(metadata, dict):
+              allowed_keys = {"description", "homepage", "topics"}
+              extra_keys = sorted(set(metadata.keys()) - allowed_keys)
+              if extra_keys:
+                  errors.append(f"Unexpected keys in {metadata_path}: {extra_keys}")
+
+              # Description: 50-160 chars, single-line, clean punctuation, no raw symbol chains
+              desc = metadata.get("description")
+              if not isinstance(desc, str):
+                  errors.append("`description` must be a string.")
+              else:
+                  if desc != desc.strip():
+                      errors.append("`description` must not have leading or trailing whitespace.")
+                  if "\n" in desc or "\r" in desc:
+                      errors.append("`description` must be a single line.")
+                  if not (50 <= len(desc) <= 160):
+                      errors.append(
+                          f"`description` length must be between 50 and 160 characters (got {len(desc)})."
+                      )
+                  raw_chain = re.search(r"(\|\||::|-->|<--|===|---|___|\*\*\*|###|///)", desc)
+                  if raw_chain:
+                      errors.append(
+                          f"`description` contains disallowed raw symbol chain: {raw_chain.group(0)!r}."
+                      )
+
+              # Homepage: optional string, valid http/https URL when non-empty
+              homepage = metadata.get("homepage", "")
+              if homepage is not None:
+                  if not isinstance(homepage, str):
+                      errors.append("`homepage` must be a string when present.")
+                  elif homepage:
+                      if homepage != homepage.strip() or any(ch.isspace() for ch in homepage):
+                          errors.append("`homepage` must not contain whitespace.")
+                      parsed = urllib.parse.urlparse(homepage)
+                      if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                          errors.append(
+                              f"`homepage` must be a valid http(s) URL (got {homepage!r})."
+                          )
+
+              # Topics: 5 to 12 unique lowercase alphanumeric + hyphen slugs, 1-50 chars each
+              topics = metadata.get("topics")
+              topic_re = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$")
+              if not isinstance(topics, list):
+                  errors.append("`topics` must be a list of strings.")
+              else:
+                  if not (5 <= len(topics) <= 12):
+                      errors.append(
+                          f"`topics` must contain between 5 and 12 entries (got {len(topics)})."
+                      )
+                  seen = set()
+                  for topic in topics:
+                      if not isinstance(topic, str):
+                          errors.append(f"Topic entry must be a string: {topic!r}")
+                          continue
+                      if not topic_re.match(topic) or "--" in topic:
+                          errors.append(
+                              f"Invalid GitHub topic slug {topic!r}: must be 1-50 lowercase alphanumeric/hyphen chars without leading, trailing, or repeated hyphens."
+                          )
+                      if topic in seen:
+                          errors.append(f"Duplicate topic slug: {topic!r}")
+                      seen.add(topic)
+          elif metadata is not None:
+              errors.append(f"{metadata_path} root value must be a JSON object.")
+
+          # 2. Validate .github/social-preview.svg
+          if not svg_path.is_file():
+              errors.append(f"Missing vector source file: {svg_path}")
+          else:
+              try:
+                  root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
+                  if not root.tag.endswith("svg"):
+                      errors.append(f"{svg_path} root element must be <svg>, got <{root.tag}>.")
+                  if root.attrib.get("width") != "1280" or root.attrib.get("height") != "640":
+                      errors.append(
+                          f"{svg_path} must declare width='1280' and height='640' "
+                          f"(got width={root.attrib.get('width')!r}, height={root.attrib.get('height')!r})."
+                      )
+              except ET.ParseError as exc:
+                  errors.append(f"Invalid XML in {svg_path}: {exc}")
+
+          # 3. Validate .github/social-preview.png (1280x640, < 1 MB)
+          max_bytes = 1024 * 1024
+          if not png_path.is_file():
+              errors.append(f"Missing social preview image: {png_path}")
+          else:
+              data = png_path.read_bytes()
+              size = len(data)
+              if size == 0 or size >= max_bytes:
+                  errors.append(
+                      f"{png_path} size must be > 0 and < {max_bytes} bytes (got {size} bytes)."
+                  )
+              if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+                  errors.append(f"{png_path} is not a valid PNG image with an IHDR header.")
+              else:
+                  width, height = struct.unpack(">II", data[16:24])
+                  if (width, height) != (1280, 640):
+                      errors.append(
+                          f"{png_path} dimensions must be 1280x640 pixels (got {width}x{height})."
+                      )
+
+          if errors:
+              print("ERROR: Repository metadata / social preview validation failed:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"Validation PASSED: {len(metadata['description'])}-char description, "
+              f"{len(metadata['topics'])} topics, homepage={metadata.get('homepage', '')!r}, "
+              f"{png_path} is 1280x640 ({png_path.stat().st_size} bytes)."
+          )
+          PY
+
+  sync:
+    name: Sync GitHub Repository Metadata
+    needs: validate
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Sync description, homepage, and topics via GitHub API
+        env:
+          GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::notice::REPO_ADMIN_TOKEN secret is not configured; skipping GitHub repository metadata sync. Configure a fine-grained PAT with Administration (Read and write) permission as documented in docs/github-automation.md."
+            exit 0
+          fi
+
+          repo_payload="$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          meta = json.loads(Path(".github/repo-metadata.json").read_text(encoding="utf-8"))
+          payload = {
+              "description": meta["description"],
+              "homepage": meta.get("homepage") or "",
+          }
+          print(json.dumps(payload))
+          PY
+          )"
+
+          topics_payload="$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          meta = json.loads(Path(".github/repo-metadata.json").read_text(encoding="utf-8"))
+          print(json.dumps({"names": meta["topics"]}))
+          PY
+          )"
+
+          set +e
+          patch_output="$(printf '%s' "$repo_payload" | gh api --method PATCH "repos/$REPO" --input - 2>&1)"
+          patch_status=$?
+          set -e
+
+          if [ "$patch_status" -ne 0 ]; then
+            echo "$patch_output"
+            if printf '%s' "$patch_output" | grep -qiE '401|403|404|Bad credentials|Resource not accessible|Must have admin rights|permission'; then
+              echo "::notice::REPO_ADMIN_TOKEN lacks permission to update repository settings on $REPO. Ensure the fine-grained PAT has Administration (Read and write) permission (see docs/github-automation.md). Exiting cleanly."
+              exit 0
+            fi
+            echo "::notice::Could not update repository description/homepage on $REPO right now (output logged above). Exiting cleanly without failing main."
+            exit 0
+          fi
+
+          set +e
+          topics_output="$(printf '%s' "$topics_payload" | gh api --method PUT "repos/$REPO/topics" --input - 2>&1)"
+          topics_status=$?
+          set -e
+
+          if [ "$topics_status" -ne 0 ]; then
+            echo "$topics_output"
+            if printf '%s' "$topics_output" | grep -qiE '401|403|404|Bad credentials|Resource not accessible|Must have admin rights|permission'; then
+              echo "::notice::REPO_ADMIN_TOKEN lacks permission to update repository topics on $REPO. Ensure the fine-grained PAT has Administration (Read and write) permission (see docs/github-automation.md). Exiting cleanly."
+              exit 0
+            fi
+            echo "::notice::Could not update repository topics on $REPO right now (output logged above). Exiting cleanly without failing main."
+            exit 0
+          fi
+
+          echo "Successfully synced GitHub About description, homepage, and topics for $REPO from .github/repo-metadata.json."

@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MIT License (c) 2026 EnigMatematica — Gui100000/Rust-browser social preview (1280x640) -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="Rust-browser — 100% Pure-Rust AI-Native Hybrid Browser">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E1B2E"/>
+    </linearGradient>
+    <radialGradient id="glow-rust" cx="0.16" cy="0.22" r="0.55">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-cyan" cx="0.88" cy="0.78" r="0.5">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent-bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="50%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="card-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E293B" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.92"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94A3B8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Background & ambient glows -->
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+  <rect width="1280" height="640" fill="url(#glow-rust)"/>
+  <rect width="1280" height="640" fill="url(#glow-cyan)"/>
+
+  <!-- Top accent bar -->
+  <rect x="0" y="0" width="1280" height="6" fill="url(#accent-bar)"/>
+
+  <!-- Subtle outer frame -->
+  <rect x="36" y="36" width="1208" height="568" rx="20" fill="none" stroke="#334155" stroke-opacity="0.7" stroke-width="1.5"/>
+
+  <!-- Top status pill -->
+  <g transform="translate(80, 78)">
+    <rect x="0" y="0" width="444" height="36" rx="18" fill="#1E293B" stroke="#F97316" stroke-opacity="0.65" stroke-width="1.2"/>
+    <circle cx="20" cy="18" r="5" fill="#F97316"/>
+    <text x="36" y="23" fill="#FED7AA" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, sans-serif" font-size="14" font-weight="600" letter-spacing="0.6">100% PURE RUST · ZERO C/C++ -SYS CRATES</text>
+  </g>
+
+  <!-- Right-side browser window emblem -->
+  <g transform="translate(970, 74)">
+    <rect x="0" y="0" width="230" height="148" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+    <rect x="0" y="0" width="230" height="30" rx="14" fill="#1E293B"/>
+    <rect x="0" y="16" width="230" height="14" fill="#1E293B"/>
+    <circle cx="18" cy="15" r="4.5" fill="#F97316"/>
+    <circle cx="34" cy="15" r="4.5" fill="#FBBF24"/>
+    <circle cx="50" cy="15" r="4.5" fill="#34D399"/>
+    <rect x="68" y="8" width="144" height="14" rx="7" fill="#0B1120"/>
+    <!-- Mini triple-mode nodes inside window -->
+    <rect x="16" y="44" width="198" height="22" rx="6" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="26" y="59" fill="#BAE6FD" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">GUI · MCP/CDP · Grounding</text>
+    <rect x="16" y="76" width="92" height="54" rx="8" fill="#1E293B" stroke="#F97316" stroke-opacity="0.5"/>
+    <text x="26" y="99" fill="#FDBA74" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">9 CRATES</text>
+    <text x="26" y="116" fill="#94A3B8" font-family="system-ui, sans-serif" font-size="10">Strict DAG</text>
+    <rect x="122" y="76" width="92" height="54" rx="8" fill="#1E293B" stroke="#34D399" stroke-opacity="0.5"/>
+    <text x="132" y="99" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">0-TOKEN</text>
+    <text x="132" y="116" fill="#94A3B8" font-family="system-ui, sans-serif" font-size="10">HITL Sleep</text>
+  </g>
+
+  <!-- Main Title -->
+  <text x="80" y="196" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, sans-serif" font-size="76" font-weight="800" letter-spacing="-1.5">Rust-browser</text>
+
+  <!-- Subtitle -->
+  <text x="80" y="252" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, sans-serif" font-size="28" font-weight="500">AI-Native Hybrid Browser for Desktop, Tablet, and Phone</text>
+
+  <!-- Three Feature Cards -->
+  <!-- Card 1 -->
+  <g transform="translate(80, 304)">
+    <rect x="0" y="0" width="352" height="172" rx="14" fill="url(#card-bg)" stroke="#334155" stroke-width="1.5"/>
+    <rect x="0" y="0" width="352" height="4" rx="2" fill="#F97316"/>
+    <text x="24" y="42" fill="#FDBA74" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Triple-Mode Orchestration</text>
+    <text x="24" y="76" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">Shared-state Human GUI, Autonomous</text>
+    <text x="24" y="100" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">MCP/CDP Agent, and Headless LLM</text>
+    <text x="24" y="124" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">Grounding with Zero-Token Sleep.</text>
+    <text x="24" y="152" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">agent-mcp · browser-ui</text>
+  </g>
+
+  <!-- Card 2 -->
+  <g transform="translate(464, 304)">
+    <rect x="0" y="0" width="352" height="172" rx="14" fill="url(#card-bg)" stroke="#334155" stroke-width="1.5"/>
+    <rect x="0" y="0" width="352" height="4" rx="2" fill="#38BDF8"/>
+    <text x="24" y="42" fill="#7DD3FC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Pure-Rust Web Engine</text>
+    <text x="24" y="76" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">html5ever DOM, taffy layout, worker</text>
+    <text x="24" y="100" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">boa_engine JS, wasmi 2.0 Wasm, and</text>
+    <text x="24" y="124" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">Merkle semantic diffing + SoM capture.</text>
+    <text x="24" y="152" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">web-engine · file-normalizer</text>
+  </g>
+
+  <!-- Card 3 -->
+  <g transform="translate(848, 304)">
+    <rect x="0" y="0" width="352" height="172" rx="14" fill="url(#card-bg)" stroke="#334155" stroke-width="1.5"/>
+    <rect x="0" y="0" width="352" height="4" rx="2" fill="#34D399"/>
+    <text x="24" y="42" fill="#6EE7B7" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="19" font-weight="700">Fail-Closed Security &amp; FFI</text>
+    <text x="24" y="76" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">Taint firewall, rollback journal, AccessKit</text>
+    <text x="24" y="100" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">WCAG 2.2 accessibility, and C-ABI FFI</text>
+    <text x="24" y="124" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="15">for Desktop, Android, and iOS shells.</text>
+    <text x="24" y="152" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">browser-core · browser-app-ffi</text>
+  </g>
+
+  <!-- Footer bar -->
+  <line x1="80" y1="518" x2="1200" y2="518" stroke="#334155" stroke-opacity="0.8" stroke-width="1"/>
+  <text x="80" y="562" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="600">github.com/Gui100000/Rust-browser</text>
+  <text x="1200" y="562" text-anchor="end" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="16" font-weight="600">Rust 2024 · Permissive MIT License · 9-Crate Workspace</text>
+</svg>

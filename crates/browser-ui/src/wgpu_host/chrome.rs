@@ -7,7 +7,6 @@
 
 use browser_core::{ControlMode, TabId};
 
-use crate::accessibility::LivePoliteness;
 use crate::browsing::BrowserDrawerKind;
 use crate::host::SurfaceAttachmentState;
 use crate::input::{InputEvent, InputOutcome, UiCommand};
@@ -737,15 +736,10 @@ fn render_status_bar(
             "AI Translation: {}",
             shell.translation_override().active_mode_badge()
         ));
-        let announcement = shell.latest_announcement();
-        let status_msg = announcement.message.trim();
+        let status_msg = shell.latest_announcement().message.trim();
         if !status_msg.is_empty() {
             ui.separator();
-            if announcement.politeness == LivePoliteness::Assertive {
-                ui.colored_label(COLOR_EMERGENCY_CRIMSON, status_msg);
-            } else {
-                ui.weak(status_msg);
-            }
+            ui.weak(status_msg);
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

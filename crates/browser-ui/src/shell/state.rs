@@ -2,7 +2,7 @@ use browser_core::{BrowserConfig, ExecutionMode, HandoffState, TabSummary, Viewp
 
 use crate::accessibility::{
     AccessibilityBridge, AccessibilitySnapshot, ChromeFocusTarget, FocusState, FocusVisibleMode,
-    LivePoliteness, NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel,
+    NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel,
     ViewportAccessibilitySubtree,
 };
 use crate::action_log_ui::ActionLogViewerModel;
@@ -387,26 +387,14 @@ impl HeadlessUiShell {
         &self.latest_announcement
     }
 
-    /// Publishes a live-region [`StatusAnnouncement`] (for example, a redacted desktop status
-    /// or error message) and notifies any attached [`AccessibilityBridge`].
-    pub fn announce_status(&mut self, message: impl Into<String>, politeness: LivePoliteness) {
-        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
-        let lang = self.settings.sanitized_ui_language();
-        self.latest_announcement = match politeness {
-            LivePoliteness::Assertive => {
-                StatusAnnouncement::assertive(message, self.announcement_sequence).with_lang(lang)
-            }
-            LivePoliteness::Polite => {
-                StatusAnnouncement::polite(message, self.announcement_sequence).with_lang(lang)
-            }
-        };
-        self.publish_accessibility_snapshot();
-    }
-
     /// Publishes a polite live-region status or redacted error announcement on the shell without
     /// stealing keyboard focus or detaching the active [`AccessibilityBridge`].
     pub fn announce_polite_status(&mut self, message: impl Into<String>) {
-        self.announce_status(message, LivePoliteness::Polite);
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement =
+            StatusAnnouncement::polite(message, self.announcement_sequence).with_lang(lang);
+        self.publish_accessibility_snapshot();
     }
 
     /// Synchronizes non-blocking [`CompatibilityNotice`] entries without stealing keyboard focus.

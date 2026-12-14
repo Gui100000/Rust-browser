@@ -290,8 +290,8 @@ mod tests {
         assert!(err.contains("--unknown"));
         assert!(err.contains("--help"));
 
-        let positional_err = CliOptions::from_args(["unexpected-arg"])
-            .expect_err("positional args must return Err");
+        let positional_err =
+            CliOptions::from_args(["unexpected-arg"]).expect_err("positional args must return Err");
         assert!(positional_err.contains("unexpected-arg"));
         assert!(positional_err.contains("--help"));
     }
@@ -383,10 +383,7 @@ mod tests {
     ))]
     #[test]
     fn desktop_host_applies_all_chrome_render_actions_and_syncs_shell() {
-        use browser_app::PreAuthRequest;
-        use browser_app::desktop_host::{
-            apply_chrome_action, drain_bridge_commands, sync_shell_from_app,
-        };
+        use browser_app::{PreAuthRequest, desktop_host};
         use browser_core::{ActionSensitivity, ControlMode, HandoffState, TabManager, TrustLevel};
         use browser_ui::{
             ChromeRenderAction, PreAuthDecisionCommand, SafetyPromptActionKind, UiHost,
@@ -413,24 +410,24 @@ mod tests {
             initial_viewport: viewport,
             ..WgpuHostConfig::default()
         });
-        assert!(drain_bridge_commands(&mut app, &mut host) >= 1);
+        assert!(desktop_host::drain_bridge_commands(&mut app, &mut host) >= 1);
         assert!(host.attachment_state().is_attached());
         assert!(app.surface_attachment_state().is_attached());
 
         let mut live_shell = app.ui().clone();
 
         // 1. SelectTab
-        apply_chrome_action(&mut app, &ChromeRenderAction::SelectTab(first_tab));
-        sync_shell_from_app(&app, &mut live_shell);
+        desktop_host::apply_chrome_action(&mut app, &ChromeRenderAction::SelectTab(first_tab));
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
         assert_eq!(app.tabs().active_tab().map(|tab| tab.id), Some(first_tab));
         assert_ne!(first_tab, tab_two);
 
         // 2. RequestControlMode -> AutonomousAgent
-        apply_chrome_action(
+        desktop_host::apply_chrome_action(
             &mut app,
             &ChromeRenderAction::RequestControlMode(ControlMode::AutonomousAgent),
         );
-        sync_shell_from_app(&app, &mut live_shell);
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
         assert_eq!(
             app.orchestrator().handoff().state(),
             HandoffState::Active {
@@ -439,22 +436,22 @@ mod tests {
         );
 
         // 3. EmergencyStop
-        apply_chrome_action(&mut app, &ChromeRenderAction::EmergencyStop);
-        sync_shell_from_app(&app, &mut live_shell);
+        desktop_host::apply_chrome_action(&mut app, &ChromeRenderAction::EmergencyStop);
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
         assert!(matches!(
             app.orchestrator().handoff().state(),
             HandoffState::WaitingForHuman { .. }
         ));
 
         // 4. ResolveSafetyPrompt (TakeManualControl)
-        apply_chrome_action(
+        desktop_host::apply_chrome_action(
             &mut app,
             &ChromeRenderAction::ResolveSafetyPrompt {
                 action: SafetyPromptActionKind::TakeManualControl,
                 pre_auth: None,
             },
         );
-        sync_shell_from_app(&app, &mut live_shell);
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
         assert_eq!(
             app.orchestrator().handoff().state(),
             HandoffState::Active {
@@ -473,14 +470,14 @@ mod tests {
         assert!(first_eval.is_ok());
         assert!(app.ui().active_safety_prompt().is_some());
 
-        apply_chrome_action(
+        desktop_host::apply_chrome_action(
             &mut app,
             &ChromeRenderAction::ResolveSafetyPrompt {
                 action: SafetyPromptActionKind::Approve,
                 pre_auth: Some(PreAuthDecisionCommand::AllowOnce),
             },
         );
-        sync_shell_from_app(&app, &mut live_shell);
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
         assert!(app.ui().active_safety_prompt().is_none());
         assert!(live_shell.active_safety_prompt().is_none());
 
@@ -494,8 +491,8 @@ mod tests {
         assert!(second_eval.is_ok());
         assert!(app.ui().active_safety_prompt().is_some());
 
-        apply_chrome_action(&mut app, &ChromeRenderAction::DismissSafetyPrompt);
-        sync_shell_from_app(&app, &mut live_shell);
+        desktop_host::apply_chrome_action(&mut app, &ChromeRenderAction::DismissSafetyPrompt);
+        desktop_host::sync_shell_from_app(&app, &mut live_shell);
         assert!(app.ui().active_safety_prompt().is_none());
         assert!(live_shell.active_safety_prompt().is_none());
     }

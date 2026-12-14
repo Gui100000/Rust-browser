@@ -1,6 +1,6 @@
 //! UI view model for the Human <-> AI Handoff switch and Emergency Stop indicator.
 
-use browser_core::{ControlMode, HandoffReason, HandoffState};
+use browser_core::{default_ui_language, ControlMode, HandoffReason, HandoffState};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::StatusAnnouncement;
@@ -23,6 +23,9 @@ pub struct HandoffSwitchState {
     /// Live-region status or alert announcement emitted for screen readers on mode transitions.
     #[serde(default)]
     pub announcement: StatusAnnouncement,
+    /// BCP 47 language tag for the handoff switch badge and announcement (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
 }
 
 impl HandoffSwitchState {
@@ -41,6 +44,18 @@ impl HandoffSwitchState {
     /// [`crate::LivePoliteness::Assertive`] (WCAG 2.2 SC 4.1.3 / ARIA19).
     #[must_use]
     pub fn from_handoff_state_with_sequence(state: HandoffState, sequence: u64) -> Self {
+        Self::from_handoff_state_with_sequence_and_lang(state, sequence, default_ui_language())
+    }
+
+    /// Derives the UI switch state from a core [`HandoffState`] with a monotonic `sequence` ID
+    /// and explicit BCP 47 `lang` tag applied to both the switch model and its announcement.
+    #[must_use]
+    pub fn from_handoff_state_with_sequence_and_lang(
+        state: HandoffState,
+        sequence: u64,
+        lang: impl Into<String>,
+    ) -> Self {
+        let lang = lang.into();
         match state {
             HandoffState::Active { mode } => {
                 let badge = match mode {
@@ -59,7 +74,9 @@ impl HandoffSwitchState {
                     announcement: StatusAnnouncement::polite(
                         format!("Control mode changed to {badge}"),
                         sequence,
-                    ),
+                    )
+                    .with_lang(lang.clone()),
+                    lang,
                 }
             }
             HandoffState::WaitingForHuman {
@@ -92,7 +109,8 @@ impl HandoffSwitchState {
                         "Waiting for human intervention as requested.",
                         sequence,
                     ),
-                };
+                }
+                .with_lang(lang.clone());
 
                 Self {
                     active_mode: previous_mode,
@@ -102,9 +120,24 @@ impl HandoffSwitchState {
                     emergency_stop_armed: false,
                     status_badge: "Waiting for Human (Zero-Token Sleep)".to_owned(),
                     announcement,
+                    lang,
                 }
             }
         }
+    }
+
+    /// Returns this switch state with its BCP 47 `lang` tag (and announcement `lang`) updated.
+    #[must_use]
+    pub fn with_lang(mut self, lang: impl Into<String>) -> Self {
+        self.set_lang(lang);
+        self
+    }
+
+    /// Updates the BCP 47 `lang` tag on both the handoff switch and its live announcement.
+    pub fn set_lang(&mut self, lang: impl Into<String>) {
+        let lang = lang.into();
+        self.announcement.lang.clone_from(&lang);
+        self.lang = lang;
     }
 }
 

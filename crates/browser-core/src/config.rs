@@ -73,6 +73,44 @@ const fn default_true() -> bool {
     true
 }
 
+/// Default BCP 47 UI language tag used when no explicit locale is configured (WCAG 2.2 SC 3.1.1).
+pub const DEFAULT_UI_LANGUAGE: &str = "en-US";
+
+/// Returns the default BCP 47 UI language tag (`"en-US"`).
+#[must_use]
+pub fn default_ui_language() -> String {
+    DEFAULT_UI_LANGUAGE.to_owned()
+}
+
+/// Validates a BCP 47 language tag using Pure-Rust ASCII syntax rules (WCAG 2.2 SC 3.1.1).
+///
+/// A valid tag must be non-empty, at most 64 bytes long, contain only ASCII alphanumeric
+/// subtags separated by single `'-'` delimiters (no leading, trailing, or consecutive
+/// hyphens), start with a 2-to-3 ASCII letter primary language subtag, and have subsequent
+/// subtags of 1 to 8 ASCII alphanumeric characters.
+#[must_use]
+pub fn validate_bcp47_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() > 64 || tag.starts_with('-') || tag.ends_with('-') {
+        return false;
+    }
+
+    let mut subtags = tag.split('-');
+    let Some(primary) = subtags.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+
+    for subtag in subtags {
+        if !(1..=8).contains(&subtag.len()) || !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Granular AI agent autonomy tier configurable in settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -87,13 +125,19 @@ pub enum AgentAutonomyLevel {
 }
 
 /// Accessibility preferences persisted in [`BrowserConfig`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccessibilityConfig {
     /// Enables high-contrast mode (WCAG 2.2 SC 1.4.3 / Technique G174).
     pub high_contrast_mode: bool,
     /// Text scaling factor supporting at least 200% resize (WCAG 2.2 SC 1.4.4 / Technique G178).
     pub font_scale: f32,
+    /// Reduces non-essential motion and animations in browser chrome (WCAG 2.2 SC 2.3.3).
+    #[serde(default)]
+    pub prefers_reduced_motion: bool,
+    /// BCP 47 language tag for browser chrome and assistive-technology announcements (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
 }
 
 impl Default for AccessibilityConfig {
@@ -101,6 +145,8 @@ impl Default for AccessibilityConfig {
         Self {
             high_contrast_mode: false,
             font_scale: 1.0,
+            prefers_reduced_motion: false,
+            ui_language: default_ui_language(),
         }
     }
 }
@@ -267,6 +313,13 @@ impl BrowserConfig {
                     "shortcuts.{action}.key must not be empty"
                 )));
             }
+        }
+
+        if !validate_bcp47_tag(&self.accessibility.ui_language) {
+            return Err(CoreError::ConfigError(format!(
+                "accessibility.ui_language must be a valid BCP 47 language tag, got '{}'",
+                self.accessibility.ui_language
+            )));
         }
 
         Ok(())
@@ -483,6 +536,8 @@ mod tests {
         assert_eq!(parsed.agent.autonomy_level, AgentAutonomyLevel::Supervised);
         assert!(!parsed.accessibility.high_contrast_mode);
         assert!((parsed.accessibility.font_scale - 1.0).abs() < f32::EPSILON);
+        assert!(!parsed.accessibility.prefers_reduced_motion);
+        assert_eq!(parsed.accessibility.ui_language, DEFAULT_UI_LANGUAGE);
         assert!(parsed.shortcuts.is_empty());
     }
 
@@ -530,6 +585,8 @@ mod tests {
             .expect("partial [accessibility] with only high_contrast_mode should parse");
         assert!(parsed.accessibility.high_contrast_mode);
         assert!((parsed.accessibility.font_scale - 1.0).abs() < f32::EPSILON);
+        assert!(!parsed.accessibility.prefers_reduced_motion);
+        assert_eq!(parsed.accessibility.ui_language, DEFAULT_UI_LANGUAGE);
 
         let only_scale = r#"
             execution_mode = "gui"
@@ -552,6 +609,8 @@ mod tests {
             .expect("partial [accessibility] with only font_scale should parse");
         assert!(!parsed.accessibility.high_contrast_mode);
         assert!((parsed.accessibility.clamped_font_scale() - 2.25).abs() < f32::EPSILON);
+        assert!(!parsed.accessibility.prefers_reduced_motion);
+        assert_eq!(parsed.accessibility.ui_language, DEFAULT_UI_LANGUAGE);
     }
 
     #[test]
@@ -571,6 +630,7 @@ mod tests {
             let a11y = AccessibilityConfig {
                 high_contrast_mode: false,
                 font_scale: raw,
+                ..AccessibilityConfig::default()
             };
             let clamped = a11y.clamped_font_scale();
             assert!(clamped.is_finite(), "clamped_font_scale must be finite for {raw}");
@@ -715,6 +775,80 @@ mod tests {
                     Err(CoreError::ConfigError(_))
                 ),
                 "expected empty shortcut key '{empty_key}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_bcp47_tag_accepts_valid_and_rejects_invalid_tags() {
+        for valid in [
+            "en",
+            "en-US",
+            "fr-CA",
+            "zh-Hant-TW",
+            "es-419",
+            "de-CH-1996",
+            "fil-PH",
+            "sr-Cyrl-RS",
+            "en-US-x-twain",
+        ] {
+            assert!(
+                validate_bcp47_tag(valid),
+                "expected BCP 47 tag '{valid}' to be valid"
+            );
+        }
+
+        let over_64 = format!("en-{}", "a".repeat(62));
+        for invalid in [
+            "",
+            " ",
+            "e",
+            "engl",
+            "12",
+            "12-US",
+            "-en",
+            "en-",
+            "en--US",
+            "en_US",
+            "en US",
+            "en-123456789",
+            "en-US!",
+            "éé-FR",
+            over_64.as_str(),
+        ] {
+            assert!(
+                !validate_bcp47_tag(invalid),
+                "expected BCP 47 tag '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_reduced_motion_and_ui_language_and_rejects_invalid_tags() {
+        let mut cfg = BrowserConfig::default();
+        cfg.accessibility.prefers_reduced_motion = true;
+        cfg.accessibility.ui_language = "zh-Hant-TW".to_owned();
+
+        let serialized = cfg.to_toml().expect("config should serialize");
+        let parsed = BrowserConfig::from_toml(&serialized).expect("config should parse");
+        assert_eq!(parsed, cfg);
+        assert!(parsed.accessibility.prefers_reduced_motion);
+        assert_eq!(parsed.accessibility.ui_language, "zh-Hant-TW");
+
+        for bad_tag in ["", "e", "en_US", "en--US", "-en", "en-", "en-123456789"] {
+            let mut bad_cfg = BrowserConfig::default();
+            bad_cfg.accessibility.ui_language = bad_tag.to_owned();
+            assert!(
+                matches!(bad_cfg.validate(), Err(CoreError::ConfigError(_))),
+                "expected validate() to reject ui_language '{bad_tag}'"
+            );
+            let toml = bad_cfg.to_toml().expect("serialize");
+            assert!(
+                matches!(
+                    BrowserConfig::from_toml(&toml),
+                    Err(CoreError::ConfigError(_))
+                ),
+                "expected from_toml() to reject ui_language '{bad_tag}'"
             );
         }
     }

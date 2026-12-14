@@ -5,9 +5,9 @@ use browser_core::{
 use browser_ui::{
     AccessibleRole, AgentAutonomyLevel, ArrowDirection, ChromeFocusTarget, FocusVisibleMode,
     GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome, LayoutMode,
-    LayoutScaleMetrics, LivePoliteness, PointerButton, Rect, ResponsiveLayout, SafeAreaInsets,
-    SafetyPromptActionKind, SafetyPromptModel, ShortcutAction, ShortcutBinding, SwipeDirection,
-    UiCommand, UiShell,
+    LayoutScaleMetrics, LivePoliteness, PointerButton, RecordingAccessibilityBridge, Rect,
+    ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel, ShortcutAction,
+    ShortcutBinding, SwipeDirection, UiCommand, UiShell,
 };
 
 struct SplitMix64(u64);
@@ -660,4 +660,108 @@ fn fuzz_responsive_layout_scale_metrics_and_non_overlapping_invariants() {
             }
         }
     }
+}
+
+#[test]
+fn wcag_preferences_bcp47_and_accessibility_bridge_integrate_end_to_end() {
+    let mut cfg = BrowserConfig::default();
+    cfg.accessibility.prefers_reduced_motion = true;
+    cfg.accessibility.ui_language = "es-419".to_owned();
+    let toml = cfg.to_toml().expect("config serializes");
+    let parsed_cfg = BrowserConfig::from_toml(&toml).expect("config parses and validates");
+
+    let mut tabs = InMemoryTabManager::new("wcag-integration");
+    let root = tabs
+        .create_tab("https://www.rust-lang.org")
+        .expect("root tab");
+    let child = tabs
+        .create_child_tab(root, "https://docs.rs/")
+        .expect("child tab");
+
+    let mut handoff = HandoffController::new(ControlMode::HumanGui, true);
+    let mut shell = HeadlessUiShell::from_config(
+        ViewportSize::new(1440, 900, 1.0),
+        handoff.state(),
+        &parsed_cfg,
+    );
+    let bridge = RecordingAccessibilityBridge::new();
+    shell.set_accessibility_bridge(Box::new(bridge.clone()));
+
+    shell.sync_tabs(&tabs.list_tabs());
+    assert_eq!(bridge.len(), 1);
+    let snap = bridge.latest().expect("tabs snapshot");
+    assert_eq!(snap.lang, "es-419");
+    assert!(snap.prefers_reduced_motion);
+    assert_eq!(snap.tab_tree.lang, "es-419");
+    assert_eq!(snap.tab_tree.node(child).expect("child").lang, "es-419");
+    assert_eq!(snap.url_bar.lang, "es-419");
+
+    // Keyboard focus transition publishes a new snapshot.
+    assert_eq!(
+        shell.handle_input_command(InputEvent::FocusNext),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::TabTree
+        }
+    );
+    assert_eq!(bridge.len(), 2);
+    assert_eq!(
+        bridge.latest().expect("focus snapshot").focus.active_target,
+        ChromeFocusTarget::TabTree
+    );
+
+    // Handoff transition publishes an assertive snapshot in the active language.
+    handoff.request_human_intervention(HandoffReason::CircuitBreakerTripped);
+    shell.sync_handoff(handoff.state());
+    assert_eq!(bridge.len(), 3);
+    let snap_handoff = bridge.latest().expect("handoff snapshot");
+    assert_eq!(snap_handoff.handoff_switch.lang, "es-419");
+    assert_eq!(
+        snap_handoff.latest_announcement.politeness,
+        LivePoliteness::Assertive
+    );
+
+    // Open and dismiss safety prompt through keyboard input.
+    let prompt = SafetyPromptModel::from_handoff_reason(HandoffReason::CircuitBreakerTripped);
+    shell.open_safety_prompt(prompt);
+    assert_eq!(bridge.len(), 4);
+    assert_eq!(
+        bridge
+            .latest()
+            .expect("open prompt snapshot")
+            .safety_prompt
+            .expect("prompt")
+            .lang,
+        "es-419"
+    );
+
+    assert_eq!(
+        shell.handle_input_command(InputEvent::DismissOverlay),
+        InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+    );
+    assert_eq!(bridge.len(), 5);
+    assert!(bridge
+        .latest()
+        .expect("dismiss snapshot")
+        .safety_prompt
+        .is_none());
+
+    // Update settings with invalid ui_language falls back safely to en-US, while valid tag updates all models.
+    let mut bad_settings = shell.settings().clone();
+    bad_settings.ui_language = "bad_tag!".to_owned();
+    shell.update_settings(bad_settings);
+    assert_eq!(bridge.len(), 6);
+    assert_eq!(bridge.latest().expect("fallback snapshot").lang, "en-US");
+
+    let mut jp_settings = shell.settings().clone();
+    jp_settings.ui_language = "ja-JP".to_owned();
+    jp_settings.prefers_reduced_motion = false;
+    shell.update_settings(jp_settings);
+    assert_eq!(bridge.len(), 7);
+    let snap_jp = bridge.latest().expect("jp snapshot");
+    assert_eq!(snap_jp.lang, "ja-JP");
+    assert!(!snap_jp.prefers_reduced_motion);
+    assert_eq!(snap_jp.tab_tree.lang, "ja-JP");
+    assert_eq!(snap_jp.url_bar.lang, "ja-JP");
+    assert_eq!(snap_jp.handoff_switch.lang, "ja-JP");
+    assert_eq!(snap_jp.latest_announcement.lang, "ja-JP");
 }

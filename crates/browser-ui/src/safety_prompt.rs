@@ -3,7 +3,7 @@
 //! human-intervention gates with keyboard-activatable options, a safe default focus target,
 //! assertive announcements, and safe Escape dismissal.
 
-use browser_core::{DeviceFormFactor, HandoffReason, TaintDecision};
+use browser_core::{default_ui_language, DeviceFormFactor, HandoffReason, TaintDecision};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{AccessibleRole, StatusAnnouncement};
@@ -75,6 +75,9 @@ pub struct SafetyPromptModel {
     pub focused_action_index: usize,
     /// Assertive live-region announcement emitted when the dialog opens.
     pub announcement: StatusAnnouncement,
+    /// BCP 47 language tag for the dialog content and announcement (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
 }
 
 /// Deterministic screen-space bounds for an active [`SafetyPromptModel`] modal dialog
@@ -141,6 +144,7 @@ impl SafetyPromptModel {
                 format!("Human approval required: {provenance_or_reason}"),
                 1,
             ),
+            lang: default_ui_language(),
         })
     }
 
@@ -204,7 +208,22 @@ impl SafetyPromptModel {
             actions,
             focused_action_index: 0,
             announcement: StatusAnnouncement::assertive(format!("{title}: {reason_text}"), 1),
+            lang: default_ui_language(),
         }
+    }
+
+    /// Returns this safety prompt with its BCP 47 `lang` tag (and announcement `lang`) updated.
+    #[must_use]
+    pub fn with_lang(mut self, lang: impl Into<String>) -> Self {
+        self.set_lang(lang);
+        self
+    }
+
+    /// Updates the BCP 47 `lang` tag on both this prompt and its assertive live announcement.
+    pub fn set_lang(&mut self, lang: impl Into<String>) {
+        let lang = lang.into();
+        self.announcement.lang.clone_from(&lang);
+        self.lang = lang;
     }
 
     /// Moves keyboard focus to the next action button, wrapping within the dialog.

@@ -30,8 +30,8 @@ pub use circuit_breaker::{
     CompositeProgressFingerprint, MerkleCircuitBreaker, MutationOrigin,
 };
 pub use config::{
-    AccessibilityConfig, AgentAutonomyLevel, AgentConfig, BrowserConfig, ExecutionMode,
-    PrivacyConfig, ShortcutBindingConfig,
+    default_ui_language, validate_bcp47_tag, AccessibilityConfig, AgentAutonomyLevel, AgentConfig,
+    BrowserConfig, ExecutionMode, PrivacyConfig, ShortcutBindingConfig, DEFAULT_UI_LANGUAGE,
 };
 pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
 pub use error::CoreError;

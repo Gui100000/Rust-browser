@@ -6,9 +6,13 @@
 //! tree-tab hierarchy, and URL-bar metadata suitable for Phase 4+ `AccessKit` adapters.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
-use browser_core::{TabId, TabSummary};
+use browser_core::{default_ui_language, TabId, TabSummary};
 use serde::{Deserialize, Serialize};
+
+use crate::handoff_ui::HandoffSwitchState;
+use crate::safety_prompt::SafetyPromptModel;
 
 /// Toolkit-agnostic semantic role aligned with WCAG 2.2 SC 4.1.2 and AccessKit/ARIA roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -51,6 +55,9 @@ pub struct StatusAnnouncement {
     pub message: String,
     /// Monotonically increasing sequence identifier used to detect new announcements.
     pub sequence: u64,
+    /// BCP 47 language tag for this announcement (WCAG 2.2 SC 3.1.1 / 3.1.2).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
 }
 
 impl Default for StatusAnnouncement {
@@ -68,6 +75,7 @@ impl StatusAnnouncement {
             politeness: LivePoliteness::Polite,
             message: message.into(),
             sequence,
+            lang: default_ui_language(),
         }
     }
 
@@ -79,7 +87,15 @@ impl StatusAnnouncement {
             politeness: LivePoliteness::Assertive,
             message: message.into(),
             sequence,
+            lang: default_ui_language(),
         }
+    }
+
+    /// Returns this announcement with its BCP 47 `lang` tag set to `lang`.
+    #[must_use]
+    pub fn with_lang(mut self, lang: impl Into<String>) -> Self {
+        self.lang = lang.into();
+        self
     }
 }
 
@@ -194,6 +210,18 @@ pub struct TabTreeNode {
     pub active: bool,
     /// Whether this tab is currently visible (i.e., no ancestor is collapsed).
     pub visible: bool,
+    /// BCP 47 language tag for this tab node's accessible metadata (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
+}
+
+impl TabTreeNode {
+    /// Returns this tab tree node with its BCP 47 `lang` tag set to `lang`.
+    #[must_use]
+    pub fn with_lang(mut self, lang: impl Into<String>) -> Self {
+        self.lang = lang.into();
+        self
+    }
 }
 
 /// Accessible hierarchical model of open browser tabs (WCAG 2.2 SC 1.3.1 & SC 4.1.2).
@@ -207,6 +235,9 @@ pub struct TabTreeModel {
     pub nodes: Vec<TabTreeNode>,
     /// Identifier of the currently active tab, if any.
     pub active_tab_id: Option<TabId>,
+    /// BCP 47 language tag for the tab tree container (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
 }
 
 impl Default for TabTreeModel {
@@ -216,6 +247,7 @@ impl Default for TabTreeModel {
             accessible_name: "Open tabs".to_owned(),
             nodes: Vec::new(),
             active_tab_id: None,
+            lang: default_ui_language(),
         }
     }
 }
@@ -227,6 +259,13 @@ impl TabTreeModel {
     /// cyclic `parent_id` chains, and marks descendants of any collapsed ancestor as `visible = false`.
     #[must_use]
     pub fn from_tabs(tabs: &[TabSummary]) -> Self {
+        Self::from_tabs_with_lang(tabs, default_ui_language())
+    }
+
+    /// Builds a deterministic depth-first [`TabTreeModel`] from `tabs` with the given BCP 47 `lang`.
+    #[must_use]
+    pub fn from_tabs_with_lang(tabs: &[TabSummary], lang: impl Into<String>) -> Self {
+        let lang = lang.into();
         let by_id: BTreeMap<TabId, &TabSummary> = tabs.iter().map(|tab| (tab.id, tab)).collect();
         let mut children_map: BTreeMap<Option<TabId>, Vec<TabId>> = BTreeMap::new();
 
@@ -250,6 +289,7 @@ impl TabTreeModel {
                 None,
                 0,
                 true,
+                &lang,
                 &by_id,
                 &children_map,
                 &mut visited,
@@ -265,6 +305,7 @@ impl TabTreeModel {
                     None,
                     0,
                     true,
+                    &lang,
                     &by_id,
                     &children_map,
                     &mut visited,
@@ -280,7 +321,24 @@ impl TabTreeModel {
             accessible_name: "Open tabs".to_owned(),
             nodes,
             active_tab_id,
+            lang,
         }
+    }
+
+    /// Returns this tab tree with `lang` applied to both the tree container and every node.
+    #[must_use]
+    pub fn with_lang(mut self, lang: impl Into<String>) -> Self {
+        self.set_lang(lang);
+        self
+    }
+
+    /// Updates the BCP 47 `lang` tag on the tab tree container and every [`TabTreeNode`].
+    pub fn set_lang(&mut self, lang: impl Into<String>) {
+        let lang = lang.into();
+        for node in &mut self.nodes {
+            node.lang.clone_from(&lang);
+        }
+        self.lang = lang;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -289,6 +347,7 @@ impl TabTreeModel {
         effective_parent: Option<TabId>,
         depth: usize,
         parent_visible: bool,
+        lang: &str,
         by_id: &BTreeMap<TabId, &TabSummary>,
         children_map: &BTreeMap<Option<TabId>, Vec<TabId>>,
         visited: &mut HashSet<TabId>,
@@ -323,6 +382,7 @@ impl TabTreeModel {
             has_children,
             active: tab.active,
             visible: parent_visible,
+            lang: lang.to_owned(),
         });
 
         let children_visible = parent_visible && tab.expanded;
@@ -333,6 +393,7 @@ impl TabTreeModel {
                     Some(tab_id),
                     depth + 1,
                     children_visible,
+                    lang,
                     by_id,
                     children_map,
                     visited,
@@ -423,6 +484,9 @@ pub struct UrlBarModel {
     pub is_focused: bool,
     /// Whether the displayed URL uses the `https://` scheme.
     pub is_secure: bool,
+    /// BCP 47 language tag for the address bar label and metadata (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
 }
 
 impl Default for UrlBarModel {
@@ -434,11 +498,19 @@ impl Default for UrlBarModel {
             active_tab_id: None,
             is_focused: false,
             is_secure: false,
+            lang: default_ui_language(),
         }
     }
 }
 
 impl UrlBarModel {
+    /// Returns this URL bar model with its BCP 47 `lang` tag set to `lang`.
+    #[must_use]
+    pub fn with_lang(mut self, lang: impl Into<String>) -> Self {
+        self.lang = lang.into();
+        self
+    }
+
     /// Synchronizes URL bar text, active tab ID, and TLS indicator from the active [`TabSummary`].
     pub fn sync_from_active_tab(&mut self, active_tab: Option<&TabSummary>) {
         if let Some(tab) = active_tab {
@@ -450,5 +522,172 @@ impl UrlBarModel {
             self.value.clear();
             self.is_secure = false;
         }
+    }
+}
+
+/// Complete, toolkit-agnostic accessibility snapshot emitted by [`crate::HeadlessUiShell`]
+/// for OS screen-reader adapters (such as future `AccessKit` bridges) and headless test observers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessibilitySnapshot {
+    /// Active BCP 47 UI language tag propagated across browser chrome (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
+    /// Whether reduced motion is active for chrome transitions (WCAG 2.2 SC 2.3.3).
+    #[serde(default)]
+    pub prefers_reduced_motion: bool,
+    /// Current keyboard focus state and overlay restoration target (WCAG 2.2 SC 2.4.3 & SC 2.4.7).
+    pub focus: FocusState,
+    /// Current accessible tree-tab hierarchy (WCAG 2.2 SC 1.3.1 & SC 4.1.2).
+    pub tab_tree: TabTreeModel,
+    /// Current accessible address bar state (WCAG 2.2 SC 4.1.2).
+    pub url_bar: UrlBarModel,
+    /// Current Human <-> AI handoff switch state and live announcement.
+    pub handoff_switch: HandoffSwitchState,
+    /// Active blocking confirmation prompt, if one is currently open.
+    pub safety_prompt: Option<SafetyPromptModel>,
+    /// Most recent live-region status or alert announcement emitted by the shell.
+    pub latest_announcement: StatusAnnouncement,
+}
+
+/// Toolkit-agnostic observer interface receiving [`AccessibilitySnapshot`] updates on every
+/// accessibility-relevant UI state transition.
+pub trait AccessibilityBridge: Send + Sync {
+    /// Publishes the latest [`AccessibilitySnapshot`] to the underlying assistive-technology bridge.
+    fn publish(&mut self, snapshot: AccessibilitySnapshot);
+}
+
+/// Default zero-cost [`AccessibilityBridge`] implementation that discards snapshots.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoopAccessibilityBridge;
+
+impl AccessibilityBridge for NoopAccessibilityBridge {
+    fn publish(&mut self, _snapshot: AccessibilitySnapshot) {}
+}
+
+/// Thread-safe, cloneable [`AccessibilityBridge`] that records every published
+/// [`AccessibilitySnapshot`] in order for inspection in tests and headless diagnostics.
+///
+/// Cloning a [`RecordingAccessibilityBridge`] shares the same underlying recording buffer so
+/// callers can retain a handle after transferring a boxed clone to [`crate::HeadlessUiShell`].
+#[derive(Debug, Default, Clone)]
+pub struct RecordingAccessibilityBridge {
+    snapshots: Arc<Mutex<Vec<AccessibilitySnapshot>>>,
+}
+
+impl RecordingAccessibilityBridge {
+    /// Creates an empty [`RecordingAccessibilityBridge`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a cloned copy of all snapshots recorded so far in emission order.
+    #[must_use]
+    pub fn snapshots(&self) -> Vec<AccessibilitySnapshot> {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the most recently published [`AccessibilitySnapshot`], if any.
+    #[must_use]
+    pub fn latest(&self) -> Option<AccessibilitySnapshot> {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last()
+            .cloned()
+    }
+
+    /// Returns the number of snapshots recorded so far.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns `true` if no snapshots have been recorded yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Clears all recorded snapshots.
+    pub fn clear(&self) {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+impl AccessibilityBridge for RecordingAccessibilityBridge {
+    fn publish(&mut self, snapshot: AccessibilitySnapshot) {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(snapshot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_core::{ControlMode, HandoffState, InMemoryTabManager, TabManager};
+
+    use super::*;
+
+    #[test]
+    fn accessibility_models_default_lang_and_support_with_lang_helpers() {
+        let ann = StatusAnnouncement::polite("Ready", 1);
+        assert_eq!(ann.lang, "en-US");
+        let ann_fr = ann.with_lang("fr-FR");
+        assert_eq!(ann_fr.lang, "fr-FR");
+
+        let url_bar = UrlBarModel::default();
+        assert_eq!(url_bar.lang, "en-US");
+        assert_eq!(url_bar.with_lang("de-DE").lang, "de-DE");
+
+        let mut tabs = InMemoryTabManager::new("lang-test");
+        let root = tabs.create_tab("https://example.org").expect("tab");
+        let mut tree = TabTreeModel::from_tabs_with_lang(&tabs.list_tabs(), "ja-JP");
+        assert_eq!(tree.lang, "ja-JP");
+        assert_eq!(tree.node(root).expect("root node").lang, "ja-JP");
+
+        tree.set_lang("es-ES");
+        assert_eq!(tree.lang, "es-ES");
+        assert_eq!(tree.node(root).expect("root node").lang, "es-ES");
+    }
+
+    #[test]
+    fn recording_accessibility_bridge_captures_published_snapshots() {
+        let mut bridge = RecordingAccessibilityBridge::new();
+        let observer = bridge.clone();
+        assert!(observer.is_empty());
+
+        let snapshot = AccessibilitySnapshot {
+            lang: "en-US".to_owned(),
+            prefers_reduced_motion: true,
+            focus: FocusState::new(ChromeFocusTarget::UrlBar),
+            tab_tree: TabTreeModel::default(),
+            url_bar: UrlBarModel::default(),
+            handoff_switch: HandoffSwitchState::from_handoff_state(HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            }),
+            safety_prompt: None,
+            latest_announcement: StatusAnnouncement::default(),
+        };
+
+        let mut noop = NoopAccessibilityBridge;
+        noop.publish(snapshot.clone());
+
+        bridge.publish(snapshot.clone());
+        assert_eq!(observer.len(), 1);
+        assert_eq!(observer.latest(), Some(snapshot));
+
+        observer.clear();
+        assert!(observer.is_empty());
     }
 }

@@ -10,9 +10,9 @@ use crate::governance_core::{
     try_execute_privileged_mcp_tool, validate_resource_uri,
 };
 use crate::protocol::{
-    AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, GroundingEndpoint,
-    GroundingRequest, GroundingResponse, McpElicitationRequest, McpResourceSubscription,
-    McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse,
+    AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
+    GroundingEndpoint, GroundingRequest, GroundingResponse, McpElicitationRequest,
+    McpResourceSubscription, McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse,
 };
 
 use super::SharedStateOrchestrator;
@@ -610,6 +610,14 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             summary,
         );
         result
+    }
+
+    fn call_tool_v2(&mut self, call: McpToolCall) -> Result<McpToolOutcome, AgentError> {
+        SharedStateOrchestrator::call_tool_v2(self, call)
+    }
+
+    fn set_client_capabilities(&mut self, capabilities: ClientCapabilities) {
+        SharedStateOrchestrator::set_client_capabilities(self, capabilities);
     }
 
     fn subscribe_resource(

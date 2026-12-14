@@ -804,6 +804,20 @@ pub trait McpServerInterface: Send + Sync {
     /// Dispatches an inbound [`McpToolCall`] after enforcing Zero-Token Sleep, navigation policy,
     /// taint firewall rules, lifecycle hooks, and the anti-loop circuit breaker.
     fn handle_tool_call(&mut self, call: McpToolCall) -> Result<McpToolResponse, AgentError>;
+    /// Dispatches an inbound [`McpToolCall`] using the non-blocking MCP `2026-07-28`
+    /// [`McpToolOutcome`] contract.
+    ///
+    /// By default, delegates to [`Self::handle_tool_call`] and wraps successful responses in
+    /// [`McpToolOutcome::Complete`]. Implementations supporting non-blocking handoff tickets
+    /// (such as [`crate::SharedStateOrchestrator`]) override this method.
+    fn call_tool_v2(&mut self, call: McpToolCall) -> Result<McpToolOutcome, AgentError> {
+        self.handle_tool_call(call).map(McpToolOutcome::Complete)
+    }
+    /// Updates negotiated MCP `2026-07-28` [`ClientCapabilities`] after an `initialize` handshake.
+    ///
+    /// The default implementation is a no-op for minimal servers that do not track per-session
+    /// client capability negotiation.
+    fn set_client_capabilities(&mut self, _capabilities: ClientCapabilities) {}
     /// Registers a bounded `browser://` resource subscription for semantic diff notifications.
     fn subscribe_resource(
         &mut self,

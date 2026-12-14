@@ -620,3 +620,107 @@ fn integration_wasi_sandbox_and_desktop_gated_terminal_handoff() {
         Err(CoreError::TaintBlocked(_))
     ));
 }
+
+#[test]
+fn integration_core_browsing_state_navigation_bookmarks_history_downloads() {
+    use browser_core::{
+        BookmarkStore, BrowsingHistoryStore, ClearBrowsingDataScope, DownloadRegistry,
+        DownloadState, sanitize_download_filename,
+    };
+
+    // 1. Per-tab navigation history stack + loading + focus fallback
+    let mut tabs = InMemoryTabManager::new("browsing-int").with_max_history_per_tab(4);
+    let t1 = tabs
+        .new_tab("https://www.rust-lang.org")
+        .expect("open rust-lang");
+    let t2 = tabs.new_tab("https://docs.rs").expect("open docs.rs");
+    tabs.activate_tab(t1).expect("focus t1");
+    tabs.set_tab_loading(t1, true).expect("loading on");
+    assert!(tabs.is_tab_loading(t1));
+
+    let nav2 = tabs
+        .navigate_tab(t1, "https://doc.rust-lang.org/book/", "The Rust Book")
+        .expect("nav book")
+        .clone();
+    tabs.set_tab_loading(t1, false).expect("loading off");
+    assert!(!tabs.is_tab_loading(t1));
+    assert_eq!(nav2.title, "The Rust Book");
+    assert!(tabs.can_go_back(t1));
+    assert!(!tabs.can_go_forward(t1));
+
+    let back = tabs.go_back(t1).expect("go back").clone();
+    assert_eq!(back.url, "https://www.rust-lang.org");
+    assert!(tabs.can_go_forward(t1));
+
+    // Navigating from back position truncates forward entry.
+    tabs.navigate_tab(t1, "https://crates.io", "crates.io")
+        .expect("nav crates");
+    assert!(!tabs.can_go_forward(t1));
+
+    // 2. Bookmarks + JSON export/import
+    let bookmarks = BookmarkStore::new();
+    let bm = bookmarks
+        .add(
+            "https://crates.io",
+            "crates.io",
+            "Rust",
+            vec!["packages".to_owned()],
+        )
+        .expect("add bookmark");
+    assert_eq!(bookmarks.search("packages").len(), 1);
+    let exported = bookmarks.export_json();
+    let imported_store = BookmarkStore::new();
+    assert_eq!(imported_store.import_json(&exported).expect("import"), 1);
+    assert_eq!(imported_store.list()[0].url, bm.url);
+
+    // 3. Global history + GDPR/CCPA scoped erasure coordinated with TabManager
+    let history = BrowsingHistoryStore::new();
+    history
+        .record_visit_at("https://www.rust-lang.org", "Rust", 10_000, Some(t1))
+        .expect("visit 1");
+    history
+        .record_visit_at("https://crates.io", "crates.io", 20_000, Some(t1))
+        .expect("visit 2");
+    assert_eq!(history.search_by_origin("https://crates.io").len(), 1);
+
+    let history_scope = ClearBrowsingDataScope {
+        history: true,
+        ..ClearBrowsingDataScope::default()
+    };
+    assert_eq!(history.apply_erasure_scope(history_scope), 2);
+    assert!(history.is_empty());
+    let _receipt = tabs.clear_session_data(history_scope);
+    assert!(!tabs.can_go_back(t1));
+
+    // Closing active tab t1 falls back to t2.
+    tabs.close_tab(t1).expect("close t1");
+    assert_eq!(tabs.active_tab().map(|t| t.id), Some(t2));
+
+    // 4. Downloads + path-traversal sanitization + taint firewall check
+    let downloads = DownloadRegistry::new();
+    let dl = downloads
+        .start(
+            "https://static.rust-lang.org/dist/rust.tar.gz",
+            "../../../evil/rust.tar.gz",
+            Some(4096),
+        )
+        .expect("start download");
+    assert_eq!(
+        dl.filename,
+        sanitize_download_filename("../../../evil/rust.tar.gz")
+    );
+    assert_eq!(dl.filename, "rust.tar.gz");
+    assert_eq!(dl.taint, TrustLevel::UntrustedWebContent);
+
+    let fw = DefaultTaintFirewall::default();
+    assert!(matches!(
+        fw.evaluate(
+            dl.tainted_filename().trust(),
+            ActionSensitivity::LocalFileUpload
+        ),
+        TaintDecision::RequireHumanApproval { .. }
+    ));
+
+    let dl = downloads.complete(dl.id).expect("complete download");
+    assert_eq!(dl.state, DownloadState::Completed);
+}

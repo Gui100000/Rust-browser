@@ -1,11 +1,18 @@
 //! End-to-end integration of Functional & Visual Site Description, Web Page Translation,
 //! Bidirectional Format Conversion, and Granular Screenshot/Video Capture into [`BrowserApp`].
 
-use browser_core::DeviceFormFactor;
+use std::path::Path;
+
+use browser_core::{DeviceFormFactor, TabManager};
 use browser_ui::{UiShell, ViewportOrientation as UiViewportOrientation};
+use file_normalizer::NormalizerError;
 use file_normalizer::converter::{
     BidirectionalFormatConverter, ConversionError, ConversionRequest, ConversionResult,
     DeviceClass, ExtractedMediaFrame, MediaFormat,
+};
+use file_normalizer::exact_copy::{
+    AgentCopyPayload, ExactCopyExportConfig, ExactCopyScope, build_exact_copy,
+    prepare_agent_copy_payload,
 };
 use media_describer::site_description::{
     ControlKind, ControlState, FunctionalVisualSiteDescriber, InteractiveFeatureDescriptor,
@@ -18,9 +25,10 @@ use web_engine::capture::{
 };
 use web_engine::recorder::{CaptureOutcome, RecordingError, ViewportRecording};
 use web_engine::translation::{
-    TranslatedPageResult, TranslationAudience, TranslationTargetLanguage, WebPageTranslationEngine,
+    AgentTranslationOverride, TranslatedPageResult, TranslationAudience,
+    TranslationOverrideProvenance, TranslationTargetLanguage, WebPageTranslationEngine,
 };
-use web_engine::{AriaRole, SemanticGraph, WebEngineBackend, WebEngineError};
+use web_engine::{AriaRole, DomNodeId, SemanticGraph, WebEngineBackend, WebEngineError};
 
 use crate::{AppHostTarget, BrowserApp};
 
@@ -277,6 +285,90 @@ impl BrowserApp {
             &TranslationTargetLanguage::english(),
             source_lang_hint,
         )
+    }
+
+    /// Translates the active tab's [`SemanticGraph`] for [`TranslationAudience::AiAgent`] with an
+    /// explicit [`AgentTranslationOverride`] and [`TranslationOverrideProvenance`].
+    ///
+    /// - Defaults AI agents to exact English (`"en"`) for [`AgentTranslationOverride::DefaultEnglish`]
+    ///   or [`TranslationOverrideProvenance::PolicyDefault`].
+    /// - Allows [`AgentTranslationOverride::OriginalLanguage`] or any validated BCP-47 language
+    ///   when `provenance` is [`TranslationOverrideProvenance::ExplicitUserRequest`].
+    /// - Fails closed with [`WebEngineError::TranslationError`] if `provenance` is
+    ///   [`TranslationOverrideProvenance::UntrustedWebContent`] on any custom override.
+    ///
+    /// # Errors
+    /// Returns [`WebEngineError`] if `provenance` is untrusted for a custom override or if
+    /// translation policy limits fail.
+    pub fn translate_active_tab_for_agent_with_override(
+        &mut self,
+        override_req: AgentTranslationOverride,
+        provenance: TranslationOverrideProvenance,
+        source_lang_hint: Option<&str>,
+    ) -> Result<TranslatedPageResult, WebEngineError> {
+        let graph = self.orchestrator.engine().extract_semantic_graph();
+        self.translation_engine.translate_graph_with_override(
+            &graph,
+            TranslationAudience::AiAgent,
+            &TranslationTargetLanguage::english(),
+            &override_req,
+            provenance,
+            source_lang_hint,
+        )
+    }
+
+    // =========================================================================
+    // 2b. Exact Copy/Selection + Non-Rendering Markers + >10k Auto-Export
+    // =========================================================================
+
+    /// Extracts full-page select-all text from the active [`web_engine::PureRustWebEngine`]
+    /// preserving 100% exact whitespace and indentation, annotates non-rendering/invisible
+    /// character markers, and automatically exports untruncated artifacts to `export_dir` whenever
+    /// content exceeds `config.max_inline_chars` (default `10_000` chars).
+    ///
+    /// # Errors
+    /// Returns [`NormalizerError`] if exporting an oversized artifact to `export_dir` fails.
+    pub fn copy_active_tab_select_all_for_agent(
+        &self,
+        export_dir: &Path,
+        config: &ExactCopyExportConfig,
+    ) -> Result<AgentCopyPayload, NormalizerError> {
+        self.copy_exact_text_for_agent(None, ExactCopyScope::FullPageSelectAll, export_dir, config)
+    }
+
+    /// Extracts exact text for either a selected DOM subtree (`Some(node_id)`) or full-page
+    /// select-all (`None`) from [`web_engine::PureRustWebEngine`], preserving 100% whitespace and
+    /// indentation, annotating non-rendering/invisible character markers, and automatically
+    /// exporting untruncated artifacts to `export_dir` whenever content exceeds
+    /// `config.max_inline_chars` (default `10_000` chars).
+    ///
+    /// # Errors
+    /// Returns [`NormalizerError`] if exporting an oversized artifact to `export_dir` fails.
+    pub fn copy_exact_text_for_agent(
+        &self,
+        selection_node: Option<DomNodeId>,
+        scope: ExactCopyScope,
+        export_dir: &Path,
+        config: &ExactCopyExportConfig,
+    ) -> Result<AgentCopyPayload, NormalizerError> {
+        let engine = self.orchestrator.engine();
+        let raw_text = match selection_node {
+            Some(node_id) => engine
+                .extract_selection_exact_text(node_id)
+                .unwrap_or_default(),
+            None => engine.extract_select_all_exact_text(),
+        };
+        let source_uri = self
+            .tabs
+            .active_tab()
+            .map(|tab| tab.url.clone())
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                let engine_url = engine.current_url();
+                (!engine_url.is_empty()).then(|| engine_url.to_owned())
+            });
+        let doc = build_exact_copy(raw_text, scope, source_uri);
+        prepare_agent_copy_payload(doc, export_dir, config)
     }
 
     // =========================================================================

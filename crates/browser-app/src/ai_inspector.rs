@@ -87,6 +87,43 @@ impl BrowserApp {
         self.orchestrator.multi_agent_bridge()
     }
 
+    /// Returns a sorted snapshot of all participant IDs permanently banned from multi-agent chat
+    /// for spamming.
+    #[must_use]
+    pub fn multi_agent_banned_participants(&self) -> Vec<String> {
+        self.orchestrator.multi_agent_bridge().banned_participants()
+    }
+
+    /// Returns `true` if `participant_id` has been permanently banned from multi-agent chat.
+    #[must_use]
+    pub fn is_multi_agent_participant_banned(&self, participant_id: &str) -> bool {
+        self.orchestrator
+            .multi_agent_bridge()
+            .is_participant_banned(participant_id)
+    }
+
+    /// Sends a plain-text message over [`MultiAgentBridge`] at an explicit deterministic
+    /// timestamp `now_ms` (milliseconds since epoch), enforcing text-only payloads, the 10,000-char
+    /// cap, the 1 msg/sec per-agent rate limit, and automatic permanent spam bans, while mirroring
+    /// accepted messages into the Live AI Inspector and redacted action log.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::Bridge`] if text-only validation, length cap, rate limit, permanent
+    /// ban, taint monotonicity, capability isolation, pause state, or circuit-breaker checks
+    /// reject the message.
+    pub fn multi_agent_send_text_message_at(
+        &mut self,
+        request: BridgeMessageRequest,
+        now_ms: u64,
+    ) -> Result<BridgeMessage, AgentError> {
+        let message = self
+            .orchestrator
+            .multi_agent_bridge()
+            .send_message_at(request, now_ms)?;
+        self.record_bridge_message_ui_and_log(&message);
+        Ok(message)
+    }
+
     fn next_inspector_entry_id(&mut self) -> u64 {
         self.inspector_entry_seq = self.inspector_entry_seq.saturating_add(1);
         self.inspector_entry_seq
@@ -156,7 +193,11 @@ impl BrowserApp {
             .orchestrator
             .multi_agent_bridge()
             .send_message(request)?;
+        self.record_bridge_message_ui_and_log(&message);
+        Ok(message)
+    }
 
+    fn record_bridge_message_ui_and_log(&mut self, message: &BridgeMessage) {
         let redacted_summary = redact_sensitive_text(&message.payload_summary);
         let step_index = usize::try_from(message.sequence_id).unwrap_or(usize::MAX);
         self.ui
@@ -191,8 +232,6 @@ impl BrowserApp {
             entry = entry.with_tab_id(tab_id.0);
         }
         self.record_action_log(entry);
-
-        Ok(message)
     }
 
     /// Returns a bounded live inspection snapshot of [`MultiAgentBridge`] messages after

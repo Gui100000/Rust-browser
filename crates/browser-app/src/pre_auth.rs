@@ -1,20 +1,26 @@
 //! Granular pre-authorization, deterministic risk safety prompts, and zeroizing agent
 //! OAuth/cookie vault wiring for [`BrowserApp`].
 
+use agent_mcp::{AgentError, HandoffResolutionReceipt, McpServerInterface};
 use browser_core::action_log::{
     ActionActorSegment, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
 };
 use browser_core::authorization::{
-    ActionRiskLevel, AgentOAuthCookieVault, AuthorizationRiskAssessment, AuthorizedCookieMetadata,
-    OAuthClientRegistration, OAuthClientSummary, PreAuthorizationDecision, PreAuthorizationGrant,
-    PreAuthorizationScope, PreAuthorizationStore, SecretCookieValue, SecretOAuthClientSecret,
-    ZeroizingOAuthCookieVault, assess_action_risk,
+    ActionRiskLevel, AgentOAuthCookieVault, AuthorizationRequest, AuthorizationRiskAssessment,
+    AuthorizedCookieMetadata, OAuthClientRegistration, OAuthClientSummary,
+    PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope, PreAuthorizationStore,
+    SecretCookieValue, SecretOAuthClientSecret, ZeroizingOAuthCookieVault, assess_action_risk,
+    sanitize_auth_message,
 };
 use browser_core::{
     ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, CoreError,
-    TabManager, TaintDecision, TrustLevel, VaultAccessOutcome, redact_sensitive_text,
+    HandoffState, TabManager, TabState, TaintDecision, TrustLevel, VaultAccessOutcome,
+    redact_sensitive_text,
 };
-use browser_ui::safety_prompt::{PreAuthDecisionCommand, PreAuthRiskDetails, SafetyPromptModel};
+use browser_ui::UiShell;
+use browser_ui::safety_prompt::{
+    PreAuthDecisionCommand, PreAuthDecisionWithMessage, PreAuthRiskDetails, SafetyPromptModel,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::BrowserApp;
@@ -38,6 +44,10 @@ pub struct PreAuthRequest {
     pub taint_source: Option<String>,
     /// Default count offered by the `Allow N Times` button (clamped to `>= 1`).
     pub allow_times_count: u32,
+    /// Optional sanitized **Agent -> Human** message (up to 1,000 chars) explaining context or
+    /// proposed alternatives if denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_message: Option<String>,
 }
 
 impl PreAuthRequest {
@@ -59,6 +69,7 @@ impl PreAuthRequest {
             action_summary: action_summary.into(),
             taint_source: None,
             allow_times_count: 5,
+            agent_message: None,
         }
     }
 
@@ -82,6 +93,37 @@ impl PreAuthRequest {
         self.allow_times_count = count;
         self
     }
+
+    /// Sanitizes and attaches an optional **Agent -> Human** message (up to
+    /// [`browser_core::MAX_AUTH_MESSAGE_CHARS`] chars).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `message` exceeds 1,000 chars after sanitization.
+    pub fn with_agent_message(mut self, message: impl AsRef<str>) -> Result<Self, CoreError> {
+        self.agent_message = Some(sanitize_auth_message(message.as_ref())?);
+        Ok(self)
+    }
+}
+
+/// Structured outcome produced when resolving a pre-authorization prompt and/or active human
+/// handoff with a [`PreAuthDecisionWithMessage`] (all 5 decision variants + optional 1,000-char
+/// Human -> Agent message).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreAuthWithMessageResolutionOutcome {
+    /// Granular human decision applied (`Deny`, `AllowOnce`, `AllowTimes`, `AllowForSession`,
+    /// or `AllowPermanently`).
+    pub decision: PreAuthDecisionCommand,
+    /// Optional validated & sanitized **Human -> Agent** message (up to 1,000 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_message: Option<String>,
+    /// Newly minted [`PreAuthorizationGrant`] when a pending pre-authorization request was
+    /// approved (`None` when denied or when only resolving a handoff pause).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<PreAuthorizationGrant>,
+    /// Completed [`HandoffResolutionReceipt`] when the orchestrator was paused in
+    /// [`HandoffState::WaitingForHuman`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_receipt: Option<HandoffResolutionReceipt>,
 }
 
 /// Outcome returned when a human operator resolves an active pre-authorization safety prompt.
@@ -337,12 +379,13 @@ impl BrowserApp {
                 self.record_action_log(entry);
             }
             PreAuthorizationDecision::RequiresHumanApproval { assessment } => {
-                let prompt = SafetyPromptModel::from_pre_authorization(
+                let prompt = SafetyPromptModel::from_pre_authorization_with_agent_message(
                     assessment,
                     request.action_summary.clone(),
                     request.taint_source.clone(),
                     request.allow_times_count,
-                );
+                    request.agent_message.as_deref(),
+                )?;
                 self.pending_pre_auth = Some(PendingPreAuthRequest {
                     request: request.clone(),
                     assessment: assessment.clone(),
@@ -638,5 +681,202 @@ impl BrowserApp {
         self.record_action_log(entry);
 
         Ok(revoked)
+    }
+
+    /// Evaluates a bidirectional [`AuthorizationRequest`] (carrying an optional 1,000-char
+    /// `agent_message`) through [`agent_mcp::SharedStateOrchestrator::evaluate_authorization_request`].
+    ///
+    /// When [`PreAuthorizationDecision::RequiresHumanApproval`] is returned, opens a
+    /// [`SafetyPromptModel`] populated with the sanitized `agent_message` and retains pending
+    /// context for [`Self::handle_pre_auth_decision_with_message`].
+    ///
+    /// # Errors
+    /// Returns [`AgentError`] if authorization evaluation or `agent_message` validation fails.
+    pub fn evaluate_authorization_request(
+        &mut self,
+        request: &AuthorizationRequest,
+        action_summary: impl Into<String>,
+        taint_source: Option<String>,
+        allow_times_count: u32,
+    ) -> Result<PreAuthorizationDecision, AgentError> {
+        let mut scoped_request = request.clone();
+        if scoped_request.session_id.is_none() {
+            scoped_request.session_id = Some(self.tabs.session_id().0.clone());
+        }
+        let decision = self
+            .orchestrator
+            .evaluate_authorization_request(&scoped_request)?;
+
+        if let PreAuthorizationDecision::RequiresHumanApproval { assessment } = &decision {
+            let summary = action_summary.into();
+            let prompt = SafetyPromptModel::from_pre_authorization_with_agent_message(
+                assessment,
+                summary.clone(),
+                taint_source.clone(),
+                allow_times_count,
+                scoped_request.agent_message(),
+            )
+            .map_err(AgentError::Core)?;
+            let mut pre_auth_req = PreAuthRequest::new(
+                scoped_request.origin.clone(),
+                scoped_request.action_kind.clone(),
+                scoped_request.sensitivity,
+                scoped_request.source_trust,
+                summary,
+            )
+            .with_allow_times_count(allow_times_count);
+            if let Some(actor) = scoped_request.actor.clone() {
+                pre_auth_req = pre_auth_req.with_actor(actor);
+            }
+            if let Some(taint) = taint_source {
+                pre_auth_req = pre_auth_req.with_taint_source(taint);
+            }
+            pre_auth_req.agent_message = scoped_request.agent_message.clone();
+            self.pending_pre_auth = Some(PendingPreAuthRequest {
+                request: pre_auth_req,
+                assessment: assessment.clone(),
+            });
+            self.ui.open_safety_prompt(prompt);
+        }
+
+        self.sync_action_log_viewer();
+        Ok(decision)
+    }
+
+    /// Opens a [`SafetyPromptModel`] in [`browser_ui::HeadlessUiShell`] for the active tab's
+    /// pending [`agent_mcp::HandoffTicket`] (or pending MCP elicitation), surfacing any incoming
+    /// sanitized `agent_message` (up to 1,000 chars) onto the safety prompt.
+    ///
+    /// Returns `None` if no active handoff ticket or pending elicitation exists.
+    pub fn open_handoff_safety_prompt_for_active_tab(&mut self) -> Option<&SafetyPromptModel> {
+        let active_tab_id = self.tabs.active_tab().map(|tab| tab.id);
+        let (reason, agent_message) = active_tab_id
+            .and_then(|tab_id| self.orchestrator.active_handoff_ticket(tab_id))
+            .map(|ticket| (ticket.reason, ticket.agent_message.clone()))
+            .or_else(|| {
+                self.orchestrator
+                    .pending_elicitation()
+                    .map(|req| (req.reason, req.agent_message.clone()))
+            })?;
+
+        let mut prompt = SafetyPromptModel::from_handoff_reason(reason);
+        let _ = prompt.set_agent_message(agent_message.as_deref());
+        self.ui.open_safety_prompt(prompt);
+        self.ui.active_safety_prompt()
+    }
+
+    /// Resolves a pending pre-authorization prompt and/or an active
+    /// [`HandoffState::WaitingForHuman`] pause with a [`PreAuthDecisionWithMessage`] covering all
+    /// 5 decision variants (`AllowOnce`, `AllowTimes`, `AllowForSession`, `AllowPermanently`,
+    /// `Deny`) plus an optional sanitized 1,000-char **Human -> Agent** message.
+    ///
+    /// Strictly enforces [`TrustLevel::UserDirect`]: any non-human caller fails closed with
+    /// [`AgentError::TaintDenied`].
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::TaintDenied`] if `approver_trust != TrustLevel::UserDirect`.
+    /// - Returns [`AgentError::Core`] if message validation fails or neither a pre-authorization
+    ///   prompt nor a human handoff is pending.
+    pub fn handle_pre_auth_decision_with_message(
+        &mut self,
+        payload: PreAuthDecisionWithMessage,
+        approver_trust: TrustLevel,
+        human_rationale: &str,
+    ) -> Result<PreAuthWithMessageResolutionOutcome, AgentError> {
+        if approver_trust != TrustLevel::UserDirect {
+            let reason = "only direct local human users (TrustLevel::UserDirect) may resolve authorization prompts with messages".to_owned();
+            let mut audit = AuditRecord::new(
+                self.actor_for_trust(approver_trust),
+                approver_trust,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!("pre_auth_with_message resolution blocked: trust={approver_trust:?}"),
+            );
+            if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                audit = audit.with_tab_id(tab_id);
+            }
+            self.orchestrator.audit_sink().record(audit);
+            return Err(AgentError::TaintDenied(reason));
+        }
+
+        let session_id = self.tabs.session_id().0.clone();
+        let response = payload
+            .to_human_authorization_response(session_id)
+            .map_err(AgentError::Core)?;
+        let effective_rationale = if human_rationale.trim().is_empty() {
+            response
+                .human_message
+                .as_deref()
+                .filter(|msg| !msg.trim().is_empty())
+                .unwrap_or(match payload.decision {
+                    PreAuthDecisionCommand::Deny => "Denied by human operator",
+                    _ => "Approved by human operator",
+                })
+        } else {
+            human_rationale
+        };
+
+        let pending = self.pending_pre_auth.clone();
+        let in_handoff = matches!(
+            self.orchestrator.handoff().state(),
+            HandoffState::WaitingForHuman { .. }
+        );
+        if pending.is_none() && !in_handoff {
+            return Err(AgentError::Core(CoreError::ConfigError(
+                "no active pre-authorization prompt or human handoff is pending".to_owned(),
+            )));
+        }
+
+        let grant = if let Some(pending_req) = pending {
+            let scope = PreAuthorizationScope::new(
+                pending_req.request.origin.clone(),
+                pending_req.request.action_kind.clone(),
+                pending_req.request.actor.clone(),
+            )
+            .map_err(AgentError::Core)?;
+            let minted = self.orchestrator.apply_human_authorization_response(
+                approver_trust,
+                scope,
+                pending_req.assessment.level,
+                effective_rationale,
+                &response,
+            )?;
+            self.pending_pre_auth = None;
+            minted
+        } else {
+            None
+        };
+
+        let handoff_receipt = if in_handoff {
+            let receipt = self
+                .orchestrator
+                .resolve_handoff_with_response(response.clone(), None)?;
+            if let Some(active_tab) = self.tabs.active_tab()
+                && active_tab.state == TabState::WaitingForHuman
+            {
+                let active_id = active_tab.id;
+                let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
+            }
+            self.ui.reset_emergency_stop();
+            self.ui.sync_handoff(self.orchestrator.handoff().state());
+            self.ui.sync_tabs(&self.tabs.list_tabs());
+            Some(receipt)
+        } else {
+            None
+        };
+
+        if self.ui.active_safety_prompt().is_some() {
+            self.ui.dismiss_safety_prompt();
+        }
+        self.sync_action_log_viewer();
+
+        Ok(PreAuthWithMessageResolutionOutcome {
+            decision: payload.decision,
+            human_message: response.human_message,
+            grant,
+            handoff_receipt,
+        })
     }
 }

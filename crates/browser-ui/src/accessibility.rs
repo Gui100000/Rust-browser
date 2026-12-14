@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use browser_core::{TabId, TabSummary, default_ui_language};
+use browser_core::{TabId, TabState, TabSummary, default_ui_language};
 use serde::{Deserialize, Serialize};
 
+use crate::browsing::{BrowserDrawerKind, TabNavigationState};
 use crate::handoff_ui::HandoffSwitchState;
 use crate::layout::{Rect, ResponsiveLayout};
 use crate::safety_prompt::SafetyPromptModel;
@@ -135,6 +136,24 @@ pub enum ChromeFocusTarget {
     ViewportNode(u64),
     /// Action button (by index) inside an active modal safety prompt.
     SafetyPromptAction(usize),
+    /// Navigate Back chrome button.
+    BackButton,
+    /// Navigate Forward chrome button.
+    ForwardButton,
+    /// Reload / Stop chrome button.
+    ReloadStopButton,
+    /// New Tab chrome button.
+    NewTabButton,
+    /// Bookmarks drawer landmark.
+    BookmarksDrawer,
+    /// History drawer landmark.
+    HistoryDrawer,
+    /// Downloads drawer landmark.
+    DownloadsDrawer,
+    /// Live AI Inspector panel landmark.
+    AiInspectorPanel,
+    /// Segmented Action Log panel landmark.
+    ActionLogPanel,
 }
 
 /// Visibility mode for the keyboard focus indicator (WCAG 2.2 SC 2.4.7).
@@ -500,6 +519,15 @@ pub struct UrlBarModel {
     pub is_focused: bool,
     /// Whether the displayed URL uses the `https://` scheme.
     pub is_secure: bool,
+    /// Whether the active tab can navigate backward in history.
+    #[serde(default)]
+    pub can_go_back: bool,
+    /// Whether the active tab can navigate forward in history.
+    #[serde(default)]
+    pub can_go_forward: bool,
+    /// Whether the active tab is currently loading.
+    #[serde(default)]
+    pub is_loading: bool,
     /// BCP 47 language tag for the address bar label and metadata (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
@@ -514,6 +542,9 @@ impl Default for UrlBarModel {
             active_tab_id: None,
             is_focused: false,
             is_secure: false,
+            can_go_back: false,
+            can_go_forward: false,
+            is_loading: false,
             lang: default_ui_language(),
         }
     }
@@ -527,17 +558,26 @@ impl UrlBarModel {
         self
     }
 
-    /// Synchronizes URL bar text, active tab ID, and TLS indicator from the active [`TabSummary`].
+    /// Synchronizes URL bar text, active tab ID, loading state, and TLS indicator from the active [`TabSummary`].
     pub fn sync_from_active_tab(&mut self, active_tab: Option<&TabSummary>) {
         if let Some(tab) = active_tab {
             self.active_tab_id = Some(tab.id);
             self.value.clone_from(&tab.url);
             self.is_secure = tab.url.starts_with("https://");
+            self.is_loading = matches!(tab.state, TabState::Loading);
         } else {
             self.active_tab_id = None;
             self.value.clear();
             self.is_secure = false;
+            self.is_loading = false;
         }
+    }
+
+    /// Synchronizes back/forward/loading flags from [`TabNavigationState`].
+    pub fn sync_navigation_state(&mut self, nav: TabNavigationState) {
+        self.can_go_back = nav.can_go_back;
+        self.can_go_forward = nav.can_go_forward;
+        self.is_loading = nav.is_loading;
     }
 }
 
@@ -981,6 +1021,12 @@ pub struct AccessibilitySnapshot {
     /// Mounted web viewport accessibility subtree with window-translated bounds, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport_subtree: Option<ViewportAccessibilitySubtree>,
+    /// Current tab navigation availability flags (Back/Forward/Loading).
+    #[serde(default)]
+    pub navigation_state: TabNavigationState,
+    /// Currently open browsing drawer or inspector panel, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_drawer: Option<BrowserDrawerKind>,
 }
 
 /// Toolkit-agnostic observer interface receiving [`AccessibilitySnapshot`] updates on every
@@ -1102,6 +1148,24 @@ impl AccessKitBridge {
     pub const LIVE_ANNOUNCEMENT_NODE_ID: accesskit::NodeId = accesskit::NodeId(8);
     /// Deterministic [`accesskit::NodeId`] for an active modal safety prompt dialog.
     pub const SAFETY_PROMPT_NODE_ID: accesskit::NodeId = accesskit::NodeId(9);
+    /// Deterministic [`accesskit::NodeId`] for the Navigate Back button.
+    pub const BACK_BUTTON_NODE_ID: accesskit::NodeId = accesskit::NodeId(10);
+    /// Deterministic [`accesskit::NodeId`] for the Navigate Forward button.
+    pub const FORWARD_BUTTON_NODE_ID: accesskit::NodeId = accesskit::NodeId(11);
+    /// Deterministic [`accesskit::NodeId`] for the Reload / Stop button.
+    pub const RELOAD_STOP_BUTTON_NODE_ID: accesskit::NodeId = accesskit::NodeId(12);
+    /// Deterministic [`accesskit::NodeId`] for the New Tab button.
+    pub const NEW_TAB_BUTTON_NODE_ID: accesskit::NodeId = accesskit::NodeId(13);
+    /// Deterministic [`accesskit::NodeId`] for the Bookmarks drawer landmark.
+    pub const BOOKMARKS_DRAWER_NODE_ID: accesskit::NodeId = accesskit::NodeId(14);
+    /// Deterministic [`accesskit::NodeId`] for the History drawer landmark.
+    pub const HISTORY_DRAWER_NODE_ID: accesskit::NodeId = accesskit::NodeId(15);
+    /// Deterministic [`accesskit::NodeId`] for the Downloads drawer landmark.
+    pub const DOWNLOADS_DRAWER_NODE_ID: accesskit::NodeId = accesskit::NodeId(16);
+    /// Deterministic [`accesskit::NodeId`] for the Live AI Inspector panel landmark.
+    pub const AI_INSPECTOR_PANEL_NODE_ID: accesskit::NodeId = accesskit::NodeId(17);
+    /// Deterministic [`accesskit::NodeId`] for the Segmented Action Log panel landmark.
+    pub const ACTION_LOG_PANEL_NODE_ID: accesskit::NodeId = accesskit::NodeId(18);
 
     /// Base offset for modal safety prompt action button node IDs.
     const SAFETY_PROMPT_ACTION_BASE: u64 = 1_000;
@@ -1188,7 +1252,11 @@ impl AccessKitBridge {
 
         // 1. Root chrome window node.
         let mut root_children = vec![
+            Self::BACK_BUTTON_NODE_ID,
+            Self::FORWARD_BUTTON_NODE_ID,
+            Self::RELOAD_STOP_BUTTON_NODE_ID,
             Self::URL_BAR_NODE_ID,
+            Self::NEW_TAB_BUTTON_NODE_ID,
             Self::TAB_TREE_NODE_ID,
             Self::HANDOFF_SWITCH_NODE_ID,
             Self::EMERGENCY_STOP_NODE_ID,
@@ -1196,6 +1264,9 @@ impl AccessKitBridge {
             Self::WEB_VIEWPORT_NODE_ID,
             Self::LIVE_ANNOUNCEMENT_NODE_ID,
         ];
+        if let Some(drawer) = snapshot.active_drawer {
+            root_children.push(Self::drawer_node_id(drawer));
+        }
         if snapshot.safety_prompt.is_some() {
             root_children.push(Self::SAFETY_PROMPT_NODE_ID);
         }
@@ -1437,6 +1508,45 @@ impl AccessKitBridge {
             }
         }
 
+        // 10. Core browsing navigation controls (Back, Forward, Reload/Stop, New Tab).
+        let mut back_node = accesskit::Node::new(accesskit::Role::Button);
+        back_node.set_label("Back");
+        back_node.set_language(snapshot.lang.clone());
+        if !snapshot.navigation_state.can_go_back {
+            back_node.set_disabled();
+        }
+        nodes.push((Self::BACK_BUTTON_NODE_ID, back_node));
+
+        let mut forward_node = accesskit::Node::new(accesskit::Role::Button);
+        forward_node.set_label("Forward");
+        forward_node.set_language(snapshot.lang.clone());
+        if !snapshot.navigation_state.can_go_forward {
+            forward_node.set_disabled();
+        }
+        nodes.push((Self::FORWARD_BUTTON_NODE_ID, forward_node));
+
+        let mut reload_stop_node = accesskit::Node::new(accesskit::Role::Button);
+        reload_stop_node.set_label(if snapshot.navigation_state.is_loading {
+            "Stop loading"
+        } else {
+            "Reload page"
+        });
+        reload_stop_node.set_language(snapshot.lang.clone());
+        nodes.push((Self::RELOAD_STOP_BUTTON_NODE_ID, reload_stop_node));
+
+        let mut new_tab_node = accesskit::Node::new(accesskit::Role::Button);
+        new_tab_node.set_label("New Tab");
+        new_tab_node.set_language(snapshot.lang.clone());
+        nodes.push((Self::NEW_TAB_BUTTON_NODE_ID, new_tab_node));
+
+        // 11. Active browsing drawer or inspector panel landmark.
+        if let Some(drawer) = snapshot.active_drawer {
+            let mut drawer_node = accesskit::Node::new(accesskit::Role::Region);
+            drawer_node.set_label(drawer.accessible_name());
+            drawer_node.set_language(snapshot.lang.clone());
+            nodes.push((Self::drawer_node_id(drawer), drawer_node));
+        }
+
         let focus = Self::resolve_focus_node_id(snapshot, &known_tab_ids);
 
         let mut tree_info = accesskit::TreeInfo::new(Self::ROOT_NODE_ID);
@@ -1448,6 +1558,16 @@ impl AccessKitBridge {
             tree: Some(tree_info),
             tree_id: accesskit::TreeId::ROOT,
             focus,
+        }
+    }
+
+    const fn drawer_node_id(drawer: BrowserDrawerKind) -> accesskit::NodeId {
+        match drawer {
+            BrowserDrawerKind::Bookmarks => Self::BOOKMARKS_DRAWER_NODE_ID,
+            BrowserDrawerKind::History => Self::HISTORY_DRAWER_NODE_ID,
+            BrowserDrawerKind::Downloads => Self::DOWNLOADS_DRAWER_NODE_ID,
+            BrowserDrawerKind::AiInspector => Self::AI_INSPECTOR_PANEL_NODE_ID,
+            BrowserDrawerKind::ActionLog => Self::ACTION_LOG_PANEL_NODE_ID,
         }
     }
 
@@ -1487,6 +1607,45 @@ impl AccessKitBridge {
                     } else {
                         Self::SAFETY_PROMPT_NODE_ID
                     }
+                } else {
+                    Self::ROOT_NODE_ID
+                }
+            }
+            ChromeFocusTarget::BackButton => Self::BACK_BUTTON_NODE_ID,
+            ChromeFocusTarget::ForwardButton => Self::FORWARD_BUTTON_NODE_ID,
+            ChromeFocusTarget::ReloadStopButton => Self::RELOAD_STOP_BUTTON_NODE_ID,
+            ChromeFocusTarget::NewTabButton => Self::NEW_TAB_BUTTON_NODE_ID,
+            ChromeFocusTarget::BookmarksDrawer => {
+                if snapshot.active_drawer == Some(BrowserDrawerKind::Bookmarks) {
+                    Self::BOOKMARKS_DRAWER_NODE_ID
+                } else {
+                    Self::ROOT_NODE_ID
+                }
+            }
+            ChromeFocusTarget::HistoryDrawer => {
+                if snapshot.active_drawer == Some(BrowserDrawerKind::History) {
+                    Self::HISTORY_DRAWER_NODE_ID
+                } else {
+                    Self::ROOT_NODE_ID
+                }
+            }
+            ChromeFocusTarget::DownloadsDrawer => {
+                if snapshot.active_drawer == Some(BrowserDrawerKind::Downloads) {
+                    Self::DOWNLOADS_DRAWER_NODE_ID
+                } else {
+                    Self::ROOT_NODE_ID
+                }
+            }
+            ChromeFocusTarget::AiInspectorPanel => {
+                if snapshot.active_drawer == Some(BrowserDrawerKind::AiInspector) {
+                    Self::AI_INSPECTOR_PANEL_NODE_ID
+                } else {
+                    Self::ROOT_NODE_ID
+                }
+            }
+            ChromeFocusTarget::ActionLogPanel => {
+                if snapshot.active_drawer == Some(BrowserDrawerKind::ActionLog) {
+                    Self::ACTION_LOG_PANEL_NODE_ID
                 } else {
                     Self::ROOT_NODE_ID
                 }
@@ -1594,6 +1753,8 @@ mod tests {
             safety_prompt: None,
             latest_announcement: StatusAnnouncement::default(),
             viewport_subtree: None,
+            navigation_state: TabNavigationState::default(),
+            active_drawer: None,
         };
 
         let mut noop = NoopAccessibilityBridge;
@@ -1657,6 +1818,8 @@ mod tests {
             safety_prompt: Some(prompt),
             latest_announcement: handoff_switch.announcement.clone(),
             viewport_subtree: None,
+            navigation_state: TabNavigationState::default(),
+            active_drawer: None,
         };
 
         let update_a = AccessKitBridge::build_tree_update(&snapshot);
@@ -1753,6 +1916,8 @@ mod tests {
             safety_prompt: None,
             latest_announcement: StatusAnnouncement::polite("Bereit", 1).with_lang("de-DE"),
             viewport_subtree: None,
+            navigation_state: TabNavigationState::default(),
+            active_drawer: None,
         };
 
         bridge.publish(snapshot);
@@ -1912,6 +2077,8 @@ mod tests {
             safety_prompt: None,
             latest_announcement: StatusAnnouncement::default(),
             viewport_subtree: Some(subtree),
+            navigation_state: TabNavigationState::default(),
+            active_drawer: None,
         };
 
         let update = AccessKitBridge::build_tree_update(&snapshot);

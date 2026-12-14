@@ -50,6 +50,42 @@ const BASE_CHROME_FONT_SIZE_PX: f32 = 14.0;
 /// Minimum interactive target size in logical CSS pixels (WCAG 2.2 SC 2.5.8).
 const WCAG_MIN_TOUCH_TARGET_PX: u32 = 24;
 
+/// Preferred touch target size in logical CSS pixels for touch-first devices (`Phone` / `Tablet`).
+const TOUCH_PREFERRED_TARGET_PX: u32 = 44;
+
+/// Explicit viewport orientation derived from logical width and height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportOrientation {
+    /// Horizontal layout where `width >= height`.
+    #[default]
+    Landscape,
+    /// Vertical layout where `height > width`.
+    Portrait,
+}
+
+impl ViewportOrientation {
+    /// Derives [`ViewportOrientation`] from a [`ViewportSize`].
+    #[must_use]
+    pub const fn from_viewport(viewport: ViewportSize) -> Self {
+        if viewport.width >= viewport.height {
+            Self::Landscape
+        } else {
+            Self::Portrait
+        }
+    }
+
+    /// Computes the finite aspect ratio `width / height` for `viewport` (returning `1.0` if height is `0`).
+    #[must_use]
+    pub fn aspect_ratio(viewport: ViewportSize) -> f32 {
+        if viewport.height == 0 {
+            1.0
+        } else {
+            viewport.width as f32 / viewport.height as f32
+        }
+    }
+}
+
 fn default_viewport() -> ViewportSize {
     ViewportSize::new(1440, 900, 1.0)
 }
@@ -249,12 +285,18 @@ pub struct ResponsiveLayout {
     pub viewport: ViewportSize,
     /// Detected or overridden device form factor (`Desktop`, `Tablet`, or `Phone`).
     pub form_factor: DeviceFormFactor,
+    /// Explicit viewport orientation (`Landscape` or `Portrait`) derived from viewport aspect ratio.
+    #[serde(default)]
+    pub orientation: ViewportOrientation,
     /// Active responsive layout mode derived from [`Self::form_factor`].
     pub mode: LayoutMode,
     /// Ergonomic placement of primary navigation chrome.
     pub chrome_placement: ChromePlacement,
     /// Whether the vertical tree-tab sidebar is persistently visible.
     pub show_tab_sidebar: bool,
+    /// Whether the user explicitly collapsed the docked tab sidebar (e.g., on Tablet or Desktop).
+    #[serde(default)]
+    pub tab_sidebar_collapsed: bool,
     /// Minimum interactive target dimension in logical pixels (satisfies WCAG 2.2 SC 2.5.8).
     pub min_touch_target_px: u32,
     /// Explicit DPI and text-zoom scale metrics computed for this layout.
@@ -268,6 +310,18 @@ pub struct ResponsiveLayout {
     /// Primary navigation chrome bar rectangle (top on desktop/tablet, bottom on phone).
     #[serde(default)]
     pub chrome_bar_rect: Rect,
+    /// Interactive Back navigation button rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub back_button_rect: Rect,
+    /// Interactive Forward navigation button rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub forward_button_rect: Rect,
+    /// Interactive Reload / Stop button rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub reload_stop_button_rect: Rect,
+    /// Interactive New Tab button rectangle inside [`Self::chrome_bar_rect`].
+    #[serde(default)]
+    pub new_tab_button_rect: Rect,
     /// Interactive address / URL bar rectangle inside [`Self::chrome_bar_rect`].
     #[serde(default)]
     pub address_bar_rect: Rect,
@@ -286,6 +340,9 @@ pub struct ResponsiveLayout {
     /// Docked vertical tab sidebar rectangle (desktop/tablet) or slide-over tab drawer bounds (phone).
     #[serde(default)]
     pub tab_sidebar_rect: Rect,
+    /// Docked utility drawer / panel bounds (Bookmarks, History, Downloads, AI Inspector, Action Log).
+    #[serde(default)]
+    pub drawer_panel_rect: Rect,
     /// Primary web content viewport rectangle.
     #[serde(default)]
     pub web_viewport_rect: Rect,
@@ -329,16 +386,85 @@ impl ResponsiveLayout {
         }
     }
 
+    /// Determines whether the chrome bar should use a 2-row layout (primary 5 controls +
+    /// secondary 4 browsing controls) so every interactive touch target stays comfortable
+    /// (`>= 44px` on touch where space allows, strictly `>= 24px` WCAG 2.2 AA even at 200% zoom).
+    fn should_use_two_row_chrome(
+        avail_w: u32,
+        avail_h: u32,
+        form_factor: DeviceFormFactor,
+        orientation: ViewportOrientation,
+        min_target: u32,
+    ) -> bool {
+        let single_row_min_w = min_target.saturating_mul(9);
+        let touch_min_h = WCAG_MIN_TOUCH_TARGET_PX.saturating_mul(2).saturating_add(8);
+        if avail_h < touch_min_h {
+            return false;
+        }
+        match (form_factor, orientation) {
+            (DeviceFormFactor::Phone, ViewportOrientation::Portrait) => true,
+            (DeviceFormFactor::Phone, ViewportOrientation::Landscape) => {
+                avail_w < TOUCH_PREFERRED_TARGET_PX.saturating_mul(9)
+            }
+            _ => avail_w < single_row_min_w,
+        }
+    }
+
     /// Computes horizontal control rectangles inside `chrome_bar_rect` in order:
-    /// `[tab_drawer_toggle, address_bar, handoff_switch, emergency_stop, settings_button]`.
-    fn compute_chrome_controls(
+    /// `[tab_drawer_toggle, back, forward, reload_stop, address_bar, new_tab, handoff_switch, emergency_stop, settings_button]`.
+    fn compute_all_chrome_controls(
         chrome_bar: Rect,
         form_factor: DeviceFormFactor,
+        orientation: ViewportOrientation,
         min_target: u32,
         font_scale: f32,
-    ) -> [Rect; 5] {
+        two_row: bool,
+    ) -> [Rect; 9] {
         if chrome_bar.is_empty() {
-            return [Rect::default(); 5];
+            return [Rect::default(); 9];
+        }
+
+        if two_row {
+            let row_gap = if chrome_bar.height
+                >= WCAG_MIN_TOUCH_TARGET_PX.saturating_mul(2).saturating_add(4)
+            {
+                4_u32
+            } else {
+                0_u32
+            };
+            let row_h = chrome_bar.height.saturating_sub(row_gap) / 2;
+            let row1 = Rect::new(chrome_bar.x, chrome_bar.y, chrome_bar.width, row_h);
+            let row2_y = chrome_bar.y.saturating_add(row_h).saturating_add(row_gap);
+            let row2_h = chrome_bar.bottom().saturating_sub(row2_y);
+            let row2 = Rect::new(chrome_bar.x, row2_y, chrome_bar.width, row2_h);
+
+            let effective_target = if matches!(
+                form_factor,
+                DeviceFormFactor::Phone | DeviceFormFactor::Tablet
+            ) {
+                min_target
+                    .min(row_h)
+                    .max(WCAG_MIN_TOUCH_TARGET_PX.min(row_h))
+            } else {
+                min_target.min(row_h)
+            };
+
+            let [toggle, addr, handoff, stop, settings] =
+                Self::compute_five_controls_in_row(row1, form_factor, effective_target, font_scale);
+            let [back, forward, reload_stop, new_tab] =
+                Self::compute_four_nav_controls_in_row(row2, effective_target);
+
+            return [
+                toggle,
+                back,
+                forward,
+                reload_stop,
+                addr,
+                new_tab,
+                handoff,
+                stop,
+                settings,
+            ];
         }
 
         let control_h = min_target.min(chrome_bar.height);
@@ -350,21 +476,178 @@ impl ResponsiveLayout {
         let scale_w =
             |base: u32| -> u32 { ((f64::from(base) * width_scale).round() as u32).max(min_target) };
 
+        let nav_w = match form_factor {
+            DeviceFormFactor::Desktop => scale_w(32),
+            DeviceFormFactor::Tablet => scale_w(44),
+            DeviceFormFactor::Phone => {
+                if orientation == ViewportOrientation::Landscape {
+                    TOUCH_PREFERRED_TARGET_PX.max(WCAG_MIN_TOUCH_TARGET_PX)
+                } else {
+                    min_target
+                }
+            }
+        };
+        let (pref_toggle, pref_handoff, pref_stop, pref_settings) = match form_factor {
+            DeviceFormFactor::Desktop => (scale_w(40), scale_w(96), scale_w(88), scale_w(40)),
+            DeviceFormFactor::Tablet => (scale_w(44), scale_w(88), scale_w(80), scale_w(44)),
+            DeviceFormFactor::Phone => (
+                nav_w,
+                scale_w(64).min(nav_w.saturating_mul(2)),
+                scale_w(60).min(nav_w.saturating_mul(2)),
+                nav_w,
+            ),
+        };
+
+        let avail_w = chrome_bar.width;
+        let pref_fixed = pref_toggle
+            .saturating_add(nav_w.saturating_mul(4))
+            .saturating_add(pref_handoff)
+            .saturating_add(pref_stop)
+            .saturating_add(pref_settings);
+        let pref_needed = pref_fixed
+            .saturating_add(min_target)
+            .saturating_add(8 * 4) // 8 gaps of 4px
+            .saturating_add(8); // 4px horizontal padding on each side
+
+        let (pad_x, gap, widths) = if avail_w >= pref_needed {
+            let addr_w = avail_w
+                .saturating_sub(8)
+                .saturating_sub(32)
+                .saturating_sub(pref_fixed);
+            (
+                4_u32,
+                4_u32,
+                [
+                    pref_toggle,
+                    nav_w,
+                    nav_w,
+                    nav_w,
+                    addr_w,
+                    nav_w,
+                    pref_handoff,
+                    pref_stop,
+                    pref_settings,
+                ],
+            )
+        } else {
+            let floor_target = if avail_w >= min_target.saturating_mul(9) {
+                min_target
+            } else if avail_w >= TOUCH_PREFERRED_TARGET_PX.saturating_mul(9)
+                && matches!(
+                    form_factor,
+                    DeviceFormFactor::Phone | DeviceFormFactor::Tablet
+                )
+            {
+                TOUCH_PREFERRED_TARGET_PX
+            } else if avail_w >= WCAG_MIN_TOUCH_TARGET_PX.saturating_mul(9) {
+                WCAG_MIN_TOUCH_TARGET_PX
+            } else {
+                avail_w / 9
+            };
+
+            let min_nine = floor_target.saturating_mul(9);
+            if avail_w >= min_nine.saturating_add(16) {
+                let addr_w = avail_w
+                    .saturating_sub(16)
+                    .saturating_sub(floor_target.saturating_mul(8));
+                (
+                    0_u32,
+                    2_u32,
+                    [
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                        addr_w,
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                    ],
+                )
+            } else if avail_w >= min_nine {
+                let addr_w = avail_w.saturating_sub(floor_target.saturating_mul(8));
+                (
+                    0_u32,
+                    0_u32,
+                    [
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                        addr_w,
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                    ],
+                )
+            } else {
+                let slot = avail_w / 9;
+                let rem = avail_w % 9;
+                (
+                    0_u32,
+                    0_u32,
+                    [
+                        slot,
+                        slot,
+                        slot,
+                        slot,
+                        slot.saturating_add(rem),
+                        slot,
+                        slot,
+                        slot,
+                        slot,
+                    ],
+                )
+            }
+        };
+
+        let mut rects = [Rect::default(); 9];
+        let mut cursor_x = chrome_bar.x.saturating_add(pad_x);
+        for (idx, &w) in widths.iter().enumerate() {
+            rects[idx] = Rect::new(cursor_x, control_y, w, control_h);
+            cursor_x = cursor_x.saturating_add(w).saturating_add(gap);
+        }
+        rects
+    }
+
+    /// Computes horizontal control rectangles for the 5 primary controls inside a single row:
+    /// `[tab_drawer_toggle, address_bar, handoff_switch, emergency_stop, settings_button]`.
+    fn compute_five_controls_in_row(
+        row: Rect,
+        form_factor: DeviceFormFactor,
+        min_target: u32,
+        font_scale: f32,
+    ) -> [Rect; 5] {
+        if row.is_empty() {
+            return [Rect::default(); 5];
+        }
+
+        let control_h = min_target.min(row.height);
+        let control_y = row
+            .y
+            .saturating_add(row.height.saturating_sub(control_h) / 2);
+
+        let width_scale = f64::from(font_scale.max(1.0));
+        let scale_w =
+            |base: u32| -> u32 { ((f64::from(base) * width_scale).round() as u32).max(min_target) };
+
         let (pref_toggle, pref_handoff, pref_stop, pref_settings) = match form_factor {
             DeviceFormFactor::Desktop => (scale_w(40), scale_w(96), scale_w(88), scale_w(40)),
             DeviceFormFactor::Tablet => (scale_w(44), scale_w(88), scale_w(80), scale_w(44)),
             DeviceFormFactor::Phone => (min_target, scale_w(64), scale_w(60), min_target),
         };
 
-        let avail_w = chrome_bar.width;
+        let avail_w = row.width;
         let pref_fixed = pref_toggle
             .saturating_add(pref_handoff)
             .saturating_add(pref_stop)
             .saturating_add(pref_settings);
         let pref_needed = pref_fixed
             .saturating_add(min_target)
-            .saturating_add(4 * 4) // 4 gaps of 4px
-            .saturating_add(8); // 4px horizontal padding on each side
+            .saturating_add(4 * 4)
+            .saturating_add(8);
 
         let (pad_x, gap, widths) = if avail_w >= pref_needed {
             let addr_w = avail_w
@@ -377,26 +660,50 @@ impl ResponsiveLayout {
                 [pref_toggle, addr_w, pref_handoff, pref_stop, pref_settings],
             )
         } else {
-            let min_five = min_target.saturating_mul(5);
+            let floor_target = if avail_w >= min_target.saturating_mul(5) {
+                min_target
+            } else if avail_w >= TOUCH_PREFERRED_TARGET_PX.saturating_mul(5)
+                && matches!(
+                    form_factor,
+                    DeviceFormFactor::Phone | DeviceFormFactor::Tablet
+                )
+            {
+                TOUCH_PREFERRED_TARGET_PX
+            } else if avail_w >= WCAG_MIN_TOUCH_TARGET_PX.saturating_mul(5) {
+                WCAG_MIN_TOUCH_TARGET_PX
+            } else {
+                avail_w / 5
+            };
+            let min_five = floor_target.saturating_mul(5);
             if avail_w >= min_five.saturating_add(8) {
-                // Compact mode with 2px gaps and guaranteed min_target widths.
                 let addr_w = avail_w
                     .saturating_sub(8)
-                    .saturating_sub(min_target.saturating_mul(4));
+                    .saturating_sub(floor_target.saturating_mul(4));
                 (
                     0_u32,
                     2_u32,
-                    [min_target, addr_w, min_target, min_target, min_target],
+                    [
+                        floor_target,
+                        addr_w,
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                    ],
                 )
             } else if avail_w >= min_five {
-                let addr_w = avail_w.saturating_sub(min_target.saturating_mul(4));
+                let addr_w = avail_w.saturating_sub(floor_target.saturating_mul(4));
                 (
                     0_u32,
                     0_u32,
-                    [min_target, addr_w, min_target, min_target, min_target],
+                    [
+                        floor_target,
+                        addr_w,
+                        floor_target,
+                        floor_target,
+                        floor_target,
+                    ],
                 )
             } else {
-                // Ultra-narrow viewport fallback: divide evenly without overlap or overflow.
                 let slot = avail_w / 5;
                 let rem = avail_w % 5;
                 (
@@ -408,9 +715,45 @@ impl ResponsiveLayout {
         };
 
         let mut rects = [Rect::default(); 5];
-        let mut cursor_x = chrome_bar.x.saturating_add(pad_x);
+        let mut cursor_x = row.x.saturating_add(pad_x);
         for (idx, &w) in widths.iter().enumerate() {
             rects[idx] = Rect::new(cursor_x, control_y, w, control_h);
+            cursor_x = cursor_x.saturating_add(w).saturating_add(gap);
+        }
+        rects
+    }
+
+    /// Computes horizontal control rectangles for the 4 browsing controls inside a secondary row:
+    /// `[back, forward, reload_stop, new_tab]`.
+    fn compute_four_nav_controls_in_row(row: Rect, min_target: u32) -> [Rect; 4] {
+        if row.is_empty() {
+            return [Rect::default(); 4];
+        }
+        let control_h = min_target.min(row.height);
+        let control_y = row
+            .y
+            .saturating_add(row.height.saturating_sub(control_h) / 2);
+        let avail_w = row.width;
+        let gap = if avail_w
+            >= WCAG_MIN_TOUCH_TARGET_PX
+                .saturating_mul(4)
+                .saturating_add(12)
+        {
+            4_u32
+        } else {
+            0_u32
+        };
+        let total_gaps = gap.saturating_mul(3);
+        let usable_w = avail_w.saturating_sub(total_gaps);
+        let slot = usable_w / 4;
+        let rem = usable_w % 4;
+
+        let mut rects = [Rect::default(); 4];
+        let mut cursor_x = row.x;
+        for (idx, rect) in rects.iter_mut().enumerate() {
+            let extra = u32::from((idx as u32) < rem);
+            let w = slot.saturating_add(extra);
+            *rect = Rect::new(cursor_x, control_y, w, control_h);
             cursor_x = cursor_x.saturating_add(w).saturating_add(gap);
         }
         rects
@@ -450,33 +793,55 @@ impl ResponsiveLayout {
         form_factor_override: Option<DeviceFormFactor>,
         font_scale: f32,
     ) -> Self {
+        Self::from_viewport_with_options(
+            viewport,
+            safe_area,
+            form_factor_override,
+            font_scale,
+            false,
+        )
+    }
+
+    /// Computes the responsive layout with explicit orientation detection, accessibility
+    /// `font_scale`, optional [`DeviceFormFactor`] override, and optional docked sidebar
+    /// collapse (`tab_sidebar_collapsed`, supported on Tablet and Desktop).
+    #[must_use]
+    pub fn from_viewport_with_options(
+        viewport: ViewportSize,
+        safe_area: SafeAreaInsets,
+        form_factor_override: Option<DeviceFormFactor>,
+        font_scale: f32,
+        tab_sidebar_collapsed: bool,
+    ) -> Self {
         let scale_factor = sanitize_scale_factor(viewport.scale_factor);
         let font_scale = sanitize_font_scale(font_scale);
         let form_factor = form_factor_override
             .unwrap_or_else(|| DeviceProfile::from_viewport(viewport).form_factor);
+        let orientation = ViewportOrientation::from_viewport(viewport);
         let safe_area = Self::clamp_safe_area(viewport, safe_area);
 
-        let (mode, chrome_placement, show_tab_sidebar, base_min_touch_target_px) = match form_factor
-        {
-            DeviceFormFactor::Desktop => (
-                LayoutMode::DesktopMultiPane,
-                ChromePlacement::TopAddressBar,
-                true,
-                32_u32,
-            ),
-            DeviceFormFactor::Tablet => (
-                LayoutMode::TabletSplitView,
-                ChromePlacement::TopAddressBar,
-                true,
-                44_u32,
-            ),
-            DeviceFormFactor::Phone => (
-                LayoutMode::PhoneCompactSinglePane,
-                ChromePlacement::BottomReachableBar,
-                false,
-                48_u32,
-            ),
-        };
+        let (mode, chrome_placement, default_show_sidebar, base_min_touch_target_px) =
+            match form_factor {
+                DeviceFormFactor::Desktop => (
+                    LayoutMode::DesktopMultiPane,
+                    ChromePlacement::TopAddressBar,
+                    true,
+                    32_u32,
+                ),
+                DeviceFormFactor::Tablet => (
+                    LayoutMode::TabletSplitView,
+                    ChromePlacement::TopAddressBar,
+                    true,
+                    44_u32,
+                ),
+                DeviceFormFactor::Phone => (
+                    LayoutMode::PhoneCompactSinglePane,
+                    ChromePlacement::BottomReachableBar,
+                    false,
+                    48_u32,
+                ),
+            };
+        let show_tab_sidebar = default_show_sidebar && !tab_sidebar_collapsed;
 
         let min_touch_target_px = if font_scale > 1.0 {
             ((f64::from(base_min_touch_target_px) * f64::from(font_scale)).round() as u32)
@@ -506,81 +871,138 @@ impl ResponsiveLayout {
         };
 
         let bar_padding = (8.0 * f64::from(font_scale.max(1.0))).round() as u32;
+        let two_row = !safe_area_rect.is_empty()
+            && Self::should_use_two_row_chrome(
+                safe_area_rect.width,
+                safe_area_rect.height,
+                form_factor,
+                orientation,
+                min_touch_target_px,
+            );
         let bar_h = if safe_area_rect.is_empty() {
             0
+        } else if two_row {
+            // Keep each row at least WCAG 2.2 AA 24px (aiming for min_touch_target_px or >= 44px
+            // on touch) while reserving usable vertical space for web_viewport_rect.
+            let desired_two_row = min_touch_target_px
+                .saturating_mul(2)
+                .saturating_add(4)
+                .saturating_add(bar_padding);
+            let max_bar_h = (safe_area_rect.height / 2).max(
+                WCAG_MIN_TOUCH_TARGET_PX
+                    .saturating_mul(2)
+                    .saturating_add(4)
+                    .min(safe_area_rect.height),
+            );
+            desired_two_row.min(max_bar_h).min(safe_area_rect.height)
         } else {
             let desired_bar_h = min_touch_target_px.saturating_add(bar_padding);
             desired_bar_h.min(safe_area_rect.height)
         };
 
-        let (chrome_bar_rect, tab_sidebar_rect, web_viewport_rect) = if safe_area_rect.is_empty() {
-            (Rect::default(), Rect::default(), Rect::default())
-        } else {
-            match chrome_placement {
-                ChromePlacement::TopAddressBar => {
-                    let chrome_bar = Rect::new(
-                        safe_area_rect.x,
-                        safe_area_rect.y,
-                        safe_area_rect.width,
-                        bar_h,
-                    );
-                    let content_y = safe_area_rect.y.saturating_add(bar_h);
-                    let content_h = safe_area_rect.height.saturating_sub(bar_h);
+        let (chrome_bar_rect, tab_sidebar_rect, drawer_panel_rect, web_viewport_rect) =
+            if safe_area_rect.is_empty() {
+                (
+                    Rect::default(),
+                    Rect::default(),
+                    Rect::default(),
+                    Rect::default(),
+                )
+            } else {
+                match chrome_placement {
+                    ChromePlacement::TopAddressBar => {
+                        let chrome_bar = Rect::new(
+                            safe_area_rect.x,
+                            safe_area_rect.y,
+                            safe_area_rect.width,
+                            bar_h,
+                        );
+                        let content_y = safe_area_rect.y.saturating_add(bar_h);
+                        let content_h = safe_area_rect.height.saturating_sub(bar_h);
 
-                    let preferred_sidebar = match form_factor {
-                        DeviceFormFactor::Desktop => 260_u32,
-                        DeviceFormFactor::Tablet | DeviceFormFactor::Phone => 240_u32,
-                    };
-                    let max_sidebar = safe_area_rect.width / 3;
-                    let sidebar_w = if show_tab_sidebar {
-                        preferred_sidebar.min(max_sidebar)
-                    } else {
-                        0
-                    };
+                        let preferred_sidebar = match form_factor {
+                            DeviceFormFactor::Desktop => 260_u32,
+                            DeviceFormFactor::Tablet | DeviceFormFactor::Phone => {
+                                if orientation == ViewportOrientation::Landscape {
+                                    260_u32
+                                } else {
+                                    220_u32
+                                }
+                            }
+                        };
+                        let max_sidebar = safe_area_rect.width / 3;
+                        let sidebar_w = if show_tab_sidebar {
+                            preferred_sidebar.min(max_sidebar)
+                        } else {
+                            0
+                        };
 
-                    let tab_sidebar = Rect::new(safe_area_rect.x, content_y, sidebar_w, content_h);
-                    let web_viewport = Rect::new(
-                        safe_area_rect.x.saturating_add(sidebar_w),
-                        content_y,
-                        safe_area_rect.width.saturating_sub(sidebar_w),
-                        content_h,
-                    );
-                    (chrome_bar, tab_sidebar, web_viewport)
+                        let tab_sidebar =
+                            Rect::new(safe_area_rect.x, content_y, sidebar_w, content_h);
+                        let web_viewport = Rect::new(
+                            safe_area_rect.x.saturating_add(sidebar_w),
+                            content_y,
+                            safe_area_rect.width.saturating_sub(sidebar_w),
+                            content_h,
+                        );
+                        let drawer_w = 360_u32.min(web_viewport.width / 2).min(web_viewport.width);
+                        let drawer_x = web_viewport.right().saturating_sub(drawer_w);
+                        let drawer_panel = Rect::new(drawer_x, content_y, drawer_w, content_h);
+                        (chrome_bar, tab_sidebar, drawer_panel, web_viewport)
+                    }
+                    ChromePlacement::BottomReachableBar => {
+                        let web_h = safe_area_rect.height.saturating_sub(bar_h);
+                        let chrome_y = safe_area_rect.y.saturating_add(web_h);
+                        let chrome_bar =
+                            Rect::new(safe_area_rect.x, chrome_y, safe_area_rect.width, bar_h);
+                        let web_viewport = Rect::new(
+                            safe_area_rect.x,
+                            safe_area_rect.y,
+                            safe_area_rect.width,
+                            web_h,
+                        );
+                        // Phone slide-over tab drawer overlays the left side of the web viewport
+                        // above the bottom chrome bar when opened.
+                        let drawer_w = if orientation == ViewportOrientation::Landscape {
+                            ((u64::from(safe_area_rect.width) * 2) / 5)
+                                .min(360)
+                                .min(u64::from(safe_area_rect.width))
+                                as u32
+                        } else {
+                            ((u64::from(safe_area_rect.width) * 4) / 5)
+                                .min(320)
+                                .min(u64::from(safe_area_rect.width))
+                                as u32
+                        };
+                        let tab_drawer =
+                            Rect::new(safe_area_rect.x, safe_area_rect.y, drawer_w, web_h);
+                        // Phone utility drawer docks as a bottom sheet above chrome_bar_rect.
+                        let sheet_h = ((u64::from(web_h) * 3) / 4).min(u64::from(web_h)) as u32;
+                        let sheet_y = web_viewport.bottom().saturating_sub(sheet_h);
+                        let drawer_panel =
+                            Rect::new(safe_area_rect.x, sheet_y, safe_area_rect.width, sheet_h);
+                        (chrome_bar, tab_drawer, drawer_panel, web_viewport)
+                    }
                 }
-                ChromePlacement::BottomReachableBar => {
-                    let web_h = safe_area_rect.height.saturating_sub(bar_h);
-                    let chrome_y = safe_area_rect.y.saturating_add(web_h);
-                    let chrome_bar =
-                        Rect::new(safe_area_rect.x, chrome_y, safe_area_rect.width, bar_h);
-                    let web_viewport = Rect::new(
-                        safe_area_rect.x,
-                        safe_area_rect.y,
-                        safe_area_rect.width,
-                        web_h,
-                    );
-                    // Phone slide-over tab drawer overlays the left side of the web viewport
-                    // above the bottom chrome bar when opened.
-                    let drawer_w = ((u64::from(safe_area_rect.width) * 4) / 5)
-                        .min(320)
-                        .min(u64::from(safe_area_rect.width))
-                        as u32;
-                    let tab_drawer = Rect::new(safe_area_rect.x, safe_area_rect.y, drawer_w, web_h);
-                    (chrome_bar, tab_drawer, web_viewport)
-                }
-            }
-        };
+            };
 
         let [
             tab_drawer_toggle_rect,
+            back_button_rect,
+            forward_button_rect,
+            reload_stop_button_rect,
             address_bar_rect,
+            new_tab_button_rect,
             handoff_switch_rect,
             emergency_stop_rect,
             settings_button_rect,
-        ] = Self::compute_chrome_controls(
+        ] = Self::compute_all_chrome_controls(
             chrome_bar_rect,
             form_factor,
+            orientation,
             min_touch_target_px,
             font_scale,
+            two_row,
         );
 
         let scale_metrics = LayoutScaleMetrics {
@@ -594,20 +1016,27 @@ impl ResponsiveLayout {
         Self {
             viewport,
             form_factor,
+            orientation,
             mode,
             chrome_placement,
             show_tab_sidebar,
+            tab_sidebar_collapsed,
             min_touch_target_px,
             scale_metrics,
             safe_area,
             safe_area_rect,
             chrome_bar_rect,
+            back_button_rect,
+            forward_button_rect,
+            reload_stop_button_rect,
+            new_tab_button_rect,
             address_bar_rect,
             handoff_switch_rect,
             emergency_stop_rect,
             settings_button_rect,
             tab_drawer_toggle_rect,
             tab_sidebar_rect,
+            drawer_panel_rect,
             web_viewport_rect,
         }
     }
@@ -1098,5 +1527,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn orientation_detection_tablet_sidebar_collapse_and_phone_200_zoom_ergonomics() {
+        // Portrait vs Landscape orientation detection.
+        let phone_portrait = ResponsiveLayout::from_viewport(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        assert_eq!(phone_portrait.orientation, ViewportOrientation::Portrait);
+        assert_eq!(phone_portrait.mode, LayoutMode::PhoneCompactSinglePane);
+
+        let phone_landscape = ResponsiveLayout::from_viewport_with_override(
+            ViewportSize::new(844, 390, 3.0),
+            SafeAreaInsets {
+                top: 0,
+                bottom: 21,
+                left: 44,
+                right: 44,
+            },
+            Some(DeviceFormFactor::Phone),
+        );
+        assert_eq!(phone_landscape.orientation, ViewportOrientation::Landscape);
+        assert_eq!(phone_landscape.mode, LayoutMode::PhoneCompactSinglePane);
+        assert!(
+            phone_landscape
+                .safe_area_rect
+                .contains_rect(&phone_landscape.chrome_bar_rect)
+        );
+        assert!(
+            phone_landscape
+                .safe_area_rect
+                .contains_rect(&phone_landscape.web_viewport_rect)
+        );
+
+        // Phone at 200% zoom: every chrome control must be non-overlapping and strictly >= 24px.
+        let phone_200 = ResponsiveLayout::from_viewport_and_font_scale(
+            ViewportSize::new(390, 844, 3.0),
+            SafeAreaInsets {
+                top: 47,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+            None,
+            2.0,
+        );
+        let controls = [
+            phone_200.back_button_rect,
+            phone_200.forward_button_rect,
+            phone_200.reload_stop_button_rect,
+            phone_200.new_tab_button_rect,
+            phone_200.tab_drawer_toggle_rect,
+            phone_200.address_bar_rect,
+            phone_200.handoff_switch_rect,
+            phone_200.emergency_stop_rect,
+            phone_200.settings_button_rect,
+        ];
+        for (i, rect) in controls.iter().enumerate() {
+            assert!(
+                phone_200.chrome_bar_rect.contains_rect(rect),
+                "control {i} must stay within chrome_bar_rect: {rect:?}"
+            );
+            assert!(
+                rect.width >= 24 && rect.height >= 24,
+                "control {i} must satisfy WCAG 2.2 AA >= 24px at 200% zoom: {rect:?}"
+            );
+            for other in &controls[i + 1..] {
+                assert!(
+                    !rect.intersects(other),
+                    "controls must not overlap at 200% zoom: {rect:?} vs {other:?}"
+                );
+            }
+        }
+        assert!(phone_200.web_viewport_rect.height > 0);
+
+        // Tablet sidebar collapse expands web_viewport_rect to full safe_area width.
+        let tablet_open = ResponsiveLayout::from_viewport_with_options(
+            ViewportSize::new(820, 1180, 2.0),
+            SafeAreaInsets::default(),
+            None,
+            1.0,
+            false,
+        );
+        assert_eq!(tablet_open.mode, LayoutMode::TabletSplitView);
+        assert!(tablet_open.show_tab_sidebar);
+        assert!(!tablet_open.tab_sidebar_collapsed);
+        assert!(tablet_open.tab_sidebar_rect.width > 0);
+
+        let tablet_collapsed = ResponsiveLayout::from_viewport_with_options(
+            ViewportSize::new(820, 1180, 2.0),
+            SafeAreaInsets::default(),
+            None,
+            1.0,
+            true,
+        );
+        assert_eq!(tablet_collapsed.mode, LayoutMode::TabletSplitView);
+        assert!(!tablet_collapsed.show_tab_sidebar);
+        assert!(tablet_collapsed.tab_sidebar_collapsed);
+        assert_eq!(tablet_collapsed.tab_sidebar_rect.width, 0);
+        assert_eq!(
+            tablet_collapsed.web_viewport_rect.width,
+            tablet_collapsed.safe_area_rect.width
+        );
+        assert!(tablet_collapsed.web_viewport_rect.width > tablet_open.web_viewport_rect.width);
     }
 }

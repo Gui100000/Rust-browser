@@ -788,3 +788,385 @@ fn wcag_preferences_bcp47_and_accessibility_bridge_integrate_end_to_end() {
     assert_eq!(snap_jp.handoff_switch.lang, "ja-JP");
     assert_eq!(snap_jp.latest_announcement.lang, "ja-JP");
 }
+
+#[test]
+fn integration_browsing_controls_drawers_and_accesskit_landmarks() {
+    use browser_ui::{
+        BookmarkEntry, BrowserControlCommand, BrowserDrawerKind, DownloadItem, DownloadStatus,
+        HistoryEntry, ShellActionCommand, TabNavigationState,
+    };
+
+    let mut tabs = InMemoryTabManager::new("browsing-controls");
+    let tab_id = tabs.create_tab("https://rust-lang.org").expect("tab");
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1440, 900, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.attach_accessibility_adapter();
+    #[cfg(feature = "accesskit")]
+    let ak_bridge = {
+        let bridge = browser_ui::AccessKitBridge::new();
+        shell.set_accessibility_bridge(Box::new(bridge.clone()));
+        bridge
+    };
+
+    shell.sync_tabs(&tabs.list_tabs());
+    assert_eq!(shell.url_bar().value, "https://rust-lang.org");
+
+    // Back/Forward are gated by TabNavigationState.
+    assert!(shell.navigate_back().is_none());
+    assert!(shell.navigate_forward().is_none());
+    shell.set_navigation_state(TabNavigationState {
+        can_go_back: true,
+        can_go_forward: true,
+        is_loading: true,
+    });
+    assert!(shell.url_bar().can_go_back);
+    assert!(shell.url_bar().can_go_forward);
+    assert!(shell.url_bar().is_loading);
+
+    // Omnibox draft + Enter submission, Back, Forward, Stop/Reload, NewTab, CloseTab.
+    shell.set_url_bar_draft("https://docs.rs/browser-ui");
+    assert_eq!(
+        shell.handle_input_command(InputEvent::ActivateFocused),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::UrlBar
+        }
+    );
+    assert!(shell.navigate_back().is_some());
+    assert!(shell.navigate_forward().is_some());
+    assert_eq!(shell.reload_or_stop(), BrowserControlCommand::StopLoading);
+    shell.set_navigation_state(TabNavigationState {
+        can_go_back: true,
+        can_go_forward: false,
+        is_loading: false,
+    });
+    assert_eq!(shell.reload_or_stop(), BrowserControlCommand::ReloadPage);
+    assert_eq!(shell.new_tab(), BrowserControlCommand::NewTab);
+    assert_eq!(
+        shell.close_tab(tab_id),
+        BrowserControlCommand::CloseTab(tab_id.0)
+    );
+
+    let drained = shell.drain_shell_commands();
+    assert!(drained.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::NavigateToUrl {
+            url: "https://docs.rs/browser-ui".to_owned()
+        }
+    )));
+    assert!(drained.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::NavigateBack
+    )));
+    assert!(drained.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::NavigateForward
+    )));
+    assert!(drained.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::StopLoading
+    )));
+    assert!(drained.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::ReloadPage
+    )));
+    assert!(drained.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::NewTab
+    )));
+    assert!(drained.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::CloseTab(tab_id.0)
+    )));
+
+    // Populate Bookmarks, History, Downloads drawers and toggle via keyboard shortcuts.
+    shell.bookmarks_mut().upsert_bookmark(BookmarkEntry {
+        id: 1,
+        title: "Rust Docs".to_owned(),
+        url: "https://doc.rust-lang.org".to_owned(),
+        folder: Some("Dev".to_owned()),
+        created_at_ms: 1000,
+    });
+    shell.history_mut().record_visit(HistoryEntry {
+        id: 1,
+        title: "Rust Lang".to_owned(),
+        url: "https://rust-lang.org".to_owned(),
+        visited_at_ms: 2000,
+        visit_count: 1,
+    });
+    shell.downloads_mut().upsert_download(DownloadItem {
+        id: 1,
+        filename: "spec.pdf".to_owned(),
+        source_url: "https://example.org/spec.pdf".to_owned(),
+        status: DownloadStatus::InProgress {
+            received_bytes: 512,
+            total_bytes: Some(1024),
+        },
+    });
+
+    for (combo, expected_drawer, expected_target) in [
+        (
+            "Ctrl+Shift+O",
+            BrowserDrawerKind::Bookmarks,
+            ChromeFocusTarget::BookmarksDrawer,
+        ),
+        (
+            "Ctrl+H",
+            BrowserDrawerKind::History,
+            ChromeFocusTarget::HistoryDrawer,
+        ),
+        (
+            "Ctrl+J",
+            BrowserDrawerKind::Downloads,
+            ChromeFocusTarget::DownloadsDrawer,
+        ),
+    ] {
+        shell.handle_input_command(InputEvent::KeyboardShortcut {
+            combo: combo.to_owned(),
+        });
+        assert_eq!(shell.active_drawer(), Some(expected_drawer));
+        assert_eq!(shell.focus_state().active_target, expected_target);
+        assert!(shell.active_focus_landmarks().contains(&expected_target));
+
+        #[cfg(feature = "accesskit")]
+        {
+            let latest = ak_bridge.latest().expect("accesskit update");
+            let expected_node = match expected_drawer {
+                BrowserDrawerKind::Bookmarks => {
+                    browser_ui::AccessKitBridge::BOOKMARKS_DRAWER_NODE_ID
+                }
+                BrowserDrawerKind::History => browser_ui::AccessKitBridge::HISTORY_DRAWER_NODE_ID,
+                BrowserDrawerKind::Downloads => {
+                    browser_ui::AccessKitBridge::DOWNLOADS_DRAWER_NODE_ID
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(latest.focus, expected_node);
+        }
+
+        // Escape dismisses drawer and restores focus cleanly.
+        shell.handle_input_command(InputEvent::DismissOverlay);
+        assert_eq!(shell.active_drawer(), None);
+    }
+}
+
+#[test]
+fn integration_pre_auth_prompt_ai_inspector_action_log_and_responsive_controls() {
+    use browser_core::{
+        ActionActorSegment, ActionLogFileFormat, ActionOutcome, ActionRiskLevel, ActionSeverity,
+        AuthorizationRiskAssessment, BrowserActionLogEntry, BrowserActionLogStore,
+        PreAuthorizationDecision, TrustLevel,
+    };
+    use browser_ui::{
+        ActionLogCommand, AgentActivityEntry, AgentActivityKind, AgentCheckpointSummary,
+        AiInspectorCommand, BrowserDrawerKind, PreAuthDecisionCommand, ShellActionCommand,
+        ViewportOrientation,
+    };
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(390, 844, 3.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    assert_eq!(shell.layout().orientation, ViewportOrientation::Portrait);
+
+    // 1. Pre-Authorization prompt: tap AllowTimes(3) button and verify PreAuthDecision command.
+    let assessment = AuthorizationRiskAssessment {
+        origin: "https://shop.example".to_owned(),
+        action_kind: "click_order".to_owned(),
+        score: 58,
+        level: ActionRiskLevel::High,
+        source_trust: TrustLevel::UntrustedWebContent,
+        reasons: vec!["Sensitive checkout mutation".to_owned()],
+    };
+    let prompt = SafetyPromptModel::from_pre_authorization_decision(
+        &PreAuthorizationDecision::RequiresHumanApproval { assessment },
+        "Click Place Order",
+        Some("dom:button#order".to_owned()),
+        3,
+    )
+    .expect("pre-auth prompt");
+    shell.open_safety_prompt(prompt.clone());
+    let geom = prompt.compute_layout(&shell.layout());
+    let allow_times_rect = geom.action_rects[2];
+    let outcome = shell.handle_input_command(InputEvent::TouchTap {
+        x: allow_times_rect.x as f32 + allow_times_rect.width as f32 / 2.0,
+        y: allow_times_rect.y as f32 + allow_times_rect.height as f32 / 2.0,
+        finger_id: 1,
+    });
+    assert!(matches!(
+        outcome,
+        InputOutcome::Command(UiCommand::ResolveSafetyPrompt { .. })
+    ));
+    assert!(shell.active_safety_prompt().is_none());
+    let cmds = shell.drain_shell_commands();
+    assert!(cmds.contains(&ShellActionCommand::PreAuthDecision(
+        PreAuthDecisionCommand::AllowTimes(3)
+    )));
+
+    // 2. Live AI Inspector + Multi-Agent Bridge + 1-step/N-step rollback + checkpoint restore.
+    shell.open_drawer(BrowserDrawerKind::AiInspector);
+    assert_eq!(shell.active_drawer(), Some(BrowserDrawerKind::AiInspector));
+    shell
+        .ai_inspector_mut()
+        .record_activity(AgentActivityEntry {
+            entry_id: 1,
+            timestamp_ms: 10_000,
+            agent_id: "planner-agent".to_owned(),
+            bridge_channel: Some("a2a-bridge".to_owned()),
+            kind: AgentActivityKind::MultiAgentBridgeMessage,
+            summary: "Delegated checkout verification to verifier-agent".to_owned(),
+            step_index: 4,
+            redacted: false,
+        });
+    shell
+        .ai_inspector_mut()
+        .record_checkpoint(AgentCheckpointSummary {
+            checkpoint_id: 101,
+            step_index: 4,
+            label: "Before checkout click".to_owned(),
+            created_at_ms: 9_900,
+            url: "https://shop.example/checkout".to_owned(),
+        });
+    assert_eq!(shell.ai_inspector().multi_agent_bridge_entries().len(), 1);
+    let rollback_1 = shell
+        .ai_inspector()
+        .rollback_one_step("undo click")
+        .expect("1-step rollback");
+    let rollback_n = shell
+        .ai_inspector()
+        .rollback_steps(3, "rewind flow")
+        .expect("N-step rollback");
+    let restore_cp = shell
+        .ai_inspector()
+        .restore_checkpoint(101, "revert to safe checkpoint")
+        .expect("checkpoint restore");
+    shell.push_ai_inspector_command(rollback_1);
+    shell.push_ai_inspector_command(rollback_n);
+    shell.push_ai_inspector_command(restore_cp);
+
+    let inspector_cmds = shell.drain_shell_commands();
+    assert!(inspector_cmds.contains(&ShellActionCommand::AiInspector(
+        AiInspectorCommand::RollbackAgentSteps {
+            steps: 1,
+            reason: "undo click".to_owned(),
+        }
+    )));
+    assert!(inspector_cmds.contains(&ShellActionCommand::AiInspector(
+        AiInspectorCommand::RollbackAgentSteps {
+            steps: 3,
+            reason: "rewind flow".to_owned(),
+        }
+    )));
+    assert!(inspector_cmds.contains(&ShellActionCommand::AiInspector(
+        AiInspectorCommand::RestoreCheckpoint {
+            checkpoint_id: 101,
+            reason: "revert to safe checkpoint".to_owned(),
+        }
+    )));
+
+    // Phone overlay dismissal by tapping outside the drawer panel & chrome bar.
+    let outside_x = 4.0_f32;
+    let outside_y = shell.layout().web_viewport_rect.y as f32 + 4.0;
+    if !shell
+        .layout()
+        .drawer_panel_rect
+        .contains(outside_x, outside_y)
+    {
+        shell.handle_input_command(InputEvent::TouchTap {
+            x: outside_x,
+            y: outside_y,
+            finger_id: 2,
+        });
+        assert_eq!(shell.active_drawer(), None);
+    } else {
+        shell.close_drawer();
+    }
+
+    // 3. Segmented Action Log Viewer: Human / AiAgent / NonAgenticLlm + error analysis + delete/export.
+    shell.open_drawer(BrowserDrawerKind::ActionLog);
+    let store = BrowserActionLogStore::new();
+    let _e1 = store.record(BrowserActionLogEntry::new(
+        ActionActorSegment::Human,
+        "navigate",
+        "Opened Rust homepage",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    ));
+    let e2 = store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "click",
+            "Attempted payment submit",
+            ActionSeverity::Blocked,
+            ActionOutcome::DeniedByPolicy,
+        )
+        .with_error_code("PRE_AUTH_DENIED"),
+    );
+    let _e3 = store.record(BrowserActionLogEntry::new(
+        ActionActorSegment::NonAgenticLlm,
+        "summarize",
+        "Summarized release notes",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    ));
+    shell.sync_action_log(store.snapshot());
+    assert_eq!(
+        shell
+            .action_log_viewer()
+            .segment_count(ActionActorSegment::Human),
+        1
+    );
+    assert_eq!(
+        shell
+            .action_log_viewer()
+            .segment_count(ActionActorSegment::AiAgent),
+        1
+    );
+    assert_eq!(
+        shell
+            .action_log_viewer()
+            .segment_count(ActionActorSegment::NonAgenticLlm),
+        1
+    );
+    assert!(!shell.action_log_viewer().findings().is_empty());
+    assert!(!shell.action_log_viewer().error_analysis_badge().is_empty());
+
+    shell
+        .action_log_viewer_mut()
+        .set_segment_enabled(ActionActorSegment::Human, false);
+    shell
+        .action_log_viewer_mut()
+        .set_segment_enabled(ActionActorSegment::NonAgenticLlm, false);
+    assert_eq!(shell.action_log_viewer().visible_entries().len(), 1);
+
+    shell
+        .action_log_viewer_mut()
+        .toggle_select_entry(e2.entry_id);
+    let delete_cmd = shell
+        .action_log_viewer()
+        .delete_selected_command()
+        .expect("delete selected");
+    let export_json = shell
+        .action_log_viewer()
+        .export_command(ActionLogFileFormat::Json);
+    let export_ndjson = shell
+        .action_log_viewer()
+        .export_command(ActionLogFileFormat::Ndjson);
+    shell.push_action_log_command(delete_cmd);
+    shell.push_action_log_command(export_json.clone());
+    shell.push_action_log_command(export_ndjson.clone());
+    let log_cmds = shell.drain_shell_commands();
+    assert!(log_cmds.contains(&ShellActionCommand::ActionLog(Box::new(
+        ActionLogCommand::DeleteEntries {
+            entry_ids: vec![e2.entry_id]
+        }
+    ))));
+    assert!(log_cmds.contains(&ShellActionCommand::ActionLog(Box::new(export_json))));
+    assert!(log_cmds.contains(&ShellActionCommand::ActionLog(Box::new(export_ndjson))));
+
+    // 4. Tablet sidebar collapse via HeadlessUiShell.
+    shell.update_viewport(ViewportSize::new(820, 1180, 2.0), SafeAreaInsets::default());
+    assert!(shell.layout().show_tab_sidebar);
+    shell.toggle_tab_sidebar_collapsed();
+    assert!(shell.is_tab_sidebar_collapsed());
+    assert!(!shell.layout().show_tab_sidebar);
+}

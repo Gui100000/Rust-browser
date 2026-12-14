@@ -60,6 +60,13 @@ Triggers on version tags matching `v*` (e.g., `v0.1.0`).
 - Generates and validates a per-target CycloneDX 1.5 JSON SBOM (`rust-browser-<tag>-<target>.cdx.json`) via `cargo-cyclonedx` alongside each platform archive.
 - Generates and verifies `SHA256SUMS.txt` covering all 6 release archives and all 6 CycloneDX SBOM files, then publishes a GitHub Release with categorized release notes (`gh release create --generate-notes` configured by `.github/release.yml`).
 
+### 6. `alignment-audit.yml` — Post-Merge Alignment Audit
+Triggers on `push` to `main` and manual `workflow_dispatch`. Uses `actions/checkout@v7` with `fetch-depth: 0` (Git SHA-256 compatible with full commit history) to catch manifest, ban-list, and documentation drift automatically after merges:
+
+- Runs `python3 scripts/audit_repo_state.py --self-test` to verify the audit script's own ban-list, drift, and spec-scanning checks.
+- Runs `python3 scripts/audit_repo_state.py --require-git-history` to verify `repo-state.json` matches `Cargo.toml` workspace crates (9 crates including `browser-app-ffi`), `deny.toml` enforces all required bans (including `wasmtime` and `wasmtime-wasi`), `README.md` and `AGENTS.md` match the live crate count, and `repo-state.json` milestone commit metadata does not lag `main` by more than 3 commits.
+- Runs `./scripts/check_docs_sync.sh` to verify internal workspace dependency tables, CLI flags, compliance docs, `PrivacyConfig` defaults, and `THIRD_PARTY_LICENSES.md` freshness.
+
 ---
 
 ## Repository Hygiene & Community Health Files

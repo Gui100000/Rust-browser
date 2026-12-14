@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -23,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+
+DEFAULT_MAX_COMMIT_LAG = 3
 
 REQUIRED_BANNED_CRATES = (
     "openssl-sys",
@@ -38,6 +42,20 @@ REQUIRED_BANNED_CRATES = (
     "ring",
     "libsqlite3-sys",
     "yeslogic-fontconfig-sys",
+    "wasmtime",
+    "wasmtime-wasi",
+)
+
+MILESTONE_PR_COMMIT_RE = re.compile(
+    r"PR\s*#(?P<pr>\d+)\s*\((?P<commit>[0-9a-fA-F]{7,64})\b"
+)
+DOC_CRATE_COUNT_PATTERNS = (
+    re.compile(r"\b(?P<count>\d+)-crate\b", re.IGNORECASE),
+    re.compile(r"\b(?P<count>\d+)\s+workspace\s+crates?\b", re.IGNORECASE),
+)
+DOC_CRATE_TABLE_ROW_RE = re.compile(
+    r"^\|\s*(?:\[)?`crates/([a-z0-9_-]+)`(?:\]\([^)]+\))?\s*\|",
+    re.MULTILINE,
 )
 
 # Negation / rejection cues that indicate a line is *forbidding* or *rejecting*
@@ -138,11 +156,11 @@ SPEC_RULES: tuple[SpecRule, ...] = (
     SpecRule(
         rule_id="policy-uncoordinated-c-ffi",
         category="policy-contradiction",
-        description="Proposes adding banned C/C++ FFI crates without ADR opt-in gating",
+        description="Proposes adding banned C/C++ FFI or wasmtime crates without ADR opt-in gating",
         pattern=re.compile(
             r"(?:add|use|adopt|enable|introduce|depend\s+on)\s+(?:the\s+)?"
-            r"`?(?:rusqlite|libsqlite3-sys|openssl-sys|native-tls|aws-lc-sys|ring|deno_core|tesseract-sys|yeslogic-fontconfig-sys)`?"
-            r"(?:\s+as\s+(?:a\s+)?default|\s+in\s+default\s+builds|\s+for\s+(?:TLS|SQLite|font|OCR|JS))",
+            r"`?(?:rusqlite|libsqlite3-sys|openssl-sys|native-tls|aws-lc-sys|ring|deno_core|tesseract-sys|yeslogic-fontconfig-sys|wasmtime-wasi|wasmtime)`?"
+            r"(?:\s+as\s+(?:a\s+)?default|\s+in\s+default\s+builds|\s+for\s+(?:TLS|SQLite|font|OCR|JS|Wasm|WASI))",
             re.IGNORECASE,
         ),
         respect_negation=True,
@@ -170,8 +188,117 @@ def parse_workspace_crates(cargo_toml_path: Path) -> list[str]:
     return crates
 
 
-def validate_repo_state(repo_root: Path, manifest_path: Path) -> list[str]:
-    """Validate repo-state.json against Cargo.toml, disk files, and deny.toml."""
+def _check_doc_crate_counts(repo_root: Path, actual_crates: list[str]) -> list[str]:
+    """Verify README.md and AGENTS.md match the live workspace crate count and member list."""
+    errors: list[str] = []
+    expected_count = len(actual_crates)
+    expected_sorted = sorted(actual_crates)
+
+    for doc_name in ("README.md", "AGENTS.md"):
+        doc_path = repo_root / doc_name
+        if not doc_path.is_file():
+            errors.append(f"Required documentation file not found at {doc_path}")
+            continue
+
+        text = doc_path.read_text(encoding="utf-8")
+
+        for pattern in DOC_CRATE_COUNT_PATTERNS:
+            for match in pattern.finditer(text):
+                found_count = int(match.group("count"))
+                if found_count != expected_count:
+                    errors.append(
+                        f"Crate count drift in {doc_name}: found `{match.group(0)}`, "
+                        f"but Cargo.toml has {expected_count} workspace crates"
+                    )
+
+        table_crates = sorted(set(DOC_CRATE_TABLE_ROW_RE.findall(text)))
+        if table_crates != expected_sorted:
+            missing = sorted(set(expected_sorted) - set(table_crates))
+            extra = sorted(set(table_crates) - set(expected_sorted))
+            errors.append(
+                f"Workspace crate table drift in {doc_name}: "
+                f"found {len(table_crates)} crates (expected {expected_count}), "
+                f"missing={missing}, extra={extra}"
+            )
+
+    return errors
+
+
+def _check_milestone_freshness(
+    repo_root: Path,
+    milestone_phase: str,
+    *,
+    max_commit_lag: int = DEFAULT_MAX_COMMIT_LAG,
+    require_git_history: bool = False,
+) -> list[str]:
+    """Verify repo-state.json milestone PR/commit metadata is present and fresh."""
+    match = MILESTONE_PR_COMMIT_RE.search(milestone_phase)
+    if not match:
+        return [
+            "Milestone metadata drift: manifest.milestone_phase must include a "
+            "milestone PR number and commit SHA (e.g. 'PR #98 (46e585f6)')"
+        ]
+
+    pr_num = match.group("pr")
+    commit_sha = match.group("commit")
+
+    git_marker = repo_root / ".git"
+    if not git_marker.exists():
+        if require_git_history:
+            return [f"Git repository metadata not found under {repo_root}"]
+        return []
+
+    verify = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{commit_sha}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        shallow = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if shallow.returncode == 0 and shallow.stdout.strip() == "true" and not require_git_history:
+            return []
+        return [
+            f"Milestone metadata drift: repo-state.json references PR #{pr_num} "
+            f"commit `{commit_sha}`, which was not found in git history"
+        ]
+
+    lag_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-list", "--count", f"{commit_sha}..HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if lag_proc.returncode != 0:
+        return [
+            f"Failed to compute commit lag from `{commit_sha}` to HEAD: "
+            f"{lag_proc.stderr.strip()}"
+        ]
+
+    lag = int(lag_proc.stdout.strip())
+    if lag > max_commit_lag:
+        return [
+            f"Milestone metadata drift: repo-state.json references PR #{pr_num} "
+            f"({commit_sha}), which lags HEAD by {lag} commits "
+            f"(max allowed: {max_commit_lag}). Refresh repo-state.json and docs."
+        ]
+
+    return []
+
+
+def validate_repo_state(
+    repo_root: Path,
+    manifest_path: Path,
+    *,
+    max_commit_lag: int = DEFAULT_MAX_COMMIT_LAG,
+    require_git_history: bool = False,
+) -> list[str]:
+    """Validate repo-state.json against Cargo.toml, docs, disk files, git freshness, and deny.toml."""
     errors: list[str] = []
 
     if not manifest_path.is_file():
@@ -185,7 +312,7 @@ def validate_repo_state(repo_root: Path, manifest_path: Path) -> list[str]:
     if not isinstance(manifest, dict):
         return [f"{manifest_path} must contain a top-level JSON object"]
 
-    # 1. Schema version and milestone_phase
+    # 1. Schema version and milestone_phase freshness
     if manifest.get("schema_version") != 1:
         errors.append(
             f"Expected schema_version == 1 in {manifest_path.name}, "
@@ -195,9 +322,19 @@ def validate_repo_state(repo_root: Path, manifest_path: Path) -> list[str]:
     milestone_phase = manifest.get("milestone_phase")
     if not isinstance(milestone_phase, str) or not milestone_phase.strip():
         errors.append("manifest.milestone_phase must be a non-empty string")
+    else:
+        errors.extend(
+            _check_milestone_freshness(
+                repo_root,
+                milestone_phase,
+                max_commit_lag=max_commit_lag,
+                require_git_history=require_git_history,
+            )
+        )
 
-    # 2. Workspace crates vs Cargo.toml
+    # 2. Workspace crates vs Cargo.toml, README.md, and AGENTS.md
     cargo_toml_path = repo_root / "Cargo.toml"
+    actual_crates: list[str] = []
     if not cargo_toml_path.is_file():
         errors.append(f"Root Cargo.toml not found at {cargo_toml_path}")
     else:
@@ -224,6 +361,9 @@ def validate_repo_state(repo_root: Path, manifest_path: Path) -> list[str]:
                 "manifest.workspace_crates order drifted from Cargo.toml: "
                 f"manifest={manifest_crates}, Cargo.toml={actual_crates}"
             )
+
+        if actual_crates:
+            errors.extend(_check_doc_crate_counts(repo_root, actual_crates))
 
     # 3. Governance files exist on disk
     gov_files = manifest.get("governance_files")
@@ -377,8 +517,33 @@ def scan_spec_file(spec_path: Path) -> list[str]:
     return findings
 
 
+def _setup_temp_repo_copy(repo_root: Path, dest: Path) -> None:
+    """Create a lightweight copy of governance files in a temporary directory for self-tests."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for rel in ("Cargo.toml", "deny.toml", "README.md", "AGENTS.md", "repo-state.json"):
+        src = repo_root / rel
+        if src.is_file():
+            shutil.copy2(src, dest / rel)
+
+    manifest = json.loads((repo_root / "repo-state.json").read_text(encoding="utf-8"))
+    for rel in manifest.get("governance_files", []):
+        src = repo_root / rel
+        target = dest / rel
+        if src.is_file() and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+
+    cargo_data = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+    for member in cargo_data.get("workspace", {}).get("members", []):
+        member_toml = repo_root / member / "Cargo.toml"
+        if member_toml.is_file():
+            target = dest / member / "Cargo.toml"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(member_toml, target)
+
+
 def run_self_test(repo_root: Path, manifest_path: Path) -> int:
-    """Run built-in self-tests for live validation, drift, and spec scanning."""
+    """Run built-in self-tests for live validation, bans, drift, and spec scanning."""
     failures: list[str] = []
 
     # 1. Live repo-state.json validation must pass
@@ -389,21 +554,57 @@ def run_self_test(repo_root: Path, manifest_path: Path) -> int:
     with tempfile.TemporaryDirectory(prefix="audit_repo_state_test_") as tmp_dir:
         tmp = Path(tmp_dir)
 
-        # 2. Drift detection on a mutated manifest
+        # 2. Drift detection on a mutated manifest (crates, governance files, MPL-2.0, stale milestone)
         bad_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         bad_manifest["workspace_crates"] = bad_manifest["workspace_crates"][:-1]
         bad_manifest["governance_files"].append("docs/does-not-exist.md")
         bad_manifest["pure_rust_policy"]["scoped_mpl2_crates"] = ["adblock"]
+        bad_manifest["milestone_phase"] = "Stale milestone PR #79 (823f5aa7)"
         bad_manifest_path = tmp / "bad-repo-state.json"
         bad_manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
 
         drift_errors = validate_repo_state(repo_root, bad_manifest_path)
-        if len(drift_errors) < 3:
+        if len(drift_errors) < 4:
             failures.append(
-                f"Expected >= 3 drift diagnostics on mutated manifest, got {drift_errors}"
+                f"Expected >= 4 drift diagnostics on mutated manifest (including stale milestone), "
+                f"got {drift_errors}"
+            )
+        if not any("Milestone metadata drift" in err for err in drift_errors):
+            failures.append(
+                f"Expected milestone freshness drift error for PR #79 (823f5aa7), got {drift_errors}"
             )
 
-        # 3. Stale pre-scaffold claim detection (Markdown)
+        # 3. wasmtime / wasmtime-wasi ban enforcement check
+        ban_repo = tmp / "ban_test_repo"
+        _setup_temp_repo_copy(repo_root, ban_repo)
+        deny_text = (ban_repo / "deny.toml").read_text(encoding="utf-8")
+        mutated_deny = "\n".join(
+            line for line in deny_text.splitlines() if "wasmtime" not in line
+        ) + "\n"
+        (ban_repo / "deny.toml").write_text(mutated_deny, encoding="utf-8")
+        ban_errors = validate_repo_state(ban_repo, ban_repo / "repo-state.json")
+        if not any(
+            "wasmtime" in err and "wasmtime-wasi" in err for err in ban_errors
+        ):
+            failures.append(
+                "Removing wasmtime/wasmtime-wasi from deny.toml did not trigger expected ban error: "
+                f"{ban_errors}"
+            )
+
+        # 4. Stale doc crate-count drift check (README.md / AGENTS.md)
+        doc_repo = tmp / "doc_count_repo"
+        _setup_temp_repo_copy(repo_root, doc_repo)
+        agents_text = (doc_repo / "AGENTS.md").read_text(encoding="utf-8")
+        (doc_repo / "AGENTS.md").write_text(
+            agents_text.replace("9-crate", "8-crate", 1), encoding="utf-8"
+        )
+        doc_errors = validate_repo_state(doc_repo, doc_repo / "repo-state.json")
+        if not any("Crate count drift in AGENTS.md" in err for err in doc_errors):
+            failures.append(
+                f"Expected stale crate count error for mutated AGENTS.md, got {doc_errors}"
+            )
+
+        # 5. Stale pre-scaffold claim detection (Markdown)
         stale_md = tmp / "stale-spec.md"
         stale_md.write_text(
             "# Stale Proposal\n"
@@ -425,7 +626,7 @@ def run_self_test(repo_root: Path, manifest_path: Path) -> int:
                 f"Stale-claim detection missed expected rules: hit={stale_rules_hit}"
             )
 
-        # 4. Policy contradiction detection (JSON)
+        # 6. Policy contradiction detection (JSON, including wasmtime)
         contradiction_json = tmp / "contradiction.json"
         contradiction_json.write_text(
             json.dumps(
@@ -435,6 +636,7 @@ def run_self_test(repo_root: Path, manifest_path: Path) -> int:
                         "Add MPL-2.0 to [licenses].allow for global MPL-2.0 approval.",
                         "Adopt an external C++ browser engine fallback via Chromium IPC.",
                         "Use rusqlite as a default dependency for profile migration.",
+                        "Adopt wasmtime for Wasm execution.",
                     ],
                 }
             ),
@@ -453,14 +655,18 @@ def run_self_test(repo_root: Path, manifest_path: Path) -> int:
             failures.append(
                 f"Policy-contradiction detection missed expected rules: hit={policy_rules_hit}"
             )
+        if not any("wasmtime" in finding for finding in policy_findings):
+            failures.append(
+                f"Expected wasmtime proposal to trigger policy-uncoordinated-c-ffi: {policy_findings}"
+            )
 
-        # 5. Compliant spec & governance rejection phrasing must not false-positive
+        # 7. Compliant spec & governance rejection phrasing must not false-positive
         clean_md = tmp / "compliant-spec.md"
         clean_md.write_text(
             "# Compliant Architecture Spec\n"
-            "Targets the 8-crate Pure-Rust workspace in Cargo.toml.\n"
+            "Targets the 9-crate Pure-Rust workspace in Cargo.toml.\n"
             "Do not add MPL-2.0 to [licenses].allow and reject external C++ browser engine fallback proposals.\n"
-            "Prohibit rusqlite in default builds.\n",
+            "Prohibit rusqlite in default builds and ban wasmtime for Wasm.\n",
             encoding="utf-8",
         )
         clean_findings = scan_spec_file(clean_md)
@@ -477,8 +683,9 @@ def run_self_test(repo_root: Path, manifest_path: Path) -> int:
 
     print(
         "Self-test PASSED "
-        "(live repo-state.json validation, drift detection, stale-claim detection, "
-        "policy-contradiction detection, and clean-spec verification)."
+        "(live repo-state.json validation, wasmtime/wasmtime-wasi ban enforcement, "
+        "manifest & doc crate-count drift detection, milestone freshness detection, "
+        "stale-claim detection, policy-contradiction detection, and clean-spec verification)."
     )
     return 0
 
@@ -508,9 +715,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Scan a Markdown/JSON spec file or directory for stale claims or policy contradictions (repeatable).",
     )
     parser.add_argument(
+        "--max-commit-lag",
+        type=int,
+        default=DEFAULT_MAX_COMMIT_LAG,
+        help=f"Maximum allowed commit lag between repo-state.json milestone commit and HEAD (default: {DEFAULT_MAX_COMMIT_LAG}).",
+    )
+    parser.add_argument(
+        "--require-git-history",
+        action="store_true",
+        help="Fail if git history is shallow or missing when checking milestone freshness.",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in verification tests for manifest validation, drift, and spec scanning.",
+        help="Run built-in verification tests for manifest validation, bans, drift, and spec scanning.",
     )
     return parser
 
@@ -527,7 +745,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test(repo_root, manifest_path)
 
-    errors = validate_repo_state(repo_root, manifest_path)
+    errors = validate_repo_state(
+        repo_root,
+        manifest_path,
+        max_commit_lag=args.max_commit_lag,
+        require_git_history=args.require_git_history,
+    )
     spec_findings: list[str] = []
     for raw_spec in args.check_spec:
         spec_findings.extend(scan_spec_file(Path(raw_spec)))

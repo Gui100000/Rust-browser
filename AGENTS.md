@@ -8,29 +8,30 @@ This file defines mandatory navigation rules, workspace DAG boundaries, Pure-Rus
 
 Before planning or modifying code, inspect the relevant authoritative documents:
 
-1. [`README.md`](./README.md) — Current workspace status, crate table, and CLI smoke commands.
-2. [`docs/architecture.md`](./docs/architecture.md) — Verified 8-crate DAG, trait boundaries, and triple-mode orchestration.
-3. [`docs/roadmap.md`](./docs/roadmap.md) — 6-phase roadmap with entry/exit gates (Phases 1–2 implemented on `main`; Phases 3–6 planned).
-4. [`docs/security.md`](./docs/security.md) — Fail-closed `TaintFirewall`, `MerkleCircuitBreaker`, `WaitingForHuman` Zero-Token Sleep, and `deny.toml` supply-chain rules.
-5. [`docs/cross-device.md`](./docs/cross-device.md) — `DeviceFormFactor` breakpoints, embeddable `BrowserApp` boundary, and `--no-default-features` mobile portability.
+1. [`README.md`](./README.md) — Current workspace status, 9-crate table, Quickstart, and CLI smoke commands.
+2. [`docs/architecture.md`](./docs/architecture.md) — Verified 9-crate DAG, trait boundaries, and triple-mode orchestration.
+3. [`docs/roadmap.md`](./docs/roadmap.md) — 6-phase roadmap with entry/exit gates (Phases 1–2 implemented and Phases 3–5 core foundations merged through PR #98 / `46e585f6`, including PR #97 / `c28e0ea`; remaining Phases 3–6 work planned).
+4. [`docs/security.md`](./docs/security.md) — Fail-closed `TaintFirewall`, `MerkleCircuitBreaker`, `WaitingForHuman` Zero-Token Sleep, BYOK vault, granular pre-auth/OAuth, rollback journal, WASI/terminal HITL boundaries, and `deny.toml` supply-chain rules.
+5. [`docs/cross-device.md`](./docs/cross-device.md) — `DeviceFormFactor` breakpoints, embeddable `BrowserApp` / `browser-app-ffi` C-ABI boundary, and `--no-default-features` mobile portability.
 6. The target crate's `crates/<crate>/README.md` and `Cargo.toml`.
 
 ---
 
-## 2. Verified 8-Crate Workspace DAG Boundaries
+## 2. Verified 9-Crate Workspace DAG Boundaries
 
-The Cargo workspace in [`Cargo.toml`](./Cargo.toml) enforces a strict **Directed Acyclic Graph (DAG)** with **zero circular dependencies**:
+The Cargo workspace in [`Cargo.toml`](./Cargo.toml) (Rust 2024 edition, pinned toolchain `1.100.1`) enforces a strict **Directed Acyclic Graph (DAG)** with **zero circular dependencies**:
 
 | Crate | Allowed Internal Workspace Deps | Strict Boundary Rules |
 | --- | --- | --- |
-| [`crates/browser-core`](./crates/browser-core/README.md) | `none` | Domain types, TOML `BrowserConfig`, `TabManager`, `HandoffController`, `MerkleCircuitBreaker`, `DefaultTaintFirewall`, `DeviceFormFactor`. **Must never** depend on GUI toolkits, concrete web engines, or desktop-only filesystem/process APIs. |
-| [`crates/web-engine`](./crates/web-engine/README.md) | `none` | `WebEngineBackend`, `PureRustWebEngine`, `MockWebEngine`, `html5ever` DOM, `taffy` layout (`layout`), `boa_engine` JS (`js`), optional `adblock` (`adblock`), `SemanticGraph`, `SemanticDiff`, `SetOfMarkOverlay`, `CompatibilityAnalyzer`. Must compile with `--no-default-features`. |
-| [`crates/media-describer`](./crates/media-describer/README.md) | `none` | Object-safe async `MediaDescriber` trait and `MetadataFallbackDescriber`. Keep free of heavy ML dependencies until Phase 6. |
-| [`crates/file-normalizer`](./crates/file-normalizer/README.md) | `web-engine` | `DocumentNormalizer`, `PlainTextNormalizer`, `HtmlNormalizer`, 4-channel `NormalizedBundle` / `FourChannelBundle`, optional `yolowdoc`/`yolowpdf`/`ocrs`, `Bm25ChunkIndex` (`tantivy`). Must preserve 100% code indentation and compile with `--no-default-features`. |
-| [`crates/browser-migrator`](./crates/browser-migrator/README.md) | `browser-core` | Portable JSON bundles (`JsonPortableMigrator`, always enabled) and desktop scraping (`feature = "desktop-profiles"`). Must compile and pass tests with `--no-default-features`. |
-| [`crates/browser-ui`](./crates/browser-ui/README.md) | `browser-core` | `ResponsiveLayout`, `InputEvent`, `HandoffSwitchState`, `GranularSettingsModel`, `UiShell`, `HeadlessUiShell`. Keep decoupled from concrete GUI frameworks until Phase 4. |
-| [`crates/agent-mcp`](./crates/agent-mcp/README.md) | `browser-core`, `file-normalizer`, `web-engine` | `SharedStateOrchestrator`, `McpServerInterface`, `CdpBridge`, `GroundingEndpoint`. Must enforce Zero-Token Sleep, 3-action circuit breaker, and bounded/validated `browser://` subscriptions. |
-| [`crates/browser-app`](./crates/browser-app/README.md) | All 7 other workspace crates | Embeddable library (`BrowserApp`, `AppHostTarget`) + thin CLI binary (`src/main.rs`). Must compile and pass tests with `--no-default-features`. |
+| [`crates/browser-core`](./crates/browser-core/README.md) | `none` | Domain types, TOML `BrowserConfig`, `TabManager`, `HandoffController`, `MerkleCircuitBreaker`, `DefaultTaintFirewall`, `audit`, `vault`, `sandbox`, `rights`, `authorization`, `action_log`, `builtin_skills`, `DeviceFormFactor`. `#![forbid(unsafe_code)]`; **must never** depend on GUI toolkits, concrete web engines, or desktop-only filesystem/process APIs. |
+| [`crates/web-engine`](./crates/web-engine/README.md) | `none` | `WebEngineBackend`, `AsyncWebEngineBackend`, `PureRustWebEngine`, `MockWebEngine`, `html5ever` DOM, `taffy` layout (`layout`), worker-thread `boa_engine` JS (`js`), Pure-Rust `wasmi 2.0` Wasm (`wasmi`), optional `adblock` (`adblock`), CPU PNG/SoM `render`, viewport `recorder`, granular `capture`, `translation`, `SemanticGraph`, `SemanticDiff`, `SetOfMarkOverlay`, `CompatibilityAnalyzer`. `#![forbid(unsafe_code)]`; must compile with `--no-default-features`. |
+| [`crates/media-describer`](./crates/media-describer/README.md) | `browser-core` | Object-safe async `MediaDescriber` trait, `MetadataFallbackDescriber`, and functional/visual `site_description` with taint provenance. Keep free of heavy ML dependencies until Phase 6. |
+| [`crates/file-normalizer`](./crates/file-normalizer/README.md) | `browser-core`, `web-engine` | `DocumentNormalizer`, `PlainTextNormalizer`, `HtmlNormalizer`, 4-channel `NormalizedBundle` / `FourChannelBundle`, Pure-Rust bidirectional `converter`, optional `yolowdoc`/`yolowpdf`/`ocrs`, `Bm25ChunkIndex` (`tantivy`). Must preserve 100% code indentation and compile with `--no-default-features`. |
+| [`crates/browser-migrator`](./crates/browser-migrator/README.md) | `browser-core` | Portable JSON bundles (`JsonPortableMigrator`, always enabled), Argon2id+XChaCha20Poly1305 encrypted exports, Netscape HTML/CSV, zero-dep SQLite 3 B-tree reader, and desktop scraping (`feature = "desktop-profiles"`). `#![forbid(unsafe_code)]`; must compile and pass tests with `--no-default-features`. |
+| [`crates/browser-ui`](./crates/browser-ui/README.md) | `browser-core` | `ResponsiveLayout`, `InputEvent`, `HandoffSwitchState`, `GranularSettingsModel`, `AccessKitBridge` (`0.25.2`), main-thread `UiHost` boundary (ADR 0004), `UiShell`, `HeadlessUiShell`. `#![forbid(unsafe_code)]`; keep decoupled from concrete GUI frameworks until Phase 4. |
+| [`crates/agent-mcp`](./crates/agent-mcp/README.md) | `browser-core`, `file-normalizer`, `web-engine` | `SharedStateOrchestrator`, per-tab `AsyncSharedStateOrchestrator`, MCP `2026-07-28` handoff tickets, `HandoffWaitGate`, `rollback` journal, `multi_agent_bridge`, `session_handoff` workspace, `CdpBridge`, `GroundingEndpoint`. `#![forbid(unsafe_code)]`; must enforce Zero-Token Sleep, 3-action circuit breaker, and bounded/validated `browser://` subscriptions. |
+| [`crates/browser-app`](./crates/browser-app/README.md) | All 7 core/domain crates (`agent-mcp`, `browser-core`, `browser-migrator`, `browser-ui`, `file-normalizer`, `media-describer`, `web-engine`) | Embeddable library (`BrowserApp`, `AppHostTarget`), desktop-gated `FileAuditSink` & `DesktopOsTerminalRunner`, `TlsProviderProfile` (ADR 0005), and thin CLI binary (`src/main.rs`). `#![forbid(unsafe_code)]`; must compile and pass tests with `--no-default-features`. |
+| [`crates/browser-app-ffi`](./crates/browser-app-ffi/README.md) | `browser-app`, `browser-core`, `browser-ui` | Panic-safe C-ABI FFI bridge (`rlib`, `staticlib`, `cdylib`) and checked-in C99 header (`include/browser_app_ffi.h`) for Desktop, Android, and iOS host shells. `unsafe` confined strictly to validated `extern "C"` entrypoints wrapped in `std::panic::catch_unwind`; defaults to minimal portable features (`default = []`). |
 
 ---
 
@@ -38,7 +39,7 @@ The Cargo workspace in [`Cargo.toml`](./Cargo.toml) enforces a strict **Directed
 
 Every change must preserve [`deny.toml`](./deny.toml):
 
-- **Zero C/C++ `-sys` crates:** Never introduce `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, or any other C/C++ FFI wrapper.
+- **Zero C/C++ `-sys` crates & No `wasmtime`:** Never introduce `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`, `wasmtime`, or `wasmtime-wasi`. Standardize on Pure-Rust `wasmi 2.0` for WebAssembly execution.
 - **Minimal features:** Declare workspace dependencies with `default-features = false` and opt into explicit Pure-Rust features only.
 - **Permissive licenses only:** Global allowed licenses are `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`.
 - **Isolated `MPL-2.0`:** Allowed **only** for `adblock` (behind the optional `web-engine/adblock` feature) and future `symphonia*` crates. Never widen `MPL-2.0` globally.
@@ -48,8 +49,8 @@ Every change must preserve [`deny.toml`](./deny.toml):
 
 ## 4. Phase-Gated Development & Truthfulness Rules
 
-1. **Respect Phase Gates:** Follow [`docs/roadmap.md`](./docs/roadmap.md). Phases 1 and 2 are **Implemented & Merged on `main`**. Do not pull Phase 4 GUI toolkits (`iced`/`egui`) or Phase 6 ML runtimes (`candle`/`symphonia`) into earlier-phase PRs unless the task explicitly targets that phase.
-2. **Truthfulness Rule:** Never document unimplemented features as if they already exist in production. Always separate **Implemented (Verified on `main`)** from **Planned (Phases 3–6)**.
+1. **Respect Phase Gates:** Follow [`docs/roadmap.md`](./docs/roadmap.md). Phases 1–2 and Phases 3–5 core foundations (through PR #98 / `46e585f6`, including PR #97 / `c28e0ea`) are **Implemented & Merged on `main`**. Do not pull Phase 4 GUI toolkits (`egui 0.38`/`wgpu 30`) or Phase 6 ML runtimes (`candle`/`symphonia`) into earlier-phase PRs unless the task explicitly targets that phase.
+2. **Truthfulness Rule:** Never document unimplemented features as if they already exist in production. Always separate **Implemented (Verified on `main`)** from **Planned (Remaining Phases 3–6)**.
 3. **Security Invariants Cannot Be Weakened:**
    - `TaintedValue<T>` fields remain private and immutable after construction.
    - `DefaultTaintFirewall` fails closed for `UntrustedWebContent` and `ExternalToolOutput` on mutating or sensitive actions, even when `strict = false`.
@@ -73,6 +74,9 @@ cargo test -p browser-migrator --no-default-features
 cargo test -p web-engine --no-default-features
 cargo test -p file-normalizer --no-default-features
 cargo test -p browser-app --no-default-features
+cargo test -p browser-app-ffi --no-default-features
+python3 scripts/audit_repo_state.py --self-test
+python3 scripts/audit_repo_state.py
 ./scripts/check_docs_sync.sh
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```

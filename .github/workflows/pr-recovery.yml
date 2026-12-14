@@ -1,0 +1,92 @@
+name: PR Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull Request number to act upon"
+        required: true
+        type: string
+      action:
+        description: "Recovery action to execute on the PR"
+        required: true
+        type: choice
+        options:
+          - reopen
+          - update-branch
+          - add-label
+          - enable-auto-merge
+      label:
+        description: "Label to apply (used when action is add-label)"
+        required: false
+        default: "auto-merge"
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  recover:
+    name: Execute PR Recovery Action
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run requested PR recovery action
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          ACTION: ${{ inputs.action }}
+          LABEL: ${{ inputs.label }}
+        run: |
+          set -euo pipefail
+
+          if ! printf '%s' "$PR_NUMBER" | grep -qE '^[0-9]+$'; then
+            echo "::error::Invalid pr_number '$PR_NUMBER'. Must be a positive integer."
+            exit 1
+          fi
+
+          case "$ACTION" in
+            reopen)
+              echo "Reopening PR #$PR_NUMBER..."
+              gh pr reopen "$PR_NUMBER" --repo "$REPO"
+              echo "PR #$PR_NUMBER reopened successfully."
+              ;;
+
+            update-branch)
+              echo "Updating PR #$PR_NUMBER branch with base branch..."
+              gh pr update-branch "$PR_NUMBER" --repo "$REPO"
+              echo "PR #$PR_NUMBER branch updated successfully."
+              ;;
+
+            add-label)
+              if [ -z "$LABEL" ]; then
+                echo "::error::The 'label' input must be non-empty when action is 'add-label'."
+                exit 1
+              fi
+              echo "Ensuring label '$LABEL' exists and applying it to PR #$PR_NUMBER..."
+              gh label create "$LABEL" --repo "$REPO" --color "0E8A16" --force || true
+              gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label "$LABEL"
+              echo "Label '$LABEL' applied to PR #$PR_NUMBER."
+              ;;
+
+            enable-auto-merge)
+              echo "Enabling auto-merge (squash) on PR #$PR_NUMBER..."
+              set +e
+              output="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash 2>&1)"
+              status=$?
+              set -e
+
+              if [ "$status" -eq 0 ]; then
+                echo "Auto-merge (squash) enabled for PR #$PR_NUMBER."
+              else
+                echo "$output"
+                echo "::notice::Could not enable auto-merge for PR #$PR_NUMBER. Verify 'Settings -> General -> Pull Requests -> Allow auto-merge' is enabled."
+              fi
+              ;;
+
+            *)
+              echo "::error::Unsupported action '$ACTION'."
+              exit 1
+              ;;
+          esac

@@ -1,0 +1,139 @@
+name: PR Automation
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+      - labeled
+      - ready_for_review
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    name: Auto-Label PR
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Label PR by touched crate and path
+        uses: actions/labeler@v5
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          configuration-path: .github/labeler.yml
+          sync-labels: false
+
+  hygiene:
+    name: PR Hygiene & Pure-Rust Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title and description
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -euo pipefail
+
+          trimmed_title="$(printf '%s' "$PR_TITLE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ "${#trimmed_title}" -lt 5 ]; then
+            echo "::error::PR title is too short. Please provide a clear, descriptive title (at least 5 characters)."
+            exit 1
+          fi
+
+          if [ "$PR_DRAFT" != "true" ] && printf '%s' "$trimmed_title" | grep -qiE '^(wip|todo|fixup|squash)\b'; then
+            echo "::error::Non-draft PR title starts with a temporary prefix (WIP/TODO/fixup). Mark as draft or finalize the title."
+            exit 1
+          fi
+
+          trimmed_body="$(printf '%s' "$PR_BODY" | tr -d '[:space:]')"
+          if [ -z "$trimmed_body" ]; then
+            echo "::error::PR description is empty. Please summarize your changes and verification steps."
+            exit 1
+          fi
+
+          echo "PR title and description hygiene checks passed."
+
+      - name: Pure-Rust dependency compliance reminder
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          changed_files="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json files --jq '.files[].path')"
+          if ! printf '%s\n' "$changed_files" | grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^deny\.toml$'; then
+            echo "No Cargo.toml, Cargo.lock, or deny.toml changes detected."
+            exit 0
+          fi
+
+          marker="<!-- pure-rust-compliance-reminder -->"
+          existing="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json comments --jq ".comments[].body" | grep -F "$marker" || true)"
+          if [ -n "$existing" ]; then
+            echo "Pure-Rust compliance reminder already posted on PR #$PR_NUMBER."
+            exit 0
+          fi
+
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$(cat <<'EOF'
+          <!-- pure-rust-compliance-reminder -->
+          ### Pure-Rust & Dependency Hygiene Reminder
+
+          This PR modifies `Cargo.toml`, `Cargo.lock`, or `deny.toml`. Please verify:
+          - **100% Pure Rust:** No C/C++ `-sys` crates or FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`).
+          - **Dependency Hygiene:** Workspace crates use `default-features = false` with explicit Pure-Rust features.
+          - **License Governance:** All crates satisfy `deny.toml` permissive license rules (`MIT`/`Apache-2.0`/etc., with `MPL-2.0` strictly isolated to `adblock`/`symphonia` exceptions).
+          - **Cross-Device Portability:** `--no-default-features` checks pass for `browser-migrator`, `web-engine`, `file-normalizer`, and `browser-app`.
+          EOF
+          )"
+
+  auto-merge:
+    name: Auto-Merge Readiness
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft == false &&
+      (
+        contains(github.event.pull_request.labels.*.name, 'auto-merge') ||
+        github.event.pull_request.user.login == 'Gui100000' ||
+        github.event.pull_request.user.login == 'dependabot[bot]' ||
+        github.event.pull_request.user.login == 'renovate[bot]' ||
+        github.event.pull_request.user.login == 'github-actions[bot]'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable GitHub auto-merge (squash)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set +e
+          output="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash 2>&1)"
+          status=$?
+          set -e
+
+          if [ "$status" -eq 0 ]; then
+            echo "Auto-merge (squash) enabled for PR #$PR_NUMBER."
+            exit 0
+          fi
+
+          echo "$output"
+          if printf '%s' "$output" | grep -qiE 'auto-merge is not allowed|Allow auto-merge|not enabled|clean status|branch protection'; then
+            echo "::notice::Could not enable auto-merge for PR #$PR_NUMBER. Ensure 'Settings -> General -> Pull Requests -> Allow auto-merge' is enabled (and branch protection rules are configured if required). Skipping without failing workflow."
+            exit 0
+          fi
+
+          echo "::notice::Auto-merge could not be enabled right now for PR #$PR_NUMBER (output logged above). Skipping without failing workflow."
+          exit 0

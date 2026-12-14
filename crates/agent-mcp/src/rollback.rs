@@ -1,12 +1,12 @@
 //! Bounded, deterministic action checkpointing and human-directed rollback/restore.
 //!
-//! Records mutating browser actions per [`TabId`] inside a bounded ring buffer so a human
+//! Records mutating browser actions per [`browser_core::TabId`] inside a bounded ring buffer so a human
 //! operator can roll back `1` or `N` agent/LLM/human steps (or restore to a specific
 //! [`ActionCheckpointId`]) with a mandatory, validated [`RollbackReason`] while an agent
 //! is actively working.
 //!
-//! All [`fmt::Debug`] implementations redact sensitive URLs, query credentials, tokens,
-//! and metadata payloads via [`redact_sensitive_text`].
+//! All [`std::fmt::Debug`] implementations redact sensitive URLs, query credentials, tokens,
+//! and metadata payloads via [`browser_core::redact_sensitive_text`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;

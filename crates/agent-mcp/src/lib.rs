@@ -98,9 +98,10 @@ pub use protocol::{
     SubscriptionEventKind, SubscriptionFilter, SyncOrchestratorAsyncAdapter, mcp_tool_catalog,
 };
 pub use rollback::{
-    ActionActor, ActionCheckpoint, ActionCheckpointId, ActionRollbackJournal, ActionSnapshot,
-    DEFAULT_CHECKPOINT_CAPACITY_PER_TAB, MAX_ROLLBACK_REASON_LEN, RollbackError, RollbackNotice,
-    RollbackReason, RollbackReceipt,
+    ActionActor, ActionCheckpoint, ActionCheckpointId, ActionCheckpointSummary,
+    ActionRollbackJournal, ActionSnapshot, DEFAULT_CHECKPOINT_CAPACITY_PER_TAB,
+    MAX_ROLLBACK_REASON_LEN, RollbackError, RollbackNotice, RollbackReason, RollbackReceipt,
+    RollbackReceiptSummary,
 };
 pub use session_handoff::{
     DEFAULT_MAX_HANDOFF_PACKETS, HANDOFF_PACKET_SCHEMA_VERSION, HARD_MAX_HANDOFF_PACKETS,

@@ -154,6 +154,7 @@ impl GovernanceCore {
                     trigger_handoff,
                 };
             }
+            let stability_hash = current_graph.stability_root_hash();
             if let GateOutcome::Reject {
                 error,
                 trigger_handoff,
@@ -161,7 +162,7 @@ impl GovernanceCore {
                 services,
                 tab_id,
                 tab_state,
-                current_graph.stability_root_hash(),
+                stability_hash,
                 actor,
                 trust,
                 correlation_id,
@@ -176,13 +177,15 @@ impl GovernanceCore {
             let root_hash = diff.current_root_hash;
             let changed = !diff.is_empty();
             let action_actor = ActionActor::from_actor_and_mode(actor, prepared.mode);
-            let pre_snapshot = tab_state.commit_navigation(
+            let pre_snapshot = tab_state.commit_navigation_with_hashes(
                 current_url.clone(),
                 new_origin,
                 current_graph,
+                root_hash,
+                stability_hash,
                 Some(diff.clone()),
             );
-            rollback_journal.record_checkpoint(
+            let _ = rollback_journal.record_checkpoint(
                 tab_id,
                 action_actor,
                 format!("mcp navigate -> {current_url}"),
@@ -242,6 +245,7 @@ impl GovernanceCore {
                     trigger_handoff,
                 };
             }
+            let stability_hash = current_graph.stability_root_hash();
             if let GateOutcome::Reject {
                 error,
                 trigger_handoff,
@@ -249,7 +253,7 @@ impl GovernanceCore {
                 services,
                 tab_id,
                 tab_state,
-                current_graph.stability_root_hash(),
+                stability_hash,
                 actor,
                 trust,
                 correlation_id,
@@ -260,9 +264,15 @@ impl GovernanceCore {
                 };
             }
             let action_actor = ActionActor::from_actor_and_mode(actor, prepared.mode);
-            let pre_snapshot =
-                tab_state.commit_navigation(current_url.clone(), new_origin, current_graph, None);
-            rollback_journal.record_checkpoint(
+            let pre_snapshot = tab_state.commit_navigation_with_hashes(
+                current_url.clone(),
+                new_origin,
+                current_graph,
+                current_root_hash,
+                stability_hash,
+                None,
+            );
+            let _ = rollback_journal.record_checkpoint(
                 tab_id,
                 action_actor,
                 format!("mcp navigate -> {current_url}"),
@@ -310,13 +320,13 @@ impl GovernanceCore {
         prepared: &PreparedSemanticDiff,
     ) -> McpToolResponse {
         if let Some(current) = extracted {
-            let diff = tab_state.last_graph.as_ref().map_or_else(
+            let diff = tab_state.last_graph.as_deref().map_or_else(
                 || SemanticGraph::default().diff(&current),
                 |g| g.diff(&current),
             );
             tab_state.last_diff = Some(diff);
             if prepared.refresh {
-                tab_state.last_graph = Some(current);
+                tab_state.set_graph(current);
             }
         }
         let tab_url = tab_state
@@ -496,6 +506,7 @@ impl GovernanceCore {
                 trigger_handoff,
             };
         }
+        let stability_hash = current_graph.stability_root_hash();
         if let GateOutcome::Reject {
             error,
             trigger_handoff,
@@ -503,7 +514,7 @@ impl GovernanceCore {
             services,
             tab_id,
             tab_state,
-            current_graph.stability_root_hash(),
+            stability_hash,
             actor,
             trust,
             correlation_id,
@@ -514,9 +525,15 @@ impl GovernanceCore {
             };
         }
         let action_actor = ActionActor::from_actor_and_mode(actor, prepared.mode);
-        let pre_snapshot =
-            tab_state.commit_navigation(current_url.clone(), new_origin, current_graph, None);
-        rollback_journal.record_checkpoint(
+        let pre_snapshot = tab_state.commit_navigation_with_hashes(
+            current_url.clone(),
+            new_origin,
+            current_graph,
+            root_hash,
+            stability_hash,
+            None,
+        );
+        let _ = rollback_journal.record_checkpoint(
             tab_id,
             action_actor,
             format!("cdp Page.navigate -> {current_url}"),
@@ -661,6 +678,7 @@ impl GovernanceCore {
                 trigger_handoff,
             };
         }
+        let stability_hash = current_graph.stability_root_hash();
         if let GateOutcome::Reject {
             error,
             trigger_handoff,
@@ -668,7 +686,7 @@ impl GovernanceCore {
             services,
             tab_id,
             tab_state,
-            current_graph.stability_root_hash(),
+            stability_hash,
             actor,
             trust,
             correlation_id,
@@ -718,9 +736,15 @@ impl GovernanceCore {
                 ActionActor::NonAgenticLlm
             }
         };
-        let pre_snapshot =
-            tab_state.commit_navigation(current_url.clone(), new_origin, current_graph, None);
-        rollback_journal.record_checkpoint(
+        let pre_snapshot = tab_state.commit_navigation_with_hashes(
+            current_url.clone(),
+            new_origin,
+            current_graph,
+            diff.current_root_hash,
+            stability_hash,
+            None,
+        );
+        let _ = rollback_journal.record_checkpoint(
             tab_id,
             grounding_actor,
             format!("ground -> {current_url}"),

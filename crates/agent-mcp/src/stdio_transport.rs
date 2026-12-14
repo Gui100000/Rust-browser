@@ -847,7 +847,7 @@ list_byok_providers|List BYOK providers without exposing secrets.||
 request_byok_credential|Request governed BYOK provider access.|provider_id:string,purpose:string|provider_id
 run_wasi_tool|Execute a bounded Pure-Rust WASI sandbox module.|module_id:string,module_bytes_base64:string,stdin:string|module_id
 run_terminal_command|Request HITL-approved local terminal execution.|program:string,args:string[],cwd:string|program
-list_action_checkpoints|List recorded agent action checkpoints.||
+list_action_checkpoints|List compact metadata-only agent action checkpoint summaries.|limit:integer,offset:integer|
 rollback_agent_steps|Roll back agent steps or restore checkpoint (UserDirect).|steps:integer,checkpoint_id:integer,human_reason:string|human_reason
 bridge_register_participant|Register participant on multi-agent bridge.|participant_id:string,display_name:string,role:string|participant_id,display_name,role
 bridge_send_message|Publish taint-monotonic message on bridge.|channel_id:string,sender_id:string,body:string|channel_id,sender_id,body

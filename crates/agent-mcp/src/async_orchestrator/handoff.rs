@@ -307,7 +307,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 tab_id,
                 post_url,
                 &post_origin,
-                post_graph.as_ref(),
+                post_graph.as_deref(),
                 can_emit,
             );
             (new_state, pending_corr_id, audit_outcome, summary)

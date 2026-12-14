@@ -120,8 +120,11 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
         ),
         tool_def(
             "list_action_checkpoints",
-            "List recorded agent action checkpoints and any pending rollback notice for the target tab.",
-            json!({}),
+            "List compact metadata-only agent action checkpoint summaries and any pending rollback notice for the target tab.",
+            json!({
+                "limit": { "type": "integer", "minimum": 0 },
+                "offset": { "type": "integer", "minimum": 0 }
+            }),
             &[],
         ),
         tool_def(

@@ -163,14 +163,16 @@ fn navigate_circuit_breaker_trip_preserves_last_graph_and_triggers_handoff() {
 
     // Tag `last_graph` with a sentinel title so we can verify a tripped breaker
     // does not overwrite the tab's `last_graph`.
-    orch.tabs
-        .get_mut(&TabId(1))
-        .unwrap()
-        .gov
-        .last_graph
-        .as_mut()
-        .unwrap()
-        .title = "sentinel-before-trip".to_owned();
+    Arc::make_mut(
+        orch.tabs
+            .get_mut(&TabId(1))
+            .unwrap()
+            .gov
+            .last_graph
+            .as_mut()
+            .unwrap(),
+    )
+    .title = "sentinel-before-trip".to_owned();
     let snapshot_before_trip = orch.tabs[&TabId(1)].gov.last_graph.clone();
 
     let err = orch
@@ -223,14 +225,16 @@ fn ground_circuit_breaker_trip_preserves_last_graph_and_triggers_handoff() {
         );
     }
 
-    orch.tabs
-        .get_mut(&TabId(1))
-        .unwrap()
-        .gov
-        .last_graph
-        .as_mut()
-        .unwrap()
-        .title = "sentinel-before-trip".to_owned();
+    Arc::make_mut(
+        orch.tabs
+            .get_mut(&TabId(1))
+            .unwrap()
+            .gov
+            .last_graph
+            .as_mut()
+            .unwrap(),
+    )
+    .title = "sentinel-before-trip".to_owned();
     let snapshot_before_trip = orch.tabs[&TabId(1)].gov.last_graph.clone();
 
     let err = orch

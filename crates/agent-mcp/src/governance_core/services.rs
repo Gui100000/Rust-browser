@@ -83,7 +83,9 @@ impl GovernanceServices {
 pub(crate) struct TabGovernanceState {
     pub last_url: Option<String>,
     pub last_origin: Option<String>,
-    pub last_graph: Option<SemanticGraph>,
+    pub last_graph: Option<Arc<SemanticGraph>>,
+    pub last_merkle_root_hash: Option<u64>,
+    pub last_stability_root_hash: Option<u64>,
     pub last_diff: Option<SemanticDiff>,
     pub circuit_breaker: MerkleCircuitBreaker,
     pub pending_rollback_notice: Option<RollbackNotice>,
@@ -91,12 +93,17 @@ pub(crate) struct TabGovernanceState {
 
 impl TabGovernanceState {
     pub(crate) fn new_blank(max_repeats: u32) -> Self {
+        let default_graph = SemanticGraph::default();
+        let default_merkle = default_graph.merkle_root_hash();
+        let default_stability = default_graph.stability_root_hash();
         let mut circuit_breaker = MerkleCircuitBreaker::new(max_repeats);
-        let _ = circuit_breaker.record_action_hash(SemanticGraph::default().stability_root_hash());
+        let _ = circuit_breaker.record_action_hash(default_stability);
         Self {
             last_url: None,
             last_origin: None,
             last_graph: None,
+            last_merkle_root_hash: Some(default_merkle),
+            last_stability_root_hash: Some(default_stability),
             last_diff: None,
             circuit_breaker,
             pending_rollback_notice: None,
@@ -105,8 +112,10 @@ impl TabGovernanceState {
 
     pub(crate) fn with_initial(url: String, graph: SemanticGraph, max_repeats: u32) -> Self {
         let origin = extract_origin(&url);
+        let merkle_hash = graph.merkle_root_hash();
+        let stability_hash = graph.stability_root_hash();
         let mut circuit_breaker = MerkleCircuitBreaker::new(max_repeats);
-        let _ = circuit_breaker.record_action_hash(graph.stability_root_hash());
+        let _ = circuit_breaker.record_action_hash(stability_hash);
         Self {
             last_url: if url.is_empty() { None } else { Some(url) },
             last_origin: if origin.is_empty() {
@@ -114,7 +123,9 @@ impl TabGovernanceState {
             } else {
                 Some(origin)
             },
-            last_graph: Some(graph),
+            last_graph: Some(Arc::new(graph)),
+            last_merkle_root_hash: Some(merkle_hash),
+            last_stability_root_hash: Some(stability_hash),
             last_diff: None,
             circuit_breaker,
             pending_rollback_notice: None,
@@ -130,15 +141,15 @@ impl TabGovernanceState {
     }
 
     pub(crate) fn graph_or_default(&self) -> SemanticGraph {
-        self.last_graph.clone().unwrap_or_default()
+        self.last_graph.as_deref().cloned().unwrap_or_default()
     }
 
-    pub(crate) fn snapshot_current(&self) -> ActionSnapshot {
-        ActionSnapshot::from_graph(
-            self.last_url.clone().unwrap_or_default(),
-            self.last_origin.clone().unwrap_or_default(),
-            self.last_graph.clone().unwrap_or_default(),
-        )
+    pub(crate) fn set_graph(&mut self, graph: SemanticGraph) {
+        let merkle_hash = graph.merkle_root_hash();
+        let stability_hash = graph.stability_root_hash();
+        self.last_graph = Some(Arc::new(graph));
+        self.last_merkle_root_hash = Some(merkle_hash);
+        self.last_stability_root_hash = Some(stability_hash);
     }
 
     pub(crate) fn compute_diff(&self, new_origin: &str, current: &SemanticGraph) -> SemanticDiff {
@@ -147,7 +158,7 @@ impl TabGovernanceState {
         if reset_baseline {
             SemanticGraph::default().diff(current)
         } else {
-            self.last_graph.as_ref().map_or_else(
+            self.last_graph.as_deref().map_or_else(
                 || SemanticGraph::default().diff(current),
                 |g| g.diff(current),
             )
@@ -164,10 +175,12 @@ impl TabGovernanceState {
         let previous_root_hash = if reset_baseline {
             SemanticGraph::default().merkle_root_hash()
         } else {
-            self.last_graph.as_ref().map_or_else(
-                || SemanticGraph::default().merkle_root_hash(),
-                SemanticGraph::merkle_root_hash,
-            )
+            self.last_merkle_root_hash.unwrap_or_else(|| {
+                self.last_graph.as_deref().map_or_else(
+                    || SemanticGraph::default().merkle_root_hash(),
+                    SemanticGraph::merkle_root_hash,
+                )
+            })
         };
         let current_root_hash = current.merkle_root_hash();
         (current_root_hash, previous_root_hash != current_root_hash)
@@ -180,7 +193,50 @@ impl TabGovernanceState {
         current_graph: SemanticGraph,
         diff: Option<SemanticDiff>,
     ) -> ActionSnapshot {
-        let pre_snapshot = self.snapshot_current();
+        let current_merkle_hash = current_graph.merkle_root_hash();
+        let current_stability_hash = current_graph.stability_root_hash();
+        self.commit_navigation_with_hashes(
+            current_url,
+            new_origin,
+            current_graph,
+            current_merkle_hash,
+            current_stability_hash,
+            diff,
+        )
+    }
+
+    pub(crate) fn commit_navigation_with_hashes(
+        &mut self,
+        current_url: String,
+        new_origin: String,
+        current_graph: SemanticGraph,
+        current_merkle_hash: u64,
+        current_stability_hash: u64,
+        diff: Option<SemanticDiff>,
+    ) -> ActionSnapshot {
+        let prev_url = self.last_url.take().unwrap_or_default();
+        let prev_origin = self.last_origin.take().unwrap_or_default();
+        let prev_graph = self.last_graph.take();
+        let prev_merkle_hash = self.last_merkle_root_hash.take().unwrap_or_else(|| {
+            prev_graph.as_deref().map_or_else(
+                || SemanticGraph::default().merkle_root_hash(),
+                SemanticGraph::merkle_root_hash,
+            )
+        });
+        let prev_stability_hash = self.last_stability_root_hash.take().unwrap_or_else(|| {
+            prev_graph.as_deref().map_or_else(
+                || SemanticGraph::default().stability_root_hash(),
+                SemanticGraph::stability_root_hash,
+            )
+        });
+        let pre_snapshot = ActionSnapshot::from_arc_graph_with_hashes(
+            prev_url,
+            prev_origin,
+            prev_merkle_hash,
+            prev_stability_hash,
+            prev_graph,
+        );
+
         self.last_url = if current_url.is_empty() {
             None
         } else {
@@ -191,7 +247,9 @@ impl TabGovernanceState {
         } else {
             Some(new_origin)
         };
-        self.last_graph = Some(current_graph);
+        self.last_graph = Some(Arc::new(current_graph));
+        self.last_merkle_root_hash = Some(current_merkle_hash);
+        self.last_stability_root_hash = Some(current_stability_hash);
         self.last_diff = diff;
         pre_snapshot
     }
@@ -200,8 +258,10 @@ impl TabGovernanceState {
         let restored_graph = receipt
             .restored_snapshot
             .semantic_graph
-            .clone()
-            .unwrap_or_else(|| SemanticGraph::new(&receipt.target_url, ""));
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(SemanticGraph::new(&receipt.target_url, "")));
+        let restored_merkle_hash = receipt.restored_snapshot.semantic_root_hash;
         let restored_stability_hash = receipt.restored_snapshot.stability_root_hash;
         let notice = RollbackNotice::from_receipt(receipt);
 
@@ -216,6 +276,8 @@ impl TabGovernanceState {
             Some(receipt.restored_snapshot.origin.clone())
         };
         self.last_graph = Some(restored_graph);
+        self.last_merkle_root_hash = Some(restored_merkle_hash);
+        self.last_stability_root_hash = Some(restored_stability_hash);
         self.last_diff = None;
         self.circuit_breaker.reset();
         let _ = self
@@ -225,10 +287,12 @@ impl TabGovernanceState {
     }
 
     pub(crate) fn reset_circuit_breaker(&mut self) {
-        let seed_hash = self.last_graph.as_ref().map_or_else(
-            || SemanticGraph::default().stability_root_hash(),
-            SemanticGraph::stability_root_hash,
-        );
+        let seed_hash = self.last_stability_root_hash.unwrap_or_else(|| {
+            self.last_graph.as_deref().map_or_else(
+                || SemanticGraph::default().stability_root_hash(),
+                SemanticGraph::stability_root_hash,
+            )
+        });
         self.circuit_breaker.reset();
         let _ = self.circuit_breaker.record_action_hash(seed_hash);
         self.last_diff = None;
@@ -341,4 +405,88 @@ pub(crate) struct GovernanceCore {
     pub completed_handoff_order: VecDeque<String>,
     pub next_handoff_id: u64,
     pub subscription_events: VecDeque<SubscriptionEvent>,
+}
+
+#[cfg(test)]
+mod tab_governance_arc_tests {
+    use super::*;
+    use crate::rollback::{ActionActor, ActionRollbackJournal};
+
+    #[test]
+    fn commit_navigation_moves_arc_and_apply_rollback_restores_exact_arc_in_o1() {
+        let mut state = TabGovernanceState::new_blank(3);
+        let mut journal = ActionRollbackJournal::new();
+        let tab = TabId(1);
+
+        let mut g1 = SemanticGraph::new("https://example.com/1", "Page 1");
+        g1.upsert_node(web_engine::SemanticNode::new(
+            web_engine::NodeId(1),
+            web_engine::AriaRole::Main,
+            "One",
+        ));
+        let h1_merkle = g1.merkle_root_hash();
+        let h1_stab = g1.stability_root_hash();
+
+        let pre1 = state.commit_navigation_with_hashes(
+            "https://example.com/1".to_owned(),
+            "https://example.com".to_owned(),
+            g1,
+            h1_merkle,
+            h1_stab,
+            None,
+        );
+        let g1_ptr = state
+            .last_graph
+            .as_ref()
+            .map(Arc::as_ptr)
+            .expect("g1 arc must exist");
+        journal.record_checkpoint(
+            tab,
+            ActionActor::AiAgent,
+            "nav 1",
+            "https://example.com/1",
+            h1_merkle,
+            pre1,
+        );
+
+        let mut g2 = SemanticGraph::new("https://example.com/2", "Page 2");
+        g2.upsert_node(web_engine::SemanticNode::new(
+            web_engine::NodeId(2),
+            web_engine::AriaRole::Main,
+            "Two",
+        ));
+        let h2_merkle = g2.merkle_root_hash();
+        let h2_stab = g2.stability_root_hash();
+
+        let pre2 = state.commit_navigation_with_hashes(
+            "https://example.com/2".to_owned(),
+            "https://example.com".to_owned(),
+            g2,
+            h2_merkle,
+            h2_stab,
+            None,
+        );
+        // Moving last_graph via Option::take preserves the exact Arc allocation.
+        assert_eq!(pre2.semantic_graph.as_ref().map(Arc::as_ptr), Some(g1_ptr));
+        assert_eq!(pre2.semantic_root_hash, h1_merkle);
+        assert_eq!(pre2.stability_root_hash, h1_stab);
+        journal.record_checkpoint(
+            tab,
+            ActionActor::AiAgent,
+            "nav 2",
+            "https://example.com/2",
+            h2_merkle,
+            pre2,
+        );
+
+        let receipt = journal
+            .rollback_steps(tab, 1, "restore g1")
+            .expect("rollback should succeed");
+        state.apply_rollback_receipt(&receipt);
+
+        // apply_rollback_receipt clones the Arc handle in O(1), preserving pointer identity.
+        assert_eq!(state.last_graph.as_ref().map(Arc::as_ptr), Some(g1_ptr));
+        assert_eq!(state.last_merkle_root_hash, Some(h1_merkle));
+        assert_eq!(state.last_stability_root_hash, Some(h1_stab));
+    }
 }

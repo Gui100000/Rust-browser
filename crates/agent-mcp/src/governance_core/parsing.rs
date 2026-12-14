@@ -459,6 +459,27 @@ pub(crate) fn parse_rollback_arguments(
     Ok((RollbackTarget::Steps(steps), reason))
 }
 
+pub(crate) fn parse_list_checkpoints_arguments(
+    arguments: &serde_json::Value,
+) -> Result<(Option<usize>, Option<usize>), AgentError> {
+    let parse_opt_usize = |key: &str| -> Result<Option<usize>, AgentError> {
+        match arguments.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => {
+                let raw = value.as_u64().ok_or_else(|| {
+                    AgentError::Protocol(format!("`{key}` must be a non-negative integer"))
+                })?;
+                let parsed = usize::try_from(raw)
+                    .map_err(|_| AgentError::Protocol(format!("`{key}` exceeds platform usize")))?;
+                Ok(Some(parsed))
+            }
+        }
+    };
+    let limit = parse_opt_usize("limit")?;
+    let offset = parse_opt_usize("offset")?;
+    Ok((limit, offset))
+}
+
 pub(crate) fn parse_optional_bool(
     arguments: &serde_json::Value,
     key: &str,

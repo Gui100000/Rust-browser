@@ -508,3 +508,349 @@ fn async_orchestrator_supports_concurrent_multi_tab_isolated_rollbacks() {
         1
     );
 }
+
+fn json_contains_key(value: &serde_json::Value, target_key: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.contains_key(target_key) {
+                return true;
+            }
+            map.values().any(|v| json_contains_key(v, target_key))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|v| json_contains_key(v, target_key)),
+        _ => false,
+    }
+}
+
+fn build_large_graph(url: &str, step: usize, node_count: usize) -> web_engine::SemanticGraph {
+    let mut graph = web_engine::SemanticGraph::new(url, format!("Large Page {step}"));
+    for i in 1..=node_count {
+        let node = web_engine::SemanticNode::new(
+            web_engine::NodeId(i as u64),
+            web_engine::AriaRole::Generic,
+            format!("step-{step}-node-{i}-payload-content"),
+        );
+        graph.upsert_node(node);
+    }
+    graph
+}
+
+struct LargeGraphTestEngine {
+    inner: MockWebEngine,
+    next_graph: Option<web_engine::SemanticGraph>,
+}
+
+impl LargeGraphTestEngine {
+    fn new() -> Self {
+        Self {
+            inner: MockWebEngine::new(),
+            next_graph: None,
+        }
+    }
+
+    fn set_next_graph(&mut self, graph: web_engine::SemanticGraph) {
+        self.next_graph = Some(graph);
+    }
+}
+
+impl web_engine::WebEngineBackend for LargeGraphTestEngine {
+    fn navigate(&mut self, url: &str) -> Result<(), web_engine::EngineError> {
+        self.inner.navigate(url)?;
+        if let Some(graph) = self.next_graph.take() {
+            self.inner.set_graph(graph);
+        }
+        Ok(())
+    }
+
+    fn current_url(&self) -> &str {
+        self.inner.current_url()
+    }
+
+    fn extract_semantic_graph(&self) -> web_engine::SemanticGraph {
+        self.inner.extract_semantic_graph()
+    }
+
+    fn evaluate_script(&mut self, script: &str) -> Result<String, web_engine::EngineError> {
+        self.inner.evaluate_script(script)
+    }
+
+    fn capture_set_of_mark(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> web_engine::SetOfMarkOverlay {
+        self.inner
+            .capture_set_of_mark(viewport_width, viewport_height)
+    }
+
+    fn diagnostics(&self) -> Vec<web_engine::CompatibilityDiagnostic> {
+        self.inner.diagnostics()
+    }
+
+    fn sync_mutations(&mut self) -> web_engine::SemanticDiff {
+        self.inner.sync_mutations()
+    }
+
+    fn record_mutation(&mut self, mutation: web_engine::DomMutation) {
+        self.inner.record_mutation(mutation);
+    }
+
+    fn set_adblock_enabled(&mut self, enabled: bool) {
+        self.inner.set_adblock_enabled(enabled);
+    }
+
+    fn adblock_enabled(&self) -> bool {
+        self.inner.adblock_enabled()
+    }
+
+    fn execute_wasm(
+        &mut self,
+        module_bytes: &[u8],
+    ) -> Result<web_engine::WasmExecutionResult, web_engine::EngineError> {
+        self.inner.execute_wasm(module_bytes)
+    }
+}
+
+#[test]
+fn mcp_128_checkpoints_on_2000_node_pages_stays_under_64kb_and_omits_semantic_graph() {
+    use std::time::Instant;
+
+    let mut orch =
+        SharedStateOrchestrator::new(LargeGraphTestEngine::new(), ControlMode::AutonomousAgent);
+    let tab = TabId(1);
+    let mut step_hashes = Vec::with_capacity(128);
+
+    // Record 128 checkpoints with 2,000-node SemanticGraph pages.
+    let start = Instant::now();
+    for step in 1..=128 {
+        let url = format!("https://example.com/large/{step}");
+        let graph = build_large_graph(&url, step, 2_000);
+        step_hashes.push(graph.merkle_root_hash());
+        orch.engine_mut().set_next_graph(graph);
+        orch.handle_tool_call(McpToolCall {
+            tool_name: "navigate".to_owned(),
+            arguments: serde_json::json!({ "url": url, "include_diff": false }),
+            trust: TrustLevel::UserDirect,
+            tab_id: Some(tab),
+            actor: None,
+            correlation_id: None,
+        })
+        .expect("navigate should succeed");
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(
+        orch.list_action_checkpoint_summaries(tab, None, None)
+            .expect("summaries")
+            .len(),
+        128
+    );
+
+    // MCP list_action_checkpoints returns metadata-only summaries (< 64 KB, zero semantic_graph keys).
+    let list_start = Instant::now();
+    let list_resp = orch
+        .handle_tool_call(McpToolCall::list_action_checkpoints(TrustLevel::UserDirect))
+        .expect("list_action_checkpoints MCP call should succeed");
+    let list_ms = list_start.elapsed().as_secs_f64() * 1_000.0;
+
+    assert!(list_resp.success);
+    assert!(
+        !json_contains_key(&list_resp.payload, "semantic_graph"),
+        "list_action_checkpoints MCP payload must never include semantic_graph keys"
+    );
+    let list_json = serde_json::to_string(&list_resp.payload).expect("serialize list payload");
+    assert!(
+        list_json.len() < 64 * 1024,
+        "128-checkpoint MCP payload must stay below 64 KB, got {} bytes",
+        list_json.len()
+    );
+    assert_eq!(
+        list_resp.payload["checkpoints"]
+            .as_array()
+            .expect("checkpoints array")
+            .len(),
+        128
+    );
+
+    // MCP rollback_agent_steps returns compact RollbackReceiptSummary without semantic_graph keys.
+    let rollback_resp = orch
+        .handle_tool_call(McpToolCall::rollback_agent_steps(
+            3,
+            "Revert last 3 large-page navigations",
+            TrustLevel::UserDirect,
+        ))
+        .expect("MCP rollback should succeed");
+    assert!(rollback_resp.success);
+    assert!(
+        !json_contains_key(&rollback_resp.payload, "semantic_graph"),
+        "rollback_agent_steps MCP payload must never include semantic_graph keys"
+    );
+    let receipt = &rollback_resp.payload["receipt"];
+    assert_eq!(receipt["rolled_back_steps"], 3);
+    assert_eq!(
+        receipt["rolled_back_ids"]
+            .as_array()
+            .expect("rolled_back_ids")
+            .len(),
+        3
+    );
+    assert_eq!(receipt["target_url"], "https://example.com/large/125");
+    assert_eq!(receipt["target_semantic_root_hash"], step_hashes[124]);
+    assert_eq!(
+        receipt["human_reason"],
+        "Revert last 3 large-page navigations"
+    );
+
+    // Verify exact SemanticGraph baseline (step 125) was restored for subsequent incremental SemanticDiff:
+    // extracting the exact step 125 graph yields an empty SemanticDiff.
+    let restored_125 = build_large_graph("https://example.com/large/125", 125, 2_000);
+    orch.engine_mut().inner.set_graph(restored_125);
+    let diff_resp = orch
+        .handle_tool_call(McpToolCall {
+            tool_name: "get_semantic_diff".to_owned(),
+            arguments: serde_json::json!({ "refresh": true }),
+            trust: TrustLevel::UserDirect,
+            tab_id: Some(tab),
+            actor: None,
+            correlation_id: None,
+        })
+        .expect("get_semantic_diff should succeed");
+    assert_eq!(diff_resp.payload["changed"], false);
+    assert_eq!(diff_resp.payload["root_hash"], step_hashes[124]);
+
+    eprintln!(
+        "128x2000-node metrics: nav_and_record_total_ms={elapsed_ms:.2}, list_128_ms={list_ms:.3}, list_json_bytes={}",
+        list_json.len()
+    );
+}
+
+#[test]
+fn mcp_list_checkpoints_supports_limit_and_offset_pagination_sync_and_async() {
+    // --- Sync orchestrator ---
+    let mut sync_orch =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    for step in 1..=5 {
+        sync_orch
+            .handle_tool_call(McpToolCall::navigate(
+                format!("https://example.com/p/{step}"),
+                TrustLevel::UserDirect,
+            ))
+            .expect("sync nav");
+    }
+
+    let sync_page = sync_orch
+        .handle_tool_call(McpToolCall {
+            tool_name: "list_action_checkpoints".to_owned(),
+            arguments: serde_json::json!({ "offset": 1, "limit": 2 }),
+            trust: TrustLevel::UserDirect,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        })
+        .expect("sync paginated list");
+    let sync_items = sync_page.payload["checkpoints"]
+        .as_array()
+        .expect("sync checkpoints array");
+    assert_eq!(sync_items.len(), 2);
+    assert_eq!(sync_items[0]["step_index"], 2);
+    assert_eq!(sync_items[1]["step_index"], 3);
+    assert!(!json_contains_key(&sync_page.payload, "semantic_graph"));
+
+    let sync_zero = sync_orch
+        .handle_tool_call(McpToolCall {
+            tool_name: "list_action_checkpoints".to_owned(),
+            arguments: serde_json::json!({ "limit": 0 }),
+            trust: TrustLevel::UserDirect,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        })
+        .expect("sync limit=0");
+    assert!(
+        sync_zero.payload["checkpoints"]
+            .as_array()
+            .expect("array")
+            .is_empty()
+    );
+
+    let sync_bad = sync_orch
+        .handle_tool_call(McpToolCall {
+            tool_name: "list_action_checkpoints".to_owned(),
+            arguments: serde_json::json!({ "limit": "not-a-number" }),
+            trust: TrustLevel::UserDirect,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        })
+        .expect_err("invalid limit type must return protocol error");
+    assert!(matches!(sync_bad, AgentError::Protocol(_)));
+
+    // --- Async orchestrator ---
+    let async_orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::default());
+    let tab = TabId(1);
+    async_orch
+        .register_tab(tab, StoragePartitionId("session:pagination".to_owned()))
+        .expect("register tab");
+
+    for step in 1..=5 {
+        poll_ready(
+            async_orch
+                .handle_tool_call(
+                    McpToolCall::navigate(
+                        format!("https://example.com/async/{step}"),
+                        TrustLevel::UserDirect,
+                    )
+                    .with_tab_id(tab),
+                )
+                .as_mut(),
+        )
+        .expect("async nav");
+    }
+
+    let async_page = poll_ready(
+        async_orch
+            .handle_tool_call(McpToolCall {
+                tool_name: "list_action_checkpoints".to_owned(),
+                arguments: serde_json::json!({ "offset": 2, "limit": 2 }),
+                trust: TrustLevel::UserDirect,
+                tab_id: Some(tab),
+                actor: None,
+                correlation_id: None,
+            })
+            .as_mut(),
+    )
+    .expect("async paginated list");
+    let async_items = async_page.payload["checkpoints"]
+        .as_array()
+        .expect("async checkpoints array");
+    assert_eq!(async_items.len(), 2);
+    assert_eq!(async_items[0]["step_index"], 3);
+    assert_eq!(async_items[1]["step_index"], 4);
+    assert!(!json_contains_key(&async_page.payload, "semantic_graph"));
+
+    let async_rollback = poll_ready(
+        async_orch
+            .handle_tool_call(
+                McpToolCall::rollback_agent_steps(
+                    2,
+                    "Undo last 2 async steps",
+                    TrustLevel::UserDirect,
+                )
+                .with_tab_id(tab),
+            )
+            .as_mut(),
+    )
+    .expect("async rollback");
+    assert!(!json_contains_key(
+        &async_rollback.payload,
+        "semantic_graph"
+    ));
+    assert_eq!(async_rollback.payload["receipt"]["rolled_back_steps"], 2);
+    assert_eq!(
+        async_rollback.payload["receipt"]["target_url"],
+        "https://example.com/async/3"
+    );
+    assert_eq!(
+        async_rollback.payload["receipt"]["human_reason"],
+        "Undo last 2 async steps"
+    );
+}

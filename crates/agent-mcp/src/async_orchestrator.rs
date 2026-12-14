@@ -21,14 +21,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 
 use browser_core::{
     ActionSensitivity, ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind,
-    AuditOutcome, AuditRecord, AuditSink, ByokProviderRef, CircuitBreakerStatus, ControlMode,
-    CoreError, DefaultTaintFirewall, DeviceFormFactor, DisabledTerminalBackend, HandoffController,
-    HandoffReason, HandoffResolution, HandoffState, InMemoryAuditSink, LlmProviderId,
-    MerkleCircuitBreaker, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision,
-    RightsMetadata, RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy,
-    StoragePartitionId, TabId, TaintDecision, TaintFirewall, TerminalBackend,
-    TerminalCommandRequest, TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig,
-    WasiSandbox, redact_sensitive_text,
+    AuditOutcome, AuditRecord, AuditSink, BrowserActionLogStore, ByokProviderRef,
+    CircuitBreakerStatus, ControlMode, CoreError, DefaultTaintFirewall, DeviceFormFactor,
+    DisabledTerminalBackend, HandoffController, HandoffReason, HandoffResolution, HandoffState,
+    InMemoryAuditSink, LlmProviderId, MerkleCircuitBreaker, NavigationPolicy,
+    PolicyCheckingWasiSandbox, PreAuthorizationStore, RightsDecision, RightsMetadata,
+    RightsPolicyEvaluator, SandboxDecision, SandboxExecutionPolicy, StoragePartitionId, TabId,
+    TaintDecision, TaintFirewall, TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
+    TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox, redact_sensitive_text,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use serde_json::json;
@@ -39,10 +39,14 @@ use crate::multi_agent_bridge::{HumanInspectionPolicy, MultiAgentBridge};
 use crate::orchestrator::{
     MAX_SUBSCRIPTIONS, RollbackTarget, attach_rollback_notice, audit_outcome_for_error,
     bounded_semantic_diff_json, build_page_text_for_normalization, classify_cdp_method,
-    classify_grounding_request, classify_mcp_tool, extract_origin, parse_bridge_inspect_arguments,
-    parse_bridge_intervene_arguments, parse_bridge_register_arguments, parse_bridge_send_arguments,
-    parse_max_diff_nodes, parse_optional_bool, parse_rollback_arguments,
-    parse_terminal_command_arguments, parse_wasi_tool_arguments, redacted_terminal_command_summary,
+    classify_grounding_request, classify_mcp_tool, execute_action_log_analyze,
+    execute_action_log_delete, execute_action_log_export, execute_action_log_query,
+    execute_handoff_delete, execute_handoff_list, execute_handoff_load, execute_handoff_save,
+    execute_pre_auth_check, execute_pre_auth_grant, execute_pre_auth_revoke, extract_origin,
+    parse_bridge_inspect_arguments, parse_bridge_intervene_arguments,
+    parse_bridge_register_arguments, parse_bridge_send_arguments, parse_max_diff_nodes,
+    parse_optional_bool, parse_rollback_arguments, parse_terminal_command_arguments,
+    parse_wasi_tool_arguments, record_mcp_action_log, redacted_terminal_command_summary,
     validate_resource_uri,
 };
 use crate::protocol::{
@@ -54,6 +58,7 @@ use crate::rollback::{
     ActionActor, ActionCheckpoint, ActionCheckpointId, ActionRollbackJournal, ActionSnapshot,
     DEFAULT_CHECKPOINT_CAPACITY_PER_TAB, RollbackNotice, RollbackReceipt,
 };
+use crate::session_handoff::SessionHandoffWorkspace;
 
 /// Mutable per-tab governance and semantic baseline state protected by a per-tab [`Mutex`].
 struct TabSessionState {
@@ -275,6 +280,9 @@ pub struct AsyncSharedStateOrchestrator<F: WebEngineFactory> {
     registry: RwLock<TabRegistry<F::Engine>>,
     next_subscription_id: AtomicU64,
     rollback_capacity_per_tab: usize,
+    session_handoff_workspace: SessionHandoffWorkspace,
+    action_log: BrowserActionLogStore,
+    pre_auth_store: PreAuthorizationStore,
 }
 
 impl<F: WebEngineFactory> fmt::Debug for AsyncSharedStateOrchestrator<F> {
@@ -332,7 +340,43 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }),
             next_subscription_id: AtomicU64::new(1),
             rollback_capacity_per_tab: DEFAULT_CHECKPOINT_CAPACITY_PER_TAB,
+            session_handoff_workspace: SessionHandoffWorkspace::new(),
+            action_log: BrowserActionLogStore::new(),
+            pre_auth_store: PreAuthorizationStore::new(),
         }
+    }
+
+    /// Configures the bounded capacity of this orchestrator's [`SessionHandoffWorkspace`].
+    #[must_use]
+    pub fn with_session_handoff_capacity(mut self, max_packets: usize) -> Self {
+        self.session_handoff_workspace = SessionHandoffWorkspace::with_capacity(max_packets);
+        self
+    }
+
+    /// Configures the bounded ring-buffer capacity of this orchestrator's
+    /// [`BrowserActionLogStore`].
+    #[must_use]
+    pub fn with_action_log_capacity(mut self, max_entries: usize) -> Self {
+        self.action_log = BrowserActionLogStore::with_capacity(max_entries);
+        self
+    }
+
+    /// Returns a shared reference to the browser-hosted [`SessionHandoffWorkspace`].
+    #[must_use]
+    pub const fn session_handoff_workspace(&self) -> &SessionHandoffWorkspace {
+        &self.session_handoff_workspace
+    }
+
+    /// Returns a shared reference to the segmented [`BrowserActionLogStore`].
+    #[must_use]
+    pub const fn action_log_store(&self) -> &BrowserActionLogStore {
+        &self.action_log
+    }
+
+    /// Returns a shared reference to the human [`PreAuthorizationStore`].
+    #[must_use]
+    pub const fn pre_authorization_store(&self) -> &PreAuthorizationStore {
+        &self.pre_auth_store
     }
 
     /// Configures the bounded per-tab ring capacity of each tab's [`ActionRollbackJournal`].
@@ -1530,6 +1574,113 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             ));
         }
 
+        if call.tool_name.as_str() == "action_log_delete" {
+            if call.trust != TrustLevel::UserDirect {
+                let deny_reason =
+                    "only UserDirect human callers may delete browser action log entries"
+                        .to_owned();
+                self.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: deny_reason.clone(),
+                    },
+                    format!("denied MCP action_log_delete: trust {:?}", call.trust),
+                );
+                return Err(AgentError::TaintDenied(deny_reason));
+            }
+            let response = execute_action_log_delete(&self.action_log, &call.arguments)?;
+            return Ok((target_tab, response));
+        }
+
+        if call.tool_name.as_str() == "pre_auth_grant" {
+            if call.trust != TrustLevel::UserDirect {
+                let deny_reason =
+                    "only UserDirect human callers may mint pre-authorization grants".to_owned();
+                self.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: deny_reason.clone(),
+                    },
+                    format!("denied MCP pre_auth_grant: trust {:?}", call.trust),
+                );
+                return Err(AgentError::TaintDenied(deny_reason));
+            }
+            let response =
+                execute_pre_auth_grant(&self.pre_auth_store, &call.arguments, call.trust)?;
+            self.record_audit(
+                actor.clone(),
+                call.trust,
+                correlation_id,
+                Some(target_tab),
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Allowed,
+                "minted human pre-authorization grant via MCP".to_owned(),
+            );
+            return Ok((target_tab, response));
+        }
+
+        if call.tool_name.as_str() == "pre_auth_revoke" {
+            if call.trust != TrustLevel::UserDirect {
+                let deny_reason =
+                    "only UserDirect human callers may revoke pre-authorization grants".to_owned();
+                self.record_audit(
+                    actor.clone(),
+                    call.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: deny_reason.clone(),
+                    },
+                    format!("denied MCP pre_auth_revoke: trust {:?}", call.trust),
+                );
+                return Err(AgentError::TaintDenied(deny_reason));
+            }
+            let response = execute_pre_auth_revoke(&self.pre_auth_store, &call.arguments)?;
+            self.record_audit(
+                actor.clone(),
+                call.trust,
+                correlation_id,
+                Some(target_tab),
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Allowed,
+                "revoked human pre-authorization grant via MCP".to_owned(),
+            );
+            return Ok((target_tab, response));
+        }
+
+        if call.trust == TrustLevel::UserDirect {
+            match call.tool_name.as_str() {
+                "action_log_query" => {
+                    return Ok((
+                        target_tab,
+                        execute_action_log_query(&self.action_log, &call.arguments)?,
+                    ));
+                }
+                "action_log_analyze" => {
+                    return Ok((
+                        target_tab,
+                        execute_action_log_analyze(&self.action_log, &call.arguments)?,
+                    ));
+                }
+                "action_log_export" => {
+                    return Ok((
+                        target_tab,
+                        execute_action_log_export(&self.action_log, &call.arguments)?,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
         let mode = Self::check_tab_active_and_mode(&session)?;
 
         let validated_nav_url = if matches!(call.tool_name.as_str(), "navigate" | "download") {
@@ -1971,6 +2122,42 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     },
                 ))
             }
+            "handoff_workspace_save" => Ok((
+                target_tab,
+                execute_handoff_save(&self.session_handoff_workspace, &call.arguments, call.trust)?,
+            )),
+            "handoff_workspace_load" => Ok((
+                target_tab,
+                execute_handoff_load(&self.session_handoff_workspace, &call.arguments, call.trust)?,
+            )),
+            "handoff_workspace_list" => Ok((
+                target_tab,
+                execute_handoff_list(&self.session_handoff_workspace, &call.arguments)?,
+            )),
+            "handoff_workspace_delete" => Ok((
+                target_tab,
+                execute_handoff_delete(
+                    &self.session_handoff_workspace,
+                    &call.arguments,
+                    call.trust,
+                )?,
+            )),
+            "action_log_query" => Ok((
+                target_tab,
+                execute_action_log_query(&self.action_log, &call.arguments)?,
+            )),
+            "action_log_analyze" => Ok((
+                target_tab,
+                execute_action_log_analyze(&self.action_log, &call.arguments)?,
+            )),
+            "action_log_export" => Ok((
+                target_tab,
+                execute_action_log_export(&self.action_log, &call.arguments)?,
+            )),
+            "pre_auth_check" => Ok((
+                target_tab,
+                execute_pre_auth_check(&self.pre_auth_store, &call.arguments, call.trust)?,
+            )),
             "noop_probe" => {
                 let engine = session.engine();
                 let current = engine.extract_semantic_graph().await;
@@ -2320,10 +2507,29 @@ impl<F: WebEngineFactory> AsyncMcpServerInterface for AsyncSharedStateOrchestrat
                     audit_outcome_for_error(err),
                 ),
             };
-            let summary = match url_hint {
+            let summary = match url_hint.as_deref() {
                 Some(url) => format!("mcp tool `{tool_name}` ({url})"),
                 None => format!("mcp tool `{tool_name}`"),
             };
+            let active_mode = audit_tab.and_then(|tid| self.tab_session(tid).ok()).map_or(
+                self.initial_mode,
+                |session| match session.lock_state().handoff.state() {
+                    HandoffState::Active { mode } => mode,
+                    HandoffState::WaitingForHuman { previous_mode, .. } => previous_mode,
+                },
+            );
+            record_mcp_action_log(
+                &self.action_log,
+                &actor,
+                active_mode,
+                trust,
+                audit_tab,
+                &tool_name,
+                url_hint.as_deref(),
+                summary.clone(),
+                correlation_id.as_deref(),
+                result.as_ref().err(),
+            );
             self.record_audit(
                 actor,
                 trust,

@@ -60,6 +60,8 @@ pub mod orchestrator;
 pub mod protocol;
 /// Bounded, deterministic agent action checkpointing and human-directed rollback/restore.
 pub mod rollback;
+/// Browser-hosted structured session handoff workspace for looped AI agents.
+pub mod session_handoff;
 
 pub use async_orchestrator::{AsyncSharedStateOrchestrator, AsyncTabSession};
 pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
@@ -87,4 +89,10 @@ pub use rollback::{
     ActionActor, ActionCheckpoint, ActionCheckpointId, ActionRollbackJournal, ActionSnapshot,
     DEFAULT_CHECKPOINT_CAPACITY_PER_TAB, MAX_ROLLBACK_REASON_LEN, RollbackError, RollbackNotice,
     RollbackReason, RollbackReceipt,
+};
+pub use session_handoff::{
+    DEFAULT_MAX_HANDOFF_PACKETS, HANDOFF_PACKET_SCHEMA_VERSION, HARD_MAX_HANDOFF_PACKETS,
+    HandoffArtifactRef, HandoffPacket, HandoffTabContext, LOOPED_AGENT_HANDOFF_SKILL_MD,
+    MAX_HANDOFF_ARTIFACTS, MAX_HANDOFF_ID_LEN, MAX_HANDOFF_LIST_ITEMS, MAX_HANDOFF_TABS,
+    SessionHandoffError, SessionHandoffId, SessionHandoffWorkspace, render_handoff_packet_markdown,
 };

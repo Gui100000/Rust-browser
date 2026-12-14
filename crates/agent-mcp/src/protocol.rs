@@ -3,7 +3,10 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use browser_core::{ActorIdentity, CoreError, HandoffReason, TabId, TrustLevel};
+use browser_core::{
+    ActionLogFileFormat, ActionLogFilter, ActionRiskLevel, ActionSensitivity, ActorIdentity,
+    CoreError, GrantDuration, HandoffReason, PreAuthorizationScope, TabId, TrustLevel,
+};
 use file_normalizer::NormalizedBundle;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,6 +21,7 @@ use crate::multi_agent_bridge::{
 };
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::rollback::RollbackError;
+use crate::session_handoff::{HandoffPacket, SessionHandoffError, SessionHandoffId};
 
 const fn default_untrusted_trust_level() -> TrustLevel {
     TrustLevel::UntrustedWebContent
@@ -73,6 +77,10 @@ pub enum AgentError {
     /// Multi-agent collaboration bridge error (taint escalation, privilege boundary, circuit breaker, or inspection policy).
     #[error("multi-agent bridge error: {0}")]
     Bridge(#[from] BridgeError),
+
+    /// Browser-hosted session handoff workspace validation or taint-monotonicity error.
+    #[error("session handoff error: {0}")]
+    SessionHandoff(#[from] SessionHandoffError),
 
     /// Malformed protocol request, unsupported method, or invalid subscription URI.
     #[error("protocol error: {0}")]
@@ -558,6 +566,272 @@ impl McpToolCall {
             arguments: serde_json::json!({
                 "channel_id": channel_id,
                 "intervention": action,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `handoff_workspace_save` call persisting a [`HandoffPacket`] in the
+    /// browser-hosted [`crate::SessionHandoffWorkspace`].
+    #[must_use]
+    pub fn handoff_workspace_save(packet: &HandoffPacket, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "handoff_workspace_save".to_owned(),
+            arguments: serde_json::json!({
+                "packet": packet,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `handoff_workspace_load` call loading either a specific [`SessionHandoffId`]
+    /// or the latest saved [`HandoffPacket`] when `handoff_id` is `None`.
+    #[must_use]
+    pub fn handoff_workspace_load(
+        handoff_id: Option<&SessionHandoffId>,
+        include_markdown: bool,
+        trust: TrustLevel,
+    ) -> Self {
+        let mut arguments = serde_json::json!({
+            "include_markdown": include_markdown,
+        });
+        if let Some(id) = handoff_id
+            && let serde_json::Value::Object(ref mut map) = arguments
+        {
+            map.insert(
+                "handoff_id".to_owned(),
+                serde_json::Value::String(id.as_str().to_owned()),
+            );
+        }
+        Self {
+            tool_name: "handoff_workspace_load".to_owned(),
+            arguments,
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `handoff_workspace_list` call listing retained handoff packets.
+    #[must_use]
+    pub fn handoff_workspace_list(limit: Option<usize>, trust: TrustLevel) -> Self {
+        let arguments = match limit {
+            Some(limit) => serde_json::json!({ "limit": limit }),
+            None => serde_json::json!({}),
+        };
+        Self {
+            tool_name: "handoff_workspace_list".to_owned(),
+            arguments,
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `handoff_workspace_delete` call deleting `handoff_id` from the workspace.
+    #[must_use]
+    pub fn handoff_workspace_delete(handoff_id: &SessionHandoffId, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "handoff_workspace_delete".to_owned(),
+            arguments: serde_json::json!({
+                "handoff_id": handoff_id.as_str(),
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `action_log_query` call querying [`browser_core::BrowserActionLogStore`]
+    /// entries matching `filter`.
+    #[must_use]
+    pub fn action_log_query(filter: &ActionLogFilter, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "action_log_query".to_owned(),
+            arguments: serde_json::json!({ "filter": filter }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `action_log_analyze` call analyzing [`browser_core::BrowserActionLogStore`]
+    /// entries matching `filter`.
+    #[must_use]
+    pub fn action_log_analyze(filter: &ActionLogFilter, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "action_log_analyze".to_owned(),
+            arguments: serde_json::json!({ "filter": filter }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `action_log_export` call exporting filtered action log entries in `format`.
+    #[must_use]
+    pub fn action_log_export(
+        format: ActionLogFileFormat,
+        filter: &ActionLogFilter,
+        trust: TrustLevel,
+    ) -> Self {
+        Self {
+            tool_name: "action_log_export".to_owned(),
+            arguments: serde_json::json!({
+                "format": format,
+                "filter": filter,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `action_log_delete` call deleting specific entry IDs (strictly requires
+    /// [`TrustLevel::UserDirect`]).
+    #[must_use]
+    pub fn action_log_delete_ids(entry_ids: Vec<u64>, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "action_log_delete".to_owned(),
+            arguments: serde_json::json!({
+                "entry_ids": entry_ids,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `action_log_delete` call deleting all entries matching `filter` (strictly
+    /// requires [`TrustLevel::UserDirect`]).
+    #[must_use]
+    pub fn action_log_delete_by_filter(filter: &ActionLogFilter, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "action_log_delete".to_owned(),
+            arguments: serde_json::json!({
+                "filter": filter,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `action_log_delete` call clearing all entries in the action log store
+    /// (strictly requires [`TrustLevel::UserDirect`]).
+    #[must_use]
+    pub fn action_log_clear_all(trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "action_log_delete".to_owned(),
+            arguments: serde_json::json!({
+                "clear_all": true,
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `pre_auth_check` call evaluating a candidate action against
+    /// [`browser_core::PreAuthorizationStore`].
+    #[must_use]
+    pub fn pre_auth_check(
+        origin: impl Into<String>,
+        action_kind: impl Into<String>,
+        sensitivity: ActionSensitivity,
+        actor: Option<String>,
+        session_id: Option<String>,
+        trust: TrustLevel,
+    ) -> Self {
+        let mut arguments = serde_json::json!({
+            "origin": origin.into(),
+            "action_kind": action_kind.into(),
+            "sensitivity": sensitivity,
+        });
+        if let serde_json::Value::Object(ref mut map) = arguments {
+            if let Some(a) = actor {
+                map.insert("actor".to_owned(), serde_json::Value::String(a));
+            }
+            if let Some(s) = session_id {
+                map.insert("session_id".to_owned(), serde_json::Value::String(s));
+            }
+        }
+        Self {
+            tool_name: "pre_auth_check".to_owned(),
+            arguments,
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `pre_auth_grant` call minting a human pre-authorization grant (strictly
+    /// requires [`TrustLevel::UserDirect`]).
+    #[must_use]
+    pub fn pre_auth_grant(
+        scope: &PreAuthorizationScope,
+        duration: &GrantDuration,
+        max_risk_level: ActionRiskLevel,
+        human_rationale: impl Into<String>,
+        trust: TrustLevel,
+    ) -> Self {
+        Self {
+            tool_name: "pre_auth_grant".to_owned(),
+            arguments: serde_json::json!({
+                "origin": scope.origin,
+                "action_kind": scope.action_kind,
+                "actor": scope.actor,
+                "duration": duration,
+                "max_risk_level": max_risk_level,
+                "human_rationale": human_rationale.into(),
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `pre_auth_revoke` call revoking a single grant by `grant_id` (strictly
+    /// requires [`TrustLevel::UserDirect`]).
+    #[must_use]
+    pub fn pre_auth_revoke(grant_id: impl Into<String>, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "pre_auth_revoke".to_owned(),
+            arguments: serde_json::json!({
+                "grant_id": grant_id.into(),
+            }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
+    /// Creates an MCP `pre_auth_revoke` call revoking all session-scoped grants bound to
+    /// `session_id` (strictly requires [`TrustLevel::UserDirect`]).
+    #[must_use]
+    pub fn pre_auth_revoke_session(session_id: impl Into<String>, trust: TrustLevel) -> Self {
+        Self {
+            tool_name: "pre_auth_revoke".to_owned(),
+            arguments: serde_json::json!({
+                "session_id": session_id.into(),
             }),
             trust,
             tab_id: None,

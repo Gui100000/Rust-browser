@@ -61,6 +61,12 @@
 
 /// Toolkit-agnostic WCAG 2.2 accessibility roles, focus state, live announcements, and tab/URL models.
 pub mod accessibility;
+/// Segmented human/AI/LLM action-log viewer, error-analysis badges, and export/import models.
+pub mod action_log_ui;
+/// Live AI inspector, multi-agent bridge stream, and step-by-step rollback UI models.
+pub mod ai_inspector;
+/// Core browsing controls (Back/Forward/Reload/Stop/NewTab) and Bookmarks/History/Downloads drawers.
+pub mod browsing;
 /// UI view model for the Human <-> AI Handoff switch and Emergency Stop status badge.
 pub mod handoff_ui;
 /// Main-thread [`UiHost`] boundary and thread-safe [`HostBridgeState`] for `Headless <-> Gui` hot-swap.
@@ -84,6 +90,15 @@ pub use accessibility::{
     StatusAnnouncement, TabTreeModel, TabTreeNode, UrlBarModel, VIEWPORT_NODE_ID_BASE,
     ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds, ViewportNodeRole,
 };
+pub use action_log_ui::{ActionLogCommand, ActionLogViewerModel};
+pub use ai_inspector::{
+    AgentActivityEntry, AgentActivityKind, AgentCheckpointSummary, AiInspectorCommand,
+    AiInspectorModel,
+};
+pub use browsing::{
+    BookmarkEntry, BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadItem,
+    DownloadStatus, DownloadsDrawerModel, HistoryDrawerModel, HistoryEntry, TabNavigationState,
+};
 pub use handoff_ui::HandoffSwitchState;
 pub use host::{
     DEFAULT_MAX_PENDING_COMMANDS, DirtyRect, FramePayloadRef, FrameSurfaceUpdate,
@@ -92,14 +107,16 @@ pub use host::{
 };
 pub use input::{
     AccessibilityActionKind, ArrowDirection, FocusExitDirection, InputEvent, InputOutcome,
-    PointerButton, ShortcutAction, ShortcutBinding, ShortcutMap, SwipeDirection, UiCommand,
+    PointerButton, ShellActionCommand, ShortcutAction, ShortcutBinding, ShortcutMap,
+    SwipeDirection, UiCommand,
 };
 pub use layout::{
     ChromePlacement, LayoutMode, LayoutScaleMetrics, Rect, ResponsiveLayout, SafeAreaInsets,
+    ViewportOrientation,
 };
 pub use safety_prompt::{
-    SafetyPromptAction, SafetyPromptActionKind, SafetyPromptLayout, SafetyPromptModel,
-    SafetyPromptSource,
+    PreAuthDecisionCommand, PreAuthRiskDetails, SafetyPromptAction, SafetyPromptActionKind,
+    SafetyPromptLayout, SafetyPromptModel, SafetyPromptSource,
 };
 pub use settings::{AgentAutonomyLevel, GranularSettingsModel};
 pub use shell::{CompatibilityNotice, HeadlessUiShell, UiShell};

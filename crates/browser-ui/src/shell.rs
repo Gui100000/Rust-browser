@@ -2,8 +2,9 @@
 
 use std::fmt;
 
+use browser_core::action_log::BrowserActionLogEntry;
 use browser_core::{
-    BrowserConfig, DeviceFormFactor, ExecutionMode, HandoffState, TabSummary, ViewportSize,
+    BrowserConfig, DeviceFormFactor, ExecutionMode, HandoffState, TabId, TabSummary, ViewportSize,
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,13 +13,19 @@ use crate::accessibility::{
     NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel, UrlBarModel, VIEWPORT_NODE_ID_BASE,
     ViewportAccessibilitySubtree,
 };
+use crate::action_log_ui::{ActionLogCommand, ActionLogViewerModel};
+use crate::ai_inspector::{AiInspectorCommand, AiInspectorModel};
+use crate::browsing::{
+    BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadsDrawerModel,
+    HistoryDrawerModel, TabNavigationState,
+};
 use crate::handoff_ui::HandoffSwitchState;
 use crate::input::{
     AccessibilityActionKind, ArrowDirection, FocusExitDirection, InputEvent, InputOutcome,
-    PointerButton, ShortcutAction, SwipeDirection, UiCommand,
+    PointerButton, ShellActionCommand, ShortcutAction, SwipeDirection, UiCommand,
 };
 use crate::layout::{Rect, ResponsiveLayout, SafeAreaInsets};
-use crate::safety_prompt::SafetyPromptModel;
+use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptModel};
 use crate::settings::GranularSettingsModel;
 
 /// Minimum logical pixel travel distance required to recognize a directional touch swipe gesture.
@@ -171,6 +178,15 @@ pub struct HeadlessUiShell {
     layout: ResponsiveLayout,
     form_factor_override: Option<DeviceFormFactor>,
     tab_drawer_open: bool,
+    tab_sidebar_collapsed: bool,
+    navigation_state: TabNavigationState,
+    active_drawer: Option<BrowserDrawerKind>,
+    bookmarks: BookmarksDrawerModel,
+    history: HistoryDrawerModel,
+    downloads: DownloadsDrawerModel,
+    ai_inspector: AiInspectorModel,
+    action_log_viewer: ActionLogViewerModel,
+    pending_shell_commands: Vec<ShellActionCommand>,
     handoff_switch: HandoffSwitchState,
     settings: GranularSettingsModel,
     emergency_stop_triggered: bool,
@@ -195,6 +211,15 @@ impl fmt::Debug for HeadlessUiShell {
             .field("layout", &self.layout)
             .field("form_factor_override", &self.form_factor_override)
             .field("tab_drawer_open", &self.tab_drawer_open)
+            .field("tab_sidebar_collapsed", &self.tab_sidebar_collapsed)
+            .field("navigation_state", &self.navigation_state)
+            .field("active_drawer", &self.active_drawer)
+            .field("bookmarks", &self.bookmarks)
+            .field("history", &self.history)
+            .field("downloads", &self.downloads)
+            .field("ai_inspector", &self.ai_inspector)
+            .field("action_log_viewer", &self.action_log_viewer)
+            .field("pending_shell_commands", &self.pending_shell_commands)
             .field("handoff_switch", &self.handoff_switch)
             .field("settings", &self.settings)
             .field("emergency_stop_triggered", &self.emergency_stop_triggered)
@@ -221,6 +246,15 @@ impl Clone for HeadlessUiShell {
             layout: self.layout,
             form_factor_override: self.form_factor_override,
             tab_drawer_open: self.tab_drawer_open,
+            tab_sidebar_collapsed: self.tab_sidebar_collapsed,
+            navigation_state: self.navigation_state,
+            active_drawer: self.active_drawer,
+            bookmarks: self.bookmarks.clone(),
+            history: self.history.clone(),
+            downloads: self.downloads.clone(),
+            ai_inspector: self.ai_inspector.clone(),
+            action_log_viewer: self.action_log_viewer.clone(),
+            pending_shell_commands: self.pending_shell_commands.clone(),
             handoff_switch: self.handoff_switch.clone(),
             settings: self.settings.clone(),
             emergency_stop_triggered: self.emergency_stop_triggered,
@@ -277,12 +311,32 @@ impl HeadlessUiShell {
         );
         let latest_announcement = handoff_switch.announcement.clone();
 
+        let mut bookmarks = BookmarksDrawerModel::default();
+        bookmarks.lang.clone_from(&lang);
+        let mut history = HistoryDrawerModel::default();
+        history.lang.clone_from(&lang);
+        let mut downloads = DownloadsDrawerModel::default();
+        downloads.lang.clone_from(&lang);
+        let mut ai_inspector = AiInspectorModel::default();
+        ai_inspector.lang.clone_from(&lang);
+        let mut action_log_viewer = ActionLogViewerModel::default();
+        action_log_viewer.lang.clone_from(&lang);
+
         Self {
             viewport,
             safe_area,
             layout,
             form_factor_override,
             tab_drawer_open: false,
+            tab_sidebar_collapsed: false,
+            navigation_state: TabNavigationState::default(),
+            active_drawer: None,
+            bookmarks,
+            history,
+            downloads,
+            ai_inspector,
+            action_log_viewer,
+            pending_shell_commands: Vec::new(),
             handoff_switch,
             settings,
             emergency_stop_triggered: false,
@@ -391,6 +445,8 @@ impl HeadlessUiShell {
             safety_prompt: self.active_safety_prompt.clone(),
             latest_announcement: self.latest_announcement.clone(),
             viewport_subtree: self.viewport_subtree.clone(),
+            navigation_state: self.navigation_state,
+            active_drawer: self.active_drawer,
         }
     }
 
@@ -445,11 +501,12 @@ impl HeadlessUiShell {
     /// Returns `true` if focus reconciliation altered [`Self::focus_state`] or if mounted
     /// viewport bounds were re-translated.
     fn recompute_layout(&mut self) -> bool {
-        self.layout = ResponsiveLayout::from_viewport_and_font_scale(
+        self.layout = ResponsiveLayout::from_viewport_with_options(
             self.viewport,
             self.safe_area,
             self.form_factor_override,
             self.settings.sanitized_font_scale(),
+            self.tab_sidebar_collapsed,
         );
         if self.layout.show_tab_sidebar {
             self.tab_drawer_open = false;
@@ -462,6 +519,336 @@ impl HeadlessUiShell {
         let focus_changed = self.reconcile_hidden_tab_focus();
         self.sync_focus_derived_state();
         focus_changed || viewport_updated
+    }
+
+    /// Returns whether the persistent tab sidebar (desktop/tablet) is user-collapsed.
+    #[must_use]
+    pub const fn is_tab_sidebar_collapsed(&self) -> bool {
+        self.tab_sidebar_collapsed
+    }
+
+    /// Collapses or expands the persistent tab sidebar on desktop/tablet layouts.
+    pub fn set_tab_sidebar_collapsed(&mut self, collapsed: bool) {
+        self.tab_sidebar_collapsed = collapsed;
+        let _ = self.recompute_layout();
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(
+                BrowserControlCommand::ToggleTabSidebar {
+                    visible: !collapsed,
+                },
+            ));
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Toggles the collapsed state of the persistent tab sidebar on desktop/tablet layouts.
+    pub fn toggle_tab_sidebar_collapsed(&mut self) {
+        self.set_tab_sidebar_collapsed(!self.tab_sidebar_collapsed);
+    }
+
+    /// Returns the active tab's navigation availability flags (Back/Forward/Loading).
+    #[must_use]
+    pub const fn navigation_state(&self) -> TabNavigationState {
+        self.navigation_state
+    }
+
+    /// Updates the active tab's navigation availability flags and syncs [`UrlBarModel`].
+    pub fn set_navigation_state(&mut self, state: TabNavigationState) {
+        self.navigation_state = state;
+        self.url_bar.sync_navigation_state(state);
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Updates the omnibox draft text before submission.
+    pub fn set_url_bar_draft(&mut self, value: impl Into<String>) {
+        let text = value.into();
+        self.url_bar.is_secure = text.starts_with("https://");
+        self.url_bar.value = text;
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Submits the current omnibox draft URL if non-empty, queuing a [`BrowserControlCommand::NavigateToUrl`].
+    pub fn submit_url_bar(&mut self) -> Option<BrowserControlCommand> {
+        let url = self.url_bar.value.trim().to_owned();
+        if url.is_empty() {
+            return None;
+        }
+        let cmd = BrowserControlCommand::NavigateToUrl { url };
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        Some(cmd)
+    }
+
+    /// Sets the omnibox text to `url` and queues [`BrowserControlCommand::NavigateToUrl`].
+    pub fn navigate_to_url(&mut self, url: impl Into<String>) -> BrowserControlCommand {
+        let url = url.into();
+        self.url_bar.is_secure = url.starts_with("https://");
+        self.url_bar.value.clone_from(&url);
+        let cmd = BrowserControlCommand::NavigateToUrl { url };
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        self.publish_accessibility_snapshot();
+        cmd
+    }
+
+    /// Queues [`BrowserControlCommand::NavigateBack`] when `navigation_state.can_go_back` is `true`.
+    pub fn navigate_back(&mut self) -> Option<BrowserControlCommand> {
+        if !self.navigation_state.can_go_back {
+            return None;
+        }
+        let cmd = BrowserControlCommand::NavigateBack;
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        Some(cmd)
+    }
+
+    /// Queues [`BrowserControlCommand::NavigateForward`] when `navigation_state.can_go_forward` is `true`.
+    pub fn navigate_forward(&mut self) -> Option<BrowserControlCommand> {
+        if !self.navigation_state.can_go_forward {
+            return None;
+        }
+        let cmd = BrowserControlCommand::NavigateForward;
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        Some(cmd)
+    }
+
+    /// Queues [`BrowserControlCommand::ReloadPage`].
+    pub fn reload_page(&mut self) -> BrowserControlCommand {
+        let cmd = BrowserControlCommand::ReloadPage;
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        cmd
+    }
+
+    /// Queues [`BrowserControlCommand::StopLoading`].
+    pub fn stop_loading(&mut self) -> BrowserControlCommand {
+        let cmd = BrowserControlCommand::StopLoading;
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        cmd
+    }
+
+    /// Queues [`BrowserControlCommand::StopLoading`] when loading, otherwise [`BrowserControlCommand::ReloadPage`].
+    pub fn reload_or_stop(&mut self) -> BrowserControlCommand {
+        if self.navigation_state.is_loading {
+            self.stop_loading()
+        } else {
+            self.reload_page()
+        }
+    }
+
+    /// Queues [`BrowserControlCommand::NewTab`].
+    pub fn new_tab(&mut self) -> BrowserControlCommand {
+        let cmd = BrowserControlCommand::NewTab;
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        cmd
+    }
+
+    /// Queues [`BrowserControlCommand::CloseTab`] for `tab_id`.
+    pub fn close_tab(&mut self, tab_id: TabId) -> BrowserControlCommand {
+        let cmd = BrowserControlCommand::CloseTab(tab_id.0);
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        cmd
+    }
+
+    /// Returns the currently open browsing drawer or inspector panel, if any.
+    #[must_use]
+    pub const fn active_drawer(&self) -> Option<BrowserDrawerKind> {
+        self.active_drawer
+    }
+
+    /// Maps a [`BrowserDrawerKind`] to its corresponding [`ChromeFocusTarget`].
+    #[must_use]
+    pub const fn drawer_focus_target(drawer: BrowserDrawerKind) -> ChromeFocusTarget {
+        match drawer {
+            BrowserDrawerKind::Bookmarks => ChromeFocusTarget::BookmarksDrawer,
+            BrowserDrawerKind::History => ChromeFocusTarget::HistoryDrawer,
+            BrowserDrawerKind::Downloads => ChromeFocusTarget::DownloadsDrawer,
+            BrowserDrawerKind::AiInspector => ChromeFocusTarget::AiInspectorPanel,
+            BrowserDrawerKind::ActionLog => ChromeFocusTarget::ActionLogPanel,
+        }
+    }
+
+    /// Opens a browsing drawer or inspector panel, moving keyboard focus to its landmark and
+    /// emitting a polite live-region announcement.
+    pub fn open_drawer(&mut self, drawer: BrowserDrawerKind) {
+        self.active_drawer = Some(drawer);
+        if !self.layout.show_tab_sidebar {
+            self.tab_drawer_open = false;
+        }
+        let target = Self::drawer_focus_target(drawer);
+        self.focus_state.enter_overlay(target);
+        self.url_bar.is_focused = false;
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement = StatusAnnouncement::polite(
+            format!("Opened {} panel", drawer.accessible_name()),
+            self.announcement_sequence,
+        )
+        .with_lang(lang);
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(
+                BrowserControlCommand::ToggleDrawer { drawer, open: true },
+            ));
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Closes any open browsing drawer or inspector panel and restores keyboard focus.
+    pub fn close_drawer(&mut self) {
+        let Some(closed) = self.active_drawer.take() else {
+            return;
+        };
+        if self.focus_state.overlay_active && self.active_safety_prompt.is_none() {
+            self.focus_state.dismiss_overlay();
+        } else if matches!(
+            self.focus_state.active_target,
+            ChromeFocusTarget::BookmarksDrawer
+                | ChromeFocusTarget::HistoryDrawer
+                | ChromeFocusTarget::DownloadsDrawer
+                | ChromeFocusTarget::AiInspectorPanel
+                | ChromeFocusTarget::ActionLogPanel
+        ) {
+            self.focus_state
+                .move_to(self.layout.focus_landmarks()[0], FocusVisibleMode::Keyboard);
+        }
+        self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement = StatusAnnouncement::polite(
+            format!("Closed {} panel", closed.accessible_name()),
+            self.announcement_sequence,
+        )
+        .with_lang(lang);
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(
+                BrowserControlCommand::ToggleDrawer {
+                    drawer: closed,
+                    open: false,
+                },
+            ));
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Toggles `drawer` open or closed.
+    pub fn toggle_drawer(&mut self, drawer: BrowserDrawerKind) {
+        if self.active_drawer == Some(drawer) {
+            self.close_drawer();
+        } else {
+            self.open_drawer(drawer);
+        }
+    }
+
+    /// Returns the ordered focus landmarks including any currently open drawer/panel landmark.
+    #[must_use]
+    pub fn active_focus_landmarks(&self) -> Vec<ChromeFocusTarget> {
+        let mut landmarks = self.layout.focus_landmarks().to_vec();
+        if let Some(drawer) = self.active_drawer {
+            landmarks.push(Self::drawer_focus_target(drawer));
+        }
+        landmarks
+    }
+
+    /// Returns the Bookmarks drawer model.
+    #[must_use]
+    pub const fn bookmarks(&self) -> &BookmarksDrawerModel {
+        &self.bookmarks
+    }
+
+    /// Returns mutable access to the Bookmarks drawer model.
+    pub fn bookmarks_mut(&mut self) -> &mut BookmarksDrawerModel {
+        &mut self.bookmarks
+    }
+
+    /// Returns the History drawer model.
+    #[must_use]
+    pub const fn history(&self) -> &HistoryDrawerModel {
+        &self.history
+    }
+
+    /// Returns mutable access to the History drawer model.
+    pub fn history_mut(&mut self) -> &mut HistoryDrawerModel {
+        &mut self.history
+    }
+
+    /// Returns the Downloads drawer model.
+    #[must_use]
+    pub const fn downloads(&self) -> &DownloadsDrawerModel {
+        &self.downloads
+    }
+
+    /// Returns mutable access to the Downloads drawer model.
+    pub fn downloads_mut(&mut self) -> &mut DownloadsDrawerModel {
+        &mut self.downloads
+    }
+
+    /// Returns the Live AI Inspector model.
+    #[must_use]
+    pub const fn ai_inspector(&self) -> &AiInspectorModel {
+        &self.ai_inspector
+    }
+
+    /// Returns mutable access to the Live AI Inspector model.
+    pub fn ai_inspector_mut(&mut self) -> &mut AiInspectorModel {
+        &mut self.ai_inspector
+    }
+
+    /// Returns the Segmented Action Log viewer model.
+    #[must_use]
+    pub const fn action_log_viewer(&self) -> &ActionLogViewerModel {
+        &self.action_log_viewer
+    }
+
+    /// Returns mutable access to the Segmented Action Log viewer model.
+    pub fn action_log_viewer_mut(&mut self) -> &mut ActionLogViewerModel {
+        &mut self.action_log_viewer
+    }
+
+    /// Synchronizes `browser-core` action-log entries into the Segmented Action Log viewer.
+    pub fn sync_action_log(&mut self, entries: Vec<BrowserActionLogEntry>) {
+        self.action_log_viewer.sync_entries(entries);
+    }
+
+    /// Queues an additive [`ShellActionCommand`] for consumption by the application layer.
+    pub fn push_shell_command(&mut self, command: ShellActionCommand) {
+        self.pending_shell_commands.push(command);
+    }
+
+    /// Queues an [`AiInspectorCommand`] onto the additive command queue.
+    pub fn push_ai_inspector_command(&mut self, command: AiInspectorCommand) {
+        self.pending_shell_commands
+            .push(ShellActionCommand::AiInspector(command));
+    }
+
+    /// Queues an [`ActionLogCommand`] onto the additive command queue.
+    pub fn push_action_log_command(&mut self, command: ActionLogCommand) {
+        self.pending_shell_commands
+            .push(ShellActionCommand::ActionLog(Box::new(command)));
+    }
+
+    /// Resolves an active pre-authorization safety prompt with a granular [`PreAuthDecisionCommand`],
+    /// dismissing the prompt and queuing [`ShellActionCommand::PreAuthDecision`].
+    pub fn resolve_pre_auth_prompt(
+        &mut self,
+        decision: PreAuthDecisionCommand,
+    ) -> Option<PreAuthDecisionCommand> {
+        self.active_safety_prompt.as_ref()?;
+        self.dismiss_safety_prompt();
+        self.pending_shell_commands
+            .push(ShellActionCommand::PreAuthDecision(decision));
+        Some(decision)
+    }
+
+    /// Returns all pending additive [`ShellActionCommand`] entries without draining them.
+    #[must_use]
+    pub fn pending_shell_commands(&self) -> &[ShellActionCommand] {
+        &self.pending_shell_commands
+    }
+
+    /// Drains and returns all pending additive [`ShellActionCommand`] entries in FIFO order.
+    pub fn drain_shell_commands(&mut self) -> Vec<ShellActionCommand> {
+        std::mem::take(&mut self.pending_shell_commands)
     }
 
     /// Returns the explicit [`DeviceFormFactor`] override configured for this shell, if any.
@@ -580,6 +967,7 @@ impl HeadlessUiShell {
         let active_tab = tabs.iter().find(|tab| tab.active);
         self.url_bar.lang = lang;
         self.url_bar.sync_from_active_tab(active_tab);
+        self.navigation_state.is_loading = self.url_bar.is_loading;
 
         if let ChromeFocusTarget::TabItem(focused_id) = self.focus_state.active_target {
             if let Some(node) = self.tab_tree.node(focused_id) {
@@ -778,9 +1166,15 @@ impl HeadlessUiShell {
                 .action_rects
                 .iter()
                 .position(|rect| rect.contains(x, y))
-                && let Some(action) = prompt.actions.get(action_idx).map(|a| a.kind)
+                && let Some(action_entry) = prompt.actions.get(action_idx)
             {
+                let action = action_entry.kind;
+                let pre_auth = action_entry.pre_auth_decision;
                 self.dismiss_safety_prompt_with_focus_visible(FocusVisibleMode::Pointer);
+                if let Some(decision) = pre_auth {
+                    self.pending_shell_commands
+                        .push(ShellActionCommand::PreAuthDecision(decision));
+                }
                 return InputOutcome::Command(UiCommand::ResolveSafetyPrompt { action });
             }
             if !geom.dialog_rect.contains(x, y) {
@@ -790,7 +1184,26 @@ impl HeadlessUiShell {
             return InputOutcome::Unhandled;
         }
 
-        // Z-layer 2: Open phone slide-over tab drawer overlays web content.
+        // Z-layer 2: Open phone slide-over tab drawer or browsing/inspector drawer overlays web content.
+        if !self.layout.show_tab_sidebar && self.active_drawer.is_some() {
+            if !self.layout.drawer_panel_rect.contains(x, y)
+                && !self.layout.chrome_bar_rect.contains(x, y)
+            {
+                self.close_drawer();
+                self.focus_state.focus_visible = FocusVisibleMode::Pointer;
+                return InputOutcome::FocusChanged {
+                    target: self.focus_state.active_target,
+                };
+            }
+            if self.layout.drawer_panel_rect.contains(x, y) {
+                let target = self
+                    .active_drawer
+                    .map_or(ChromeFocusTarget::WebViewport, Self::drawer_focus_target);
+                self.focus_state.move_to(target, FocusVisibleMode::Pointer);
+                self.url_bar.is_focused = false;
+                return InputOutcome::FocusChanged { target };
+            }
+        }
         if !self.layout.show_tab_sidebar && self.tab_drawer_open {
             if self.layout.tab_sidebar_rect.contains(x, y) {
                 return self.handle_tab_sidebar_hit(x, y);
@@ -807,6 +1220,44 @@ impl HeadlessUiShell {
         }
 
         // Z-layer 3: Primary navigation chrome bar controls.
+        if self.layout.back_button_rect.contains(x, y) {
+            self.focus_state
+                .move_to(ChromeFocusTarget::BackButton, FocusVisibleMode::Pointer);
+            self.url_bar.is_focused = false;
+            let _ = self.navigate_back();
+            return InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::BackButton,
+            };
+        }
+        if self.layout.forward_button_rect.contains(x, y) {
+            self.focus_state
+                .move_to(ChromeFocusTarget::ForwardButton, FocusVisibleMode::Pointer);
+            self.url_bar.is_focused = false;
+            let _ = self.navigate_forward();
+            return InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::ForwardButton,
+            };
+        }
+        if self.layout.reload_stop_button_rect.contains(x, y) {
+            self.focus_state.move_to(
+                ChromeFocusTarget::ReloadStopButton,
+                FocusVisibleMode::Pointer,
+            );
+            self.url_bar.is_focused = false;
+            let _ = self.reload_or_stop();
+            return InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::ReloadStopButton,
+            };
+        }
+        if self.layout.new_tab_button_rect.contains(x, y) {
+            self.focus_state
+                .move_to(ChromeFocusTarget::NewTabButton, FocusVisibleMode::Pointer);
+            self.url_bar.is_focused = false;
+            let _ = self.new_tab();
+            return InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::NewTabButton,
+            };
+        }
         if self.layout.address_bar_rect.contains(x, y) {
             self.focus_state
                 .move_to(ChromeFocusTarget::UrlBar, FocusVisibleMode::Pointer);
@@ -976,6 +1427,128 @@ impl HeadlessUiShell {
                     target: ChromeFocusTarget::TabTree,
                 }
             }
+            Some(ShortcutAction::NavigateBack) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                let _ = self.navigate_back();
+                self.focus_state
+                    .move_to(ChromeFocusTarget::BackButton, FocusVisibleMode::Keyboard);
+                self.url_bar.is_focused = false;
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::BackButton,
+                }
+            }
+            Some(ShortcutAction::NavigateForward) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                let _ = self.navigate_forward();
+                self.focus_state
+                    .move_to(ChromeFocusTarget::ForwardButton, FocusVisibleMode::Keyboard);
+                self.url_bar.is_focused = false;
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::ForwardButton,
+                }
+            }
+            Some(ShortcutAction::ReloadPage) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                let _ = self.reload_page();
+                self.focus_state.move_to(
+                    ChromeFocusTarget::ReloadStopButton,
+                    FocusVisibleMode::Keyboard,
+                );
+                self.url_bar.is_focused = false;
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::ReloadStopButton,
+                }
+            }
+            Some(ShortcutAction::StopLoading) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                let _ = self.stop_loading();
+                self.focus_state.move_to(
+                    ChromeFocusTarget::ReloadStopButton,
+                    FocusVisibleMode::Keyboard,
+                );
+                self.url_bar.is_focused = false;
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::ReloadStopButton,
+                }
+            }
+            Some(ShortcutAction::NewTab) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                let _ = self.new_tab();
+                self.focus_state
+                    .move_to(ChromeFocusTarget::NewTabButton, FocusVisibleMode::Keyboard);
+                self.url_bar.is_focused = false;
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::NewTabButton,
+                }
+            }
+            Some(ShortcutAction::CloseTab) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                if let Some(active_id) = self.tab_tree.active_tab_id {
+                    let _ = self.close_tab(active_id);
+                    InputOutcome::FocusChanged {
+                        target: self.focus_state.active_target,
+                    }
+                } else {
+                    InputOutcome::Unhandled
+                }
+            }
+            Some(ShortcutAction::ToggleBookmarksDrawer) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.toggle_drawer(BrowserDrawerKind::Bookmarks);
+                InputOutcome::FocusChanged {
+                    target: self.focus_state.active_target,
+                }
+            }
+            Some(ShortcutAction::ToggleHistoryDrawer) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.toggle_drawer(BrowserDrawerKind::History);
+                InputOutcome::FocusChanged {
+                    target: self.focus_state.active_target,
+                }
+            }
+            Some(ShortcutAction::ToggleDownloadsDrawer) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.toggle_drawer(BrowserDrawerKind::Downloads);
+                InputOutcome::FocusChanged {
+                    target: self.focus_state.active_target,
+                }
+            }
+            Some(ShortcutAction::ToggleAiInspector) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.toggle_drawer(BrowserDrawerKind::AiInspector);
+                InputOutcome::FocusChanged {
+                    target: self.focus_state.active_target,
+                }
+            }
+            Some(ShortcutAction::ToggleActionLog) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.toggle_drawer(BrowserDrawerKind::ActionLog);
+                InputOutcome::FocusChanged {
+                    target: self.focus_state.active_target,
+                }
+            }
             None => InputOutcome::Unhandled,
         }
     }
@@ -984,6 +1557,18 @@ impl HeadlessUiShell {
         if self.active_safety_prompt.is_some() {
             self.dismiss_safety_prompt();
             return InputOutcome::Command(UiCommand::DismissSafetyPrompt);
+        }
+        if self.active_drawer.is_some() {
+            self.close_drawer();
+            return InputOutcome::FocusChanged {
+                target: self.focus_state.active_target,
+            };
+        }
+        if self.tab_drawer_open {
+            self.set_tab_drawer_open(false);
+            return InputOutcome::FocusChanged {
+                target: self.focus_state.active_target,
+            };
         }
         if self.focus_state.overlay_active {
             self.focus_state.dismiss_overlay();
@@ -1258,12 +1843,18 @@ impl HeadlessUiShell {
     }
 
     fn handle_activate_focused(&mut self) -> InputOutcome {
-        if let Some(action_kind) = self
-            .active_safety_prompt
-            .as_ref()
-            .and_then(|prompt| prompt.focused_action().map(|a| a.kind))
+        if let Some((action_kind, pre_auth)) =
+            self.active_safety_prompt.as_ref().and_then(|prompt| {
+                prompt
+                    .focused_action()
+                    .map(|a| (a.kind, a.pre_auth_decision))
+            })
         {
             self.dismiss_safety_prompt();
+            if let Some(decision) = pre_auth {
+                self.pending_shell_commands
+                    .push(ShellActionCommand::PreAuthDecision(decision));
+            }
             return InputOutcome::Command(UiCommand::ResolveSafetyPrompt {
                 action: action_kind,
             });
@@ -1279,6 +1870,39 @@ impl HeadlessUiShell {
             }
             ChromeFocusTarget::ViewportNode(node_id) => {
                 InputOutcome::Command(UiCommand::ActivateViewportNode { node_id })
+            }
+            ChromeFocusTarget::UrlBar => {
+                if self.submit_url_bar().is_some() {
+                    InputOutcome::FocusChanged {
+                        target: ChromeFocusTarget::UrlBar,
+                    }
+                } else {
+                    InputOutcome::Unhandled
+                }
+            }
+            ChromeFocusTarget::BackButton => {
+                let _ = self.navigate_back();
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::BackButton,
+                }
+            }
+            ChromeFocusTarget::ForwardButton => {
+                let _ = self.navigate_forward();
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::ForwardButton,
+                }
+            }
+            ChromeFocusTarget::ReloadStopButton => {
+                let _ = self.reload_or_stop();
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::ReloadStopButton,
+                }
+            }
+            ChromeFocusTarget::NewTabButton => {
+                let _ = self.new_tab();
+                InputOutcome::FocusChanged {
+                    target: ChromeFocusTarget::NewTabButton,
+                }
             }
             _ => InputOutcome::Unhandled,
         }
@@ -1329,6 +1953,11 @@ impl UiShell for HeadlessUiShell {
         self.settings = settings;
         self.tab_tree.set_lang(&lang);
         self.url_bar.lang.clone_from(&lang);
+        self.bookmarks.lang.clone_from(&lang);
+        self.history.lang.clone_from(&lang);
+        self.downloads.lang.clone_from(&lang);
+        self.ai_inspector.lang.clone_from(&lang);
+        self.action_log_viewer.lang.clone_from(&lang);
         self.handoff_switch.set_lang(&lang);
         if let Some(prompt) = self.active_safety_prompt.as_mut() {
             prompt.set_lang(&lang);

@@ -3,11 +3,84 @@
 //! human-intervention gates with keyboard-activatable options, a safe default focus target,
 //! assertive announcements, and safe Escape dismissal.
 
-use browser_core::{DeviceFormFactor, HandoffReason, TaintDecision, default_ui_language};
+use browser_core::{
+    ActionRiskLevel, AuthorizationRiskAssessment, DeviceFormFactor, GrantDuration, HandoffReason,
+    PreAuthorizationDecision, TaintDecision, TrustLevel, default_ui_language,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{AccessibleRole, StatusAnnouncement};
 use crate::layout::{Rect, ResponsiveLayout};
+
+/// Granular human pre-authorization decision emitted when resolving an authorization prompt.
+///
+/// Maps cleanly onto [`browser_core::GrantDuration`] while keeping [`crate::SafetyPromptActionKind`]
+/// backwards-compatible for downstream consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum PreAuthDecisionCommand {
+    /// Fail-closed denial of the proposed action (default safe choice).
+    Deny,
+    /// Permits the matching action exactly once.
+    AllowOnce,
+    /// Permits the matching action up to the specified count (`>= 1` when minted).
+    AllowTimes(u32),
+    /// Permits the matching action for the remainder of the active browser session.
+    AllowForSession,
+    /// Permits the matching action permanently until explicitly revoked by the operator.
+    AllowPermanently,
+}
+
+impl PreAuthDecisionCommand {
+    /// Converts this human decision into a [`browser_core::GrantDuration`], returning `None` for
+    /// [`Self::Deny`].
+    #[must_use]
+    pub fn to_grant_duration(self, session_id: impl Into<String>) -> Option<GrantDuration> {
+        match self {
+            Self::Deny => None,
+            Self::AllowOnce => Some(GrantDuration::AllowOnce),
+            Self::AllowTimes(count) => Some(GrantDuration::AllowTimes {
+                remaining: count.max(1),
+            }),
+            Self::AllowForSession => Some(GrantDuration::AllowForSession {
+                session_id: session_id.into(),
+            }),
+            Self::AllowPermanently => Some(GrantDuration::AllowPermanently),
+        }
+    }
+}
+
+/// Risk and trust metadata surfaced inside a granular pre-authorization [`SafetyPromptModel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreAuthRiskDetails {
+    /// Discrete risk tier from [`browser_core::authorization::ActionRiskLevel`].
+    pub risk_level: ActionRiskLevel,
+    /// Deterministic numeric risk score (`0..=100`).
+    pub risk_score: u8,
+    /// Complementary trust score (`0..=100`, where higher means more trusted).
+    pub trust_score: u8,
+    /// Provenance [`TrustLevel`] of the entity initiating the action.
+    pub source_trust: TrustLevel,
+    /// Target origin or domain of the proposed action.
+    pub origin: String,
+    /// Canonical action kind (e.g., `"form.submit"` or `"oauth.token_exchange"`).
+    pub action_kind: String,
+    /// Human-readable summary of the proposed action.
+    pub action_summary: String,
+    /// Optional taint provenance source label (e.g., `"dom:form#checkout"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint_source: Option<String>,
+    /// Deterministic scoring factors explaining the assessed risk level.
+    #[serde(default)]
+    pub risk_reasons: Vec<String>,
+    /// Default count offered by the `Allow N Times` button.
+    #[serde(default = "default_allow_times_count")]
+    pub default_allow_times_count: u32,
+}
+
+const fn default_allow_times_count() -> u32 {
+    5
+}
 
 /// Origin of a [`SafetyPromptModel`] confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +97,16 @@ pub enum SafetyPromptSource {
     HandoffIntervention {
         /// Underlying [`HandoffReason`] that initiated the pause.
         reason: HandoffReason,
+    },
+    /// Triggered by a granular [`browser_core::PreAuthorizationDecision::RequiresHumanApproval`].
+    PreAuthorization {
+        /// Deterministic risk and trust assessment for the proposed action.
+        assessment: AuthorizationRiskAssessment,
+        /// Human-readable summary of the proposed action.
+        action_summary: String,
+        /// Optional taint provenance source label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        taint_source: Option<String>,
     },
 }
 
@@ -54,6 +137,9 @@ pub struct SafetyPromptAction {
     pub kind: SafetyPromptActionKind,
     /// Whether this option represents the fail-safe default choice.
     pub is_default_safe: bool,
+    /// Optional granular pre-authorization decision associated with this button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_auth_decision: Option<PreAuthDecisionCommand>,
 }
 
 /// Toolkit-agnostic modal confirmation prompt (WCAG 2.2 SC 2.1.1, SC 2.1.2, SC 4.1.2, SC 4.1.3).
@@ -78,6 +164,9 @@ pub struct SafetyPromptModel {
     /// BCP 47 language tag for the dialog content and announcement (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
+    /// Optional granular risk/trust details when constructed for pre-authorization prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_auth_details: Option<PreAuthRiskDetails>,
 }
 
 /// Deterministic screen-space bounds for an active [`SafetyPromptModel`] modal dialog
@@ -116,12 +205,14 @@ impl SafetyPromptModel {
                 role: AccessibleRole::Button,
                 kind: SafetyPromptActionKind::Deny,
                 is_default_safe: true,
+                pre_auth_decision: Some(PreAuthDecisionCommand::Deny),
             },
             SafetyPromptAction {
                 label: "Approve Action".to_owned(),
                 role: AccessibleRole::Button,
                 kind: SafetyPromptActionKind::Approve,
                 is_default_safe: false,
+                pre_auth_decision: Some(PreAuthDecisionCommand::AllowOnce),
             },
         ];
 
@@ -145,7 +236,141 @@ impl SafetyPromptModel {
                 1,
             ),
             lang: default_ui_language(),
+            pre_auth_details: None,
         })
+    }
+
+    /// Builds a granular pre-authorization [`SafetyPromptModel`] surfacing
+    /// [`browser_core::authorization`] risk/trust details and all five human choices:
+    /// `Deny`, `AllowOnce`, `AllowTimes(count)`, `AllowForSession`, and `AllowPermanently`.
+    #[must_use]
+    pub fn from_pre_authorization(
+        assessment: &AuthorizationRiskAssessment,
+        action_summary: impl Into<String>,
+        taint_source: Option<String>,
+        allow_times_count: u32,
+    ) -> Self {
+        let count = allow_times_count.max(1);
+        let action_summary = action_summary.into();
+        let taint_source = taint_source.filter(|s| !s.trim().is_empty());
+        let trust_score = 100_u8.saturating_sub(assessment.score);
+        let taint_suffix = taint_source
+            .as_deref()
+            .map_or_else(String::new, |src| format!(" | taint: {src}"));
+        let provenance_or_reason = format!(
+            "Risk: {} ({}/100, trust {}/100) | origin: {} | action: {}{}",
+            assessment.level,
+            assessment.score,
+            trust_score,
+            assessment.origin,
+            assessment.action_kind,
+            taint_suffix,
+        );
+
+        let actions = vec![
+            SafetyPromptAction {
+                label: "Deny".to_owned(),
+                role: AccessibleRole::Button,
+                kind: SafetyPromptActionKind::Deny,
+                is_default_safe: true,
+                pre_auth_decision: Some(PreAuthDecisionCommand::Deny),
+            },
+            SafetyPromptAction {
+                label: "Allow Once".to_owned(),
+                role: AccessibleRole::Button,
+                kind: SafetyPromptActionKind::Approve,
+                is_default_safe: false,
+                pre_auth_decision: Some(PreAuthDecisionCommand::AllowOnce),
+            },
+            SafetyPromptAction {
+                label: format!("Allow {count} Times"),
+                role: AccessibleRole::Button,
+                kind: SafetyPromptActionKind::Approve,
+                is_default_safe: false,
+                pre_auth_decision: Some(PreAuthDecisionCommand::AllowTimes(count)),
+            },
+            SafetyPromptAction {
+                label: "Allow for Session".to_owned(),
+                role: AccessibleRole::Button,
+                kind: SafetyPromptActionKind::Approve,
+                is_default_safe: false,
+                pre_auth_decision: Some(PreAuthDecisionCommand::AllowForSession),
+            },
+            SafetyPromptAction {
+                label: "Allow Permanently".to_owned(),
+                role: AccessibleRole::Button,
+                kind: SafetyPromptActionKind::Approve,
+                is_default_safe: false,
+                pre_auth_decision: Some(PreAuthDecisionCommand::AllowPermanently),
+            },
+        ];
+
+        let title = format!(
+            "Authorize {} action ({} risk)",
+            assessment.action_kind, assessment.level
+        );
+        let description = if action_summary.trim().is_empty() {
+            format!(
+                "Review risk and trust details for '{}' on '{}' before choosing a grant scope.",
+                assessment.action_kind, assessment.origin
+            )
+        } else {
+            action_summary.clone()
+        };
+
+        let details = PreAuthRiskDetails {
+            risk_level: assessment.level,
+            risk_score: assessment.score,
+            trust_score,
+            source_trust: assessment.source_trust,
+            origin: assessment.origin.clone(),
+            action_kind: assessment.action_kind.clone(),
+            action_summary: action_summary.clone(),
+            taint_source: taint_source.clone(),
+            risk_reasons: assessment.reasons.clone(),
+            default_allow_times_count: count,
+        };
+
+        Self {
+            role: AccessibleRole::AlertDialog,
+            title: title.clone(),
+            description,
+            provenance_or_reason: provenance_or_reason.clone(),
+            source: SafetyPromptSource::PreAuthorization {
+                assessment: assessment.clone(),
+                action_summary,
+                taint_source,
+            },
+            actions,
+            focused_action_index: 0,
+            announcement: StatusAnnouncement::assertive(
+                format!("{title}: {provenance_or_reason}"),
+                1,
+            ),
+            lang: default_ui_language(),
+            pre_auth_details: Some(details),
+        }
+    }
+
+    /// Builds a granular pre-authorization [`SafetyPromptModel`] from a
+    /// [`PreAuthorizationDecision::RequiresHumanApproval`], returning `None` for
+    /// [`PreAuthorizationDecision::Allowed`] or [`PreAuthorizationDecision::Denied`].
+    #[must_use]
+    pub fn from_pre_authorization_decision(
+        decision: &PreAuthorizationDecision,
+        action_summary: impl Into<String>,
+        taint_source: Option<String>,
+        allow_times_count: u32,
+    ) -> Option<Self> {
+        let PreAuthorizationDecision::RequiresHumanApproval { assessment } = decision else {
+            return None;
+        };
+        Some(Self::from_pre_authorization(
+            assessment,
+            action_summary,
+            taint_source,
+            allow_times_count,
+        ))
     }
 
     /// Builds a [`SafetyPromptModel`] for a [`HandoffReason`] pause (`WaitingForHuman`).
@@ -190,12 +415,14 @@ impl SafetyPromptModel {
                 role: AccessibleRole::Button,
                 kind: SafetyPromptActionKind::TakeManualControl,
                 is_default_safe: true,
+                pre_auth_decision: None,
             },
             SafetyPromptAction {
                 label: "Resume Agent".to_owned(),
                 role: AccessibleRole::Button,
                 kind: SafetyPromptActionKind::ResumeAgent,
                 is_default_safe: false,
+                pre_auth_decision: None,
             },
         ];
 
@@ -209,6 +436,7 @@ impl SafetyPromptModel {
             focused_action_index: 0,
             announcement: StatusAnnouncement::assertive(format!("{title}: {reason_text}"), 1),
             lang: default_ui_language(),
+            pre_auth_details: None,
         }
     }
 
@@ -582,5 +810,95 @@ mod tests {
         let tiny_geom = prompt.compute_layout(&tiny);
         assert!(tiny.safe_area_rect.contains_rect(&tiny_geom.dialog_rect));
         assert_eq!(prompt.hit_test_action(&tiny, f32::NAN, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn pre_authorization_prompt_exposes_risk_details_and_all_five_human_choices() {
+        let assessment = AuthorizationRiskAssessment {
+            origin: "https://payments.example".to_owned(),
+            action_kind: "form_submit".to_owned(),
+            score: 82,
+            level: ActionRiskLevel::Critical,
+            source_trust: TrustLevel::UntrustedWebContent,
+            reasons: vec!["Untrusted origin attempting payment submission".to_owned()],
+        };
+        let prompt = SafetyPromptModel::from_pre_authorization_decision(
+            &PreAuthorizationDecision::RequiresHumanApproval { assessment },
+            "Submit wire transfer form",
+            Some("dom:form#wire".to_owned()),
+            3,
+        )
+        .expect("RequiresHumanApproval produces a safety prompt");
+
+        assert!(matches!(
+            prompt.source,
+            SafetyPromptSource::PreAuthorization { .. }
+        ));
+        let details = prompt.pre_auth_details.as_ref().expect("pre_auth_details");
+        assert_eq!(details.risk_level, ActionRiskLevel::Critical);
+        assert_eq!(details.risk_score, 82);
+        assert_eq!(details.trust_score, 18);
+        assert_eq!(details.origin, "https://payments.example");
+        assert_eq!(details.taint_source.as_deref(), Some("dom:form#wire"));
+        assert_eq!(prompt.actions.len(), 5);
+        assert!(prompt.actions[0].is_default_safe);
+        assert_eq!(
+            prompt
+                .actions
+                .iter()
+                .map(|a| a.pre_auth_decision)
+                .collect::<Vec<_>>(),
+            vec![
+                Some(PreAuthDecisionCommand::Deny),
+                Some(PreAuthDecisionCommand::AllowOnce),
+                Some(PreAuthDecisionCommand::AllowTimes(3)),
+                Some(PreAuthDecisionCommand::AllowForSession),
+                Some(PreAuthDecisionCommand::AllowPermanently),
+            ]
+        );
+
+        // Allowed and Denied core decisions do not open a prompt.
+        assert!(
+            SafetyPromptModel::from_pre_authorization_decision(
+                &PreAuthorizationDecision::Allowed {
+                    grant_id: "grant-1".to_owned(),
+                    remaining_uses: Some(1),
+                },
+                "Submit wire transfer form",
+                None,
+                3,
+            )
+            .is_none()
+        );
+        assert!(
+            SafetyPromptModel::from_pre_authorization_decision(
+                &PreAuthorizationDecision::Denied {
+                    reason: "blocked".to_owned(),
+                },
+                "Submit wire transfer form",
+                None,
+                3,
+            )
+            .is_none()
+        );
+
+        // Verify non-overlapping 5-button layout across Desktop, Tablet, and Phone.
+        for vp in [
+            ViewportSize::new(1440, 900, 1.0),
+            ViewportSize::new(820, 1180, 2.0),
+            ViewportSize::new(390, 844, 3.0),
+        ] {
+            let layout = ResponsiveLayout::from_viewport(vp, SafeAreaInsets::default());
+            let geom = prompt.compute_layout(&layout);
+            assert_eq!(geom.action_rects.len(), 5);
+            assert!(layout.safe_area_rect.contains_rect(&geom.dialog_rect));
+            for (i, rect) in geom.action_rects.iter().enumerate() {
+                assert!(geom.dialog_rect.contains_rect(rect));
+                assert!(rect.width >= 24 && rect.height >= 24);
+                for other in &geom.action_rects[i + 1..] {
+                    assert!(!rect.intersects(other));
+                }
+            }
+        }
     }
 }

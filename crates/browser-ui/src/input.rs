@@ -6,7 +6,10 @@ use browser_core::TabId;
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::ChromeFocusTarget;
-use crate::safety_prompt::SafetyPromptActionKind;
+use crate::action_log_ui::ActionLogCommand;
+use crate::ai_inspector::AiInspectorCommand;
+use crate::browsing::BrowserControlCommand;
+use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
 
 /// Mouse or stylus button identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +156,28 @@ pub enum ShortcutAction {
     ToggleTabSidebar,
     /// Dismisses an active modal overlay or safety prompt.
     DismissOverlay,
+    /// Navigates backward in the active tab's history.
+    NavigateBack,
+    /// Navigates forward in the active tab's history.
+    NavigateForward,
+    /// Reloads the active page.
+    ReloadPage,
+    /// Stops an in-progress page load.
+    StopLoading,
+    /// Opens a new browser tab.
+    NewTab,
+    /// Closes the active browser tab.
+    CloseTab,
+    /// Toggles the Bookmarks drawer.
+    ToggleBookmarksDrawer,
+    /// Toggles the History drawer.
+    ToggleHistoryDrawer,
+    /// Toggles the Downloads drawer.
+    ToggleDownloadsDrawer,
+    /// Toggles the live AI Inspector & rollback panel.
+    ToggleAiInspector,
+    /// Toggles the segmented Action Log viewer panel.
+    ToggleActionLog,
 }
 
 impl ShortcutAction {
@@ -164,6 +189,17 @@ impl ShortcutAction {
             Self::EmergencyStop => "emergency_stop",
             Self::ToggleTabSidebar => "toggle_tab_sidebar",
             Self::DismissOverlay => "dismiss_overlay",
+            Self::NavigateBack => "navigate_back",
+            Self::NavigateForward => "navigate_forward",
+            Self::ReloadPage => "reload_page",
+            Self::StopLoading => "stop_loading",
+            Self::NewTab => "new_tab",
+            Self::CloseTab => "close_tab",
+            Self::ToggleBookmarksDrawer => "toggle_bookmarks_drawer",
+            Self::ToggleHistoryDrawer => "toggle_history_drawer",
+            Self::ToggleDownloadsDrawer => "toggle_downloads_drawer",
+            Self::ToggleAiInspector => "toggle_ai_inspector",
+            Self::ToggleActionLog => "toggle_action_log",
         }
     }
 
@@ -175,6 +211,17 @@ impl ShortcutAction {
             "emergency_stop" => Some(Self::EmergencyStop),
             "toggle_tab_sidebar" => Some(Self::ToggleTabSidebar),
             "dismiss_overlay" => Some(Self::DismissOverlay),
+            "navigate_back" => Some(Self::NavigateBack),
+            "navigate_forward" => Some(Self::NavigateForward),
+            "reload_page" => Some(Self::ReloadPage),
+            "stop_loading" => Some(Self::StopLoading),
+            "new_tab" => Some(Self::NewTab),
+            "close_tab" => Some(Self::CloseTab),
+            "toggle_bookmarks_drawer" => Some(Self::ToggleBookmarksDrawer),
+            "toggle_history_drawer" => Some(Self::ToggleHistoryDrawer),
+            "toggle_downloads_drawer" => Some(Self::ToggleDownloadsDrawer),
+            "toggle_ai_inspector" => Some(Self::ToggleAiInspector),
+            "toggle_action_log" => Some(Self::ToggleActionLog),
             _ => None,
         }
     }
@@ -286,6 +333,50 @@ impl Default for ShortcutMap {
             ShortcutAction::DismissOverlay,
             ShortcutBinding::new("Escape", false, false, false, false),
         );
+        bindings.insert(
+            ShortcutAction::NavigateBack,
+            ShortcutBinding::new("Left", false, true, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::NavigateForward,
+            ShortcutBinding::new("Right", false, true, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::ReloadPage,
+            ShortcutBinding::new("R", true, false, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::StopLoading,
+            ShortcutBinding::new("S", true, false, true, false),
+        );
+        bindings.insert(
+            ShortcutAction::NewTab,
+            ShortcutBinding::new("T", true, false, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::CloseTab,
+            ShortcutBinding::new("W", true, false, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::ToggleBookmarksDrawer,
+            ShortcutBinding::new("O", true, false, true, false),
+        );
+        bindings.insert(
+            ShortcutAction::ToggleHistoryDrawer,
+            ShortcutBinding::new("H", true, false, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::ToggleDownloadsDrawer,
+            ShortcutBinding::new("J", true, false, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::ToggleAiInspector,
+            ShortcutBinding::new("I", true, false, true, false),
+        );
+        bindings.insert(
+            ShortcutAction::ToggleActionLog,
+            ShortcutBinding::new("L", true, false, true, false),
+        );
         Self { bindings }
     }
 }
@@ -373,6 +464,24 @@ pub enum UiCommand {
         /// Assistive-technology action to execute.
         action: AccessibilityActionKind,
     },
+}
+
+/// Unified additive shell command stream emitted by [`crate::HeadlessUiShell`] for
+/// core browsing controls, granular pre-authorization decisions, live AI Inspector controls,
+/// and segmented Action Log operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "domain", content = "payload", rename_all = "snake_case")]
+pub enum ShellActionCommand {
+    /// Existing core [`UiCommand`].
+    Core(UiCommand),
+    /// Core browsing control or drawer command.
+    BrowserControl(BrowserControlCommand),
+    /// Granular human pre-authorization decision.
+    PreAuthDecision(PreAuthDecisionCommand),
+    /// Live AI Inspector or step-by-step rollback command.
+    AiInspector(AiInspectorCommand),
+    /// Segmented Action Log deletion, export, or import command.
+    ActionLog(Box<ActionLogCommand>),
 }
 
 /// Typed result of processing an [`InputEvent`] through a UI shell.

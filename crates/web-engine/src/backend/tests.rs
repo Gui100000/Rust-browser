@@ -272,6 +272,136 @@ fn engines_block_ssrf_and_dangerous_schemes_without_mutating_state() {
 }
 
 #[test]
+fn engine_policy_blocks_ipv6_transition_and_special_purpose_ssrf_and_allows_public_unicast() {
+    use std::net::IpAddr;
+
+    let policy = EngineNavigationPolicy::default();
+    let mut pure = PureRustWebEngine::new();
+    let mut mock = MockWebEngine::new();
+
+    let blocked_urls = [
+        // RFC 6052 well-known NAT64 (64:ff9b::/96) embedding forbidden IPv4
+        "http://[64:ff9b::127.0.0.1]/ssrf-marker",
+        "http://[64:ff9b::169.254.169.254]/ssrf-marker",
+        "http://[64:ff9b::10.0.0.1]/ssrf-marker",
+        "http://[64:ff9b::100.64.0.1]/ssrf-marker",
+        // RFC 8215 local-use NAT64 (64:ff9b:1::/48) blocked unconditionally
+        "http://[64:ff9b:1::127.0.0.1]/ssrf-marker",
+        "http://[64:ff9b:1::93.184.216.34]/ssrf-marker",
+        // RFC 2765 SIIT IPv4-translated (::ffff:0:0:0/96) embedding forbidden IPv4
+        "http://[::ffff:0:127.0.0.1]/ssrf-marker",
+        "http://[::ffff:0:169.254.169.254]/ssrf-marker",
+        // RFC 3056 6to4 (2002::/16) embedding forbidden IPv4
+        "http://[2002:7f00:0001::1]/ssrf-marker",
+        "http://[2002:a9fe:a9fe::1]/ssrf-marker",
+        "http://[2002:0a00:0001::1]/ssrf-marker",
+        // RFC 4380 Teredo (2001::/32) blocked unconditionally
+        "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/ssrf-marker",
+        // Non-globally-routable special-purpose ranges
+        "http://[100::1]/ssrf-marker",
+        "http://[2001:db8::1]/ssrf-marker",
+        "http://[2001:2::1]/ssrf-marker",
+        "http://[fec0::1]/ssrf-marker",
+        "http://[feff::1]/ssrf-marker",
+    ];
+
+    for bad_url in blocked_urls {
+        let err = policy.validate_url(bad_url).err().unwrap_or_else(|| {
+            panic!("EngineNavigationPolicy::validate_url must reject '{bad_url}'")
+        });
+        assert!(
+            matches!(err, EngineError::NavigationFailed { ref url, .. } if url == "<redacted>"),
+            "expected redacted NavigationFailed for '{bad_url}', got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("ssrf-marker") && !msg.contains("64:ff9b"),
+            "error message must not leak raw URL: {msg}"
+        );
+
+        assert!(
+            matches!(
+                pure.navigate(bad_url),
+                Err(EngineError::NavigationFailed { .. })
+            ),
+            "PureRustWebEngine::navigate must reject '{bad_url}'"
+        );
+        assert_eq!(pure.current_url(), "about:blank");
+
+        assert!(
+            matches!(
+                mock.navigate(bad_url),
+                Err(EngineError::NavigationFailed { .. })
+            ),
+            "MockWebEngine::navigate must reject '{bad_url}'"
+        );
+        assert_eq!(mock.current_url(), "about:blank");
+    }
+
+    let blocked_ips = [
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::127.0.0.1",
+        "64:ff9b:1::93.184.216.34",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:169.254.169.254",
+        "2002:7f00:0001::1",
+        "2002:a9fe:a9fe::1",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        "100::1",
+        "2001:db8::1",
+        "2001:2::1",
+        "fec0::1",
+        "feff::1",
+    ];
+
+    for ip_str in blocked_ips {
+        let ip: IpAddr = IpAddr::V6(ip_str.parse().unwrap());
+        assert!(
+            matches!(
+                policy.validate_resolved_ip(&ip),
+                Err(EngineError::NavigationFailed { ref url, .. }) if url == "<redacted>"
+            ),
+            "expected resolved IPv6 {ip_str} to be blocked"
+        );
+    }
+
+    // Public global unicast IPv6 and public IPv4-embedding transition addresses remain allowed.
+    let allowed_urls = [
+        "https://[2606:2800:220:1:248:1893:25c8:1946]/",
+        "https://[2001:4860:4860::8888]/",
+        "https://[64:ff9b::93.184.216.34]/",
+        "https://[::ffff:0:93.184.216.34]/",
+        "https://[2002:5db8:d822::1]/",
+    ];
+
+    for ok_url in allowed_urls {
+        assert!(
+            policy.validate_url(ok_url).is_ok(),
+            "expected public IPv6 URL '{ok_url}' to be allowed"
+        );
+        assert!(
+            pure.navigate(ok_url).is_ok(),
+            "PureRustWebEngine::navigate should allow '{ok_url}'"
+        );
+    }
+
+    for ip_str in [
+        "2606:2800:220:1:248:1893:25c8:1946",
+        "2001:4860:4860::8888",
+        "64:ff9b::93.184.216.34",
+        "::ffff:0:93.184.216.34",
+        "2002:5db8:d822::1",
+    ] {
+        let ip: IpAddr = IpAddr::V6(ip_str.parse().unwrap());
+        assert!(
+            policy.validate_resolved_ip(&ip).is_ok(),
+            "expected public IPv6 {ip_str} to be allowed"
+        );
+    }
+}
+
+#[test]
 fn pure_rust_engine_escapes_html_in_fallback_markup_preventing_dom_injection() {
     let mut engine = PureRustWebEngine::new();
     let payload_url =

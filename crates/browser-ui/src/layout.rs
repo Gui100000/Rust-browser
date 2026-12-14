@@ -44,8 +44,61 @@ const PHONE_WITH_SIDEBAR_FOCUS_LANDMARKS: [ChromeFocusTarget; 6] = [
     ChromeFocusTarget::SettingsPanel,
 ];
 
+/// Base browser chrome font size in logical CSS pixels at `font_scale = 1.0`.
+const BASE_CHROME_FONT_SIZE_PX: f32 = 14.0;
+
+/// Minimum interactive target size in logical CSS pixels (WCAG 2.2 SC 2.5.8).
+const WCAG_MIN_TOUCH_TARGET_PX: u32 = 24;
+
 fn default_viewport() -> ViewportSize {
     ViewportSize::new(1440, 900, 1.0)
+}
+
+/// Sanitizes a display pixel density scale factor to `[1.0, 10.0]`, replacing non-finite values with `1.0`.
+#[must_use]
+fn sanitize_scale_factor(scale_factor: f32) -> f32 {
+    if scale_factor.is_finite() {
+        scale_factor.clamp(1.0, 10.0)
+    } else {
+        1.0
+    }
+}
+
+/// Sanitizes an accessibility text scale factor to `[0.5, 3.0]`, replacing non-finite values with `1.0`.
+#[must_use]
+fn sanitize_font_scale(font_scale: f32) -> f32 {
+    if font_scale.is_finite() {
+        font_scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
+/// Explicit display-density and text-zoom scale metrics derived for a [`ResponsiveLayout`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LayoutScaleMetrics {
+    /// Sanitized display pixel density scale factor in `[1.0, 10.0]`.
+    pub scale_factor: f32,
+    /// Sanitized accessibility text zoom factor in `[0.5, 3.0]`.
+    pub font_scale: f32,
+    /// Scaled browser chrome font size in logical CSS pixels.
+    pub chrome_font_size_px: f32,
+    /// Scaled primary navigation chrome bar height in logical CSS pixels.
+    pub chrome_bar_height_px: u32,
+    /// Minimum interactive touch target size in physical device pixels (`logical * scale_factor`).
+    pub min_touch_target_physical_px: u32,
+}
+
+impl Default for LayoutScaleMetrics {
+    fn default() -> Self {
+        Self {
+            scale_factor: 1.0,
+            font_scale: 1.0,
+            chrome_font_size_px: BASE_CHROME_FONT_SIZE_PX,
+            chrome_bar_height_px: 40,
+            min_touch_target_physical_px: 32,
+        }
+    }
 }
 
 /// Axis-aligned rectangle in logical CSS pixels used for deterministic chrome and modal hit-testing.
@@ -204,6 +257,9 @@ pub struct ResponsiveLayout {
     pub show_tab_sidebar: bool,
     /// Minimum interactive target dimension in logical pixels (satisfies WCAG 2.2 SC 2.5.8).
     pub min_touch_target_px: u32,
+    /// Explicit DPI and text-zoom scale metrics computed for this layout.
+    #[serde(default)]
+    pub scale_metrics: LayoutScaleMetrics,
     /// Safe-area insets clamped to fit strictly within the viewport dimensions.
     pub safe_area: SafeAreaInsets,
     /// Safe-area content rectangle inside the clamped [`Self::safe_area`] insets.
@@ -279,6 +335,7 @@ impl ResponsiveLayout {
         chrome_bar: Rect,
         form_factor: DeviceFormFactor,
         min_target: u32,
+        font_scale: f32,
     ) -> [Rect; 5] {
         if chrome_bar.is_empty() {
             return [Rect::default(); 5];
@@ -289,10 +346,15 @@ impl ResponsiveLayout {
             .y
             .saturating_add(chrome_bar.height.saturating_sub(control_h) / 2);
 
+        let width_scale = f64::from(font_scale.max(1.0));
+        let scale_w = |base: u32| -> u32 {
+            ((f64::from(base) * width_scale).round() as u32).max(min_target)
+        };
+
         let (pref_toggle, pref_handoff, pref_stop, pref_settings) = match form_factor {
-            DeviceFormFactor::Desktop => (40_u32.max(min_target), 96_u32.max(min_target), 88_u32.max(min_target), 40_u32.max(min_target)),
-            DeviceFormFactor::Tablet => (44_u32.max(min_target), 88_u32.max(min_target), 80_u32.max(min_target), 44_u32.max(min_target)),
-            DeviceFormFactor::Phone => (min_target, 64_u32.max(min_target), 60_u32.max(min_target), min_target),
+            DeviceFormFactor::Desktop => (scale_w(40), scale_w(96), scale_w(88), scale_w(40)),
+            DeviceFormFactor::Tablet => (scale_w(44), scale_w(88), scale_w(80), scale_w(44)),
+            DeviceFormFactor::Phone => (min_target, scale_w(64), scale_w(60), min_target),
         };
 
         let avail_w = chrome_bar.width;
@@ -358,7 +420,7 @@ impl ResponsiveLayout {
     }
 
     /// Computes the responsive layout from a [`ViewportSize`], [`SafeAreaInsets`], and an
-    /// optional explicit [`DeviceFormFactor`] override.
+    /// optional explicit [`DeviceFormFactor`] override using a default `font_scale` of `1.0`.
     ///
     /// When `form_factor_override` is `None`, the form factor is inferred via
     /// [`DeviceProfile::from_viewport`].
@@ -368,11 +430,31 @@ impl ResponsiveLayout {
         safe_area: SafeAreaInsets,
         form_factor_override: Option<DeviceFormFactor>,
     ) -> Self {
+        Self::from_viewport_and_font_scale(viewport, safe_area, form_factor_override, 1.0)
+    }
+
+    /// Computes the responsive layout from a [`ViewportSize`], [`SafeAreaInsets`], optional
+    /// [`DeviceFormFactor`] override, and accessibility `font_scale`.
+    ///
+    /// Non-finite or out-of-range values are sanitized to `scale_factor` in `[1.0, 10.0]` and
+    /// `font_scale` in `[0.5, 3.0]`. Logical touch targets (`>= 24px`) and chrome bar height
+    /// grow proportionally when `font_scale > 1.0`, while all chrome and content rectangles
+    /// remain non-overlapping inside the clamped safe area.
+    #[must_use]
+    pub fn from_viewport_and_font_scale(
+        viewport: ViewportSize,
+        safe_area: SafeAreaInsets,
+        form_factor_override: Option<DeviceFormFactor>,
+        font_scale: f32,
+    ) -> Self {
+        let scale_factor = sanitize_scale_factor(viewport.scale_factor);
+        let font_scale = sanitize_font_scale(font_scale);
         let form_factor = form_factor_override
             .unwrap_or_else(|| DeviceProfile::from_viewport(viewport).form_factor);
         let safe_area = Self::clamp_safe_area(viewport, safe_area);
 
-        let (mode, chrome_placement, show_tab_sidebar, min_touch_target_px) = match form_factor {
+        let (mode, chrome_placement, show_tab_sidebar, base_min_touch_target_px) = match form_factor
+        {
             DeviceFormFactor::Desktop => (
                 LayoutMode::DesktopMultiPane,
                 ChromePlacement::TopAddressBar,
@@ -393,6 +475,16 @@ impl ResponsiveLayout {
             ),
         };
 
+        let min_touch_target_px = if font_scale > 1.0 {
+            ((f64::from(base_min_touch_target_px) * f64::from(font_scale)).round() as u32)
+                .max(WCAG_MIN_TOUCH_TARGET_PX)
+        } else {
+            base_min_touch_target_px.max(WCAG_MIN_TOUCH_TARGET_PX)
+        };
+        let min_touch_target_physical_px =
+            (f64::from(min_touch_target_px) * f64::from(scale_factor)).round() as u32;
+        let chrome_font_size_px = BASE_CHROME_FONT_SIZE_PX * font_scale;
+
         let safe_area_rect = if viewport.width == 0 || viewport.height == 0 {
             Rect::default()
         } else {
@@ -410,10 +502,11 @@ impl ResponsiveLayout {
             )
         };
 
+        let bar_padding = (8.0 * f64::from(font_scale.max(1.0))).round() as u32;
         let bar_h = if safe_area_rect.is_empty() {
             0
         } else {
-            let desired_bar_h = min_touch_target_px.saturating_add(8);
+            let desired_bar_h = min_touch_target_px.saturating_add(bar_padding);
             desired_bar_h.min(safe_area_rect.height)
         };
 
@@ -488,7 +581,20 @@ impl ResponsiveLayout {
             handoff_switch_rect,
             emergency_stop_rect,
             settings_button_rect,
-        ] = Self::compute_chrome_controls(chrome_bar_rect, form_factor, min_touch_target_px);
+        ] = Self::compute_chrome_controls(
+            chrome_bar_rect,
+            form_factor,
+            min_touch_target_px,
+            font_scale,
+        );
+
+        let scale_metrics = LayoutScaleMetrics {
+            scale_factor,
+            font_scale,
+            chrome_font_size_px,
+            chrome_bar_height_px: bar_h,
+            min_touch_target_physical_px,
+        };
 
         Self {
             viewport,
@@ -497,6 +603,7 @@ impl ResponsiveLayout {
             chrome_placement,
             show_tab_sidebar,
             min_touch_target_px,
+            scale_metrics,
             safe_area,
             safe_area_rect,
             chrome_bar_rect,
@@ -785,5 +892,158 @@ mod tests {
             },
         );
         assert_eq!(zero_literal.safe_area, SafeAreaInsets::default());
+    }
+
+    #[test]
+    fn from_viewport_and_font_scale_scales_targets_chrome_and_keeps_rects_non_overlapping() {
+        let cases = [
+            (
+                ViewportSize::new(1440, 900, 2.0),
+                SafeAreaInsets::default(),
+                32_u32,
+                64_u32,
+                128_u32,
+            ),
+            (
+                ViewportSize::new(820, 1180, 2.0),
+                SafeAreaInsets {
+                    top: 24,
+                    bottom: 20,
+                    left: 0,
+                    right: 0,
+                },
+                44_u32,
+                88_u32,
+                176_u32,
+            ),
+            (
+                ViewportSize::new(390, 844, 3.0),
+                SafeAreaInsets {
+                    top: 47,
+                    bottom: 34,
+                    left: 0,
+                    right: 0,
+                },
+                48_u32,
+                96_u32,
+                288_u32,
+            ),
+        ];
+
+        for (viewport, safe_area, base_target, expected_zoom_target, expected_physical) in cases {
+            let base = ResponsiveLayout::from_viewport(viewport, safe_area);
+            let zoomed =
+                ResponsiveLayout::from_viewport_and_font_scale(viewport, safe_area, None, 2.0);
+
+            assert_eq!(base.min_touch_target_px, base_target);
+            assert_eq!(zoomed.min_touch_target_px, expected_zoom_target);
+            assert_eq!(zoomed.form_factor, base.form_factor);
+            assert_eq!(zoomed.mode, base.mode);
+            assert!((zoomed.scale_metrics.font_scale - 2.0).abs() < f32::EPSILON);
+            assert!((zoomed.scale_metrics.scale_factor - viewport.scale_factor).abs() < f32::EPSILON);
+            assert!(
+                (zoomed.scale_metrics.chrome_font_size_px - base.scale_metrics.chrome_font_size_px * 2.0)
+                    .abs()
+                    < f32::EPSILON
+            );
+            assert!(zoomed.scale_metrics.chrome_bar_height_px > base.scale_metrics.chrome_bar_height_px);
+            assert_eq!(
+                zoomed.scale_metrics.chrome_bar_height_px,
+                zoomed.chrome_bar_rect.height
+            );
+            assert_eq!(zoomed.scale_metrics.min_touch_target_physical_px, expected_physical);
+
+            assert!(zoomed.safe_area_rect.contains_rect(&zoomed.chrome_bar_rect));
+            assert!(zoomed.safe_area_rect.contains_rect(&zoomed.web_viewport_rect));
+            assert!(zoomed.safe_area_rect.contains_rect(&zoomed.tab_sidebar_rect));
+            assert!(!zoomed.chrome_bar_rect.intersects(&zoomed.web_viewport_rect));
+            assert!(!zoomed.chrome_bar_rect.intersects(&zoomed.tab_sidebar_rect));
+            if zoomed.show_tab_sidebar {
+                assert!(!zoomed.tab_sidebar_rect.intersects(&zoomed.web_viewport_rect));
+            }
+
+            let controls = [
+                zoomed.tab_drawer_toggle_rect,
+                zoomed.address_bar_rect,
+                zoomed.handoff_switch_rect,
+                zoomed.emergency_stop_rect,
+                zoomed.settings_button_rect,
+            ];
+            for (i, ctrl) in controls.iter().enumerate() {
+                assert!(zoomed.chrome_bar_rect.contains_rect(ctrl));
+                for other in &controls[i + 1..] {
+                    assert!(!ctrl.intersects(other));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn physical_touch_target_scales_proportionally_for_2x_and_3x_hidpi_across_profiles() {
+        for (width, height, expected_logical) in [
+            (1440_u32, 900_u32, 32_u32),
+            (820_u32, 1180_u32, 44_u32),
+            (390_u32, 844_u32, 48_u32),
+        ] {
+            let s1 = ResponsiveLayout::from_viewport(
+                ViewportSize::new(width, height, 1.0),
+                SafeAreaInsets::default(),
+            );
+            let s2 = ResponsiveLayout::from_viewport(
+                ViewportSize::new(width, height, 2.0),
+                SafeAreaInsets::default(),
+            );
+            let s3 = ResponsiveLayout::from_viewport(
+                ViewportSize::new(width, height, 3.0),
+                SafeAreaInsets::default(),
+            );
+
+            assert_eq!(s1.scale_metrics.min_touch_target_physical_px, expected_logical);
+            assert_eq!(s2.scale_metrics.min_touch_target_physical_px, expected_logical * 2);
+            assert_eq!(s3.scale_metrics.min_touch_target_physical_px, expected_logical * 3);
+        }
+    }
+
+    #[test]
+    fn sanitizes_non_finite_and_out_of_range_scale_and_font_scale_values() {
+        for (raw_scale, expected_scale) in [
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+            (-3.0, 1.0),
+            (0.25, 1.0),
+            (2.5, 2.5),
+            (15.0, 10.0),
+        ] {
+            for (raw_font, expected_font) in [
+                (f32::NAN, 1.0),
+                (f32::INFINITY, 1.0),
+                (f32::NEG_INFINITY, 1.0),
+                (-1.0, 0.5),
+                (0.2, 0.5),
+                (2.0, 2.0),
+                (9.0, 3.0),
+            ] {
+                let layout = ResponsiveLayout::from_viewport_and_font_scale(
+                    ViewportSize {
+                        width: 1280,
+                        height: 800,
+                        scale_factor: raw_scale,
+                    },
+                    SafeAreaInsets::default(),
+                    None,
+                    raw_font,
+                );
+                assert!(layout.scale_metrics.scale_factor.is_finite());
+                assert!(layout.scale_metrics.font_scale.is_finite());
+                assert!(layout.scale_metrics.chrome_font_size_px.is_finite());
+                assert!((layout.scale_metrics.scale_factor - expected_scale).abs() < f32::EPSILON);
+                assert!((layout.scale_metrics.font_scale - expected_font).abs() < f32::EPSILON);
+                assert!(
+                    layout.min_touch_target_px >= 24,
+                    "WCAG 2.2 SC 2.5.8 minimum must hold even at reduced font_scale"
+                );
+            }
+        }
     }
 }

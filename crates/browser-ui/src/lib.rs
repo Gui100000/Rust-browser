@@ -82,7 +82,9 @@ pub use input::{
     ArrowDirection, InputEvent, InputOutcome, PointerButton, ShortcutAction, ShortcutBinding,
     ShortcutMap, SwipeDirection, UiCommand,
 };
-pub use layout::{ChromePlacement, LayoutMode, Rect, ResponsiveLayout, SafeAreaInsets};
+pub use layout::{
+    ChromePlacement, LayoutMode, LayoutScaleMetrics, Rect, ResponsiveLayout, SafeAreaInsets,
+};
 pub use safety_prompt::{
     SafetyPromptAction, SafetyPromptActionKind, SafetyPromptLayout, SafetyPromptModel,
     SafetyPromptSource,

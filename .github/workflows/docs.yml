@@ -1,0 +1,146 @@
+name: Docs CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  docs-lint:
+    name: Docs Completeness, Links & Sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify required documentation files exist
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          required_files = [
+              "README.md",
+              "CONTRIBUTING.md",
+              "AGENTS.md",
+              "docs/architecture.md",
+              "docs/roadmap.md",
+              "docs/security.md",
+              "docs/cross-device.md",
+              "docs/adr/template.md",
+              "docs/adr/0001-pure-rust-workspace-boundaries.md",
+              "crates/browser-core/README.md",
+              "crates/web-engine/README.md",
+              "crates/file-normalizer/README.md",
+              "crates/media-describer/README.md",
+              "crates/agent-mcp/README.md",
+              "crates/browser-migrator/README.md",
+              "crates/browser-ui/README.md",
+              "crates/browser-app/README.md",
+          ]
+
+          missing = [path for path in required_files if not Path(path).is_file()]
+          if missing:
+              print("ERROR: Missing required documentation file(s):", file=sys.stderr)
+              for path in missing:
+                  print(f"  - {path}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"All {len(required_files)} required documentation files exist.")
+          PY
+
+      - name: Verify internal Markdown links resolve
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          repo_root = Path(".").resolve()
+          doc_files = [
+              Path("README.md"),
+              Path("CONTRIBUTING.md"),
+              Path("AGENTS.md"),
+              *sorted(Path("docs").rglob("*.md")),
+              *sorted(Path("crates").glob("*/README.md")),
+          ]
+
+          fenced_code_re = re.compile(r"```.*?```", re.DOTALL)
+          inline_code_re = re.compile(r"`[^`]*`")
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+          broken = []
+          checked_links = 0
+
+          for doc in doc_files:
+              text = doc.read_text(encoding="utf-8")
+              stripped = fenced_code_re.sub("", text)
+              stripped = inline_code_re.sub("", stripped)
+
+              for match in link_re.finditer(stripped):
+                  raw_target = match.group(1).strip()
+                  if not raw_target:
+                      continue
+                  # Handle optional markdown link title: (path "title")
+                  target = raw_target.split()[0].strip("<>")
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+
+                  path_part = target.split("#", 1)[0].split("?", 1)[0]
+                  if not path_part:
+                      continue
+
+                  checked_links += 1
+                  resolved = (doc.parent / path_part).resolve()
+                  try:
+                      resolved.relative_to(repo_root)
+                  except ValueError:
+                      broken.append(f"{doc}: link `{raw_target}` escapes repository root")
+                      continue
+
+                  if not resolved.exists():
+                      broken.append(f"{doc}: broken internal link `{raw_target}` -> `{resolved}`")
+
+          if broken:
+              print("ERROR: Broken internal Markdown link(s) found:", file=sys.stderr)
+              for item in broken:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"All {checked_links} internal Markdown links across {len(doc_files)} files resolved cleanly.")
+          PY
+
+      - name: Verify .gitignore excludes vendor_reference/
+        run: |
+          grep -qxF "vendor_reference/" .gitignore
+          git check-ignore -q vendor_reference/
+          git check-ignore -q vendor_reference/test-repo/README.md
+          echo ".gitignore properly ignores vendor_reference/."
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify README.md sync with Cargo metadata and CLI flags
+        run: ./scripts/check_docs_sync.sh
+
+      - name: Build workspace rustdoc with warnings denied
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps

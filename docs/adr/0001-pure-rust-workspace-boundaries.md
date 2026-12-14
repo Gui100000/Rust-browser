@@ -1,0 +1,57 @@
+# ADR 0001: 8-Crate Pure-Rust Workspace Boundaries & Governance
+
+- **Status:** Accepted
+- **Date:** 2026-12-12
+- **Deciders:** Gui100000 / Rust-browser Architecture Team
+
+---
+
+## Context
+
+**Rust-browser** aims to deliver a triple-mode AI hybrid browser (Human GUI, Autonomous MCP/CDP Agent, and Headless LLM Web Grounding) across Desktop, Tablet, and Phone targets while adhering to three non-negotiable pillars:
+
+1. **100% Pure Rust:** Zero C/C++ `-sys` bindings (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`) so the workspace compiles natively with Cargo and avoids cross-compilation and memory-safety hazards.
+2. **Permissive Licensing:** Global dependencies must use permissive licenses (`MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, `Unlicense`), with `MPL-2.0` strictly isolated to optional adblock (`adblock`) and future audio (`symphonia*`) components.
+3. **Cross-Device & Phase-Gated Evolution:** Core domain logic, web rendering, document normalization, migration, UI, and local ML must evolve cleanly across Phases 1–6 without forcing desktop or ML dependencies onto mobile or headless builds.
+
+A monolithic single-crate layout would couple GUI toolkits, desktop filesystem scrapers, and heavy engines into every build target and make dependency auditing brittle.
+
+## Decision
+
+We organize [`Cargo.toml`](../../Cargo.toml) as an **8-crate Directed Acyclic Graph (DAG)** with strict dependency boundaries and automated `deny.toml` governance:
+
+1. **Zero-Internal-Dependency Leaf Crates:**
+   - `crates/browser-core` — Domain types, TOML config, `TabManager`, `HandoffController` (Zero-Token Sleep), `MerkleCircuitBreaker`, `DefaultTaintFirewall`, and `DeviceFormFactor`.
+   - `crates/web-engine` — `WebEngineBackend` trait, `PureRustWebEngine` (`html5ever`, `taffy`, `boa_engine`, optional `adblock`), `MockWebEngine`, `SemanticGraph`, Merkle `SemanticDiff`, `SetOfMarkOverlay`, and `CompatibilityAnalyzer`.
+   - `crates/media-describer` — Object-safe async `MediaDescriber` trait and `MetadataFallbackDescriber` (ready for `candle`/`symphonia` in Phase 6).
+2. **Focused Domain & Adapter Crates:**
+   - `crates/file-normalizer` (depends on `web-engine`) — 4-channel document normalization (`PlainTextNormalizer`, `HtmlNormalizer`, optional `yolowdoc`/`yolowpdf`/`ocrs`) and `Bm25ChunkIndex` (`tantivy`).
+   - `crates/browser-migrator` (depends on `browser-core`) — Always-available portable JSON bundles (`JsonPortableMigrator`) plus desktop local scraping gated behind `feature = "desktop-profiles"`.
+   - `crates/browser-ui` (depends on `browser-core`) — Responsive PC/Tablet/Phone layout, input, handoff switch, settings models, and `UiShell` / `HeadlessUiShell`, decoupled from concrete GUI frameworks until Phase 4.
+   - `crates/agent-mcp` (depends on `browser-core`, `file-normalizer`, `web-engine`) — `SharedStateOrchestrator` implementing `McpServerInterface`, `CdpBridge`, and `GroundingEndpoint`.
+3. **Embeddable Composition Root:**
+   - `crates/browser-app` (depends on all 7 other crates) — Exposes `BrowserApp` as a library for Desktop, Android, and iOS host shells alongside a thin desktop CLI binary (`src/main.rs`).
+4. **Automated Governance:**
+   - [`deny.toml`](../../deny.toml) enforces permissive licenses, isolated `MPL-2.0` exceptions, banned C/C++ FFI crates, and `crates.io-index`-only sources.
+   - All workspace dependencies use `default-features = false` with explicit Pure-Rust feature selection.
+
+## Consequences
+
+### Positive
+- Zero circular dependencies across the entire workspace, enforced by Cargo and [`scripts/check_docs_sync.sh`](../../scripts/check_docs_sync.sh).
+- Mobile and minimal builds (`--no-default-features`) compile cleanly without desktop filesystem, OS keyring, JS, layout, or converter overhead.
+- Phase 2–6 engines (`PureRustWebEngine`, `rmcp`, `iced`/`egui`, `candle`/`symphonia`) plug behind stable traits without rewriting `browser-core`.
+- `MPL-2.0` isolation for `adblock` (behind `web-engine/adblock`) and future `symphonia` stays auditable via `cargo deny`.
+
+### Negative / Trade-offs
+- Requires maintaining trait boundaries and cross-crate DTOs across 8 `Cargo.toml` manifests.
+- Feature-flag combinations (`--no-default-features`, `--features adblock`) must be tested explicitly in CI.
+
+## Verification
+
+- `cargo check --workspace` and `cargo test --workspace`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test -p web-engine --features adblock`
+- `--no-default-features` checks for `browser-migrator`, `web-engine`, `file-normalizer`, and `browser-app`
+- `cargo deny check licenses bans sources`
+- `./scripts/check_docs_sync.sh`

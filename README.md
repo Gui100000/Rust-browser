@@ -6,6 +6,32 @@ A **100% Pure Rust** AI-native hybrid browser designed for **PC, Tablet, and Pho
 
 ---
 
+## Documentation Index
+
+### Core Guides & ADRs
+
+- [**CONTRIBUTING.md**](./CONTRIBUTING.md) — Rust toolchain setup, `vendor_reference/` setup, Pure-Rust & `deny.toml` governance, local verification commands, and PR expectations.
+- [**AGENTS.md**](./AGENTS.md) — Repository navigation rules, verified 8-crate DAG boundaries, security invariants, and phase-gated development rules for AI coding agents.
+- [**docs/architecture.md**](./docs/architecture.md) — Expanded 8-crate dependency DAG, trait boundaries, triple-mode shared-state orchestration, and module ownership.
+- [**docs/roadmap.md**](./docs/roadmap.md) — Authoritative 6-phase roadmap with entry and exit gates (Phases 1–2 implemented on `main`; Phases 3–6 planned).
+- [**docs/security.md**](./docs/security.md) — Fail-closed taint firewall, 3-action anti-loop circuit breaker, Zero-Token Sleep (`WaitingForHuman`), multi-tab isolation, and supply-chain governance.
+- [**docs/cross-device.md**](./docs/cross-device.md) — `DeviceFormFactor` breakpoints, responsive UI layouts, embeddable `BrowserApp` library boundary, and `--no-default-features` platform feature gates.
+- [**docs/github-automation.md**](./docs/github-automation.md) — GitHub Actions CI/CD workflows, PR automation, and branch protection rules.
+- [**docs/adr/0001-pure-rust-workspace-boundaries.md**](./docs/adr/0001-pure-rust-workspace-boundaries.md) — ADR 0001: 8-crate Pure-Rust workspace boundaries & governance ([ADR template](./docs/adr/template.md)).
+
+### Workspace Crate Guides
+
+- [`browser-core`](./crates/browser-core/README.md) — Domain types, TOML config, tab manager, Handoff controller, circuit breaker, taint firewall, and `DeviceFormFactor`.
+- [`web-engine`](./crates/web-engine/README.md) — `WebEngineBackend`, `PureRustWebEngine` (`html5ever`, `taffy`, `boa_engine`, optional `adblock`), Merkle semantic diffing, and Set-of-Mark overlays.
+- [`file-normalizer`](./crates/file-normalizer/README.md) — 4-channel document normalization, 100% code indentation preservation, optional `yolowdoc`/`yolowpdf`/`ocrs`, and `tantivy` BM25 search.
+- [`media-describer`](./crates/media-describer/README.md) — Async `MediaDescriber` trait and `MetadataFallbackDescriber` (ready for Phase 6 local ML).
+- [`agent-mcp`](./crates/agent-mcp/README.md) — `SharedStateOrchestrator` for MCP (`rmcp`-ready), CDP, and headless LLM web grounding.
+- [`browser-migrator`](./crates/browser-migrator/README.md) — Cross-platform JSON portable migration (`JsonPortableMigrator`) and feature-gated `desktop-profiles` scraping.
+- [`browser-ui`](./crates/browser-ui/README.md) — Responsive PC/Tablet/Phone layout breakpoints, unified input, Handoff switch view model, and `HeadlessUiShell`.
+- [`browser-app`](./crates/browser-app/README.md) — Embeddable `BrowserApp` library and unified Headless + GUI desktop CLI entrypoint.
+
+---
+
 ## 8-Crate Architecture & Dependency Flow
 
 The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **zero circular dependencies**, verified by `cargo metadata --no-deps --format-version 1` and [`scripts/check_docs_sync.sh`](./scripts/check_docs_sync.sh).

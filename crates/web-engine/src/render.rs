@@ -155,15 +155,16 @@ impl CpuSoftwareRenderer {
     pub const fn max_dimension(&self) -> u32 {
         self.max_dimension
     }
-}
 
-impl ScreenshotRenderer for CpuSoftwareRenderer {
-    fn render_png(
+    /// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer.
+    ///
+    /// Returns `(width, height, rgba_pixels, som_marker_count)`.
+    pub(crate) fn rasterize_rgba(
         &self,
         graph: &SemanticGraph,
         som: Option<&SetOfMarkOverlay>,
         viewport: LayoutViewport,
-    ) -> Result<RenderedFrame, EngineError> {
+    ) -> (u32, u32, Vec<u8>, usize) {
         let sanitized = viewport.sanitized();
         let width = sanitized.width.clamp(1, self.max_dimension);
         let height = sanitized.height.clamp(1, self.max_dimension);
@@ -185,7 +186,19 @@ impl ScreenshotRenderer for CpuSoftwareRenderer {
             }
         }
 
-        let png_bytes = encode_rgba_png(width, height, &canvas.pixels);
+        (width, height, canvas.pixels, som_marker_count)
+    }
+}
+
+impl ScreenshotRenderer for CpuSoftwareRenderer {
+    fn render_png(
+        &self,
+        graph: &SemanticGraph,
+        som: Option<&SetOfMarkOverlay>,
+        viewport: LayoutViewport,
+    ) -> Result<RenderedFrame, EngineError> {
+        let (width, height, pixels, som_marker_count) = self.rasterize_rgba(graph, som, viewport);
+        let png_bytes = encode_rgba_png(width, height, &pixels);
         Ok(RenderedFrame {
             width,
             height,
@@ -565,7 +578,7 @@ impl ZlibStoredWriter {
 }
 
 /// Encodes an RGBA8 pixel buffer (`width * height * 4` bytes) into standard PNG bytes.
-fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let row_bytes = (width as usize) * 4;
     let total_scanline_bytes = (height as usize) * (1 + row_bytes);
 

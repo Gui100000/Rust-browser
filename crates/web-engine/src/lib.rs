@@ -8,6 +8,7 @@
 
 pub mod adblock;
 pub mod backend;
+pub mod capture;
 pub mod diagnostics;
 pub mod dom;
 pub mod js;
@@ -27,6 +28,13 @@ pub use backend::{
     EngineNavigationPolicy, InMemoryMutationJournal, MockWebEngine, MutationJournal,
     PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay, SyncToAsyncEngine, WasmExecutionResult,
     WebEngineBackend, WebEngineError, WebEngineFactory,
+};
+pub use capture::{
+    AspectRatioPreset, CaptureCropSpec, CaptureDeviceProfile, CaptureError, CaptureQuality,
+    GranularScreenshotRequest, GranularScreenshotResult, GranularVideoRequest, HumanZoomRegion,
+    MAX_CAPTURE_DIMENSION, MAX_CAPTURE_TOTAL_PIXELS, MAX_CAPTURE_ZOOM_SCALE,
+    MIN_CAPTURE_ZOOM_SCALE, PixelCropRect, ResolvedCaptureGeometry, ViewportOrientation,
+    crop_and_zoom_rgba, render_granular_screenshot,
 };
 pub use diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,

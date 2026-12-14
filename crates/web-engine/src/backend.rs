@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
+use crate::capture::{
+    CaptureError, GranularScreenshotRequest, GranularScreenshotResult, GranularVideoRequest,
+    ResolvedCaptureGeometry, render_granular_screenshot,
+};
 use crate::diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
 };
@@ -971,6 +975,7 @@ pub struct PureRustWebEngine {
     adblock_enabled: bool,
     navigation_policy: EngineNavigationPolicy,
     viewport_recorder: ViewportRecorder,
+    active_granular_video: Option<GranularVideoRequest>,
 }
 
 impl Default for PureRustWebEngine {
@@ -1019,6 +1024,7 @@ impl PureRustWebEngine {
             adblock_enabled: true,
             navigation_policy: EngineNavigationPolicy::default(),
             viewport_recorder: ViewportRecorder::new(),
+            active_granular_video: None,
         }
     }
 
@@ -1227,7 +1233,96 @@ impl PureRustWebEngine {
     /// Stops the active viewport video recording session and returns the finalized
     /// [`ViewportRecording`].
     pub fn stop_viewport_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
-        self.viewport_recorder.stop()
+        let recording = self.viewport_recorder.stop()?;
+        self.active_granular_video = None;
+        Ok(recording)
+    }
+
+    /// Captures a granular Pure-Rust PNG screenshot with the requested device profile,
+    /// orientation, aspect ratio, dimensions, quality, optional Set-of-Mark overlay, crop region,
+    /// and zoom scale without mutating the engine's active viewport metrics.
+    pub fn capture_granular_screenshot(
+        &self,
+        request: &GranularScreenshotRequest,
+    ) -> Result<GranularScreenshotResult, CaptureError> {
+        let geometry = request.resolve_geometry()?;
+        let (screenshot, _root_hash) =
+            self.render_granular_for_geometry(&geometry, request.include_set_of_mark)?;
+        Ok(screenshot)
+    }
+
+    /// Starts a granular viewport video recording session configured with device profile,
+    /// orientation, aspect ratio, quality, crop, zoom, FPS (`1..=60`), and container format.
+    pub fn start_granular_video_recording(
+        &mut self,
+        request: GranularVideoRequest,
+    ) -> Result<ResolvedCaptureGeometry, CaptureError> {
+        let geometry = request.resolve_geometry()?;
+        let config = request.to_recording_config()?;
+        self.viewport_recorder.start(config)?;
+        self.active_granular_video = Some(request);
+        Ok(geometry)
+    }
+
+    /// Captures a single granular video frame at `elapsed_ms` milliseconds using the active
+    /// [`GranularVideoRequest`] started via [`Self::start_granular_video_recording`].
+    pub fn record_granular_video_frame(
+        &mut self,
+        elapsed_ms: u64,
+    ) -> Result<CaptureOutcome, CaptureError> {
+        let request = self
+            .active_granular_video
+            .ok_or(RecordingError::NotActive)?;
+        let geometry = request.resolve_geometry()?;
+        let (screenshot, semantic_root_hash) =
+            self.render_granular_for_geometry(&geometry, request.include_set_of_mark)?;
+        let outcome = self.viewport_recorder.capture_granular_screenshot(
+            &self.url,
+            semantic_root_hash,
+            screenshot,
+            elapsed_ms,
+        )?;
+        Ok(outcome)
+    }
+
+    /// Stops the active granular video recording session and returns the encoded
+    /// [`ViewportRecording`].
+    pub fn stop_granular_video_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
+        self.stop_viewport_recording()
+    }
+
+    /// Returns the active [`GranularVideoRequest`] if a granular video recording is running.
+    #[must_use]
+    pub const fn active_granular_video_request(&self) -> Option<&GranularVideoRequest> {
+        self.active_granular_video.as_ref()
+    }
+
+    fn render_granular_for_geometry(
+        &self,
+        geometry: &ResolvedCaptureGeometry,
+        include_som: bool,
+    ) -> Result<(GranularScreenshotResult, u64), CaptureError> {
+        let renderer = CpuSoftwareRenderer::new();
+        if geometry.viewport == self.viewport_metrics() {
+            let som = include_som.then(|| {
+                build_set_of_mark_overlay(
+                    &self.graph,
+                    geometry.viewport.width,
+                    geometry.viewport.height,
+                )
+            });
+            let result =
+                render_granular_screenshot(&renderer, &self.graph, som.as_ref(), geometry)?;
+            Ok((result, self.graph.merkle_root_hash()))
+        } else {
+            let bounds = compute_layout_with_scale(&self.dom, geometry.viewport);
+            let graph = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
+            let som = include_som.then(|| {
+                build_set_of_mark_overlay(&graph, geometry.viewport.width, geometry.viewport.height)
+            });
+            let result = render_granular_screenshot(&renderer, &graph, som.as_ref(), geometry)?;
+            Ok((result, graph.merkle_root_hash()))
+        }
     }
 
     /// Translates the engine's current [`SemanticGraph`] via `translation_engine`, enforcing

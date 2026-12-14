@@ -5,10 +5,10 @@ use browser_core::{
     ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
     AuditEventKind, AuditOutcome, ByokProviderRef, CircuitBreakerStatus, ControlMode, CoreError,
     DefaultTaintFirewall, DeviceFormFactor, DisabledTerminalBackend, HandoffReason, HandoffState,
-    HookDecision, InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent, LlmProviderId,
-    NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision, RightsMetadata,
-    RightsPolicyEvaluator, SandboxExecutionPolicy, TabId, TaintDecision, TaintFirewall,
-    TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
+    HookDecision, HumanAuthorizationDecision, InMemoryHookBus, InMemorySkillRegistry,
+    LifecycleEvent, LlmProviderId, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision,
+    RightsMetadata, RightsPolicyEvaluator, SandboxExecutionPolicy, TabId, TaintDecision,
+    TaintFirewall, TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, PlainTextNormalizer};
 use serde_json::json;
@@ -259,6 +259,7 @@ impl GovernanceCore {
                         prompt: reason,
                         actor: Some(actor.clone()),
                         correlation_id: correlation_id.map(str::to_owned),
+                        agent_message: None,
                     }),
                 }
             }
@@ -319,6 +320,7 @@ impl GovernanceCore {
                         prompt: reason,
                         actor: Some(actor.clone()),
                         correlation_id: correlation_id.map(str::to_owned),
+                        agent_message: None,
                     }),
                 }
             }
@@ -367,6 +369,7 @@ impl GovernanceCore {
                     prompt: "Agent repeated 3 actions without DOM/semantic mutation; human handoff required.".to_owned(),
                     actor: Some(actor.clone()),
                     correlation_id: correlation_id.map(str::to_owned),
+                    agent_message: None,
                 }),
             };
         }
@@ -381,6 +384,25 @@ impl GovernanceCore {
         fallback_origin: String,
         fallback_graph: SemanticGraph,
     ) -> HandoffTicket {
+        self.issue_handoff_ticket_with_message(
+            tab_id,
+            reason,
+            local_ui_notice,
+            fallback_origin,
+            fallback_graph,
+            None,
+        )
+    }
+
+    pub(crate) fn issue_handoff_ticket_with_message(
+        &mut self,
+        tab_id: TabId,
+        reason: HandoffReason,
+        local_ui_notice: &str,
+        fallback_origin: String,
+        fallback_graph: SemanticGraph,
+        agent_message: Option<String>,
+    ) -> HandoffTicket {
         let id = self.next_handoff_id;
         self.next_handoff_id = self.next_handoff_id.saturating_add(1);
 
@@ -391,6 +413,7 @@ impl GovernanceCore {
             reason,
             local_ui_notice: local_ui_notice.to_owned(),
             wait_cap_secs: MAX_HANDOFF_WAIT_CAP_SECS,
+            agent_message,
         };
 
         let (pre_handoff_origin, pre_handoff_graph) =
@@ -438,13 +461,16 @@ impl GovernanceCore {
         }
     }
 
-    pub(crate) fn complete_handoff_ticket_for_tab(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn complete_handoff_ticket_with_response(
         &mut self,
         tab_id: TabId,
         post_url: String,
         post_origin: &str,
         post_graph: Option<&SemanticGraph>,
         can_emit: bool,
+        human_decision: Option<HumanAuthorizationDecision>,
+        human_message: Option<String>,
     ) -> Option<SubscriptionEvent> {
         let entry = self.active_handoff_tickets.remove(&tab_id)?;
         let post_diff = post_graph.map(|graph| {
@@ -472,6 +498,8 @@ impl GovernanceCore {
                     post_url
                 },
                 semantic_diff: post_diff.clone(),
+                human_decision,
+                human_message,
             },
         );
         can_emit.then_some(SubscriptionEvent::HandoffResumed {
@@ -627,6 +655,9 @@ impl GovernanceCore {
                 "semantic_diff": semantic_diff_json,
                 "truncated": truncated,
                 "total_changed_nodes": total_changed_nodes,
+                "agent_message": record.ticket.agent_message,
+                "human_decision": record.human_decision,
+                "human_message": record.human_message,
             }),
         }))
     }

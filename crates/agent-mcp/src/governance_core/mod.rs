@@ -15,6 +15,9 @@ mod parsing;
 mod pipeline;
 mod policy;
 mod services;
+mod tab_context;
+
+pub use tab_context::TabContextInspection;
 
 pub(crate) use audit::{audit_outcome_for_error, record_mcp_action_log};
 pub(crate) use handlers::{
@@ -43,6 +46,13 @@ pub(crate) use services::{
     ActiveHandoffEntry, CommittedGroundNav, CompletedHandoffRecord, GateOutcome, GovernanceCore,
     GovernanceServices, HandoffTriggerRequest, PreparedCdpNavigate, PreparedGround,
     PreparedNavigate, PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
+};
+pub(crate) use tab_context::{
+    apply_human_authorization_response_inner, execute_pre_auth_respond,
+    execute_tab_context_inspect, execute_tab_context_selective_copy, execute_tab_context_set_mode,
+    inspect_tab_context_inner, map_tab_context_error, opt_in_unified_shared_inner,
+    parse_optional_auth_message_arg, restore_dual_isolated_inner,
+    selective_copy_human_to_agent_inner,
 };
 
 /// Maximum number of concurrent active MCP resource subscriptions per orchestrator.

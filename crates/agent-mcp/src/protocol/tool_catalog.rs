@@ -223,23 +223,25 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
         ),
         tool_def(
             "pre_auth_check",
-            "Evaluate a candidate origin and action sensitivity against granular pre-authorization grants.",
+            "Evaluate a candidate origin and action sensitivity against granular pre-authorization grants with optional agent_message (<= 1,000 chars).",
             json!({
                 "origin": { "type": "string" },
                 "action_kind": { "type": "string" },
-                "sensitivity": { "type": "string" }
+                "sensitivity": { "type": "string" },
+                "agent_message": { "type": "string", "maxLength": 1000 }
             }),
             &["origin", "action_kind", "sensitivity"],
         ),
         tool_def(
             "pre_auth_grant",
-            "Mint a scoped human pre-authorization grant (strictly requires UserDirect).",
+            "Mint a scoped human pre-authorization grant with optional human_message (<= 1,000 chars; strictly requires UserDirect).",
             json!({
                 "origin": { "type": "string" },
                 "action_kind": { "type": "string" },
                 "duration": { "type": "object" },
                 "max_risk_level": { "type": "string" },
-                "human_rationale": { "type": "string" }
+                "human_rationale": { "type": "string" },
+                "human_message": { "type": "string", "maxLength": 1000 }
             }),
             &[
                 "origin",
@@ -250,10 +252,42 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
             ],
         ),
         tool_def(
+            "pre_auth_respond",
+            "Apply a HumanAuthorizationResponse across all 5 decision variants (allow_once, allow_times, allow_for_session, allow_permanently, deny) with optional human_message (<= 1,000 chars; strictly requires UserDirect).",
+            json!({
+                "scope": { "type": "object" },
+                "max_risk_level": { "type": "string" },
+                "human_rationale": { "type": "string" },
+                "response": { "type": "object" }
+            }),
+            &["max_risk_level", "human_rationale", "response"],
+        ),
+        tool_def(
             "pre_auth_revoke",
             "Revoke a pre-authorization grant by grant_id or session_id (strictly requires UserDirect).",
             json!({ "grant_id": { "type": "string" }, "session_id": { "type": "string" } }),
             &[],
+        ),
+        tool_def(
+            "tab_context_inspect",
+            "Inspect a tab's dual/secondary context isolation mode, partition metadata, risk acknowledgment, and redacted Human->Agent copy audit log without exposing raw secrets.",
+            json!({}),
+            &[],
+        ),
+        tool_def(
+            "tab_context_set_mode",
+            "Switch a tab between dual_isolated and unified_shared (strictly requires UserDirect and explicit risk_acknowledgment for unified_shared; terminal sandbox and HITL gates remain unconditionally enforced).",
+            json!({
+                "mode": { "type": "string", "enum": ["dual_isolated", "unified_shared"] },
+                "risk_acknowledgment": { "type": "string" }
+            }),
+            &["mode"],
+        ),
+        tool_def(
+            "tab_context_selective_copy",
+            "Selectively copy a single setting, cookie partition reference, OAuth handle reference, or storage entry from Human -> Agent context (strictly requires UserDirect).",
+            json!({ "item": { "type": "object" } }),
+            &["item"],
         ),
     ]
 }

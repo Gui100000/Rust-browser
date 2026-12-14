@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use browser_core::{
     ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind, AuditOutcome, AuditRecord,
     AuditSink, BrowserActionLogStore, ControlMode, DeviceFormFactor, HandoffReason,
-    InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry, MerkleCircuitBreaker,
-    NavigationPolicy, PreAuthorizationStore, RightsPolicyEvaluator, SandboxExecutionPolicy, TabId,
-    TaintFirewall, TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
+    HumanAuthorizationDecision, InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry,
+    MerkleCircuitBreaker, NavigationPolicy, PreAuthorizationStore, RightsPolicyEvaluator,
+    SandboxExecutionPolicy, TabContextRegistry, TabId, TaintFirewall, TerminalBackend, TrustLevel,
+    ValidatedUrl, VaultConfig, WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, NormalizedBundle};
 use web_engine::{SemanticDiff, SemanticGraph};
@@ -29,6 +30,7 @@ pub(crate) struct GovernanceServices {
     pub session_handoff_workspace: SessionHandoffWorkspace,
     pub action_log: BrowserActionLogStore,
     pub pre_auth_store: PreAuthorizationStore,
+    pub tab_context_registry: TabContextRegistry,
     pub subscription_events: Mutex<VecDeque<SubscriptionEvent>>,
 }
 
@@ -46,6 +48,7 @@ impl GovernanceServices {
             session_handoff_workspace: SessionHandoffWorkspace::new(),
             action_log: BrowserActionLogStore::new(),
             pre_auth_store: PreAuthorizationStore::new(),
+            tab_context_registry: TabContextRegistry::new(),
             subscription_events: Mutex::new(VecDeque::new()),
         }
     }
@@ -364,6 +367,8 @@ pub(crate) struct CompletedHandoffRecord {
     pub ticket: HandoffTicket,
     pub url: String,
     pub semantic_diff: Option<SemanticDiff>,
+    pub human_decision: Option<HumanAuthorizationDecision>,
+    pub human_message: Option<String>,
 }
 
 /// Instruction emitted by [`GovernanceCore`] when a policy gate, lifecycle hook, sandbox rule,
@@ -374,6 +379,7 @@ pub(crate) struct HandoffTriggerRequest {
     pub prompt: String,
     pub actor: Option<ActorIdentity>,
     pub correlation_id: Option<String>,
+    pub agent_message: Option<String>,
 }
 
 /// Result of a sans-I/O governance check that may either succeed, fail directly, or require a

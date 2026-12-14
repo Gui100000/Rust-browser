@@ -602,6 +602,11 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         if reg.active_tab_id.is_none() {
             reg.active_tab_id = Some(tab_id);
         }
+        drop(reg);
+        let _ = self
+            .services
+            .tab_context_registry
+            .ensure_tab_context(tab_id);
         Ok(())
     }
 
@@ -624,6 +629,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         };
 
         self.services.clear_subscription_events_for_tab(tab_id);
+        let _ = self
+            .services
+            .tab_context_registry
+            .remove_tab_context(tab_id);
 
         // Wake parked waiters strictly outside any registry lock.
         removed.handoff_gate.notify_closed();

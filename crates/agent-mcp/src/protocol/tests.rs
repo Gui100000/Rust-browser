@@ -199,6 +199,7 @@ fn mcp_tool_outcome_and_subscription_event_json_round_trip() {
         reason: HandoffReason::CaptchaDetected,
         local_ui_notice: "Solve CAPTCHA in local browser UI.".to_owned(),
         wait_cap_secs: MAX_HANDOFF_WAIT_CAP_SECS,
+        agent_message: Some("Encountered CAPTCHA on login page; please solve.".to_owned()),
     };
 
     let outcomes = [

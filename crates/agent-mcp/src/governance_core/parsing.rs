@@ -15,7 +15,7 @@ use crate::protocol::{AgentError, MAX_HANDOFF_WAIT_CAP_SECS};
 use crate::rollback::{ActionCheckpointId, RollbackError};
 use crate::session_handoff::{HandoffPacket, SessionHandoffId};
 
-use super::{DEFAULT_MAX_DIFF_NODES, HARD_MAX_DIFF_NODES};
+use super::{DEFAULT_MAX_DIFF_NODES, HARD_MAX_DIFF_NODES, parse_optional_auth_message_arg};
 
 pub(crate) enum ActionLogDeleteTarget {
     Ids(Vec<u64>),
@@ -29,6 +29,7 @@ pub(crate) struct PreAuthCheckRequest {
     pub sensitivity: ActionSensitivity,
     pub actor: Option<String>,
     pub session_id: Option<String>,
+    pub agent_message: Option<String>,
 }
 
 pub(crate) struct PreAuthGrantRequest {
@@ -36,6 +37,7 @@ pub(crate) struct PreAuthGrantRequest {
     pub duration: GrantDuration,
     pub max_risk_level: ActionRiskLevel,
     pub human_rationale: String,
+    pub human_message: Option<String>,
 }
 
 pub(crate) enum PreAuthRevokeTarget {
@@ -307,12 +309,14 @@ pub(crate) fn parse_pre_auth_check_arguments(
                 .to_owned(),
         ),
     };
+    let agent_message = parse_optional_auth_message_arg(arguments, "agent_message")?;
     Ok(PreAuthCheckRequest {
         origin,
         action_kind,
         sensitivity,
         actor,
         session_id,
+        agent_message,
     })
 }
 
@@ -382,11 +386,13 @@ pub(crate) fn parse_pre_auth_grant_arguments(
             )
         })?
         .to_owned();
+    let human_message = parse_optional_auth_message_arg(arguments, "human_message")?;
     Ok(PreAuthGrantRequest {
         scope,
         duration,
         max_risk_level,
         human_rationale,
+        human_message,
     })
 }
 

@@ -6,7 +6,8 @@ use web_engine::{AsyncWebEngineBackend, WebEngineFactory};
 
 use crate::governance_core::{
     GateOutcome, GovernanceCore, SansIoToolOutcome, audit_outcome_for_error, classify_mcp_tool,
-    parse_list_checkpoints_arguments, parse_rollback_arguments, try_execute_privileged_mcp_tool,
+    parse_list_checkpoints_arguments, parse_optional_auth_message_arg, parse_rollback_arguments,
+    try_execute_privileged_mcp_tool,
 };
 use crate::handoff_gate::BoxFuture;
 use crate::protocol::{
@@ -301,6 +302,9 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             None
         };
 
+        let validated_agent_message =
+            parse_optional_auth_message_arg(&call.arguments, "agent_message")?;
+
         let sensitivity = classify_mcp_tool(call.tool_name.as_str());
         if call.tool_name.as_str() != "run_terminal_command" {
             let taint_outcome = self.read_core().evaluate_taint_policy(
@@ -316,7 +320,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 trigger_handoff,
             } = taint_outcome
             {
-                if let Some(trigger) = trigger_handoff {
+                if let Some(mut trigger) = trigger_handoff {
+                    if trigger.agent_message.is_none() {
+                        trigger.agent_message = validated_agent_message.clone();
+                    }
                     self.apply_handoff_trigger(&session, trigger);
                 }
                 return Err(error);
@@ -345,7 +352,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         error,
                         trigger_handoff,
                     } => {
-                        if let Some(trigger) = trigger_handoff {
+                        if let Some(mut trigger) = trigger_handoff {
+                            if trigger.agent_message.is_none() {
+                                trigger.agent_message = validated_agent_message.clone();
+                            }
                             self.apply_handoff_trigger(&session, trigger);
                         }
                         return Err(error);
@@ -553,7 +563,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         error,
                         trigger_handoff,
                     } => {
-                        if let Some(trigger) = trigger_handoff {
+                        if let Some(mut trigger) = trigger_handoff {
+                            if trigger.agent_message.is_none() {
+                                trigger.agent_message = validated_agent_message.clone();
+                            }
                             self.apply_handoff_trigger(&session, trigger);
                         }
                         Err(error)

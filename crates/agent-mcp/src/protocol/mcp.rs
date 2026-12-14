@@ -1,6 +1,7 @@
 use browser_core::{
     ActionLogFileFormat, ActionLogFilter, ActionRiskLevel, ActionSensitivity, ActorIdentity,
-    GrantDuration, HandoffReason, PreAuthorizationScope, TabId, TrustLevel,
+    ControlMode, GrantDuration, HandoffReason, HumanAuthorizationDecision, PreAuthorizationScope,
+    TabId, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
 use web_engine::SemanticDiff;
@@ -67,6 +68,33 @@ pub struct HandoffTicket {
     pub local_ui_notice: String,
     /// Maximum bounded wait duration in seconds (`<= 25`) for `handoff_status` fallback polling.
     pub wait_cap_secs: u64,
+    /// Optional sanitized rationale from the agent (up to 1,000 chars) explaining why it is
+    /// requesting human authorization or proposing fallback alternatives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_message: Option<String>,
+}
+
+/// Structured receipt returned when a human operator resolves a pending handoff using a
+/// [`browser_core::HumanAuthorizationResponse`] (all five [`HumanAuthorizationDecision`] variants
+/// plus optional sanitized `human_message` up to 1,000 chars).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffResolutionReceipt {
+    /// Tab whose pending handoff was resolved.
+    pub tab_id: TabId,
+    /// Identifier of the completed [`HandoffTicket`], if one was active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
+    /// Resulting active [`ControlMode`] after resolution.
+    pub next_mode: ControlMode,
+    /// Explicit human authorization decision (`AllowOnce`, `AllowTimes`, `AllowForSession`,
+    /// `AllowPermanently`, or `Deny`).
+    pub decision: HumanAuthorizationDecision,
+    /// Optional sanitized message from the human operator back to the agent (up to 1,000 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_message: Option<String>,
+    /// Optional sanitized message originally provided by the agent when requesting approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_message: Option<String>,
 }
 
 /// Allowed non-credential input modes for MCP `2026-07-28` `InputRequired` descriptors.
@@ -236,6 +264,10 @@ pub struct McpElicitationRequest {
     /// Optional correlation identifier linking this elicitation to the originating request.
     #[serde(default)]
     pub correlation_id: Option<String>,
+    /// Optional sanitized rationale from the agent (up to 1,000 chars) explaining why it is
+    /// requesting human authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_message: Option<String>,
 }
 
 impl McpElicitationRequest {

@@ -1,6 +1,8 @@
 use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, CoreError, HandoffController,
-    HandoffReason, HandoffResolution, HandoffState, LifecycleEvent, TabId, TrustLevel,
+    HandoffReason, HandoffResolution, HandoffState, HumanAuthorizationDecision,
+    HumanAuthorizationResponse, LifecycleEvent, TabId, TrustLevel, redact_sensitive_text,
+    sanitize_optional_auth_message,
 };
 #[cfg(doc)]
 use browser_core::{AuditSink, NavigationPolicy};
@@ -8,11 +10,11 @@ use web_engine::{SemanticGraph, WebEngineBackend};
 
 use crate::governance_core::{
     GateOutcome, HandoffTriggerRequest, audit_outcome_for_error, extract_origin,
-    validate_resource_uri_prefix,
+    record_mcp_action_log, validate_resource_uri_prefix,
 };
 use crate::protocol::{
-    AgentError, ClientCapabilities, HandoffTicket, McpElicitationRequest, SubscriptionEvent,
-    SubscriptionFilter,
+    AgentError, ClientCapabilities, HandoffResolutionReceipt, HandoffTicket, McpElicitationRequest,
+    SubscriptionEvent, SubscriptionFilter,
 };
 
 use super::SharedStateOrchestrator;
@@ -25,6 +27,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             &trigger.prompt,
             trigger.actor,
             trigger.correlation_id,
+            trigger.agent_message,
         );
     }
 
@@ -74,13 +77,20 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         tab_id: TabId,
         reason: HandoffReason,
         local_ui_notice: &str,
+        agent_message: Option<String>,
     ) -> HandoffTicket {
         let (origin, graph) = self.tabs.get(&tab_id).map_or_else(
             || (String::new(), SemanticGraph::default()),
             |tab| (tab.gov.origin_str().to_owned(), tab.gov.graph_or_default()),
         );
-        self.core
-            .issue_handoff_ticket(tab_id, reason, local_ui_notice, origin, graph)
+        self.core.issue_handoff_ticket_with_message(
+            tab_id,
+            reason,
+            local_ui_notice,
+            origin,
+            graph,
+            agent_message,
+        )
     }
 
     pub(super) fn current_or_issued_ticket_for_waiting(
@@ -97,14 +107,16 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             HandoffState::WaitingForHuman { reason, .. } => reason,
             HandoffState::Active { .. } => HandoffReason::UserRequested,
         };
-        let notice = self
-            .pending_elicitation
-            .as_ref()
-            .map_or("Human intervention required in local browser UI.", |req| {
-                req.prompt.as_str()
-            })
-            .to_owned();
-        self.issue_handoff_ticket(preferred_tab, reason, &notice)
+        let (notice, agent_message) = self.pending_elicitation.as_ref().map_or_else(
+            || {
+                (
+                    "Human intervention required in local browser UI.".to_owned(),
+                    None,
+                )
+            },
+            |req| (req.prompt.clone(), req.agent_message.clone()),
+        );
+        self.issue_handoff_ticket(preferred_tab, reason, &notice, agent_message)
     }
 
     /// Validates a [`SubscriptionFilter`] for MCP `2026-07-28` `subscriptions/listen`.
@@ -244,6 +256,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         prompt: &str,
         actor: Option<ActorIdentity>,
         correlation_id: Option<String>,
+        agent_message: Option<String>,
     ) {
         let entering_waiting =
             !matches!(self.handoff.state(), HandoffState::WaitingForHuman { .. });
@@ -263,8 +276,15 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         for sub in &mut self.subscriptions {
             sub.paused_for_human = true;
         }
-        let _ = self.issue_handoff_ticket(tab_id, reason, prompt);
+        let _ = self.issue_handoff_ticket(tab_id, reason, prompt, agent_message.clone());
         let audit_actor = actor.clone().unwrap_or_default();
+        let audit_summary = match agent_message.as_deref() {
+            Some(msg) => format!(
+                "human handoff triggered ({reason:?}): {prompt}; agent_message={}",
+                redact_sensitive_text(msg)
+            ),
+            None => format!("human handoff triggered ({reason:?}): {prompt}"),
+        };
         self.services.record_audit(
             audit_actor.clone(),
             audit_actor.default_trust_level(),
@@ -272,14 +292,30 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             Some(tab_id),
             AuditEventKind::HandoffTriggered,
             AuditOutcome::HumanApprovalRequired,
-            format!("human handoff triggered ({reason:?}): {prompt}"),
+            audit_summary.clone(),
         );
+        if agent_message.is_some() {
+            let err_hint = AgentError::HumanApprovalRequired(prompt.to_owned());
+            record_mcp_action_log(
+                &self.services.action_log,
+                &audit_actor,
+                self.current_control_mode(),
+                audit_actor.default_trust_level(),
+                Some(tab_id),
+                "handoff_request",
+                None,
+                audit_summary,
+                correlation_id.as_deref(),
+                Some(&err_hint),
+            );
+        }
         self.pending_elicitation = Some(McpElicitationRequest {
             tab_id,
             reason,
             prompt: prompt.to_owned(),
             actor,
             correlation_id,
+            agent_message,
         });
     }
 
@@ -290,7 +326,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     /// or [`Self::resolve_handoff`] completes, and always records an immutable
     /// [`AuditEventKind::HandoffTriggered`] entry on the non-pausable [`AuditSink`].
     pub fn trigger_human_handoff(&mut self, tab_id: TabId, reason: HandoffReason, prompt: &str) {
-        self.trigger_human_handoff_with_context(tab_id, reason, prompt, None, None);
+        self.trigger_human_handoff_with_context(tab_id, reason, prompt, None, None, None);
     }
 
     /// Immediately halts agent execution ("Stop Agent / Take Control"), transitions
@@ -319,7 +355,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         for sub in &mut self.subscriptions {
             sub.paused_for_human = true;
         }
-        let _ = self.issue_handoff_ticket(tab_id, HandoffReason::ManualEmergencyStop, prompt);
+        let _ = self.issue_handoff_ticket(tab_id, HandoffReason::ManualEmergencyStop, prompt, None);
         self.services.record_audit(
             ActorIdentity::Human,
             TrustLevel::UserDirect,
@@ -335,7 +371,50 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             prompt: prompt.to_owned(),
             actor: Some(ActorIdentity::Human),
             correlation_id: None,
+            agent_message: None,
         });
+    }
+
+    /// Resolves a pending [`HandoffState::WaitingForHuman`] pause with a structured
+    /// [`HumanAuthorizationResponse`] (any of the five [`HumanAuthorizationDecision`] variants
+    /// plus optional sanitized `human_message` up to 1,000 chars).
+    ///
+    /// Both `human_decision` and `human_message` are stored on the completed handoff record so
+    /// the agent receives them when calling `resume_handoff`, and any sensitive tokens in
+    /// `human_message` are redacted before recording to [`AuditSink`] and
+    /// [`browser_core::BrowserActionLogStore`].
+    pub fn resolve_handoff_with_response(
+        &mut self,
+        response: HumanAuthorizationResponse,
+        override_mode: Option<ControlMode>,
+    ) -> Result<HandoffResolutionReceipt, AgentError> {
+        response.decision.validate()?;
+        let human_message = sanitize_optional_auth_message(response.human_message.as_deref())?;
+        let resolution = match response.decision {
+            HumanAuthorizationDecision::AllowOnce
+            | HumanAuthorizationDecision::AllowTimes { .. }
+            | HumanAuthorizationDecision::AllowForSession { .. }
+            | HumanAuthorizationDecision::AllowPermanently => HandoffResolution::Approved,
+            HumanAuthorizationDecision::Deny => HandoffResolution::Denied {
+                reason: human_message
+                    .clone()
+                    .or_else(|| Some("human operator denied handoff".to_owned())),
+            },
+        };
+        let (next_mode, tab_id, handoff_id, agent_message) = self.resolve_handoff_inner(
+            resolution,
+            override_mode,
+            Some(response.decision.clone()),
+            human_message.clone(),
+        )?;
+        Ok(HandoffResolutionReceipt {
+            tab_id,
+            handoff_id,
+            next_mode,
+            decision: response.decision,
+            human_message,
+            agent_message,
+        })
     }
 
     /// Resolves a pending [`HandoffState::WaitingForHuman`] pause with an explicit
@@ -352,10 +431,33 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         resolution: HandoffResolution,
         override_mode: Option<ControlMode>,
     ) -> Result<ControlMode, AgentError> {
-        let (pending_tab_id, pending_corr_id) = match self.pending_elicitation.as_ref() {
-            Some(req) => (req.tab_id, req.correlation_id.clone()),
-            None => (self.active_tab_id, None),
-        };
+        let (next_mode, _, _, _) =
+            self.resolve_handoff_inner(resolution, override_mode, None, None)?;
+        Ok(next_mode)
+    }
+
+    fn resolve_handoff_inner(
+        &mut self,
+        resolution: HandoffResolution,
+        override_mode: Option<ControlMode>,
+        human_decision: Option<HumanAuthorizationDecision>,
+        human_message: Option<String>,
+    ) -> Result<(ControlMode, TabId, Option<String>, Option<String>), AgentError> {
+        let (pending_tab_id, pending_corr_id, pending_agent_message) =
+            match self.pending_elicitation.as_ref() {
+                Some(req) => (
+                    req.tab_id,
+                    req.correlation_id.clone(),
+                    req.agent_message.clone(),
+                ),
+                None => (self.active_tab_id, None, None),
+            };
+        let pending_handoff_id = self
+            .core
+            .active_handoff_tickets
+            .get(&pending_tab_id)
+            .or_else(|| self.core.active_handoff_tickets.values().next())
+            .map(|entry| entry.ticket.handoff_id.clone());
 
         let next_mode = match self.handoff.state() {
             HandoffState::WaitingForHuman { previous_mode, .. } => {
@@ -390,16 +492,24 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             HandoffResolution::Approved => AuditOutcome::Approved,
             HandoffResolution::Denied { reason } => AuditOutcome::Denied {
                 reason: reason
-                    .clone()
+                    .as_deref()
+                    .map(redact_sensitive_text)
                     .unwrap_or_else(|| "human operator denied handoff".to_owned()),
             },
             HandoffResolution::Cancelled => AuditOutcome::Denied {
                 reason: "human operator cancelled handoff".to_owned(),
             },
         };
-        let summary = format!("human resolved handoff ({resolution:?}) -> {next_mode:?}");
+        let summary = match human_message.as_deref() {
+            Some(msg) => format!(
+                "human resolved handoff ({resolution:?}, decision={human_decision:?}) -> {next_mode:?}; human_message={}",
+                redact_sensitive_text(msg)
+            ),
+            None => format!("human resolved handoff ({resolution:?}) -> {next_mode:?}"),
+        };
 
-        self.handoff.resolve_from_human(resolution, next_mode)?;
+        self.handoff
+            .resolve_from_human(resolution.clone(), next_mode)?;
         self.services.record_audit(
             ActorIdentity::Human,
             TrustLevel::UserDirect,
@@ -407,8 +517,28 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             Some(pending_tab_id),
             AuditEventKind::HandoffResolved,
             audit_outcome,
-            summary,
+            summary.clone(),
         );
+        if human_decision.is_some() || human_message.is_some() {
+            let denied_err = match resolution {
+                HandoffResolution::Approved => None,
+                HandoffResolution::Denied { .. } | HandoffResolution::Cancelled => Some(
+                    AgentError::TaintDenied("human operator denied handoff".to_owned()),
+                ),
+            };
+            record_mcp_action_log(
+                &self.services.action_log,
+                &ActorIdentity::Human,
+                next_mode,
+                TrustLevel::UserDirect,
+                Some(pending_tab_id),
+                "handoff_resolved",
+                None,
+                summary,
+                pending_corr_id.as_deref(),
+                denied_err.as_ref(),
+            );
+        }
 
         let active_id = self.active_tab_id;
         let engine_url = self.engine.current_url().to_owned();
@@ -446,12 +576,14 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 } else {
                     (String::new(), String::new(), None)
                 };
-            if let Some(event) = self.core.complete_handoff_ticket_for_tab(
+            if let Some(event) = self.core.complete_handoff_ticket_with_response(
                 ticket_tab_id,
                 post_url,
                 &post_origin,
                 post_graph.as_ref(),
                 can_emit,
+                human_decision.clone(),
+                human_message.clone(),
             ) {
                 self.services.enqueue_subscription_event(event);
             }
@@ -463,7 +595,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             }
         }
 
-        Ok(next_mode)
+        Ok((
+            next_mode,
+            pending_tab_id,
+            pending_handoff_id,
+            pending_agent_message,
+        ))
     }
 
     /// Resumes agent execution after human intervention with [`HandoffResolution::Approved`],

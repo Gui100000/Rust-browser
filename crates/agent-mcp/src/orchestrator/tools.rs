@@ -5,10 +5,10 @@ use serde_json::json;
 use web_engine::WebEngineBackend;
 
 use crate::governance_core::{
-    GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome, attach_rollback_notice,
+    GateOutcome, GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome, attach_rollback_notice,
     audit_outcome_for_error, classify_mcp_tool, parse_list_checkpoints_arguments,
-    parse_rollback_arguments, record_mcp_action_log, try_execute_privileged_mcp_tool,
-    validate_resource_uri,
+    parse_optional_auth_message_arg, parse_rollback_arguments, record_mcp_action_log,
+    try_execute_privileged_mcp_tool, validate_resource_uri,
 };
 use crate::protocol::{
     AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
@@ -278,6 +278,29 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             None
         };
 
+        let validated_agent_message =
+            parse_optional_auth_message_arg(&call.arguments, "agent_message")?;
+        fn attach_agent_msg<T>(
+            outcome: GateOutcome<T>,
+            agent_message: Option<&str>,
+        ) -> GateOutcome<T> {
+            match outcome {
+                GateOutcome::Proceed(v) => GateOutcome::Proceed(v),
+                GateOutcome::Reject {
+                    error,
+                    trigger_handoff,
+                } => GateOutcome::Reject {
+                    error,
+                    trigger_handoff: trigger_handoff.map(|mut trigger| {
+                        if trigger.agent_message.is_none() {
+                            trigger.agent_message = agent_message.map(str::to_owned);
+                        }
+                        trigger
+                    }),
+                },
+            }
+        }
+
         let sensitivity = classify_mcp_tool(call.tool_name.as_str());
         if call.tool_name.as_str() != "run_terminal_command" {
             let taint_outcome = self.core.evaluate_taint_policy(
@@ -288,7 +311,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 actor,
                 correlation_id,
             );
-            self.unwrap_gate(taint_outcome)?;
+            self.unwrap_gate(attach_agent_msg(
+                taint_outcome,
+                validated_agent_message.as_deref(),
+            ))?;
         }
 
         match self.core.execute_sans_io_mcp_tool(
@@ -305,7 +331,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 error,
                 trigger_handoff,
             } => {
-                if let Some(trigger) = trigger_handoff {
+                if let Some(mut trigger) = trigger_handoff {
+                    if trigger.agent_message.is_none() {
+                        trigger.agent_message = validated_agent_message.clone();
+                    }
                     self.apply_handoff_trigger(trigger);
                 }
                 return Err(error);
@@ -326,7 +355,10 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     actor,
                     correlation_id,
                 );
-                let prepared = self.unwrap_gate(prep_outcome)?;
+                let prepared = self.unwrap_gate(attach_agent_msg(
+                    prep_outcome,
+                    validated_agent_message.as_deref(),
+                ))?;
 
                 self.engine.navigate(prepared.validated_url.as_str())?;
                 let current_url = self.engine.current_url().to_owned();

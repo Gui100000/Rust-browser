@@ -1,0 +1,378 @@
+//! Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
+
+mod drawers;
+mod input_routing;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+
+use browser_core::{DeviceFormFactor, HandoffState, TabSummary, ViewportSize};
+use serde::{Deserialize, Serialize};
+
+use crate::accessibility::{
+    AccessibilityBridge, FocusState, NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel,
+    UrlBarModel, ViewportAccessibilitySubtree,
+};
+use crate::action_log_ui::ActionLogViewerModel;
+use crate::ai_inspector::AiInspectorModel;
+use crate::browsing::{
+    BookmarksDrawerModel, BrowserDrawerKind, DownloadsDrawerModel, HistoryDrawerModel,
+    TabNavigationState,
+};
+use crate::handoff_ui::HandoffSwitchState;
+use crate::input::{InputEvent, InputOutcome, ShellActionCommand};
+use crate::layout::{ResponsiveLayout, SafeAreaInsets};
+use crate::safety_prompt::SafetyPromptModel;
+use crate::settings::GranularSettingsModel;
+
+/// Minimum logical pixel travel distance required to recognize a directional touch swipe gesture.
+const SWIPE_GESTURE_THRESHOLD_PX: f32 = 48.0;
+
+/// Engine-agnostic, non-blocking compatibility notice surfaced in the UI shell
+/// (for example, unsupported proprietary DRM/EME playback disclosures).
+///
+/// Unlike [`SafetyPromptModel`], compatibility notices never steal keyboard focus and
+/// emit polite live-region announcements ([`crate::accessibility::LivePoliteness::Polite`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityNotice {
+    /// Engine-agnostic identifier of the unsupported feature (e.g., `"com.widevine.alpha"`).
+    pub feature: String,
+    /// Human-readable explanation of the compatibility limitation.
+    pub message: String,
+    /// Explicit non-circumvention disclosure explaining that proprietary DRM is not bypassed.
+    pub non_circumvention_disclosure: String,
+    /// Polite live-region announcement emitted for assistive technologies without moving focus.
+    pub announcement: StatusAnnouncement,
+}
+
+impl CompatibilityNotice {
+    /// Creates a new [`CompatibilityNotice`] with a polite [`StatusAnnouncement`].
+    #[must_use]
+    pub fn new(
+        feature: impl Into<String>,
+        message: impl Into<String>,
+        non_circumvention_disclosure: impl Into<String>,
+    ) -> Self {
+        let feature = feature.into();
+        let message = message.into();
+        let non_circumvention_disclosure = non_circumvention_disclosure.into();
+        let announcement_text =
+            format!("Unsupported feature ({feature}): {message} {non_circumvention_disclosure}");
+        Self {
+            feature,
+            message,
+            non_circumvention_disclosure,
+            announcement: StatusAnnouncement::polite(announcement_text, 0),
+        }
+    }
+
+    /// Returns `true` when two notices carry identical user-facing content,
+    /// ignoring the live-region announcement sequence number.
+    #[must_use]
+    fn matches_content(&self, other: &Self) -> bool {
+        self.feature == other.feature
+            && self.message == other.message
+            && self.non_circumvention_disclosure == other.non_circumvention_disclosure
+            && self.announcement.message == other.announcement.message
+    }
+}
+
+/// Toolkit-agnostic UI shell boundary (`iced`/`egui` wired in Phase 4).
+pub trait UiShell: Send + Sync {
+    /// Recomputes the [`ResponsiveLayout`] after a viewport resize or safe-area change.
+    fn update_viewport(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets);
+    /// Returns the current computed [`ResponsiveLayout`].
+    fn layout(&self) -> ResponsiveLayout;
+    /// Synchronizes the UI handoff switch and live-region announcement from a core [`HandoffState`].
+    fn sync_handoff(&mut self, state: HandoffState);
+    /// Returns the current [`HandoffSwitchState`] view model.
+    fn handoff_switch(&self) -> &HandoffSwitchState;
+    /// Processes an [`InputEvent`] and returns `true` if the shell consumed it.
+    fn handle_input(&mut self, event: InputEvent) -> bool;
+    /// Returns a shared reference to the active [`GranularSettingsModel`].
+    fn settings(&self) -> &GranularSettingsModel;
+    /// Replaces the shell's [`GranularSettingsModel`], sanitizing bounded fields such as `font_scale`.
+    fn update_settings(&mut self, settings: GranularSettingsModel);
+
+    /// Synchronizes open tab metadata into the shell's accessible tree-tab and URL-bar models.
+    fn sync_tabs(&mut self, _tabs: &[TabSummary]) {}
+
+    /// Synchronizes non-blocking compatibility notices into the shell without stealing focus.
+    fn sync_compatibility_notices(&mut self, _notices: Vec<CompatibilityNotice>) {}
+
+    /// Returns the active non-blocking compatibility notices for the current page.
+    fn compatibility_notices(&self) -> &[CompatibilityNotice] {
+        &[]
+    }
+
+    /// Processes an [`InputEvent`] and returns a typed [`InputOutcome`].
+    fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
+        let _ = self.handle_input(event);
+        InputOutcome::Unhandled
+    }
+
+    /// Mounts or replaces the projected web viewport accessibility subtree under the shell's
+    /// viewport landmark, translating viewport-relative bounds into window coordinates.
+    fn mount_viewport_accessibility(&mut self, _subtree: ViewportAccessibilitySubtree) {}
+
+    /// Clears any mounted web viewport accessibility subtree and reconciles focus off removed
+    /// viewport nodes.
+    fn clear_viewport_accessibility(&mut self) {}
+
+    /// Returns the currently mounted web viewport accessibility subtree, if any.
+    fn viewport_accessibility(&self) -> Option<&ViewportAccessibilitySubtree> {
+        None
+    }
+
+    /// Attaches the OS accessibility adapter (e.g., on `Headless -> Gui` hot-swap) and publishes
+    /// the current unified chrome+viewport accessibility tree.
+    fn attach_accessibility_adapter(&mut self) {}
+
+    /// Detaches the OS accessibility adapter (e.g., on `Gui -> Headless` hot-swap) while
+    /// preserving tab state and mounted viewport metadata.
+    fn detach_accessibility_adapter(&mut self) {}
+
+    /// Returns `true` when the OS accessibility adapter is currently attached.
+    fn is_accessibility_attached(&self) -> bool {
+        false
+    }
+}
+
+/// Pure-Rust state-only UI shell suitable for Headless mode and Phase 1 testing.
+///
+/// # Example
+///
+/// ```rust
+/// use browser_core::{ControlMode, HandoffState, TaintDecision, ViewportSize};
+/// use browser_ui::{
+///     ChromeFocusTarget, HeadlessUiShell, InputEvent, InputOutcome, SafetyPromptModel, UiCommand,
+/// };
+///
+/// let mut shell = HeadlessUiShell::new(
+///     ViewportSize::new(1280, 800, 1.0),
+///     HandoffState::Active {
+///         mode: ControlMode::HumanGui,
+///     },
+/// );
+/// let decision = TaintDecision::RequireHumanApproval {
+///     reason: "untrusted form submission".to_owned(),
+/// };
+/// let prompt = SafetyPromptModel::from_taint_decision(&decision, "dom:form#pay").unwrap();
+/// shell.open_safety_prompt(prompt);
+/// assert_eq!(
+///     shell.focus_state().active_target,
+///     ChromeFocusTarget::SafetyPromptAction(0)
+/// );
+/// assert_eq!(
+///     shell.handle_input_command(InputEvent::DismissOverlay),
+///     InputOutcome::Command(UiCommand::DismissSafetyPrompt)
+/// );
+/// assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+/// ```
+pub struct HeadlessUiShell {
+    viewport: ViewportSize,
+    safe_area: SafeAreaInsets,
+    layout: ResponsiveLayout,
+    form_factor_override: Option<DeviceFormFactor>,
+    tab_drawer_open: bool,
+    tab_sidebar_collapsed: bool,
+    navigation_state: TabNavigationState,
+    active_drawer: Option<BrowserDrawerKind>,
+    bookmarks: BookmarksDrawerModel,
+    history: HistoryDrawerModel,
+    downloads: DownloadsDrawerModel,
+    ai_inspector: AiInspectorModel,
+    action_log_viewer: ActionLogViewerModel,
+    pending_shell_commands: Vec<ShellActionCommand>,
+    handoff_switch: HandoffSwitchState,
+    settings: GranularSettingsModel,
+    emergency_stop_triggered: bool,
+    announcement_sequence: u64,
+    latest_announcement: StatusAnnouncement,
+    tab_tree: TabTreeModel,
+    url_bar: UrlBarModel,
+    focus_state: FocusState,
+    active_safety_prompt: Option<SafetyPromptModel>,
+    compatibility_notices: Vec<CompatibilityNotice>,
+    viewport_subtree: Option<ViewportAccessibilitySubtree>,
+    accessibility_attached: bool,
+    accessibility_bridge: Box<dyn AccessibilityBridge>,
+    bridge_publish_count: u64,
+}
+
+impl fmt::Debug for HeadlessUiShell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeadlessUiShell")
+            .field("viewport", &self.viewport)
+            .field("safe_area", &self.safe_area)
+            .field("layout", &self.layout)
+            .field("form_factor_override", &self.form_factor_override)
+            .field("tab_drawer_open", &self.tab_drawer_open)
+            .field("tab_sidebar_collapsed", &self.tab_sidebar_collapsed)
+            .field("navigation_state", &self.navigation_state)
+            .field("active_drawer", &self.active_drawer)
+            .field("bookmarks", &self.bookmarks)
+            .field("history", &self.history)
+            .field("downloads", &self.downloads)
+            .field("ai_inspector", &self.ai_inspector)
+            .field("action_log_viewer", &self.action_log_viewer)
+            .field("pending_shell_commands", &self.pending_shell_commands)
+            .field("handoff_switch", &self.handoff_switch)
+            .field("settings", &self.settings)
+            .field("emergency_stop_triggered", &self.emergency_stop_triggered)
+            .field("announcement_sequence", &self.announcement_sequence)
+            .field("latest_announcement", &self.latest_announcement)
+            .field("tab_tree", &self.tab_tree)
+            .field("url_bar", &self.url_bar)
+            .field("focus_state", &self.focus_state)
+            .field("active_safety_prompt", &self.active_safety_prompt)
+            .field("compatibility_notices", &self.compatibility_notices)
+            .field("viewport_subtree", &self.viewport_subtree)
+            .field("accessibility_attached", &self.accessibility_attached)
+            .field("bridge_publish_count", &self.bridge_publish_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for HeadlessUiShell {
+    /// Clones shell state while attaching a fresh [`NoopAccessibilityBridge`] to the clone.
+    fn clone(&self) -> Self {
+        Self {
+            viewport: self.viewport,
+            safe_area: self.safe_area,
+            layout: self.layout,
+            form_factor_override: self.form_factor_override,
+            tab_drawer_open: self.tab_drawer_open,
+            tab_sidebar_collapsed: self.tab_sidebar_collapsed,
+            navigation_state: self.navigation_state,
+            active_drawer: self.active_drawer,
+            bookmarks: self.bookmarks.clone(),
+            history: self.history.clone(),
+            downloads: self.downloads.clone(),
+            ai_inspector: self.ai_inspector.clone(),
+            action_log_viewer: self.action_log_viewer.clone(),
+            pending_shell_commands: self.pending_shell_commands.clone(),
+            handoff_switch: self.handoff_switch.clone(),
+            settings: self.settings.clone(),
+            emergency_stop_triggered: self.emergency_stop_triggered,
+            announcement_sequence: self.announcement_sequence,
+            latest_announcement: self.latest_announcement.clone(),
+            tab_tree: self.tab_tree.clone(),
+            url_bar: self.url_bar.clone(),
+            focus_state: self.focus_state.clone(),
+            active_safety_prompt: self.active_safety_prompt.clone(),
+            compatibility_notices: self.compatibility_notices.clone(),
+            viewport_subtree: self.viewport_subtree.clone(),
+            accessibility_attached: self.accessibility_attached,
+            accessibility_bridge: Box::new(NoopAccessibilityBridge),
+            bridge_publish_count: 0,
+        }
+    }
+}
+
+impl UiShell for HeadlessUiShell {
+    fn update_viewport(&mut self, viewport: ViewportSize, safe_area: SafeAreaInsets) {
+        self.viewport = viewport;
+        self.safe_area = safe_area;
+        if self.recompute_layout() {
+            self.publish_accessibility_snapshot();
+        }
+    }
+
+    fn layout(&self) -> ResponsiveLayout {
+        self.layout
+    }
+
+    fn sync_handoff(&mut self, state: HandoffState) {
+        let lang = self.settings.sanitized_ui_language();
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        self.handoff_switch = HandoffSwitchState::from_handoff_state_with_sequence_and_lang(
+            state,
+            self.announcement_sequence,
+            lang,
+        );
+        self.latest_announcement = self.handoff_switch.announcement.clone();
+        self.publish_accessibility_snapshot();
+    }
+
+    fn handoff_switch(&self) -> &HandoffSwitchState {
+        &self.handoff_switch
+    }
+
+    fn handle_input(&mut self, event: InputEvent) -> bool {
+        !matches!(self.handle_input_command(event), InputOutcome::Unhandled)
+    }
+
+    fn settings(&self) -> &GranularSettingsModel {
+        &self.settings
+    }
+
+    fn update_settings(&mut self, mut settings: GranularSettingsModel) {
+        settings.font_scale = settings.sanitized_font_scale();
+        settings.ui_language = settings.sanitized_ui_language();
+        let lang = settings.ui_language.clone();
+        self.settings = settings;
+        self.tab_tree.set_lang(&lang);
+        self.url_bar.lang.clone_from(&lang);
+        self.bookmarks.lang.clone_from(&lang);
+        self.history.lang.clone_from(&lang);
+        self.downloads.lang.clone_from(&lang);
+        self.ai_inspector.lang.clone_from(&lang);
+        self.action_log_viewer.lang.clone_from(&lang);
+        self.handoff_switch.set_lang(&lang);
+        if let Some(prompt) = self.active_safety_prompt.as_mut() {
+            prompt.set_lang(&lang);
+        }
+        if let Some(subtree) = self.viewport_subtree.as_mut() {
+            subtree.set_lang(&lang);
+        }
+        for notice in &mut self.compatibility_notices {
+            notice.announcement.lang.clone_from(&lang);
+        }
+        self.latest_announcement.lang.clone_from(&lang);
+        let _ = self.recompute_layout();
+        self.publish_accessibility_snapshot();
+    }
+
+    fn sync_tabs(&mut self, tabs: &[TabSummary]) {
+        Self::sync_tabs(self, tabs);
+    }
+
+    fn sync_compatibility_notices(&mut self, notices: Vec<CompatibilityNotice>) {
+        Self::sync_compatibility_notices(self, notices);
+    }
+
+    fn compatibility_notices(&self) -> &[CompatibilityNotice] {
+        Self::compatibility_notices(self)
+    }
+
+    fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
+        Self::handle_input_command(self, event)
+    }
+
+    fn mount_viewport_accessibility(&mut self, subtree: ViewportAccessibilitySubtree) {
+        Self::mount_viewport_accessibility(self, subtree);
+    }
+
+    fn clear_viewport_accessibility(&mut self) {
+        Self::clear_viewport_accessibility(self);
+    }
+
+    fn viewport_accessibility(&self) -> Option<&ViewportAccessibilitySubtree> {
+        Self::viewport_accessibility(self)
+    }
+
+    fn attach_accessibility_adapter(&mut self) {
+        Self::attach_accessibility_adapter(self);
+    }
+
+    fn detach_accessibility_adapter(&mut self) {
+        Self::detach_accessibility_adapter(self);
+    }
+
+    fn is_accessibility_attached(&self) -> bool {
+        Self::is_accessibility_attached(self)
+    }
+}

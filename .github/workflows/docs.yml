@@ -37,6 +37,10 @@ jobs:
               "README.md",
               "CONTRIBUTING.md",
               "AGENTS.md",
+              "PRIVACY.md",
+              "SECURITY.md",
+              "ACCESSIBILITY.md",
+              "THIRD_PARTY_LICENSES.md",
               "docs/architecture.md",
               "docs/roadmap.md",
               "docs/security.md",
@@ -75,6 +79,10 @@ jobs:
               Path("README.md"),
               Path("CONTRIBUTING.md"),
               Path("AGENTS.md"),
+              Path("PRIVACY.md"),
+              Path("SECURITY.md"),
+              Path("ACCESSIBILITY.md"),
+              Path("THIRD_PARTY_LICENSES.md"),
               *sorted(Path("docs").rglob("*.md")),
               *sorted(Path("crates").glob("*/README.md")),
           ]
@@ -137,7 +145,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Verify README.md sync with Cargo metadata and CLI flags
+      - name: Verify THIRD_PARTY_LICENSES.md freshness
+        run: python3 scripts/generate_third_party_licenses.py --check
+
+      - name: Verify README.md, compliance docs, and PrivacyConfig sync
         run: ./scripts/check_docs_sync.sh
 
       - name: Build workspace rustdoc with warnings denied

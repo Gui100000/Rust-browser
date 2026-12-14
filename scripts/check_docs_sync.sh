@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lightweight documentation sync verification script.
+# Lightweight documentation and compliance sync verification script.
 # Uses `cargo metadata --no-deps --format-version 1` and Python 3 (zero new Cargo deps)
-# to verify that README.md stays aligned with:
+# to verify that the repository stays aligned with:
 #   1. Internal workspace crate dependencies in Cargo.toml manifests
 #   2. Supported CLI flags parsed by crates/browser-app/src/main.rs
 #   3. browser-migrator serialization format claims vs. Cargo dependencies
+#   4. Required root compliance files (PRIVACY.md, SECURITY.md, ACCESSIBILITY.md, THIRD_PARTY_LICENSES.md)
+#   5. PrivacyConfig::default() alignment with crates/web-engine/Cargo.toml default features
+#   6. THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 README_PATH="${1:-$REPO_ROOT/README.md}"
@@ -24,15 +27,17 @@ fi
 
 METADATA_JSON="$(cd "$REPO_ROOT" && cargo metadata --no-deps --format-version 1)"
 
-python3 - "$README_PATH" "$MAIN_RS_PATH" <<'PY' "$METADATA_JSON"
+python3 - "$README_PATH" "$MAIN_RS_PATH" "$REPO_ROOT" <<'PY' "$METADATA_JSON"
 import json
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 readme_path = Path(sys.argv[1])
 main_rs_path = Path(sys.argv[2])
-metadata = json.loads(sys.argv[3])
+repo_root = Path(sys.argv[3])
+metadata = json.loads(sys.argv[4])
 
 readme = readme_path.read_text(encoding="utf-8")
 main_rs = main_rs_path.read_text(encoding="utf-8")
@@ -147,6 +152,81 @@ else:
                     "for its implemented JSON portable bundle support."
                 )
 
+# ---------------------------------------------------------------------------
+# 4. Verify required root compliance files exist and are linked in README.md
+# ---------------------------------------------------------------------------
+compliance_files = [
+    "PRIVACY.md",
+    "SECURITY.md",
+    "ACCESSIBILITY.md",
+    "THIRD_PARTY_LICENSES.md",
+]
+for rel_path in compliance_files:
+    full_path = repo_root / rel_path
+    if not full_path.is_file():
+        errors.append(f"Missing required root compliance document `{rel_path}`.")
+    link_re = re.compile(rf"\]\((?:\./)?{re.escape(rel_path)}(?:#[^)]+)?\)")
+    if not link_re.search(readme):
+        errors.append(
+            f"README.md is missing an internal Markdown link to `{rel_path}`."
+        )
+
+# ---------------------------------------------------------------------------
+# 5. Verify PrivacyConfig::default() aligns with implemented default features
+# ---------------------------------------------------------------------------
+config_rs_path = repo_root / "crates/browser-core/src/config.rs"
+web_engine_toml_path = repo_root / "crates/web-engine/Cargo.toml"
+
+if not config_rs_path.is_file():
+    errors.append("Missing `crates/browser-core/src/config.rs` for PrivacyConfig check.")
+elif not web_engine_toml_path.is_file():
+    errors.append("Missing `crates/web-engine/Cargo.toml` for default feature check.")
+else:
+    web_engine_manifest = tomllib.loads(web_engine_toml_path.read_text(encoding="utf-8"))
+    default_features = set(web_engine_manifest.get("features", {}).get("default", []))
+    adblock_in_default = "adblock" in default_features
+
+    config_rs = config_rs_path.read_text(encoding="utf-8")
+    privacy_default_match = re.search(
+        r"impl\s+Default\s+for\s+PrivacyConfig\s*\{(?P<body>.*?)\n\}",
+        config_rs,
+        re.DOTALL,
+    )
+    if not privacy_default_match:
+        errors.append(
+            "Could not locate `impl Default for PrivacyConfig` in `crates/browser-core/src/config.rs`."
+        )
+    else:
+        body = privacy_default_match.group("body")
+
+        def extract_bool_field(field_name: str) -> bool | None:
+            m = re.search(rf"\b{re.escape(field_name)}\s*:\s*(true|false)\b", body)
+            if not m:
+                return None
+            return m.group(1) == "true"
+
+        adblock_default = extract_bool_field("adblock_enabled")
+        taint_default = extract_bool_field("strict_taint_firewall")
+        dnt_default = extract_bool_field("send_do_not_track")
+
+        if adblock_default is None:
+            errors.append("Could not parse `adblock_enabled` in `PrivacyConfig::default()`.")
+        elif adblock_default != adblock_in_default:
+            errors.append(
+                f"`PrivacyConfig::default().adblock_enabled` is `{adblock_default}`, "
+                f"but `adblock` in `crates/web-engine/Cargo.toml` default features is `{adblock_in_default}`."
+            )
+
+        if taint_default is not True:
+            errors.append(
+                f"`PrivacyConfig::default().strict_taint_firewall` must be `true`, got `{taint_default}`."
+            )
+
+        if dnt_default is not False:
+            errors.append(
+                f"`PrivacyConfig::default().send_do_not_track` must be `false` while outbound HTTP transport is not wired, got `{dnt_default}`."
+            )
+
 if errors:
     print("Documentation sync check FAILED:", file=sys.stderr)
     for err in errors:
@@ -157,6 +237,12 @@ print(
     f"Documentation sync check PASSED "
     f"({len(actual_internal_deps)} workspace crates, "
     f"CLI flags={sorted(parsed_flags)}, "
-    f"browser-migrator toml_dep={has_toml_dep})."
+    f"browser-migrator toml_dep={has_toml_dep}, "
+    f"compliance_docs={len(compliance_files)})."
 )
 PY
+
+# ---------------------------------------------------------------------------
+# 6. Verify THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
+# ---------------------------------------------------------------------------
+python3 "$REPO_ROOT/scripts/generate_third_party_licenses.py" --check

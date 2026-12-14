@@ -45,19 +45,24 @@ pub enum ExecutionMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivacyConfig {
     /// Enables built-in tracker and advertisement blocking when supported by the web engine.
+    ///
+    /// Defaults to `false` because `web-engine`'s `adblock` (`MPL-2.0`) Cargo feature is
+    /// optional and disabled in default builds.
     pub adblock_enabled: bool,
     /// Keeps the taint firewall in strict mode; cannot be disabled via configuration.
     pub strict_taint_firewall: bool,
     /// Sends the `DNT: 1` (Do Not Track) preference header on outbound requests.
+    ///
+    /// Defaults to `false` until Phase 3 wires live outbound HTTP request transport.
     pub send_do_not_track: bool,
 }
 
 impl Default for PrivacyConfig {
     fn default() -> Self {
         Self {
-            adblock_enabled: true,
+            adblock_enabled: false,
             strict_taint_firewall: true,
-            send_do_not_track: true,
+            send_do_not_track: false,
         }
     }
 }
@@ -248,6 +253,23 @@ impl BrowserConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_config_defaults_match_implemented_features() {
+        let privacy = PrivacyConfig::default();
+        assert!(
+            !privacy.adblock_enabled,
+            "adblock_enabled must default to false while web-engine/adblock is an optional feature"
+        );
+        assert!(
+            privacy.strict_taint_firewall,
+            "strict_taint_firewall must default to true and remain enforced"
+        );
+        assert!(
+            !privacy.send_do_not_track,
+            "send_do_not_track must default to false until live outbound HTTP transport is wired"
+        );
+    }
 
     #[test]
     fn toml_round_trip_preserves_config() {

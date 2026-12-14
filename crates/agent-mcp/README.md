@@ -26,8 +26,18 @@ cargo clippy -p agent-mcp --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc -p agent-mcp --no-deps
 ```
 
+## External LLM Data-Sharing & Supply-Chain Boundaries
+
+- **Local-Only Default (Phases 1–2):** `agent-mcp` currently implements in-memory orchestration traits with zero built-in telemetry and no active outbound network transport.
+- **External LLM Payload Transmission (Phase 3+):** When concrete `rmcp`, CDP, or HTTP grounding transports are connected to an external LLM client or hosted AI provider, DOM/ARIA semantic graphs, incremental `SemanticDiff` updates, normalized 4-channel documents, Set-of-Mark overlays, and tool responses may leave the local device. While `HandoffController` is in `HandoffState::WaitingForHuman` (**Zero-Token Sleep**), `SharedStateOrchestrator` unconditionally rejects all tool calls, subscriptions, CDP commands, and grounding requests so no sensitive human session data is emitted.
+- **OS FFI Crate Scope:** Consistent with [`deny.toml`](../../deny.toml), `agent-mcp` and its workspace dependencies contain zero C/C++ `-sys` build or system-library wrappers; only thin standard platform ABI / Wasm binding crates (`libc`, `winapi`, `js-sys`) appear transitively in `Cargo.lock`.
+
 ## Related Documentation
 
+- [`PRIVACY.md`](../../PRIVACY.md)
+- [`SECURITY.md`](../../SECURITY.md)
+- [`ACCESSIBILITY.md`](../../ACCESSIBILITY.md)
+- [`THIRD_PARTY_LICENSES.md`](../../THIRD_PARTY_LICENSES.md)
 - [`docs/architecture.md`](../../docs/architecture.md)
 - [`docs/security.md`](../../docs/security.md)
 - [`docs/roadmap.md`](../../docs/roadmap.md)

@@ -9,7 +9,7 @@ set -euo pipefail
 #   3. browser-migrator serialization format claims vs. Cargo dependencies
 #   4. Required root compliance files (PRIVACY.md, SECURITY.md, ACCESSIBILITY.md, THIRD_PARTY_LICENSES.md)
 #   5. PrivacyConfig::default() alignment with crates/web-engine/Cargo.toml default features
-#   6. repo-state.json, AGENTS.md, and README.md crate-count & milestone freshness alignment
+#   6. repo-state.json, AGENTS.md, README.md, and ADR 0001 crate-count & milestone freshness alignment
 #   7. Workspace crate registry discovery metadata (homepage, documentation, readme, keywords, categories)
 #   8. THIRD_PARTY_LICENSES.md freshness against Cargo.lock / deny.toml
 
@@ -235,7 +235,7 @@ else:
             )
 
 # ---------------------------------------------------------------------------
-# 6. Verify repo-state.json, AGENTS.md, and README.md crate counts & freshness
+# 6. Verify repo-state.json, AGENTS.md, README.md, and ADR 0001 crate counts & freshness
 # ---------------------------------------------------------------------------
 expected_crate_count = len(actual_internal_deps)
 expected_crate_names = sorted(actual_internal_deps.keys())
@@ -299,6 +299,8 @@ agents_row_re = re.compile(
     re.MULTILINE,
 )
 
+adr_0001_rel = "docs/adr/0001-pure-rust-workspace-boundaries.md"
+
 for doc_name, doc_text in (
     ("README.md", readme),
     (
@@ -307,9 +309,15 @@ for doc_name, doc_text in (
         if (repo_root / "AGENTS.md").is_file()
         else None,
     ),
+    (
+        adr_0001_rel,
+        (repo_root / adr_0001_rel).read_text(encoding="utf-8")
+        if (repo_root / adr_0001_rel).is_file()
+        else None,
+    ),
 ):
     if doc_text is None:
-        errors.append(f"Missing `{doc_name}` at repository root.")
+        errors.append(f"Missing `{doc_name}` in repository.")
         continue
     for pat in crate_count_patterns:
         for m in pat.finditer(doc_text):
@@ -326,6 +334,16 @@ for doc_name, doc_text in (
                 f"Cargo workspace ({expected_crate_count} crates): "
                 f"missing={sorted(set(expected_crate_names) - set(agents_crates))}, "
                 f"extra={sorted(set(agents_crates) - set(expected_crate_names))}."
+            )
+    elif doc_name == adr_0001_rel:
+        missing_adr_crates = [
+            f"crates/{crate}"
+            for crate in expected_crate_names
+            if f"`crates/{crate}`" not in doc_text
+        ]
+        if missing_adr_crates:
+            errors.append(
+                f"`{doc_name}` is missing workspace crate path(s): {missing_adr_crates}."
             )
 
 # ---------------------------------------------------------------------------

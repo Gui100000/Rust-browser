@@ -57,6 +57,7 @@ DOC_CRATE_TABLE_ROW_RE = re.compile(
     r"^\|\s*(?:\[)?`crates/([a-z0-9_-]+)`(?:\]\([^)]+\))?\s*\|",
     re.MULTILINE,
 )
+ADR_0001_REL_PATH = "docs/adr/0001-pure-rust-workspace-boundaries.md"
 CI_MATRIX_ENTRY_RE = re.compile(
     r"-\s+crate:\s*([A-Za-z0-9_-]+)\s*\n\s+feature:\s*([A-Za-z0-9_-]+)"
 )
@@ -195,12 +196,12 @@ def parse_workspace_crates(cargo_toml_path: Path) -> list[str]:
 
 
 def _check_doc_crate_counts(repo_root: Path, actual_crates: list[str]) -> list[str]:
-    """Verify README.md and AGENTS.md match the live workspace crate count and member list."""
+    """Verify README.md, AGENTS.md, and ADR 0001 match the live workspace crate count and member list."""
     errors: list[str] = []
     expected_count = len(actual_crates)
     expected_sorted = sorted(actual_crates)
 
-    for doc_name in ("README.md", "AGENTS.md"):
+    for doc_name in ("README.md", "AGENTS.md", ADR_0001_REL_PATH):
         doc_path = repo_root / doc_name
         if not doc_path.is_file():
             errors.append(f"Required documentation file not found at {doc_path}")
@@ -217,15 +218,27 @@ def _check_doc_crate_counts(repo_root: Path, actual_crates: list[str]) -> list[s
                         f"but Cargo.toml has {expected_count} workspace crates"
                     )
 
-        table_crates = sorted(set(DOC_CRATE_TABLE_ROW_RE.findall(text)))
-        if table_crates != expected_sorted:
-            missing = sorted(set(expected_sorted) - set(table_crates))
-            extra = sorted(set(table_crates) - set(expected_sorted))
-            errors.append(
-                f"Workspace crate table drift in {doc_name}: "
-                f"found {len(table_crates)} crates (expected {expected_count}), "
-                f"missing={missing}, extra={extra}"
-            )
+        if doc_name in ("README.md", "AGENTS.md"):
+            table_crates = sorted(set(DOC_CRATE_TABLE_ROW_RE.findall(text)))
+            if table_crates != expected_sorted:
+                missing = sorted(set(expected_sorted) - set(table_crates))
+                extra = sorted(set(table_crates) - set(expected_sorted))
+                errors.append(
+                    f"Workspace crate table drift in {doc_name}: "
+                    f"found {len(table_crates)} crates (expected {expected_count}), "
+                    f"missing={missing}, extra={extra}"
+                )
+        else:
+            missing_paths = [
+                f"crates/{crate}"
+                for crate in expected_sorted
+                if f"`crates/{crate}`" not in text
+            ]
+            if missing_paths:
+                errors.append(
+                    f"Workspace crate member drift in {doc_name}: "
+                    f"missing crate path(s) {missing_paths}"
+                )
 
     return errors
 
@@ -793,6 +806,31 @@ def run_self_test(
         if not any("Crate count drift in AGENTS.md" in err for err in doc_errors):
             failures.append(
                 f"Expected stale crate count error for mutated AGENTS.md, got {doc_errors}"
+            )
+
+        # 4b. ADR 0001 crate-count & workspace member-presence drift check
+        adr_repo = tmp / "adr_0001_drift_repo"
+        _setup_temp_repo_copy(repo_root, adr_repo)
+        adr_path = adr_repo / ADR_0001_REL_PATH
+        adr_text = adr_path.read_text(encoding="utf-8")
+        mutated_adr = adr_text.replace("9-crate", "8-crate", 1).replace(
+            "`crates/browser-app-ffi`", "`crates/removed-ffi`"
+        )
+        adr_path.write_text(mutated_adr, encoding="utf-8")
+        adr_errors = validate_repo_state(
+            adr_repo, adr_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any(f"Crate count drift in {ADR_0001_REL_PATH}" in err for err in adr_errors):
+            failures.append(
+                f"Expected stale crate count error for mutated {ADR_0001_REL_PATH}, got {adr_errors}"
+            )
+        if not any(
+            f"Workspace crate member drift in {ADR_0001_REL_PATH}" in err
+            and "crates/browser-app-ffi" in err
+            for err in adr_errors
+        ):
+            failures.append(
+                f"Expected missing crates/browser-app-ffi error for mutated {ADR_0001_REL_PATH}, got {adr_errors}"
             )
 
         # 5. Stale pre-scaffold claim detection (Markdown)

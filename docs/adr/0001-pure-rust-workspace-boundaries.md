@@ -1,4 +1,4 @@
-# ADR 0001: 8-Crate Pure-Rust Workspace Boundaries & Governance
+# ADR 0001: 9-Crate Pure-Rust Workspace Boundaries & Governance
 
 - **Status:** Accepted
 - **Date:** 2026-12-12
@@ -18,7 +18,7 @@ A monolithic single-crate layout would couple GUI toolkits, desktop filesystem s
 
 ## Decision
 
-We organize [`Cargo.toml`](../../Cargo.toml) as an **8-crate Directed Acyclic Graph (DAG)** with strict dependency boundaries and automated `deny.toml` governance:
+We organize [`Cargo.toml`](../../Cargo.toml) as a **9-crate Directed Acyclic Graph (DAG)** with strict dependency boundaries and automated `deny.toml` governance:
 
 1. **Zero-Internal-Dependency Leaf Crates:**
    - `crates/browser-core` — Domain types, TOML config, `TabManager`, `HandoffController` (Zero-Token Sleep), `MerkleCircuitBreaker`, `DefaultTaintFirewall`, and `DeviceFormFactor`.
@@ -29,8 +29,9 @@ We organize [`Cargo.toml`](../../Cargo.toml) as an **8-crate Directed Acyclic Gr
    - `crates/browser-migrator` (depends on `browser-core`) — Always-available portable JSON bundles (`JsonPortableMigrator`) plus desktop local scraping gated behind `feature = "desktop-profiles"`.
    - `crates/browser-ui` (depends on `browser-core`) — Responsive PC/Tablet/Phone layout, input, handoff switch, settings models, and `UiShell` / `HeadlessUiShell`, decoupled from concrete GUI frameworks until Phase 4.
    - `crates/agent-mcp` (depends on `browser-core`, `file-normalizer`, `web-engine`) — `SharedStateOrchestrator` implementing `McpServerInterface`, `CdpBridge`, and `GroundingEndpoint`.
-3. **Embeddable Composition Root:**
-   - `crates/browser-app` (depends on all 7 other crates) — Exposes `BrowserApp` as a library for Desktop, Android, and iOS host shells alongside a thin desktop CLI binary (`src/main.rs`).
+3. **Embeddable Composition Root & C-ABI Boundary:**
+   - `crates/browser-app` (depends on the 7 core and domain crates) — Exposes `BrowserApp` as a library for Desktop, Android, and iOS host shells alongside a thin desktop CLI binary (`src/main.rs`).
+   - `crates/browser-app-ffi` (depends on `browser-app`, `browser-core`, `browser-ui`) — Panic-safe C-ABI boundary (`rlib`, `staticlib`, `cdylib`) for Desktop, Android, and iOS host shells, confining `unsafe` strictly to validated `extern "C"` entrypoints under scoped `unsafe_op_in_unsafe_fn = "deny"`.
 4. **Automated Governance:**
    - [`deny.toml`](../../deny.toml) enforces permissive licenses, isolated `MPL-2.0` exceptions, banned C/C++ FFI crates, and `crates.io-index`-only sources.
    - All workspace dependencies use `default-features = false` with explicit Pure-Rust feature selection.
@@ -44,7 +45,7 @@ We organize [`Cargo.toml`](../../Cargo.toml) as an **8-crate Directed Acyclic Gr
 - `MPL-2.0` isolation for `adblock` (behind `web-engine/adblock`) and future `symphonia` stays auditable via `cargo deny`.
 
 ### Negative / Trade-offs
-- Requires maintaining trait boundaries and cross-crate DTOs across 8 `Cargo.toml` manifests.
+- Requires maintaining trait boundaries and cross-crate DTOs across 9 `Cargo.toml` manifests.
 - Feature-flag combinations (`--no-default-features`, `--features adblock`) must be tested explicitly in CI.
 
 ## Verification

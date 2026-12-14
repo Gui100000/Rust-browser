@@ -45,20 +45,25 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(rustdoc::broken_intra_doc_links)]
 #![warn(missing_docs)]
 
+/// Runtime-agnostic, cancellation-safe, zero-polling handoff wait gate and `BoxFuture` alias.
+pub mod handoff_gate;
 /// Shared-state orchestrator coordinating MCP, CDP, grounding, per-tab isolation, and safety gates.
 pub mod orchestrator;
 /// Protocol error types, request/response envelopes, and MCP/CDP/grounding trait boundaries.
 pub mod protocol;
 
+pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
 pub use orchestrator::{
     SharedStateOrchestrator, MAX_ACTIVE_HANDOFF_TICKETS, MAX_SUBSCRIPTION_EVENTS,
 };
 pub use protocol::{
-    AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
+    AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface,
+    AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
     GroundingEndpoint, GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor,
     InputRequestMode, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
     McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionEventKind,
-    SubscriptionFilter, MAX_HANDOFF_WAIT_CAP_SECS,
+    SubscriptionFilter, SyncOrchestratorAsyncAdapter, MAX_HANDOFF_WAIT_CAP_SECS,
 };

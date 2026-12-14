@@ -2,6 +2,7 @@
 //! fail-closed taint policy enforcement, Zero-Token Sleep, and anti-loop circuit breaking.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use browser_core::{
     ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
@@ -16,6 +17,7 @@ use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalize
 use serde_json::json;
 use web_engine::{CompatibilityDiagnostic, SemanticDiff, SemanticGraph, WebEngineBackend};
 
+use crate::handoff_gate::HandoffWaitGate;
 use crate::protocol::{
     AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
     GroundingEndpoint, GroundingRequest, GroundingResponse, HandoffTicket, InputRequestDescriptor,
@@ -348,6 +350,7 @@ struct TabRuntimeState {
     last_graph: SemanticGraph,
     last_diff: Option<SemanticDiff>,
     circuit_breaker: MerkleCircuitBreaker,
+    handoff_gate: Arc<HandoffWaitGate>,
 }
 
 impl TabRuntimeState {
@@ -361,6 +364,7 @@ impl TabRuntimeState {
             last_graph: graph,
             last_diff: None,
             circuit_breaker,
+            handoff_gate: Arc::new(HandoffWaitGate::new()),
         }
     }
 
@@ -600,11 +604,13 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             .or_insert_with(|| TabRuntimeState::blank(max_repeats));
     }
 
-    /// Tears down and removes a tab's isolated runtime context.
+    /// Tears down and removes a tab's isolated runtime context, waking any pending
+    /// [`HandoffWaitGate`] waiters for `tab_id` with [`crate::HandoffGateEvent::TabClosed`].
     pub fn close_tab(&mut self, tab_id: TabId) -> Result<(), AgentError> {
-        if self.tabs.remove(&tab_id).is_none() {
+        let Some(removed_tab) = self.tabs.remove(&tab_id) else {
             return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
-        }
+        };
+        removed_tab.handoff_gate.notify_closed();
         self.active_handoff_tickets.remove(&tab_id);
         if self.active_tab_id == tab_id {
             if let Some(&next_id) = self.tabs.keys().next() {
@@ -612,6 +618,16 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             }
         }
         Ok(())
+    }
+
+    /// Returns the per-tab [`HandoffWaitGate`] for `tab_id` so async hosts can await handoff
+    /// resolution with zero polling and without holding a mutable borrow or lock on
+    /// [`SharedStateOrchestrator`].
+    pub fn tab_handoff_gate(&self, tab_id: TabId) -> Result<Arc<HandoffWaitGate>, AgentError> {
+        self.tabs
+            .get(&tab_id)
+            .map(|tab| Arc::clone(&tab.handoff_gate))
+            .ok_or(AgentError::Core(CoreError::TabNotFound(tab_id)))
     }
 
     /// Sets the active target [`TabId`] used when requests omit an explicit `tab_id`.
@@ -1431,6 +1447,9 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             });
         }
         self.handoff.request_human_intervention(reason);
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            tab.handoff_gate.suspend();
+        }
         self.hook_bus.set_paused(true);
         self.subscription_events.clear();
         for sub in &mut self.subscriptions {
@@ -1483,6 +1502,9 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             });
         }
         self.handoff.emergency_stop();
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            tab.handoff_gate.suspend();
+        }
         self.hook_bus.set_paused(true);
         self.subscription_events.clear();
         for sub in &mut self.subscriptions {
@@ -1645,6 +1667,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     tab_id: ticket_tab_id,
                     semantic_diff: post_diff,
                 });
+            }
+        }
+
+        for tab in self.tabs.values() {
+            if tab.handoff_gate.is_suspended() {
+                tab.handoff_gate.notify_resumed();
             }
         }
 

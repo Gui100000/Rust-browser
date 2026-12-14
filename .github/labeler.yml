@@ -1,4 +1,4 @@
-# Auto-label rules for actions/labeler@v5
+# Auto-label rules for actions/labeler@v7
 # Matches the 8-crate workspace layout in Cargo.toml plus repo-level areas.
 
 browser-core:

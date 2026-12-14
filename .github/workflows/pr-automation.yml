@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Label PR by touched crate and path
-        uses: actions/labeler@v5
+        uses: actions/labeler@v7
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           configuration-path: .github/labeler.yml
@@ -107,6 +107,7 @@ jobs:
       (
         contains(github.event.pull_request.labels.*.name, 'auto-merge') ||
         github.event.pull_request.user.login == 'Gui100000' ||
+        github.event.pull_request.user.login == 'google-labs-stitch[bot]' ||
         github.event.pull_request.user.login == 'dependabot[bot]' ||
         github.event.pull_request.user.login == 'renovate[bot]' ||
         github.event.pull_request.user.login == 'github-actions[bot]'

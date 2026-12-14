@@ -22,7 +22,7 @@ Triggers on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `labe
 
 - **Auto-Label PR:** Applies labels based on `.github/labeler.yml` matching all 8 workspace crates (`browser-core`, `web-engine`, `file-normalizer`, `agent-mcp`, `browser-migrator`, `media-describer`, `browser-ui`, `browser-app`) plus `ci`, `docs`, and `dependencies`.
 - **PR Hygiene & Pure-Rust Check:** Ensures PRs have a descriptive title (at least 5 characters, no `WIP`/`TODO` prefix on non-draft PRs) and a non-empty description. When `Cargo.toml`, `Cargo.lock`, or `deny.toml` is modified, posts a single idempotent Pure-Rust & license governance checklist reminder.
-- **Auto-Merge Readiness:** Runs `gh pr merge --auto --squash` on non-draft same-repo PRs labeled `auto-merge` or authored by `@Gui100000`, `dependabot[bot]`, `renovate[bot]`, or `github-actions[bot]`. If repository-level auto-merge is not yet enabled, the workflow logs a notice and exits cleanly without failing.
+- **Auto-Merge Readiness:** Runs `gh pr merge --auto --squash` on non-draft same-repo PRs labeled `auto-merge` or authored by `@Gui100000`, `google-labs-stitch[bot]`, `dependabot[bot]`, `renovate[bot]`, or `github-actions[bot]`. If repository-level auto-merge is not yet enabled, the workflow logs a notice and exits cleanly without failing.
 
 ### 3. `pr-recovery.yml` — On-Demand PR Recovery
 Triggered manually via **Actions -> PR Recovery -> Run workflow** (`workflow_dispatch`).
@@ -44,7 +44,7 @@ Triggers on version tags matching `v*` (e.g., `v0.1.0`).
 ## Repository Hygiene Files (`.github/`)
 
 - **`.github/dependabot.yml`** — Weekly dependency update PRs (Mondays at 09:00 UTC) for `cargo` and `github-actions`, labeled with `dependencies` and `auto-merge`.
-- **`.github/labeler.yml`** — Path-to-label rules consumed by `actions/labeler@v5`.
+- **`.github/labeler.yml`** — Path-to-label rules consumed by `actions/labeler@v7`.
 - **`.github/PULL_REQUEST_TEMPLATE.md`** — PR checklist covering 100% Pure Rust compliance, `deny.toml`, cross-device `--no-default-features` checks, and tests.
 - **`.github/ISSUE_TEMPLATE/bug_report.yml`** & **`feature_request.yml`** — Structured GitHub Issue Forms scoped to the 8-crate workspace.
 - **`.github/CODEOWNERS`** — Routes review ownership to `@Gui100000`.

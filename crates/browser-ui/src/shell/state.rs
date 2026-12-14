@@ -381,6 +381,22 @@ impl HeadlessUiShell {
         self.announcement_sequence
     }
 
+    /// Returns the most recent live-region [`StatusAnnouncement`] emitted by the shell.
+    #[must_use]
+    pub const fn latest_announcement(&self) -> &StatusAnnouncement {
+        &self.latest_announcement
+    }
+
+    /// Publishes a polite live-region status or redacted error announcement on the shell without
+    /// stealing keyboard focus or detaching the active [`AccessibilityBridge`].
+    pub fn announce_polite_status(&mut self, message: impl Into<String>) {
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement =
+            StatusAnnouncement::polite(message, self.announcement_sequence).with_lang(lang);
+        self.publish_accessibility_snapshot();
+    }
+
     /// Synchronizes non-blocking [`CompatibilityNotice`] entries without stealing keyboard focus.
     ///
     /// Increments the shell's live-region `announcement_sequence` only when the notice set

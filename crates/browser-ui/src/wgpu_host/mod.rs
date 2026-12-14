@@ -917,7 +917,7 @@ where
             }
             winit::event::WindowEvent::RedrawRequested => {
                 if let Ok(frame_result) = self.host.render_desktop_gpu_frame(self.shell)
-                    && !frame_result.actions.is_empty()
+                    && should_dispatch_frame_actions(&frame_result, self.shell)
                 {
                     (self.on_frame_actions)(self.shell, &frame_result.actions);
                 }
@@ -925,6 +925,18 @@ where
             _ => {}
         }
     }
+}
+
+/// Returns `true` when the desktop event loop should invoke the application coordinator callback
+/// for a rendered frame: either high-level [`ChromeRenderAction`] items were emitted or the live
+/// [`HeadlessUiShell`] queued one or more [`crate::ShellActionCommand`] items.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[must_use]
+pub(crate) fn should_dispatch_frame_actions(
+    frame_result: &ChromeRenderResult,
+    shell: &HeadlessUiShell,
+) -> bool {
+    !frame_result.actions.is_empty() || !shell.pending_shell_commands().is_empty()
 }
 
 /// Pure-Rust, zero-`unsafe` future poller for one-shot `wgpu` initialization futures

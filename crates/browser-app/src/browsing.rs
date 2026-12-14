@@ -3,8 +3,8 @@
 
 use browser_core::{
     BookmarkEntry as CoreBookmarkEntry, BookmarkId, BookmarkStore, BrowsingHistoryStore, CoreError,
-    DownloadId, DownloadItem as CoreDownloadItem, DownloadRegistry, DownloadState, LifecycleEvent,
-    TabId, TabManager, TrustLevel,
+    DownloadId, DownloadItem as CoreDownloadItem, DownloadRegistry, DownloadState, HistoryEntryId,
+    LifecycleEvent, TabId, TabManager, TrustLevel,
 };
 use browser_ui::browsing::{
     BookmarkEntry as UiBookmarkEntry, BrowserControlCommand, BrowserDrawerKind,
@@ -287,6 +287,33 @@ impl BrowserApp {
         let removed = self.bookmarks.remove(id);
         if removed.is_some() {
             self.sync_bookmarks_drawer();
+        }
+        removed
+    }
+
+    /// Removes a single browsing history visit by [`HistoryEntryId`] and synchronizes the
+    /// History drawer model.
+    pub fn remove_history_entry(&mut self, id: HistoryEntryId) -> bool {
+        let removed = self.browsing_history.delete_entry(id);
+        if removed {
+            self.sync_history_drawer();
+        }
+        removed
+    }
+
+    /// Clears all visits from [`Self::browsing_history_store`] and synchronizes the History
+    /// drawer model.
+    pub fn clear_browsing_history(&mut self) -> usize {
+        let removed = self.browsing_history.clear();
+        self.sync_history_drawer();
+        removed
+    }
+
+    /// Removes a tracked download by [`DownloadId`] and synchronizes the Downloads drawer model.
+    pub fn remove_download(&mut self, id: DownloadId) -> Option<CoreDownloadItem> {
+        let removed = self.downloads.remove(id);
+        if removed.is_some() {
+            self.sync_downloads_drawer();
         }
         removed
     }

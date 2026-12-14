@@ -50,6 +50,11 @@ mod ai_inspector;
 mod audit_file;
 mod bootstrap;
 mod browsing;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub mod desktop_host;
 mod handoff_ui;
 mod mcp_stdio;
 mod media_and_metadata;

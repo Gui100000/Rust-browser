@@ -3,6 +3,8 @@
 **Rust-browser** is designed for hostile web environments where autonomous AI agents share live authenticated sessions with human operators. Security invariants are enforced at the type level in `browser-core`, at the orchestration layer in `agent-mcp`, and at the supply-chain layer in `deny.toml`.
 
 > **Implementation Status:** Core security primitives (`DefaultTaintFirewall`, `MerkleCircuitBreaker`, `HandoffController` Zero-Token Sleep, and `SharedStateOrchestrator` subscription validation) are **Implemented & Verified on `main`**. Concrete network SSRF guards, live per-tab async sandboxing, and OS keyring `zeroize` handling are **Planned (Phases 3–5)**.
+>
+> **Vulnerability Reporting & Compliance Policies:** To report a security vulnerability privately and review response SLAs, see [`SECURITY.md`](../SECURITY.md). For GDPR/CCPA and AI payload disclosures, see [`PRIVACY.md`](../PRIVACY.md). For WCAG 2.2 readiness and third-party license notices, see [`ACCESSIBILITY.md`](../ACCESSIBILITY.md) and [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).
 
 ---
 
@@ -86,12 +88,22 @@ To prevent resource exhaustion and malformed URI injection on MCP resource subsc
 
 ---
 
-## 6. Pure-Rust Supply-Chain Governance (`deny.toml`)
+## 6. External LLM Data-Sharing Boundaries
 
-Supply-chain and memory-safety rules are enforced automatically in CI via [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`cargo-deny` and `cargo-audit`) and configured in [`deny.toml`](../deny.toml):
+Phases 1–2 run strictly locally with zero built-in telemetry and no active outbound network transport. When an operator connects `agent-mcp` (`McpServerInterface`, `CdpBridge`, or `GroundingEndpoint`) to an external LLM client or hosted AI provider in Phase 3+:
 
-- **Zero C/C++ `-sys` FFI:** `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, and `tesseract-sys` are explicitly banned in `[bans]`.
-- **Permissive Licenses Only:** Only `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense` are globally allowed. Copyleft (`GPL`, `AGPL`, `LGPL`) is rejected.
+- **Outbound Payloads:** DOM/ARIA semantic graphs, incremental `SemanticDiff` updates, 4-channel normalized bundles, Set-of-Mark overlays, and tool responses may leave the local device and be processed by the configured external LLM provider.
+- **Mandatory Local Safeguards:** `DefaultTaintFirewall` fails closed on `CredentialAccess` and `PaymentOrDestructive` actions originating from untrusted web content, and `HandoffController` **Zero-Token Sleep** (`WaitingForHuman`) unconditionally blocks all agent emissions while the human interacts with sensitive prompts (CAPTCHAs, 2FA, logins, payments).
+- **Privacy Disclosures:** See [`PRIVACY.md`](../PRIVACY.md) for full GDPR/CCPA controller responsibilities and `PrivacyConfig` default behavior (`adblock_enabled = false`, `send_do_not_track = false`, `strict_taint_firewall = true`).
+
+---
+
+## 7. Pure-Rust Supply-Chain Governance (`deny.toml`)
+
+Supply-chain and memory-safety rules are enforced automatically in CI via [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`cargo-deny`, `cargo-audit`, and license freshness checks) and configured in [`deny.toml`](../deny.toml):
+
+- **Zero C/C++ `-sys` FFI & OS FFI Scope:** `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, and `yeslogic-fontconfig-sys` are explicitly banned in `[bans]`. Thin standard platform ABI and WebAssembly binding crates (`libc`, `winapi`, `js-sys`) remain present transitively in `Cargo.lock` solely for OS syscall and `wasm32` target bindings without compiling or linking external C/C++ libraries.
+- **Permissive Licenses Only:** Only `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense` are globally allowed. Copyleft (`GPL`, `AGPL`, `LGPL`) is rejected. Complete third-party crate attribution is maintained automatically in [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md).
 - **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `[licenses.exceptions]` to `adblock` (optional `web-engine/adblock` feature) and future `symphonia*` audio decoding crates.
 - **Strict Source Pinning:** `[sources]` denies unknown registries and arbitrary git dependencies; only `crates.io-index` is permitted. Wildcard version requirements are denied.
 - **Advisory Scanning:** `cargo-audit` scans `Cargo.lock` against the RustSec advisory database on every PR and push to `main`.

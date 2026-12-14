@@ -197,3 +197,22 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  compliance-and-licenses:
+    name: Compliance Docs, License Notices & PrivacyConfig Sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify THIRD_PARTY_LICENSES.md freshness
+        run: python3 scripts/generate_third_party_licenses.py --check
+
+      - name: Verify compliance docs and PrivacyConfig default alignment
+        run: ./scripts/check_docs_sync.sh

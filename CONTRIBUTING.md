@@ -86,11 +86,12 @@ git status --short
 
 All contributions must comply with [`deny.toml`](./deny.toml):
 
-- **100% Pure Rust:** Do not introduce C/C++ `-sys` crates or FFI traps. `deny.toml` explicitly bans `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, and `tesseract-sys`.
+- **100% Pure Rust & OS FFI Scope:** Do not introduce C/C++ `-sys` crates or FFI traps. `deny.toml` explicitly bans `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, and `yeslogic-fontconfig-sys`. Standard platform ABI and Wasm binding crates (`libc`, `winapi`, `js-sys`) are permitted only as thin transitive OS/Wasm bindings with zero C/C++ build toolchains.
 - **Dependency Hygiene:** Declare dependencies in the root [`Cargo.toml`](./Cargo.toml) with `default-features = false` and enable only the minimal Pure-Rust features required. Wildcard versions are denied.
-- **Permissive Licensing:** Global allowed licenses are `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected.
+- **Permissive Licensing & Attribution:** Global allowed licenses are `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected. Whenever dependencies in `Cargo.lock` change, regenerate [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) using `python3 scripts/generate_third_party_licenses.py`.
 - **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `[licenses.exceptions]` to `adblock` (behind the optional `web-engine/adblock` feature) and future `symphonia*` audio crates (Phase 6). Do not add `MPL-2.0` to the global `allow` list.
 - **Trusted Sources:** Only crates from `https://github.com/rust-lang/crates.io-index` are permitted in `Cargo.lock` (unknown registries and git dependencies are denied).
+- **External LLM Data-Sharing Boundary:** Features that expose page content, normalized bundles, or tool outputs to external LLM/MCP clients must respect Zero-Token Sleep (`WaitingForHuman`), fail-closed taint checks, and the disclosures in [`PRIVACY.md`](./PRIVACY.md).
 
 ---
 
@@ -103,6 +104,10 @@ Before making changes, review:
 - [`docs/security.md`](./docs/security.md) — Taint firewall, anti-loop circuit breaker, Zero-Token Sleep, and supply-chain rules.
 - [`docs/cross-device.md`](./docs/cross-device.md) — PC/Tablet/Phone breakpoints, embeddable library boundary, and platform feature gates.
 - [`docs/adr/0001-pure-rust-workspace-boundaries.md`](./docs/adr/0001-pure-rust-workspace-boundaries.md) — Architectural Decision Record for workspace boundaries.
+- [`PRIVACY.md`](./PRIVACY.md) — Privacy policy, GDPR/CCPA data flows, external LLM data-sharing boundaries, and `PrivacyConfig` defaults.
+- [`SECURITY.md`](./SECURITY.md) — Vulnerability disclosure policy, response SLAs, and supported phase scope.
+- [`ACCESSIBILITY.md`](./ACCESSIBILITY.md) — WCAG 2.2 settings and Phase 4 `AccessKit` accessibility plan.
+- [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) — Auto-generated third-party crate license notices and MPL-2.0 source-availability disclosures.
 
 Never introduce circular dependencies between workspace crates.
 
@@ -136,8 +141,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 5. Build workspace rustdoc with warnings denied
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# 6. Verify README.md sync with Cargo manifests and browser-app CLI flags
+# 6. Verify README.md, compliance docs, THIRD_PARTY_LICENSES.md, and PrivacyConfig defaults
 ./scripts/check_docs_sync.sh
+python3 scripts/generate_third_party_licenses.py --check
 
 # 7. Verify Pure-Rust and license governance
 cargo deny check licenses bans sources

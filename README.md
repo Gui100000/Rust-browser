@@ -22,6 +22,13 @@ A **100% Pure Rust** AI-native hybrid browser designed for **PC, Tablet, and Pho
 - [**docs/adr/0003-pure-rust-policy-and-exception-registry.md**](./docs/adr/0003-pure-rust-policy-and-exception-registry.md) — ADR 0003: Single canonical Pure-Rust & `deny.toml` policy ownership and formal ADR Exception Registry.
 - [**repo-state.json**](./repo-state.json) & [**scripts/audit_repo_state.py**](./scripts/audit_repo_state.py) — Machine-readable workspace state manifest and standalone audit script (refresh `repo-state.json` whenever a PR adds crates, updates workspace milestones, or changes `deny.toml` exceptions).
 
+### Compliance, Legal & Accessibility
+
+- [**PRIVACY.md**](./PRIVACY.md) — Privacy policy, GDPR/CCPA data flows, zero-telemetry disclosure, external LLM data-sharing boundaries, and `PrivacyConfig` default status.
+- [**SECURITY.md**](./SECURITY.md) — Private vulnerability disclosure policy, response SLAs, and supported phase scope.
+- [**ACCESSIBILITY.md**](./ACCESSIBILITY.md) — WCAG 2.2 settings (`AccessibilityConfig`), current Phase 1–2 status, and Phase 4 `AccessKit` native accessibility plan.
+- [**THIRD_PARTY_LICENSES.md**](./THIRD_PARTY_LICENSES.md) — Auto-generated third-party crate license inventory and `MPL-2.0` source-availability notices (`adblock` / planned `symphonia`).
+
 ### Workspace Crate Guides
 
 - [`browser-core`](./crates/browser-core/README.md) — Domain types, TOML config, tab manager, Handoff controller, circuit breaker, taint firewall, and `DeviceFormFactor`.
@@ -104,10 +111,11 @@ The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **
 
 Governance is enforced via [`deny.toml`](./deny.toml) and governed by [ADR 0003](./docs/adr/0003-pure-rust-policy-and-exception-registry.md) (see also [`repo-state.json`](./repo-state.json)):
 
-- **100% Pure Rust:** Zero C/C++ `-sys` crates in `Cargo.lock`. Known FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`) are explicitly denied in `[bans]`.
+- **100% Pure Rust & OS FFI Scope:** Zero C/C++ `-sys` build or system-library wrappers in `Cargo.lock`. Known FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`) are explicitly denied in `[bans]`. Thin standard platform ABI and WebAssembly binding crates (`libc`, `winapi`, `js-sys`) remain present transitively for OS syscalls and `wasm32` targets without introducing C/C++ build toolchains.
 - **Dependency Hygiene:** Workspace dependencies use `default-features = false` with minimal Pure-Rust features enabled explicitly.
-- **Permissive Licensing:** Only `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense` are globally allowed. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected.
+- **Permissive Licensing:** Only `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense` are globally allowed. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected. See [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) for the complete crate inventory.
 - **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `deny.toml` `[licenses.exceptions]` for optional adblock (`adblock`) and future audio (`symphonia`) components only.
+- **External LLM Data-Sharing Boundary:** Phases 1–2 run strictly locally with zero built-in telemetry and no active outbound network transport. When connected to an external MCP, CDP, or grounding LLM client (Phase 3+), DOM/ARIA semantic graphs, normalized 4-channel bundles, and Set-of-Mark overlays may be transmitted to the operator's configured external LLM provider; **Zero-Token Sleep** (`WaitingForHuman`) halts all agent emissions during human intervention. See [`PRIVACY.md`](./PRIVACY.md) and [`docs/security.md`](./docs/security.md).
 
 ---
 
@@ -137,8 +145,11 @@ cargo run -p browser-app
 #   Rust-browser Phase 1 initialized | host=Desktop mode=Headless layout=DesktopMultiPane tabs=1 desktop_profiles=true handoff="Headless Grounding"
 cargo run -p browser-app -- --headless
 
-# Verify README documentation stays synced with Cargo manifests and browser-app CLI
+# Verify README documentation, compliance docs, and PrivacyConfig defaults stay synced
 ./scripts/check_docs_sync.sh
+
+# Verify THIRD_PARTY_LICENSES.md matches Cargo.lock and deny.toml
+python3 scripts/generate_third_party_licenses.py --check
 
 # Verify repo-state.json alignment with Cargo.toml, governance files, and deny.toml
 python3 scripts/audit_repo_state.py

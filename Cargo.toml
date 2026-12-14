@@ -34,6 +34,7 @@ thiserror = { version = "2.0", default-features = false, features = ["std"] }
 
 # Phase 2 Pure-Rust web engine & document normalization dependencies
 html5ever = { version = "0.40", default-features = false }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size"] }
 boa_engine = { version = "0.22", default-features = false }
 wasmi = { version = "2.0", default-features = false, features = ["std", "validate"] }

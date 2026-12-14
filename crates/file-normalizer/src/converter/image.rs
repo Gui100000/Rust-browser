@@ -1,11 +1,31 @@
+use miniz_oxide::inflate::TINFLStatus;
+
+use super::read_u32_be;
 use super::types::{ConversionError, ConversionLimits, PNG_SIGNATURE};
-use super::{read_u16_le, read_u32_be};
 
-/// Maximum payload length for a single RFC 1951 Deflate stored block (`u16::MAX`).
-const MAX_DEFLATE_STORED_BLOCK: usize = 65_535;
+/// Fast RFC 1950 zlib DEFLATE compression level (`1..=3` balances speed and high ratio).
+const PNG_DEFLATE_LEVEL: u8 = 2;
 
-/// Adler-32 prime modulus (RFC 1950).
-const ADLER32_MOD: u32 = 65_521;
+/// Precomputed 256-entry IEEE 802.3 CRC-32 lookup table (polynomial `0xEDB88320`).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 // ---------------------------------------------------------------------------
 // Image Conversions: RawRgba <-> Ppm (P6) <-> Png
@@ -175,11 +195,8 @@ fn next_ppm_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Conv
 fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -199,6 +216,15 @@ pub(super) fn encode_rgba_png(
     rgba: &[u8],
     limits: ConversionLimits,
 ) -> Result<Vec<u8>, ConversionError> {
+    let expected_rgba = checked_pixel_bytes(width, height, 4, limits.max_dimension)?;
+    if rgba.len() != expected_rgba {
+        return Err(ConversionError::MalformedInput(format!(
+            "RGBA pixel buffer length {} does not match {}x{}x4 ({expected_rgba} bytes)",
+            rgba.len(),
+            width,
+            height
+        )));
+    }
     let row_bytes = (width as usize)
         .checked_mul(4)
         .ok_or_else(|| ConversionError::MalformedInput("PNG row width overflow".to_owned()))?;
@@ -206,60 +232,31 @@ pub(super) fn encode_rgba_png(
         .checked_mul(row_bytes.saturating_add(1))
         .ok_or_else(|| ConversionError::MalformedInput("PNG scanline size overflow".to_owned()))?;
 
-    let blocks = (total_scanlines / MAX_DEFLATE_STORED_BLOCK) + 1;
-    let estimated = total_scanlines
-        .saturating_add(blocks.saturating_mul(5))
-        .saturating_add(64);
-    if estimated > limits.max_output_bytes {
+    let mut scanlines = Vec::with_capacity(total_scanlines);
+    let first_pixel_len = row_bytes.min(4);
+    for y in 0..(height as usize) {
+        let start = y * row_bytes;
+        let row = &rgba[start..start + row_bytes];
+        // Filter type 1 (Sub): each byte stores `raw[x] - raw[x - 4] (mod 256)`.
+        scanlines.push(1u8);
+        scanlines.extend_from_slice(&row[..first_pixel_len]);
+        for i in first_pixel_len..row_bytes {
+            scanlines.push(row[i].wrapping_sub(row[i - 4]));
+        }
+    }
+
+    let idat_payload = miniz_oxide::deflate::compress_to_vec_zlib(&scanlines, PNG_DEFLATE_LEVEL);
+    let total_png_bytes = (8 + 25 + 12 + 12usize)
+        .checked_add(idat_payload.len())
+        .ok_or_else(|| ConversionError::MalformedInput("PNG output size overflow".to_owned()))?;
+    if total_png_bytes > limits.max_output_bytes {
         return Err(ConversionError::OutputTooLarge {
-            actual: estimated,
+            actual: total_png_bytes,
             max: limits.max_output_bytes,
         });
     }
 
-    let mut zlib = Vec::with_capacity(total_scanlines + blocks * 5 + 6);
-    zlib.push(0x78);
-    zlib.push(0x01);
-
-    let mut pending = Vec::with_capacity(total_scanlines.min(MAX_DEFLATE_STORED_BLOCK));
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-
-    let mut push_zlib = |mut data: &[u8]| {
-        while !data.is_empty() {
-            if pending.len() == MAX_DEFLATE_STORED_BLOCK {
-                let len = pending.len() as u16;
-                zlib.push(0x00);
-                zlib.extend_from_slice(&len.to_le_bytes());
-                zlib.extend_from_slice(&(!len).to_le_bytes());
-                zlib.extend_from_slice(&pending);
-                pending.clear();
-            }
-            let take = (MAX_DEFLATE_STORED_BLOCK - pending.len()).min(data.len());
-            let slice = &data[..take];
-            pending.extend_from_slice(slice);
-            for &b in slice {
-                s1 = (s1 + u32::from(b)) % ADLER32_MOD;
-                s2 = (s2 + s1) % ADLER32_MOD;
-            }
-            data = &data[take..];
-        }
-    };
-
-    for y in 0..(height as usize) {
-        push_zlib(&[0u8]);
-        let start = y * row_bytes;
-        push_zlib(&rgba[start..start + row_bytes]);
-    }
-    let len = pending.len() as u16;
-    zlib.push(0x01);
-    zlib.extend_from_slice(&len.to_le_bytes());
-    zlib.extend_from_slice(&(!len).to_le_bytes());
-    zlib.extend_from_slice(&pending);
-    let adler = (s2 << 16) | s1;
-    zlib.extend_from_slice(&adler.to_be_bytes());
-
-    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    let mut png = Vec::with_capacity(total_png_bytes);
     png.extend_from_slice(&PNG_SIGNATURE);
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
@@ -267,7 +264,7 @@ pub(super) fn encode_rgba_png(
     ihdr[8] = 8; // bit depth 8
     ihdr[9] = 6; // color type 6 (RGBA)
     write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IDAT", &idat_payload);
     write_png_chunk(&mut png, b"IEND", &[]);
     Ok(png)
 }
@@ -391,7 +388,7 @@ pub(super) fn decode_png_to_rgba(
         ));
     }
 
-    let raw_scanlines = decode_zlib_stored(&idat, expected_scanlines)?;
+    let raw_scanlines = decode_zlib_stream(&idat, expected_scanlines)?;
     if raw_scanlines.len() != expected_scanlines {
         return Err(ConversionError::MalformedInput(format!(
             "PNG decompressed scanline size {} does not match expected {expected_scanlines}",
@@ -454,7 +451,7 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn decode_zlib_stored(zlib: &[u8], max_out: usize) -> Result<Vec<u8>, ConversionError> {
+fn decode_zlib_stream(zlib: &[u8], max_out: usize) -> Result<Vec<u8>, ConversionError> {
     if zlib.len() < 6 {
         return Err(ConversionError::MalformedInput(
             "zlib stream too short".to_owned(),
@@ -473,76 +470,14 @@ fn decode_zlib_stored(zlib: &[u8], max_out: usize) -> Result<Vec<u8>, Conversion
         ));
     }
 
-    let mut pos = 2usize;
-    let mut out = Vec::new();
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-
-    loop {
-        if pos >= zlib.len().saturating_sub(4) {
-            return Err(ConversionError::MalformedInput(
-                "truncated deflate stream".to_owned(),
-            ));
-        }
-        let header = zlib[pos];
-        pos += 1;
-        let bfinal = (header & 0x01) != 0;
-        let btype = (header >> 1) & 0x03;
-        if btype != 0 {
-            return Err(ConversionError::MalformedInput(
-                "Pure-Rust PNG decoder supports uncompressed stored-block zlib streams only"
-                    .to_owned(),
-            ));
-        }
-        if pos.saturating_add(4) > zlib.len().saturating_sub(4) {
-            return Err(ConversionError::MalformedInput(
-                "truncated deflate stored block header".to_owned(),
-            ));
-        }
-        let len = read_u16_le(zlib, pos)?;
-        let nlen = read_u16_le(zlib, pos + 2)?;
-        if len != !nlen {
-            return Err(ConversionError::MalformedInput(
-                "deflate stored block LEN/NLEN mismatch".to_owned(),
-            ));
-        }
-        pos += 4;
-        let len_usize = usize::from(len);
-        if pos.saturating_add(len_usize) > zlib.len().saturating_sub(4) {
-            return Err(ConversionError::MalformedInput(
-                "deflate stored block extends past stream".to_owned(),
-            ));
-        }
-        if out.len().saturating_add(len_usize) > max_out {
-            return Err(ConversionError::OutputTooLarge {
-                actual: out.len().saturating_add(len_usize),
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(zlib, max_out).map_err(|err| {
+        if err.status == TINFLStatus::HasMoreOutput {
+            ConversionError::OutputTooLarge {
+                actual: max_out.saturating_add(1),
                 max: max_out,
-            });
+            }
+        } else {
+            ConversionError::MalformedInput(format!("zlib decompression failed: {err}"))
         }
-        let block = &zlib[pos..pos + len_usize];
-        out.extend_from_slice(block);
-        for &b in block {
-            s1 = (s1 + u32::from(b)) % ADLER32_MOD;
-            s2 = (s2 + s1) % ADLER32_MOD;
-        }
-        pos += len_usize;
-        if bfinal {
-            break;
-        }
-    }
-
-    if pos.saturating_add(4) > zlib.len() {
-        return Err(ConversionError::MalformedInput(
-            "missing zlib Adler-32 checksum".to_owned(),
-        ));
-    }
-    let expected_adler = read_u32_be(zlib, pos)?;
-    let actual_adler = (s2 << 16) | s1;
-    if actual_adler != expected_adler {
-        return Err(ConversionError::MalformedInput(
-            "zlib Adler-32 checksum mismatch".to_owned(),
-        ));
-    }
-
-    Ok(out)
+    })
 }

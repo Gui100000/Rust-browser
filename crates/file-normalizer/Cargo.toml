@@ -23,6 +23,7 @@ ocr = ["dep:ocrs"]
 
 [dependencies]
 browser-core = { path = "../browser-core", default-features = false }
+miniz_oxide.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

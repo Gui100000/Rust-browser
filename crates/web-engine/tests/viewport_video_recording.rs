@@ -387,14 +387,14 @@ fn hard_frame_duration_and_byte_limits_are_strictly_enforced() {
     // 3. max_bytes hard budget enforcement.
     let mut byte_rec = ViewportRecorder::new();
     byte_rec
-        .start(VideoRecordingConfig::default().with_max_bytes(512))
+        .start(VideoRecordingConfig::default().with_max_bytes(256))
         .expect("start");
     let err = byte_rec
         .capture_frame(&mut engine, 0)
-        .expect_err("64x64 RGBA PNG exceeds 512-byte budget");
+        .expect_err("64x64 RGBA PNG plus AVI overhead exceeds 256-byte budget");
     assert!(matches!(
         err,
-        RecordingError::ByteBudgetExceeded { max_bytes: 512, .. }
+        RecordingError::ByteBudgetExceeded { max_bytes: 256, .. }
     ));
     assert_eq!(byte_rec.captured_frame_count(), 0);
     let _ = byte_rec.stop().expect("stop after byte budget rejection");
@@ -442,4 +442,241 @@ fn mock_web_engine_supports_default_record_viewport_frame_into() {
     assert_eq!(recording.width, 1280);
     assert_eq!(recording.height, 720);
     assert_eq!(recording.frames[0].som_marker_count, 1);
+}
+
+#[test]
+fn compressed_720p_png_fits_30_plus_unique_frames_inside_default_recording_budget() {
+    use web_engine::{
+        CpuSoftwareRenderer, DEFAULT_MAX_RECORDING_BYTES, LayoutViewport, ScreenshotRenderer,
+    };
+
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(1280, 720);
+    engine.load_html(
+        "https://example.org/dashboard",
+        r#"<html><body>
+            <header style="width: 1280px; height: 64px;"><nav><a href="/home">Home</a></nav></header>
+            <main style="width: 1200px; height: 600px;">
+                <h1>Dashboard</h1>
+                <button style="width: 160px; height: 40px;">Action 0</button>
+            </main>
+        </body></html>"#,
+    );
+
+    let graph = engine.extract_semantic_graph();
+    let som = engine.capture_set_of_mark(1280, 720);
+    let rendered = CpuSoftwareRenderer::new()
+        .render_png(
+            &graph,
+            Some(&som),
+            LayoutViewport::from_dimensions(1280, 720),
+        )
+        .expect("720p render");
+    assert!(
+        rendered.png_bytes.len() < 512 * 1024,
+        "720p PNG payload must shrink well below 512 KiB, got {} bytes",
+        rendered.png_bytes.len()
+    );
+
+    let mut recorder = ViewportRecorder::new();
+    recorder
+        .start(
+            VideoRecordingConfig::default()
+                .with_max_frames(64)
+                .with_max_bytes(DEFAULT_MAX_RECORDING_BYTES)
+                .with_set_of_mark(true),
+        )
+        .expect("start 720p recording");
+
+    for idx in 0..32u64 {
+        let width_px = 140 + (idx % 16) * 12;
+        engine.load_html(
+            "https://example.org/dashboard",
+            &format!(
+                r#"<html><body>
+                    <header style="width: 1280px; height: 64px;"><nav><a href="/step/{idx}">Step {idx}</a></nav></header>
+                    <main style="width: 1200px; height: 600px;">
+                        <h1>Dashboard Step {idx}</h1>
+                        <button style="width: {width_px}px; height: 40px;">Action {idx}</button>
+                    </main>
+                </body></html>"#
+            ),
+        );
+        let outcome = recorder
+            .capture_frame(&mut engine, idx * 100)
+            .expect("unique 720p frame must fit in DEFAULT_MAX_RECORDING_BYTES");
+        assert!(matches!(outcome, CaptureOutcome::Captured { .. }));
+    }
+
+    let recording = recorder.stop().expect("stop 720p recording");
+    assert_eq!(recording.frame_count, 32);
+    assert!(recording.container_bytes.len() <= DEFAULT_MAX_RECORDING_BYTES);
+}
+
+#[test]
+fn static_frames_deduplicate_before_rendering_in_capture_frame_and_granular_video() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use web_engine::{
+        CaptureDeviceProfile, CompatibilityDiagnostic, EngineError, GranularVideoRequest,
+        RenderedFrame, SemanticGraph, SetOfMarkOverlay, ViewportOrientation,
+    };
+
+    struct CountingEngine {
+        inner: PureRustWebEngine,
+        render_calls: AtomicUsize,
+    }
+
+    impl WebEngineBackend for CountingEngine {
+        fn navigate(&mut self, url: &str) -> Result<(), EngineError> {
+            self.inner.navigate(url)
+        }
+        fn current_url(&self) -> &str {
+            self.inner.current_url()
+        }
+        fn extract_semantic_graph(&self) -> SemanticGraph {
+            self.inner.extract_semantic_graph()
+        }
+        fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError> {
+            self.inner.evaluate_script(script)
+        }
+        fn capture_set_of_mark(&self, w: u32, h: u32) -> SetOfMarkOverlay {
+            self.inner.capture_set_of_mark(w, h)
+        }
+        fn diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
+            self.inner.diagnostics()
+        }
+        fn viewport_dimensions(&self) -> (u32, u32) {
+            self.inner.viewport_dimensions()
+        }
+        fn semantic_root_hash(&self) -> u64 {
+            self.inner.semantic_root_hash()
+        }
+        fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
+            self.render_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.render_viewport_png(include_som)
+        }
+    }
+
+    // 1. ViewportRecorder::capture_frame with 20 consecutive static frames invokes render only once.
+    let mut inner = PureRustWebEngine::new();
+    inner.set_viewport(640, 360);
+    inner.load_html(
+        "https://example.org/static",
+        r#"<html><body><button style="width: 120px; height: 36px;">Idle</button></body></html>"#,
+    );
+    let mut counting = CountingEngine {
+        inner,
+        render_calls: AtomicUsize::new(0),
+    };
+
+    let mut recorder = ViewportRecorder::new();
+    recorder
+        .start(
+            VideoRecordingConfig::default()
+                .with_fps(10)
+                .with_max_frames(5)
+                .with_max_duration_ms(5_000)
+                .with_deduplicate_unchanged_frames(true),
+        )
+        .expect("start");
+
+    assert!(matches!(
+        recorder.capture_frame(&mut counting, 0).expect("initial"),
+        CaptureOutcome::Captured { frame_index: 0, .. }
+    ));
+    for step in 1..=20u64 {
+        let outcome = recorder
+            .capture_frame(&mut counting, step * 100)
+            .expect("static frame");
+        assert!(matches!(
+            outcome,
+            CaptureOutcome::Deduplicated { frame_index: 0, .. }
+        ));
+    }
+    assert_eq!(
+        counting.render_calls.load(Ordering::SeqCst),
+        1,
+        "20 static frames must deduplicate before calling render_viewport_png"
+    );
+
+    // Verify error semantics remain intact on the pre-render fast path.
+    assert_eq!(
+        recorder.capture_frame(&mut counting, 1_900),
+        Err(RecordingError::NonMonotonicTimestamp {
+            elapsed_ms: 1_900,
+            last_timestamp_ms: 2_000,
+        })
+    );
+    assert_eq!(
+        recorder.capture_frame(&mut counting, 5_001),
+        Err(RecordingError::DurationLimitExceeded {
+            elapsed_ms: 5_001,
+            max_duration_ms: 5_000,
+        })
+    );
+    counting.inner.set_viewport(320, 180);
+    assert_eq!(
+        recorder.capture_frame(&mut counting, 2_100),
+        Err(RecordingError::DimensionMismatch {
+            expected_width: 640,
+            expected_height: 360,
+            actual_width: 320,
+            actual_height: 180,
+        })
+    );
+    assert_eq!(
+        counting.render_calls.load(Ordering::SeqCst),
+        1,
+        "error paths must reject before rendering"
+    );
+
+    let rec = recorder.stop().expect("stop");
+    assert_eq!(rec.frame_count, 1);
+    assert_eq!(rec.deduplicated_frame_count, 20);
+
+    // 2. PureRustWebEngine::record_granular_video_frame at custom mobile geometry deduplicates
+    //    20 consecutive static frames without re-running layout or rendering.
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(1280, 720);
+    engine.load_html(
+        "https://example.org/mobile",
+        r#"<html><body><main style="width: 360px; height: 640px;"><button style="width: 140px; height: 44px;">Tap</button></main></body></html>"#,
+    );
+    let granular_req = GranularVideoRequest::for_device(CaptureDeviceProfile::Phone)
+        .with_orientation(ViewportOrientation::Portrait)
+        .with_fps(10)
+        .with_deduplicate_unchanged_frames(true);
+    engine
+        .start_granular_video_recording(granular_req)
+        .expect("start granular");
+
+    assert!(matches!(
+        engine.record_granular_video_frame(0).expect("granular 0"),
+        CaptureOutcome::Captured { frame_index: 0, .. }
+    ));
+    for step in 1..=20u64 {
+        let outcome = engine
+            .record_granular_video_frame(step * 100)
+            .expect("granular static");
+        assert!(matches!(
+            outcome,
+            CaptureOutcome::Deduplicated { frame_index: 0, .. }
+        ));
+    }
+    // Mutating the DOM invalidates dom_revision and triggers a fresh frame capture.
+    engine.load_html(
+        "https://example.org/mobile",
+        r#"<html><body><main style="width: 360px; height: 640px;"><button style="width: 200px; height: 44px;">Tapped!</button></main></body></html>"#,
+    );
+    assert!(matches!(
+        engine
+            .record_granular_video_frame(2_100)
+            .expect("granular changed"),
+        CaptureOutcome::Captured { frame_index: 1, .. }
+    ));
+    let granular_rec = engine
+        .stop_granular_video_recording()
+        .expect("stop granular");
+    assert_eq!(granular_rec.frame_count, 2);
+    assert_eq!(granular_rec.deduplicated_frame_count, 20);
 }

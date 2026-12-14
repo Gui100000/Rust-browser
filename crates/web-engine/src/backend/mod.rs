@@ -495,6 +495,17 @@ pub trait WebEngineBackend: Send + Sync {
         })
     }
 
+    /// Returns the logical `(width, height)` pixel dimensions of the current viewport.
+    fn viewport_dimensions(&self) -> (u32, u32) {
+        let default = LayoutViewport::default();
+        (default.width, default.height)
+    }
+
+    /// Returns the deterministic Merkle root hash of the current [`SemanticGraph`].
+    fn semantic_root_hash(&self) -> u64 {
+        self.extract_semantic_graph().merkle_root_hash()
+    }
+
     /// Renders the current viewport to a PNG [`RenderedFrame`] using the GPU-free
     /// [`CpuSoftwareRenderer`], optionally overlaying Set-of-Mark visual grounding badges.
     fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {

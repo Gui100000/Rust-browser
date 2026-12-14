@@ -13,7 +13,7 @@ use crate::layout::{LayoutViewport, compute_layout_with_scale};
 use crate::recorder::{
     CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecorder, ViewportRecording,
 };
-use crate::render::{CpuSoftwareRenderer, RenderedFrame, ScreenshotRenderer};
+use crate::render::{CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderedFrame, ScreenshotRenderer};
 use crate::semantic::{
     NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_from_dom,
 };
@@ -33,6 +33,15 @@ use super::{
     push_diagnostic_dedup,
 };
 
+/// Cached granular video capture key enabling zero-layout static-frame deduplication.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GranularCaptureCacheKey {
+    dom_revision: u64,
+    geometry: ResolvedCaptureGeometry,
+    include_set_of_mark: bool,
+    semantic_root_hash: u64,
+}
+
 /// Concrete 100% Pure-Rust [`WebEngineBackend`] combining `html5ever` DOM/CSS parsing,
 /// `taffy` layout bounding boxes, `boa_engine` JavaScript execution, optional `adblock`
 /// filtering, recursive Merkle `SemanticDiff` tracking, and explicit compatibility diagnostics.
@@ -44,6 +53,7 @@ pub struct PureRustWebEngine {
     font_scale: f32,
     media_query_context: MediaQueryContext,
     dom: DomDocument,
+    dom_revision: u64,
     pub(super) graph: SemanticGraph,
     last_snapshot: Option<SemanticGraph>,
     node_id_registry: NodeIdRegistry,
@@ -57,6 +67,7 @@ pub struct PureRustWebEngine {
     navigation_policy: EngineNavigationPolicy,
     viewport_recorder: ViewportRecorder,
     active_granular_video: Option<GranularVideoRequest>,
+    last_granular_capture: Option<GranularCaptureCacheKey>,
 }
 
 impl Default for PureRustWebEngine {
@@ -102,6 +113,7 @@ impl PureRustWebEngine {
             font_scale: viewport.font_scale,
             media_query_context,
             dom,
+            dom_revision: 0,
             graph,
             last_snapshot: None,
             node_id_registry,
@@ -115,6 +127,7 @@ impl PureRustWebEngine {
             navigation_policy: EngineNavigationPolicy::default(),
             viewport_recorder: ViewportRecorder::new(),
             active_granular_video: None,
+            last_granular_capture: None,
         }
     }
 
@@ -284,6 +297,7 @@ impl PureRustWebEngine {
         let bounds = compute_layout_with_scale(&self.dom, self.viewport_metrics());
         let extracted = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
         self.graph = self.node_id_registry.reconcile_graph(&extracted);
+        self.dom_revision = self.dom_revision.wrapping_add(1);
     }
 
     fn extract_graph_for_viewport(&self, viewport: LayoutViewport) -> SemanticGraph {
@@ -332,6 +346,7 @@ impl PureRustWebEngine {
         };
 
         self.dom = dom;
+        self.dom_revision = self.dom_revision.wrapping_add(1);
         self.graph = graph;
         let _ = self.mutation_journal.drain();
         self.js_runtime.reset();
@@ -345,7 +360,11 @@ impl PureRustWebEngine {
         if pending.is_empty() {
             return 0;
         }
-        self.graph.apply_mutations(&pending)
+        let applied = self.graph.apply_mutations(&pending);
+        if applied > 0 {
+            self.dom_revision = self.dom_revision.wrapping_add(1);
+        }
+        applied
     }
 
     /// Returns the number of unflushed [`DomMutation`] records currently in the journal.
@@ -373,7 +392,9 @@ impl PureRustWebEngine {
         &mut self,
         config: VideoRecordingConfig,
     ) -> Result<(), RecordingError> {
-        self.viewport_recorder.start(config)
+        self.viewport_recorder.start(config)?;
+        self.last_granular_capture = None;
+        Ok(())
     }
 
     /// Returns `true` if a viewport video recording session is currently active on this engine.
@@ -393,7 +414,17 @@ impl PureRustWebEngine {
             .active_config()
             .ok_or(RecordingError::NotActive)?
             .include_set_of_mark;
+        let (width, height) = self.viewport_dimensions();
         let semantic_root_hash = self.graph.merkle_root_hash();
+        if let Some(outcome) = self.viewport_recorder.try_deduplicate_before_render(
+            &self.url,
+            semantic_root_hash,
+            width,
+            height,
+            elapsed_ms,
+        )? {
+            return Ok(outcome);
+        }
         let frame = self.render_viewport_png(include_som)?;
         self.viewport_recorder.capture_rendered_frame(
             &self.url,
@@ -408,6 +439,7 @@ impl PureRustWebEngine {
     pub fn stop_viewport_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
         let recording = self.viewport_recorder.stop()?;
         self.active_granular_video = None;
+        self.last_granular_capture = None;
         Ok(recording)
     }
 
@@ -434,6 +466,7 @@ impl PureRustWebEngine {
         let config = request.to_recording_config()?;
         self.viewport_recorder.start(config)?;
         self.active_granular_video = Some(request);
+        self.last_granular_capture = None;
         Ok(geometry)
     }
 
@@ -447,6 +480,21 @@ impl PureRustWebEngine {
             .active_granular_video
             .ok_or(RecordingError::NotActive)?;
         let geometry = request.resolve_geometry()?;
+        if let Some(cached) = self.last_granular_capture
+            && cached.dom_revision == self.dom_revision
+            && cached.geometry == geometry
+            && cached.include_set_of_mark == request.include_set_of_mark
+            && let Some(outcome) = self.viewport_recorder.try_deduplicate_before_render(
+                &self.url,
+                cached.semantic_root_hash,
+                geometry.output_width,
+                geometry.output_height,
+                elapsed_ms,
+            )?
+        {
+            return Ok(outcome);
+        }
+
         let (screenshot, semantic_root_hash) =
             self.render_granular_for_geometry(&geometry, request.include_set_of_mark)?;
         let outcome = self.viewport_recorder.capture_granular_screenshot(
@@ -455,6 +503,12 @@ impl PureRustWebEngine {
             screenshot,
             elapsed_ms,
         )?;
+        self.last_granular_capture = Some(GranularCaptureCacheKey {
+            dom_revision: self.dom_revision,
+            geometry,
+            include_set_of_mark: request.include_set_of_mark,
+            semantic_root_hash,
+        });
         Ok(outcome)
     }
 
@@ -657,6 +711,18 @@ impl WebEngineBackend for PureRustWebEngine {
             output: report.output,
             diagnostic: report.diagnostics.into_iter().next(),
         })
+    }
+
+    fn viewport_dimensions(&self) -> (u32, u32) {
+        let sanitized = self.viewport_metrics().sanitized();
+        (
+            sanitized.width.clamp(1, MAX_RENDER_DIMENSION),
+            sanitized.height.clamp(1, MAX_RENDER_DIMENSION),
+        )
+    }
+
+    fn semantic_root_hash(&self) -> u64 {
+        self.graph.merkle_root_hash()
     }
 
     fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {

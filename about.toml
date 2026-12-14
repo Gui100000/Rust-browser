@@ -1,0 +1,43 @@
+# cargo-about configuration for Gui100000/Rust-browser (Pure Rust AI Hybrid Browser)
+# Mirrors the permissive license allowlist and isolated MPL-2.0 exceptions in deny.toml.
+# Verify locally with:
+#   cargo about generate --locked --fail --config about.toml \
+#     --manifest-path crates/browser-app/Cargo.toml about.hbs
+
+# Only include runtime dependencies shipped in release binaries.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Strictly allow permissive licenses (mirrors deny.toml [licenses].allow).
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unlicense",
+]
+
+# Ignore unpublished internal workspace crates (publish = false).
+[private]
+ignore = true
+
+# Isolated MPL-2.0 exceptions strictly scoped to optional adblock/audio components
+# (mirrors deny.toml [licenses].exceptions). Do NOT add MPL-2.0 globally.
+[adblock]
+accepted = ["MPL-2.0"]
+
+[symphonia]
+accepted = ["MPL-2.0"]
+
+[symphonia-core]
+accepted = ["MPL-2.0"]
+
+[symphonia-metadata]
+accepted = ["MPL-2.0"]
+
+[symphonia-utils-xiph]
+accepted = ["MPL-2.0"]

@@ -48,16 +48,16 @@ use std::path::Path;
 use agent_mcp::SharedStateOrchestrator;
 use browser_core::{
     ActionSensitivity, BrowserConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode,
-    HookDecision, InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager, LifecycleEvent,
-    LifecycleHook, SkillManifest, SkillRegistry, TabId, TabManager, TabState, TaintDecision,
-    TaintFirewall, TrustLevel, ViewportSize,
+    HandoffState, HookDecision, InMemoryHookBus, InMemorySkillRegistry, InMemoryTabManager,
+    LifecycleEvent, LifecycleHook, SkillManifest, SkillRegistry, TabId, TabManager, TabState,
+    TaintDecision, TaintFirewall, TrustLevel, ViewportSize,
 };
 use browser_migrator::{
     ExportSelection, JsonPortableMigrator, PortableMigrationBundle, PortableMigrator,
 };
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, InputEvent, InputOutcome,
-    LayoutMode, SafeAreaInsets, UiCommand, UiShell,
+    LayoutMode, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind, UiCommand, UiShell,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle, PlainTextNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
@@ -197,23 +197,106 @@ impl BrowserApp {
         self.ui.update_settings(settings);
     }
 
-    /// Forwards a UI [`InputEvent`] to [`HeadlessUiShell`], invoking
-    /// [`SharedStateOrchestrator::emergency_stop`] on [`InputEvent::EmergencyStopHotkey`]
-    /// (or any shortcut/button mapped to [`UiCommand::EmergencyStop`]) and synchronizing
-    /// the UI handoff state.
-    pub fn handle_input(&mut self, event: InputEvent) -> bool {
+    /// Forwards a UI [`InputEvent`] to [`HeadlessUiShell`], applies any returned
+    /// [`UiCommand`] to [`InMemoryTabManager`] and [`SharedStateOrchestrator`], re-synchronizes
+    /// UI tab and handoff state, and returns the typed [`InputOutcome`].
+    ///
+    /// - [`UiCommand::SelectTab`]: activates the tab in [`InMemoryTabManager`] and sets it active
+    ///   in [`SharedStateOrchestrator`] if registered, then re-syncs the UI tab tree and URL bar.
+    /// - [`UiCommand::ToggleTabExpanded`]: updates the tab's expanded state in
+    ///   [`InMemoryTabManager`] and re-syncs the UI tab tree.
+    /// - [`UiCommand::EmergencyStop`]: triggers [`SharedStateOrchestrator::emergency_stop`],
+    ///   marks the active tab [`TabState::WaitingForHuman`], and re-syncs handoff and tab state.
+    /// - [`UiCommand::ResolveSafetyPrompt`] / [`UiCommand::DismissSafetyPrompt`]: applies
+    ///   explicit operator handoff choices (`TakeManualControl` / `ResumeAgent`) while keeping
+    ///   taint-firewall approval gates fail-closed, then re-syncs handoff and tab state.
+    pub fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
         let outcome = self.ui.handle_input_command(event);
-        if matches!(outcome, InputOutcome::Command(UiCommand::EmergencyStop)) {
-            self.orchestrator.emergency_stop();
-            if let Some(active_tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
-                let _ = self
-                    .tabs
-                    .set_tab_state(active_tab_id, TabState::WaitingForHuman);
+        if let InputOutcome::Command(ref command) = outcome {
+            match *command {
+                UiCommand::EmergencyStop => {
+                    self.orchestrator.emergency_stop();
+                    if let Some(active_tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                        let _ = self
+                            .tabs
+                            .set_tab_state(active_tab_id, TabState::WaitingForHuman);
+                    }
+                    self.ui.sync_handoff(self.orchestrator.handoff().state());
+                    self.ui.sync_tabs(&self.tabs.list_tabs());
+                }
+                UiCommand::SelectTab { tab_id } => {
+                    if self.tabs.activate_tab(tab_id).is_ok() {
+                        let _ = self.orchestrator.set_active_tab(tab_id);
+                        self.ui.sync_tabs(&self.tabs.list_tabs());
+                    }
+                }
+                UiCommand::ToggleTabExpanded { tab_id, expanded } => {
+                    if self.tabs.set_tab_expanded(tab_id, expanded).is_ok() {
+                        self.ui.sync_tabs(&self.tabs.list_tabs());
+                    }
+                }
+                UiCommand::ResolveSafetyPrompt { action } => {
+                    match action {
+                        SafetyPromptActionKind::TakeManualControl => {
+                            if matches!(
+                                self.orchestrator.handoff().state(),
+                                HandoffState::WaitingForHuman { .. }
+                            ) {
+                                let _ = self
+                                    .orchestrator
+                                    .resume_from_human(Some(ControlMode::HumanGui));
+                            } else {
+                                self.orchestrator
+                                    .switch_control_mode(ControlMode::HumanGui);
+                            }
+                            self.config.execution_mode = ExecutionMode::Gui;
+                            if let Some(active_tab) = self.tabs.active_tab() {
+                                if active_tab.state == TabState::WaitingForHuman {
+                                    let active_id = active_tab.id;
+                                    let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
+                                }
+                            }
+                            self.ui.reset_emergency_stop();
+                        }
+                        SafetyPromptActionKind::ResumeAgent => {
+                            if matches!(
+                                self.orchestrator.handoff().state(),
+                                HandoffState::WaitingForHuman { .. }
+                            ) {
+                                let _ = self.orchestrator.resume_from_human(None);
+                            }
+                            if let Some(active_tab) = self.tabs.active_tab() {
+                                if active_tab.state == TabState::WaitingForHuman {
+                                    let active_id = active_tab.id;
+                                    let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
+                                }
+                            }
+                            self.ui.reset_emergency_stop();
+                        }
+                        SafetyPromptActionKind::Approve
+                        | SafetyPromptActionKind::Deny
+                        | SafetyPromptActionKind::Dismiss => {
+                            // Keep taint-firewall and HITL gates fail-closed; host callers inspect
+                            // the returned command to decide whether to retry a gated action.
+                        }
+                    }
+                    self.ui.sync_handoff(self.orchestrator.handoff().state());
+                    self.ui.sync_tabs(&self.tabs.list_tabs());
+                }
+                UiCommand::DismissSafetyPrompt => {
+                    self.ui.sync_handoff(self.orchestrator.handoff().state());
+                    self.ui.sync_tabs(&self.tabs.list_tabs());
+                }
+                UiCommand::FocusUrlBar => {}
             }
-            self.ui.sync_handoff(self.orchestrator.handoff().state());
-            self.ui.sync_tabs(&self.tabs.list_tabs());
         }
-        !matches!(outcome, InputOutcome::Unhandled)
+        outcome
+    }
+
+    /// Forwards a UI [`InputEvent`] to [`Self::handle_input_command`] and returns `true`
+    /// if the event was consumed by chrome navigation, touch/pointer routing, or a [`UiCommand`].
+    pub fn handle_input(&mut self, event: InputEvent) -> bool {
+        !matches!(self.handle_input_command(event), InputOutcome::Unhandled)
     }
 
     /// Resets the latched emergency-stop flag on the UI shell.
@@ -238,10 +321,23 @@ impl BrowserApp {
         &self.tabs
     }
 
+    /// Returns the full computed [`ResponsiveLayout`] snapshot, including deterministic
+    /// chrome and content [`browser_ui::Rect`] bounds.
+    #[must_use]
+    pub fn layout(&self) -> ResponsiveLayout {
+        self.ui.layout()
+    }
+
     /// Returns a shared reference to the [`HeadlessUiShell`].
     #[must_use]
     pub const fn ui(&self) -> &HeadlessUiShell {
         &self.ui
+    }
+
+    /// Returns a mutable reference to the [`HeadlessUiShell`] for host shell integration
+    /// (such as presenting modal [`browser_ui::SafetyPromptModel`] dialogs).
+    pub fn ui_mut(&mut self) -> &mut HeadlessUiShell {
+        &mut self.ui
     }
 
     /// Projects unsupported proprietary DRM diagnostics from the active engine into
@@ -282,7 +378,7 @@ impl BrowserApp {
 
     /// Opens a new tab in the shared session manager after validating `url` against the
     /// configured [`browser_core::NavigationPolicy`], registering its isolated runtime context
-    /// in [`SharedStateOrchestrator`].
+    /// in [`SharedStateOrchestrator`] and synchronizing the UI tab tree and URL bar.
     pub fn open_tab(&mut self, url: impl Into<String>) -> Result<TabId, CoreError> {
         let tab_id = self.tabs.create_tab(url)?;
         self.orchestrator.register_tab(tab_id);
@@ -291,7 +387,40 @@ impl BrowserApp {
         Ok(tab_id)
     }
 
-    /// Closes a tab by ID and tears down its isolated runtime context in [`SharedStateOrchestrator`].
+    /// Opens a new child tab parented under `parent_id` after validating `url` against the
+    /// configured [`browser_core::NavigationPolicy`], registering its isolated runtime context
+    /// in [`SharedStateOrchestrator`] and synchronizing the UI tab tree and URL bar.
+    pub fn open_child_tab(
+        &mut self,
+        parent_id: TabId,
+        url: impl Into<String>,
+    ) -> Result<TabId, CoreError> {
+        let tab_id = self.tabs.create_child_tab(parent_id, url)?;
+        self.orchestrator.register_tab(tab_id);
+        let _ = self.orchestrator.set_active_tab(tab_id);
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        Ok(tab_id)
+    }
+
+    /// Activates an existing tab by ID in both [`InMemoryTabManager`] and
+    /// [`SharedStateOrchestrator`], then synchronizes the UI tab tree and URL bar.
+    pub fn activate_tab(&mut self, id: TabId) -> Result<(), CoreError> {
+        self.tabs.activate_tab(id)?;
+        let _ = self.orchestrator.set_active_tab(id);
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        Ok(())
+    }
+
+    /// Sets whether child tabs under `id` are expanded in the hierarchical tab tree
+    /// and synchronizes the UI tab tree.
+    pub fn set_tab_expanded(&mut self, id: TabId, expanded: bool) -> Result<(), CoreError> {
+        self.tabs.set_tab_expanded(id, expanded)?;
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        Ok(())
+    }
+
+    /// Closes a tab by ID, tears down its isolated runtime context in [`SharedStateOrchestrator`],
+    /// and synchronizes the UI tab tree and URL bar.
     pub fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
         self.tabs.close_tab(id)?;
         let _ = self.orchestrator.close_tab(id);
@@ -1204,5 +1333,233 @@ mod tests {
             app.import_encrypted_bundle(&encoded, "wrong-passphrase"),
             Err(MigrationError::Decryption(_))
         ));
+    }
+
+    #[test]
+    fn form_factor_override_is_honored_across_new_resize_and_update_settings() {
+        use browser_core::DeviceFormFactor;
+        use browser_ui::{ChromeFocusTarget, ChromePlacement};
+
+        let cfg = BrowserConfig {
+            form_factor_override: Some(DeviceFormFactor::Phone),
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            cfg,
+            ViewportSize::new(1440, 900, 1.0),
+        );
+
+        let initial_layout = app.layout();
+        assert_eq!(initial_layout.form_factor, DeviceFormFactor::Phone);
+        assert_eq!(initial_layout.mode, LayoutMode::PhoneCompactSinglePane);
+        assert_eq!(
+            initial_layout.chrome_placement,
+            ChromePlacement::BottomReachableBar
+        );
+        assert!(!initial_layout.show_tab_sidebar);
+        assert_eq!(initial_layout.min_touch_target_px, 48);
+        assert!(!initial_layout.chrome_bar_rect.is_empty());
+        assert!(!initial_layout.address_bar_rect.is_empty());
+        assert!(!initial_layout.web_viewport_rect.is_empty());
+        assert!(!initial_layout
+            .focus_landmarks()
+            .contains(&ChromeFocusTarget::TabTree));
+        assert_eq!(
+            app.status_summary().layout_mode,
+            LayoutMode::PhoneCompactSinglePane
+        );
+
+        // Resizing to another desktop-sized viewport must keep the Phone override and clamp safe area.
+        app.handle_viewport_resize(
+            ViewportSize::new(1600, 1000, 1.0),
+            SafeAreaInsets {
+                top: 24,
+                bottom: 34,
+                left: 0,
+                right: 0,
+            },
+        );
+        let resized_layout = app.layout();
+        assert_eq!(resized_layout.form_factor, DeviceFormFactor::Phone);
+        assert_eq!(resized_layout.mode, LayoutMode::PhoneCompactSinglePane);
+        assert_eq!(resized_layout.safe_area.top, 24);
+        assert_eq!(resized_layout.safe_area.bottom, 34);
+        assert!(resized_layout
+            .safe_area_rect
+            .contains_rect(&resized_layout.chrome_bar_rect));
+        assert!(resized_layout
+            .safe_area_rect
+            .contains_rect(&resized_layout.web_viewport_rect));
+
+        // Updating settings must preserve form_factor_override on both config and UI shell.
+        let mut settings = app.settings().clone();
+        settings.high_contrast_mode = true;
+        app.update_settings(settings);
+        assert_eq!(
+            app.config().form_factor_override,
+            Some(DeviceFormFactor::Phone)
+        );
+        assert_eq!(app.layout().mode, LayoutMode::PhoneCompactSinglePane);
+        assert_eq!(
+            app.ui().form_factor_override(),
+            Some(DeviceFormFactor::Phone)
+        );
+    }
+
+    #[test]
+    fn tab_mutations_keep_ui_tab_tree_and_url_bar_synchronized() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                default_homepage: "https://home.example".to_owned(),
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        );
+
+        let home_id = app.tabs().active_tab().expect("initial tab").id;
+        assert_eq!(app.ui().tab_tree().nodes.len(), 1);
+        assert_eq!(app.ui().tab_tree().active_tab_id, Some(home_id));
+        assert_eq!(app.ui().url_bar().value, "https://home.example");
+
+        let docs_id = app
+            .open_tab("https://docs.rs")
+            .expect("docs tab should open");
+        assert_eq!(app.ui().tab_tree().nodes.len(), 2);
+        assert_eq!(app.ui().tab_tree().active_tab_id, Some(docs_id));
+        assert_eq!(app.ui().url_bar().value, "https://docs.rs");
+
+        let child_id = app
+            .open_child_tab(docs_id, "https://docs.rs/serde")
+            .expect("child tab should open");
+        assert_eq!(app.ui().tab_tree().nodes.len(), 3);
+        assert_eq!(app.ui().tab_tree().active_tab_id, Some(child_id));
+        assert_eq!(app.ui().url_bar().value, "https://docs.rs/serde");
+        assert_eq!(app.ui().tab_tree().node(child_id).expect("child").depth, 1);
+
+        // Collapsing parent hides child in visible_nodes.
+        app.set_tab_expanded(docs_id, false)
+            .expect("collapse parent should succeed");
+        assert!(!app.ui().tab_tree().node(docs_id).expect("docs").expanded);
+        assert!(!app.ui().tab_tree().node(child_id).expect("child").visible);
+
+        // Re-expanding and activating home tab updates both orchestrator and url_bar.
+        app.set_tab_expanded(docs_id, true)
+            .expect("expand parent should succeed");
+        assert!(app.ui().tab_tree().node(child_id).expect("child").visible);
+
+        app.activate_tab(home_id)
+            .expect("activating home tab should succeed");
+        assert_eq!(app.orchestrator().active_tab_id(), home_id);
+        assert_eq!(app.ui().tab_tree().active_tab_id, Some(home_id));
+        assert_eq!(app.ui().url_bar().value, "https://home.example");
+
+        // Closing docs_id reparents child_id and keeps tab_tree + url_bar synchronized.
+        app.close_tab(docs_id).expect("closing docs tab should succeed");
+        assert_eq!(app.ui().tab_tree().nodes.len(), 2);
+        assert!(app.ui().tab_tree().node(docs_id).is_none());
+        assert_eq!(app.ui().tab_tree().node(child_id).expect("child").depth, 0);
+        assert_eq!(app.ui().url_bar().value, "https://home.example");
+    }
+
+    #[test]
+    fn handle_input_command_routes_keyboard_tab_navigation_and_safety_prompts() {
+        use browser_core::HandoffReason;
+        use browser_ui::{ArrowDirection, ChromeFocusTarget, SafetyPromptModel};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                default_homepage: "https://one.example".to_owned(),
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let tab1 = app.tabs().active_tab().expect("tab1").id;
+        let tab2 = app
+            .open_child_tab(tab1, "https://two.example")
+            .expect("tab2");
+        assert_eq!(app.tabs().active_tab().expect("active").id, tab2);
+
+        // Initial desktop focus is UrlBar; FocusNext moves to TabTree.
+        assert_eq!(
+            app.handle_input_command(InputEvent::FocusNext),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabTree,
+            }
+        );
+        // ArrowDown enters TabItem(tab1).
+        assert_eq!(
+            app.handle_input_command(InputEvent::ArrowMove {
+                direction: ArrowDirection::Down,
+            }),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::TabItem(tab1),
+            }
+        );
+        // ActivateFocused emits SelectTab(tab1) and activates tab1 in tabs, orchestrator, and url_bar.
+        assert_eq!(
+            app.handle_input_command(InputEvent::ActivateFocused),
+            InputOutcome::Command(UiCommand::SelectTab { tab_id: tab1 })
+        );
+        assert_eq!(app.tabs().active_tab().expect("active").id, tab1);
+        assert_eq!(app.orchestrator().active_tab_id(), tab1);
+        assert_eq!(app.ui().url_bar().value, "https://one.example");
+
+        // ArrowLeft on expanded parent tab1 collapses its child subtree.
+        assert_eq!(
+            app.handle_input_command(InputEvent::ArrowMove {
+                direction: ArrowDirection::Left,
+            }),
+            InputOutcome::Command(UiCommand::ToggleTabExpanded {
+                tab_id: tab1,
+                expanded: false,
+            })
+        );
+        assert!(!app.tabs().get_tab(tab1).expect("tab1").expanded);
+        assert!(!app.ui().tab_tree().node(tab2).expect("tab2").visible);
+
+        // ArrowRight re-expands tab1.
+        assert_eq!(
+            app.handle_input_command(InputEvent::ArrowMove {
+                direction: ArrowDirection::Right,
+            }),
+            InputOutcome::Command(UiCommand::ToggleTabExpanded {
+                tab_id: tab1,
+                expanded: true,
+            })
+        );
+        assert!(app.tabs().get_tab(tab1).expect("tab1").expanded);
+        assert!(app.ui().tab_tree().node(tab2).expect("tab2").visible);
+
+        // Emergency stop + handoff safety prompt resolution via keyboard.
+        assert_eq!(
+            app.handle_input_command(InputEvent::EmergencyStopHotkey),
+            InputOutcome::Command(UiCommand::EmergencyStop)
+        );
+        assert_eq!(
+            app.tabs().get_tab(tab1).expect("tab1").state,
+            TabState::WaitingForHuman
+        );
+        app.ui_mut()
+            .open_safety_prompt(SafetyPromptModel::from_handoff_reason(
+                HandoffReason::ManualEmergencyStop,
+            ));
+        // Default safe action (index 0) is TakeManualControl.
+        assert_eq!(
+            app.handle_input_command(InputEvent::ActivateFocused),
+            InputOutcome::Command(UiCommand::ResolveSafetyPrompt {
+                action: SafetyPromptActionKind::TakeManualControl,
+            })
+        );
+        assert_eq!(app.status_summary().execution_mode, ExecutionMode::Gui);
+        assert_eq!(app.status_summary().handoff_badge, "Human Mode");
+        assert_eq!(
+            app.tabs().get_tab(tab1).expect("tab1").state,
+            TabState::Ready
+        );
+        assert!(!app.ui().emergency_stop_triggered());
     }
 }

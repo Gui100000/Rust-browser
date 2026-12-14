@@ -79,6 +79,10 @@ pub enum MigrationError {
     /// malformed envelope, unsupported KDF/cipher parameters, or authentication tag failure).
     #[error("decryption error: {0}")]
     Decryption(String),
+
+    /// An input file or database uses an unsupported binary format, encoding, or schema feature.
+    #[error("unsupported format: {0}")]
+    UnsupportedFormat(String),
 }
 
 /// Cross-platform portable bookmark record.

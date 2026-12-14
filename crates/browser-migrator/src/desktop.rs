@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::portable::{MigrationError, PortableMigrationBundle};
+use crate::sqlite_reader::MAX_SQLITE_DB_BYTES;
 
 /// Supported desktop browsers for local profile scraping (Linux, Windows, macOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +690,80 @@ fn validate_profile_path_in_env(
     }
 
     Ok(resolved_target)
+}
+
+/// Reads a bounded, read-only snapshot of a SQLite database file (for example,
+/// `"History"`, `"places.sqlite"`, or `"History.db"`) from a validated desktop
+/// browser profile directory into a zeroizing [`SensitiveProfileBuffer`].
+///
+/// Enforces:
+/// - Explicit, active, browser-matching [`ProfileScrapeAuthorization`]
+/// - Strict profile directory containment via [`validate_profile_path`]
+/// - Single-component `file_name` without path separators, NUL bytes, or traversal
+/// - Symlink containment within the validated profile directory
+/// - Maximum file size cap of [`MAX_SQLITE_DB_BYTES`]
+pub fn read_profile_sqlite_snapshot(
+    location: &DesktopProfileLocation,
+    file_name: &str,
+    authorization: Option<&ProfileScrapeAuthorization>,
+) -> Result<SensitiveProfileBuffer, MigrationError> {
+    use std::io::Read as _;
+
+    validate_scrape_authorization(location, authorization)?;
+
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\', '\0'])
+    {
+        return Err(MigrationError::InvalidProfilePath(
+            "SQLite snapshot file_name must be a single safe filename".to_owned(),
+        ));
+    }
+
+    let profile_dir = validate_profile_path(location.browser, &location.profile_path)?;
+    let candidate = profile_dir.join(file_name);
+    let resolved_file = resolve_with_existing_ancestor(&candidate)?;
+    if !resolved_file.starts_with(&profile_dir) {
+        return Err(MigrationError::InvalidProfilePath(
+            "SQLite snapshot file escapes validated profile directory via symlink".to_owned(),
+        ));
+    }
+
+    let file = std::fs::File::open(&resolved_file).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            MigrationError::ProfileNotFound(format!(
+                "SQLite file '{file_name}' not found in profile directory"
+            ))
+        } else {
+            MigrationError::Validation(format!("failed to open SQLite snapshot '{file_name}': {err}"))
+        }
+    })?;
+
+    if let Ok(meta) = file.metadata() {
+        let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if len > MAX_SQLITE_DB_BYTES {
+            return Err(MigrationError::PayloadTooLarge {
+                actual_bytes: len,
+                max_bytes: MAX_SQLITE_DB_BYTES,
+            });
+        }
+    }
+
+    let limit = u64::try_from(MAX_SQLITE_DB_BYTES + 1).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).map_err(|err| {
+        MigrationError::Validation(format!("failed to read SQLite snapshot '{file_name}': {err}"))
+    })?;
+
+    if buf.len() > MAX_SQLITE_DB_BYTES {
+        return Err(MigrationError::PayloadTooLarge {
+            actual_bytes: buf.len(),
+            max_bytes: MAX_SQLITE_DB_BYTES,
+        });
+    }
+
+    Ok(SensitiveProfileBuffer::new(buf))
 }
 
 /// Desktop-only trait for discovering and scraping local browser profiles.

@@ -91,10 +91,27 @@ jobs:
           cargo check -p file-normalizer --no-default-features
           cargo test -p file-normalizer --no-default-features
 
+      - name: Check & test agent-mcp (minimal / no-default-features)
+        run: |
+          cargo check -p agent-mcp --no-default-features
+          cargo test -p agent-mcp --no-default-features
+
       - name: Check & test browser-app (mobile-embeddable / no-default-features)
         run: |
           cargo check -p browser-app --no-default-features
           cargo test -p browser-app --no-default-features
+
+      - name: Verify minimal dependency graphs (--no-default-features)
+        run: |
+          set -euo pipefail
+          banned='^(boa_engine|taffy|tantivy|yolowdoc|yolowpdf|ocrs|rten|adblock) '
+          for pkg in web-engine file-normalizer agent-mcp browser-app; do
+            tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
+            if printf '%s\n' "$tree" | grep -E "$banned"; then
+              echo "ERROR: Optional engine crate leaked into minimal build of $pkg" >&2
+              exit 1
+            fi
+          done
 
   cargo-deny:
     name: Cargo Deny (Licenses & Pure-Rust Bans)

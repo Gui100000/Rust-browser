@@ -13,7 +13,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 | --- | --- | --- |
 | `check-and-test` | `Workspace Check & Test` | `cargo check --workspace`, `cargo test --workspace`, `cargo test -p web-engine --features adblock` |
 | `clippy` | `Clippy Lint` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `cross-device` | `Cross-Device Portable Checks` | `--no-default-features` check & test for `browser-migrator`, `web-engine`, `file-normalizer`, and `browser-app` |
+| `cross-device` | `Cross-Device Portable Checks` | `--no-default-features` check & test for `browser-migrator`, `web-engine`, `file-normalizer`, `agent-mcp`, and `browser-app`, plus `cargo tree --no-default-features` dependency graph assertions |
 | `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check licenses bans sources` via `EmbarkStudios/cargo-deny-action@v2` |
 | `cargo-audit` | `Cargo Audit (Security Advisories)` | RustSec advisory scan via `rustsec/audit-check@v2` |
 

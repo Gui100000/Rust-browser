@@ -37,8 +37,8 @@ ocrs = { version = "0.14", default-features = false, features = ["rten"] }
 
 # Internal workspace crates
 browser-core = { path = "crates/browser-core" }
-web-engine = { path = "crates/web-engine" }
-file-normalizer = { path = "crates/file-normalizer" }
+web-engine = { path = "crates/web-engine", default-features = false }
+file-normalizer = { path = "crates/file-normalizer", default-features = false }
 agent-mcp = { path = "crates/agent-mcp" }
 browser-migrator = { path = "crates/browser-migrator", default-features = false }
 media-describer = { path = "crates/media-describer" }

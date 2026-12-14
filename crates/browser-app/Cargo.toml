@@ -9,8 +9,15 @@ publish = false
 description = "Unified Headless + GUI entrypoint structured as an embeddable library for Desktop, Android, and iOS host shells."
 
 [features]
-default = ["desktop-profiles"]
+default = ["desktop-profiles", "js", "layout", "documents", "pdf", "search", "ocr"]
 desktop-profiles = ["browser-migrator/desktop-profiles"]
+js = ["web-engine/js"]
+layout = ["web-engine/layout"]
+adblock = ["web-engine/adblock"]
+documents = ["file-normalizer/documents"]
+pdf = ["file-normalizer/pdf"]
+search = ["file-normalizer/search"]
+ocr = ["file-normalizer/ocr"]
 
 [dependencies]
 agent-mcp.workspace = true

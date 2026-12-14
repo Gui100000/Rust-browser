@@ -3,6 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use super::messages::{
+    AuthorizationRequest, HumanAuthorizationResponse, sanitize_optional_auth_message,
+};
 use super::risk::{ActionRiskLevel, AuthorizationRiskAssessment, assess_action_risk};
 use crate::audit::current_utc_timestamp_ms;
 use crate::error::CoreError;
@@ -150,6 +153,9 @@ pub struct PreAuthorizationGrant {
     pub max_risk_level: ActionRiskLevel,
     /// Human operator rationale recorded at approval time.
     pub human_rationale: String,
+    /// Optional sanitized message from the human operator back to the agent (up to 1,000 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_message: Option<String>,
     /// UTC creation timestamp in milliseconds since Unix epoch.
     pub created_at_ms: u64,
     /// Whether this grant has been explicitly revoked.
@@ -291,6 +297,31 @@ impl PreAuthorizationStore {
         max_risk_level: ActionRiskLevel,
         human_rationale: impl Into<String>,
     ) -> Result<PreAuthorizationGrant, CoreError> {
+        self.grant_with_message(
+            approver_trust,
+            scope,
+            duration,
+            max_risk_level,
+            human_rationale,
+            None,
+        )
+    }
+
+    /// Mints and stores a new human-approved [`PreAuthorizationGrant`] with an optional
+    /// sanitized `human_message` (Human -> Agent, up to
+    /// [`super::MAX_AUTH_MESSAGE_CHARS`] chars).
+    ///
+    /// Fails closed with [`CoreError::TaintBlocked`] if `approver_trust` is not
+    /// [`TrustLevel::UserDirect`] or [`TrustLevel::TrustedSystem`].
+    pub fn grant_with_message(
+        &self,
+        approver_trust: TrustLevel,
+        scope: PreAuthorizationScope,
+        duration: GrantDuration,
+        max_risk_level: ActionRiskLevel,
+        human_rationale: impl Into<String>,
+        human_message: Option<&str>,
+    ) -> Result<PreAuthorizationGrant, CoreError> {
         if !matches!(
             approver_trust,
             TrustLevel::UserDirect | TrustLevel::TrustedSystem
@@ -312,6 +343,7 @@ impl PreAuthorizationStore {
                 "human_rationale must not be empty".to_owned(),
             ));
         }
+        let sanitized_human_message = sanitize_optional_auth_message(human_message)?;
 
         let seq = self.next_id.fetch_add(1, Ordering::SeqCst);
         let grant = PreAuthorizationGrant {
@@ -320,6 +352,7 @@ impl PreAuthorizationStore {
             duration,
             max_risk_level,
             human_rationale: rationale,
+            human_message: sanitized_human_message,
             created_at_ms: current_utc_timestamp_ms(),
             revoked: false,
             consumed_uses: 0,
@@ -330,6 +363,65 @@ impl PreAuthorizationStore {
         })?;
         guard.push(grant.clone());
         Ok(grant)
+    }
+
+    /// Evaluates an [`AuthorizationRequest`] (including validating any attached
+    /// `agent_message`) against active grants, atomically consuming finite grants when
+    /// authorized.
+    pub fn evaluate_request(
+        &self,
+        request: &AuthorizationRequest,
+    ) -> Result<PreAuthorizationDecision, CoreError> {
+        let _ = sanitize_optional_auth_message(request.agent_message.as_deref())?;
+        self.evaluate_and_consume(
+            &request.origin,
+            &request.action_kind,
+            request.sensitivity,
+            request.source_trust,
+            request.actor.as_deref(),
+            request.session_id.as_deref(),
+        )
+    }
+
+    /// Applies a [`HumanAuthorizationResponse`] (Human -> Agent) for `scope`.
+    ///
+    /// For approval variants (`AllowOnce`, `AllowTimes`, `AllowForSession`, `AllowPermanently`),
+    /// mints and returns `Ok(Some(PreAuthorizationGrant))` carrying the sanitized
+    /// `human_message`. For [`super::HumanAuthorizationDecision::Deny`], validates
+    /// `approver_trust` and `human_message` and returns `Ok(None)` without minting a grant.
+    pub fn apply_human_response(
+        &self,
+        approver_trust: TrustLevel,
+        scope: PreAuthorizationScope,
+        max_risk_level: ActionRiskLevel,
+        human_rationale: impl Into<String>,
+        response: &HumanAuthorizationResponse,
+    ) -> Result<Option<PreAuthorizationGrant>, CoreError> {
+        if !matches!(
+            approver_trust,
+            TrustLevel::UserDirect | TrustLevel::TrustedSystem
+        ) {
+            return Err(CoreError::TaintBlocked(
+                "only direct human user or trusted system may apply human authorization responses"
+                    .to_owned(),
+            ));
+        }
+        response.decision.validate()?;
+        let validated_msg = sanitize_optional_auth_message(response.human_message.as_deref())?;
+
+        match response.to_grant_duration() {
+            Some(duration) => self
+                .grant_with_message(
+                    approver_trust,
+                    scope,
+                    duration,
+                    max_risk_level,
+                    human_rationale,
+                    validated_msg.as_deref(),
+                )
+                .map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Evaluates a candidate action against active grants, atomically consuming finite grants when

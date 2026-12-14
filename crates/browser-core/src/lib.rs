@@ -23,6 +23,7 @@ pub mod rights;
 pub mod sandbox;
 pub mod skills;
 pub mod tab;
+pub mod tab_context;
 pub mod taint;
 pub mod url_policy;
 pub mod vault;
@@ -41,12 +42,14 @@ pub use audit::{
     current_utc_timestamp_ms, redact_sensitive_text,
 };
 pub use authorization::{
-    ActionRiskLevel, AgentOAuthCookieVault, AuthorizationRiskAssessment, AuthorizedCookieMetadata,
-    CookieSameSite, GrantDuration, MAX_COOKIE_IDENTIFIER_LEN, MAX_OAUTH_CLIENT_ID_LEN,
-    MAX_OAUTH_PROVIDER_ID_LEN, OAuthClientRegistration, OAuthClientSummary,
-    PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope, PreAuthorizationStore,
-    SecretCookieValue, SecretOAuthClientSecret, TaintGuardedOAuthAccess, ZeroizingOAuthCookieVault,
-    assess_action_risk, validate_oauth_redirect_uri,
+    ActionRiskLevel, AgentOAuthCookieVault, AuthorizationRequest, AuthorizationRiskAssessment,
+    AuthorizedCookieMetadata, CookieSameSite, GrantDuration, HumanAuthorizationDecision,
+    HumanAuthorizationResponse, MAX_AUTH_MESSAGE_CHARS, MAX_COOKIE_IDENTIFIER_LEN,
+    MAX_OAUTH_CLIENT_ID_LEN, MAX_OAUTH_PROVIDER_ID_LEN, OAuthClientRegistration,
+    OAuthClientSummary, PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope,
+    PreAuthorizationStore, SecretCookieValue, SecretOAuthClientSecret, TaintGuardedOAuthAccess,
+    ZeroizingOAuthCookieVault, assess_action_risk, sanitize_auth_message,
+    sanitize_optional_auth_message, validate_oauth_redirect_uri,
 };
 pub use browsing::{
     BookmarkEntry, BookmarkId, BookmarkStore, BrowsingHistoryEntry, BrowsingHistoryStore,
@@ -97,6 +100,11 @@ pub use tab::{
     ClearBrowsingDataScope, DEFAULT_MAX_TAB_HISTORY_ENTRIES, ErasureReceipt, InMemoryTabManager,
     SessionId, StoragePartitionId, TabHistoryEntry, TabHistorySnapshot, TabId, TabManager,
     TabState, TabSummary,
+};
+pub use tab_context::{
+    AgentContextProfile, CopiedCookieEntry, CopiedOAuthHandle, DEFAULT_COPY_AUDIT_CAPACITY,
+    SecondaryTabContext, SelectiveCopyItem, SelectiveCopyRecord, TabContextMode,
+    TabContextRegistry, UnifiedSharedRiskAck,
 };
 pub use taint::{
     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,

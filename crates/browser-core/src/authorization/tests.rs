@@ -662,3 +662,210 @@ fn cookie_metadata_enforces_samesite_none_requires_secure_and_path_prefix() {
     meta.path = "relative/path".to_owned();
     assert!(meta.validate().is_err());
 }
+
+#[test]
+fn sanitize_auth_message_enforces_bounds_and_multibyte_utf8_char_counting() {
+    assert_eq!(MAX_AUTH_MESSAGE_CHARS, 1_000);
+
+    // 0-char message is accepted.
+    assert_eq!(sanitize_auth_message("").expect("0-char allowed"), "");
+
+    // Exactly 1,000 ASCII chars is accepted.
+    let exact_ascii = "a".repeat(MAX_AUTH_MESSAGE_CHARS);
+    assert_eq!(
+        sanitize_auth_message(&exact_ascii)
+            .expect("1000 ASCII chars allowed")
+            .chars()
+            .count(),
+        MAX_AUTH_MESSAGE_CHARS
+    );
+
+    // 1,001 ASCII chars is rejected with a clear error.
+    let over_ascii = "a".repeat(MAX_AUTH_MESSAGE_CHARS + 1);
+    let err = sanitize_auth_message(&over_ascii).expect_err("1001 ASCII chars rejected");
+    assert!(matches!(err, CoreError::ConfigError(ref msg) if msg.contains("1000")));
+
+    // 1,000 multi-byte UTF-8 chars (4 bytes each = 4,000 bytes, 1,000 scalar values) is accepted.
+    let exact_emoji = "🦀".repeat(MAX_AUTH_MESSAGE_CHARS);
+    assert_eq!(exact_emoji.len(), 4_000);
+    assert_eq!(
+        sanitize_auth_message(&exact_emoji)
+            .expect("1000 multi-byte chars allowed")
+            .chars()
+            .count(),
+        MAX_AUTH_MESSAGE_CHARS
+    );
+
+    // 1,001 multi-byte UTF-8 chars is rejected.
+    let over_emoji = "🦀".repeat(MAX_AUTH_MESSAGE_CHARS + 1);
+    assert!(matches!(
+        sanitize_auth_message(&over_emoji),
+        Err(CoreError::ConfigError(_))
+    ));
+}
+
+#[test]
+fn sanitize_auth_message_strips_bidi_zero_width_and_control_characters() {
+    let dirty = "Allow\u{202E} \u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\
+                 \u{2066}\u{2067}\u{2068}\u{2069}\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\
+                 read-only\0\r\n\t\x1b[31m\x7f access";
+    let clean = sanitize_auth_message(dirty).expect("sanitized ok");
+    assert_eq!(clean, "Allow read-only[31m access");
+    assert!(!clean.chars().any(char::is_control));
+
+    // Stripping bidi/control characters happens before enforcing the 1,000-char limit.
+    let padded_with_bidi = format!("\u{202E}{}\u{0000}", "x".repeat(MAX_AUTH_MESSAGE_CHARS));
+    assert_eq!(
+        sanitize_auth_message(&padded_with_bidi)
+            .expect("1000 visible chars after stripping")
+            .chars()
+            .count(),
+        MAX_AUTH_MESSAGE_CHARS
+    );
+}
+
+#[test]
+fn authorization_request_supports_optional_agent_message_and_store_evaluation() {
+    let store = PreAuthorizationStore::new();
+    let scope = PreAuthorizationScope::new("https://api.example.com", "form.submit", None)
+        .expect("valid scope");
+
+    // Existing grant() constructor remains 100% backwards-compatible (human_message = None).
+    let grant = store
+        .grant(
+            TrustLevel::UserDirect,
+            scope,
+            GrantDuration::AllowOnce,
+            ActionRiskLevel::High,
+            "Approve form submission",
+        )
+        .expect("grant ok");
+    assert!(grant.human_message.is_none());
+
+    // Agent -> Human request with sanitized agent_message.
+    let req = AuthorizationRequest::new(
+        "https://api.example.com",
+        "form.submit",
+        ActionSensitivity::FormSubmission,
+        TrustLevel::ExternalToolOutput,
+    )
+    .with_agent_message("Submitting order form; if denied I can save as draft instead.\u{202E}\n")
+    .expect("valid agent message");
+    assert_eq!(
+        req.agent_message(),
+        Some("Submitting order form; if denied I can save as draft instead.")
+    );
+
+    let decision = store.evaluate_request(&req).expect("eval ok");
+    assert_eq!(
+        decision,
+        PreAuthorizationDecision::Allowed {
+            grant_id: grant.grant_id,
+            remaining_uses: Some(0),
+        }
+    );
+
+    // Oversized agent_message is rejected both on builder and on evaluate_request.
+    let too_long = "z".repeat(MAX_AUTH_MESSAGE_CHARS + 1);
+    assert!(
+        AuthorizationRequest::new(
+            "https://api.example.com",
+            "form.submit",
+            ActionSensitivity::FormSubmission,
+            TrustLevel::ExternalToolOutput,
+        )
+        .with_agent_message(&too_long)
+        .is_err()
+    );
+
+    let mut raw_req = AuthorizationRequest::new(
+        "https://api.example.com",
+        "form.submit",
+        ActionSensitivity::FormSubmission,
+        TrustLevel::ExternalToolOutput,
+    );
+    raw_req.agent_message = Some(too_long);
+    assert!(matches!(
+        store.evaluate_request(&raw_req),
+        Err(CoreError::ConfigError(_))
+    ));
+}
+
+#[test]
+fn all_five_human_authorization_decisions_support_optional_human_message() {
+    let store = PreAuthorizationStore::new();
+    let scope = PreAuthorizationScope::new("https://shop.example.com", "cart.update", None)
+        .expect("valid scope");
+
+    let cases = [
+        (
+            HumanAuthorizationResponse::allow_once(Some("Approved once; verify shipping.\u{202E}"))
+                .expect("allow_once ok"),
+            Some("Approved once; verify shipping."),
+            true,
+        ),
+        (
+            HumanAuthorizationResponse::allow_times(3, Some("Up to 3 updates allowed."))
+                .expect("allow_times ok"),
+            Some("Up to 3 updates allowed."),
+            true,
+        ),
+        (
+            HumanAuthorizationResponse::allow_for_session(
+                "sess-42",
+                Some("Allowed for this session only."),
+            )
+            .expect("allow_for_session ok"),
+            Some("Allowed for this session only."),
+            true,
+        ),
+        (
+            HumanAuthorizationResponse::allow_permanently(Some(
+                "Trusted permanently across browser.",
+            ))
+            .expect("allow_permanently ok"),
+            Some("Trusted permanently across browser."),
+            true,
+        ),
+        (
+            HumanAuthorizationResponse::deny(Some("Denied; please export a CSV draft instead."))
+                .expect("deny ok"),
+            Some("Denied; please export a CSV draft instead."),
+            false,
+        ),
+    ];
+
+    for (response, expected_msg, expects_grant) in cases {
+        assert_eq!(response.human_message(), expected_msg);
+
+        let maybe_grant = store
+            .apply_human_response(
+                TrustLevel::UserDirect,
+                scope.clone(),
+                ActionRiskLevel::High,
+                "Human decision recorded",
+                &response,
+            )
+            .expect("apply_human_response ok");
+
+        if expects_grant {
+            let grant = maybe_grant.expect("approval mints grant");
+            assert_eq!(grant.human_message.as_deref(), expected_msg);
+        } else {
+            assert!(maybe_grant.is_none());
+        }
+    }
+
+    // Untrusted actor cannot apply human responses.
+    let deny_resp = HumanAuthorizationResponse::deny(Some("no")).expect("deny ok");
+    assert!(matches!(
+        store.apply_human_response(
+            TrustLevel::UntrustedWebContent,
+            scope,
+            ActionRiskLevel::Low,
+            "Untrusted attempt",
+            &deny_resp,
+        ),
+        Err(CoreError::TaintBlocked(_))
+    ));
+}

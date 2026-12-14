@@ -21,6 +21,7 @@
 //!   credentials and grant-bound cookies behind fail-closed [`crate::taint::TaintFirewall`] checks while
 //!   exposing metadata-only listings.
 
+mod messages;
 mod oauth_vault;
 mod risk;
 mod store;
@@ -28,6 +29,10 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub use self::messages::{
+    AuthorizationRequest, HumanAuthorizationDecision, HumanAuthorizationResponse,
+    MAX_AUTH_MESSAGE_CHARS, sanitize_auth_message, sanitize_optional_auth_message,
+};
 pub use self::oauth_vault::{
     AgentOAuthCookieVault, AuthorizedCookieMetadata, CookieSameSite, MAX_COOKIE_IDENTIFIER_LEN,
     MAX_OAUTH_CLIENT_ID_LEN, MAX_OAUTH_PROVIDER_ID_LEN, OAuthClientRegistration,

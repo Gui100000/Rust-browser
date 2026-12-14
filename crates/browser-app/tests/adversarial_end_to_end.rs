@@ -649,7 +649,7 @@ mod desktop_terminal_confinement {
         );
         let tok2 = approve(&mut app, tab, &outside);
         core_taint_blocked(
-            runner.execute_command(&outside, &tok2),
+            runner.execute_command(tab, &outside, tok2),
             "outside via runner",
         );
 

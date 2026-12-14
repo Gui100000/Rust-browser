@@ -469,7 +469,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             let _ = self.resolve_handoff(tab_id, HandoffResolution::Approved, None);
         }
 
-        match backend.execute_command(request, &token) {
+        match backend.execute_command(tab_id, request, token) {
             Ok(result) => {
                 self.services.record_audit(
                     actor,

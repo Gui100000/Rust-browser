@@ -16,7 +16,7 @@ use browser_core::{
 };
 #[cfg(feature = "desktop-profiles")]
 use browser_core::{
-    CoreError, DeviceFormFactor, PolicyCheckingTerminalBackend, TerminalApprovalToken,
+    CoreError, DeviceFormFactor, PolicyCheckingTerminalBackend, TabId, TerminalApprovalToken,
     TerminalCommandRequest, TerminalCommandResult,
 };
 use browser_migrator::JsonPortableMigrator;
@@ -50,10 +50,11 @@ struct NoopDesktopTerminalBackend;
 impl TerminalBackend for NoopDesktopTerminalBackend {
     fn execute_command(
         &self,
+        tab_id: TabId,
         request: &TerminalCommandRequest,
-        approval: &TerminalApprovalToken,
+        approval: TerminalApprovalToken,
     ) -> Result<TerminalCommandResult, CoreError> {
-        approval.verify(approval.tab_id(), request)?;
+        approval.verify(tab_id, request)?;
         Ok(TerminalCommandResult::with_bounded_output(
             String::new(),
             String::new(),
@@ -225,6 +226,7 @@ impl BrowserApp {
             media_describer: MetadataFallbackDescriber,
             oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
             pending_pre_auth: None,
+            pending_terminal_approval: None,
             translation_engine: WebPageTranslationEngine::with_default_dictionary(),
             format_converter: BidirectionalFormatConverter::new(),
             post_capture_media_editor: PostCaptureMediaEditor::new(),

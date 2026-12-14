@@ -847,7 +847,10 @@ impl GovernanceCore {
             resolve_waiting(HandoffResolution::Approved);
         }
 
-        match self.terminal_backend.execute_command(request, &token) {
+        match self
+            .terminal_backend
+            .execute_command(tab_id, request, token)
+        {
             Ok(result) => {
                 services.record_audit(
                     actor,

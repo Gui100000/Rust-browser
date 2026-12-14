@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 
 use browser_core::{
     CoreError, DEFAULT_TERMINAL_OUTPUT_CAP_BYTES, DEFAULT_TERMINAL_TIMEOUT_MS,
-    MAX_TERMINAL_OUTPUT_CAP_BYTES, MAX_TERMINAL_TIMEOUT_MS, TerminalApprovalToken, TerminalBackend,
-    TerminalCommandRequest, TerminalCommandResult,
+    MAX_TERMINAL_OUTPUT_CAP_BYTES, MAX_TERMINAL_TIMEOUT_MS, TabId, TerminalApprovalToken,
+    TerminalBackend, TerminalCommandRequest, TerminalCommandResult,
 };
 use serde::{Deserialize, Serialize};
 
@@ -327,12 +327,14 @@ impl DesktopOsTerminalRunner {
 impl TerminalBackend for DesktopOsTerminalRunner {
     fn execute_command(
         &self,
+        tab_id: TabId,
         request: &TerminalCommandRequest,
-        approval: &TerminalApprovalToken,
+        approval: TerminalApprovalToken,
     ) -> Result<TerminalCommandResult, CoreError> {
-        // Fail closed: re-validate the request and verify the HITL approval token.
+        // Fail closed: re-validate the request and verify the HITL approval token against the
+        // caller-supplied tab_id.
         request.validate()?;
-        approval.verify(approval.tab_id(), request)?;
+        approval.verify(tab_id, request)?;
 
         let program = request.program.trim();
         self.verify_program_allowed(program)?;
@@ -586,8 +588,15 @@ mod tests {
 
         // Using token_for_a against req_b must fail closed before spawning any process.
         let err = runner
-            .execute_command(&req_b, &token_for_a)
+            .execute_command(TabId(1), &req_b, token_for_a)
             .expect_err("mismatched token must be rejected");
+        assert!(matches!(err, CoreError::TaintBlocked(_)));
+
+        // Cross-tab execution (token minted for TabId(1) invoked with TabId(2)) must fail closed.
+        let cross_tab_token = mint_approved(&req_a);
+        let err = runner
+            .execute_command(TabId(2), &req_a, cross_tab_token)
+            .expect_err("cross-tab token must be rejected");
         assert!(matches!(err, CoreError::TaintBlocked(_)));
 
         // UntrustedWebContent must never pass even if a caller passes an unrelated token.
@@ -596,8 +605,9 @@ mod tests {
             vec!["alpha".to_owned()],
             TrustLevel::UntrustedWebContent,
         );
+        let token_for_untrusted = mint_approved(&req_a);
         let err = runner
-            .execute_command(&untrusted, &token_for_a)
+            .execute_command(TabId(1), &untrusted, token_for_untrusted)
             .expect_err("untrusted request must be rejected");
         assert!(matches!(err, CoreError::TaintBlocked(_)));
     }
@@ -624,7 +634,7 @@ mod tests {
         outside_req.working_dir = Some(outer.path().display().to_string());
         let token = mint_approved(&outside_req);
         let err = runner
-            .execute_command(&outside_req, &token)
+            .execute_command(TabId(1), &outside_req, token)
             .expect_err("working_dir outside allowlist must be rejected");
         assert!(matches!(err, CoreError::TaintBlocked(_)));
 
@@ -640,7 +650,7 @@ mod tests {
             symlink_req.working_dir = Some(escape_link.display().to_string());
             let symlink_token = mint_approved(&symlink_req);
             let err = runner
-                .execute_command(&symlink_req, &symlink_token)
+                .execute_command(TabId(1), &symlink_req, symlink_token)
                 .expect_err("symlink escaping allowlist must be rejected");
             assert!(matches!(err, CoreError::TaintBlocked(_)));
         }
@@ -662,7 +672,7 @@ mod tests {
         );
         let token = mint_approved(&req);
         let result = runner
-            .execute_command(&req, &token)
+            .execute_command(TabId(1), &req, token)
             .expect("direct argv echo should succeed");
         assert_eq!(result.exit_code, 0);
         assert_eq!(result.stdout.trim_end_matches('\n'), payload);
@@ -672,7 +682,7 @@ mod tests {
         let disallowed = TerminalCommandRequest::new("/bin/pwd", vec![], TrustLevel::UserDirect);
         let disallowed_token = mint_approved(&disallowed);
         let err = runner
-            .execute_command(&disallowed, &disallowed_token)
+            .execute_command(TabId(1), &disallowed, disallowed_token)
             .expect_err("program outside allowlist must be rejected");
         assert!(matches!(err, CoreError::TaintBlocked(_)));
     }
@@ -705,7 +715,7 @@ mod tests {
         let req = TerminalCommandRequest::new(env_bin, vec![], TrustLevel::UserDirect);
         let token = mint_approved(&req);
         let result = runner_clean
-            .execute_command(&req, &token)
+            .execute_command(TabId(1), &req, token)
             .expect("env command should succeed");
         assert_eq!(result.exit_code, 0);
         assert!(
@@ -726,7 +736,7 @@ mod tests {
             .insert("BYOK_SECRET_KEY".to_owned(), "sk-live-secret".to_owned());
         let bad_env_token = mint_approved(&bad_env_req);
         let err = runner_clean
-            .execute_command(&bad_env_req, &bad_env_token)
+            .execute_command(TabId(1), &bad_env_req, bad_env_token)
             .expect_err("non-allowlisted request.env key must be rejected");
         assert!(matches!(err, CoreError::TaintBlocked(_)));
 
@@ -740,7 +750,7 @@ mod tests {
             .insert("SAFE_FLAG".to_owned(), "enabled".to_owned());
         let allow_token = mint_approved(&allow_req);
         let allow_result = runner_allow
-            .execute_command(&allow_req, &allow_token)
+            .execute_command(TabId(1), &allow_req, allow_token)
             .expect("allowlisted env should succeed");
         assert!(allow_result.stdout.contains("CARGO_PKG_NAME=browser-app"));
         assert!(allow_result.stdout.contains("SAFE_FLAG=enabled"));
@@ -761,7 +771,7 @@ mod tests {
         let req = TerminalCommandRequest::new("/bin/echo", vec![big_arg], TrustLevel::UserDirect);
         let token = mint_approved(&req);
         let result = runner
-            .execute_command(&req, &token)
+            .execute_command(TabId(1), &req, token)
             .expect("bounded stdout echo should succeed");
         assert_eq!(result.exit_code, 0);
         assert!(result.truncated);
@@ -784,7 +794,7 @@ mod tests {
         );
         let stderr_token = mint_approved(&stderr_req);
         let stderr_result = runner
-            .execute_command(&stderr_req, &stderr_token)
+            .execute_command(TabId(1), &stderr_req, stderr_token)
             .expect("bounded stderr command should complete");
         assert_ne!(stderr_result.exit_code, 0);
         assert!(stderr_result.truncated);
@@ -812,7 +822,7 @@ mod tests {
 
         let started = Instant::now();
         let err = runner
-            .execute_command(&req, &token)
+            .execute_command(TabId(1), &req, token)
             .expect_err("long-running sleep must time out");
         let elapsed = started.elapsed();
 

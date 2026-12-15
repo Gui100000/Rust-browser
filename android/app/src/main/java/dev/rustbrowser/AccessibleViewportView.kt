@@ -1,20 +1,25 @@
 package dev.rustbrowser
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.nio.ByteBuffer
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -29,7 +34,9 @@ import kotlin.math.roundToInt
 class AccessibleViewportView(
     context: Context,
     private val bridge: BrowserFfiBridge,
-    private val onActionDispatched: (outcomeJson: String?) -> Unit
+    private val onActionDispatched: (outcomeJson: String?) -> Unit,
+    private val onViewportScrolled: (deltaYDp: Float) -> Unit = {},
+    private val onViewportResized: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> }
 ) : View(context) {
 
     private data class LogicalBounds(
@@ -74,24 +81,70 @@ class AccessibleViewportView(
     private var displayUrl: String = ""
     private var displayHandoff: String = ""
 
+    private var renderedBitmap: Bitmap? = null
+    private var isLoadingPage: Boolean = false
+    private var overlayErrorMessage: String? = null
+
+    private val touchSlopPx: Int = ViewConfiguration.get(context).scaledTouchSlop
+    private var downY: Float = 0f
+    private var lastTouchY: Float = 0f
+    private var isDraggingScroll: Boolean = false
+
+    private val destRect = Rect()
+    private val cardRect = RectF()
+
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
 
     private val nodeProvider: AccessibilityNodeProvider = ViewportAccessibilityNodeProvider()
 
+    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    private val bgPaint = Paint().apply {
+        color = Color.parseColor("#FFFFFF")
+        style = Paint.Style.FILL
+    }
+
+    private val emptyBgPaint = Paint().apply {
+        color = Color.parseColor("#F8F9FF")
+        style = Paint.Style.FILL
+    }
+
+    private val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFFFFF")
+        style = Paint.Style.FILL
+    }
+
+    private val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E0E3FF")
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * resources.displayMetrics.density
+    }
+
+    private val loadingBarPaint = Paint().apply {
+        color = Color.parseColor("#3525CD")
+        style = Paint.Style.FILL
+    }
+
     private val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1A1A1A")
-        textSize = 16f * resources.displayMetrics.density
+        color = Color.parseColor("#1E1B4B")
+        textSize = 17f * resources.displayMetrics.density
+        isFakeBoldText = true
+    }
+
+    private val errorHeaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#DC2626")
+        textSize = 17f * resources.displayMetrics.density
         isFakeBoldText = true
     }
 
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#333333")
-        textSize = 13f * resources.displayMetrics.density
+        color = Color.parseColor("#4B5563")
+        textSize = 13.5f * resources.displayMetrics.density
     }
 
     private val focusOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1976D2")
+        color = Color.parseColor("#3525CD")
         style = Paint.Style.STROKE
         strokeWidth = 2f * resources.displayMetrics.density
     }
@@ -544,13 +597,96 @@ class AccessibleViewportView(
         return super.dispatchHoverEvent(event)
     }
 
+    /**
+     * Uploads a tightly packed RGBA8 pixel frame produced by `browser_app_render_viewport_rgba`
+     * into an `ARGB_8888` [Bitmap] and triggers a redraw.
+     */
+    fun updateBitmapFrame(frame: BrowserFfiBridge.ViewportRgbaFrame?) {
+        if (frame == null || frame.width <= 0 || frame.height <= 0) {
+            renderedBitmap?.recycle()
+            renderedBitmap = null
+            invalidate()
+            return
+        }
+        val expectedBytes = frame.width * frame.height * 4
+        if (frame.rgbaBytes.size < expectedBytes) {
+            return
+        }
+        val existing = renderedBitmap
+        val target = if (existing != null && !existing.isRecycled &&
+            existing.width == frame.width && existing.height == frame.height
+        ) {
+            existing
+        } else {
+            existing?.recycle()
+            Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+        }
+        val buffer = ByteBuffer.wrap(frame.rgbaBytes, 0, expectedBytes)
+        buffer.rewind()
+        target.copyPixelsFromBuffer(buffer)
+        renderedBitmap = target
+        overlayErrorMessage = null
+        invalidate()
+    }
+
+    /**
+     * Updates loading/error overlay state displayed only while a page is loading or failed.
+     */
+    fun setOverlayState(loading: Boolean, errorMessage: String? = null) {
+        isLoadingPage = loading
+        overlayErrorMessage = errorMessage
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
+            onViewportResized(w, h)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        renderedBitmap?.recycle()
+        renderedBitmap = null
+        super.onDetachedFromWindow()
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.action == MotionEvent.ACTION_UP) {
-            val density = resources.displayMetrics.density.coerceAtLeast(1f)
-            val tapX = event.x / density
-            val tapY = event.y / density
-            bridge.dispatchTouchTap(tapX, tapY, 0)
-            performClick()
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downY = event.y
+                lastTouchY = event.y
+                isDraggingScroll = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val totalDy = abs(event.y - downY)
+                if (!isDraggingScroll && totalDy > touchSlopPx) {
+                    isDraggingScroll = true
+                }
+                if (isDraggingScroll) {
+                    val deltaYPx = lastTouchY - event.y
+                    if (abs(deltaYPx) >= 1f) {
+                        onViewportScrolled(deltaYPx / density)
+                        lastTouchY = event.y
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                if (!isDraggingScroll) {
+                    val tapX = event.x / density
+                    val tapY = event.y / density
+                    bridge.dispatchTouchTap(tapX, tapY, 0)
+                    performClick()
+                }
+                isDraggingScroll = false
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                isDraggingScroll = false
+            }
         }
         return true
     }
@@ -563,43 +699,62 @@ class AccessibleViewportView(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        val pad = 12f * density
-        var y = pad + headerPaint.textSize
+        val bmp = renderedBitmap
+        val err = overlayErrorMessage
 
-        canvas.drawText(viewportTitle, pad, y, headerPaint)
-        y += 22f * density
+        if (bmp != null && !bmp.isRecycled && err == null) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+            destRect.set(0, 0, width, height)
+            canvas.drawBitmap(bmp, null, destRect, bitmapPaint)
 
-        if (displayUrl.isNotEmpty()) {
-            canvas.drawText("URL: $displayUrl", pad, y, bodyPaint)
-            y += 18f * density
-        }
-        if (displayHandoff.isNotEmpty()) {
-            canvas.drawText(displayHandoff, pad, y, bodyPaint)
-            y += 18f * density
-        }
-
-        canvas.drawText("Accessible nodes: ${virtualNodes.size}", pad, y, bodyPaint)
-        y += 22f * density
-
-        val screenLoc = IntArray(2)
-        getLocationOnScreen(screenLoc)
-
-        for (node in virtualNodes.values) {
-            if (y > height - pad) break
-            val stateSuffix = buildStateSummary(node)
-            val line = "[${node.role}] ${node.label}${if (stateSuffix.isNotEmpty()) " ($stateSuffix)" else ""}"
-            canvas.drawText(line, pad, y, bodyPaint)
-            if (node.virtualId == accessibilityFocusedVirtualId) {
-                val rect = computeNodeBoundsInScreen(node)
-                canvas.drawRect(
-                    (rect.left - screenLoc[0]).toFloat(),
-                    (rect.top - screenLoc[1]).toFloat(),
-                    (rect.right - screenLoc[0]).toFloat(),
-                    (rect.bottom - screenLoc[1]).toFloat(),
-                    focusOutlinePaint
-                )
+            if (isLoadingPage) {
+                canvas.drawRect(0f, 0f, width.toFloat(), 3f * density, loadingBarPaint)
             }
-            y += 20f * density
+
+            if (accessibilityFocusedVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID) {
+                val focusedNode = virtualNodes[accessibilityFocusedVirtualId]
+                if (focusedNode != null) {
+                    val screenLoc = IntArray(2)
+                    getLocationOnScreen(screenLoc)
+                    val rect = computeNodeBoundsInScreen(focusedNode)
+                    canvas.drawRect(
+                        (rect.left - screenLoc[0]).toFloat(),
+                        (rect.top - screenLoc[1]).toFloat(),
+                        (rect.right - screenLoc[0]).toFloat(),
+                        (rect.bottom - screenLoc[1]).toFloat(),
+                        focusOutlinePaint
+                    )
+                }
+            }
+            return
+        }
+
+        // Clean empty / loading / error overlay when no bitmap is rendered yet or navigation failed.
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), emptyBgPaint)
+        val margin = 24f * density
+        val cardPad = 20f * density
+        val cardTop = (height * 0.28f).coerceAtLeast(margin)
+        val cardBottom = (cardTop + 132f * density).coerceAtMost(height - margin)
+        val corner = 16f * density
+        cardRect.set(margin, cardTop, (width - margin).coerceAtLeast(margin + 1f), cardBottom)
+        canvas.drawRoundRect(cardRect, corner, corner, cardPaint)
+        canvas.drawRoundRect(cardRect, corner, corner, cardBorderPaint)
+
+        val textX = cardRect.left + cardPad
+        var textY = cardRect.top + cardPad + headerPaint.textSize
+        val titleText = when {
+            err != null -> "Unable to load page"
+            isLoadingPage -> "Loading page..."
+            else -> viewportTitle.ifBlank { "Ready to browse" }
+        }
+        canvas.drawText(titleText, textX, textY, if (err != null) errorHeaderPaint else headerPaint)
+        textY += 26f * density
+
+        val subtitleText = err ?: displayUrl.ifEmpty { "Enter a URL in the address bar above" }
+        canvas.drawText(subtitleText, textX, textY, bodyPaint)
+        if (displayHandoff.isNotEmpty()) {
+            textY += 22f * density
+            canvas.drawText(displayHandoff, textX, textY, bodyPaint)
         }
     }
 

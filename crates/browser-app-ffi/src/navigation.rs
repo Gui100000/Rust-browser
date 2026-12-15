@@ -9,6 +9,37 @@ use serde_json::json;
 use crate::string_ffi::{read_c_str_utf8, write_json_string};
 use crate::types::{BrowserAppHandle, FfiStatus, map_core_error, run_ffi_boundary};
 
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_network_error_html(url: &str, reason: &str) -> String {
+    let safe_url = escape_html_text(url);
+    let safe_reason = escape_html_text(reason);
+    format!(
+        "<html><head><title>Unable to load page</title></head><body>\
+         <main><h1>Unable to load page</h1>\
+         <p>{safe_url}</p>\
+         <p>{safe_reason}</p></main></body></html>"
+    )
+}
+
+fn is_policy_block_error(err_message: &str) -> bool {
+    let lower = err_message.to_ascii_lowercase();
+    lower.contains("blocked") || lower.contains("navigationblocked") || lower.contains("ssrf")
+}
+
 /// Opens a new tab after validating `url_utf8` against the active navigation/SSRF policy.
 ///
 /// On success, writes the newly created tab ID into `out_tab_id` and returns [`FfiStatus::Ok`].
@@ -47,8 +78,23 @@ pub unsafe extern "C" fn browser_app_open_tab(
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
         match handle_ref.app.open_tab(url) {
-            Ok(TabId(id)) => {
+            Ok(tab_id @ TabId(id)) => {
+                if let Err(err) = handle_ref
+                    .app
+                    .orchestrator_mut()
+                    .navigate_human(url, Some(tab_id))
+                {
+                    let err_msg = err.to_string();
+                    if !is_policy_block_error(&err_msg) {
+                        let fallback_html = build_network_error_html(url, &err_msg);
+                        handle_ref
+                            .app
+                            .web_engine_mut()
+                            .load_html(url, &fallback_html);
+                    }
+                }
                 handle_ref.sync_ui_tabs_with_overrides();
+                handle_ref.app.sync_viewport_accessibility();
                 // SAFETY: `out_tab_id` was verified non-null and writable.
                 unsafe {
                     *out_tab_id = id;
@@ -101,19 +147,27 @@ pub unsafe extern "C" fn browser_app_navigate_tab(
             Err(ref err) => return map_core_error(err),
         };
 
-        if handle_ref
+        if let Err(err) = handle_ref
             .app
             .orchestrator_mut()
             .navigate_human(validated.as_str(), Some(target_id))
-            .is_err()
         {
-            return FfiStatus::NavigationBlocked;
+            let err_msg = err.to_string();
+            if is_policy_block_error(&err_msg) {
+                return FfiStatus::NavigationBlocked;
+            }
+            let error_html = build_network_error_html(validated.as_str(), &err_msg);
+            handle_ref
+                .app
+                .web_engine_mut()
+                .load_html(validated.as_str(), &error_html);
         }
 
         handle_ref
             .tab_url_overrides
             .insert(target_id, validated.into_inner());
         handle_ref.sync_ui_tabs_with_overrides();
+        handle_ref.app.sync_viewport_accessibility();
         FfiStatus::Ok
     })
 }
@@ -137,6 +191,7 @@ pub unsafe extern "C" fn browser_app_switch_tab(handle: *mut BrowserAppHandle, t
         match handle_ref.app.activate_tab(TabId(tab_id)) {
             Ok(()) => {
                 handle_ref.sync_ui_tabs_with_overrides();
+                handle_ref.app.sync_viewport_accessibility();
                 FfiStatus::Ok
             }
             Err(ref err) => map_core_error(err),
@@ -165,6 +220,7 @@ pub unsafe extern "C" fn browser_app_close_tab(handle: *mut BrowserAppHandle, ta
                 handle_ref.tab_url_overrides.remove(&TabId(tab_id));
                 handle_ref.tab_translation_overrides.remove(&TabId(tab_id));
                 handle_ref.sync_ui_tabs_with_overrides();
+                handle_ref.app.sync_viewport_accessibility();
                 FfiStatus::Ok
             }
             Err(ref err) => map_core_error(err),

@@ -486,10 +486,12 @@ mod desktop_terminal_confinement {
     use browser_app::{
         AppHostTarget, BrowserApp, DesktopOsTerminalRunner, DesktopTerminalRunnerConfig,
     };
+    #[cfg(unix)]
+    use browser_core::mint_terminal_approval_from_human;
     use browser_core::{
         BrowserConfig, CoreError, ExecutionMode, HandoffResolution, HandoffState, TabId,
         TabManager, TerminalApprovalToken, TerminalBackend, TerminalCommandRequest, TrustLevel,
-        ViewportSize, mint_terminal_approval_from_human,
+        ViewportSize,
     };
 
     use super::core_taint_blocked;

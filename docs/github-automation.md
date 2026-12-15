@@ -85,6 +85,11 @@ Triggers on `push` to `main` when `.github/prerelease-manifest.json` or `.github
 - **Windows x86_64 pipeline (`build-windows` -> `publish-windows`):** Builds the full-feature `browser-app.exe` (`desktop-profiles,gui-wgpu,vector-render,wasmi,net,persistence,desktop-keyring,media`), runs the `--help`, `--dry-run`, `--mcp-stdio`, `--mcp-http`, and `--remote-debugging-port` smoke tests, packages `rust-browser-<version>-windows-x86_64.zip` with inner and outer `SHA256SUMS.txt`, verifies checksums, and idempotently publishes the prerelease via `gh release create --prerelease` (skipping cleanly if the tag already exists).
 - **Android ARM64 pipeline (`build-android-ffi` -> `build-android-apk` -> `publish-android`):** Cross-compiles `libbrowser_app_ffi.so` for `aarch64-linux-android` (`--no-default-features --features net,vector-render,layout`) with C99 header validation, passes `-PrustBrowserVersionCode` / `-PrustBrowserVersionName` to Gradle, optionally signs `app-release.apk` with v2/v3 signatures when `ANDROID_KEYSTORE_BASE64`/`ANDROID_KEYSTORE_PASSWORD`/`ANDROID_KEY_ALIAS`/`ANDROID_KEY_PASSWORD` secrets are configured (falling back gracefully to unsigned release + debug APK when absent), verifies `unzip -l`, `aapt2 dump badging` (including `versionCode` and `versionName`), and `apksigner verify --print-certs` (when signed), and idempotently publishes the Android prerelease with `SHA256SUMS.txt`.
 
+### 9. `codeql.yml` — CodeQL Advanced Setup (Static Security Analysis)
+Triggers on `push` to `main`, `pull_request` targeting `main`, weekly `schedule` (Mondays at 04:30 UTC), and manual `workflow_dispatch` with least-privilege permissions (`contents: read`, `actions: read`, `security-events: write`). Uses `actions/checkout@v7`, `github/codeql-action/init@v3`, and `github/codeql-action/analyze@v3` with `build-mode: none` across `rust`, `actions`, and `c-cpp` (omitting `java-kotlin`).
+
+- **Production vs. Test Separation (`.github/codeql/codeql-config.yml`):** Scans 100% of production Rust (`crates/**/*.rs`, `tools/**/*.rs`), GitHub Actions (`.github/workflows/**`), and C/C++ (`android/app/src/main/cpp/**`, `crates/browser-app-ffi/include/**`) while excluding test-only fixtures (`**/tests/**`, `**/src/tests.rs`, `**/src/**/tests.rs`, `**/src/*_tests.rs`, `**/src/**/*_tests.rs`, `**/benches/**`) so adversarial security, invalid-pointer FFI, and cleartext-logging test harnesses do not flood Code Scanning with false positives.
+
 ---
 
 ## Repository Hygiene & Community Health Files
@@ -126,6 +131,9 @@ To unlock full PR automation, auto-merge, and rustdoc publishing, the repository
    - GitHub does not expose a public REST or GraphQL API to upload repository social preview images, so upload [`.github/social-preview.png`](../.github/social-preview.png) once in the web UI:
    - Navigate to **Settings -> General -> Social preview -> Edit -> Upload an image...**
    - Select `.github/social-preview.png` (`1280x640` px, <1 MB, MIT-licensed; editable source at [`.github/social-preview.svg`](../.github/social-preview.svg)).
+6. **Switch CodeQL from Default Setup to Advanced Setup (One-Time GitHub UI Step):**
+   - Navigate to **Settings -> Code security -> Code scanning -> CodeQL analysis**.
+   - Disable **Default setup** (or switch to **Advanced setup**) so `.github/workflows/codeql.yml` uploads SARIF results cleanly with `.github/codeql/codeql-config.yml` without conflicting with GitHub's Default Setup.
 
 ---
 

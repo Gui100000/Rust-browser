@@ -1,0 +1,168 @@
+name: DevContainer CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".devcontainer/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/devcontainer-ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".devcontainer/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/devcontainer-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  validate-devcontainer:
+    name: Validate Pure-Rust DevContainer Config
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate .devcontainer/devcontainer.json parity and Pure-Rust compliance
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          errors = []
+          devcontainer_dir = Path(".devcontainer")
+          config_path = devcontainer_dir / "devcontainer.json"
+          toolchain_path = Path("rust-toolchain.toml")
+
+          if not toolchain_path.is_file():
+              errors.append(f"Missing required toolchain file: {toolchain_path}")
+              pinned_rust = None
+          else:
+              tc_data = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+              pinned_rust = tc_data.get("toolchain", {}).get("channel")
+              if not isinstance(pinned_rust, str) or not pinned_rust.strip():
+                  errors.append(f"Could not read [toolchain].channel from {toolchain_path}")
+
+          if not config_path.is_file():
+              errors.append(f"Missing DevContainer config: {config_path}")
+              cfg = None
+          else:
+              raw_text = config_path.read_text(encoding="utf-8")
+              try:
+                  cfg = json.loads(raw_text)
+              except json.JSONDecodeError as exc:
+                  errors.append(f"Invalid strict JSON in {config_path}: {exc}")
+                  cfg = None
+
+          # 1. Assert zero banned C/C++ -sys apt packages across .devcontainer/**
+          banned_apt_packages = [
+              "libssl-dev",
+              "libsqlite3-dev",
+              "libfontconfig-dev",
+              "libtesseract-dev",
+          ]
+          if devcontainer_dir.is_dir():
+              for fpath in sorted(devcontainer_dir.rglob("*")):
+                  if not fpath.is_file():
+                      continue
+                  content = fpath.read_text(encoding="utf-8", errors="ignore")
+                  for pkg in banned_apt_packages:
+                      if re.search(rf"\b{re.escape(pkg)}\b", content):
+                          errors.append(
+                              f"{fpath} references banned C/C++ -sys package `{pkg}` (violates 100% Pure-Rust policy)."
+                          )
+
+          if isinstance(cfg, dict):
+              # 2. Verify Rust toolchain parity with rust-toolchain.toml
+              features = cfg.get("features", {})
+              rust_feature = None
+              if isinstance(features, dict):
+                  for k, v in features.items():
+                      if "rust" in k and isinstance(v, dict):
+                          rust_feature = v
+                          break
+
+              if pinned_rust:
+                  feature_ver = rust_feature.get("version") if isinstance(rust_feature, dict) else None
+                  if feature_ver != pinned_rust:
+                      errors.append(
+                          f"Rust feature version {feature_ver!r} in {config_path} does not match "
+                          f"{toolchain_path} channel {pinned_rust!r}."
+                      )
+                  on_create = str(cfg.get("onCreateCommand", ""))
+                  if pinned_rust not in on_create:
+                      errors.append(
+                          f"`onCreateCommand` in {config_path} must reference pinned Rust toolchain {pinned_rust!r}."
+                      )
+                  for tool in ("cargo-deny", "cargo-audit"):
+                      if tool not in on_create:
+                          errors.append(f"`onCreateCommand` in {config_path} must install Pure-Rust `{tool}`.")
+
+              # 3. Verify hostRequirements
+              host_req = cfg.get("hostRequirements")
+              if not isinstance(host_req, dict):
+                  errors.append(f"{config_path} must declare `hostRequirements`.")
+              else:
+                  if host_req.get("cpus") != 4:
+                      errors.append(f"`hostRequirements.cpus` must be 4 (got {host_req.get('cpus')!r}).")
+                  if host_req.get("memory") != "8gb":
+                      errors.append(f"`hostRequirements.memory` must be '8gb' (got {host_req.get('memory')!r}).")
+                  if host_req.get("storage") != "32gb":
+                      errors.append(f"`hostRequirements.storage` must be '32gb' (got {host_req.get('storage')!r}).")
+
+              # 4. Verify non-root remoteUser
+              if cfg.get("remoteUser") != "vscode":
+                  errors.append(f"`remoteUser` must be 'vscode' (got {cfg.get('remoteUser')!r}).")
+
+              # 5. Verify forwardPorts includes MCP HTTP (8787) and CDP WebSocket (9222)
+              ports = cfg.get("forwardPorts")
+              if not isinstance(ports, list) or 8787 not in ports or 9222 not in ports:
+                  errors.append(f"`forwardPorts` must include 8787 and 9222 (got {ports!r}).")
+
+              # 6. Verify prebuild updateContentCommand
+              update_cmd = str(cfg.get("updateContentCommand", ""))
+              if "cargo fetch --locked" not in update_cmd or "tools/repo-tool" not in update_cmd:
+                  errors.append(
+                      "`updateContentCommand` must warm dependencies (`cargo fetch --locked`) and build `tools/repo-tool`."
+                  )
+
+              # 7. Verify VS Code rust-analyzer + clippy configuration
+              vscode = cfg.get("customizations", {}).get("vscode", {})
+              extensions = vscode.get("extensions", []) if isinstance(vscode, dict) else []
+              settings = vscode.get("settings", {}) if isinstance(vscode, dict) else {}
+              if "rust-lang.rust-analyzer" not in extensions:
+                  errors.append("VS Code extensions must include `rust-lang.rust-analyzer`.")
+              if "tamasfe.even-better-toml" not in extensions:
+                  errors.append("VS Code extensions must include `tamasfe.even-better-toml`.")
+              if not any(ext in extensions for ext in ("serayuzgur.crates", "fill-labs.dependi")):
+                  errors.append("VS Code extensions must include `fill-labs.dependi` or `serayuzgur.crates`.")
+              if settings.get("rust-analyzer.check.command") != "clippy":
+                  errors.append("VS Code settings must set `rust-analyzer.check.command` to `clippy`.")
+          elif cfg is not None:
+              errors.append(f"{config_path} root value must be a JSON object.")
+
+          if errors:
+              print("ERROR: DevContainer validation failed:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"DevContainer validation PASSED: Rust {pinned_rust}, non-root vscode user, "
+              f"ports {cfg['forwardPorts']}, zero banned -sys packages."
+          )
+          PY

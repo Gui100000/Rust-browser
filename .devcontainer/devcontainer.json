@@ -1,0 +1,59 @@
+{
+  "name": "Rust-browser (100% Pure Rust)",
+  "image": "mcr.microsoft.com/devcontainers/base:bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/rust:1": {
+      "version": "1.100.1",
+      "profile": "minimal"
+    }
+  },
+  "hostRequirements": {
+    "cpus": 4,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
+  "remoteUser": "vscode",
+  "containerEnv": {
+    "CARGO_TERM_COLOR": "always",
+    "RUST_BACKTRACE": "1"
+  },
+  "onCreateCommand": "rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy && rustup default 1.100.1 && (command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny) && (command -v cargo-audit >/dev/null 2>&1 || cargo install --locked cargo-audit)",
+  "updateContentCommand": "cargo fetch --locked && cargo build --manifest-path tools/repo-tool/Cargo.toml",
+  "forwardPorts": [
+    8787,
+    9222
+  ],
+  "portsAttributes": {
+    "8787": {
+      "label": "MCP HTTP Server",
+      "onAutoForward": "notify"
+    },
+    "9222": {
+      "label": "CDP WebSocket Debugger",
+      "onAutoForward": "silent"
+    }
+  },
+  "customizations": {
+    "codespaces": {
+      "repositories": {
+        "Gui100000/Rust-browser": {
+          "permissions": {
+            "contents": "read"
+          }
+        }
+      }
+    },
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "fill-labs.dependi"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.check.allTargets": true,
+        "editor.formatOnSave": true
+      }
+    }
+  }
+}

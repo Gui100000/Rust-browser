@@ -4,6 +4,32 @@ plugins {
     id("com.android.application")
 }
 
+val appVersionCode = providers.gradleProperty("rustBrowserVersionCode")
+    .orNull
+    ?.trim()
+    ?.toIntOrNull()
+    ?.takeIf { it > 0 }
+    ?: 1
+val appVersionName = providers.gradleProperty("rustBrowserVersionName")
+    .orNull
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: "0.1.0"
+
+val keystorePath = providers.gradleProperty("androidKeystorePath").orNull?.trim()
+    ?: System.getenv("ANDROID_KEYSTORE_PATH")?.trim()
+val keystorePassword = providers.gradleProperty("androidKeystorePassword").orNull
+    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val keyAliasName = providers.gradleProperty("androidKeyAlias").orNull?.trim()
+    ?: System.getenv("ANDROID_KEY_ALIAS")?.trim()
+val keyPasswordValue = providers.gradleProperty("androidKeyPassword").orNull
+    ?: System.getenv("ANDROID_KEY_PASSWORD")
+val hasReleaseSigning = !keystorePath.isNullOrEmpty() &&
+    file(keystorePath).isFile &&
+    !keystorePassword.isNullOrEmpty() &&
+    !keyAliasName.isNullOrEmpty() &&
+    !keyPasswordValue.isNullOrEmpty()
+
 android {
     namespace = "dev.rustbrowser"
     compileSdk = 35
@@ -12,8 +38,8 @@ android {
         applicationId = "dev.rustbrowser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -26,6 +52,20 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = keyAliasName
+                keyPassword = keyPasswordValue
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         debug {
             isDebuggable = true
@@ -33,6 +73,9 @@ android {
         release {
             isMinifyEnabled = false
             isShrinkResources = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

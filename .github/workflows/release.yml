@@ -12,6 +12,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_ABOUT_VERSION: "0.9.3"
   CARGO_CYCLONEDX_VERSION: "0.5.10"
+  DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render"
 
 jobs:
   build:
@@ -70,8 +71,10 @@ jobs:
         run: cargo test --workspace
 
       - name: Build browser-app release binary and browser-app-ffi libraries
+        shell: bash
         run: |
-          cargo build --release --target ${{ matrix.target }} -p browser-app
+          set -euo pipefail
+          cargo build --release --target ${{ matrix.target }} -p browser-app --features "$DESKTOP_FEATURES"
           cargo build --release --target ${{ matrix.target }} -p browser-app-ffi --no-default-features
 
       - name: Install compliance tools
@@ -95,12 +98,14 @@ jobs:
             --fail \
             --config about.toml \
             --manifest-path crates/browser-app/Cargo.toml \
+            --features "$DESKTOP_FEATURES" \
             --target "$TARGET" \
             -o dist/THIRD_PARTY_LICENSES.txt \
             about.hbs
 
           cargo cyclonedx \
             --manifest-path crates/browser-app/Cargo.toml \
+            --features "$DESKTOP_FEATURES" \
             --format json \
             --spec-version 1.5 \
             --describe binaries \
@@ -117,12 +122,14 @@ jobs:
 
           "$PYTHON" - "$TARGET" "$sbom_path" <<'PY'
           import json
+          import os
           import pathlib
           import subprocess
           import sys
 
           target = sys.argv[1]
           sbom_path = pathlib.Path(sys.argv[2])
+          desktop_features = os.environ["DESKTOP_FEATURES"]
 
           # Validate generated CycloneDX JSON SBOM is well-formed and non-empty.
           sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
@@ -140,6 +147,10 @@ jobs:
                   [
                       "cargo",
                       "metadata",
+                      "--manifest-path",
+                      "crates/browser-app/Cargo.toml",
+                      "--features",
+                      desktop_features,
                       "--format-version",
                       "1",
                       "--locked",
@@ -206,6 +217,103 @@ jobs:
               else "No upstream NOTICE files were found in third-party dependencies.\n"
           )
           pathlib.Path("dist/NOTICE").write_text(header + body, encoding="utf-8")
+          PY
+
+      - name: Verify SBOM features and native binary smoke check
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set -euo pipefail
+          sbom_path="dist/rust-browser-${TAG}-${TARGET}.cdx.json"
+          bin_path="target/${TARGET}/release/${BIN_NAME}"
+
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+
+          "$PYTHON" - "$sbom_path" "$bin_path" "$TARGET" <<'PY'
+          import json
+          import pathlib
+          import platform
+          import subprocess
+          import sys
+
+          sbom_path = pathlib.Path(sys.argv[1])
+          bin_path = pathlib.Path(sys.argv[2])
+          target = sys.argv[3]
+
+          sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+          component_names = {
+              comp.get("name", "")
+              for comp in sbom.get("components", [])
+              if isinstance(comp, dict)
+          }
+
+          expected_feature_crates = [
+              "wgpu",
+              "wasmi",
+              "rustls",
+              "redb",
+              "keyring",
+              "symphonia",
+              "vello_cpu",
+          ]
+          missing = [c for c in expected_feature_crates if c not in component_names]
+          if missing:
+              raise SystemExit(
+                  f"ERROR: CycloneDX SBOM {sbom_path} is missing expected desktop feature crates: {missing}"
+              )
+          print(f"PASS: SBOM contains all expected desktop feature crates ({', '.join(expected_feature_crates)})")
+
+          host_machine = platform.machine().lower()
+          is_cross_macos_x86 = (
+              target == "x86_64-apple-darwin"
+              and platform.system() == "Darwin"
+              and host_machine in ("arm64", "aarch64")
+          )
+          if is_cross_macos_x86:
+              print("Skipping direct binary smoke check for cross-compiled x86_64-apple-darwin on ARM64 macOS runner.")
+              sys.exit(0)
+
+          help_res = subprocess.run(
+              [str(bin_path), "--help"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          required_help_tokens = [
+              "Usage: browser-app",
+              "--mcp-http",
+              "--remote-debugging-port",
+              "--terminal-workdir",
+          ]
+          missing_help = [tok for tok in required_help_tokens if tok not in help_res.stdout]
+          if help_res.returncode != 0 or missing_help:
+              raise SystemExit(
+                  f"ERROR: --help smoke check failed (rc={help_res.returncode}, missing={missing_help})\n"
+                  f"stdout:\n{help_res.stdout}\nstderr:\n{help_res.stderr}"
+              )
+          print("PASS: --help smoke check")
+
+          dry_res = subprocess.run(
+              [str(bin_path), "--dry-run"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          if dry_res.returncode != 0 or "Rust-browser initialized" not in dry_res.stdout:
+              raise SystemExit(
+                  f"ERROR: --dry-run smoke check failed (rc={dry_res.returncode})\n"
+                  f"stdout:\n{dry_res.stdout}\nstderr:\n{dry_res.stderr}"
+              )
+          print("PASS: --dry-run smoke check")
           PY
 
       - name: Package release archive (Unix)

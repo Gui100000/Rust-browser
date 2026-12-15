@@ -748,3 +748,140 @@ fn desktop_process_frame_executes_viewport_activation_and_set_value_actions() {
         Some("ada@example.org")
     );
 }
+
+#[test]
+fn desktop_omnibox_bare_domain_rasterizes_and_presents_non_empty_rgba_frame_to_wgpu_host() {
+    use std::sync::Arc;
+
+    use browser_ui::{FrameSurfaceUpdate, ViewportSurfaceBinding};
+    use web_engine::InMemoryHttpFetcher;
+
+    use crate::desktop_host::{
+        drain_bridge_commands, present_active_page_frame, send_active_page_frame,
+    };
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+
+    // Seed deterministic HTML pages via InMemoryHttpFetcher so the test exercises real HTTP
+    // fetch + html5ever + layout + CpuSoftwareRenderer/vello_cpu rasterization without network I/O.
+    let fetcher = InMemoryHttpFetcher::new()
+        .with_html(
+            "https://google.com",
+            r#"<html><head><title>Google</title></head><body>
+            <header style="width: 800px; height: 80px;"><h1>Google Search</h1></header>
+            <main style="width: 800px; height: 1800px;">
+                <input id="q" type="text" value="Pure Rust browser" style="width: 400px; height: 40px;" />
+                <button style="width: 120px; height: 36px;">Search</button>
+            </main>
+        </body></html>"#,
+            std::collections::BTreeMap::new(),
+        )
+        .with_html(
+            "https://example.org",
+            r#"<html><head><title>Example</title></head><body><main><h1>Example Domain</h1></main></body></html>"#,
+            std::collections::BTreeMap::new(),
+        );
+    app.with_http_fetcher(Arc::new(fetcher));
+
+    let mut host = WgpuEguiUiHost::default();
+    assert!(drain_bridge_commands(&mut app, &mut host) >= 1);
+    assert!(host.attachment_state().is_attached());
+
+    // 1. Startup frame presentation binds a real CPU RGBA texture immediately.
+    present_active_page_frame(&app, &mut host).expect("startup frame should present");
+    assert_eq!(host.presented_frames(), 1);
+    assert!(matches!(
+        host.viewport_textures().active_binding(),
+        Some(ViewportSurfaceBinding::CpuFallback { .. })
+    ));
+
+    // 2. Typing bare domain `google.com` in the desktop omnibox normalizes to `https://google.com`,
+    //    fetches/rasterizes the page, and queues a non-empty RGBA frame on WgpuHostProxy.
+    let proxy = WgpuHostProxy::recording();
+    let _ = live_shell.navigate_to_url("google.com");
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+
+    assert_eq!(
+        app.tabs().active_tab().map(|t| t.url.as_str()),
+        Some("https://google.com")
+    );
+    assert_eq!(live_shell.url_bar().value, "https://google.com");
+
+    let frames = proxy.drain_recorded_frames();
+    assert_eq!(
+        frames.len(),
+        1,
+        "omnibox navigation must emit a rendered RGBA frame"
+    );
+    let nav_frame = &frames[0];
+    assert!(nav_frame.width > 0 && nav_frame.height > 0);
+    assert_eq!(
+        nav_frame.rgba_bytes.len(),
+        (nav_frame.width as usize) * (nav_frame.height as usize) * 4
+    );
+    assert!(
+        nav_frame.rgba_bytes.iter().any(|&b| b != 0),
+        "rendered RGBA frame must contain non-zero pixel data"
+    );
+
+    // Present the rasterized frame onto WgpuEguiUiHost and confirm binding & chrome render.
+    let update = FrameSurfaceUpdate::cpu_rgba(
+        nav_frame.viewport,
+        nav_frame.width,
+        nav_frame.height,
+        &nav_frame.rgba_bytes,
+        Vec::new(),
+        nav_frame.frame_sequence,
+    );
+    host.present_frame(&update)
+        .expect("navigated page RGBA frame should present to WgpuEguiUiHost");
+    assert_eq!(host.presented_frames(), 2);
+    assert!(matches!(
+        host.viewport_textures().active_binding(),
+        Some(ViewportSurfaceBinding::CpuFallback { width, height, .. })
+            if width == nav_frame.width && height == nav_frame.height
+    ));
+
+    // 3. Reload emits a refreshed RGBA frame.
+    let _ = live_shell.reload_page();
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    assert_eq!(proxy.drain_recorded_frames().len(), 1);
+
+    // 4. Scroll emits a refreshed RGBA frame when the page scrolls.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ScrollViewport {
+            delta_x: 0.0,
+            delta_y: -120.0,
+        }],
+        Some(&proxy),
+    );
+    let (_, scroll_y) = app.web_engine().scroll_offset();
+    assert!(scroll_y > 0.0, "scrolling down must advance scroll_y");
+    assert_eq!(proxy.drain_recorded_frames().len(), 1);
+
+    // 5. Tab switch emits a refreshed RGBA frame.
+    let first_tab = app.tabs().active_tab().expect("first tab").id;
+    let second_tab = app
+        .open_tab("https://example.org")
+        .expect("second tab should open");
+    assert_ne!(first_tab, second_tab);
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::SelectTab(first_tab)],
+        Some(&proxy),
+    );
+    assert_eq!(proxy.drain_recorded_frames().len(), 1);
+
+    // 6. Resize emits a refreshed RGBA frame at the new dimensions.
+    let resized = ViewportSize::new(1024, 640, 1.0);
+    app.handle_viewport_resize(resized, SafeAreaInsets::default());
+    live_shell.update_viewport(resized, SafeAreaInsets::default());
+    send_active_page_frame(&app, &proxy).expect("resized frame should enqueue");
+    let resized_frames = proxy.drain_recorded_frames();
+    assert_eq!(resized_frames.len(), 1);
+    assert_eq!(resized_frames[0].width, 1024);
+    assert_eq!(resized_frames[0].height, 640);
+}

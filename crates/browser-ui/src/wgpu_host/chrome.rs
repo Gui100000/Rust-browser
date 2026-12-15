@@ -82,6 +82,13 @@ pub enum ChromeRenderAction {
     RemoveDownload(u64),
     /// Operator selected a recently inspected file in the File Metadata Inspector drawer.
     SelectRecentInspectedFile(usize),
+    /// Operator scrolled the central web content viewport (in logical points; negative `delta_y` scrolls down).
+    ScrollViewport {
+        /// Horizontal scroll delta in logical points.
+        delta_x: f32,
+        /// Vertical scroll delta in logical points.
+        delta_y: f32,
+    },
 }
 
 /// Summary returned after rendering one desktop chrome frame in `egui 0.38`.
@@ -299,7 +306,7 @@ pub fn render_desktop_chrome(
                 AccessKitBridge::WEB_VIEWPORT_NODE_ID,
                 rect,
             );
-            render_central_viewport(ui, shell, viewport_binding);
+            render_central_viewport(ui, shell, viewport_binding, &mut result);
         });
 
     // 7. Blocking SafetyPromptModel Modal Overlay (Granular Pre-Auth / Taint / Handoff)
@@ -732,7 +739,21 @@ fn render_central_viewport(
     ui: &mut egui::Ui,
     shell: &HeadlessUiShell,
     viewport_binding: Option<ViewportSurfaceBinding>,
+    result: &mut ChromeRenderResult,
 ) {
+    let viewport_rect = ui.available_rect_before_wrap();
+    if ui.rect_contains_pointer(viewport_rect) {
+        let delta = ui.input(|i| i.smooth_scroll_delta);
+        if delta.x.is_finite()
+            && delta.y.is_finite()
+            && (delta.x.abs() > f32::EPSILON || delta.y.abs() > f32::EPSILON)
+        {
+            result.actions.push(ChromeRenderAction::ScrollViewport {
+                delta_x: delta.x,
+                delta_y: delta.y,
+            });
+        }
+    }
     if let Some(binding) = viewport_binding {
         let size = ui.available_size();
         ui.add(

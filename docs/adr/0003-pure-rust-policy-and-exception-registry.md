@@ -45,6 +45,7 @@ The following rules are authoritative and currently enforced in [`deny.toml`](..
    - Non-global licenses are permitted **only** via explicit crate-scoped entries in `deny.toml` `[licenses].exceptions`, mirrored in [`repo-state.json`](../../repo-state.json) (`pure_rust_policy.scoped_license_exceptions`) and registered in the table below:
      - `MPL-2.0`: `adblock` (`EXC-0001`, optional `web-engine/adblock`), the `symphonia` 0.6 crate family (`EXC-0002`, `file-normalizer/media`, disabled under `--no-default-features`), and `cssparser`/`dtoa-short` (`EXC-0005`, transitive via `ammonia` in `file-normalizer`).
      - `CDLA-Permissive-2.0`: `webpki-roots` (`EXC-0003`, optional `web-engine/net`).
+     - `OFL-1.1` and `Ubuntu-font-1.0`: `epaint_default_fonts` (`EXC-0006`, optional `browser-ui/gui-wgpu` via `egui/default_fonts` embedded TTF fonts).
    - Any future verified crate-scoped license exceptions (for example, an audited set of `blitz-dom`/Servo crates) must be added as one single canonical list via an ADR update, never via global `MPL-2.0` approval.
 4. **Explicit Rejections:**
    - **External C++ browser engine fallbacks** (out-of-process Blink/Chromium, V8, or Gecko IPC adapters) are explicitly rejected to preserve the 100% Pure-Rust runtime architecture.
@@ -66,6 +67,8 @@ Any future exception to the default Pure-Rust or permissive-license rules (for e
 | `EXC-0003` | `webpki-roots` | Crate-scoped `CDLA-Permissive-2.0` (`deny.toml`) | `web-engine/net` (Yes — opt-in) | Replace if an audited `MIT`/`Apache-2.0` Pure-Rust CA root bundle or zero-`-sys` trust-store seam matures | Active (Pure Rust) |
 | `EXC-0004` | `android-activity` | Scoped `[bans].deny` `wrappers` on `cc` (`deny.toml`) | `browser-ui/gui-wgpu` (Yes — opt-in; unreachable cross-target phantom edge from `winit`, cfg-gated out of Android/iOS) | Remove wrapper once `winit` or `krates`/`cargo-deny` stops resolving the unreachable `cfg(target_os = "android")` `android-activity -> cc` edge on non-Android hosts | Active (Phantom Cross-Target Edge) |
 | `EXC-0005` | `cssparser`, `dtoa-short` | Crate-scoped `MPL-2.0` (`deny.toml`) | Transitive via `ammonia` HTML sanitizer in `file-normalizer` (Pure Rust) | Replace if `ammonia` drops `cssparser`/`dtoa-short` or a comparable `MIT`/`Apache-2.0` Pure-Rust HTML sanitizer matures | Active (Pure Rust) |
+| `EXC-0006` | `epaint_default_fonts` | Crate-scoped `OFL-1.1` (`deny.toml`) | `browser-ui/gui-wgpu` (Yes — opt-in via `egui/default_fonts` embedded Hack/Emoji TTF fonts) | Replace if a comparable `MIT`/`Apache-2.0`-licensed embedded Pure-Rust UI font bundle replaces `epaint_default_fonts` | Active (Pure Rust) |
+| `EXC-0007` | `epaint_default_fonts` | Crate-scoped `Ubuntu-font-1.0` (`deny.toml`) | `browser-ui/gui-wgpu` (Yes — opt-in via `egui/default_fonts` embedded Ubuntu Light TTF font) | Replace if a comparable `MIT`/`Apache-2.0`-licensed embedded Pure-Rust UI font bundle replaces `epaint_default_fonts` | Active (Pure Rust) |
 | _Template_ | _Future PQ TLS / Wasmtime / Servo / Legacy C FFI_ | _Must be crate-scoped & justified_ | _Mandatory opt-in Cargo feature (never default)_ | _Explicit Pure-Rust crate/version replacement trigger required before approval_ | _None Approved_ |
 
 ### 4. Triaged Transitive `unmaintained` Advisory Exceptions & Upstream Upgrade Triggers

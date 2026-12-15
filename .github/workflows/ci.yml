@@ -133,6 +133,8 @@ jobs:
           - crate: browser-app
             feature: gui-wgpu
           - crate: browser-app
+            feature: vector-render
+          - crate: browser-app
             feature: net
           - crate: browser-app
             feature: persistence

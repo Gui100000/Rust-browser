@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use browser_core::ViewportSize;
 
-use crate::host::{UiHost, UiHostCommand, UiHostError};
+use crate::host::{FrameSurfaceUpdate, UiHost, UiHostCommand, UiHostError};
 use crate::input::{AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand};
 use crate::shell::HeadlessUiShell;
 
@@ -35,11 +35,43 @@ pub enum DesktopLoopCallbackEvent<'a> {
     ViewportResized(ViewportSize),
 }
 
+/// Owned CPU RGBA8 frame payload forwarded through [`WgpuHostProxy`] to [`UiHost::present_frame`].
+///
+/// Its [`fmt::Debug`] implementation is bounded and never dumps raw pixel bytes.
+#[derive(Clone, PartialEq)]
+pub struct CpuRgbaFramePayload {
+    /// Logical viewport dimensions for this frame.
+    pub viewport: ViewportSize,
+    /// Frame width in physical pixels.
+    pub width: u32,
+    /// Frame height in physical pixels.
+    pub height: u32,
+    /// Tightly packed RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba_bytes: Vec<u8>,
+    /// Optional monotonically increasing frame sequence number.
+    pub frame_sequence: Option<u64>,
+}
+
+impl fmt::Debug for CpuRgbaFramePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CpuRgbaFramePayload")
+            .field("viewport", &self.viewport)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("byte_len", &self.rgba_bytes.len())
+            .field("frame_sequence", &self.frame_sequence)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 enum WgpuHostProxyInner {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     EventLoop(winit::event_loop::EventLoopProxy<WgpuHostEvent>),
-    Recording(Arc<Mutex<Vec<UiHostCommand>>>),
+    Recording {
+        commands: Arc<Mutex<Vec<UiHostCommand>>>,
+        frames: Arc<Mutex<Vec<CpuRgbaFramePayload>>>,
+    },
 }
 
 /// Thread-safe (`Clone + Send + Sync`) proxy for forwarding [`UiHostCommand`] values into the
@@ -58,10 +90,12 @@ impl fmt::Debug for WgpuHostProxy {
         match &self.inner {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             WgpuHostProxyInner::EventLoop(_) => f.write_str("WgpuHostProxy::EventLoop(..)"),
-            WgpuHostProxyInner::Recording(recorded) => {
-                let count = recorded.lock().map_or(0, |guard| guard.len());
+            WgpuHostProxyInner::Recording { commands, frames } => {
+                let cmd_count = commands.lock().map_or(0, |guard| guard.len());
+                let frame_count = frames.lock().map_or(0, |guard| guard.len());
                 f.debug_struct("WgpuHostProxy::Recording")
-                    .field("pending_commands", &count)
+                    .field("pending_commands", &cmd_count)
+                    .field("pending_frames", &frame_count)
                     .finish()
             }
         }
@@ -86,7 +120,10 @@ impl WgpuHostProxy {
     #[must_use]
     pub fn recording() -> Self {
         Self {
-            inner: WgpuHostProxyInner::Recording(Arc::new(Mutex::new(Vec::new()))),
+            inner: WgpuHostProxyInner::Recording {
+                commands: Arc::new(Mutex::new(Vec::new())),
+                frames: Arc::new(Mutex::new(Vec::new())),
+            },
         }
     }
 
@@ -102,9 +139,53 @@ impl WgpuHostProxy {
             WgpuHostProxyInner::EventLoop(proxy) => proxy
                 .send_event(WgpuHostEvent::UiCommand(command))
                 .map_err(|_| UiHostError::HostShutDown),
-            WgpuHostProxyInner::Recording(recorded) => {
-                let mut guard = recorded.lock().map_err(|_| UiHostError::HostShutDown)?;
+            WgpuHostProxyInner::Recording { commands, .. } => {
+                let mut guard = commands.lock().map_err(|_| UiHostError::HostShutDown)?;
                 guard.push(command);
+                Ok(())
+            }
+        }
+    }
+
+    /// Forwards an owned CPU RGBA8 viewport frame into the persistent desktop event loop for
+    /// upload via [`UiHost::present_frame`] (or records it when constructed via [`Self::recording`]).
+    ///
+    /// # Errors
+    /// Returns [`UiHostError::InvalidFramePayloadLength`] if `rgba_bytes.len()` does not equal
+    /// `width * height * 4`, or [`UiHostError::HostShutDown`] if the event loop has exited.
+    pub fn present_cpu_rgba_frame(
+        &self,
+        viewport: ViewportSize,
+        width: u32,
+        height: u32,
+        rgba_bytes: Vec<u8>,
+        frame_sequence: Option<u64>,
+    ) -> Result<(), UiHostError> {
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4));
+        if expected != Some(rgba_bytes.len()) {
+            return Err(UiHostError::InvalidFramePayloadLength {
+                expected: expected.unwrap_or(usize::MAX),
+                actual: rgba_bytes.len(),
+            });
+        }
+        let payload = CpuRgbaFramePayload {
+            viewport,
+            width,
+            height,
+            rgba_bytes,
+            frame_sequence,
+        };
+        match &self.inner {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WgpuHostProxyInner::EventLoop(proxy) => proxy
+                .send_event(WgpuHostEvent::PresentCpuRgbaFrame(payload))
+                .map_err(|_| UiHostError::HostShutDown),
+            WgpuHostProxyInner::Recording { frames, .. } => {
+                let mut guard = frames.lock().map_err(|_| UiHostError::HostShutDown)?;
+                guard.push(payload);
                 Ok(())
             }
         }
@@ -117,7 +198,20 @@ impl WgpuHostProxy {
         match &self.inner {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             WgpuHostProxyInner::EventLoop(_) => Vec::new(),
-            WgpuHostProxyInner::Recording(recorded) => recorded
+            WgpuHostProxyInner::Recording { commands, .. } => commands
+                .lock()
+                .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard)),
+        }
+    }
+
+    /// Drains all recorded [`CpuRgbaFramePayload`] items in FIFO order when constructed via
+    /// [`Self::recording`], returning an empty `Vec` for live `EventLoop` proxies.
+    #[must_use]
+    pub fn drain_recorded_frames(&self) -> Vec<CpuRgbaFramePayload> {
+        match &self.inner {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WgpuHostProxyInner::EventLoop(_) => Vec::new(),
+            WgpuHostProxyInner::Recording { frames, .. } => frames
                 .lock()
                 .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard)),
         }
@@ -320,6 +414,17 @@ where
             }
             WgpuHostEvent::UiCommand(other) => {
                 let _ = self.host.apply_command(other);
+            }
+            WgpuHostEvent::PresentCpuRgbaFrame(frame) => {
+                let update = FrameSurfaceUpdate::cpu_rgba(
+                    frame.viewport,
+                    frame.width,
+                    frame.height,
+                    &frame.rgba_bytes,
+                    Vec::new(),
+                    frame.frame_sequence,
+                );
+                let _ = self.host.present_frame(&update);
             }
             WgpuHostEvent::AccessKit(ak_event) => match ak_event.window_event {
                 accesskit_winit::WindowEvent::InitialTreeRequested => {

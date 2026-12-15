@@ -1021,6 +1021,7 @@ mod desktop_scraper_adversarial {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+    static DESKTOP_ROOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// RAII temporary profile directory under an allowed OS browser profile root.
     struct ScopedProfileDir {
@@ -1075,6 +1076,9 @@ mod desktop_scraper_adversarial {
 
     #[test]
     fn local_scraper_rejects_traversal_nul_and_control_characters_fail_closed() {
+        let _lock = DESKTOP_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scraper = LocalDesktopProfileScraper::new();
         let ff_auth = ProfileScrapeAuthorization::grant_explicit_user_consent(
             DesktopBrowserKind::Firefox,
@@ -1175,6 +1179,9 @@ mod desktop_scraper_adversarial {
     fn local_scraper_symlink_confinement_and_dangling_symlinks() {
         use std::os::unix::fs::symlink;
 
+        let _lock = DESKTOP_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scraper = LocalDesktopProfileScraper::new();
         let outside_dir = std::env::temp_dir().join(format!(
             "adv_wal_outside_{}_{}",
@@ -1312,6 +1319,9 @@ mod desktop_scraper_adversarial {
 
     #[test]
     fn local_scraper_chromium_gecko_webkit_fixtures_secret_redaction_and_malformed_inputs() {
+        let _lock = DESKTOP_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scraper = LocalDesktopProfileScraper::new();
         let page_size = 4096;
 

@@ -1399,6 +1399,7 @@ mod desktop_adversarial {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+    static DESKTOP_ROOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// RAII temporary profile directory created inside an allowed browser profile root.
     /// Tracks only directories created by this guard so cleanup never touches pre-existing
@@ -1455,6 +1456,9 @@ mod desktop_adversarial {
 
     #[test]
     fn desktop_profiles_handles_nonexistent_empty_malformed_and_oversized_directories() {
+        let _lock = DESKTOP_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         const { assert!(DESKTOP_PROFILES_ENABLED) };
         let migrator = JsonPortableMigrator;
 
@@ -1563,6 +1567,9 @@ mod desktop_adversarial {
 
     #[test]
     fn desktop_path_confinement_rejects_traversal_symlinks_and_unauthorized_access() {
+        let _lock = DESKTOP_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scraper = StubDesktopProfileScraper;
         let ff_auth = ProfileScrapeAuthorization::grant_explicit_user_consent(
             DesktopBrowserKind::Firefox,

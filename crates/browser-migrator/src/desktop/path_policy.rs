@@ -270,7 +270,7 @@ impl ProfileEnv {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn with_home(home: &Path) -> Self {
         Self {
             home: sanitize_env_path(Some(home.as_os_str().to_os_string())),
@@ -392,9 +392,29 @@ pub(super) fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, Mig
 
     loop {
         match std::fs::symlink_metadata(current) {
-            Ok(meta) => {
-                let canonical = std::fs::canonicalize(current).map_err(|err| {
-                    if meta.file_type().is_symlink() {
+            Ok(meta) => match std::fs::canonicalize(current) {
+                Ok(canonical) => {
+                    let mut resolved = canonical;
+                    for segment in tail.into_iter().rev() {
+                        resolved.push(segment);
+                    }
+                    return Ok(resolved);
+                }
+                Err(err)
+                    if !meta.file_type().is_symlink()
+                        && err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    let Some(name) = current.file_name() else {
+                        return Ok(normalize_lexical_path(path));
+                    };
+                    tail.push(name);
+                    let Some(parent) = current.parent() else {
+                        return Ok(normalize_lexical_path(path));
+                    };
+                    current = parent;
+                }
+                Err(err) => {
+                    return Err(if meta.file_type().is_symlink() {
                         MigrationError::InvalidProfilePath(format!(
                             "broken or unresolvable symlink in profile path '{}': {err}",
                             current.display()
@@ -404,15 +424,9 @@ pub(super) fn resolve_with_existing_ancestor(path: &Path) -> Result<PathBuf, Mig
                             "failed to canonicalize profile path '{}': {err}",
                             current.display()
                         ))
-                    }
-                })?;
-
-                let mut resolved = canonical;
-                for segment in tail.into_iter().rev() {
-                    resolved.push(segment);
+                    });
                 }
-                return Ok(resolved);
-            }
+            },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let Some(name) = current.file_name() else {
                     return Ok(normalize_lexical_path(path));
@@ -447,7 +461,7 @@ pub fn validate_profile_path(
     validate_profile_path_in_env(browser, profile_path, &env)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn validate_profile_path_in_home(
     browser: DesktopBrowserKind,
     profile_path: &str,

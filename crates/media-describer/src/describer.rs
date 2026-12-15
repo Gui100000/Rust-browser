@@ -7,6 +7,9 @@ use thiserror::Error;
 #[cfg(any(feature = "ocr", feature = "candle"))]
 use crate::metadata::MediaPayloadFormat;
 use crate::metadata::{MediaDescription, MediaKind, MediaMetadata, MediaPayload};
+#[cfg(feature = "ocr")]
+use crate::site_description::sanitize_multiline;
+use crate::site_description::sanitize_single_line;
 
 /// Boxed `Send` future alias keeping [`MediaDescriber`] object-safe with zero external runtime deps.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -117,16 +120,19 @@ fn describe_metadata_fallback(metadata: &MediaMetadata) -> Result<MediaDescripti
     let valid_alt = metadata
         .alt_text
         .as_deref()
-        .map(str::trim)
+        .map(sanitize_single_line)
         .filter(|s| !s.is_empty());
 
-    let mime = match metadata.mime_type.trim() {
-        "" => "application/octet-stream",
-        non_empty => non_empty,
+    let sanitized_mime = sanitize_single_line(&metadata.mime_type);
+    let mime = if sanitized_mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        sanitized_mime.as_str()
     };
 
+    let has_alt = valid_alt.is_some();
     let summary = match valid_alt {
-        Some(alt) => alt.to_owned(),
+        Some(alt) => alt,
         None => match (metadata.kind, metadata.width, metadata.height) {
             (MediaKind::Image, Some(w), Some(h)) if w > 0 && h > 0 => {
                 format!("Image ({w}x{h}, {mime})")
@@ -135,16 +141,17 @@ fn describe_metadata_fallback(metadata: &MediaMetadata) -> Result<MediaDescripti
                 format!("Video ({w}x{h}, {mime})")
             }
             (MediaKind::Audio, _, _) => format!("Audio ({mime})"),
-            (kind, _, _) => format!("{kind:?} ({mime})"),
+            (MediaKind::Image, _, _) => format!("Image ({mime})"),
+            (MediaKind::Video, _, _) => format!("Video ({mime})"),
         },
     };
 
     Ok(MediaDescription {
         summary,
         ocr_text: None,
-        confidence: if valid_alt.is_some() { 0.9 } else { 0.4 },
+        confidence: if has_alt { 0.9 } else { 0.4 },
         trust: TrustLevel::UntrustedWebContent,
-        provenance: validated_uri.into_inner(),
+        provenance: sanitize_single_line(&validated_uri.into_inner()),
     })
 }
 
@@ -158,6 +165,20 @@ impl MediaDescriber for MetadataFallbackDescriber {
         metadata: &'a MediaMetadata,
     ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
         Box::pin(async move { describe_metadata_fallback(metadata) })
+    }
+
+    fn describe_with_payload<'a>(
+        &'a self,
+        metadata: &'a MediaMetadata,
+        payload: Option<&'a MediaPayload>,
+    ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
+        Box::pin(async move {
+            let description = describe_metadata_fallback(metadata)?;
+            if let Some(media_payload) = payload {
+                media_payload.validate()?;
+            }
+            Ok(description)
+        })
     }
 }
 
@@ -221,11 +242,11 @@ impl OcrsMediaDescriber {
             .engine
             .get_text(&ocr_input)
             .map_err(|err| MediaError::OcrFailed(format!("ocrs recognition failed: {err}")))?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        let sanitized = sanitize_multiline(&text);
+        if sanitized.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(trimmed.to_owned()))
+            Ok(Some(sanitized))
         }
     }
 }
@@ -348,9 +369,7 @@ impl MediaDescriber for CandleCaptioningSeam {
             let description = describe_metadata_fallback(metadata)?;
             if let Some(media_payload) = payload {
                 media_payload.validate()?;
-                if metadata.kind == MediaKind::Image
-                    && matches!(media_payload.format, MediaPayloadFormat::Rgb8 { .. })
-                {
+                if metadata.kind == MediaKind::Image {
                     let _tensor = self.prepare_rgb8_tensor(media_payload)?;
                 }
             }

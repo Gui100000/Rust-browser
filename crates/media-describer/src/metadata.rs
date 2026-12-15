@@ -141,6 +141,12 @@ impl MediaPayload {
                 .ok_or_else(|| {
                     MediaError::InvalidPayload("RGB8 image dimensions overflowed usize".to_owned())
                 })?;
+            if expected > MAX_MEDIA_PAYLOAD_BYTES {
+                return Err(MediaError::PayloadTooLarge {
+                    size: expected,
+                    max: MAX_MEDIA_PAYLOAD_BYTES,
+                });
+            }
             if self.bytes.len() != expected {
                 return Err(MediaError::InvalidPayload(format!(
                     "RGB8 payload length mismatch: expected {expected} bytes for {width}x{height}, got {}",

@@ -31,6 +31,7 @@
 mod bridge;
 mod chat_controls;
 mod intervention;
+mod moderation;
 #[cfg(test)]
 mod tests;
 mod types;

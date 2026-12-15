@@ -36,9 +36,11 @@ impl GovernanceCore {
         correlation_id: Option<&str>,
     ) -> SansIoToolOutcome {
         match call.tool_name.as_str() {
-            "navigate" | "get_semantic_diff" | "noop_probe" | "list_action_checkpoints" => {
-                SansIoToolOutcome::NeedsEngineOrTab
-            }
+            "navigate"
+            | "get_semantic_diff"
+            | "noop_probe"
+            | "list_action_checkpoints"
+            | "translate_page" => SansIoToolOutcome::NeedsEngineOrTab,
             "download" => {
                 let Some(validated) = validated_nav_url else {
                     return SansIoToolOutcome::Reject {

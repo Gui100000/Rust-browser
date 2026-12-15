@@ -11,7 +11,9 @@ use browser_core::{
     ValidatedUrl, VaultConfig, WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, NormalizedBundle};
-use web_engine::{AuthorizedAgentTranslationOverride, SemanticDiff, SemanticGraph};
+use web_engine::{
+    AuthorizedAgentTranslationOverride, SemanticDiff, SemanticGraph, WebPageTranslationEngine,
+};
 
 use crate::multi_agent_bridge::{HumanInspectionPolicy, MultiAgentBridge};
 use crate::protocol::{
@@ -33,6 +35,7 @@ pub(crate) struct GovernanceServices {
     pub pre_auth_store: PreAuthorizationStore,
     pub tab_context_registry: TabContextRegistry,
     pub agent_translation_overrides: RwLock<BTreeMap<TabId, AuthorizedAgentTranslationOverride>>,
+    pub translation_engine: RwLock<Arc<WebPageTranslationEngine>>,
     pub exact_copy_export_dir: RwLock<Option<PathBuf>>,
     pub subscription_events: Mutex<VecDeque<SubscriptionEvent>>,
 }
@@ -53,6 +56,9 @@ impl GovernanceServices {
             pre_auth_store: PreAuthorizationStore::new(),
             tab_context_registry: TabContextRegistry::new(),
             agent_translation_overrides: RwLock::new(BTreeMap::new()),
+            translation_engine: RwLock::new(Arc::new(
+                WebPageTranslationEngine::with_default_dictionary(),
+            )),
             exact_copy_export_dir: RwLock::new(None),
             subscription_events: Mutex::new(VecDeque::new()),
         }
@@ -63,6 +69,22 @@ impl GovernanceServices {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&tab_id);
+    }
+
+    pub(crate) fn translation_engine(&self) -> Arc<WebPageTranslationEngine> {
+        Arc::clone(
+            &self
+                .translation_engine
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    pub(crate) fn set_translation_engine(&self, engine: Arc<WebPageTranslationEngine>) {
+        *self
+            .translation_engine
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = engine;
     }
 
     pub(crate) fn enqueue_subscription_event(&self, event: SubscriptionEvent) {

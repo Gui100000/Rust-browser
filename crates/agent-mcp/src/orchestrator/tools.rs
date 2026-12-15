@@ -6,9 +6,9 @@ use web_engine::WebEngineBackend;
 
 use crate::governance_core::{
     GateOutcome, GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome, attach_rollback_notice,
-    audit_outcome_for_error, classify_mcp_tool, parse_list_checkpoints_arguments,
-    parse_optional_auth_message_arg, parse_rollback_arguments, try_execute_privileged_mcp_tool,
-    validate_resource_uri,
+    audit_outcome_for_error, classify_mcp_tool, execute_translate_page_on_graph,
+    parse_list_checkpoints_arguments, parse_optional_auth_message_arg, parse_rollback_arguments,
+    try_execute_privileged_mcp_tool, validate_resource_uri,
 };
 use crate::protocol::{
     AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
@@ -526,6 +526,30 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         "pending_rollback_notice": pending_notice,
                     }),
                 })
+            }
+            "translate_page" => {
+                let engine_url = self.engine.current_url().to_owned();
+                let graph = {
+                    let tab = self
+                        .tabs
+                        .get(&target_tab)
+                        .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+                    if tab.gov.url_str() == engine_url || tab.gov.last_graph.is_none() {
+                        self.engine.extract_semantic_graph()
+                    } else {
+                        tab.gov.graph_or_default()
+                    }
+                };
+                execute_translate_page_on_graph(
+                    &self.services,
+                    target_tab,
+                    &graph,
+                    &call.arguments,
+                    actor,
+                    mode,
+                    call.trust,
+                    correlation_id,
+                )
             }
             "noop_probe" => {
                 let engine_url = self.engine.current_url();

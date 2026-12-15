@@ -158,6 +158,36 @@ impl McpToolCall {
         }
     }
 
+    /// Creates an MCP `translate_page` call translating the active tab's semantic graph for AI
+    /// agents (defaults to exact English `"en"` and honors per-tab `AuthorizedAgentTranslationOverride`).
+    #[must_use]
+    pub fn translate_page(
+        source_language: Option<String>,
+        target_language: Option<String>,
+        trust: TrustLevel,
+    ) -> Self {
+        let mut arguments = serde_json::json!({});
+        if let Some(obj) = arguments.as_object_mut() {
+            if let Some(src) = source_language {
+                obj.insert("source_language".to_owned(), serde_json::Value::String(src));
+            }
+            if let Some(target) = target_language {
+                obj.insert(
+                    "target_language".to_owned(),
+                    serde_json::Value::String(target),
+                );
+            }
+        }
+        Self {
+            tool_name: "translate_page".to_owned(),
+            arguments,
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        }
+    }
+
     /// Creates an MCP `exact_copy_text` call preserving 100% exact whitespace/indentation,
     /// annotating non-rendering characters, and automatically exporting untruncated artifacts
     /// when content exceeds 10,000 characters.

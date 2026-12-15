@@ -421,9 +421,12 @@ pub struct LiveInspectionSnapshot {
     pub paused_channels: Vec<BridgeChannelId>,
     /// Channels whose anti-loop ping-pong circuit breaker is currently tripped.
     pub tripped_channels: Vec<BridgeChannelId>,
-    /// Participant IDs permanently banned and evicted for violating chat rate limits.
+    /// Participant IDs permanently banned and evicted for violating chat rate limits or human moderation.
     #[serde(default)]
     pub banned_participants: Vec<String>,
+    /// Participant IDs currently silenced from sending outbound chat messages by human moderation.
+    #[serde(default)]
+    pub silenced_participants: Vec<String>,
 }
 
 /// Typed errors returned by [`MultiAgentBridge`] operations.
@@ -441,7 +444,8 @@ pub enum BridgeError {
     #[error("bridge participant `{0}` has been terminated by human intervention")]
     ParticipantTerminated(String),
 
-    /// Participant was automatically evicted and permanently banned from chat for spamming.
+    /// Participant was automatically evicted and permanently banned from chat for spamming,
+    /// or manually banned by human moderation.
     #[error("bridge participant `{participant_id}` is permanently banned from chat: {reason}")]
     ParticipantPermanentlyBanned {
         /// Identifier of the permanently banned participant.
@@ -449,6 +453,12 @@ pub enum BridgeError {
         /// Human-readable reason for the permanent ban.
         reason: String,
     },
+
+    /// Participant is currently silenced by human moderation and cannot send outbound chat messages.
+    #[error(
+        "bridge participant `{0}` is silenced by human moderation and cannot send outbound messages"
+    )]
+    ParticipantSilenced(String),
 
     /// Channel identifier failed validation.
     #[error("invalid bridge channel id: {0}")]

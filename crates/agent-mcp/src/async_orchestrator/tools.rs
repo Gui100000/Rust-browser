@@ -9,8 +9,9 @@ use web_engine::{AsyncWebEngineBackend, WebEngineFactory};
 
 use crate::governance_core::{
     GateOutcome, GovernanceCore, HandoffTriggerRequest, SansIoToolOutcome, audit_outcome_for_error,
-    classify_mcp_tool, parse_list_checkpoints_arguments, parse_optional_auth_message_arg,
-    parse_rollback_arguments, parse_wasi_tool_arguments, try_execute_privileged_mcp_tool,
+    classify_mcp_tool, execute_translate_page_on_graph, parse_list_checkpoints_arguments,
+    parse_optional_auth_message_arg, parse_rollback_arguments, parse_wasi_tool_arguments,
+    try_execute_privileged_mcp_tool,
 };
 use crate::handoff_gate::BoxFuture;
 use crate::protocol::{
@@ -649,6 +650,22 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         &prepared,
                     )
                 };
+                Ok((target_tab, resp))
+            }
+            "translate_page" => {
+                // Strictly zero locks held across engine `.await`.
+                let engine = session.engine();
+                let graph = engine.extract_semantic_graph().await;
+                let resp = execute_translate_page_on_graph(
+                    &self.services,
+                    target_tab,
+                    &graph,
+                    &call.arguments,
+                    actor,
+                    mode,
+                    call.trust,
+                    correlation_id,
+                )?;
                 Ok((target_tab, resp))
             }
             "noop_probe" => {

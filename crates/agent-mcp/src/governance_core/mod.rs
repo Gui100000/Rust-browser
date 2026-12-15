@@ -17,6 +17,7 @@ mod pipeline;
 mod policy;
 mod services;
 mod tab_context;
+mod translate_page;
 mod translation_and_copy;
 
 pub use tab_context::TabContextInspection;
@@ -60,6 +61,7 @@ pub(crate) use tab_context::{
     parse_optional_auth_message_arg, restore_dual_isolated_inner,
     selective_copy_human_to_agent_inner,
 };
+pub(crate) use translate_page::execute_translate_page_on_graph;
 pub(crate) use translation_and_copy::{
     agent_translation_override_inner, clear_agent_translation_override_inner,
     execute_exact_copy_text, execute_get_agent_translation_override,

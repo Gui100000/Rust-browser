@@ -2,8 +2,8 @@
 
 <!--
   AUTO-GENERATED FILE — DO NOT EDIT MANUALLY.
-  Regenerate with: python3 scripts/generate_third_party_licenses.py
-  Verify freshness: python3 scripts/generate_third_party_licenses.py --check
+  Regenerate with: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses
+  Verify freshness: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
 -->
 
 This file lists all active third-party Rust crates resolved across `deny.toml` targets (`[graph].targets`) and all workspace features for **Rust-browser** (`Gui100000/Rust-browser`).
@@ -11,7 +11,7 @@ This file lists all active third-party Rust crates resolved across `deny.toml` t
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
 - **Total Third-Party Crates:** `652`
-- **Generator Script:** [`scripts/generate_third_party_licenses.py`](./scripts/generate_third_party_licenses.py) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
+- **Generator Tool:** [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
 
 ---
 

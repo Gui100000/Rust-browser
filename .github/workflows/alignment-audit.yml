@@ -26,14 +26,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run audit_repo_state.py self-test
-        run: python3 scripts/audit_repo_state.py --self-test
-
-      - name: Audit repo-state.json, deny.toml bans, doc crate counts, and milestone freshness
-        run: python3 scripts/audit_repo_state.py --require-git-history
-
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
+
+      - name: Run repo-tool unit tests
+        run: cargo test --manifest-path tools/repo-tool/Cargo.toml
+
+      - name: Run repo-tool audit-repo-state self-test
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
+
+      - name: Audit repo-state.json, deny.toml bans, doc crate counts, and milestone freshness
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --require-git-history
 
       - name: Verify workflow hygiene (centralized Rust toolchain & Node 24 actions)
         run: |
@@ -135,4 +138,4 @@ jobs:
           PY
 
       - name: Verify documentation, workspace crate sync, and license notices
-        run: ./scripts/check_docs_sync.sh
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync

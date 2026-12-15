@@ -1,0 +1,1446 @@
+//! Repository-state and specification governance audit engine.
+//!
+//! Pure-Rust, zero-dependency replacement for `scripts/audit_repo_state.py`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::audit_spec::{run_self_test, scan_spec_file};
+use crate::json::{JsonValue, parse_json};
+use crate::toml_parser::{TomlValue, parse_toml};
+
+pub const DEFAULT_MAX_COMMIT_LAG: usize = 3;
+pub const ADR_0001_REL_PATH: &str = "docs/adr/0001-pure-rust-workspace-boundaries.md";
+pub const ADR_0003_REL_PATH: &str = "docs/adr/0003-pure-rust-policy-and-exception-registry.md";
+
+pub const REQUIRED_BANNED_CRATES: &[&str] = &[
+    "openssl-sys",
+    "native-tls",
+    "zstd-sys",
+    "deno_core",
+    "v8",
+    "tesseract-sys",
+    "cc",
+    "cmake",
+    "bindgen",
+    "aws-lc-sys",
+    "ring",
+    "libsqlite3-sys",
+    "yeslogic-fontconfig-sys",
+    "wasmtime",
+    "wasmtime-wasi",
+];
+
+const MINIMAL_GRAPH_EXCLUDED_OPTIONAL_CRATES: &[&str] = &["serde_json"];
+
+#[derive(Debug, Clone)]
+pub struct AuditOptions {
+    pub repo_root: PathBuf,
+    pub manifest: Option<PathBuf>,
+    pub check_specs: Vec<PathBuf>,
+    pub max_commit_lag: usize,
+    pub require_git_history: bool,
+    pub self_test: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ValidateOptions {
+    pub max_commit_lag: usize,
+    pub require_git_history: bool,
+    pub check_milestone_lag: bool,
+}
+
+impl Default for ValidateOptions {
+    fn default() -> Self {
+        Self {
+            max_commit_lag: DEFAULT_MAX_COMMIT_LAG,
+            require_git_history: false,
+            check_milestone_lag: true,
+        }
+    }
+}
+
+pub fn run_audit_repo_state(opts: AuditOptions) -> i32 {
+    let repo_root = fs::canonicalize(&opts.repo_root).unwrap_or(opts.repo_root);
+    let manifest_path = opts
+        .manifest
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .unwrap_or_else(|| repo_root.join("repo-state.json"));
+
+    if opts.self_test {
+        return run_self_test(&repo_root, &manifest_path, opts.require_git_history);
+    }
+
+    let mut all_issues = validate_repo_state(
+        &repo_root,
+        &manifest_path,
+        ValidateOptions {
+            max_commit_lag: opts.max_commit_lag,
+            require_git_history: opts.require_git_history,
+            check_milestone_lag: true,
+        },
+    );
+
+    for spec in &opts.check_specs {
+        all_issues.extend(scan_spec_file(spec));
+    }
+
+    if !all_issues.is_empty() {
+        eprintln!("Repository state audit FAILED:");
+        for issue in &all_issues {
+            eprintln!("  - {issue}");
+        }
+        return 1;
+    }
+
+    let manifest_text = fs::read_to_string(&manifest_path).unwrap_or_default();
+    let manifest = parse_json(&manifest_text).ok();
+    let schema_version = manifest
+        .as_ref()
+        .and_then(|m| m.get("schema_version"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(1);
+    let crates_len = manifest
+        .as_ref()
+        .and_then(|m| m.get("workspace_crates"))
+        .and_then(JsonValue::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let gov_len = manifest
+        .as_ref()
+        .and_then(|m| m.get("governance_files"))
+        .and_then(JsonValue::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+
+    println!(
+        "Repository state audit PASSED (schema_version={schema_version}, crates={crates_len}, governance_files={gov_len}, specs_checked={}).",
+        opts.check_specs.len()
+    );
+    0
+}
+
+pub fn parse_workspace_crates(cargo_toml_path: &Path) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(cargo_toml_path)
+        .map_err(|e| format!("failed to read {}: {e}", cargo_toml_path.display()))?;
+    let data = parse_toml(&text).map_err(|e| e.to_string())?;
+    let members = data
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(TomlValue::as_array)
+        .ok_or_else(|| "Cargo.toml [workspace].members is not a list".to_string())?;
+
+    let root_dir = cargo_toml_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut crates = Vec::new();
+    for member in members {
+        let Some(member_str) = member.as_str() else {
+            continue;
+        };
+        let member_path = root_dir.join(member_str).join("Cargo.toml");
+        if member_path.is_file()
+            && let Ok(pkg_text) = fs::read_to_string(&member_path)
+            && let Ok(pkg_data) = parse_toml(&pkg_text)
+            && let Some(pkg_name) = pkg_data
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(TomlValue::as_str)
+            && !pkg_name.is_empty()
+        {
+            crates.push(pkg_name.to_string());
+            continue;
+        }
+        let fallback = Path::new(member_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(member_str);
+        crates.push(fallback.to_string());
+    }
+    Ok(crates)
+}
+
+pub fn extract_milestone_pr_commit(text: &str) -> Option<(String, String)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'P' && bytes[i + 1] == b'R' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+                let pr_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > pr_start {
+                    let pr_num = &text[pr_start..j];
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        j += 1;
+                        let sha_start = j;
+                        while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                            j += 1;
+                        }
+                        let sha_len = j - sha_start;
+                        let boundary_ok = j == bytes.len()
+                            || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+                        if (7..=64).contains(&sha_len) && boundary_ok {
+                            return Some((pr_num.to_string(), text[sha_start..j].to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn extract_crate_count_mentions(text: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let lower = text.to_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let num_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if !prev_ok {
+                continue;
+            }
+            let Ok(count) = lower[num_start..i].parse::<usize>() else {
+                continue;
+            };
+            // Pattern 1: `<N>-crate\b`
+            if lower[i..].starts_with("-crate") {
+                let end = i + "-crate".len();
+                let next_ok = end == bytes.len()
+                    || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                if next_ok {
+                    out.push((text[num_start..end].to_string(), count));
+                    continue;
+                }
+            }
+            // Pattern 2: `<N>\s+workspace\s+crates?\b`
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > i && lower[j..].starts_with("workspace") {
+                let k = j + "workspace".len();
+                let mut m = k;
+                while m < bytes.len() && bytes[m].is_ascii_whitespace() {
+                    m += 1;
+                }
+                if m > k && lower[m..].starts_with("crate") {
+                    let mut end = m + "crate".len();
+                    if end < bytes.len() && bytes[end] == b's' {
+                        end += 1;
+                    }
+                    let next_ok = end == bytes.len()
+                        || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                    if next_ok {
+                        out.push((text[num_start..end].to_string(), count));
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn extract_doc_crate_table_names(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in text.lines() {
+        if !line.starts_with('|') {
+            continue;
+        }
+        let Some(first_cell) = line.split('|').nth(1) else {
+            continue;
+        };
+        let cell = first_cell.trim();
+        let inner = if let Some(rest) = cell.strip_prefix('[') {
+            match rest.find("](") {
+                Some(idx) if rest.ends_with(')') => &rest[..idx],
+                _ => continue,
+            }
+        } else {
+            cell
+        };
+        if let Some(rest) = inner.strip_prefix("`crates/")
+            && let Some(crate_name) = rest.strip_suffix('`')
+            && !crate_name.is_empty()
+            && crate_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            out.insert(crate_name.to_string());
+        }
+    }
+    out
+}
+
+fn check_doc_crate_counts(repo_root: &Path, actual_crates: &[String]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let expected_count = actual_crates.len();
+    let expected_sorted: BTreeSet<String> = actual_crates.iter().cloned().collect();
+
+    for doc_name in [
+        "README.md",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        ADR_0001_REL_PATH,
+    ] {
+        let doc_path = repo_root.join(doc_name);
+        if !doc_path.is_file() {
+            errors.push(format!(
+                "Required documentation file not found at {}",
+                doc_path.display()
+            ));
+            continue;
+        }
+        let text = match fs::read_to_string(&doc_path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("Failed to read {}: {e}", doc_path.display()));
+                continue;
+            }
+        };
+
+        for (matched, found_count) in extract_crate_count_mentions(&text) {
+            if found_count != expected_count {
+                errors.push(format!(
+                    "Crate count drift in {doc_name}: found `{matched}`, but Cargo.toml has {expected_count} workspace crates"
+                ));
+            }
+        }
+
+        if doc_name == "README.md" || doc_name == "AGENTS.md" {
+            let table_crates = extract_doc_crate_table_names(&text);
+            if table_crates != expected_sorted {
+                let missing: Vec<&String> = expected_sorted.difference(&table_crates).collect();
+                let extra: Vec<&String> = table_crates.difference(&expected_sorted).collect();
+                errors.push(format!(
+                    "Workspace crate table drift in {doc_name}: found {} crates (expected {expected_count}), missing={missing:?}, extra={extra:?}",
+                    table_crates.len()
+                ));
+            }
+        } else if doc_name == ADR_0001_REL_PATH {
+            let missing_paths: Vec<String> = expected_sorted
+                .iter()
+                .filter(|c| !text.contains(&format!("`crates/{c}`")))
+                .map(|c| format!("crates/{c}"))
+                .collect();
+            if !missing_paths.is_empty() {
+                errors.push(format!(
+                    "Workspace crate member drift in {doc_name}: missing crate path(s) {missing_paths:?}"
+                ));
+            }
+        }
+    }
+
+    errors
+}
+
+fn check_human_centric_governance(repo_root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    for doc_name in ["AGENTS.md", "CONTRIBUTING.md"] {
+        let doc_path = repo_root.join(doc_name);
+        let Ok(text) = fs::read_to_string(&doc_path) else {
+            errors.push(format!(
+                "Missing `{doc_name}` for human-centric governance check."
+            ));
+            continue;
+        };
+        if !text.contains("Human-Centric Quality") {
+            errors.push(format!(
+                "Human-centric governance drift in {doc_name}: missing `Human-Centric Quality` section."
+            ));
+        }
+        if !text.contains("CHANGELOG.md") || !text.contains("ChromeRenderAction") {
+            errors.push(format!(
+                "Human-centric governance drift in {doc_name}: must reference `CHANGELOG.md` doc hygiene and `ChromeRenderAction` end-to-end wiring."
+            ));
+        }
+    }
+
+    let pr_template_path = repo_root.join(".github/PULL_REQUEST_TEMPLATE.md");
+    match fs::read_to_string(&pr_template_path) {
+        Err(_) => errors.push(
+            "Missing `.github/PULL_REQUEST_TEMPLATE.md` for human-centric governance check."
+                .to_string(),
+        ),
+        Ok(pr_text) => {
+            let checkbox_count = pr_text
+                .lines()
+                .filter(|l| l.trim().starts_with("- [ ]"))
+                .count();
+            if checkbox_count < 7 {
+                errors.push(format!(
+                    "Human-centric governance drift in .github/PULL_REQUEST_TEMPLATE.md: expected >= 7 checklist items (4 technical + 3 human-centric), found {checkbox_count}."
+                ));
+            }
+            let missing_markers: Vec<&str> =
+                ["Doc Readability", "Plain-Language", "End-to-End UX Wiring"]
+                    .into_iter()
+                    .filter(|m| !pr_text.contains(m))
+                    .collect();
+            if !missing_markers.is_empty() {
+                errors.push(format!(
+                    "Human-centric governance drift in .github/PULL_REQUEST_TEMPLATE.md: missing human-centric checklist item(s): {missing_markers:?}."
+                ));
+            }
+        }
+    }
+    errors
+}
+
+fn check_milestone_freshness(
+    repo_root: &Path,
+    milestone_phase: &str,
+    max_commit_lag: usize,
+    require_git_history: bool,
+) -> Vec<String> {
+    let Some((pr_num, commit_sha)) = extract_milestone_pr_commit(milestone_phase) else {
+        return vec![
+            "Milestone metadata drift: manifest.milestone_phase must include a milestone PR number and commit SHA (e.g. 'PR #98 (46e585f6)')".to_string(),
+        ];
+    };
+
+    if !repo_root.join(".git").exists() {
+        if require_git_history {
+            return vec![format!(
+                "Git repository metadata not found under {}",
+                repo_root.display()
+            )];
+        }
+        return Vec::new();
+    }
+
+    let repo_str = repo_root.to_string_lossy().to_string();
+    let verify = Command::new("git")
+        .args([
+            "-C",
+            &repo_str,
+            "rev-parse",
+            "--verify",
+            &format!("{commit_sha}^{{commit}}"),
+        ])
+        .output();
+
+    let verified = verify.as_ref().map(|o| o.status.success()).unwrap_or(false);
+    if !verified {
+        let is_shallow = Command::new("git")
+            .args(["-C", &repo_str, "rev-parse", "--is-shallow-repository"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+            .unwrap_or(false);
+        if is_shallow && !require_git_history {
+            return Vec::new();
+        }
+        return vec![format!(
+            "Milestone metadata drift: repo-state.json references PR #{pr_num} commit `{commit_sha}`, which was not found in git history"
+        )];
+    }
+
+    let lag_proc = match Command::new("git")
+        .args([
+            "-C",
+            &repo_str,
+            "rev-list",
+            "--count",
+            &format!("{commit_sha}..HEAD"),
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return vec![format!(
+                "Failed to compute commit lag from `{commit_sha}` to HEAD: {e}"
+            )];
+        }
+    };
+    if !lag_proc.status.success() {
+        return vec![format!(
+            "Failed to compute commit lag from `{commit_sha}` to HEAD: {}",
+            String::from_utf8_lossy(&lag_proc.stderr).trim()
+        )];
+    }
+
+    let lag = String::from_utf8_lossy(&lag_proc.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
+    if lag > max_commit_lag {
+        return vec![format!(
+            "Milestone metadata drift: repo-state.json references PR #{pr_num} ({commit_sha}), which lags HEAD by {lag} commits (max allowed: {max_commit_lag}). Refresh repo-state.json and docs."
+        )];
+    }
+    Vec::new()
+}
+
+fn extract_ci_job_block(ci_text: &str, job_id: &str) -> Option<String> {
+    let lines: Vec<&str> = ci_text.lines().collect();
+    let target_prefix = format!("  {job_id}:");
+    let start_idx = lines.iter().position(|line| {
+        *line == target_prefix || line.starts_with(&format!("{target_prefix} "))
+    })?;
+
+    let mut end_idx = lines.len();
+    for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        if !line.is_empty() && !line.starts_with(' ') {
+            end_idx = idx;
+            break;
+        }
+        if is_top_level_job_header(line) {
+            end_idx = idx;
+            break;
+        }
+    }
+    Some(lines[start_idx..end_idx].join("\n"))
+}
+
+fn is_top_level_job_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("  ") else {
+        return false;
+    };
+    if rest.starts_with(' ') {
+        return false;
+    }
+    let Some((name, after)) = rest.split_once(':') else {
+        return false;
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let trimmed = after.trim();
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+fn collect_workspace_feature_and_optional_dep_metadata(
+    repo_root: &Path,
+) -> (
+    BTreeSet<(String, String)>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+) {
+    let mut opt_in_features = BTreeSet::new();
+    let mut crates_with_optional_third_party = BTreeSet::new();
+    let mut optional_third_party_crates = BTreeSet::new();
+
+    let Ok(root_text) = fs::read_to_string(repo_root.join("Cargo.toml")) else {
+        return (
+            opt_in_features,
+            crates_with_optional_third_party,
+            optional_third_party_crates,
+        );
+    };
+    let Ok(root_data) = parse_toml(&root_text) else {
+        return (
+            opt_in_features,
+            crates_with_optional_third_party,
+            optional_third_party_crates,
+        );
+    };
+    let Some(members) = root_data
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(TomlValue::as_array)
+    else {
+        return (
+            opt_in_features,
+            crates_with_optional_third_party,
+            optional_third_party_crates,
+        );
+    };
+
+    let mut member_manifests = Vec::new();
+    let mut workspace_crate_names = BTreeSet::new();
+    for member in members {
+        let Some(m) = member.as_str() else {
+            continue;
+        };
+        let member_path = repo_root.join(m).join("Cargo.toml");
+        let Ok(pkg_text) = fs::read_to_string(&member_path) else {
+            continue;
+        };
+        let Ok(pkg_data) = parse_toml(&pkg_text) else {
+            continue;
+        };
+        let pkg_name = pkg_data
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(TomlValue::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                Path::new(m)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(m)
+                    .to_string()
+            });
+        workspace_crate_names.insert(pkg_name.clone());
+        member_manifests.push((pkg_name, pkg_data));
+    }
+
+    for (pkg_name, pkg_data) in &member_manifests {
+        if let Some(features) = pkg_data.get("features").and_then(TomlValue::as_table) {
+            let default_feats: BTreeSet<&str> = features
+                .get("default")
+                .and_then(TomlValue::as_array)
+                .map(|arr| arr.iter().filter_map(TomlValue::as_str).collect())
+                .unwrap_or_default();
+            for feat_name in features.keys() {
+                if feat_name != "default" && !default_feats.contains(feat_name.as_str()) {
+                    opt_in_features.insert((pkg_name.clone(), feat_name.clone()));
+                }
+            }
+        }
+
+        let mut dep_tables = Vec::new();
+        if let Some(deps) = pkg_data.get("dependencies").and_then(TomlValue::as_table) {
+            dep_tables.push(deps);
+        }
+        if let Some(targets) = pkg_data.get("target").and_then(TomlValue::as_table) {
+            for target_cfg in targets.values() {
+                if let Some(t_deps) = target_cfg.get("dependencies").and_then(TomlValue::as_table) {
+                    dep_tables.push(t_deps);
+                }
+            }
+        }
+
+        for dep_table in dep_tables {
+            for (dep_key, dep_spec) in dep_table {
+                if dep_spec.get("optional").and_then(TomlValue::as_bool) != Some(true) {
+                    continue;
+                }
+                let crate_name = dep_spec
+                    .get("package")
+                    .and_then(TomlValue::as_str)
+                    .unwrap_or(dep_key.as_str());
+                if workspace_crate_names.contains(crate_name)
+                    || MINIMAL_GRAPH_EXCLUDED_OPTIONAL_CRATES.contains(&crate_name)
+                {
+                    continue;
+                }
+                crates_with_optional_third_party.insert(pkg_name.clone());
+                optional_third_party_crates.insert(crate_name.to_string());
+            }
+        }
+    }
+
+    (
+        opt_in_features,
+        crates_with_optional_third_party,
+        optional_third_party_crates,
+    )
+}
+
+fn check_ci_manifest_parity(repo_root: &Path) -> Vec<String> {
+    let ci_path = repo_root.join(".github/workflows/ci.yml");
+    let Ok(ci_text) = fs::read_to_string(&ci_path) else {
+        return vec![format!(
+            "CI workflow not found for manifest parity check: {}",
+            ci_path.display()
+        )];
+    };
+
+    let mut errors = Vec::new();
+    let (opt_in_features, crates_with_optional_third_party, optional_third_party_crates) =
+        collect_workspace_feature_and_optional_dep_metadata(repo_root);
+
+    // 1. single-feature-matrix parity
+    match extract_ci_job_block(&ci_text, "single-feature-matrix") {
+        None => errors.push(
+            "CI parity drift: `.github/workflows/ci.yml` is missing job `single-feature-matrix`"
+                .into(),
+        ),
+        Some(matrix_block) => {
+            let mut ci_matrix_pairs = BTreeSet::new();
+            let lines: Vec<&str> = matrix_block.lines().collect();
+            for pair in lines.windows(2) {
+                let l1 = pair[0].trim();
+                let l2 = pair[1].trim();
+                if let Some(crate_val) = l1.strip_prefix("- crate:")
+                    && let Some(feat_val) = l2.strip_prefix("feature:")
+                {
+                    let c = crate_val.trim();
+                    let f = feat_val.trim();
+                    if !c.is_empty() && !f.is_empty() {
+                        ci_matrix_pairs.insert((c.to_string(), f.to_string()));
+                    }
+                }
+            }
+            let missing_features: Vec<String> = opt_in_features
+                .difference(&ci_matrix_pairs)
+                .map(|(c, f)| format!("{c}/{f}"))
+                .collect();
+            if !missing_features.is_empty() {
+                errors.push(format!(
+                    "CI parity drift: `.github/workflows/ci.yml` `single-feature-matrix` is missing opt-in workspace feature(s): {missing_features:?}"
+                ));
+            }
+        }
+    }
+
+    // 2. minimal-dependency-graph package loop & banned regex parity
+    match extract_ci_job_block(&ci_text, "minimal-dependency-graph") {
+        None => errors.push(
+            "CI parity drift: `.github/workflows/ci.yml` is missing job `minimal-dependency-graph`"
+                .into(),
+        ),
+        Some(minimal_block) => {
+            let loop_pkgs = minimal_block.lines().find_map(|line| {
+                let start = line.find("for pkg in ")?;
+                let rest = &line[start + "for pkg in ".len()..];
+                let end = rest.find("; do")?;
+                Some(
+                    rest[..end]
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect::<BTreeSet<_>>(),
+                )
+            });
+            match loop_pkgs {
+                None => errors.push(
+                    "CI parity drift: could not parse `for pkg in ...; do` loop in `minimal-dependency-graph` job of `.github/workflows/ci.yml`"
+                        .into(),
+                ),
+                Some(ci_minimal_pkgs) => {
+                    let missing_pkgs: Vec<&String> = crates_with_optional_third_party
+                        .difference(&ci_minimal_pkgs)
+                        .collect();
+                    if !missing_pkgs.is_empty() {
+                        errors.push(format!(
+                            "CI parity drift: `.github/workflows/ci.yml` `minimal-dependency-graph` package loop is missing crate(s) with optional third-party deps: {missing_pkgs:?}"
+                        ));
+                    }
+                }
+            }
+
+            let banned_crates = minimal_block.lines().find_map(|line| {
+                let start = line.find("banned='^(")?;
+                let rest = &line[start + "banned='^(".len()..];
+                let end = rest.find(")")?;
+                Some(
+                    rest[..end]
+                        .split('|')
+                        .map(str::to_string)
+                        .collect::<BTreeSet<_>>(),
+                )
+            });
+            match banned_crates {
+                None => errors.push(
+                    "CI parity drift: could not parse `banned='^(...) '` regex in `minimal-dependency-graph` job of `.github/workflows/ci.yml`"
+                        .into(),
+                ),
+                Some(ci_banned_crates) => {
+                    let missing_banned: Vec<&String> = optional_third_party_crates
+                        .difference(&ci_banned_crates)
+                        .collect();
+                    if !missing_banned.is_empty() {
+                        errors.push(format!(
+                            "CI parity drift: `.github/workflows/ci.yml` `minimal-dependency-graph` `banned` regex is missing optional third-party crate(s): {missing_banned:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+fn check_workspace_dependency_inheritance(repo_root: &Path) -> Vec<String> {
+    let Ok(root_text) = fs::read_to_string(repo_root.join("Cargo.toml")) else {
+        return Vec::new();
+    };
+    let Ok(root_data) = parse_toml(&root_text) else {
+        return Vec::new();
+    };
+    let Some(members) = root_data
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(TomlValue::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut errors = Vec::new();
+    let dep_sections = ["dependencies", "dev-dependencies", "build-dependencies"];
+
+    for member in members {
+        let Some(member_str) = member.as_str() else {
+            continue;
+        };
+        let member_path = repo_root.join(member_str).join("Cargo.toml");
+        if !member_path.is_file() {
+            continue;
+        }
+        let pkg_data = match fs::read_to_string(&member_path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| parse_toml(&s).map_err(|e| e.to_string()))
+        {
+            Ok(d) => d,
+            Err(exc) => {
+                errors.push(format!(
+                    "Failed to parse member manifest `{member_str}/Cargo.toml`: {exc}"
+                ));
+                continue;
+            }
+        };
+
+        let mut tables: Vec<(String, &BTreeMap<String, TomlValue>)> = Vec::new();
+        for section in dep_sections {
+            if let Some(t) = pkg_data.get(section).and_then(TomlValue::as_table) {
+                tables.push((section.to_string(), t));
+            }
+        }
+        if let Some(targets) = pkg_data.get("target").and_then(TomlValue::as_table) {
+            for (target_cfg_key, target_cfg) in targets {
+                for section in dep_sections {
+                    if let Some(t) = target_cfg.get(section).and_then(TomlValue::as_table) {
+                        tables.push((format!("target.{target_cfg_key}.{section}"), t));
+                    }
+                }
+            }
+        }
+
+        for (section_name, dep_table) in tables {
+            for (dep_key, dep_spec) in dep_table {
+                if let Some(spec_table) = dep_spec.as_table() {
+                    if spec_table.get("workspace").and_then(TomlValue::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if spec_table.get("path").and_then(TomlValue::as_str).is_some()
+                        && !spec_table.contains_key("version")
+                        && !spec_table.contains_key("git")
+                    {
+                        continue;
+                    }
+                    let dep_label = match spec_table.get("package").and_then(TomlValue::as_str) {
+                        Some(alias) if alias != dep_key => format!("{dep_key} (package={alias})"),
+                        _ => dep_key.clone(),
+                    };
+                    errors.push(format!(
+                        "Workspace dependency inheritance drift in `{member_str}/Cargo.toml` [{section_name}]: external crate `{dep_label}` must inherit from `[workspace.dependencies]` via `workspace = true`"
+                    ));
+                } else {
+                    errors.push(format!(
+                        "Workspace dependency inheritance drift in `{member_str}/Cargo.toml` [{section_name}]: external crate `{dep_key}` must inherit from `[workspace.dependencies]` via `workspace = true`"
+                    ));
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+struct Adr0003Exceptions {
+    license_pairs: BTreeSet<(String, String)>,
+    wrapper_pairs: BTreeSet<(String, String)>,
+    errors: Vec<String>,
+}
+
+fn parse_adr_0003_active_exceptions(adr_path: &Path) -> Adr0003Exceptions {
+    let Ok(text) = fs::read_to_string(adr_path) else {
+        return Adr0003Exceptions {
+            license_pairs: BTreeSet::new(),
+            wrapper_pairs: BTreeSet::new(),
+            errors: vec![format!(
+                "Required ADR 0003 exception registry not found at {}",
+                adr_path.display()
+            )],
+        };
+    };
+
+    let mut active_license_pairs = BTreeSet::new();
+    let mut active_ban_wrapper_pairs = BTreeSet::new();
+
+    for raw_line in text.lines() {
+        let stripped = raw_line.trim();
+        if !stripped.starts_with('|') || !stripped.ends_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = stripped
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cells.len() < 6 {
+            continue;
+        }
+        let exc_id_cell = cells[0];
+        let crates_cell = cells[1];
+        let scope_cell = cells[2];
+        let status_cell = cells[5];
+
+        if !is_exc_id_cell(exc_id_cell) {
+            continue;
+        }
+        if !status_cell.to_lowercase().starts_with("active") {
+            continue;
+        }
+
+        let crates = extract_backtick_tokens(crates_cell);
+        if crates.is_empty() {
+            continue;
+        }
+
+        if let Some(banned_crate) = extract_ban_wrapper_scope(scope_cell) {
+            for wrapper_crate in crates {
+                active_ban_wrapper_pairs.insert((banned_crate.clone(), wrapper_crate));
+            }
+            continue;
+        }
+
+        if let Some(spdx_license) = extract_crate_scoped_license(scope_cell) {
+            for crate_name in crates {
+                active_license_pairs.insert((spdx_license.clone(), crate_name));
+            }
+        }
+    }
+
+    Adr0003Exceptions {
+        license_pairs: active_license_pairs,
+        wrapper_pairs: active_ban_wrapper_pairs,
+        errors: Vec::new(),
+    }
+}
+
+fn is_exc_id_cell(cell: &str) -> bool {
+    let Some(rest) = cell.strip_prefix("`EXC-") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix('`') else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn extract_backtick_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('`') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('`') else {
+            break;
+        };
+        let token = &rest[..end];
+        if !token.is_empty()
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            out.push(token.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+fn extract_ban_wrapper_scope(scope_cell: &str) -> Option<String> {
+    let lower = scope_cell.to_lowercase();
+    for needle in [
+        "`wrappers` on `",
+        "`wrapper` on `",
+        "wrappers on `",
+        "wrapper on `",
+    ] {
+        if let Some(pos) = lower.find(needle) {
+            let start = pos + needle.len();
+            if let Some(end) = scope_cell[start..].find('`') {
+                let tok = &scope_cell[start..start + end];
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_crate_scoped_license(scope_cell: &str) -> Option<String> {
+    let lower = scope_cell.to_lowercase();
+    let needle = "crate-scoped ";
+    let pos = lower.find(needle)?;
+    let rest = scope_cell[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix('`')?;
+    let end = rest.find('`')?;
+    let tok = &rest[..end];
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
+pub fn validate_repo_state(
+    repo_root: &Path,
+    manifest_path: &Path,
+    opts: ValidateOptions,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+
+    if !manifest_path.is_file() {
+        return vec![format!(
+            "Repository state manifest not found at {}",
+            manifest_path.display()
+        )];
+    }
+
+    let manifest_raw = match fs::read_to_string(manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return vec![format!("Failed to read {}: {e}", manifest_path.display())];
+        }
+    };
+
+    let manifest = match parse_json(&manifest_raw) {
+        Ok(v) => v,
+        Err(exc) => {
+            return vec![format!(
+                "Invalid JSON in {}: {exc}",
+                manifest_path.display()
+            )];
+        }
+    };
+
+    if manifest.as_object().is_none() {
+        return vec![format!(
+            "{} must contain a top-level JSON object",
+            manifest_path.display()
+        )];
+    }
+
+    let manifest_name = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo-state.json");
+
+    // 1. Schema version and milestone_phase freshness
+    if manifest.get("schema_version").and_then(JsonValue::as_i64) != Some(1) {
+        errors.push(format!(
+            "Expected schema_version == 1 in {manifest_name}, found {:?}",
+            manifest.get("schema_version")
+        ));
+    }
+
+    match manifest.get("milestone_phase").and_then(JsonValue::as_str) {
+        Some(mp) if !mp.trim().is_empty() => {
+            if opts.check_milestone_lag {
+                errors.extend(check_milestone_freshness(
+                    repo_root,
+                    mp,
+                    opts.max_commit_lag,
+                    opts.require_git_history,
+                ));
+            } else if extract_milestone_pr_commit(mp).is_none() {
+                errors.push(
+                    "Milestone metadata drift: manifest.milestone_phase must include a milestone PR number and commit SHA (e.g. 'PR #98 (46e585f6)')".into(),
+                );
+            }
+        }
+        _ => errors.push("manifest.milestone_phase must be a non-empty string".into()),
+    }
+
+    // 2. Workspace crates vs Cargo.toml, README.md, and AGENTS.md
+    let cargo_toml_path = repo_root.join("Cargo.toml");
+    let mut actual_crates = Vec::new();
+    if !cargo_toml_path.is_file() {
+        errors.push(format!(
+            "Root Cargo.toml not found at {}",
+            cargo_toml_path.display()
+        ));
+    } else {
+        match parse_workspace_crates(&cargo_toml_path) {
+            Ok(c) => actual_crates = c,
+            Err(exc) => errors.push(format!(
+                "Failed to parse {}: {exc}",
+                cargo_toml_path.display()
+            )),
+        }
+
+        let manifest_crates: Option<Vec<String>> = manifest
+            .get("workspace_crates")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(item.as_str()?.to_string());
+                }
+                Some(out)
+            });
+
+        match manifest_crates {
+            None => errors.push("manifest.workspace_crates must be a list of strings".into()),
+            Some(mc) => {
+                let mut mc_sorted = mc.clone();
+                mc_sorted.sort();
+                let mut ac_sorted = actual_crates.clone();
+                ac_sorted.sort();
+                if mc_sorted != ac_sorted {
+                    let ac_set: BTreeSet<&String> = actual_crates.iter().collect();
+                    let mc_set: BTreeSet<&String> = mc.iter().collect();
+                    let missing: Vec<&String> = ac_set.difference(&mc_set).copied().collect();
+                    let extra: Vec<&String> = mc_set.difference(&ac_set).copied().collect();
+                    errors.push(format!(
+                        "manifest.workspace_crates drifted from Cargo.toml: missing={missing:?}, extra={extra:?}"
+                    ));
+                } else if mc != actual_crates {
+                    errors.push(format!(
+                        "manifest.workspace_crates order drifted from Cargo.toml: manifest={mc:?}, Cargo.toml={actual_crates:?}"
+                    ));
+                }
+            }
+        }
+
+        if !actual_crates.is_empty() {
+            errors.extend(check_doc_crate_counts(repo_root, &actual_crates));
+            errors.extend(check_human_centric_governance(repo_root));
+            errors.extend(check_ci_manifest_parity(repo_root));
+            errors.extend(check_workspace_dependency_inheritance(repo_root));
+        }
+    }
+
+    // 3. Governance files exist on disk
+    let gov_files: Option<Vec<String>> = manifest
+        .get("governance_files")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str()?;
+                if s.trim().is_empty() {
+                    return None;
+                }
+                out.push(s.to_string());
+            }
+            Some(out)
+        });
+    match gov_files {
+        None => {
+            errors.push("manifest.governance_files must be a non-empty list of file paths".into())
+        }
+        Some(files) => {
+            let canonical_root =
+                fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+            for rel_path in files {
+                let candidate = repo_root.join(&rel_path);
+                if candidate.is_file() {
+                    if let Ok(resolved) = fs::canonicalize(&candidate)
+                        && !resolved.starts_with(&canonical_root)
+                    {
+                        errors.push(format!(
+                            "governance_files entry `{rel_path}` escapes repository root"
+                        ));
+                    }
+                } else if rel_path.contains("..") {
+                    errors.push(format!(
+                        "governance_files entry `{rel_path}` escapes repository root"
+                    ));
+                } else {
+                    errors.push(format!(
+                        "Missing governance file declared in {manifest_name}: `{rel_path}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 4. Pure-Rust policy vs deny.toml
+    let Some(policy) = manifest
+        .get("pure_rust_policy")
+        .and_then(JsonValue::as_object)
+    else {
+        errors.push("manifest.pure_rust_policy must be an object".into());
+        return errors;
+    };
+
+    for key in [
+        "zero_sys_crates_default",
+        "global_mpl2_allowed",
+        "external_cpp_engine_fallback_allowed",
+    ] {
+        if policy.get(key).and_then(JsonValue::as_bool).is_none() {
+            errors.push(format!("manifest.pure_rust_policy.{key} must be a boolean"));
+        }
+    }
+
+    let scoped_mpl2: Vec<String> = match policy
+        .get("scoped_mpl2_crates")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(item.as_str()?.to_string());
+            }
+            Some(out)
+        }) {
+        Some(v) => v,
+        None => {
+            errors.push(
+                "manifest.pure_rust_policy.scoped_mpl2_crates must be a list of strings".into(),
+            );
+            Vec::new()
+        }
+    };
+
+    let manifest_license_exceptions: Option<BTreeMap<String, Vec<String>>> = policy
+        .get("scoped_license_exceptions")
+        .and_then(JsonValue::as_object)
+        .and_then(|obj| {
+            let mut out = BTreeMap::new();
+            for (lic, crates_val) in obj {
+                if lic.trim().is_empty() {
+                    return None;
+                }
+                let arr = crates_val.as_array()?;
+                let mut set = BTreeSet::new();
+                for c in arr {
+                    let cs = c.as_str()?;
+                    if cs.trim().is_empty() {
+                        return None;
+                    }
+                    set.insert(cs.to_string());
+                }
+                out.insert(lic.clone(), set.into_iter().collect());
+            }
+            Some(out)
+        });
+    if manifest_license_exceptions.is_none() {
+        errors.push(
+            "manifest.pure_rust_policy.scoped_license_exceptions must be an object mapping SPDX license IDs to lists of crate names".into(),
+        );
+    }
+
+    let manifest_ban_wrappers: Option<BTreeMap<String, Vec<String>>> = policy
+        .get("allowed_ban_wrappers")
+        .and_then(JsonValue::as_object)
+        .and_then(|obj| {
+            let mut out = BTreeMap::new();
+            for (crate_name, wrappers_val) in obj {
+                if crate_name.trim().is_empty() {
+                    return None;
+                }
+                let arr = wrappers_val.as_array()?;
+                let mut set = BTreeSet::new();
+                for w in arr {
+                    let ws = w.as_str()?;
+                    if ws.trim().is_empty() {
+                        return None;
+                    }
+                    set.insert(ws.to_string());
+                }
+                if !set.is_empty() {
+                    out.insert(crate_name.clone(), set.into_iter().collect());
+                }
+            }
+            Some(out)
+        });
+    if manifest_ban_wrappers.is_none() {
+        errors.push(
+            "manifest.pure_rust_policy.allowed_ban_wrappers must be an object mapping banned crate names to lists of allowed wrapper crate names".into(),
+        );
+    }
+
+    let deny_toml_path = repo_root.join("deny.toml");
+    if !deny_toml_path.is_file() {
+        errors.push(format!(
+            "deny.toml not found at {}",
+            deny_toml_path.display()
+        ));
+    } else {
+        let deny_data = match fs::read_to_string(&deny_toml_path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| parse_toml(&s).map_err(|e| e.to_string()))
+        {
+            Ok(d) => d,
+            Err(exc) => {
+                errors.push(format!(
+                    "Failed to parse {}: {exc}",
+                    deny_toml_path.display()
+                ));
+                return errors;
+            }
+        };
+
+        let allowed_licenses: Vec<&str> = deny_data
+            .get("licenses")
+            .and_then(|l| l.get("allow"))
+            .and_then(TomlValue::as_array)
+            .map(|arr| arr.iter().filter_map(TomlValue::as_str).collect())
+            .unwrap_or_default();
+
+        if policy
+            .get("global_mpl2_allowed")
+            .and_then(JsonValue::as_bool)
+            == Some(false)
+            && allowed_licenses.contains(&"MPL-2.0")
+        {
+            errors.push(
+                "Policy drift: repo-state.json sets global_mpl2_allowed=false, but deny.toml [licenses].allow contains MPL-2.0".into(),
+            );
+        }
+
+        let mut deny_license_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if let Some(excs) = deny_data
+            .get("licenses")
+            .and_then(|l| l.get("exceptions"))
+            .and_then(TomlValue::as_array)
+        {
+            for entry in excs {
+                let Some(crate_name) = entry.get("crate").and_then(TomlValue::as_str) else {
+                    continue;
+                };
+                if let Some(allows) = entry.get("allow").and_then(TomlValue::as_array) {
+                    for lic in allows.iter().filter_map(TomlValue::as_str) {
+                        if !lic.trim().is_empty() {
+                            deny_license_map
+                                .entry(lic.to_string())
+                                .or_default()
+                                .insert(crate_name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let deny_license_exceptions: BTreeMap<String, Vec<String>> = deny_license_map
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+
+        let deny_mpl2_crates = deny_license_exceptions
+            .get("MPL-2.0")
+            .cloned()
+            .unwrap_or_default();
+        let mut sorted_scoped_mpl2 = scoped_mpl2;
+        sorted_scoped_mpl2.sort();
+        if sorted_scoped_mpl2 != deny_mpl2_crates {
+            errors.push(format!(
+                "Policy drift: manifest.pure_rust_policy.scoped_mpl2_crates {sorted_scoped_mpl2:?} does not match deny.toml [licenses].exceptions MPL-2.0 crates {deny_mpl2_crates:?}"
+            ));
+        }
+
+        if let Some(ref mle) = manifest_license_exceptions
+            && mle != &deny_license_exceptions
+        {
+            errors.push(format!(
+                    "Policy drift: manifest.pure_rust_policy.scoped_license_exceptions {mle:?} does not match deny.toml [licenses].exceptions {deny_license_exceptions:?}"
+                ));
+        }
+
+        let mut deny_ban_wrapper_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut denied_crates: BTreeSet<String> = BTreeSet::new();
+        if let Some(denies) = deny_data
+            .get("bans")
+            .and_then(|b| b.get("deny"))
+            .and_then(TomlValue::as_array)
+        {
+            for entry in denies {
+                let Some(crate_name) = entry.get("crate").and_then(TomlValue::as_str) else {
+                    continue;
+                };
+                denied_crates.insert(crate_name.to_string());
+                if let Some(wrappers) = entry.get("wrappers").and_then(TomlValue::as_array) {
+                    for w in wrappers.iter().filter_map(TomlValue::as_str) {
+                        if !w.trim().is_empty() {
+                            deny_ban_wrapper_map
+                                .entry(crate_name.to_string())
+                                .or_default()
+                                .insert(w.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let deny_ban_wrappers: BTreeMap<String, Vec<String>> = deny_ban_wrapper_map
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+
+        if let Some(ref mbw) = manifest_ban_wrappers
+            && mbw != &deny_ban_wrappers
+        {
+            errors.push(format!(
+                    "Policy drift: manifest.pure_rust_policy.allowed_ban_wrappers {mbw:?} does not match deny.toml [bans].deny wrappers {deny_ban_wrappers:?}"
+                ));
+        }
+
+        let adr_exc = parse_adr_0003_active_exceptions(&repo_root.join(ADR_0003_REL_PATH));
+        let adr_license_pairs = adr_exc.license_pairs;
+        let adr_wrapper_pairs = adr_exc.wrapper_pairs;
+        let adr_errors = adr_exc.errors;
+        if !adr_errors.is_empty() {
+            errors.extend(adr_errors);
+        } else {
+            let mut deny_license_pairs = BTreeSet::new();
+            for (lic, crates) in &deny_license_exceptions {
+                for c in crates {
+                    deny_license_pairs.insert((lic.clone(), c.clone()));
+                }
+            }
+            let unregistered_lic: Vec<String> = deny_license_pairs
+                .difference(&adr_license_pairs)
+                .map(|(lic, c)| format!("{c} ({lic})"))
+                .collect();
+            if !unregistered_lic.is_empty() {
+                errors.push(format!(
+                    "ADR 0003 drift: deny.toml [licenses].exceptions entry(s) {unregistered_lic:?} lack a matching active row in {ADR_0003_REL_PATH}"
+                ));
+            }
+
+            let mut deny_wrapper_pairs = BTreeSet::new();
+            for (banned, wrappers) in &deny_ban_wrappers {
+                for w in wrappers {
+                    deny_wrapper_pairs.insert((banned.clone(), w.clone()));
+                }
+            }
+            let unregistered_wrap: Vec<String> = deny_wrapper_pairs
+                .difference(&adr_wrapper_pairs)
+                .map(|(banned, w)| format!("{w} (wrapper on {banned})"))
+                .collect();
+            if !unregistered_wrap.is_empty() {
+                errors.push(format!(
+                    "ADR 0003 drift: deny.toml [bans].deny wrapper(s) {unregistered_wrap:?} lack a matching active row in {ADR_0003_REL_PATH}"
+                ));
+            }
+        }
+
+        if policy
+            .get("zero_sys_crates_default")
+            .and_then(JsonValue::as_bool)
+            == Some(true)
+        {
+            let missing_bans: Vec<&str> = REQUIRED_BANNED_CRATES
+                .iter()
+                .copied()
+                .filter(|c| !denied_crates.contains(*c))
+                .collect();
+            if !missing_bans.is_empty() {
+                errors.push(format!(
+                    "Policy drift: deny.toml [bans].deny is missing required C/C++ FFI bans: {missing_bans:?}"
+                ));
+            }
+        }
+    }
+
+    errors
+}

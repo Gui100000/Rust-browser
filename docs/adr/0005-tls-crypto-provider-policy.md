@@ -88,4 +88,4 @@ This ADR shall be reviewed and superseded when a Pure-Rust `rustls::crypto::Cryp
 - `cargo test -p browser-app`
 - `cargo test -p browser-app --no-default-features`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `./scripts/check_docs_sync.sh`
+- `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync`

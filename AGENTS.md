@@ -87,9 +87,10 @@ cargo test -p web-engine --no-default-features
 cargo test -p file-normalizer --no-default-features
 cargo test -p browser-app --no-default-features
 cargo test -p browser-app-ffi --no-default-features
-python3 scripts/audit_repo_state.py --self-test
-python3 scripts/audit_repo_state.py
-./scripts/check_docs_sync.sh
+cargo test --manifest-path tools/repo-tool/Cargo.toml
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 248,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #248 (03e2cf0, including PR #244-#248: adversarial security/regression suites for browser-app-ffi (#244), browser-ui (#245), and web-engine (#247); browser-migrator desktop path TOCTOU & Windows warning fix (#246); and browser-app live loopback --mcp-http, --remote-debugging-port, and opt-in net/persistence/desktop-keyring/media feature wiring (#248)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 253,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #253 (f0483f1, including PR #249-#253: governance/doc sync (#249), desktop full-feature build-artifacts workflow (#250), Android Gradle mirror/retry (#251), Unix-only browser-app test import gating (#252), and aapt2 minSdkVersion badging fix (#253)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

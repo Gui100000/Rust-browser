@@ -39,8 +39,8 @@ cargo run -p browser-app --features net,persistence,desktop-keyring,media -- --h
 
 # 4. Verify mobile/portable builds (--no-default-features) and governance sync
 cargo test -p browser-app-ffi --no-default-features
-python3 scripts/audit_repo_state.py
-./scripts/check_docs_sync.sh
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 ```
 
 > **Current Workspace Status (Phases 1–2 Implemented; Phases 3–5 Foundations Merged on `main`; Phase 6 Planned):**
@@ -65,7 +65,7 @@ python3 scripts/audit_repo_state.py
 - [**docs/adr/0003-pure-rust-policy-and-exception-registry.md**](./docs/adr/0003-pure-rust-policy-and-exception-registry.md) — ADR 0003: Single canonical Pure-Rust & `deny.toml` policy ownership and formal ADR Exception Registry.
 - [**docs/adr/0004-gui-gpu-stack-alignment.md**](./docs/adr/0004-gui-gpu-stack-alignment.md) — ADR 0004: GPU/GUI stack alignment (`wgpu 30`, `winit 0.30`, `egui 0.38`, `blitz-dom`) and main-thread `UiHost` boundary.
 - [**docs/adr/0005-tls-crypto-provider-policy.md**](./docs/adr/0005-tls-crypto-provider-policy.md) — ADR 0005: Pure-Rust TLS crypto provider policy (`TlsProviderProfile`, `rustls-no-provider` seam) and Post-Quantum (`X25519MLKEM768`) governance.
-- [**repo-state.json**](./repo-state.json) & [**scripts/audit_repo_state.py**](./scripts/audit_repo_state.py) — Machine-readable workspace state manifest and standalone audit script (refresh `repo-state.json` whenever a PR adds crates, updates workspace milestones, or changes `deny.toml` exceptions).
+- [**repo-state.json**](./repo-state.json) & [**tools/repo-tool**](./tools/repo-tool/Cargo.toml) — Machine-readable workspace state manifest and standalone Pure-Rust governance CLI tool (refresh `repo-state.json` whenever a PR adds crates, updates workspace milestones, or changes `deny.toml` exceptions).
 
 ### Compliance, Community & Discoverability
 
@@ -91,7 +91,7 @@ python3 scripts/audit_repo_state.py
 
 ## 9-Crate Architecture & Dependency Flow
 
-The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **zero circular dependencies**, verified by `cargo metadata --no-deps --format-version 1` and [`scripts/check_docs_sync.sh`](./scripts/check_docs_sync.sh).
+The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **zero circular dependencies**, verified by `cargo metadata --no-deps --format-version 1` and [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (`check-docs-sync`).
 
 ```text
                          ┌─────────────────────────────────────┐
@@ -167,7 +167,7 @@ Full PR-by-PR history is maintained in [`CHANGELOG.md`](./CHANGELOG.md); see [`d
 
 Governance is enforced via [`deny.toml`](./deny.toml) and governed by [ADR 0003](./docs/adr/0003-pure-rust-policy-and-exception-registry.md) (see also [`repo-state.json`](./repo-state.json)):
 
-- **100% Pure Rust & OS FFI Scope:** Zero C/C++ `-sys` wrappers in `Cargo.lock`. Known FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`, `wasmtime`, `wasmtime-wasi`) are denied in `[bans]` and checked by `scripts/audit_repo_state.py`. Thin OS/Wasm bindings (`libc`, `winapi`, `js-sys`) remain transitive without C/C++ toolchains.
+- **100% Pure Rust & OS FFI Scope:** Zero C/C++ `-sys` wrappers in `Cargo.lock`. Known FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`, `wasmtime`, `wasmtime-wasi`) are denied in `[bans]` and checked by `tools/repo-tool` (`audit-repo-state`). Thin OS/Wasm bindings (`libc`, `winapi`, `js-sys`) remain transitive without C/C++ toolchains.
 - **Dependency Hygiene:** Workspace dependencies use `default-features = false` with minimal Pure-Rust features enabled explicitly.
 - **Permissive Licensing:** Only `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense` are globally allowed. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected. See [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) for the complete crate inventory.
 - **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `deny.toml` `[licenses.exceptions]` for optional adblock (`adblock`) and future audio (`symphonia`) components only.
@@ -237,14 +237,15 @@ cargo test -p browser-app --features net,persistence,desktop-keyring,media --tes
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
 # Verify README documentation, AGENTS.md/repo-state.json counts, compliance docs, and PrivacyConfig defaults stay synced
-./scripts/check_docs_sync.sh
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 
 # Verify THIRD_PARTY_LICENSES.md matches Cargo.lock and deny.toml
-python3 scripts/generate_third_party_licenses.py --check
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
 
 # Verify repo-state.json alignment with Cargo.toml, governance files, deny.toml, and milestone freshness
-python3 scripts/audit_repo_state.py
-python3 scripts/audit_repo_state.py --self-test
+cargo test --manifest-path tools/repo-tool/Cargo.toml
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
 
 # Verify Pure-Rust and license governance (requires cargo-deny)
 cargo deny check licenses bans sources

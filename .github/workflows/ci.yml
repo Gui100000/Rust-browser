@@ -88,6 +88,8 @@ jobs:
             feature: persistence
           - crate: browser-core
             feature: desktop-keyring
+          - crate: browser-core
+            feature: updater
           - crate: web-engine
             feature: js
           - crate: web-engine
@@ -142,6 +144,8 @@ jobs:
             feature: desktop-keyring
           - crate: browser-app
             feature: media
+          - crate: browser-app
+            feature: updater
           - crate: browser-app-ffi
             feature: desktop-profiles
           - crate: browser-app-ffi
@@ -202,7 +206,7 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|webpki-roots|brotli-decompressor|encoding_rs|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite) '
+          banned='^(boa_engine|taffy|wasmi|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|webpki-roots|brotli-decompressor|encoding_rs|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver|sha2) '
           for pkg in browser-core web-engine file-normalizer agent-mcp media-describer browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then

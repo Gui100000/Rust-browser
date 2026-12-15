@@ -19,10 +19,14 @@
 
 mod cache;
 mod engine;
+mod json_codec;
 mod language;
+mod providers;
 mod text;
 mod translator;
 
+#[cfg(test)]
+mod providers_tests;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +38,12 @@ pub use self::engine::WebPageTranslationEngine;
 pub use self::language::{
     AgentTranslationOverride, AuthorizedAgentTranslationOverride, ResolvedTranslationTarget,
     TranslationOverrideProvenance, TranslationTargetLanguage,
+};
+pub use self::providers::{
+    ByokLlmPageTranslator, ByokLlmTranslatorConfig, CallbackCredentialProvider,
+    DEFAULT_LLM_MAX_TOKENS, DEFAULT_PROVIDER_BATCH_SIZE, FallbackPageTranslator,
+    HttpTranslationApiConfig, HttpTranslationApiProvider, LlmApiProtocol, TranslationApiFormat,
+    TranslationCredentialProvider, ZeroizingHeaderCredential, ZeroizingSecret,
 };
 pub use self::text::sanitize_untrusted_text;
 pub use self::translator::{DictionaryPageTranslator, PageTranslator, PassthroughPageTranslator};

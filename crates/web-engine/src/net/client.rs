@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-#[cfg(feature = "net")]
 use std::sync::Arc;
 
 #[cfg(feature = "net")]
@@ -14,6 +13,7 @@ use crate::backend::EngineNavigationPolicy;
 use crate::backend::policy::ValidatedTarget;
 
 use super::codec::{read_http1_response, write_http1_request};
+use super::cookies::{CookieJar, current_epoch_secs};
 #[cfg(feature = "net")]
 use super::tls::{
     build_pure_rust_tls_config, connect_tls_stream, default_pure_rust_crypto_provider,
@@ -37,6 +37,7 @@ pub struct PureRustHttpFetcher {
     policy: EngineNavigationPolicy,
     limits: HttpFetchLimits,
     user_agent: String,
+    cookie_jar: Option<Arc<CookieJar>>,
     #[cfg(feature = "net")]
     tls_provider: Arc<CryptoProvider>,
     #[cfg(feature = "net")]
@@ -51,6 +52,7 @@ impl std::fmt::Debug for PureRustHttpFetcher {
             .field("policy", &self.policy)
             .field("limits", &self.limits)
             .field("user_agent", &self.user_agent)
+            .field("has_cookie_jar", &self.cookie_jar.is_some())
             .finish()
     }
 }
@@ -64,6 +66,7 @@ impl Default for PureRustHttpFetcher {
 struct RawHopResponse {
     status_code: u16,
     headers: BTreeMap<String, String>,
+    raw_headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -76,6 +79,7 @@ impl PureRustHttpFetcher {
             policy: EngineNavigationPolicy::default(),
             limits: HttpFetchLimits::default(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
+            cookie_jar: None,
             #[cfg(feature = "net")]
             tls_provider: default_pure_rust_crypto_provider(),
             #[cfg(feature = "net")]
@@ -83,6 +87,20 @@ impl PureRustHttpFetcher {
             #[cfg(test)]
             allow_loopback_for_tests: false,
         }
+    }
+
+    /// Attaches a Pure-Rust RFC 6265 [`CookieJar`] for automatic `Set-Cookie` capture and scoped
+    /// `Cookie` header injection across requests and redirects.
+    #[must_use]
+    pub fn with_cookie_jar(mut self, cookie_jar: Arc<CookieJar>) -> Self {
+        self.cookie_jar = Some(cookie_jar);
+        self
+    }
+
+    /// Returns a reference to the attached [`CookieJar`], if configured.
+    #[must_use]
+    pub fn cookie_jar(&self) -> Option<&Arc<CookieJar>> {
+        self.cookie_jar.as_ref()
     }
 
     /// Configures the [`EngineNavigationPolicy`] enforced on initial URLs, redirects, and resolved
@@ -273,23 +291,43 @@ impl PureRustHttpFetcher {
         method: HttpMethod,
         parsed: &ParsedHttpUrl,
         headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
     ) -> Result<RawHopResponse, HttpFetchError> {
         let redacted = parsed.redacted();
+
+        // Fail-closed BEFORE any DNS lookup or TCP socket open when `net` feature is disabled.
+        #[cfg(not(feature = "net"))]
+        if parsed.scheme == HttpScheme::Https {
+            return Err(HttpFetchError::TlsFeatureDisabled {
+                redacted_url: redacted,
+            });
+        }
+
         let addrs = self.resolve_and_validate_addrs(parsed)?;
         let tcp_stream = self.connect_validated_tcp(&addrs, &redacted)?;
 
         match parsed.scheme {
             HttpScheme::Http => {
                 let mut stream = tcp_stream;
-                write_http1_request(&mut stream, method, parsed, &self.user_agent, headers)?;
-                let (head, body) = read_http1_response(stream, method, &redacted, &self.limits)?;
+                write_http1_request(
+                    &mut stream,
+                    method,
+                    parsed,
+                    &self.user_agent,
+                    headers,
+                    body,
+                    self.limits.max_body_bytes,
+                )?;
+                let (head, resp_body) =
+                    read_http1_response(stream, method, &redacted, &self.limits)?;
                 Ok(RawHopResponse {
                     status_code: head.status_code,
                     headers: head.headers,
-                    body,
+                    raw_headers: head.raw_headers,
+                    body: resp_body,
                 })
             }
-            HttpScheme::Https => self.execute_https_hop(tcp_stream, method, parsed, headers),
+            HttpScheme::Https => self.execute_https_hop(tcp_stream, method, parsed, headers, body),
         }
     }
 
@@ -300,16 +338,26 @@ impl PureRustHttpFetcher {
         method: HttpMethod,
         parsed: &ParsedHttpUrl,
         headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
     ) -> Result<RawHopResponse, HttpFetchError> {
         let redacted = parsed.redacted();
         let tls_config = self.tls_client_config()?;
         let mut tls_stream = connect_tls_stream(tcp_stream, &parsed.host, &redacted, tls_config)?;
-        write_http1_request(&mut tls_stream, method, parsed, &self.user_agent, headers)?;
-        let (head, body) = read_http1_response(tls_stream, method, &redacted, &self.limits)?;
+        write_http1_request(
+            &mut tls_stream,
+            method,
+            parsed,
+            &self.user_agent,
+            headers,
+            body,
+            self.limits.max_body_bytes,
+        )?;
+        let (head, resp_body) = read_http1_response(tls_stream, method, &redacted, &self.limits)?;
         Ok(RawHopResponse {
             status_code: head.status_code,
             headers: head.headers,
-            body,
+            raw_headers: head.raw_headers,
+            body: resp_body,
         })
     }
 
@@ -320,6 +368,7 @@ impl PureRustHttpFetcher {
         _method: HttpMethod,
         parsed: &ParsedHttpUrl,
         _headers: &BTreeMap<String, String>,
+        _body: Option<&[u8]>,
     ) -> Result<RawHopResponse, HttpFetchError> {
         Err(HttpFetchError::TlsFeatureDisabled {
             redacted_url: parsed.redacted(),
@@ -332,17 +381,52 @@ impl HttpFetcher for PureRustHttpFetcher {
         let mut current = ParsedHttpUrl::parse(&request.url)?;
         self.validate_url_policy(&current)?;
 
+        if let Some(ref body_bytes) = request.body
+            && body_bytes.len() > self.limits.max_body_bytes
+        {
+            return Err(HttpFetchError::RequestTooLarge {
+                redacted_url: current.redacted(),
+                limit_bytes: self.limits.max_body_bytes,
+            });
+        }
+
         let mut method = request.method;
         let mut headers = request.headers.clone();
+        let mut body = request.body.clone();
         let mut visited = vec![current.canonical_url.clone()];
         let mut redirects = 0usize;
+        let mut is_cross_site = false;
 
         loop {
+            let mut hop_headers = headers.clone();
+            let has_explicit_cookie = hop_headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"));
+            if !has_explicit_cookie
+                && let Some(ref jar) = self.cookie_jar
+                && let Some(cookie_header) = jar.cookie_header_for_parsed_url(
+                    &current,
+                    method,
+                    is_cross_site,
+                    current_epoch_secs(),
+                )
+            {
+                hop_headers.insert("Cookie".to_owned(), cookie_header);
+            }
+
             let RawHopResponse {
                 status_code,
                 headers: response_headers,
-                body,
-            } = self.execute_single_hop(method, &current, &headers)?;
+                raw_headers,
+                body: response_body,
+            } = self.execute_single_hop(method, &current, &hop_headers, body.as_deref())?;
+
+            if let Some(ref jar) = self.cookie_jar {
+                let now = current_epoch_secs();
+                for (name, value) in &raw_headers {
+                    if name == "set-cookie" {
+                        jar.store_set_cookie_for_url(&current, value, now);
+                    }
+                }
+            }
 
             if is_redirect_status(status_code) {
                 let Some(location) = response_headers.get("location") else {
@@ -371,11 +455,25 @@ impl HttpFetcher for PureRustHttpFetcher {
                 // Strip sensitive credential headers on cross-origin redirects.
                 if !current.same_origin(&next) {
                     strip_sensitive_headers(&mut headers);
+                    is_cross_site = true;
                 }
 
-                // RFC 9110 §15.4.4: 303 See Other converts non-HEAD methods to GET.
-                if status_code == 303 && method != HttpMethod::Head {
-                    method = HttpMethod::Get;
+                // RFC 9110 §15.4.2–§15.4.9 redirect method & body semantics:
+                // - 301/302: switch POST -> GET and drop request body.
+                // - 303: switch any non-HEAD method -> GET and drop request body.
+                // - 307/308: preserve original method and request body.
+                match status_code {
+                    301 | 302 if method == HttpMethod::Post => {
+                        method = HttpMethod::Get;
+                        body = None;
+                        strip_body_headers(&mut headers);
+                    }
+                    303 if method != HttpMethod::Head => {
+                        method = HttpMethod::Get;
+                        body = None;
+                        strip_body_headers(&mut headers);
+                    }
+                    _ => {}
                 }
 
                 visited.push(next.canonical_url.clone());
@@ -384,12 +482,15 @@ impl HttpFetcher for PureRustHttpFetcher {
                 continue;
             }
 
-            let metadata = HttpResponseMetadata::from_headers(
+            let metadata = HttpResponseMetadata::from_raw_headers(
                 current.canonical_url,
                 status_code,
-                response_headers,
+                raw_headers,
             );
-            return Ok(HttpResponse { metadata, body });
+            return Ok(HttpResponse {
+                metadata,
+                body: response_body,
+            });
         }
     }
 }
@@ -403,6 +504,15 @@ fn strip_sensitive_headers(headers: &mut BTreeMap<String, String>) {
         !matches!(
             k.to_ascii_lowercase().as_str(),
             "authorization" | "cookie" | "proxy-authorization"
+        )
+    });
+}
+
+fn strip_body_headers(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|k, _| {
+        !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "content-length" | "content-type" | "content-encoding" | "transfer-encoding"
         )
     });
 }

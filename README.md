@@ -44,7 +44,7 @@ cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 ```
 
 > **Current Workspace Status (Phases 1–2 Implemented; Phases 3–5 Foundations Merged on `main`; Phase 6 Planned):**
-> - **Implemented on `main`:** 9-crate Rust 2024 (`1.100.1`) Pure-Rust workspace (`<1,000` prod lines/module, zero prod panics, `Cargo Deny` green) with `PureRustWebEngine` (`vello_cpu`+`parley` CSS, Brotli/`encoding_rs`, W3C AccName/`lang`), `file-normalizer`, `agent-mcp`, `browser-app` live loopback MCP/CDP & opt-in `net`/`persistence`/`desktop-keyring`/`media`, `gui-wgpu` + AccessKit, `browser-app-ffi` + Android shell, and adversarial QA suites. See [`CHANGELOG.md`](./CHANGELOG.md).
+> - **Implemented on `main`:** 9-crate Rust 2024 (`1.100.1`) Pure-Rust workspace (`<1,000` lines/mod, zero prod panics, `Cargo Deny` green, Pure-Rust `tools/repo-tool`), `PureRustWebEngine` (`vello_cpu`+`parley` CSS, Brotli/`encoding_rs`, AccName), `file-normalizer`, `agent-mcp`, `browser-app` live MCP/CDP & opt-in `net`/`persistence`/`desktop-keyring`/`media`, `gui-wgpu`+AccessKit, FFI+Android shell, `v3.0.0` skills, and live Red-Team QA. See [`CHANGELOG.md`](./CHANGELOG.md).
 > - **Planned (Behind Clean Traits):** Concrete `rmcp` transport (Phase 3), `anyrender_vello`/`blitz-dom` GPU web viewport rendering & live Headless <-> GUI window attach/detach (Phase 4), TOML/desktop profile scrapers, OS keyring decryption & iOS Swift/VoiceOver host shell wrapper (Phase 5), and local multimodal ML backends (`candle`/`symphonia`, Phase 6).
 
 ---

@@ -2,7 +2,7 @@
 
 This document is the authoritative English roadmap for **Rust-browser** (`Gui100000/Rust-browser`), defining explicit entry and exit gates for Phases 1 through 6.
 
-> **Current Status:** **Phases 1–2** are **Implemented on `main`**, and **Phases 3–5** core foundations (9-crate modularization, live stdio/HTTP MCP & CDP WS CLI, opt-in `browser-app` `net`/`persistence`/`desktop-keyring`/`media`, `vello_cpu`+`parley` CSS, `gui-wgpu` + AccessKit, C-ABI FFI + Android shell, and adversarial QA) are **Merged on `main`**. GPU viewport, `rmcp`, scrapers, iOS shell, and **Phase 6** ML remain **Planned**. See [`CHANGELOG.md`](../CHANGELOG.md).
+> **Current Status:** **Phases 1–2** are **Implemented on `main`**, and **Phases 3–5** core foundations (9-crate modularization, Pure-Rust `tools/repo-tool`, live MCP/CDP CLI, opt-in `net`/`persistence`/`desktop-keyring`/`media`, `vello_cpu`+`parley` CSS, `gui-wgpu`+AccessKit, FFI+Android shell, `v3.0.0` skills, and live Red-Team QA) are **Merged on `main`**. GPU viewport, `rmcp`, scrapers, iOS shell, and **Phase 6** ML remain **Planned**. See [`CHANGELOG.md`](../CHANGELOG.md).
 
 ---
 
@@ -80,7 +80,7 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
 - **Workspace Governance, Modularization & Pure-Rust Wasm:**
   - Migrated all 9 crates to **Rust 2024** (`1.100.1`) with `#![forbid(unsafe_code)]`, CI `rustfmt`, and registry discovery metadata across all 9 crates.
   - Standardized on Pure-Rust `wasmi 2.0` (`WasmRuntime` with deterministic `fuel_consumed` and memory/table budgets) and banned `wasmtime`/`wasmtime-wasi` in `deny.toml`.
-  - Modularized all 9 crates to `<1,000` production lines per module with zero production `.unwrap()`/`.expect()`/`panic!()`, keeping `Cargo Deny` green across all features.
+  - Modularized all 9 crates to `<1,000` production lines per module with zero production `.unwrap()`/`.expect()`/`panic!()`, keeping `Cargo Deny` green across all features, and replaced all Python/Shell repo maintenance scripts with standalone zero-dependency Pure-Rust `tools/repo-tool/` (`#![forbid(unsafe_code)]`, `std`-only, Rust 2024).
 - **MCP Orchestration, Sans-I/O Governance, WASI & Multi-Agent Bridge (`web-engine`, `agent-mcp`, `browser-app`):**
   - Sans-I/O `GovernanceCore` powering `SharedStateOrchestrator` and 100%-parity per-tab `AsyncSharedStateOrchestrator` with fine-grained lock splitting and off-lock preparation.
   - Pure-Rust zero-dependency JSON-RPC 2.0 / MCP `2026-07-28` stdio (`--mcp-stdio`), loopback Streamable-HTTP MCP (`--mcp-http <ADDR>`), and RFC 6455 CDP WebSocket (`--remote-debugging-port <PORT>`) servers wired live into `browser-app` (`live_transports.rs`) with resource subscriptions.
@@ -95,7 +95,7 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
 - **Security, Compliance, Browsing Stores & Adversarial QA (`browser-core`, `agent-mcp`, `browser-app`):**
   - Non-pausable `AuditSink`/`FileAuditSink`, `AgentDisclosure`, `RightsPolicyEvaluator` (`robots.txt`/TDM opt-out), BYOK `ApiKeyVault`/`TaintGuardedVault`, opt-in `redb`/OS keyring persistence, and Pure-Rust `TlsProviderProfile` ([ADR 0005](./adr/0005-tls-crypto-provider-policy.md)).
   - Per-tab navigation history, hardened `BookmarkStore`/`BrowsingHistoryStore`/`DownloadRegistry`, segmented `action_log/`, granular pre-auth/OAuth with bidirectional 1,000-char messages, `TabContextMode::DualIsolated` default ON, and WASI/terminal HITL boundaries.
-  - Hardened IPv6 SSRF classifiers in `browser-core` and `web-engine`, refreshed built-in Modern Web Guidance `SKILL.md` profiles, and adversarial security/regression suites across all 9 crates (including HTTP MCP/CDP, OCR/candle, persistence/keyring/vault, Symphonia codecs, WAL/scraper, FFI `SetValue`, `browser-ui` a11y/focus-trap, and `web-engine` CSS/AccName).
+  - Hardened IPv6 SSRF classifiers in `browser-core` and `web-engine`, CLI path-traversal/bidi validation in `browser-app`, and `v3.0.0` built-in Modern Web Guidance & looped-agent handoff `SKILL.md` profiles, backed by adversarial security suites across all 9 crates and Phase (c) live Red-Team binary stress tests (`red_team_live_binary.rs`).
 
 ### Remaining Planned Scope
 - Wire concrete `rmcp` v2.2+ transport in `agent-mcp` alongside the Pure-Rust stdio and loopback Streamable-HTTP MCP servers, and expose headless CLI/HTTP Web Search Grounding (`GroundingEndpoint`).

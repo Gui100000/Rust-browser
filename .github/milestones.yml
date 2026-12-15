@@ -1,0 +1,14 @@
+# Canonical declarative GitHub release milestones for Gui100000/Rust-browser.
+# Validated on PRs and synced idempotently on main by .github/workflows/labels-and-milestones.yml.
+
+- title: "v0.1.0-pre.2"
+  state: "open"
+  description: "Windows x86_64 and Android ARM64 prerelease verification, Pure-Rust web compatibility polish, and GitHub ops/devcontainer hygiene."
+
+- title: "v0.1.0"
+  state: "open"
+  description: "First tagged Pure-Rust cross-device release covering Phases 1-2 and Phases 3-5 core foundations with full desktop/mobile FFI binaries and SBOMs."
+
+- title: "v0.2.0"
+  state: "open"
+  description: "Next-generation GPU viewport rendering (anyrender_vello/blitz-dom), concrete rmcp transport, live Headless<->GUI hot-swap, and iOS/Phase 6 ML foundations."

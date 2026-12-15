@@ -1,0 +1,194 @@
+# Canonical declarative GitHub label manifest for Gui100000/Rust-browser.
+# Validated on PRs and synced idempotently on main by .github/workflows/labels-and-milestones.yml.
+# Covers every label referenced in .github/labeler.yml, .github/release.yml,
+# .github/dependabot.yml, and .github/ISSUE_TEMPLATE/*.yml, plus triage, platform, and priority labels.
+
+# --- Workspace Crate Labels (.github/labeler.yml) ---
+- name: "browser-core"
+  color: "0e8a16"
+  description: "Changes in crates/browser-core (policies, taint firewall, handoff, stores)"
+
+- name: "web-engine"
+  color: "1d76db"
+  description: "Changes in crates/web-engine (HTML/CSS/JS/Wasm engine, capture, net)"
+
+- name: "file-normalizer"
+  color: "5319e7"
+  description: "Changes in crates/file-normalizer (4-channel bundles, converters, search)"
+
+- name: "agent-mcp"
+  color: "0052cc"
+  description: "Changes in crates/agent-mcp (MCP/CDP orchestrator, governance, handoff)"
+
+- name: "browser-migrator"
+  color: "006b75"
+  description: "Changes in crates/browser-migrator (portable encrypted bundles, profiles)"
+
+- name: "media-describer"
+  color: "7057ff"
+  description: "Changes in crates/media-describer (site description and media ML traits)"
+
+- name: "browser-ui"
+  color: "d93f0b"
+  description: "Changes in crates/browser-ui (responsive controls, egui/wgpu, AccessKit)"
+
+- name: "browser-app"
+  color: "0075ca"
+  description: "Changes in crates/browser-app (embeddable app runtime, CLI, desktop host)"
+
+- name: "browser-app-ffi"
+  color: "1b5e20"
+  description: "Changes in crates/browser-app-ffi (panic-safe C-ABI bridge and C99 header)"
+
+# --- Category & Release Note Labels (.github/release.yml & .github/dependabot.yml) ---
+- name: "bug"
+  color: "d73a4a"
+  description: "Something is not working as expected"
+
+- name: "fix"
+  color: "e11d48"
+  description: "Bug fix or defect resolution"
+
+- name: "enhancement"
+  color: "a2eeef"
+  description: "New feature, capability, or improvement request"
+
+- name: "feature"
+  color: "0ea5e9"
+  description: "New user-facing or engine feature implementation"
+
+- name: "security"
+  color: "b60205"
+  description: "Security hardening, taint firewall, SSRF, or sandbox issue"
+
+- name: "privacy"
+  color: "6d28d9"
+  description: "Privacy controls, telemetry boundaries, GDPR/CCPA, or redaction"
+
+- name: "architecture"
+  color: "3b82f6"
+  description: "Workspace DAG boundaries, Pure-Rust governance, or ADRs"
+
+- name: "accessibility"
+  color: "0284c7"
+  description: "WCAG 2.2 compliance, AccessKit tree, keyboard, or assistive tech"
+
+- name: "mobile"
+  color: "0891b2"
+  description: "Phone and tablet form factors or --no-default-features portability"
+
+- name: "ffi"
+  color: "15803d"
+  description: "C-ABI FFI surface, headers, or host shell bindings"
+
+- name: "android"
+  color: "3ddc84"
+  description: "Android APK shell, Gradle build, or Android NDK FFI updates"
+
+- name: "docs"
+  color: "0075ca"
+  description: "Documentation, guides, ADRs, rustdoc, or README improvements"
+
+- name: "ci"
+  color: "fbca04"
+  description: "GitHub Actions workflows, CI/CD pipelines, or repo automation"
+
+- name: "dependencies"
+  color: "0366d6"
+  description: "Cargo, GitHub Actions, or Gradle dependency updates"
+
+- name: "chore"
+  color: "cfd3d7"
+  description: "Routine maintenance, refactoring, or tooling housekeeping"
+
+- name: "auto-merge"
+  color: "2da44e"
+  description: "Eligible for automated squash merge once required CI checks pass"
+
+# --- Release Exclusion & Standard GitHub Triage Labels ---
+- name: "ignore-for-release"
+  color: "e5e7eb"
+  description: "Exclude this PR or issue from generated release notes"
+
+- name: "duplicate"
+  color: "cfd3d7"
+  description: "This issue or pull request already exists"
+
+- name: "invalid"
+  color: "e4e669"
+  description: "This report is incomplete, out of scope, or not reproducible"
+
+- name: "wontfix"
+  color: "ffffff"
+  description: "This will not be worked on or is out of project scope"
+
+- name: "good first issue"
+  color: "7057ff"
+  description: "Well-scoped task suitable for first-time contributors"
+
+- name: "help wanted"
+  color: "008672"
+  description: "Community contributions are welcome on this item"
+
+- name: "question"
+  color: "d876e3"
+  description: "Further information or usage clarification is requested"
+
+# --- Triage, Compatibility, Regression & Developer Environment Labels ---
+- name: "needs-triage"
+  color: "ededed"
+  description: "Newly opened or reopened issue awaiting initial triage"
+
+- name: "compatibility"
+  color: "f59e0b"
+  description: "Website rendering, CSS/JS/TLS, or cross-platform compatibility issue"
+
+- name: "regression"
+  color: "c53030"
+  description: "Previously working behavior, invariant, or build has regressed"
+
+- name: "codespaces"
+  color: "2563eb"
+  description: "GitHub Codespaces and Pure-Rust DevContainer configuration"
+
+- name: "wiki"
+  color: "4f46e5"
+  description: "GitHub Wiki sync, navigation sidebar, or hosted documentation"
+
+# --- Platform Labels ---
+- name: "platform:windows"
+  color: "0078d4"
+  description: "Windows desktop (x86_64 / ARM64) runtime, packaging, or UI"
+
+- name: "platform:android"
+  color: "34a853"
+  description: "Android phone/tablet APK shell, Gradle, or FFI integration"
+
+- name: "platform:macos"
+  color: "4b5563"
+  description: "macOS desktop (Apple Silicon / Intel) runtime, UI, or signing"
+
+- name: "platform:linux"
+  color: "dd4814"
+  description: "Linux desktop/headless (Wayland/X11, x86_64/ARM64) runtime"
+
+- name: "platform:ios"
+  color: "6366f1"
+  description: "iOS/iPadOS Swift host shell, VoiceOver, or static FFI target"
+
+# --- Priority Labels ---
+- name: "priority:critical"
+  color: "991b1b"
+  description: "Critical blocker, security invariant break, or release stopper"
+
+- name: "priority:high"
+  color: "dc2626"
+  description: "High-priority defect, regression, or milestone deliverable"
+
+- name: "priority:medium"
+  color: "d97706"
+  description: "Standard priority work scheduled for upcoming releases"
+
+- name: "priority:low"
+  color: "6b7280"
+  description: "Nice-to-have improvement or low-urgency polish"

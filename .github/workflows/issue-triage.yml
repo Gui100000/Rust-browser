@@ -1,0 +1,88 @@
+name: Issue Triage
+
+on:
+  issues:
+    types:
+      - opened
+      - edited
+      - reopened
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    name: Auto-Triage & Label Issue
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Classify and label issue from context payload
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const issue = context.payload.issue;
+            if (!issue) {
+              core.info("No issue payload present; skipping triage.");
+              return;
+            }
+
+            const title = String(issue.title || "");
+            const body = String(issue.body || "");
+            const text = `${title}\n${body}`;
+            const existingLabels = new Set(
+              (issue.labels || []).map((label) => String(label.name || "").toLowerCase())
+            );
+
+            const desired = new Set();
+
+            // Apply needs-triage unless a priority or terminal triage label is already assigned.
+            const alreadyTriaged =
+              existingLabels.has("priority:critical") ||
+              existingLabels.has("priority:high") ||
+              existingLabels.has("priority:medium") ||
+              existingLabels.has("priority:low") ||
+              existingLabels.has("duplicate") ||
+              existingLabels.has("invalid") ||
+              existingLabels.has("wontfix");
+
+            if (!alreadyTriaged && (context.payload.action === "opened" || context.payload.action === "reopened")) {
+              desired.add("needs-triage");
+            }
+
+            const rules = [
+              { label: "platform:windows", pattern: /\bwindows\b|\bwin32\b|\bmsvc\b|\.exe\b|windows-x86_64/i },
+              { label: "platform:android", pattern: /\bandroid\b|\.apk\b|aarch64-linux-android|\bgradle\b/i },
+              { label: "platform:macos", pattern: /\bmacos\b|\bdarwin\b|apple-darwin|\bosx\b|\bmac\s+os\b/i },
+              { label: "platform:linux", pattern: /\blinux\b|\bubuntu\b|\bwayland\b|\bx11\b|\bappimage\b/i },
+              { label: "platform:ios", pattern: /\bios\b|\bipados\b|apple-ios|\biphone\b|\bipad\b|\bswiftui\b|\bvoiceover\b/i },
+              { label: "compatibility", pattern: /\[compat\]|\bcompat(?:ibility)?\b|\brendering\b|\blayout\b|\bcss\b|\bhtml5\b|\bweb\s+compat/i },
+              { label: "security", pattern: /\bsecurity\b|\btaint\b|\bssrf\b|\bsandbox\b|\bcve-\d+|\bhardening\b|\bvulnerability\b/i },
+              { label: "bug", pattern: /\[bug\]|\bbug\s+report\b|\bpanic\b|\bcrash\b|\bregression\b/i },
+              { label: "enhancement", pattern: /\[feature\]|\bfeature\s+request\b|\benhancement\b/i },
+            ];
+
+            for (const rule of rules) {
+              if (rule.pattern.test(text)) {
+                desired.add(rule.label);
+              }
+            }
+
+            const toAdd = [...desired].filter((label) => !existingLabels.has(label.toLowerCase()));
+            if (toAdd.length === 0) {
+              core.info(`Issue #${issue.number} already has all matching triage labels.`);
+              return;
+            }
+
+            core.info(`Adding labels to issue #${issue.number}: ${toAdd.join(", ")}`);
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              labels: toAdd,
+            });

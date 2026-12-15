@@ -1,0 +1,78 @@
+name: Platform & Website Compatibility Report
+description: Report a website rendering, CSS/JS/TLS, or platform-specific compatibility issue on Windows, Android, macOS, Linux, or iOS
+title: "[Compat]: "
+labels:
+  - "compatibility"
+  - "needs-triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to report website rendering, layout, JavaScript, TLS, font, or platform-specific compatibility issues in **Rust-browser** (100% Pure Rust).
+        For current Pure-Rust web stack capabilities and known SPA limitations, see `docs/pure-rust-web-compatibility.md`.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & Form Factor
+      description: Which platform and device form factor exhibited the compatibility issue?
+      options:
+        - Windows (Desktop x86_64 / ARM64)
+        - Android (Phone / Tablet APK)
+        - macOS (Desktop Apple Silicon / Intel)
+        - Linux (Desktop / Headless)
+        - iOS / iPadOS (FFI Host Shell)
+        - Cross-Platform / Multiple
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Compatibility Subsystem
+      options:
+        - HTML Parsing / DOM (html5ever)
+        - CSS Layout / Media Queries (taffy / stylo)
+        - Painting / Text / Fonts (vello_cpu / parley)
+        - JavaScript / WebAssembly (boa_engine / wasmi)
+        - Pure-Rust HTTP / TLS / Charset (rustls-rustcrypto / brotli / encoding_rs)
+        - Desktop GUI / GPU Host (egui / wgpu / winit / AccessKit)
+        - Mobile FFI / Touch / Safe Area (browser-app-ffi / Android)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: target_url
+    attributes:
+      label: URL or Minimal HTML/CSS/JS Reproduction
+      description: Public URL (avoid private credentials) or short description of the minimal test page.
+      placeholder: "https://example.com or minimal HTML snippet below"
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed_vs_expected
+    attributes:
+      label: Observed vs. Expected Behavior
+      description: Describe what rendered or failed compared to expected standard web or platform behavior.
+    validations:
+      required: true
+
+  - type: input
+    id: build_info
+    attributes:
+      label: Build / Release Version & Cargo Features
+      description: Release tag (e.g., v0.1.0-pre.2-windows, v0.1.0-pre.2-android) or commit SHA and Cargo features enabled.
+      placeholder: "v0.1.0-pre.2 / --features gui-wgpu,net,vector-render"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Screenshots, or Minimal Reproducer
+      description: Paste relevant CLI/stderr logs, diagnostic JSON, or minimal HTML/CSS/JS markup.
+      render: shell
+    validations:
+      required: false

@@ -1,0 +1,384 @@
+name: Labels and Milestones Sync
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/labels.yml"
+      - ".github/milestones.yml"
+      - ".github/labeler.yml"
+      - ".github/release.yml"
+      - ".github/dependabot.yml"
+      - ".github/ISSUE_TEMPLATE/*.yml"
+      - ".github/workflows/labels-and-milestones.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/labels.yml"
+      - ".github/milestones.yml"
+      - ".github/labeler.yml"
+      - ".github/release.yml"
+      - ".github/dependabot.yml"
+      - ".github/ISSUE_TEMPLATE/*.yml"
+      - ".github/workflows/labels-and-milestones.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  validate:
+    name: Validate Labels & Milestones Manifests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate .github/labels.yml and .github/milestones.yml
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def load_yaml(path: Path):
+              try:
+                  import yaml
+                  return yaml.safe_load(path.read_text(encoding="utf-8"))
+              except ModuleNotFoundError:
+                  out = subprocess.check_output(
+                      [
+                          "ruby",
+                          "-ryaml",
+                          "-rjson",
+                          "-e",
+                          "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))",
+                          str(path),
+                      ],
+                      text=True,
+                  )
+                  return json.loads(out)
+
+          errors = []
+          hex_re = re.compile(r"^[0-9a-fA-F]{6}$")
+
+          labels_path = Path(".github/labels.yml")
+          milestones_path = Path(".github/milestones.yml")
+
+          defined_labels_lower = set()
+          defined_labels = []
+
+          if not labels_path.is_file():
+              errors.append(f"Missing required manifest: {labels_path}")
+          else:
+              try:
+                  labels_data = load_yaml(labels_path)
+              except Exception as exc:
+                  errors.append(f"Failed to parse YAML in {labels_path}: {exc}")
+                  labels_data = None
+
+              if not isinstance(labels_data, list) or not labels_data:
+                  errors.append(f"{labels_path} must be a non-empty YAML list.")
+              else:
+                  for idx, item in enumerate(labels_data, 1):
+                      if not isinstance(item, dict):
+                          errors.append(f"{labels_path} entry #{idx} must be a mapping.")
+                          continue
+                      name = item.get("name")
+                      color = item.get("color")
+                      description = item.get("description")
+
+                      if not isinstance(name, str) or not name.strip():
+                          errors.append(f"{labels_path} entry #{idx} has invalid or empty `name`.")
+                      else:
+                          key = name.strip().lower()
+                          if key in defined_labels_lower:
+                              errors.append(f"{labels_path} duplicate label (case-insensitive): {name!r}")
+                          defined_labels_lower.add(key)
+                          defined_labels.append(name.strip())
+
+                      if not isinstance(color, str) or not hex_re.match(color):
+                          errors.append(
+                              f"{labels_path} label {name!r} has invalid `color` {color!r}: must be 6-char hex without '#'."
+                          )
+
+                      if not isinstance(description, str) or not description.strip():
+                          errors.append(f"{labels_path} label {name!r} must have a non-empty `description`.")
+                      elif len(description.strip()) > 100:
+                          errors.append(
+                              f"{labels_path} label {name!r} description exceeds GitHub's 100-char limit ({len(description.strip())})."
+                          )
+
+          # Cross-check referenced literal labels across repo configs.
+          referenced = {}
+
+          labeler_path = Path(".github/labeler.yml")
+          if labeler_path.is_file():
+              labeler_data = load_yaml(labeler_path)
+              if isinstance(labeler_data, dict):
+                  for label_name in labeler_data.keys():
+                      if isinstance(label_name, str):
+                          referenced.setdefault(label_name, []).append(str(labeler_path))
+
+          release_path = Path(".github/release.yml")
+          if release_path.is_file():
+              release_data = load_yaml(release_path)
+              changelog = release_data.get("changelog", {}) if isinstance(release_data, dict) else {}
+              exclude = changelog.get("exclude", {}) if isinstance(changelog, dict) else {}
+              for label_name in exclude.get("labels", []) or []:
+                  if isinstance(label_name, str) and label_name != "*":
+                      referenced.setdefault(label_name, []).append(str(release_path))
+              for cat in changelog.get("categories", []) or []:
+                  if isinstance(cat, dict):
+                      for label_name in cat.get("labels", []) or []:
+                          if isinstance(label_name, str) and label_name != "*":
+                              referenced.setdefault(label_name, []).append(str(release_path))
+
+          dependabot_path = Path(".github/dependabot.yml")
+          if dependabot_path.is_file():
+              dep_data = load_yaml(dependabot_path)
+              for update in (dep_data.get("updates", []) if isinstance(dep_data, dict) else []) or []:
+                  if isinstance(update, dict):
+                      for label_name in update.get("labels", []) or []:
+                          if isinstance(label_name, str):
+                              referenced.setdefault(label_name, []).append(str(dependabot_path))
+
+          for tmpl in sorted(Path(".github/ISSUE_TEMPLATE").glob("*.yml")):
+              if tmpl.name == "config.yml":
+                  continue
+              tmpl_data = load_yaml(tmpl)
+              if isinstance(tmpl_data, dict):
+                  raw_labels = tmpl_data.get("labels", [])
+                  if isinstance(raw_labels, str):
+                      raw_labels = [part.strip() for part in raw_labels.split(",") if part.strip()]
+                  for label_name in raw_labels or []:
+                      if isinstance(label_name, str):
+                          referenced.setdefault(label_name, []).append(str(tmpl))
+
+          for ref_label, sources in sorted(referenced.items()):
+              if ref_label.lower() not in defined_labels_lower:
+                  errors.append(
+                      f"Label {ref_label!r} referenced in {', '.join(sources)} is missing from {labels_path}."
+                  )
+
+          # Validate .github/milestones.yml
+          milestone_titles = set()
+          if not milestones_path.is_file():
+              errors.append(f"Missing required manifest: {milestones_path}")
+          else:
+              try:
+                  milestones_data = load_yaml(milestones_path)
+              except Exception as exc:
+                  errors.append(f"Failed to parse YAML in {milestones_path}: {exc}")
+                  milestones_data = None
+
+              if not isinstance(milestones_data, list) or not milestones_data:
+                  errors.append(f"{milestones_path} must be a non-empty YAML list.")
+              else:
+                  for idx, item in enumerate(milestones_data, 1):
+                      if not isinstance(item, dict):
+                          errors.append(f"{milestones_path} entry #{idx} must be a mapping.")
+                          continue
+                      title = item.get("title")
+                      state = item.get("state")
+                      description = item.get("description")
+
+                      if not isinstance(title, str) or not title.strip():
+                          errors.append(f"{milestones_path} entry #{idx} has invalid or empty `title`.")
+                      else:
+                          key = title.strip().lower()
+                          if key in milestone_titles:
+                              errors.append(f"{milestones_path} duplicate milestone title: {title!r}")
+                          milestone_titles.add(key)
+
+                      if state not in {"open", "closed"}:
+                          errors.append(
+                              f"{milestones_path} milestone {title!r} has invalid `state` {state!r}: expected 'open' or 'closed'."
+                          )
+
+                      if not isinstance(description, str) or not description.strip():
+                          errors.append(f"{milestones_path} milestone {title!r} must have a non-empty `description`.")
+
+          if errors:
+              print("ERROR: Labels & milestones manifest validation failed:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"Validation PASSED: {len(defined_labels)} labels (covering all {len(referenced)} referenced repo labels) "
+              f"and {len(milestone_titles)} milestones verified."
+          )
+          PY
+
+  sync:
+    name: Sync Labels & Milestones to GitHub
+    needs: validate
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Serialize manifests to JSON for github-script
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          def load_yaml(path: Path):
+              try:
+                  import yaml
+                  return yaml.safe_load(path.read_text(encoding="utf-8"))
+              except ModuleNotFoundError:
+                  out = subprocess.check_output(
+                      [
+                          "ruby",
+                          "-ryaml",
+                          "-rjson",
+                          "-e",
+                          "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))",
+                          str(path),
+                      ],
+                      text=True,
+                  )
+                  return json.loads(out)
+
+          out_dir = Path(os.environ["RUNNER_TEMP"])
+          (out_dir / "labels.json").write_text(
+              json.dumps(load_yaml(Path(".github/labels.yml"))), encoding="utf-8"
+          )
+          (out_dir / "milestones.json").write_text(
+              json.dumps(load_yaml(Path(".github/milestones.yml"))), encoding="utf-8"
+          )
+          PY
+
+      - name: Idempotently sync GitHub labels and milestones
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require("fs");
+            const path = require("path");
+
+            const tempDir = process.env.RUNNER_TEMP;
+            const desiredLabels = JSON.parse(
+              fs.readFileSync(path.join(tempDir, "labels.json"), "utf8")
+            );
+            const desiredMilestones = JSON.parse(
+              fs.readFileSync(path.join(tempDir, "milestones.json"), "utf8")
+            );
+
+            // 1. Sync labels idempotently.
+            const existingLabels = await github.paginate(
+              github.rest.issues.listLabelsForRepo,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                per_page: 100,
+              }
+            );
+            const existingLabelMap = new Map(
+              existingLabels.map((l) => [l.name.toLowerCase(), l])
+            );
+
+            let labelsCreated = 0;
+            let labelsUpdated = 0;
+            for (const label of desiredLabels) {
+              const name = label.name.trim();
+              const color = label.color.trim().toLowerCase();
+              const description = label.description.trim();
+              const existing = existingLabelMap.get(name.toLowerCase());
+
+              if (!existing) {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name,
+                  color,
+                  description,
+                });
+                labelsCreated++;
+              } else if (
+                existing.name !== name ||
+                (existing.color || "").toLowerCase() !== color ||
+                (existing.description || "") !== description
+              ) {
+                await github.rest.issues.updateLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: existing.name,
+                  new_name: name,
+                  color,
+                  description,
+                });
+                labelsUpdated++;
+              }
+            }
+
+            // 2. Sync milestones idempotently.
+            const existingMilestones = await github.paginate(
+              github.rest.issues.listMilestones,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: "all",
+                per_page: 100,
+              }
+            );
+            const existingMilestoneMap = new Map(
+              existingMilestones.map((m) => [m.title.toLowerCase(), m])
+            );
+
+            let milestonesCreated = 0;
+            let milestonesUpdated = 0;
+            for (const ms of desiredMilestones) {
+              const title = ms.title.trim();
+              const state = ms.state.trim();
+              const description = ms.description.trim();
+              const existing = existingMilestoneMap.get(title.toLowerCase());
+
+              if (!existing) {
+                await github.rest.issues.createMilestone({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  title,
+                  state,
+                  description,
+                });
+                milestonesCreated++;
+              } else if (
+                existing.title !== title ||
+                existing.state !== state ||
+                (existing.description || "") !== description
+              ) {
+                await github.rest.issues.updateMilestone({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  milestone_number: existing.number,
+                  title,
+                  state,
+                  description,
+                });
+                milestonesUpdated++;
+              }
+            }
+
+            core.info(
+              `Sync complete: labels (${labelsCreated} created, ${labelsUpdated} updated); ` +
+              `milestones (${milestonesCreated} created, ${milestonesUpdated} updated).`
+            );

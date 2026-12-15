@@ -196,12 +196,12 @@ def parse_workspace_crates(cargo_toml_path: Path) -> list[str]:
 
 
 def _check_doc_crate_counts(repo_root: Path, actual_crates: list[str]) -> list[str]:
-    """Verify README.md, AGENTS.md, and ADR 0001 match the live workspace crate count and member list."""
+    """Verify README.md, AGENTS.md, CONTRIBUTING.md, and ADR 0001 match the live workspace crate count."""
     errors: list[str] = []
     expected_count = len(actual_crates)
     expected_sorted = sorted(actual_crates)
 
-    for doc_name in ("README.md", "AGENTS.md", ADR_0001_REL_PATH):
+    for doc_name in ("README.md", "AGENTS.md", "CONTRIBUTING.md", ADR_0001_REL_PATH):
         doc_path = repo_root / doc_name
         if not doc_path.is_file():
             errors.append(f"Required documentation file not found at {doc_path}")
@@ -228,7 +228,7 @@ def _check_doc_crate_counts(repo_root: Path, actual_crates: list[str]) -> list[s
                     f"found {len(table_crates)} crates (expected {expected_count}), "
                     f"missing={missing}, extra={extra}"
                 )
-        else:
+        elif doc_name == ADR_0001_REL_PATH:
             missing_paths = [
                 f"crates/{crate}"
                 for crate in expected_sorted
@@ -239,6 +239,52 @@ def _check_doc_crate_counts(repo_root: Path, actual_crates: list[str]) -> list[s
                     f"Workspace crate member drift in {doc_name}: "
                     f"missing crate path(s) {missing_paths}"
                 )
+
+    return errors
+
+
+def _check_human_centric_governance(repo_root: Path) -> list[str]:
+    """Verify AGENTS.md, CONTRIBUTING.md, and PR template retain human-centric quality rules."""
+    errors: list[str] = []
+
+    for doc_name in ("AGENTS.md", "CONTRIBUTING.md"):
+        doc_path = repo_root / doc_name
+        if not doc_path.is_file():
+            errors.append(f"Missing `{doc_name}` for human-centric governance check.")
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+        if "Human-Centric Quality" not in text:
+            errors.append(
+                f"Human-centric governance drift in {doc_name}: missing `Human-Centric Quality` section."
+            )
+        if "CHANGELOG.md" not in text or "ChromeRenderAction" not in text:
+            errors.append(
+                f"Human-centric governance drift in {doc_name}: must reference `CHANGELOG.md` doc hygiene "
+                f"and `ChromeRenderAction` end-to-end wiring."
+            )
+
+    pr_template_path = repo_root / ".github" / "PULL_REQUEST_TEMPLATE.md"
+    if not pr_template_path.is_file():
+        errors.append("Missing `.github/PULL_REQUEST_TEMPLATE.md` for human-centric governance check.")
+    else:
+        pr_text = pr_template_path.read_text(encoding="utf-8")
+        checkbox_lines = [
+            line.strip()
+            for line in pr_text.splitlines()
+            if line.strip().startswith("- [ ]")
+        ]
+        if len(checkbox_lines) < 7:
+            errors.append(
+                f"Human-centric governance drift in .github/PULL_REQUEST_TEMPLATE.md: "
+                f"expected >= 7 checklist items (4 technical + 3 human-centric), found {len(checkbox_lines)}."
+            )
+        required_markers = ("Doc Readability", "Plain-Language", "End-to-End UX Wiring")
+        missing_markers = [m for m in required_markers if m not in pr_text]
+        if missing_markers:
+            errors.append(
+                f"Human-centric governance drift in .github/PULL_REQUEST_TEMPLATE.md: "
+                f"missing human-centric checklist item(s): {missing_markers}."
+            )
 
     return errors
 
@@ -544,6 +590,7 @@ def validate_repo_state(
 
         if actual_crates:
             errors.extend(_check_doc_crate_counts(repo_root, actual_crates))
+            errors.extend(_check_human_centric_governance(repo_root))
             errors.extend(_check_ci_manifest_parity(repo_root))
 
     # 3. Governance files exist on disk
@@ -706,7 +753,9 @@ def _setup_temp_repo_copy(repo_root: Path, dest: Path) -> None:
         "deny.toml",
         "README.md",
         "AGENTS.md",
+        "CONTRIBUTING.md",
         "repo-state.json",
+        ".github/PULL_REQUEST_TEMPLATE.md",
         ".github/workflows/ci.yml",
     ):
         src = repo_root / rel
@@ -831,6 +880,41 @@ def run_self_test(
         ):
             failures.append(
                 f"Expected missing crates/browser-app-ffi error for mutated {ADR_0001_REL_PATH}, got {adr_errors}"
+            )
+
+        # 4c. CONTRIBUTING.md stale crate-count drift check
+        contrib_repo = tmp / "contrib_drift_repo"
+        _setup_temp_repo_copy(repo_root, contrib_repo)
+        contrib_path = contrib_repo / "CONTRIBUTING.md"
+        contrib_text = contrib_path.read_text(encoding="utf-8")
+        contrib_path.write_text(
+            contrib_text.replace("9-crate", "8-crate", 1), encoding="utf-8"
+        )
+        contrib_errors = validate_repo_state(
+            contrib_repo, contrib_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any("Crate count drift in CONTRIBUTING.md" in err for err in contrib_errors):
+            failures.append(
+                f"Expected stale crate count error for mutated CONTRIBUTING.md, got {contrib_errors}"
+            )
+
+        # 4d. Human-centric governance drift check on PR template
+        pr_tpl_repo = tmp / "pr_tpl_drift_repo"
+        _setup_temp_repo_copy(repo_root, pr_tpl_repo)
+        pr_tpl_path = pr_tpl_repo / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        pr_tpl_path.write_text(
+            "## Summary\n\n## Checklist\n\n- [ ] Technical check only\n",
+            encoding="utf-8",
+        )
+        pr_tpl_errors = validate_repo_state(
+            pr_tpl_repo, pr_tpl_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any(
+            "Human-centric governance drift in .github/PULL_REQUEST_TEMPLATE.md" in err
+            for err in pr_tpl_errors
+        ):
+            failures.append(
+                f"Expected human-centric governance error for mutated PR template, got {pr_tpl_errors}"
             )
 
         # 5. Stale pre-scaffold claim detection (Markdown)

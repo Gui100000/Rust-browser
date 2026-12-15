@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #210 (3a8b8de4, including PR #127-#210: modularization <1,000 prod lines/module and zero production unwrap/expect/panic across all 9 of 9 workspace crates, opt-in gui-wgpu persistent WgpuEguiUiHost desktop event loop with egui 0.38/wgpu 30/winit 0.30/AccessKit 0.25 and live desktop chrome wiring in PR #135/#210, opt-in wasmi 2.0 WASI sandbox with aggregate memory/table budgets in PR #138/#205, Pure-Rust MCP 2026-07-28 stdio CLI & server-side actor/handoff trust hardening in PR #141/#143/#155/#174/#176/#177/#202, per-tab DualIsolated context isolation & bidirectional 1,000-char sanitized auth messages with unified FFI pre-auth & scope/risk checks in PR #161/#166/#168/#172/#178/#200/#201/#207, multi-agent text-only chat controls & Red-Team secret/bidi hardening in PR #162/#182/#183/#187, agent translation overrides & confined exact-copy auto-export in PR #163/#165/#207, opt-in Pure-Rust HTTP/1.1 & HTTPS net transport with SSRF/IPv6 hardening & adversarial suite in PR #175/#184/#194, PostCaptureMediaEditor & FileMetadataInspector end-to-end across file-normalizer/agent-mcp/browser-ui/browser-app/browser-app-ffi with adversarial suites in PR #185/#189/#190/#192/#193/#195/#196, arm64-v8a Android APK packaging shell in PR #186, opt-in redb persistence, OS keyring vault, sqlparser DDL & hardened SQLite WAL/cell-span desktop scraper in PR #197/#204, refreshed built-in SKILL.md v2 profiles in PR #198, markdown/DOM security hardening in PR #199, centralized CI toolchain & Node 24 actions in PR #203, active-tree THIRD_PARTY_LICENSES.md filtering in PR #206, and daily security watch, CI feature parity guard & cargo-deny advisories enforcement in PR #209); anyrender_vello/blitz-dom GPU web viewport rendering, concrete rmcp/CDP network transports, iOS host shell wrapper, and Phase 6 ML planned",
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #208 (f09af81, including PR #127-#214: modularization <1,000 prod lines/module and zero production unwrap/expect/panic across all 9 of 9 workspace crates, opt-in gui-wgpu desktop event loop and live chrome wiring, opt-in wasmi 2.0 WASI sandbox with memory/table budgets, Pure-Rust MCP 2026-07-28 stdio CLI & server-side trust hardening, DualIsolated tab context & 1,000-char auth messages, multi-agent chat controls & Red-Team hardening, agent translation overrides & confined exact-copy export, opt-in Pure-Rust HTTP/1.1 & HTTPS net transport with SSRF/IPv6 hardening, PostCaptureMediaEditor & FileMetadataInspector, arm64-v8a Android APK shell, opt-in redb/keyring/SQLite scraper, Pure-Rust CSS/language/OCR crates, and hardened CLI parsing/startup output); anyrender_vello/blitz-dom GPU web viewport rendering, concrete rmcp/CDP network transports, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",
@@ -32,10 +32,23 @@
     "global_mpl2_allowed": false,
     "scoped_mpl2_crates": [
       "adblock",
+      "cssparser",
+      "dtoa-short",
       "symphonia",
+      "symphonia-bundle-flac",
+      "symphonia-bundle-mp3",
+      "symphonia-codec-aac",
+      "symphonia-codec-adpcm",
+      "symphonia-codec-alac",
+      "symphonia-codec-pcm",
+      "symphonia-codec-vorbis",
+      "symphonia-common",
       "symphonia-core",
-      "symphonia-metadata",
-      "symphonia-utils-xiph"
+      "symphonia-format-isomp4",
+      "symphonia-format-mkv",
+      "symphonia-format-ogg",
+      "symphonia-format-riff",
+      "symphonia-metadata"
     ],
     "external_cpp_engine_fallback_allowed": false
   }

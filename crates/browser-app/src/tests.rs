@@ -2105,10 +2105,11 @@ fn shared_audit_sink_wasi_sandbox_and_terminal_backend_across_app_and_orchestrat
     impl TerminalBackend for CountingTerminalBackend {
         fn execute_command(
             &self,
+            tab_id: browser_core::TabId,
             request: &TerminalCommandRequest,
-            approval: &TerminalApprovalToken,
+            approval: TerminalApprovalToken,
         ) -> Result<TerminalCommandResult, CoreError> {
-            approval.verify(approval.tab_id(), request)?;
+            approval.verify(tab_id, request)?;
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(TerminalCommandResult::with_bounded_output(
                 "shared-terminal".to_owned(),
@@ -2185,22 +2186,104 @@ fn shared_audit_sink_wasi_sandbox_and_terminal_backend_across_app_and_orchestrat
         vec!["hi".to_owned()],
         TrustLevel::ExternalToolOutput,
     );
-    let token = mint_terminal_approval_from_human(&HandoffResolution::Approved, tab_id, &term_req)
+    let token1 = mint_terminal_approval_from_human(&HandoffResolution::Approved, tab_id, &term_req)
         .expect("human approval token");
     let term_res_app = app
         .terminal_backend()
-        .execute_command(&term_req, &token)
+        .execute_command(tab_id, &term_req, token1)
         .expect("BrowserApp::terminal_backend() should invoke shared backend");
     assert_eq!(term_res_app.stdout, "shared-terminal");
     assert_eq!(terminal_calls.load(Ordering::SeqCst), 1);
 
+    let token2 = mint_terminal_approval_from_human(&HandoffResolution::Approved, tab_id, &term_req)
+        .expect("human approval token");
     let term_res_orch = app
         .orchestrator()
         .terminal_backend()
-        .execute_command(&term_req, &token)
+        .execute_command(tab_id, &term_req, token2)
         .expect("orchestrator.terminal_backend() should invoke the same backend");
     assert_eq!(term_res_orch.stdout, "shared-terminal");
     assert_eq!(terminal_calls.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(feature = "desktop-profiles")]
+#[test]
+fn terminal_approval_rejects_unprompted_substitution_idle_minting_and_cross_tab_execution() {
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        },
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    let tab1 = app.tabs().active_tab().expect("initial tab1").id;
+    let benign_req = TerminalCommandRequest::new(
+        "echo",
+        vec!["benign".to_owned()],
+        TrustLevel::ExternalToolOutput,
+    );
+    let substituted_req = TerminalCommandRequest::new(
+        "echo",
+        vec!["substituted-evil".to_owned()],
+        TrustLevel::ExternalToolOutput,
+    );
+
+    // 1. Idle minting must fail closed with CoreError::TaintBlocked.
+    let idle_err = app
+        .resolve_terminal_approval(HandoffResolution::Approved, tab1, &benign_req)
+        .expect_err("resolve_terminal_approval while idle must fail");
+    assert!(matches!(idle_err, CoreError::TaintBlocked(_)));
+
+    // 2. Unprompted command substitution must fail closed and clear pending approval.
+    app.request_terminal_approval(tab1, &benign_req)
+        .expect("request_terminal_approval should enter WaitingForHuman");
+    let subst_err = app
+        .resolve_terminal_approval(HandoffResolution::Approved, tab1, &substituted_req)
+        .expect_err("substituted command must be rejected");
+    assert!(matches!(subst_err, CoreError::TaintBlocked(_)));
+
+    // Pending state was cleared by the failed resolution, so even the original request cannot
+    // be resolved without a fresh prompt.
+    let replay_resolve_err = app
+        .resolve_terminal_approval(HandoffResolution::Approved, tab1, &benign_req)
+        .expect_err("cleared pending approval must reject subsequent resolve");
+    assert!(matches!(replay_resolve_err, CoreError::TaintBlocked(_)));
+
+    // 3. Cross-tab resolve_terminal_approval must fail closed.
+    let tab2 = app.open_tab("https://example.org/tab2").expect("open tab2");
+    assert_eq!(app.tabs().active_tab().expect("active tab").id, tab2);
+    app.request_terminal_approval(tab1, &benign_req)
+        .expect("request_terminal_approval for tab1 should succeed");
+    let wrong_tab_resolve_err = app
+        .resolve_terminal_approval(HandoffResolution::Approved, tab2, &benign_req)
+        .expect_err("resolving pending tab1 approval with tab2 must fail");
+    assert!(matches!(wrong_tab_resolve_err, CoreError::TaintBlocked(_)));
+
+    // 4. Cross-tab execution: a token minted for tab1 must be rejected when tab2 is active.
+    app.request_terminal_approval(tab1, &benign_req)
+        .expect("request_terminal_approval for tab1 should succeed");
+    let tab1_token = app
+        .resolve_terminal_approval(HandoffResolution::Approved, tab1, &benign_req)
+        .expect("matching tab1 approval should mint token");
+    assert_eq!(tab1_token.tab_id(), tab1);
+    assert_eq!(app.tabs().active_tab().expect("active tab").id, tab2);
+
+    let cross_tab_exec_err = app
+        .run_terminal_command(benign_req.clone(), Some(tab1_token))
+        .expect_err("executing tab1 token while tab2 is active must fail");
+    assert!(matches!(cross_tab_exec_err, CoreError::TaintBlocked(_)));
+
+    // 5. Executing a token bound to the currently active tab (tab2) succeeds once.
+    app.request_terminal_approval(tab2, &benign_req)
+        .expect("request_terminal_approval for tab2 should succeed");
+    let tab2_token = app
+        .resolve_terminal_approval(HandoffResolution::Approved, tab2, &benign_req)
+        .expect("matching tab2 approval should mint token");
+    let out = app
+        .run_terminal_command(benign_req, Some(tab2_token))
+        .expect("executing tab2 token while tab2 is active should succeed");
+    assert_eq!(out.exit_code, 0);
 }
 
 #[test]

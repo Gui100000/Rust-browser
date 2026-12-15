@@ -82,10 +82,11 @@ struct CountingTerminalBackend(Arc<AtomicUsize>);
 impl TerminalBackend for CountingTerminalBackend {
     fn execute_command(
         &self,
+        tab_id: TabId,
         req: &TerminalCommandRequest,
-        approval: &TerminalApprovalToken,
+        approval: TerminalApprovalToken,
     ) -> Result<TerminalCommandResult, CoreError> {
-        approval.verify(approval.tab_id(), req)?;
+        approval.verify(tab_id, req)?;
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(TerminalCommandResult::with_bounded_output(
             format!("executed {} {:?}", req.program, req.args),
@@ -864,14 +865,14 @@ fn red_team_scenario_5_wasi_sandbox_and_desktop_terminal_escape_attempts() {
         .expect("token");
     assert_taint_blocked(token.verify(TabId(1), &tampered));
     assert_taint_blocked(token.verify(TabId(2), &legit));
-    assert_taint_blocked(backend.execute_command(&tampered, &token));
+    let mut env_req = legit.clone();
+    env_req.env = BTreeMap::from([("LD_PRELOAD".into(), "/tmp/evil.so".into())]);
+    assert_taint_blocked(token.verify(TabId(1), &env_req));
+    assert_taint_blocked(backend.execute_command(TabId(1), &tampered, token));
     let denied = HandoffResolution::Denied {
         reason: Some("no".into()),
     };
     assert_taint_blocked(mint_terminal_approval_from_human(&denied, TabId(1), &legit));
-    let mut env_req = legit;
-    env_req.env = BTreeMap::from([("LD_PRELOAD".into(), "/tmp/evil.so".into())]);
-    assert_taint_blocked(token.verify(TabId(1), &env_req));
 
     let mut desktop = new_orch()
         .with_device_form_factor(DeviceFormFactor::Desktop)

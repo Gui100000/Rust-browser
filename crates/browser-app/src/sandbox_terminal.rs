@@ -12,6 +12,14 @@ use browser_ui::UiShell;
 
 use crate::{AppHostTarget, BrowserApp};
 
+/// Pending desktop terminal approval state recorded when entering
+/// [`HandoffState::WaitingForHuman`] via [`BrowserApp::request_terminal_approval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingTerminalApproval {
+    pub(crate) tab_id: TabId,
+    pub(crate) command_digest: [u8; 32],
+}
+
 impl BrowserApp {
     /// Evaluates a sensitive action against both [`browser_core::TaintFirewall`] and registered
     /// [`LifecycleEvent::OnSensitiveAction`] hooks, and records a timestamped, redacted
@@ -255,13 +263,18 @@ impl BrowserApp {
             .iter()
             .map(|arg| redact_sensitive_text(arg))
             .collect();
-        let command_hash = request.normalized_command_hash();
+        let command_digest = request.normalized_command_digest();
+        let command_digest_hex = request.normalized_command_digest_hex();
         let prompt = format!(
-            "Approve desktop terminal command `{}` args={redacted_args:?} (hash=0x{command_hash:016x}, env_vars={})?",
+            "Approve desktop terminal command `{}` args={redacted_args:?} (sha256={command_digest_hex}, env_vars={})?",
             request.program,
             request.env.len()
         );
 
+        self.pending_terminal_approval = Some(PendingTerminalApproval {
+            tab_id,
+            command_digest,
+        });
         self.orchestrator
             .trigger_human_handoff(tab_id, HandoffReason::UserRequested, &prompt);
         let _ = self.tabs.set_tab_state(tab_id, TabState::WaitingForHuman);
@@ -274,7 +287,7 @@ impl BrowserApp {
             AuditEventKind::HandoffTriggered,
             AuditOutcome::HumanApprovalRequired,
             format!(
-                "terminal_approval_requested program={} args={redacted_args:?} hash=0x{command_hash:016x}",
+                "terminal_approval_requested program={} args={redacted_args:?} sha256={command_digest_hex}",
                 request.program
             ),
         )
@@ -288,29 +301,121 @@ impl BrowserApp {
     /// [`agent_mcp::SharedStateOrchestrator`] and [`browser_ui::HeadlessUiShell`], recording a
     /// non-pausable redacted [`AuditEventKind::HandoffResolved`] record, and minting a
     /// non-forgeable [`TerminalApprovalToken`] via [`mint_terminal_approval_from_human`] only when
-    /// `resolution` is [`HandoffResolution::Approved`] and all boundary checks pass.
+    /// the orchestrator is in [`HandoffState::WaitingForHuman`], a matching pending terminal
+    /// approval exists for `(tab_id, request)`, `resolution` is [`HandoffResolution::Approved`],
+    /// and all boundary checks pass.
+    ///
+    /// Clears any recorded pending terminal approval on every resolution path.
     ///
     /// # Errors
     /// Returns [`CoreError::ConfigError`] if `request` fails validation, or
-    /// [`CoreError::TaintBlocked`] if policy denies terminal execution or `resolution` is not
-    /// [`HandoffResolution::Approved`].
+    /// [`CoreError::TaintBlocked`] if handoff is not waiting for human approval, no matching
+    /// pending terminal approval exists for `(tab_id, request)`, policy denies terminal execution,
+    /// or `resolution` is not [`HandoffResolution::Approved`].
     pub fn resolve_terminal_approval(
         &mut self,
         resolution: HandoffResolution,
         tab_id: TabId,
         request: &TerminalCommandRequest,
     ) -> Result<TerminalApprovalToken, CoreError> {
-        if matches!(
+        let pending = self.pending_terminal_approval.take();
+        let is_waiting = matches!(
             self.orchestrator.handoff().state(),
             HandoffState::WaitingForHuman { .. }
-        ) {
-            let _ = self.orchestrator.resolve_handoff(resolution.clone(), None);
-            let _ = self.tabs.set_tab_state(tab_id, TabState::Ready);
-            self.ui.sync_handoff(self.orchestrator.handoff().state());
-            self.ui.sync_tabs(&self.tabs.list_tabs());
+        );
+
+        if !is_waiting {
+            let reason =
+                "cannot resolve terminal approval when handoff is not WaitingForHuman".to_owned();
+            let audit = AuditRecord::new(
+                ActorIdentity::Human,
+                request.trust,
+                AuditEventKind::HandoffResolved,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "terminal_approval_resolved denied program={} reason=not_waiting_for_human",
+                    request.program
+                ),
+            )
+            .with_tab_id(tab_id);
+            self.orchestrator.audit_sink().record(audit);
+            return Err(CoreError::TaintBlocked(reason));
         }
 
-        request.validate()?;
+        let Some(pending) = pending else {
+            let reason = "no pending terminal approval request to resolve".to_owned();
+            let audit = AuditRecord::new(
+                ActorIdentity::Human,
+                request.trust,
+                AuditEventKind::HandoffResolved,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "terminal_approval_resolved denied program={} reason=no_pending_approval",
+                    request.program
+                ),
+            )
+            .with_tab_id(tab_id);
+            self.orchestrator.audit_sink().record(audit);
+            return Err(CoreError::TaintBlocked(reason));
+        };
+
+        if let Err(err) = request.validate() {
+            let _ = self
+                .orchestrator
+                .resolve_handoff(HandoffResolution::Cancelled, None);
+            let _ = self.tabs.set_tab_state(pending.tab_id, TabState::Ready);
+            self.ui.sync_handoff(self.orchestrator.handoff().state());
+            self.ui.sync_tabs(&self.tabs.list_tabs());
+            return Err(err);
+        }
+
+        let actual_digest = request.normalized_command_digest();
+        let actual_digest_hex = request.normalized_command_digest_hex();
+        if pending.tab_id != tab_id || pending.command_digest != actual_digest {
+            let reason = if pending.tab_id != tab_id {
+                format!(
+                    "pending terminal approval is bound to {:?}, not {:?}",
+                    pending.tab_id, tab_id
+                )
+            } else {
+                "terminal approval request does not match pending prompted command digest"
+                    .to_owned()
+            };
+            let _ = self.orchestrator.resolve_handoff(
+                HandoffResolution::Denied {
+                    reason: Some(reason.clone()),
+                },
+                None,
+            );
+            let _ = self.tabs.set_tab_state(pending.tab_id, TabState::Ready);
+            self.ui.sync_handoff(self.orchestrator.handoff().state());
+            self.ui.sync_tabs(&self.tabs.list_tabs());
+            let audit = AuditRecord::new(
+                ActorIdentity::Human,
+                request.trust,
+                AuditEventKind::HandoffResolved,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "terminal_approval_resolved denied program={} sha256={actual_digest_hex} reason=pending_mismatch",
+                    request.program
+                ),
+            )
+            .with_tab_id(tab_id);
+            self.orchestrator.audit_sink().record(audit);
+            return Err(CoreError::TaintBlocked(reason));
+        }
+
+        let _ = self.orchestrator.resolve_handoff(resolution.clone(), None);
+        let _ = self.tabs.set_tab_state(tab_id, TabState::Ready);
+        self.ui.sync_handoff(self.orchestrator.handoff().state());
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+
         if let Err(reason) = self.check_terminal_boundary_allowed(request) {
             let audit = AuditRecord::new(
                 ActorIdentity::Human,
@@ -347,9 +452,8 @@ impl BrowserApp {
             AuditEventKind::HandoffResolved,
             outcome,
             format!(
-                "terminal_approval_resolved program={} hash=0x{:016x} approved={}",
+                "terminal_approval_resolved program={} sha256={actual_digest_hex} approved={}",
                 request.program,
-                request.normalized_command_hash(),
                 minted.is_ok()
             ),
         )
@@ -427,31 +531,47 @@ impl BrowserApp {
             return Err(CoreError::TaintBlocked(reason));
         }
 
+        let Some(active_tab_id) = active_tab_id else {
+            let reason = "cannot execute terminal command without an active tab".to_owned();
+            let audit = AuditRecord::new(
+                actor,
+                request.trust,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!(
+                    "terminal_command denied program={} reason=no_active_tab",
+                    request.program
+                ),
+            );
+            self.orchestrator.audit_sink().record(audit);
+            return Err(CoreError::TaintBlocked(reason));
+        };
+
         let Some(token) = approval else {
-            let handoff_tab_id = active_tab_id.unwrap_or(TabId(1));
-            self.request_terminal_approval(handoff_tab_id, &request)?;
+            self.request_terminal_approval(active_tab_id, &request)?;
             return Err(CoreError::WaitingForHuman);
         };
 
-        let token_tab_id = token.tab_id();
-        let command_hash = request.normalized_command_hash();
+        let command_digest_hex = request.normalized_command_digest_hex();
         let redacted_args: Vec<String> = request
             .args
             .iter()
             .map(|arg| redact_sensitive_text(arg))
             .collect();
 
-        let result = token.verify(token_tab_id, &request).and_then(|()| {
+        let result = token.verify(active_tab_id, &request).and_then(|()| {
             self.orchestrator
                 .terminal_backend()
-                .execute_command(&request, &token)
+                .execute_command(active_tab_id, &request, token)
         });
 
         let (outcome, summary) = match &result {
             Ok(res) => (
                 AuditOutcome::Allowed,
                 format!(
-                    "terminal_command program={} args={redacted_args:?} hash=0x{command_hash:016x} exit_code={} truncated={}",
+                    "terminal_command program={} args={redacted_args:?} sha256={command_digest_hex} exit_code={} truncated={}",
                     request.program, res.exit_code, res.truncated
                 ),
             ),
@@ -460,14 +580,14 @@ impl BrowserApp {
                     reason: reason.clone(),
                 },
                 format!(
-                    "terminal_command denied program={} args={redacted_args:?} hash=0x{command_hash:016x}",
+                    "terminal_command denied program={} args={redacted_args:?} sha256={command_digest_hex}",
                     request.program
                 ),
             ),
             Err(CoreError::WaitingForHuman) => (
                 AuditOutcome::HumanApprovalRequired,
                 format!(
-                    "terminal_command awaiting_human program={} hash=0x{command_hash:016x}",
+                    "terminal_command awaiting_human program={} sha256={command_digest_hex}",
                     request.program
                 ),
             ),
@@ -476,7 +596,7 @@ impl BrowserApp {
                     message: err.to_string(),
                 },
                 format!(
-                    "terminal_command error program={} hash=0x{command_hash:016x}",
+                    "terminal_command error program={} sha256={command_digest_hex}",
                     request.program
                 ),
             ),
@@ -489,7 +609,7 @@ impl BrowserApp {
             outcome,
             summary,
         )
-        .with_tab_id(token_tab_id);
+        .with_tab_id(active_tab_id);
         self.orchestrator.audit_sink().record(audit);
 
         result

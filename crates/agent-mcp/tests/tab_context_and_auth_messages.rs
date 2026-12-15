@@ -55,8 +55,9 @@ struct MockTerminal;
 impl TerminalBackend for MockTerminal {
     fn execute_command(
         &self,
+        _tab_id: TabId,
         request: &TerminalCommandRequest,
-        _approval: &TerminalApprovalToken,
+        _approval: TerminalApprovalToken,
     ) -> Result<TerminalCommandResult, CoreError> {
         Ok(TerminalCommandResult {
             exit_code: 0,

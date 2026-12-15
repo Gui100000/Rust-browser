@@ -16,10 +16,10 @@ Minimal, installable Android host shell (`dev.rustbrowser`) packaged over the Pu
 ## Building Locally
 
 1. Build `libbrowser_app_ffi.so` for Android ARM64 (`aarch64-linux-android`) with `--no-default-features --release` and copy it into `android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so`.
-2. Run Gradle to build the debug-signed installable APK:
+2. Run the committed Gradle wrapper inside `android/` to build the debug-signed installable APK:
 
    ```bash
-   gradle -p android --no-daemon assembleDebug
+   cd android && ./gradlew --no-daemon assembleDebug
    ```
 
    Output APK: `android/app/build/outputs/apk/debug/app-debug.apk`.

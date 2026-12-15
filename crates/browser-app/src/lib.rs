@@ -87,6 +87,7 @@ use file_normalizer::converter::BidirectionalFormatConverter;
 use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor};
 use media_describer::MetadataFallbackDescriber;
 use pre_auth::PendingPreAuthRequest;
+use sandbox_terminal::PendingTerminalApproval;
 use serde::{Deserialize, Serialize};
 use web_engine::PureRustWebEngine;
 use web_engine::translation::{AgentTranslationOverride, WebPageTranslationEngine};
@@ -173,6 +174,7 @@ pub struct BrowserApp {
     media_describer: MetadataFallbackDescriber,
     oauth_cookie_vault: ZeroizingOAuthCookieVault,
     pending_pre_auth: Option<PendingPreAuthRequest>,
+    pending_terminal_approval: Option<PendingTerminalApproval>,
     translation_engine: WebPageTranslationEngine,
     format_converter: BidirectionalFormatConverter,
     post_capture_media_editor: PostCaptureMediaEditor,

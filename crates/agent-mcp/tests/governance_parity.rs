@@ -824,8 +824,9 @@ struct TaggedTerminalBackend {
 impl TerminalBackend for TaggedTerminalBackend {
     fn execute_command(
         &self,
+        _tab_id: TabId,
         _request: &TerminalCommandRequest,
-        _approval: &TerminalApprovalToken,
+        _approval: TerminalApprovalToken,
     ) -> Result<TerminalCommandResult, CoreError> {
         Ok(TerminalCommandResult {
             exit_code: 0,

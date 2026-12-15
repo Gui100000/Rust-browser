@@ -930,7 +930,7 @@ fn browser_app_headless_ui_shell_accesskit_bridge_emits_tree_updates() {
 fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
     use browser_app::TlsProviderProfile;
     use browser_core::{
-        AuditOutcome, HandoffResolution, TabManager, TerminalApprovalToken, TerminalBackend,
+        AuditOutcome, HandoffResolution, TabId, TabManager, TerminalApprovalToken, TerminalBackend,
         TerminalCommandRequest, TerminalCommandResult, WasiExecutionRequest,
         mint_terminal_approval_from_human,
     };
@@ -940,10 +940,11 @@ fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
     impl TerminalBackend for CapturingTerminalBackend {
         fn execute_command(
             &self,
+            tab_id: TabId,
             request: &TerminalCommandRequest,
-            approval: &TerminalApprovalToken,
+            approval: TerminalApprovalToken,
         ) -> Result<TerminalCommandResult, CoreError> {
-            approval.verify(approval.tab_id(), request)?;
+            approval.verify(tab_id, request)?;
             Ok(TerminalCommandResult::with_bounded_output(
                 format!("executed {}", request.program),
                 String::new(),

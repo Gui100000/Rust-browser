@@ -467,10 +467,11 @@ struct StubDesktopTerminalBackend;
 impl TerminalBackend for StubDesktopTerminalBackend {
     fn execute_command(
         &self,
+        tab_id: TabId,
         request: &TerminalCommandRequest,
-        approval: &TerminalApprovalToken,
+        approval: TerminalApprovalToken,
     ) -> Result<TerminalCommandResult, CoreError> {
-        approval.verify(approval.tab_id(), request)?;
+        approval.verify(tab_id, request)?;
         Ok(TerminalCommandResult::with_bounded_output(
             format!("ok:{}", request.program),
             String::new(),
@@ -596,14 +597,22 @@ fn integration_wasi_sandbox_and_desktop_gated_terminal_handoff() {
         StubDesktopTerminalBackend,
     );
     let output = desktop_backend
-        .execute_for_tab(TabId(42), &term_req, &token)
+        .execute_for_tab(TabId(42), &term_req, token)
         .expect("desktop execution with verified token should succeed");
     assert_eq!(output.exit_code, 0);
     assert_eq!(output.stdout, "ok:cargo");
 
-    // Reusing the same token on a different tab or on a mobile/disabled backend fails closed.
+    // Minting fresh tokens for a different tab or on a mobile/disabled backend fails closed.
+    let wrong_tab_token = policy
+        .authorize_terminal_with_human(
+            DeviceFormFactor::Desktop,
+            handoff.last_resolution().expect("resolution recorded"),
+            TabId(42),
+            &term_req,
+        )
+        .expect("approved desktop resolution should mint token");
     assert!(matches!(
-        desktop_backend.execute_for_tab(TabId(99), &term_req, &token),
+        desktop_backend.execute_for_tab(TabId(99), &term_req, wrong_tab_token),
         Err(CoreError::TaintBlocked(_))
     ));
     let mobile_backend = PolicyCheckingTerminalBackend::new(
@@ -611,12 +620,28 @@ fn integration_wasi_sandbox_and_desktop_gated_terminal_handoff() {
         policy,
         StubDesktopTerminalBackend,
     );
+    let mobile_token = policy
+        .authorize_terminal_with_human(
+            DeviceFormFactor::Desktop,
+            handoff.last_resolution().expect("resolution recorded"),
+            TabId(42),
+            &term_req,
+        )
+        .expect("approved desktop resolution should mint token");
     assert!(matches!(
-        mobile_backend.execute_for_tab(TabId(42), &term_req, &token),
+        mobile_backend.execute_for_tab(TabId(42), &term_req, mobile_token),
         Err(CoreError::TaintBlocked(_))
     ));
+    let disabled_token = policy
+        .authorize_terminal_with_human(
+            DeviceFormFactor::Desktop,
+            handoff.last_resolution().expect("resolution recorded"),
+            TabId(42),
+            &term_req,
+        )
+        .expect("approved desktop resolution should mint token");
     assert!(matches!(
-        DisabledTerminalBackend.execute_command(&term_req, &token),
+        DisabledTerminalBackend.execute_command(TabId(42), &term_req, disabled_token),
         Err(CoreError::TaintBlocked(_))
     ));
 }

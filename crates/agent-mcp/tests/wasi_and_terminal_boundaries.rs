@@ -65,10 +65,11 @@ impl CountingTerminalBackend {
 impl TerminalBackend for CountingTerminalBackend {
     fn execute_command(
         &self,
+        tab_id: TabId,
         request: &TerminalCommandRequest,
-        approval: &TerminalApprovalToken,
+        approval: TerminalApprovalToken,
     ) -> Result<TerminalCommandResult, CoreError> {
-        approval.verify(approval.tab_id(), request)?;
+        approval.verify(tab_id, request)?;
         self.executions.fetch_add(1, Ordering::SeqCst);
         Ok(TerminalCommandResult::with_bounded_output(
             format!("executed {} {:?}", request.program, request.args),

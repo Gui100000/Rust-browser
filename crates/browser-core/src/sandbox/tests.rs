@@ -11,10 +11,11 @@ struct EchoTerminalBackend;
 impl TerminalBackend for EchoTerminalBackend {
     fn execute_command(
         &self,
+        tab_id: TabId,
         request: &TerminalCommandRequest,
-        approval: &TerminalApprovalToken,
+        approval: TerminalApprovalToken,
     ) -> Result<TerminalCommandResult, CoreError> {
-        approval.verify(approval.tab_id(), request)?;
+        approval.verify(tab_id, request)?;
         Ok(TerminalCommandResult::with_bounded_output(
             format!("ran {} {:?}", request.program, request.args),
             String::new(),
@@ -339,11 +340,18 @@ fn terminal_approval_token_minting_and_binding_verification() {
         Err(CoreError::TaintBlocked(_))
     ));
 
-    // Approved resolution mints a token bound to tab + normalized command hash.
+    // Approved resolution mints a token bound to tab + normalized command digest.
     let token = mint_terminal_approval_from_human(&HandoffResolution::Approved, tab, &req)
         .expect("approved resolution should mint token");
     assert_eq!(token.tab_id(), tab);
-    assert_eq!(token.command_hash(), req.normalized_command_hash());
+    assert_eq!(token.command_digest(), req.normalized_command_digest());
+    assert_eq!(token.command_digest_hex().len(), 64);
+    assert!(
+        token
+            .command_digest_hex()
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
     assert!(token.is_human_approved());
     assert!(token.verify(tab, &req).is_ok());
 
@@ -364,7 +372,7 @@ fn terminal_approval_token_minting_and_binding_verification() {
         Err(CoreError::TaintBlocked(_))
     ));
 
-    // Length-prefixed hash prevents argument split collisions.
+    // Length-prefixed SHA-256 digest prevents argument split collisions.
     let split_a = TerminalCommandRequest::new(
         "echo",
         vec!["a b".to_owned(), "c".to_owned()],
@@ -376,8 +384,8 @@ fn terminal_approval_token_minting_and_binding_verification() {
         TrustLevel::UserDirect,
     );
     assert_ne!(
-        split_a.normalized_command_hash(),
-        split_b.normalized_command_hash()
+        split_a.normalized_command_digest(),
+        split_b.normalized_command_digest()
     );
 }
 
@@ -423,10 +431,17 @@ fn terminal_request_defaults_redaction_and_bounded_output() {
 #[test]
 fn policy_checking_terminal_backend_and_disabled_backend() {
     let tab = TabId(1);
+    let other_tab = TabId(2);
     let req = TerminalCommandRequest::new(
         "git",
         vec!["status".to_owned()],
         TrustLevel::ExternalToolOutput,
+    );
+
+    let desktop_backend = PolicyCheckingTerminalBackend::new(
+        DeviceFormFactor::Desktop,
+        SandboxExecutionPolicy::default(),
+        EchoTerminalBackend,
     );
     let token = SandboxExecutionPolicy::mint_terminal_approval_from_human(
         &HandoffResolution::Approved,
@@ -434,31 +449,112 @@ fn policy_checking_terminal_backend_and_disabled_backend() {
         &req,
     )
     .expect("token minted");
-
-    let desktop_backend = PolicyCheckingTerminalBackend::new(
-        DeviceFormFactor::Desktop,
-        SandboxExecutionPolicy::default(),
-        EchoTerminalBackend,
-    );
     let output = desktop_backend
-        .execute_for_tab(tab, &req, &token)
+        .execute_for_tab(tab, &req, token)
         .expect("desktop terminal with valid token should succeed");
     assert_eq!(output.exit_code, 0);
     assert!(output.stdout.contains("ran git"));
+
+    // Cross-tab execute_command call on PolicyCheckingTerminalBackend must be rejected.
+    let cross_tab_token = SandboxExecutionPolicy::mint_terminal_approval_from_human(
+        &HandoffResolution::Approved,
+        tab,
+        &req,
+    )
+    .expect("token minted");
+    assert!(matches!(
+        desktop_backend.execute_command(other_tab, &req, cross_tab_token),
+        Err(CoreError::TaintBlocked(_))
+    ));
 
     let phone_backend = PolicyCheckingTerminalBackend::new(
         DeviceFormFactor::Phone,
         SandboxExecutionPolicy::default(),
         EchoTerminalBackend,
     );
+    let phone_token = SandboxExecutionPolicy::mint_terminal_approval_from_human(
+        &HandoffResolution::Approved,
+        tab,
+        &req,
+    )
+    .expect("token minted");
     assert!(matches!(
-        phone_backend.execute_for_tab(tab, &req, &token),
+        phone_backend.execute_for_tab(tab, &req, phone_token),
         Err(CoreError::TaintBlocked(_))
     ));
 
     let disabled = DisabledTerminalBackend;
+    let disabled_token = SandboxExecutionPolicy::mint_terminal_approval_from_human(
+        &HandoffResolution::Approved,
+        tab,
+        &req,
+    )
+    .expect("token minted");
     assert!(matches!(
-        disabled.execute_command(&req, &token),
+        disabled.execute_command(tab, &req, disabled_token),
         Err(CoreError::TaintBlocked(_))
     ));
+}
+
+#[test]
+fn sha256_matches_fips_180_4_test_vectors_and_distinguishes_command_fields() {
+    use super::terminal::{Sha256, format_sha256_hex};
+
+    // NIST FIPS 180-4 SHA-256 test vectors.
+    assert_eq!(
+        format_sha256_hex(&Sha256::digest(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        format_sha256_hex(&Sha256::digest(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        format_sha256_hex(&Sha256::digest(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // Streaming updates across arbitrary chunk boundaries produce identical digests.
+    let mut streaming = Sha256::new();
+    streaming.update(b"abcdbcdecdefdefg");
+    streaming.update(b"efghfghighijhijk");
+    streaming.update(b"ijkljklmklmnlmnomnopnopq");
+    assert_eq!(
+        format_sha256_hex(&streaming.finalize()),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // Distinct command fields produce distinct 256-bit digests.
+    let base = TerminalCommandRequest::new("echo", vec!["hello".into()], TrustLevel::UserDirect);
+    let diff_program =
+        TerminalCommandRequest::new("printf", vec!["hello".into()], TrustLevel::UserDirect);
+    let diff_args =
+        TerminalCommandRequest::new("echo", vec!["world".into()], TrustLevel::UserDirect);
+    let mut diff_cwd = base.clone();
+    diff_cwd.working_dir = Some("/tmp".into());
+    let mut diff_env = base.clone();
+    diff_env.env.insert("FOO".into(), "BAR".into());
+
+    let digests = [
+        base.normalized_command_digest(),
+        diff_program.normalized_command_digest(),
+        diff_args.normalized_command_digest(),
+        diff_cwd.normalized_command_digest(),
+        diff_env.normalized_command_digest(),
+    ];
+    for i in 0..digests.len() {
+        for j in (i + 1)..digests.len() {
+            assert_ne!(digests[i], digests[j], "digests {i} and {j} must differ");
+        }
+    }
+
+    // Trimming program whitespace normalizes consistently.
+    let padded_program =
+        TerminalCommandRequest::new("  echo  ", vec!["hello".into()], TrustLevel::UserDirect);
+    assert_eq!(
+        base.normalized_command_digest(),
+        padded_program.normalized_command_digest()
+    );
 }

@@ -20,8 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::protocol::{
-    AgentError, ClientCapabilities, McpServerInterface, McpToolCall, McpToolOutcome,
+    AgentError, ClientCapabilities, JsonRpcError, McpServerInterface, McpToolCall, McpToolOutcome,
+    mcp_tool_catalog, redact_json_value,
 };
+use crate::stdio_framing::{FrameReadOutcome, read_next_frame, write_frame};
 
 /// Default MCP protocol revision advertised during `initialize`.
 pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -31,10 +33,6 @@ pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Hard upper bound for [`StdioTransportConfig::max_frame_bytes`] (4 MiB).
 pub const HARD_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-
-const MAX_HEADER_LINE_BYTES: usize = 4096;
-const MAX_HEADER_COUNT: usize = 32;
-const DRAIN_BUFFER_BYTES: usize = 4096;
 
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -304,7 +302,22 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
             ));
         };
 
-        let id = obj.get("id").cloned();
+        let id = match obj.get("id") {
+            None => None,
+            Some(Value::Null) => Some(Value::Null),
+            Some(val @ Value::String(_)) => Some(val.clone()),
+            Some(val @ Value::Number(n)) if n.as_i64().is_some() || n.as_u64().is_some() => {
+                Some(val.clone())
+            }
+            Some(_) => {
+                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
+                return Some(encode_jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    "Invalid Request: `id` must be a string, integer, or null",
+                ));
+            }
+        };
         let is_notification = id.is_none();
 
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -342,6 +355,8 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 json!({ "tools": mcp_tool_catalog() }),
             )),
             "tools/call" => Some(self.handle_tools_call(request_id, params)),
+            "resources/subscribe" => Some(self.handle_resources_subscribe(request_id, params)),
+            "resources/unsubscribe" => Some(self.handle_resources_unsubscribe(request_id, params)),
             other => {
                 self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
                 let safe_method = redact_error_message(other);
@@ -366,6 +381,14 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 "capabilities": {
                     "tools": {
                         "listChanged": false
+                    },
+                    "resources": {
+                        "subscribe": true,
+                        "listChanged": false
+                    },
+                    "elicitation": {
+                        "inputRequired": true,
+                        "credentialFormMode": false
                     }
                 },
                 "serverInfo": {
@@ -374,6 +397,75 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 }
             }),
         )
+    }
+
+    fn handle_resources_subscribe(&mut self, request_id: Value, params: Option<&Value>) -> String {
+        let Some(uri) = params
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("uri"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
+            return encode_jsonrpc_error(
+                request_id,
+                JSONRPC_INVALID_PARAMS,
+                "Invalid params: `uri` must be a non-empty string",
+            );
+        };
+
+        match self.server.subscribe_resource(uri) {
+            Ok(sub) => encode_jsonrpc_result(
+                request_id,
+                json!({
+                    "subscription_id": sub.subscription_id,
+                    "resource_uri": sub.resource_uri,
+                    "paused_for_human": sub.paused_for_human,
+                }),
+            ),
+            Err(err) => {
+                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
+                let rpc_err = JsonRpcError::from_agent_error(&err);
+                let redacted = redact_error_message(&rpc_err.message);
+                encode_jsonrpc_error(request_id, i64::from(rpc_err.code), &redacted)
+            }
+        }
+    }
+
+    fn handle_resources_unsubscribe(
+        &mut self,
+        request_id: Value,
+        params: Option<&Value>,
+    ) -> String {
+        let Some(sub_id) = params
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("subscription_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
+            return encode_jsonrpc_error(
+                request_id,
+                JSONRPC_INVALID_PARAMS,
+                "Invalid params: `subscription_id` must be a non-empty string",
+            );
+        };
+
+        match self.server.unsubscribe_resource(sub_id) {
+            Ok(removed) => encode_jsonrpc_result(
+                request_id,
+                json!({
+                    "unsubscribed": removed,
+                    "subscription_id": sub_id,
+                }),
+            ),
+            Err(err) => {
+                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
+                let rpc_err = JsonRpcError::from_agent_error(&err);
+                let redacted = redact_error_message(&rpc_err.message);
+                encode_jsonrpc_error(request_id, i64::from(rpc_err.code), &redacted)
+            }
+        }
     }
 
     fn handle_tools_call(&mut self, request_id: Value, params: Option<&Value>) -> String {
@@ -395,8 +487,9 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 if is_error {
                     self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
                 }
-                let structured = serde_json::to_value(&outcome)
+                let mut structured = serde_json::to_value(&outcome)
                     .unwrap_or_else(|_| json!({ "error": "failed to serialize MCP tool outcome" }));
+                redact_stdio_json_value(&mut structured);
                 let text = serde_json::to_string(&structured)
                     .unwrap_or_else(|_| "{\"error\":\"serialization failure\"}".to_owned());
                 encode_jsonrpc_result(
@@ -434,331 +527,34 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WireFraming {
-    NewlineDelimited,
-    ContentLength,
-}
-
-enum FrameReadOutcome {
-    Eof,
-    Frame {
-        payload: String,
-        framing: WireFraming,
-    },
-    Oversized {
-        framing: WireFraming,
-    },
-    InvalidHeader {
-        framing: WireFraming,
-        message: String,
-    },
-    InvalidUtf8 {
-        framing: WireFraming,
-    },
-}
-
-enum BoundedLine {
-    Eof,
-    Line(Vec<u8>),
-    Oversized,
-}
-
-fn read_next_frame<R: BufRead>(
-    reader: &mut R,
-    mode: JsonRpcFraming,
-    max_bytes: usize,
-) -> Result<FrameReadOutcome, io::Error> {
-    match mode {
-        JsonRpcFraming::NewlineDelimited => read_line_or_auto_frame(reader, max_bytes, false),
-        JsonRpcFraming::ContentLength => read_content_length_frame(reader, None, max_bytes),
-        JsonRpcFraming::AutoDetect => read_line_or_auto_frame(reader, max_bytes, true),
+fn capability_flag_enabled(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(Value::Object(_)) => true,
+        _ => false,
     }
-}
-
-fn read_line_or_auto_frame<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-    detect_headers: bool,
-) -> Result<FrameReadOutcome, io::Error> {
-    loop {
-        match read_bounded_line(reader, max_bytes)? {
-            BoundedLine::Eof => return Ok(FrameReadOutcome::Eof),
-            BoundedLine::Oversized => {
-                return Ok(FrameReadOutcome::Oversized {
-                    framing: WireFraming::NewlineDelimited,
-                });
-            }
-            BoundedLine::Line(bytes) => {
-                if bytes.iter().all(u8::is_ascii_whitespace) {
-                    continue;
-                }
-                if detect_headers && looks_like_header_line(&bytes) {
-                    return read_content_length_frame(reader, Some(bytes), max_bytes);
-                }
-                return match String::from_utf8(bytes) {
-                    Ok(payload) => Ok(FrameReadOutcome::Frame {
-                        payload,
-                        framing: WireFraming::NewlineDelimited,
-                    }),
-                    Err(_) => Ok(FrameReadOutcome::InvalidUtf8 {
-                        framing: WireFraming::NewlineDelimited,
-                    }),
-                };
-            }
-        }
-    }
-}
-
-fn looks_like_header_line(line: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(line) else {
-        return false;
-    };
-    let Some((name, _)) = text.split_once(':') else {
-        return false;
-    };
-    let trimmed = name.trim();
-    trimmed.eq_ignore_ascii_case("content-length") || trimmed.eq_ignore_ascii_case("content-type")
-}
-
-fn read_content_length_frame<R: BufRead>(
-    reader: &mut R,
-    first_header_line: Option<Vec<u8>>,
-    max_bytes: usize,
-) -> Result<FrameReadOutcome, io::Error> {
-    let mut content_length: Option<usize> = None;
-    let mut header_count: usize = 0;
-    let mut pending_first = first_header_line;
-
-    loop {
-        let line_bytes = if let Some(first) = pending_first.take() {
-            first
-        } else {
-            match read_bounded_line(reader, MAX_HEADER_LINE_BYTES)? {
-                BoundedLine::Eof => {
-                    if header_count == 0 {
-                        return Ok(FrameReadOutcome::Eof);
-                    }
-                    return Ok(FrameReadOutcome::InvalidHeader {
-                        framing: WireFraming::ContentLength,
-                        message: "Invalid Request: unexpected EOF while reading headers".to_owned(),
-                    });
-                }
-                BoundedLine::Oversized => {
-                    return Ok(FrameReadOutcome::Oversized {
-                        framing: WireFraming::ContentLength,
-                    });
-                }
-                BoundedLine::Line(bytes) => bytes,
-            }
-        };
-
-        let trimmed_bytes = trim_crlf(&line_bytes);
-        if trimmed_bytes.is_empty() {
-            if header_count == 0 {
-                continue;
-            }
-            break;
-        }
-
-        header_count = header_count.saturating_add(1);
-        if header_count > MAX_HEADER_COUNT {
-            return Ok(FrameReadOutcome::Oversized {
-                framing: WireFraming::ContentLength,
-            });
-        }
-
-        let Ok(header_str) = std::str::from_utf8(trimmed_bytes) else {
-            return Ok(FrameReadOutcome::InvalidHeader {
-                framing: WireFraming::ContentLength,
-                message: "Invalid Request: non-UTF-8 header line".to_owned(),
-            });
-        };
-
-        let Some((name, value)) = header_str.split_once(':') else {
-            return Ok(FrameReadOutcome::InvalidHeader {
-                framing: WireFraming::ContentLength,
-                message: "Invalid Request: malformed Content-Length header".to_owned(),
-            });
-        };
-
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            let parsed_len = match value.trim().parse::<usize>() {
-                Ok(len) => len,
-                Err(_) => {
-                    return Ok(FrameReadOutcome::InvalidHeader {
-                        framing: WireFraming::ContentLength,
-                        message: "Invalid Request: invalid Content-Length value".to_owned(),
-                    });
-                }
-            };
-            content_length = Some(parsed_len);
-        }
-    }
-
-    let Some(length) = content_length else {
-        return Ok(FrameReadOutcome::InvalidHeader {
-            framing: WireFraming::ContentLength,
-            message: "Invalid Request: missing Content-Length header".to_owned(),
-        });
-    };
-
-    if length == 0 {
-        return Ok(FrameReadOutcome::InvalidHeader {
-            framing: WireFraming::ContentLength,
-            message: "Invalid Request: Content-Length must be greater than zero".to_owned(),
-        });
-    }
-
-    if length > max_bytes {
-        drain_exact_or_eof(reader, length)?;
-        return Ok(FrameReadOutcome::Oversized {
-            framing: WireFraming::ContentLength,
-        });
-    }
-
-    let mut body = vec![0u8; length];
-    if let Err(err) = reader.read_exact(&mut body) {
-        if err.kind() == io::ErrorKind::UnexpectedEof {
-            return Ok(FrameReadOutcome::InvalidHeader {
-                framing: WireFraming::ContentLength,
-                message: "Invalid Request: truncated Content-Length frame body".to_owned(),
-            });
-        }
-        return Err(err);
-    }
-
-    match String::from_utf8(body) {
-        Ok(payload) => Ok(FrameReadOutcome::Frame {
-            payload,
-            framing: WireFraming::ContentLength,
-        }),
-        Err(_) => Ok(FrameReadOutcome::InvalidUtf8 {
-            framing: WireFraming::ContentLength,
-        }),
-    }
-}
-
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<BoundedLine, io::Error> {
-    let mut buf = Vec::new();
-    let mut saw_any = false;
-    let mut oversized = false;
-
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if !saw_any {
-                return Ok(BoundedLine::Eof);
-            }
-            if oversized {
-                return Ok(BoundedLine::Oversized);
-            }
-            return Ok(BoundedLine::Line(buf));
-        }
-
-        saw_any = true;
-        let newline_pos = available.iter().position(|&b| b == b'\n');
-        let (chunk, found_newline) = match newline_pos {
-            Some(pos) => (&available[..=pos], true),
-            None => (available, false),
-        };
-        let consume_len = chunk.len();
-
-        if !oversized {
-            let effective_chunk = if found_newline {
-                trim_crlf(chunk)
-            } else {
-                chunk
-            };
-            if buf.len().saturating_add(effective_chunk.len()) > max_bytes {
-                oversized = true;
-                buf.clear();
-            } else {
-                buf.extend_from_slice(chunk);
-            }
-        }
-
-        reader.consume(consume_len);
-
-        if found_newline {
-            if oversized {
-                return Ok(BoundedLine::Oversized);
-            }
-            return Ok(BoundedLine::Line(buf));
-        }
-    }
-}
-
-fn drain_exact_or_eof<R: BufRead>(reader: &mut R, mut remaining: usize) -> Result<(), io::Error> {
-    let mut scratch = [0u8; DRAIN_BUFFER_BYTES];
-    while remaining > 0 {
-        let to_read = remaining.min(scratch.len());
-        let n = reader.read(&mut scratch[..to_read])?;
-        if n == 0 {
-            break;
-        }
-        remaining = remaining.saturating_sub(n);
-    }
-    Ok(())
-}
-
-fn trim_crlf(bytes: &[u8]) -> &[u8] {
-    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    bytes.strip_suffix(b"\r").unwrap_or(bytes)
-}
-
-fn write_frame<W: Write>(
-    writer: &mut W,
-    framing: WireFraming,
-    json_payload: &str,
-) -> Result<(), io::Error> {
-    match framing {
-        WireFraming::NewlineDelimited => {
-            writer.write_all(json_payload.as_bytes())?;
-            writer.write_all(b"\n")?;
-        }
-        WireFraming::ContentLength => {
-            write!(writer, "Content-Length: {}\r\n\r\n", json_payload.len())?;
-            writer.write_all(json_payload.as_bytes())?;
-        }
-    }
-    writer.flush()
 }
 
 fn extract_client_capabilities(params: &Value) -> Option<ClientCapabilities> {
     let caps = params.get("capabilities")?.as_object()?;
-    let supports_input_required = caps.get("inputRequired").is_some()
-        || caps
-            .get("supports_input_required")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || caps
-            .get("experimental")
-            .and_then(Value::as_object)
-            .and_then(|exp| exp.get("inputRequired"))
-            .is_some();
-    let supports_subscriptions_listen = caps
-        .get("subscriptions")
-        .and_then(Value::as_object)
-        .and_then(|sub| sub.get("listen"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || caps
-            .get("supports_subscriptions_listen")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let supports_input_required = capability_flag_enabled(caps.get("inputRequired"))
+        || capability_flag_enabled(caps.get("supports_input_required"))
+        || capability_flag_enabled(
+            caps.get("experimental")
+                .and_then(Value::as_object)
+                .and_then(|exp| exp.get("inputRequired")),
+        );
+    let supports_subscriptions_listen =
+        capability_flag_enabled(
+            caps.get("subscriptions")
+                .and_then(Value::as_object)
+                .and_then(|sub| sub.get("listen")),
+        ) || capability_flag_enabled(caps.get("supports_subscriptions_listen"));
 
-    if supports_input_required || supports_subscriptions_listen {
-        Some(ClientCapabilities {
-            supports_input_required,
-            supports_subscriptions_listen,
-        })
-    } else {
-        None
-    }
+    Some(ClientCapabilities {
+        supports_input_required,
+        supports_subscriptions_listen,
+    })
 }
 
 const fn actor_meets_trust_floor(actor: &ActorIdentity, effective_trust: TrustLevel) -> bool {
@@ -885,6 +681,30 @@ fn encode_jsonrpc_error(id: Value, code: i64, message: &str) -> String {
     })
 }
 
+fn redact_stdio_json_value(value: &mut Value) {
+    redact_json_value(value);
+    redact_action_log_leaves(value);
+}
+
+fn redact_action_log_leaves(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            *s = redact_action_log_text(s);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_action_log_leaves(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                redact_action_log_leaves(val);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 fn redact_error_message(raw: &str) -> String {
     let step1 = redact_sensitive_text(raw);
     redact_action_log_text(&step1)
@@ -906,72 +726,4 @@ const fn agent_error_code(err: &AgentError) -> &'static str {
         AgentError::SessionHandoff(_) => "session_handoff_error",
         AgentError::Protocol(_) => "protocol_error",
     }
-}
-
-fn tool_schema(name: &str, description: &str, props_spec: &str, required_spec: &str) -> Value {
-    let mut prop_map = Map::new();
-    for entry in props_spec.split(',').filter(|s| !s.is_empty()) {
-        if let Some((prop_name, prop_type)) = entry.split_once(':') {
-            let schema = match prop_type {
-                "string[]" => json!({ "type": "array", "items": { "type": "string" } }),
-                "integer[]" => json!({ "type": "array", "items": { "type": "integer" } }),
-                other => json!({ "type": other }),
-            };
-            prop_map.insert(prop_name.to_owned(), schema);
-        }
-    }
-    let required: Vec<&str> = required_spec.split(',').filter(|s| !s.is_empty()).collect();
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": { "type": "object", "properties": prop_map, "required": required }
-    })
-}
-
-fn mcp_tool_catalog() -> Vec<Value> {
-    const CATALOG: &str = "\
-navigate|Navigate tab to validated URL and return semantic diff.|url:string|url
-get_semantic_diff|Retrieve bounded semantic DOM diff for tab.|refresh:boolean,max_diff_nodes:integer|
-noop_probe|Inspect semantic Merkle root hash without mutation.||
-handoff_status|Check human handoff status (wait_secs <= 25s).|wait_secs:integer|
-resume_handoff|Correlate completed handoff via handoff_id and request_state.|handoff_id:string,request_state:string|handoff_id,request_state
-download|Validate and initiate a policy-checked download.|url:string,filename:string|url
-list_skills|List built-in browser agent guidance skills.||
-get_skill|Retrieve Markdown instructions for a guidance skill.|name:string|name
-list_byok_providers|List BYOK providers without exposing secrets.||
-request_byok_credential|Request governed BYOK provider access.|provider_id:string,purpose:string|provider_id
-run_wasi_tool|Execute a bounded Pure-Rust WASI sandbox module.|module_id:string,module_bytes_base64:string,stdin:string|module_id
-run_terminal_command|Request HITL-approved local terminal execution.|program:string,args:string[],cwd:string|program
-list_action_checkpoints|List compact metadata-only agent action checkpoint summaries.|limit:integer,offset:integer|
-rollback_agent_steps|Roll back agent steps or restore checkpoint (UserDirect).|steps:integer,checkpoint_id:integer,human_reason:string|human_reason
-bridge_register_participant|Register participant on multi-agent bridge.|participant_id:string,display_name:string,role:string|participant_id,display_name,role
-bridge_send_message|Publish taint-monotonic message on bridge.|channel_id:string,sender_id:string,body:string|channel_id,sender_id,body
-bridge_inspect_stream|Query bounded live transcript from bridge.|since_seq:integer,limit:integer|
-bridge_human_intervene|Execute human intervention on bridge channel.|channel_id:string,intervention:object|channel_id,intervention
-handoff_workspace_save|Persist session handoff packet in workspace.|packet:object|packet
-handoff_workspace_load|Load specific or latest session handoff packet.|handoff_id:string,include_markdown:boolean|
-handoff_workspace_list|List retained session handoff packets.|limit:integer|
-handoff_workspace_delete|Delete session handoff packet by handoff_id.|handoff_id:string|handoff_id
-action_log_query|Query segmented browser action log entries.|filter:object|
-action_log_analyze|Analyze segmented browser action log entries.|filter:object|
-action_log_export|Export filtered action log entries.|format:string,filter:object|format
-action_log_delete|Delete action log entries (UserDirect).|entry_ids:integer[],filter:object,clear_all:boolean|
-pre_auth_check|Evaluate action against PreAuthorizationStore.|origin:string,action_kind:string,sensitivity:string,actor:string,session_id:string|origin,action_kind,sensitivity
-pre_auth_grant|Mint human pre-authorization grant (UserDirect).|origin:string,action_kind:string,duration:object,max_risk_level:string,human_rationale:string|origin,action_kind,duration,max_risk_level,human_rationale
-pre_auth_revoke|Revoke pre-authorization grant (UserDirect).|grant_id:string,session_id:string|
-edit_captured_media|Apply post-capture zoom/crop, resize, and/or video FPS retiming and export media with FileMetadataReport.|payload_base64:string,source_format:string,target_format:string,zoom_factor:number,target_width:integer,target_height:integer,target_fps:integer|payload_base64
-export_captured_media|Universally export captured screenshot or video into target MediaFormat with FileMetadataReport.|payload_base64:string,source_format:string,target_format:string,zoom_factor:number,target_width:integer,target_height:integer,target_fps:integer|payload_base64,target_format
-inspect_file_metadata|Inspect file format, spoofing mismatch, SHA-256, media/document properties, and redacted embedded metadata.|payload_base64:string,text:string,file_name:string,source_label:string|";
-
-    CATALOG
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(4, '|');
-            let name = parts.next()?;
-            let desc = parts.next()?;
-            let props = parts.next()?;
-            let req = parts.next()?;
-            Some(tool_schema(name, desc, props, req))
-        })
-        .collect()
 }

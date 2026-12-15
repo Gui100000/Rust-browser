@@ -943,7 +943,7 @@ fn encode_tool_outcome(outcome: &McpToolOutcome) -> Value {
 }
 
 /// Recursively redacts credentials, bearer tokens, URL userinfo, and sensitive JSON fields.
-fn redact_json_value(value: &mut Value) {
+pub(crate) fn redact_json_value(value: &mut Value) {
     match value {
         Value::String(s) => {
             *s = redact_sensitive_text(s);

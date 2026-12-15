@@ -168,6 +168,19 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let target_tab = match self.resolve_tab_id(tab_id) {
             Ok(tab) => tab,
             Err(err) => {
+                let summary = format!("human navigation to {url} failed tab resolution");
+                self.services.record_browser_action(
+                    "human",
+                    &ActorIdentity::Human,
+                    ControlMode::HumanGui,
+                    TrustLevel::UserDirect,
+                    tab_id,
+                    "navigate_human",
+                    Some(url),
+                    summary.clone(),
+                    None,
+                    Some(&err),
+                );
                 self.services.record_audit(
                     ActorIdentity::Human,
                     TrustLevel::UserDirect,
@@ -175,7 +188,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     tab_id,
                     AuditEventKind::Navigation,
                     audit_outcome_for_error(&err),
-                    format!("human navigation to {url} failed tab resolution"),
+                    summary,
                 );
                 return Err(err);
             }
@@ -183,6 +196,19 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let validated = match self.core.validate_navigation_url(url) {
             Ok(v) => v,
             Err(err) => {
+                let summary = format!("human navigation blocked for {url}");
+                self.services.record_browser_action(
+                    "human",
+                    &ActorIdentity::Human,
+                    ControlMode::HumanGui,
+                    TrustLevel::UserDirect,
+                    Some(target_tab),
+                    "navigate_human",
+                    Some(url),
+                    summary.clone(),
+                    None,
+                    Some(&err),
+                );
                 self.services.record_audit(
                     ActorIdentity::Human,
                     TrustLevel::UserDirect,
@@ -190,7 +216,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     Some(target_tab),
                     AuditEventKind::Navigation,
                     audit_outcome_for_error(&err),
-                    format!("human navigation blocked for {url}"),
+                    summary,
                 );
                 return Err(err);
             }
@@ -201,6 +227,19 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             .evaluate_rights_for_url(validated.as_str(), ControlMode::HumanGui, None);
         if let Err(err) = self.engine.navigate(validated.as_str()) {
             let agent_err = AgentError::Engine(err);
+            let summary = format!("human navigation error for {}", validated.as_str());
+            self.services.record_browser_action(
+                "human",
+                &ActorIdentity::Human,
+                ControlMode::HumanGui,
+                TrustLevel::UserDirect,
+                Some(target_tab),
+                "navigate_human",
+                Some(validated.as_str()),
+                summary.clone(),
+                None,
+                Some(&agent_err),
+            );
             self.services.record_audit(
                 ActorIdentity::Human,
                 TrustLevel::UserDirect,
@@ -208,7 +247,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 Some(target_tab),
                 AuditEventKind::Navigation,
                 audit_outcome_for_error(&agent_err),
-                format!("human navigation error for {}", validated.as_str()),
+                summary,
             );
             return Err(agent_err);
         }
@@ -222,6 +261,19 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let _ = tab
             .gov
             .commit_navigation(current_url.clone(), new_origin, current, None);
+        let summary = format!("human navigated to {current_url}");
+        self.services.record_browser_action(
+            "human",
+            &ActorIdentity::Human,
+            ControlMode::HumanGui,
+            TrustLevel::UserDirect,
+            Some(target_tab),
+            "navigate_human",
+            Some(&current_url),
+            summary.clone(),
+            None,
+            None,
+        );
         self.services.record_audit(
             ActorIdentity::Human,
             TrustLevel::UserDirect,
@@ -229,7 +281,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             Some(target_tab),
             AuditEventKind::Navigation,
             AuditOutcome::Allowed,
-            format!("human navigated to {current_url}"),
+            summary,
         );
         Ok(current_url)
     }

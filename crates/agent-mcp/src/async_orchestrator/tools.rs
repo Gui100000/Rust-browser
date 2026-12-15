@@ -1,18 +1,21 @@
 use std::sync::Arc;
 
-use browser_core::{ActorIdentity, AuditEventKind, AuditOutcome, HandoffState, TabId, TrustLevel};
+use browser_core::{
+    ActorIdentity, AuditEventKind, AuditOutcome, CoreError, HandoffReason, HandoffState,
+    LifecycleEvent, SandboxDecision, TabId, TrustLevel, redact_sensitive_text,
+};
 use serde_json::json;
 use web_engine::{AsyncWebEngineBackend, WebEngineFactory};
 
 use crate::governance_core::{
-    GateOutcome, GovernanceCore, SansIoToolOutcome, audit_outcome_for_error, classify_mcp_tool,
-    parse_list_checkpoints_arguments, parse_optional_auth_message_arg, parse_rollback_arguments,
-    try_execute_privileged_mcp_tool,
+    GateOutcome, GovernanceCore, HandoffTriggerRequest, SansIoToolOutcome, audit_outcome_for_error,
+    classify_mcp_tool, parse_list_checkpoints_arguments, parse_optional_auth_message_arg,
+    parse_rollback_arguments, parse_wasi_tool_arguments, try_execute_privileged_mcp_tool,
 };
 use crate::handoff_gate::BoxFuture;
 use crate::protocol::{
-    AgentError, AsyncMcpServerInterface, AttributedGroundingRequest, CdpCommand, CdpResponse,
-    GroundingRequest, GroundingResponse, McpToolCall, McpToolOutcome, McpToolResponse,
+    AgentError, AsyncMcpServerInterface, AttributedGroundingRequest, GroundingRequest,
+    GroundingResponse, McpToolCall, McpToolOutcome, McpToolResponse,
 };
 use crate::rollback::RollbackReceiptSummary;
 
@@ -58,11 +61,25 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         Ok(_) => AuditOutcome::Allowed,
                         Err(err) => audit_outcome_for_error(err),
                     };
+                    let audit_tab = requested_tab.or_else(|| self.active_tab_id());
+                    let active_mode = self.mode_for_tab(audit_tab);
+                    self.services.record_browser_action(
+                        "mcp",
+                        &actor,
+                        active_mode,
+                        trust,
+                        audit_tab,
+                        "handoff_status",
+                        None,
+                        "mcp v2 tool `handoff_status`",
+                        correlation_id.as_deref(),
+                        result.as_ref().err(),
+                    );
                     self.services.record_audit(
                         actor,
                         trust,
                         correlation_id.as_deref(),
-                        requested_tab.or_else(|| self.active_tab_id()),
+                        audit_tab,
                         AuditEventKind::McpToolCall,
                         outcome,
                         "mcp v2 tool `handoff_status`",
@@ -99,19 +116,62 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         can_emit,
                         &call.arguments,
                     );
+                    let audit_tab = requested_tab.or_else(|| self.active_tab_id());
+                    let active_mode = self.mode_for_tab(audit_tab);
                     let outcome = match &result {
-                        Ok(McpToolOutcome::Complete(_)) => AuditOutcome::Allowed,
+                        Ok(McpToolOutcome::Complete(_)) => {
+                            self.services.record_browser_action(
+                                "mcp",
+                                &actor,
+                                active_mode,
+                                trust,
+                                audit_tab,
+                                "resume_handoff",
+                                None,
+                                "mcp v2 tool `resume_handoff`",
+                                correlation_id.as_deref(),
+                                None,
+                            );
+                            AuditOutcome::Allowed
+                        }
                         Ok(
                             McpToolOutcome::InputRequired { .. }
                             | McpToolOutcome::WaitingForHumanFallback { .. },
-                        ) => AuditOutcome::HumanApprovalRequired,
-                        Err(err) => audit_outcome_for_error(err),
+                        ) => {
+                            self.services.record_browser_action_waiting(
+                                "mcp",
+                                &actor,
+                                active_mode,
+                                trust,
+                                audit_tab,
+                                "resume_handoff",
+                                None,
+                                "mcp v2 tool `resume_handoff` waiting for human",
+                                correlation_id.as_deref(),
+                            );
+                            AuditOutcome::HumanApprovalRequired
+                        }
+                        Err(err) => {
+                            self.services.record_browser_action(
+                                "mcp",
+                                &actor,
+                                active_mode,
+                                trust,
+                                audit_tab,
+                                "resume_handoff",
+                                None,
+                                "mcp v2 tool `resume_handoff`",
+                                correlation_id.as_deref(),
+                                Some(err),
+                            );
+                            audit_outcome_for_error(err)
+                        }
                     };
                     self.services.record_audit(
                         actor,
                         trust,
                         correlation_id.as_deref(),
-                        requested_tab.or_else(|| self.active_tab_id()),
+                        audit_tab,
                         AuditEventKind::McpToolCall,
                         outcome,
                         "mcp v2 tool `resume_handoff`",
@@ -124,6 +184,19 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             let session = match self.resolve_session(call.tab_id) {
                 Ok(session) => session,
                 Err(err) => {
+                    let summary = format!("mcp v2 tool `{tool_name}` failed tab resolution");
+                    self.services.record_browser_action(
+                        "mcp",
+                        &actor,
+                        self.initial_mode,
+                        trust,
+                        requested_tab,
+                        &tool_name,
+                        None,
+                        summary.clone(),
+                        correlation_id.as_deref(),
+                        Some(&err),
+                    );
                     self.services.record_audit(
                         actor,
                         trust,
@@ -131,7 +204,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         requested_tab,
                         AuditEventKind::McpToolCall,
                         audit_outcome_for_error(&err),
-                        format!("mcp v2 tool `{tool_name}` failed tab resolution"),
+                        summary,
                     );
                     return Err(err);
                 }
@@ -144,6 +217,22 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
             if is_waiting {
                 let ticket = self.current_or_issued_ticket_for_waiting(&session);
+                let summary = format!(
+                    "mcp v2 tool `{tool_name}` paused under WaitingForHuman (ticket={})",
+                    ticket.handoff_id
+                );
+                let active_mode = self.mode_for_tab(Some(target_tab));
+                self.services.record_browser_action_waiting(
+                    "mcp",
+                    &actor,
+                    active_mode,
+                    trust,
+                    Some(target_tab),
+                    &tool_name,
+                    None,
+                    summary.clone(),
+                    correlation_id.as_deref(),
+                );
                 self.services.record_audit(
                     actor,
                     trust,
@@ -151,10 +240,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     Some(target_tab),
                     AuditEventKind::McpToolCall,
                     AuditOutcome::HumanApprovalRequired,
-                    format!(
-                        "mcp v2 tool `{tool_name}` paused under WaitingForHuman (ticket={})",
-                        ticket.handoff_id
-                    ),
+                    summary,
                 );
                 return Ok(self.read_core().build_handoff_outcome(ticket));
             }
@@ -199,6 +285,19 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     format!("grounding failed for {requested_url}"),
                 ),
             };
+            let active_mode = self.mode_for_tab(audit_tab);
+            self.services.record_browser_action(
+                "grounding",
+                &effective_actor,
+                active_mode,
+                trust,
+                audit_tab,
+                "ground",
+                Some(&requested_url),
+                summary.clone(),
+                correlation_id.as_deref(),
+                result.as_ref().err(),
+            );
             self.services.record_audit(
                 effective_actor,
                 trust,
@@ -221,6 +320,15 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         self.ground_with_attribution(request.request, request.actor, request.correlation_id)
     }
 
+    pub(super) fn mode_for_tab(&self, tab_id: Option<TabId>) -> browser_core::ControlMode {
+        tab_id
+            .and_then(|tid| self.tab_session(tid).ok())
+            .map_or(self.initial_mode, |session| match session.handoff_state() {
+                HandoffState::Active { mode } => mode,
+                HandoffState::WaitingForHuman { previous_mode, .. } => previous_mode,
+            })
+    }
+
     pub(super) async fn handle_tool_call_inner(
         &self,
         call: McpToolCall,
@@ -229,6 +337,43 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     ) -> Result<(TabId, McpToolResponse), AgentError> {
         let session = self.resolve_session(call.tab_id)?;
         let target_tab = session.tab_id;
+
+        if call.tool_name.as_str() == "handoff_status" {
+            let is_waiting = matches!(
+                session.handoff_state(),
+                HandoffState::WaitingForHuman { .. }
+            );
+            let outcome =
+                self.read_core()
+                    .handle_handoff_status(target_tab, is_waiting, &call.arguments)?;
+            return match outcome {
+                McpToolOutcome::Complete(resp) => Ok((target_tab, resp)),
+                McpToolOutcome::InputRequired { ticket, .. }
+                | McpToolOutcome::WaitingForHumanFallback { ticket } => {
+                    Err(AgentError::HumanApprovalRequired(ticket.local_ui_notice))
+                }
+            };
+        }
+
+        if call.tool_name.as_str() == "resume_handoff" {
+            let (is_waiting, can_emit) = {
+                let state = session.lock_state();
+                (
+                    matches!(state.handoff.state(), HandoffState::WaitingForHuman { .. }),
+                    state.handoff.can_emit_agent_updates(),
+                )
+            };
+            let outcome =
+                self.write_core()
+                    .handle_resume_handoff(is_waiting, can_emit, &call.arguments)?;
+            return match outcome {
+                McpToolOutcome::Complete(resp) => Ok((target_tab, resp)),
+                McpToolOutcome::InputRequired { ticket, .. }
+                | McpToolOutcome::WaitingForHumanFallback { ticket } => {
+                    Err(AgentError::HumanApprovalRequired(ticket.local_ui_notice))
+                }
+            };
+        }
 
         if call.tool_name.as_str() == "rollback_agent_steps" {
             if call.trust != TrustLevel::UserDirect {
@@ -362,6 +507,30 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     }
                 };
 
+                if let GateOutcome::Reject {
+                    error,
+                    trigger_handoff,
+                } = self.dispatch_hook_unlocked(
+                    true,
+                    LifecycleEvent::OnNavigate {
+                        tab_id: target_tab,
+                        url: prepared.validated_url.as_str().to_owned(),
+                        trust: call.trust,
+                    },
+                    target_tab,
+                    actor,
+                    call.trust,
+                    correlation_id,
+                ) {
+                    if let Some(mut trigger) = trigger_handoff {
+                        if trigger.agent_message.is_none() {
+                            trigger.agent_message = validated_agent_message.clone();
+                        }
+                        self.apply_handoff_trigger(&session, trigger);
+                    }
+                    return Err(error);
+                }
+
                 // Strictly zero locks held across all engine `.await` calls.
                 let engine = session.engine();
                 engine.navigate(prepared.validated_url.as_str()).await?;
@@ -371,6 +540,32 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     .unwrap_or_else(|| prepared.validated_url.as_str().to_owned());
                 let current = engine.extract_semantic_graph().await;
                 let compatibility_diagnostics = engine.diagnostics().await;
+
+                let can_emit = session.lock_state().handoff.can_emit_agent_updates();
+                if let GateOutcome::Reject {
+                    error,
+                    trigger_handoff,
+                } = self.dispatch_hook_unlocked(
+                    can_emit,
+                    LifecycleEvent::OnDomReady {
+                        tab_id: target_tab,
+                        url: current_url.clone(),
+                        root_hash: current.merkle_root_hash(),
+                    },
+                    target_tab,
+                    actor,
+                    call.trust,
+                    correlation_id,
+                ) {
+                    if let Some(mut trigger) = trigger_handoff {
+                        if trigger.agent_message.is_none() {
+                            trigger.agent_message = validated_agent_message.clone();
+                        }
+                        self.apply_handoff_trigger(&session, trigger);
+                    }
+                    return Err(error);
+                }
+                let stability_hash = current.stability_root_hash();
 
                 let commit_res = {
                     let core = self.read_core();
@@ -407,6 +602,23 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         error,
                         trigger_handoff,
                     } => {
+                        if matches!(error, AgentError::CircuitBreakerTripped) {
+                            let _ = self.dispatch_hook_unlocked(
+                                true,
+                                LifecycleEvent::OnCircuitBreakerTrip {
+                                    tab_id: target_tab,
+                                    consecutive_repeats: self
+                                        .services
+                                        .config
+                                        .circuit_breaker_max_repeats,
+                                    root_hash: stability_hash,
+                                },
+                                target_tab,
+                                actor,
+                                call.trust,
+                                correlation_id,
+                            );
+                        }
                         if let Some(trigger) = trigger_handoff {
                             self.apply_handoff_trigger(&session, trigger);
                         }
@@ -463,6 +675,23 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     trigger_handoff,
                 } = cb_res
                 {
+                    if matches!(error, AgentError::CircuitBreakerTripped) {
+                        let _ = self.dispatch_hook_unlocked(
+                            true,
+                            LifecycleEvent::OnCircuitBreakerTrip {
+                                tab_id: target_tab,
+                                consecutive_repeats: self
+                                    .services
+                                    .config
+                                    .circuit_breaker_max_repeats,
+                                root_hash: stability_hash,
+                            },
+                            target_tab,
+                            actor,
+                            call.trust,
+                            correlation_id,
+                        );
+                    }
                     if let Some(trigger) = trigger_handoff {
                         self.apply_handoff_trigger(&session, trigger);
                     }
@@ -500,46 +729,161 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     },
                 ))
             }
-            "handoff_status" => {
-                let is_waiting = matches!(
-                    session.handoff_state(),
-                    HandoffState::WaitingForHuman { .. }
-                );
-                let outcome = self.read_core().handle_handoff_status(
+            "download" => {
+                let Some(validated) = validated_nav_url else {
+                    return Err(AgentError::Protocol(
+                        "download requires string argument `url`".to_owned(),
+                    ));
+                };
+                let filename = call
+                    .arguments
+                    .get("filename")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let can_emit = session.lock_state().handoff.can_emit_agent_updates();
+                if let GateOutcome::Reject {
+                    error,
+                    trigger_handoff,
+                } = self.dispatch_hook_unlocked(
+                    can_emit,
+                    LifecycleEvent::OnDownload {
+                        tab_id: target_tab,
+                        url: validated.as_str().to_owned(),
+                        filename: filename.clone(),
+                        trust: call.trust,
+                    },
                     target_tab,
-                    is_waiting,
-                    &call.arguments,
-                )?;
-                match outcome {
-                    McpToolOutcome::Complete(resp) => Ok((target_tab, resp)),
-                    McpToolOutcome::InputRequired { ticket, .. }
-                    | McpToolOutcome::WaitingForHumanFallback { ticket } => Ok((
-                        target_tab,
-                        McpToolResponse {
-                            success: true,
-                            payload: json!({ "ticket": ticket }),
-                        },
-                    )),
+                    actor,
+                    call.trust,
+                    correlation_id,
+                ) {
+                    if let Some(mut trigger) = trigger_handoff {
+                        if trigger.agent_message.is_none() {
+                            trigger.agent_message = validated_agent_message.clone();
+                        }
+                        self.apply_handoff_trigger(&session, trigger);
+                    }
+                    return Err(error);
                 }
+                Ok((
+                    target_tab,
+                    McpToolResponse {
+                        success: true,
+                        payload: json!({
+                            "tab_id": target_tab,
+                            "url": validated.as_str(),
+                            "filename": filename,
+                            "status": "accepted",
+                        }),
+                    },
+                ))
             }
-            "resume_handoff" => {
-                let (is_waiting, can_emit) = {
-                    let state = session.lock_state();
+            "run_wasi_tool" => {
+                let (request, limits) = parse_wasi_tool_arguments(&call.arguments, call.trust)?;
+                let redacted_module_id = redact_sensitive_text(&request.module_id);
+                // Snapshot WASI sandbox Arc and policy under a short read lock, then drop guard
+                // before evaluating policy and running WASI.
+                let (wasi_sandbox, sandbox_policy, device_form_factor) = {
+                    let core = self.read_core();
                     (
-                        matches!(state.handoff.state(), HandoffState::WaitingForHuman { .. }),
-                        state.handoff.can_emit_agent_updates(),
+                        Arc::clone(&core.wasi_sandbox),
+                        core.sandbox_policy,
+                        core.device_form_factor,
                     )
                 };
-                let outcome = self.write_core().handle_resume_handoff(
-                    is_waiting,
-                    can_emit,
-                    &call.arguments,
-                )?;
-                match outcome {
-                    McpToolOutcome::Complete(resp) => Ok((target_tab, resp)),
-                    McpToolOutcome::InputRequired { ticket, .. }
-                    | McpToolOutcome::WaitingForHumanFallback { ticket } => {
-                        Err(AgentError::HumanApprovalRequired(ticket.local_ui_notice))
+                let decision = sandbox_policy
+                    .evaluate_wasi(device_form_factor, &request, &limits)
+                    .map_err(AgentError::Core)?;
+                match decision {
+                    SandboxDecision::Allow => {
+                        let result = wasi_sandbox.execute_wasi(&request, &limits).map_err(|err| {
+                            match err {
+                                CoreError::TaintBlocked(reason) => AgentError::TaintDenied(reason),
+                                CoreError::WaitingForHuman => AgentError::HumanApprovalRequired(
+                                    format!(
+                                        "WASI sandbox `{redacted_module_id}` requires human approval"
+                                    ),
+                                ),
+                                other => AgentError::Core(other),
+                            }
+                        })?;
+                        self.services.record_audit(
+                            actor.clone(),
+                            call.trust,
+                            correlation_id,
+                            Some(target_tab),
+                            AuditEventKind::SensitiveAction,
+                            AuditOutcome::Allowed,
+                            format!(
+                                "WASI module `{redacted_module_id}` executed on {device_form_factor:?} (exit_code={}, fuel_consumed={}, truncated={})",
+                                result.exit_code, result.fuel_consumed, result.truncated
+                            ),
+                        );
+                        Ok((
+                            target_tab,
+                            McpToolResponse {
+                                success: true,
+                                payload: json!({
+                                    "tab_id": target_tab,
+                                    "module_id": request.module_id,
+                                    "stdout": result.stdout,
+                                    "stderr": result.stderr,
+                                    "exit_code": result.exit_code,
+                                    "fuel_consumed": result.fuel_consumed,
+                                    "truncated": result.truncated,
+                                    "trust": TrustLevel::ExternalToolOutput,
+                                }),
+                            },
+                        ))
+                    }
+                    SandboxDecision::RequireHumanApproval { reason } => {
+                        let prompt = format!(
+                            "Human approval required for WASI tool `{redacted_module_id}`: {reason}"
+                        );
+                        let audit_summary = match validated_agent_message.as_deref() {
+                            Some(msg) if !msg.is_empty() => format!(
+                                "WASI module `{redacted_module_id}` paused for human approval: {reason} (agent_message={})",
+                                redact_sensitive_text(msg)
+                            ),
+                            _ => format!(
+                                "WASI module `{redacted_module_id}` paused for human approval: {reason}"
+                            ),
+                        };
+                        self.services.record_audit(
+                            actor.clone(),
+                            call.trust,
+                            correlation_id,
+                            Some(target_tab),
+                            AuditEventKind::SensitiveAction,
+                            AuditOutcome::HumanApprovalRequired,
+                            audit_summary,
+                        );
+                        self.apply_handoff_trigger(
+                            &session,
+                            HandoffTriggerRequest {
+                                tab_id: target_tab,
+                                reason: HandoffReason::UserRequested,
+                                prompt,
+                                actor: Some(actor.clone()),
+                                correlation_id: correlation_id.map(str::to_owned),
+                                agent_message: validated_agent_message,
+                            },
+                        );
+                        Err(AgentError::HumanApprovalRequired(reason))
+                    }
+                    SandboxDecision::Deny { reason } => {
+                        self.services.record_audit(
+                            actor.clone(),
+                            call.trust,
+                            correlation_id,
+                            Some(target_tab),
+                            AuditEventKind::SensitiveAction,
+                            AuditOutcome::Denied {
+                                reason: reason.clone(),
+                            },
+                            format!("WASI module `{redacted_module_id}` denied: {reason}"),
+                        );
+                        Err(AgentError::TaintDenied(reason))
                     }
                 }
             }
@@ -578,190 +922,5 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 }
             }
         }
-    }
-
-    pub(super) async fn send_cdp_inner(
-        &self,
-        command: CdpCommand,
-        actor: &ActorIdentity,
-        correlation_id: Option<&str>,
-    ) -> Result<(TabId, CdpResponse), AgentError> {
-        let session = self.resolve_session(command.tab_id)?;
-        let target_tab = session.tab_id;
-        let mode = Self::check_tab_active_and_mode(&session)?;
-
-        let prepared = {
-            let core = self.read_core();
-            core.prepare_cdp(
-                &self.services,
-                target_tab,
-                mode,
-                true,
-                &command,
-                actor,
-                correlation_id,
-            )
-        };
-        let prepared = match prepared {
-            GateOutcome::Proceed(p) => p,
-            GateOutcome::Reject {
-                error,
-                trigger_handoff,
-            } => {
-                if let Some(trigger) = trigger_handoff {
-                    self.apply_handoff_trigger(&session, trigger);
-                }
-                return Err(error);
-            }
-        };
-
-        let engine = session.engine();
-        engine.navigate(prepared.validated_url.as_str()).await?;
-        let current_url = engine
-            .current_url()
-            .await
-            .unwrap_or_else(|| prepared.validated_url.as_str().to_owned());
-        let current = engine.extract_semantic_graph().await;
-
-        let commit_res = {
-            let core = self.read_core();
-            let mut state = session.lock_state();
-            let can_emit = state.handoff.can_emit_agent_updates();
-            let TabSessionState {
-                gov,
-                rollback_journal,
-                ..
-            } = &mut *state;
-            core.commit_cdp_navigate(
-                &self.services,
-                &prepared,
-                target_tab,
-                gov,
-                rollback_journal,
-                can_emit,
-                current_url,
-                current,
-                actor,
-                command.trust,
-                correlation_id,
-            )
-        };
-        match commit_res {
-            GateOutcome::Proceed(resp) => Ok((target_tab, resp)),
-            GateOutcome::Reject {
-                error,
-                trigger_handoff,
-            } => {
-                if let Some(trigger) = trigger_handoff {
-                    self.apply_handoff_trigger(&session, trigger);
-                }
-                Err(error)
-            }
-        }
-    }
-
-    pub(super) async fn ground_inner(
-        &self,
-        request: GroundingRequest,
-        actor: &ActorIdentity,
-        correlation_id: Option<&str>,
-    ) -> Result<(TabId, GroundingResponse), AgentError> {
-        let session = self.resolve_session(request.tab_id)?;
-        let target_tab = session.tab_id;
-        let mode = Self::check_tab_active_and_mode(&session)?;
-
-        let (prepared, normalizer) = {
-            let core = self.read_core();
-            let prepared = core.prepare_ground(
-                &self.services,
-                target_tab,
-                mode,
-                true,
-                &request,
-                actor,
-                correlation_id,
-            );
-            (prepared, Arc::clone(&core.normalizer))
-        };
-        let prepared = match prepared {
-            GateOutcome::Proceed(p) => p,
-            GateOutcome::Reject {
-                error,
-                trigger_handoff,
-            } => {
-                if let Some(trigger) = trigger_handoff {
-                    self.apply_handoff_trigger(&session, trigger);
-                }
-                return Err(error);
-            }
-        };
-
-        let engine = session.engine();
-        engine.navigate(prepared.validated_url.as_str()).await?;
-        let current_url = engine
-            .current_url()
-            .await
-            .unwrap_or_else(|| prepared.validated_url.as_str().to_owned());
-        let current = engine.extract_semantic_graph().await;
-
-        // Run document normalization outside both `read_core()` and `session.lock_state()`.
-        let normalized_bundle =
-            GovernanceCore::normalize_graph_for_ground(&*normalizer, &current_url, &current);
-
-        let committed = {
-            let core = self.read_core();
-            let mut state = session.lock_state();
-            let can_emit = state.handoff.can_emit_agent_updates();
-            let TabSessionState {
-                gov,
-                rollback_journal,
-                ..
-            } = &mut *state;
-            core.commit_ground_navigation(
-                &self.services,
-                &prepared,
-                target_tab,
-                gov,
-                rollback_journal,
-                can_emit,
-                current_url,
-                current,
-                normalized_bundle,
-                actor,
-                request.trust,
-                correlation_id,
-            )
-        };
-        let committed = match committed {
-            GateOutcome::Proceed(c) => c,
-            GateOutcome::Reject {
-                error,
-                trigger_handoff,
-            } => {
-                if let Some(trigger) = trigger_handoff {
-                    self.apply_handoff_trigger(&session, trigger);
-                }
-                return Err(error);
-            }
-        };
-
-        let set_of_mark = if request.include_set_of_mark {
-            Some(engine.capture_set_of_mark().await)
-        } else {
-            None
-        };
-        let compatibility_diagnostics = engine.diagnostics().await;
-
-        let resp = GovernanceCore::finalize_ground(
-            &self.services,
-            target_tab,
-            committed,
-            set_of_mark,
-            compatibility_diagnostics,
-            actor,
-            request.trust,
-            correlation_id,
-        );
-        Ok((target_tab, resp))
     }
 }

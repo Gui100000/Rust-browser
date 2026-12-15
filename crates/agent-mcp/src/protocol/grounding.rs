@@ -140,4 +140,15 @@ pub trait AsyncGroundingEndpoint: Send + Sync {
         &self,
         request: GroundingRequest,
     ) -> BoxFuture<'_, Result<GroundingResponse, AgentError>>;
+
+    /// Asynchronously executes a headless grounding request with explicit caller attribution and
+    /// optional correlation metadata for compliance audit and action logging.
+    fn ground_with_attribution(
+        &self,
+        request: GroundingRequest,
+        _actor: Option<ActorIdentity>,
+        _correlation_id: Option<String>,
+    ) -> BoxFuture<'_, Result<GroundingResponse, AgentError>> {
+        self.ground(request)
+    }
 }

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use browser_core::TabId;
+use browser_core::{ActorIdentity, TabId};
 use web_engine::WebEngineBackend;
 
 use crate::handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitGate};
@@ -9,9 +9,9 @@ use crate::orchestrator::SharedStateOrchestrator;
 
 use super::{
     AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface, CdpBridge,
-    CdpCommand, CdpResponse, GroundingEndpoint, GroundingRequest, GroundingResponse,
-    McpElicitationRequest, McpResourceSubscription, McpServerInterface, McpToolCall,
-    McpToolResponse,
+    CdpCommand, CdpResponse, ClientCapabilities, GroundingEndpoint, GroundingRequest,
+    GroundingResponse, McpElicitationRequest, McpResourceSubscription, McpServerInterface,
+    McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent, SubscriptionFilter,
 };
 
 /// Runtime-agnostic async adapter wrapping `Arc<std::sync::Mutex<SharedStateOrchestrator<E>>>`.
@@ -108,6 +108,60 @@ impl<E: WebEngineBackend> SyncOrchestratorAsyncAdapter<E> {
             Ok(gate.wait_until_resumed().await)
         })
     }
+
+    /// Asynchronously dispatches an inbound [`McpToolCall`] using the non-blocking MCP `2026-07-28`
+    /// [`McpToolOutcome`] contract.
+    pub fn call_tool_v2(
+        &self,
+        call: McpToolCall,
+    ) -> BoxFuture<'_, Result<McpToolOutcome, AgentError>> {
+        Box::pin(async move {
+            let mut guard = self.lock_orchestrator()?;
+            guard.call_tool_v2(call)
+        })
+    }
+
+    /// Updates negotiated MCP `2026-07-28` [`ClientCapabilities`] on the wrapped orchestrator.
+    pub fn set_client_capabilities(
+        &self,
+        capabilities: ClientCapabilities,
+    ) -> Result<(), AgentError> {
+        let mut guard = self.lock_orchestrator()?;
+        guard.set_client_capabilities(capabilities);
+        Ok(())
+    }
+
+    /// Validates a [`SubscriptionFilter`] against the wrapped orchestrator.
+    pub fn accepted_subscription_filter(
+        &self,
+        filter: &SubscriptionFilter,
+    ) -> Result<(), AgentError> {
+        let guard = self.lock_orchestrator()?;
+        guard.accepted_subscription_filter(filter)
+    }
+
+    /// Drains queued [`SubscriptionEvent`] values matching `filter` from the wrapped orchestrator.
+    pub fn drain_subscription_events(
+        &self,
+        filter: &SubscriptionFilter,
+    ) -> Result<Vec<SubscriptionEvent>, AgentError> {
+        let mut guard = self.lock_orchestrator()?;
+        Ok(guard.drain_subscription_events(filter))
+    }
+
+    /// Executes a headless grounding request with explicit caller attribution and optional
+    /// correlation ID on the wrapped orchestrator.
+    pub fn ground_with_attribution(
+        &self,
+        request: GroundingRequest,
+        actor: Option<ActorIdentity>,
+        correlation_id: Option<String>,
+    ) -> BoxFuture<'_, Result<GroundingResponse, AgentError>> {
+        Box::pin(async move {
+            let mut guard = self.lock_orchestrator()?;
+            guard.ground_with_attribution(request, actor, correlation_id)
+        })
+    }
 }
 
 impl<E: WebEngineBackend> AsyncMcpServerInterface for SyncOrchestratorAsyncAdapter<E> {
@@ -118,6 +172,19 @@ impl<E: WebEngineBackend> AsyncMcpServerInterface for SyncOrchestratorAsyncAdapt
         Box::pin(async move {
             let mut guard = self.lock_orchestrator()?;
             guard.handle_tool_call(call)
+        })
+    }
+
+    fn call_tool_v2(&self, call: McpToolCall) -> BoxFuture<'_, Result<McpToolOutcome, AgentError>> {
+        SyncOrchestratorAsyncAdapter::call_tool_v2(self, call)
+    }
+
+    fn set_client_capabilities(
+        &self,
+        capabilities: ClientCapabilities,
+    ) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async move {
+            SyncOrchestratorAsyncAdapter::set_client_capabilities(self, capabilities)
         })
     }
 
@@ -139,6 +206,24 @@ impl<E: WebEngineBackend> AsyncMcpServerInterface for SyncOrchestratorAsyncAdapt
             let mut guard = self.lock_orchestrator()?;
             guard.unsubscribe_resource(subscription_id)
         })
+    }
+
+    fn accepted_subscription_filter<'a>(
+        &'a self,
+        filter: &'a SubscriptionFilter,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(
+            async move { SyncOrchestratorAsyncAdapter::accepted_subscription_filter(self, filter) },
+        )
+    }
+
+    fn drain_subscription_events<'a>(
+        &'a self,
+        filter: &'a SubscriptionFilter,
+    ) -> BoxFuture<'a, Result<Vec<SubscriptionEvent>, AgentError>> {
+        Box::pin(
+            async move { SyncOrchestratorAsyncAdapter::drain_subscription_events(self, filter) },
+        )
     }
 
     fn pending_elicitation(
@@ -169,5 +254,14 @@ impl<E: WebEngineBackend> AsyncGroundingEndpoint for SyncOrchestratorAsyncAdapte
             let mut guard = self.lock_orchestrator()?;
             guard.ground(request)
         })
+    }
+
+    fn ground_with_attribution(
+        &self,
+        request: GroundingRequest,
+        actor: Option<ActorIdentity>,
+        correlation_id: Option<String>,
+    ) -> BoxFuture<'_, Result<GroundingResponse, AgentError>> {
+        SyncOrchestratorAsyncAdapter::ground_with_attribution(self, request, actor, correlation_id)
     }
 }

@@ -49,8 +49,9 @@ pub(crate) unsafe fn read_c_str_utf8<'a>(ptr: *const c_char) -> Result<&'a str, 
 /// [`browser_app_dispatch_pointer_click`](crate::browser_app_dispatch_pointer_click),
 /// [`browser_app_dismiss_overlay`](crate::browser_app_dismiss_overlay),
 /// [`browser_app_handoff_state_json`](crate::browser_app_handoff_state_json),
-/// [`browser_app_submit_preauth_decision`](crate::browser_app_submit_preauth_decision), or
-/// [`browser_app_accessibility_snapshot_json`](crate::browser_app_accessibility_snapshot_json)).
+/// [`browser_app_submit_preauth_decision`](crate::browser_app_submit_preauth_decision),
+/// [`browser_app_accessibility_snapshot_json`](crate::browser_app_accessibility_snapshot_json), or
+/// [`browser_app_dispatch_accessibility_action`](crate::browser_app_dispatch_accessibility_action)).
 ///
 /// Returns [`FfiStatus::NullPointer`] if `ptr` is null.
 ///

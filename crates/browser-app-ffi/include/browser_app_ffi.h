@@ -88,6 +88,14 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE ((uint32_t)1)
 #define BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED    ((uint32_t)2)
 
+/* Assistive accessibility action discriminants */
+#define BROWSER_APP_A11Y_ACTION_FOCUS            ((int32_t)0)
+#define BROWSER_APP_A11Y_ACTION_CLICK            ((int32_t)1)
+#define BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW ((int32_t)2)
+#define BROWSER_APP_A11Y_ACTION_SET_VALUE        ((int32_t)3)
+#define BROWSER_APP_A11Y_ACTION_EXPAND           ((int32_t)4)
+#define BROWSER_APP_A11Y_ACTION_COLLAPSE         ((int32_t)5)
+
 /* Explicit integer status codes */
 #define BROWSER_APP_FFI_OK                     ((int32_t)0)
 #define BROWSER_APP_FFI_ERR_NULL_POINTER       ((int32_t)1)
@@ -429,6 +437,35 @@ int32_t browser_app_get_agent_translation_override_json(
 int32_t browser_app_accessibility_snapshot_json(
     const BrowserAppHandle *handle,
     char **out_json
+);
+
+/**
+ * Dispatches an assistive-technology action (BROWSER_APP_A11Y_ACTION_*) against
+ * target_node_id in BrowserApp for Android TalkBack and iOS VoiceOver hosts.
+ *
+ * Fail-closed validation:
+ * - Returns BROWSER_APP_FFI_ERR_NULL_POINTER if handle or out_outcome_json is
+ *   NULL, or if action == BROWSER_APP_A11Y_ACTION_SET_VALUE and value_utf8 is
+ *   NULL.
+ * - Returns BROWSER_APP_FFI_ERR_INVALID_ARGUMENT if action is not a valid
+ *   BROWSER_APP_A11Y_ACTION_* discriminant.
+ * - Returns BROWSER_APP_FFI_ERR_INVALID_UTF8 if value_utf8 is non-NULL and
+ *   contains invalid UTF-8 bytes.
+ *
+ * For non-SetValue actions, value_utf8 may be NULL. For SetValue, an empty
+ * NUL-terminated string ("") is accepted to clear an editable control.
+ *
+ * On success, writes a heap-allocated NUL-terminated UTF-8 JSON outcome
+ * payload (containing outcome, focus_target, latest_announcement, and
+ * snapshot_revision) into *out_outcome_json. The caller owns the returned
+ * string and must free it with browser_app_string_free().
+ */
+int32_t browser_app_dispatch_accessibility_action(
+    BrowserAppHandle *handle,
+    uint64_t target_node_id,
+    int32_t action,
+    const char *value_utf8,
+    char **out_outcome_json
 );
 
 /**

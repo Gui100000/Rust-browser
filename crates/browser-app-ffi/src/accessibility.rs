@@ -1,13 +1,25 @@
-//! Assistive accessibility snapshot C-ABI entrypoint for mobile/desktop screen readers.
+//! Assistive accessibility snapshot and action-dispatch C-ABI entrypoints for mobile/desktop
+//! screen readers.
 
 use std::ffi::c_char;
 use std::ptr;
 
-use crate::string_ffi::write_json_string;
-use crate::types::{
-    BrowserAppHandle, FfiStatus, decode_color_scheme, decode_contrast, decode_reduced_motion,
-    run_ffi_boundary,
+use browser_core::TabId;
+use browser_ui::{
+    AccessibilityActionKind, InputEvent, InputOutcome, UiCommand, VIEWPORT_NODE_ID_BASE,
 };
+use serde_json::json;
+
+use crate::string_ffi::{read_c_str_utf8, write_json_string};
+use crate::types::{
+    BROWSER_APP_A11Y_ACTION_COLLAPSE, BROWSER_APP_A11Y_ACTION_EXPAND,
+    BROWSER_APP_A11Y_ACTION_FOCUS, BROWSER_APP_A11Y_ACTION_SET_VALUE, BrowserAppHandle,
+    FfiAccessibilityAction, FfiStatus, decode_accessibility_action, decode_color_scheme,
+    decode_contrast, decode_reduced_motion, run_ffi_boundary,
+};
+
+/// Base offset matching `AccessKitBridge::TAB_NODE_BASE` for per-tab tree item node IDs.
+const TAB_NODE_BASE: u64 = 1_000_000;
 
 /// Serializes the current [`browser_ui::AccessibilitySnapshot`] (chrome landmarks, tab tree,
 /// URL bar, handoff switch, active safety prompt, live-region announcements, and mounted web
@@ -44,6 +56,167 @@ pub unsafe extern "C" fn browser_app_accessibility_snapshot_json(
         let snapshot = handle_ref.app.ui().accessibility_snapshot();
         // SAFETY: `out_json` was verified non-null and writable.
         unsafe { write_json_string(serde_json::to_string(&snapshot), out_json) }
+    })
+}
+
+/// Dispatches an assistive-technology action (`Focus`, `Click`, `ScrollIntoView`, `SetValue`,
+/// `Expand`, or `Collapse`) against `target_node_id` in [`browser_app::BrowserApp`].
+///
+/// Validates all pointers, action discriminants (`BROWSER_APP_A11Y_ACTION_*`), and UTF-8 strings
+/// fail-closed before mutating state:
+/// - Returns [`FfiStatus::NullPointer`] if `handle` or `out_outcome_json` is null, or if
+///   `action == BROWSER_APP_A11Y_ACTION_SET_VALUE` and `value_utf8` is null.
+/// - Returns [`FfiStatus::InvalidArgument`] if `action` is not a known
+///   `BROWSER_APP_A11Y_ACTION_*` discriminant.
+/// - Returns [`FfiStatus::InvalidUtf8`] if `value_utf8` is non-null and not valid UTF-8.
+///
+/// For non-`SetValue` actions, `value_utf8` may be null. For `SetValue`, an empty NUL-terminated
+/// string (`""`) is accepted to clear an editable control. Active modal safety prompts continue to
+/// block background viewport and tab-tree actions fail-closed.
+///
+/// On success, writes a heap-allocated UTF-8 JSON outcome payload containing `consumed`, `action`,
+/// `target_node_id`, `outcome`, `focus_target`, `latest_announcement`, and `snapshot_revision`
+/// into `out_outcome_json` that the caller must free with
+/// [`browser_app_string_free`](crate::browser_app_string_free).
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid, exclusively borrowed pointer from
+///   [`browser_app_create`](crate::browser_app_create).
+/// - `value_utf8` must be null or point to a valid NUL-terminated C string.
+/// - `out_outcome_json` must be null or a valid, writable pointer to a `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_dispatch_accessibility_action(
+    handle: *mut BrowserAppHandle,
+    target_node_id: u64,
+    action: i32,
+    value_utf8: *const c_char,
+    out_outcome_json: *mut *mut c_char,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if out_outcome_json.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `out_outcome_json` was verified non-null and writable per the safety contract.
+        unsafe {
+            *out_outcome_json = ptr::null_mut();
+        }
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+
+        if !(BROWSER_APP_A11Y_ACTION_FOCUS..=BROWSER_APP_A11Y_ACTION_COLLAPSE).contains(&action) {
+            return FfiStatus::InvalidArgument;
+        }
+
+        let decoded_value = if action == BROWSER_APP_A11Y_ACTION_SET_VALUE {
+            if value_utf8.is_null() {
+                return FfiStatus::NullPointer;
+            }
+            // SAFETY: `value_utf8` was verified non-null and points to a NUL-terminated C string.
+            let text = match unsafe { read_c_str_utf8(value_utf8) } {
+                Ok(text) => text.to_owned(),
+                Err(status) => return status,
+            };
+            Some(text)
+        } else if !value_utf8.is_null() {
+            // Fail closed on corrupt non-UTF-8 strings even for actions that ignore `value_utf8`.
+            // SAFETY: `value_utf8` was verified non-null and points to a NUL-terminated C string.
+            if let Err(status) = unsafe { read_c_str_utf8(value_utf8) } {
+                return status;
+            }
+            None
+        } else {
+            None
+        };
+
+        let (decoded_action, action_name) = match decode_accessibility_action(action, decoded_value)
+        {
+            Ok(decoded) => decoded,
+            Err(status) => return status,
+        };
+
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+
+        let outcome = match decoded_action {
+            FfiAccessibilityAction::Focus => {
+                handle_ref
+                    .app
+                    .handle_input_command(InputEvent::AccessibilityAction {
+                        target_node_id,
+                        action: AccessibilityActionKind::Focus,
+                    })
+            }
+            FfiAccessibilityAction::Click => {
+                handle_ref
+                    .app
+                    .handle_input_command(InputEvent::AccessibilityAction {
+                        target_node_id,
+                        action: AccessibilityActionKind::Click,
+                    })
+            }
+            FfiAccessibilityAction::ScrollIntoView => {
+                handle_ref
+                    .app
+                    .handle_input_command(InputEvent::AccessibilityAction {
+                        target_node_id,
+                        action: AccessibilityActionKind::ScrollIntoView,
+                    })
+            }
+            FfiAccessibilityAction::SetValue(value) => {
+                handle_ref
+                    .app
+                    .handle_input_command(InputEvent::AccessibilityAction {
+                        target_node_id,
+                        action: AccessibilityActionKind::SetValue { value },
+                    })
+            }
+            FfiAccessibilityAction::Expand | FfiAccessibilityAction::Collapse => {
+                let expand = action == BROWSER_APP_A11Y_ACTION_EXPAND;
+                if handle_ref.app.ui().active_safety_prompt().is_some() {
+                    InputOutcome::Unhandled
+                } else if (TAB_NODE_BASE..VIEWPORT_NODE_ID_BASE).contains(&target_node_id) {
+                    let tab_id = TabId(target_node_id - TAB_NODE_BASE);
+                    if handle_ref.app.set_tab_expanded(tab_id, expand).is_ok() {
+                        InputOutcome::Command(UiCommand::ToggleTabExpanded {
+                            tab_id,
+                            expanded: expand,
+                        })
+                    } else {
+                        InputOutcome::Unhandled
+                    }
+                } else {
+                    handle_ref
+                        .app
+                        .handle_input_command(InputEvent::AccessibilityAction {
+                            target_node_id,
+                            action: AccessibilityActionKind::Click,
+                        })
+                }
+            }
+        };
+
+        handle_ref.sync_ui_tabs_with_overrides();
+        let snapshot = handle_ref.app.ui().accessibility_snapshot();
+        let next_revision = handle_ref
+            .accessibility_snapshot_revision
+            .saturating_add(1)
+            .max(snapshot.latest_announcement.sequence);
+        handle_ref.accessibility_snapshot_revision = next_revision;
+
+        let payload = json!({
+            "consumed": !matches!(outcome, InputOutcome::Unhandled),
+            "action": action_name,
+            "target_node_id": target_node_id,
+            "outcome": outcome,
+            "focus_target": snapshot.focus.active_target,
+            "latest_announcement": snapshot.latest_announcement,
+            "snapshot_revision": next_revision,
+        });
+
+        // SAFETY: `out_outcome_json` was verified non-null and writable.
+        unsafe { write_json_string(serde_json::to_string(&payload), out_outcome_json) }
     })
 }
 

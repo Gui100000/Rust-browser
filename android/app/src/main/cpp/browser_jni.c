@@ -382,6 +382,41 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeAccessibilitySnapshotJson(
     return consume_ffi_json(env, status, out_json);
 }
 
+JNIEXPORT jstring JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchAccessibilityAction(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jlong target_node_id,
+    jint action,
+    jstring value
+) {
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL || target_node_id < 0 || action < 0) {
+        return NULL;
+    }
+    const char *value_utf8 = NULL;
+    if (value != NULL) {
+        value_utf8 = (*env)->GetStringUTFChars(env, value, NULL);
+        if (value_utf8 == NULL) {
+            return NULL;
+        }
+    }
+    char *out_json = NULL;
+    int32_t status = browser_app_dispatch_accessibility_action(
+        ptr,
+        (uint64_t)target_node_id,
+        (int32_t)action,
+        value_utf8,
+        &out_json
+    );
+    if (value != NULL && value_utf8 != NULL) {
+        (*env)->ReleaseStringUTFChars(env, value, value_utf8);
+    }
+    return consume_ffi_json(env, status, out_json);
+}
+
 JNIEXPORT jint JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeSetMediaPreferences(
     JNIEnv *env,

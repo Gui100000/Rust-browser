@@ -164,8 +164,9 @@ pub use translation_ui::{
 #[cfg(feature = "gui-wgpu")]
 pub use wgpu_host::{
     AccessKitForwardingSink, ChromeDrawerInputState, ChromeRenderAction, ChromeRenderResult,
-    DesktopAccessKitAdapter, RecordingAccessKitSink, ViewportSurfaceBinding, ViewportTextureStore,
-    WgpuEguiUiHost, WgpuHostConfig, WgpuHostError, render_desktop_chrome,
+    DesktopAccessKitAdapter, DesktopLoopCallbackEvent, RecordingAccessKitSink,
+    ViewportSurfaceBinding, ViewportTextureStore, WgpuEguiUiHost, WgpuHostConfig, WgpuHostError,
+    WgpuHostProxy, render_desktop_chrome,
 };
 #[cfg(all(
     feature = "gui-wgpu",

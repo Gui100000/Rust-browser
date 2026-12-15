@@ -463,6 +463,36 @@ fn render_ai_inspector_drawer(
         });
     });
 
+    let available_channels = shell.ai_inspector().available_bridge_channels();
+    if !available_channels.is_empty() {
+        let mut selected = shell
+            .ai_inspector()
+            .active_bridge_channel()
+            .unwrap_or("")
+            .to_owned();
+        ui.horizontal(|ui| {
+            ui.label("Bridge Channel:");
+            egui::ComboBox::from_id_salt("ai_inspector_bridge_channel")
+                .selected_text(if selected.is_empty() {
+                    "None"
+                } else {
+                    selected.as_str()
+                })
+                .show_ui(ui, |ui| {
+                    for channel in &available_channels {
+                        if ui
+                            .selectable_value(&mut selected, channel.clone(), channel)
+                            .changed()
+                        {
+                            shell
+                                .ai_inspector_mut()
+                                .set_selected_bridge_channel(Some(selected.clone()));
+                        }
+                    }
+                });
+        });
+    }
+
     ui.add_space(6.0);
     ui.label("Inject Human Steering Directive");
     let mut directive = shell.ai_inspector().directive_draft.clone();
@@ -781,6 +811,33 @@ fn render_action_log_drawer(
             shell.push_action_log_command(cmd);
         }
     });
+
+    if let (Some(format), Some(payload)) = (
+        shell.action_log_viewer().last_export_format,
+        shell.action_log_viewer().last_export_payload.clone(),
+    ) {
+        let format_label = match format {
+            ActionLogFileFormat::Json => "JSON",
+            ActionLogFileFormat::Ndjson => "NDJSON",
+        };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong(format!(
+                "Last Export ({format_label}, {} bytes)",
+                payload.len()
+            ));
+            if ui.small_button("Clear").clicked() {
+                shell.action_log_viewer_mut().clear_last_export();
+            }
+        });
+        let mut preview = payload;
+        ui.add(
+            egui::TextEdit::multiline(&mut preview)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .interactive(false),
+        );
+    }
 
     ui.separator();
     let entries: Vec<(u64, ActionActorSegment, String, String, bool)> = shell

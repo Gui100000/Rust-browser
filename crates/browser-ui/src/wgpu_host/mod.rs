@@ -20,6 +20,8 @@ pub mod chrome;
 pub mod drawers;
 /// Right-hand collapsible Post-Capture Media Editor and File Metadata Inspector drawers.
 pub(crate) mod media_and_metadata;
+/// Thread-safe [`WgpuHostProxy`] and single-use `winit 0.30` desktop event-loop runner.
+pub mod runner;
 /// Right-hand collapsible Dual/Secondary Per-Tab Context controls drawer.
 pub(crate) mod tab_context;
 /// Zero-copy `wgpu 30` GPU texture registration and CPU RGBA8 upload fallback for the web viewport.
@@ -51,6 +53,9 @@ pub use self::chrome::{
     ChromeRenderAction, ChromeRenderResult, apply_desktop_theme, render_desktop_chrome,
 };
 pub use self::drawers::ChromeDrawerInputState;
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+pub(crate) use self::runner::should_dispatch_frame_actions;
+pub use self::runner::{DesktopLoopCallbackEvent, WgpuHostProxy};
 pub use self::viewport::{ViewportSurfaceBinding, ViewportTextureStore};
 
 /// Maximum number of recorded [`UiHostEvent`] values retained in [`WgpuEguiUiHost`]'s ring buffer.
@@ -58,7 +63,7 @@ const MAX_RECORDED_EVENTS: usize = 256;
 
 /// Sanitizes a display scale factor into `[1.0, 10.0]`, replacing non-finite values with `1.0`.
 #[must_use]
-fn sanitize_scale_factor(scale_factor: f32) -> f32 {
+pub(super) fn sanitize_scale_factor(scale_factor: f32) -> f32 {
     if scale_factor.is_finite() {
         scale_factor.clamp(1.0, 10.0)
     } else {
@@ -135,14 +140,14 @@ impl From<accesskit_winit::Event> for WgpuHostEvent {
 
 /// Live desktop GPU surface state owned by [`WgpuEguiUiHost`] while attached to a `winit` window.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-struct DesktopGpuSurface {
-    window: std::sync::Arc<winit::window::Window>,
+pub(super) struct DesktopGpuSurface {
+    pub(super) window: std::sync::Arc<winit::window::Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
     egui_renderer: egui_wgpu::Renderer,
-    egui_state: egui_winit::State,
+    pub(super) egui_state: egui_winit::State,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -165,7 +170,7 @@ impl fmt::Debug for DesktopGpuSurface {
 /// Because [`WgpuEguiUiHost`] carries `PhantomData<Rc<()>>`, the compiler statically guarantees
 /// it cannot be moved across threads or shared via `Arc`.
 pub struct WgpuEguiUiHost {
-    config: WgpuHostConfig,
+    pub(super) config: WgpuHostConfig,
     attachment: SurfaceAttachmentState,
     event_loop_generation: u64,
     attach_count: u64,
@@ -175,11 +180,11 @@ pub struct WgpuEguiUiHost {
     shut_down: bool,
     egui_ctx: egui::Context,
     viewport_textures: ViewportTextureStore,
-    accesskit_adapter: DesktopAccessKitAdapter,
+    pub(super) accesskit_adapter: DesktopAccessKitAdapter,
     drawer_state: ChromeDrawerInputState,
     recorded_events: VecDeque<UiHostEvent>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    gpu_surface: Option<DesktopGpuSurface>,
+    pub(super) gpu_surface: Option<DesktopGpuSurface>,
     _main_thread_marker: PhantomData<Rc<()>>,
 }
 
@@ -439,7 +444,7 @@ impl WgpuEguiUiHost {
         self.recorded_events.drain(..).collect()
     }
 
-    fn record_event(&mut self, event: UiHostEvent) {
+    pub(super) fn record_event(&mut self, event: UiHostEvent) {
         if self.recorded_events.len() >= MAX_RECORDED_EVENTS {
             self.recorded_events.pop_front();
         }
@@ -461,7 +466,7 @@ impl WgpuEguiUiHost {
     /// Initializes the live `winit` window, `wgpu 30` surface/device/queue, `egui_wgpu::Renderer`,
     /// `egui_winit::State`, and `accesskit_winit::Adapter` inside an active `winit` event loop.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn initialize_desktop_surface(
+    pub(super) fn initialize_desktop_surface(
         &mut self,
         event_loop: &winit::event_loop::ActiveEventLoop,
         proxy: winit::event_loop::EventLoopProxy<WgpuHostEvent>,
@@ -579,7 +584,7 @@ impl WgpuEguiUiHost {
 
     /// Renders and presents one desktop frame onto the attached `wgpu 30` surface.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn render_desktop_gpu_frame(
+    pub(super) fn render_desktop_gpu_frame(
         &mut self,
         shell: &mut HeadlessUiShell,
     ) -> Result<ChromeRenderResult, WgpuHostError> {
@@ -695,40 +700,6 @@ impl WgpuEguiUiHost {
         gpu.queue.present(output_frame);
         Ok(render_result)
     }
-
-    /// Runs the single-use main-thread `winit 0.30` event loop driving this [`WgpuEguiUiHost`].
-    ///
-    /// Invokes `on_frame_actions` whenever interactive chrome controls emit [`ChromeRenderAction`]s.
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub fn run_desktop_event_loop<F>(
-        &mut self,
-        shell: &mut HeadlessUiShell,
-        mut on_frame_actions: F,
-    ) -> Result<(), WgpuHostError>
-    where
-        F: FnMut(&mut HeadlessUiShell, &[ChromeRenderAction]),
-    {
-        let event_loop = winit::event_loop::EventLoop::<WgpuHostEvent>::with_user_event()
-            .build()
-            .map_err(|err| WgpuHostError::EventLoopCreation(err.to_string()))?;
-        let proxy = event_loop.create_proxy();
-
-        let mut runner = DesktopEventLoopRunner {
-            host: self,
-            shell,
-            proxy,
-            on_frame_actions: &mut on_frame_actions,
-            init_error: None,
-        };
-        event_loop
-            .run_app(&mut runner)
-            .map_err(|err| WgpuHostError::EventLoopCreation(err.to_string()))?;
-
-        if let Some(err) = runner.init_error {
-            return Err(err);
-        }
-        Ok(())
-    }
 }
 
 impl UiHost for WgpuEguiUiHost {
@@ -806,137 +777,6 @@ impl UiHost for WgpuEguiUiHost {
     fn graphics_profile(&self) -> GraphicsStackProfile {
         self.config.graphics_profile
     }
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-struct DesktopEventLoopRunner<'a, F> {
-    host: &'a mut WgpuEguiUiHost,
-    shell: &'a mut HeadlessUiShell,
-    proxy: winit::event_loop::EventLoopProxy<WgpuHostEvent>,
-    on_frame_actions: &'a mut F,
-    init_error: Option<WgpuHostError>,
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-impl<F> winit::application::ApplicationHandler<WgpuHostEvent> for DesktopEventLoopRunner<'_, F>
-where
-    F: FnMut(&mut HeadlessUiShell, &[ChromeRenderAction]),
-{
-    fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-        if let Err(err) =
-            self.host
-                .initialize_desktop_surface(event_loop, self.proxy.clone(), self.shell)
-        {
-            self.init_error = Some(err);
-            event_loop.exit();
-        }
-    }
-
-    fn user_event(
-        &mut self,
-        event_loop: &winit::event_loop::ActiveEventLoop,
-        event: WgpuHostEvent,
-    ) {
-        match event {
-            WgpuHostEvent::UiCommand(UiHostCommand::Shutdown) => {
-                self.host
-                    .accesskit_adapter
-                    .detach_accessibility_adapter(self.shell);
-                let _ = self.host.apply_command(UiHostCommand::Shutdown);
-                event_loop.exit();
-            }
-            WgpuHostEvent::UiCommand(UiHostCommand::DetachSurface) => {
-                self.host
-                    .accesskit_adapter
-                    .detach_accessibility_adapter(self.shell);
-                let _ = self.host.detach_surface();
-            }
-            WgpuHostEvent::UiCommand(UiHostCommand::AttachSurface { viewport, stack }) => {
-                self.host.config.graphics_profile = stack;
-                self.host.config.initial_viewport = viewport;
-                if let Err(err) =
-                    self.host
-                        .initialize_desktop_surface(event_loop, self.proxy.clone(), self.shell)
-                {
-                    self.init_error = Some(err);
-                }
-            }
-            WgpuHostEvent::UiCommand(other) => {
-                let _ = self.host.apply_command(other);
-            }
-            WgpuHostEvent::AccessKit(ak_event) => match ak_event.window_event {
-                accesskit_winit::WindowEvent::InitialTreeRequested => {
-                    let snapshot = self.shell.accessibility_snapshot();
-                    let _ = self.host.accesskit_adapter.push_initial_tree(&snapshot);
-                }
-                accesskit_winit::WindowEvent::AccessibilityDeactivated => {
-                    self.host
-                        .accesskit_adapter
-                        .detach_accessibility_adapter(self.shell);
-                }
-                accesskit_winit::WindowEvent::ActionRequested(_) => {
-                    if let Some(gpu) = &self.host.gpu_surface {
-                        gpu.window.request_redraw();
-                    }
-                }
-            },
-        }
-    }
-
-    fn window_event(
-        &mut self,
-        event_loop: &winit::event_loop::ActiveEventLoop,
-        _window_id: winit::window::WindowId,
-        event: winit::event::WindowEvent,
-    ) {
-        if let Some(gpu) = self.host.gpu_surface.as_mut() {
-            let response = gpu.egui_state.on_window_event(&gpu.window, &event);
-            if response.repaint {
-                gpu.window.request_redraw();
-            }
-        }
-
-        match event {
-            winit::event::WindowEvent::CloseRequested => {
-                self.host.record_event(UiHostEvent::WindowCloseRequested);
-                self.host
-                    .accesskit_adapter
-                    .detach_accessibility_adapter(self.shell);
-                let _ = self.host.detach_surface();
-                event_loop.exit();
-            }
-            winit::event::WindowEvent::Resized(new_size) => {
-                if let Some(gpu) = self.host.gpu_surface.as_mut() {
-                    let scale = sanitize_scale_factor(gpu.window.scale_factor() as f32);
-                    let logical_w = ((new_size.width as f32) / scale).round().max(1.0) as u32;
-                    let logical_h = ((new_size.height as f32) / scale).round().max(1.0) as u32;
-                    let _ = self.host.apply_command(UiHostCommand::UpdateViewport {
-                        viewport: ViewportSize::new(logical_w, logical_h, scale),
-                    });
-                }
-            }
-            winit::event::WindowEvent::RedrawRequested => {
-                if let Ok(frame_result) = self.host.render_desktop_gpu_frame(self.shell)
-                    && should_dispatch_frame_actions(&frame_result, self.shell)
-                {
-                    (self.on_frame_actions)(self.shell, &frame_result.actions);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Returns `true` when the desktop event loop should invoke the application coordinator callback
-/// for a rendered frame: either high-level [`ChromeRenderAction`] items were emitted or the live
-/// [`HeadlessUiShell`] queued one or more [`crate::ShellActionCommand`] items.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[must_use]
-pub(crate) fn should_dispatch_frame_actions(
-    frame_result: &ChromeRenderResult,
-    shell: &HeadlessUiShell,
-) -> bool {
-    !frame_result.actions.is_empty() || !shell.pending_shell_commands().is_empty()
 }
 
 /// Pure-Rust, zero-`unsafe` future poller for one-shot `wgpu` initialization futures

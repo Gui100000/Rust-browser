@@ -8,7 +8,8 @@ use browser_core::{
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, HostBridgeState, InputEvent,
     InputOutcome, PreAuthDecisionCommand, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind,
-    ShellActionCommand, SurfaceAttachmentState, UiCommand, UiHostCommand, UiHostEvent, UiShell,
+    SafetyPromptModel, ShellActionCommand, SurfaceAttachmentState, UiCommand, UiHostCommand,
+    UiHostEvent, UiShell,
 };
 use web_engine::{
     LayoutViewport, MediaQueryContext, PreferredColorScheme, PreferredContrast,
@@ -132,7 +133,12 @@ impl BrowserApp {
                             .tabs
                             .set_tab_state(active_tab_id, TabState::WaitingForHuman);
                     }
-                    self.ui.sync_handoff(self.orchestrator.handoff().state());
+                    let handoff_state = self.orchestrator.handoff().state();
+                    self.ui.sync_handoff(handoff_state);
+                    if let HandoffState::WaitingForHuman { reason, .. } = handoff_state {
+                        self.ui
+                            .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
+                    }
                     self.ui.sync_tabs(&self.tabs.list_tabs());
                     self.sync_active_tab_navigation_state();
                 }

@@ -664,3 +664,187 @@ fn desktop_chrome_surfaces_polite_status_announcement_without_panicking() {
     output.textures_delta.clear();
     assert!(!output.shapes.is_empty());
 }
+
+fn find_text_center_in_shapes(
+    shapes: &[egui::epaint::ClippedShape],
+    label: &str,
+) -> Option<egui::Pos2> {
+    fn walk_shape(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.rect.center().to_vec2())
+            }
+            egui::epaint::Shape::Vec(children) => {
+                children.iter().find_map(|child| walk_shape(child, label))
+            }
+            _ => None,
+        }
+    }
+    shapes
+        .iter()
+        .find_map(|clipped| walk_shape(&clipped.shape, label))
+}
+
+fn click_top_bar_button(
+    host: &mut WgpuEguiUiHost,
+    shell: &mut HeadlessUiShell,
+    label: &str,
+) -> super::ChromeRenderResult {
+    let (mut measure_out, _) = host.render_chrome_frame(shell, desktop_raw_input(1600.0, 900.0));
+    let center = find_text_center_in_shapes(&measure_out.shapes, label)
+        .unwrap_or_else(|| panic!("expected top-bar button '{label}' to be rendered"));
+    measure_out.textures_delta.clear();
+
+    let mut press_input = desktop_raw_input(1600.0, 900.0);
+    press_input.events.push(egui::Event::PointerMoved(center));
+    press_input.events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut press_out, _) = host.render_chrome_frame(shell, press_input);
+    press_out.textures_delta.clear();
+
+    let mut release_input = desktop_raw_input(1600.0, 900.0);
+    release_input.events.push(egui::Event::PointerMoved(center));
+    release_input.events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut release_out, result) = host.render_chrome_frame(shell, release_input);
+    release_out.textures_delta.clear();
+    result
+}
+
+#[test]
+fn wgpu_host_proxy_is_send_sync_clone_and_forwards_commands_fifo() {
+    fn assert_thread_safe<T: Clone + Send + Sync>() {}
+    assert_thread_safe::<super::WgpuHostProxy>();
+
+    let proxy = super::WgpuHostProxy::recording();
+    let worker_proxy = proxy.clone();
+    let handle = std::thread::spawn(move || {
+        worker_proxy
+            .send_command(UiHostCommand::AttachSurface {
+                viewport: ViewportSize::new(1280, 800, 1.0),
+                stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+            })
+            .expect("attach send should succeed");
+        worker_proxy
+            .send_command(UiHostCommand::DetachSurface)
+            .expect("detach send should succeed");
+    });
+    handle.join().expect("worker thread should finish");
+
+    let commands = proxy.drain_recorded_commands();
+    assert_eq!(commands.len(), 2);
+    assert!(matches!(commands[0], UiHostCommand::AttachSurface { .. }));
+    assert_eq!(commands[1], UiHostCommand::DetachSurface);
+
+    let mut host = WgpuEguiUiHost::default();
+    for cmd in commands {
+        let _ = host.apply_command(cmd).expect("command should apply");
+    }
+    assert_eq!(host.attachment_state(), SurfaceAttachmentState::Detached);
+    assert_eq!(host.event_loop_generation(), 1);
+}
+
+#[test]
+fn desktop_chrome_headless_button_emits_headless_grounding_mode() {
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = sample_desktop_shell();
+    shell.sync_handoff(HandoffState::Active {
+        mode: ControlMode::HumanGui,
+    });
+
+    let result = click_top_bar_button(&mut host, &mut shell, "Headless");
+    assert!(
+        result
+            .actions
+            .contains(&ChromeRenderAction::RequestControlMode(
+                ControlMode::HeadlessGrounding,
+            )),
+        "expected Headless button click to emit RequestControlMode(HeadlessGrounding), got {:?}",
+        result.actions
+    );
+}
+
+#[test]
+fn desktop_chrome_utility_and_ctx_buttons_replace_media_and_metadata_drawers_same_frame() {
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = sample_desktop_shell();
+
+    for (label, expected_drawer) in [
+        ("Log", Some(BrowserDrawerKind::ActionLog)),
+        ("AI", Some(BrowserDrawerKind::AiInspector)),
+        ("DL", Some(BrowserDrawerKind::Downloads)),
+        ("Hist", Some(BrowserDrawerKind::History)),
+        ("BM", Some(BrowserDrawerKind::Bookmarks)),
+        ("Ctx", None),
+    ] {
+        // 1. Replace an open Media Editor drawer on the same frame
+        shell.close_drawer();
+        shell.close_tab_context_panel();
+        host.drawer_state_mut().settings_open = false;
+        host.drawer_state_mut().media_editor_open = true;
+        host.drawer_state_mut().metadata_inspector_open = false;
+
+        let res = click_top_bar_button(&mut host, &mut shell, label);
+        assert!(res.right_drawer_visible);
+        assert!(!host.drawer_state_mut().media_editor_open);
+        assert!(!host.drawer_state_mut().metadata_inspector_open);
+        assert!(!host.drawer_state_mut().settings_open);
+        if let Some(drawer) = expected_drawer {
+            assert_eq!(shell.active_drawer(), Some(drawer));
+            assert!(!shell.is_tab_context_panel_open());
+        } else {
+            assert!(shell.is_tab_context_panel_open());
+        }
+
+        // 2. Replace an open Metadata Inspector drawer on the same frame
+        shell.close_drawer();
+        shell.close_tab_context_panel();
+        host.drawer_state_mut().settings_open = false;
+        host.drawer_state_mut().media_editor_open = false;
+        host.drawer_state_mut().metadata_inspector_open = true;
+
+        let res = click_top_bar_button(&mut host, &mut shell, label);
+        assert!(res.right_drawer_visible);
+        assert!(!host.drawer_state_mut().media_editor_open);
+        assert!(!host.drawer_state_mut().metadata_inspector_open);
+        assert!(!host.drawer_state_mut().settings_open);
+        if let Some(drawer) = expected_drawer {
+            assert_eq!(shell.active_drawer(), Some(drawer));
+            assert!(!shell.is_tab_context_panel_open());
+        } else {
+            assert!(shell.is_tab_context_panel_open());
+        }
+    }
+}
+
+#[test]
+fn wgpu_host_handle_window_resized_updates_viewport_and_invokes_callback() {
+    let mut host = WgpuEguiUiHost::default();
+    let _ = host
+        .attach_surface(ViewportSize::new(1280, 800, 1.0))
+        .expect("attach should succeed");
+
+    let mut observed = None;
+    let computed = host.handle_window_resized(2560, 1600, 2.0, |viewport| {
+        observed = Some(viewport);
+    });
+
+    assert_eq!(computed, ViewportSize::new(1280, 800, 2.0));
+    assert_eq!(observed, Some(ViewportSize::new(1280, 800, 2.0)));
+    assert_eq!(
+        host.attachment_state(),
+        SurfaceAttachmentState::Attached {
+            viewport: ViewportSize::new(1280, 800, 2.0),
+            scale_factor: 2.0,
+            stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+        }
+    );
+}

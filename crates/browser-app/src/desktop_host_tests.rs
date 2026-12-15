@@ -2,15 +2,22 @@
 //! bidirectional state sync, error redaction, and AccessKit preservation across
 //! [`super::process_desktop_frame`] and [`super::sync_shell_from_app`].
 
-use browser_core::action_log::{ActionLogFilter, ActionOutcome, ActionSeverity};
+use agent_mcp::{BridgeChannelId, BridgeMessageRequest, ParticipantDescriptor, ParticipantRole};
+use browser_core::action_log::{
+    ActionActorSegment, ActionLogFileFormat, ActionLogFilter, ActionOutcome, ActionSeverity,
+    BrowserActionLogEntry,
+};
 use browser_core::{
-    AgentAutonomyLevel, BrowserConfig, ExecutionMode, TabManager, TrustLevel, ViewportSize,
+    AgentAutonomyLevel, BrowserConfig, ControlMode, ExecutionMode, HandoffReason, HandoffState,
+    TabManager, TabState, TrustLevel, ViewportSize,
 };
 use browser_ui::{
     ActionLogCommand, AgentTranslationOverrideMode, AiInspectorCommand, BrowserControlCommand,
     ChatModerationAction, ChatModerationCommand, ChromeRenderAction, FileMetadataInspectorCommand,
-    GranularSettingsModel, HeadlessUiShell, PostCaptureMediaEditCommand, ShellActionCommand,
-    TabContextCommand, TranslationOverrideCommand, UiShell,
+    GranularSettingsModel, HeadlessUiShell, InputEvent, PostCaptureMediaEditCommand,
+    SafeAreaInsets, SafetyPromptActionKind, ShellActionCommand, SurfaceAttachmentState,
+    TabContextCommand, TranslationOverrideCommand, UiHost, UiHostCommand, UiShell, WgpuEguiUiHost,
+    WgpuHostProxy,
 };
 use web_engine::{PreferredContrast, PreferredReducedMotion};
 
@@ -40,36 +47,36 @@ fn desktop_navigation_and_tab_actions_persist_across_sync() {
     // 1. Open new tab + navigate via live_shell BrowserControl commands (empty ChromeRenderAction slice)
     let _ = live_shell.new_tab();
     let _ = live_shell.navigate_to_url("https://www.rust-lang.org");
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert_eq!(app.tabs().list_tabs().len(), 2);
     assert_eq!(live_shell.tab_tree().nodes.len(), 2);
     assert_eq!(live_shell.url_bar().value, "https://www.rust-lang.org");
 
     // 2. Navigate to second URL -> back/forward/reload/stop
     let _ = live_shell.navigate_to_url("https://crates.io");
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert_eq!(live_shell.url_bar().value, "https://crates.io");
     assert!(live_shell.navigation_state().can_go_back);
 
     let _ = live_shell.navigate_back();
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert_eq!(live_shell.url_bar().value, "https://www.rust-lang.org");
     assert!(live_shell.navigation_state().can_go_forward);
 
     let _ = live_shell.navigate_forward();
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert_eq!(live_shell.url_bar().value, "https://crates.io");
 
     let _ = live_shell.reload_page();
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     let _ = live_shell.stop_loading();
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(!live_shell.navigation_state().is_loading);
 
     // 3. Close the second tab and confirm first tab remains active
     let active_id = app.tabs().active_tab().expect("active tab").id;
     let _ = live_shell.close_tab(active_id);
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert_eq!(app.tabs().list_tabs().len(), 1);
     assert_eq!(live_shell.tab_tree().nodes.len(), 1);
 
@@ -99,6 +106,7 @@ fn desktop_settings_update_persists_all_fields_and_propagates_wcag_media_prefere
         &[ChromeRenderAction::UpdateSettings(Box::new(
             updated.clone(),
         ))],
+        None,
     );
 
     assert_eq!(app.ui().settings(), &updated);
@@ -125,7 +133,7 @@ fn desktop_browsing_store_mutations_remove_bookmarks_history_and_downloads() {
 
     // Seed bookmark, history, and download through BrowserApp
     let _ = live_shell.navigate_to_url("https://doc.rust-lang.org");
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
 
     let _bm = app
         .add_bookmark("https://doc.rust-lang.org", "Rust Docs", "Reference")
@@ -156,6 +164,7 @@ fn desktop_browsing_store_mutations_remove_bookmarks_history_and_downloads() {
             ChromeRenderAction::RemoveHistoryEntry(history_id),
             ChromeRenderAction::RemoveDownload(download_id),
         ],
+        None,
     );
     assert!(live_shell.bookmarks().entries.is_empty());
     assert!(live_shell.history().entries.is_empty());
@@ -163,13 +172,14 @@ fn desktop_browsing_store_mutations_remove_bookmarks_history_and_downloads() {
 
     // Record another history visit and test ClearHistory
     let _ = live_shell.navigate_to_url("https://www.rust-lang.org");
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(!live_shell.history().entries.is_empty());
 
     process_desktop_frame(
         &mut app,
         &mut live_shell,
         &[ChromeRenderAction::ClearHistory],
+        None,
     );
     assert!(live_shell.history().entries.is_empty());
 }
@@ -182,7 +192,7 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
     let _ = live_shell
         .set_agent_translation_override_language("fr")
         .expect("valid BCP-47 tag");
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert_eq!(
         live_shell.translation_override().active_mode,
         AgentTranslationOverrideMode::UserRequestedLanguage("fr".to_owned())
@@ -190,7 +200,7 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
 
     // Reset to default English
     let _ = live_shell.set_agent_translation_override_default_english();
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert_eq!(
         live_shell.translation_override().active_mode,
         AgentTranslationOverrideMode::DefaultEnglish
@@ -203,7 +213,7 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
         reason: Some("rate limit".to_owned()),
         intended_trust: TrustLevel::UserDirect,
     });
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(
         live_shell
             .ai_inspector()
@@ -218,7 +228,7 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
         reason: Some("spam".to_owned()),
         intended_trust: TrustLevel::UserDirect,
     });
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(
         live_shell
             .ai_inspector()
@@ -233,7 +243,7 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
         reason: None,
         intended_trust: TrustLevel::UserDirect,
     });
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(
         !live_shell
             .ai_inspector()
@@ -249,37 +259,37 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
         key: "tone".to_owned(),
         value: "concise".to_owned(),
     });
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(live_shell.tab_context_panel().active_context().is_some());
 
     // 4. AiInspectorCommand (pause -> resume)
     live_shell.push_ai_inspector_command(AiInspectorCommand::PauseAgent {
         reason: "human review".to_owned(),
     });
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(live_shell.ai_inspector().is_paused);
 
     live_shell.push_ai_inspector_command(AiInspectorCommand::ResumeAgent);
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(!live_shell.ai_inspector().is_paused);
 
     // 5. ActionLogCommand (clear all)
     live_shell.push_action_log_command(ActionLogCommand::ClearAll);
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(live_shell.action_log_viewer().entries.is_empty());
 
     // 6. PostCaptureMediaEditCommand (reset edits on missing capture surfaces redacted error)
     live_shell.push_media_edit_command(PostCaptureMediaEditCommand::ResetEdits {
         capture_id: "missing-capture".to_owned(),
     });
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
 
     // 7. FileMetadataInspect (load invalid ref -> surfaces redacted error cleanly)
     live_shell.push_metadata_inspector_command(FileMetadataInspectorCommand::InspectFile {
         file_ref: "nonexistent-file-id".to_owned(),
         intended_trust: TrustLevel::UserDirect,
     });
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(
         live_shell
             .latest_announcement()
@@ -298,7 +308,7 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
             intended_trust: TrustLevel::UserDirect,
         },
     );
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
     assert!(
         live_shell
             .latest_announcement()
@@ -319,7 +329,7 @@ fn desktop_errors_are_redacted_announced_and_logged_without_panicking() {
             url: "http://127.0.0.1/admin?token=supersecret123".to_owned(),
         },
     ));
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
 
     let announcement = &live_shell.latest_announcement().message;
     assert!(
@@ -352,7 +362,7 @@ fn sync_shell_from_app_preserves_attached_accesskit_bridge() {
 
     let _ = live_shell.new_tab();
     let _ = live_shell.navigate_to_url("https://www.rust-lang.org");
-    process_desktop_frame(&mut app, &mut live_shell, &[]);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
 
     assert!(
         live_shell.is_accessibility_attached(),
@@ -361,5 +371,311 @@ fn sync_shell_from_app_preserves_attached_accesskit_bridge() {
     assert_eq!(
         live_shell.accessibility_snapshot().url_bar.value,
         "https://www.rust-lang.org"
+    );
+}
+
+#[test]
+fn desktop_hot_swap_to_headless_drains_host_bridge_and_forwards_detach_surface_via_proxy() {
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    // Simulate initial surface attachment completed before frame loop.
+    let mut host = WgpuEguiUiHost::default();
+    for cmd in app.drain_host_commands() {
+        if let Ok(Some(ev)) = host.apply_command(cmd) {
+            app.process_host_event(ev);
+        }
+    }
+    assert!(host.attachment_state().is_attached());
+
+    let proxy = WgpuHostProxy::recording();
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::RequestControlMode(
+            ControlMode::HeadlessGrounding,
+        )],
+        Some(&proxy),
+    );
+
+    assert!(
+        app.drain_host_commands().is_empty(),
+        "process_desktop_frame must drain HostBridgeState commands continuously"
+    );
+    let forwarded = proxy.drain_recorded_commands();
+    assert_eq!(forwarded, vec![UiHostCommand::DetachSurface]);
+
+    for cmd in forwarded {
+        if let Ok(Some(ev)) = host.apply_command(cmd) {
+            app.process_host_event(ev);
+        }
+    }
+    assert_eq!(host.attachment_state(), SurfaceAttachmentState::Detached);
+    assert_eq!(host.event_loop_generation(), 1);
+    assert_eq!(app.status_summary().execution_mode, ExecutionMode::Headless);
+}
+
+#[test]
+fn desktop_emergency_stop_opens_modal_reopens_on_human_click_and_recovers_safely() {
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    app.orchestrator_mut()
+        .switch_control_mode(ControlMode::AutonomousAgent);
+    sync_shell_from_app(&app, &mut live_shell);
+
+    // 1. Clicking Emergency Stop opens SafetyPromptModel and enters WaitingForHuman.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::EmergencyStop],
+        None,
+    );
+    assert_eq!(
+        app.orchestrator().handoff().state(),
+        HandoffState::WaitingForHuman {
+            reason: HandoffReason::ManualEmergencyStop,
+            previous_mode: ControlMode::AutonomousAgent,
+            token_emissions_suspended: true,
+        }
+    );
+    assert!(
+        live_shell.active_safety_prompt().is_some(),
+        "EmergencyStop must open blocking SafetyPromptModel"
+    );
+
+    // 2. Escape dismisses the modal while keeping WaitingForHuman fail-closed.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::DismissSafetyPrompt],
+        None,
+    );
+    assert!(live_shell.active_safety_prompt().is_none());
+    assert!(matches!(
+        app.orchestrator().handoff().state(),
+        HandoffState::WaitingForHuman { .. }
+    ));
+
+    // 3. Clicking Human while WaitingForHuman is active re-opens the recovery modal
+    //    without bypassing WaitingForHuman.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::RequestControlMode(
+            ControlMode::HumanGui,
+        )],
+        None,
+    );
+    assert!(matches!(
+        app.orchestrator().handoff().state(),
+        HandoffState::WaitingForHuman { .. }
+    ));
+    assert!(
+        live_shell.active_safety_prompt().is_some(),
+        "clicking Human during WaitingForHuman must re-open recovery SafetyPromptModel"
+    );
+
+    // 4. Resolving TakeManualControl exits WaitingForHuman and clears the modal.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ResolveSafetyPrompt {
+            action: SafetyPromptActionKind::TakeManualControl,
+            pre_auth: None,
+        }],
+        None,
+    );
+    assert_eq!(
+        app.orchestrator().handoff().state(),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        }
+    );
+    assert!(live_shell.active_safety_prompt().is_none());
+    assert!(!app.ui().emergency_stop_triggered());
+    assert_eq!(
+        app.tabs().active_tab().expect("active tab").state,
+        TabState::Ready
+    );
+
+    // 5. Direct UiCommand::EmergencyStop via handle_input_command also opens SafetyPromptModel
+    //    and ResumeAgent exits WaitingForHuman and clears the modal.
+    app.orchestrator_mut()
+        .switch_control_mode(ControlMode::AutonomousAgent);
+    let _ = app.handle_input_command(InputEvent::EmergencyStopHotkey);
+    sync_shell_from_app(&app, &mut live_shell);
+    assert!(live_shell.active_safety_prompt().is_some());
+
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ResolveSafetyPrompt {
+            action: SafetyPromptActionKind::ResumeAgent,
+            pre_auth: None,
+        }],
+        None,
+    );
+    assert_eq!(
+        app.orchestrator().handoff().state(),
+        HandoffState::Active {
+            mode: ControlMode::AutonomousAgent,
+        }
+    );
+    assert!(live_shell.active_safety_prompt().is_none());
+    assert!(!app.ui().emergency_stop_triggered());
+}
+
+#[test]
+fn desktop_ai_inspector_routes_pause_resume_redact_and_directive_with_bridge_channel_id() {
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let channel = BridgeChannelId::new("a2a-bridge");
+
+    app.bridge_register_participant(ParticipantDescriptor::new(
+        "planner-1",
+        ParticipantRole::AiAgent,
+        "Planner 1",
+        TrustLevel::ExternalToolOutput,
+        vec!["inspect".to_owned()],
+    ))
+    .expect("register planner");
+    app.bridge_register_participant(ParticipantDescriptor::new(
+        "worker-2",
+        ParticipantRole::AiAgent,
+        "Worker 2",
+        TrustLevel::ExternalToolOutput,
+        vec!["inspect".to_owned()],
+    ))
+    .expect("register worker");
+
+    let sent = app
+        .bridge_send_message(BridgeMessageRequest {
+            channel_id: channel.clone(),
+            sender_id: "planner-1".to_owned(),
+            recipient_id: Some("worker-2".to_owned()),
+            trust_level: TrustLevel::ExternalToolOutput,
+            payload_summary: "Inspect checkout cart details".to_owned(),
+            payload_body: "Inspect checkout cart details".to_owned(),
+            source_sequence_id: None,
+            requested_capability: None,
+            writes_state: false,
+        })
+        .expect("bridge message should send");
+    sync_shell_from_app(&app, &mut live_shell);
+
+    assert_eq!(
+        live_shell.ai_inspector().active_bridge_channel(),
+        Some("a2a-bridge")
+    );
+
+    // 1. Pause reaches MultiAgentBridge on "a2a-bridge"
+    live_shell.push_ai_inspector_command(AiInspectorCommand::PauseAgent {
+        reason: "human inspection".to_owned(),
+    });
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    assert!(
+        app.multi_agent_bridge()
+            .inspect_live_stream(0, 20)
+            .paused_channels
+            .contains(&channel),
+        "PauseAgent must pause the selected MultiAgentBridge channel"
+    );
+
+    // 2. Resume reaches MultiAgentBridge on "a2a-bridge"
+    live_shell.push_ai_inspector_command(AiInspectorCommand::ResumeAgent);
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    assert!(
+        !app.multi_agent_bridge()
+            .inspect_live_stream(0, 20)
+            .paused_channels
+            .contains(&channel),
+        "ResumeAgent must resume the selected MultiAgentBridge channel"
+    );
+
+    // 3. RedactEntry reaches MultiAgentBridge on "a2a-bridge"
+    live_shell.push_ai_inspector_command(AiInspectorCommand::RedactEntry {
+        entry_id: sent.sequence_id,
+    });
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    let snapshot_after_redact = app.bridge_inspect_stream(0, 20);
+    let redacted_msg = snapshot_after_redact
+        .messages
+        .iter()
+        .find(|m| m.sequence_id == sent.sequence_id)
+        .expect("original bridge message should exist");
+    assert_eq!(redacted_msg.payload_summary, "[REDACTED]");
+
+    // 4. InjectDirective reaches MultiAgentBridge on "a2a-bridge"
+    live_shell.push_ai_inspector_command(AiInspectorCommand::InjectDirective {
+        directive: "Confirm shipping total before submitting".to_owned(),
+    });
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    let snapshot_after_directive = app.bridge_inspect_stream(0, 20);
+    assert!(
+        snapshot_after_directive.messages.iter().any(|m| {
+            m.channel_id == channel
+                && m.payload_summary
+                    .contains("Confirm shipping total before submitting")
+        }),
+        "InjectDirective must inject a human directive onto the selected MultiAgentBridge channel"
+    );
+}
+
+#[test]
+fn desktop_action_log_export_surfaces_payload_in_viewer_and_announces_status() {
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    app.record_action_log(BrowserActionLogEntry::new(
+        ActionActorSegment::Human,
+        "navigate",
+        "Opened https://example.org/?token=topsecret999",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    ));
+    sync_shell_from_app(&app, &mut live_shell);
+
+    live_shell.push_action_log_command(ActionLogCommand::Export {
+        format: ActionLogFileFormat::Json,
+        filter: ActionLogFilter::all(),
+    });
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+
+    assert_eq!(
+        live_shell.action_log_viewer().last_export_format,
+        Some(ActionLogFileFormat::Json)
+    );
+    let payload = live_shell
+        .action_log_viewer()
+        .last_export_payload
+        .as_deref()
+        .expect("export payload must be stored in viewer model");
+    assert!(payload.contains("navigate"));
+    assert!(
+        !payload.contains("topsecret999"),
+        "exported action log payload must be redacted"
+    );
+    let announcement = &live_shell.latest_announcement().message;
+    assert!(
+        announcement.contains("Exported redacted action log as JSON"),
+        "expected polite export announcement, got: {announcement}"
+    );
+}
+
+#[test]
+fn desktop_window_resized_callback_syncs_browser_app_and_web_engine_viewport_metrics() {
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let mut host = WgpuEguiUiHost::default();
+    let _ = host
+        .attach_surface(ViewportSize::new(1280, 800, 1.0))
+        .expect("attach should succeed");
+
+    let resized = host.handle_window_resized(2880, 1800, 2.0, |viewport| {
+        app.handle_viewport_resize(viewport, SafeAreaInsets::default());
+        live_shell.update_viewport(viewport, SafeAreaInsets::default());
+    });
+
+    assert_eq!(resized, ViewportSize::new(1440, 900, 2.0));
+    let engine_metrics = app.web_engine().viewport_metrics();
+    assert_eq!(engine_metrics.width, 1440);
+    assert_eq!(engine_metrics.height, 900);
+    assert!((engine_metrics.scale_factor - 2.0).abs() < f32::EPSILON);
+    assert_eq!(
+        live_shell.layout().viewport,
+        ViewportSize::new(1440, 900, 2.0)
     );
 }

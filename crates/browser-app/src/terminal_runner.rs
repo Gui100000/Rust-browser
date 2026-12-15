@@ -114,6 +114,33 @@ impl DesktopTerminalRunnerConfig {
             ));
         }
         for dir in &self.allowed_working_dirs {
+            if dir
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(CoreError::ConfigError(
+                    "desktop terminal allowed working directory must not contain '..' parent directory traversal"
+                        .to_owned(),
+                ));
+            }
+            if let Some(raw) = dir.to_str()
+                && raw.chars().any(|ch| {
+                    ch.is_control()
+                        || matches!(
+                            ch,
+                            '\u{061C}'
+                                | '\u{200E}'
+                                | '\u{200F}'
+                                | '\u{202A}'..='\u{202E}'
+                                | '\u{2066}'..='\u{2069}'
+                        )
+                })
+            {
+                return Err(CoreError::ConfigError(
+                    "desktop terminal allowed working directory must not contain control or bidirectional override characters"
+                        .to_owned(),
+                ));
+            }
             let meta = std::fs::metadata(dir).map_err(|err| {
                 CoreError::ConfigError(format!(
                     "desktop terminal allowed working directory `{}` is not accessible: {err}",

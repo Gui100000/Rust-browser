@@ -39,7 +39,7 @@ We organize [`Cargo.toml`](../../Cargo.toml) as a **9-crate Directed Acyclic Gra
 ## Consequences
 
 ### Positive
-- Zero circular dependencies across the entire workspace, enforced by Cargo and [`scripts/check_docs_sync.sh`](../../scripts/check_docs_sync.sh).
+- Zero circular dependencies across the entire workspace, enforced by Cargo and [`tools/repo-tool`](../../tools/repo-tool/Cargo.toml) (`check-docs-sync`).
 - Mobile and minimal builds (`--no-default-features`) compile cleanly without desktop filesystem, OS keyring, JS, layout, or converter overhead.
 - Phase 2–6 engines (`PureRustWebEngine`, `rmcp`, `iced`/`egui`, `candle`/`symphonia`) plug behind stable traits without rewriting `browser-core`.
 - `MPL-2.0` isolation for `adblock` (behind `web-engine/adblock`) and future `symphonia` stays auditable via `cargo deny`.
@@ -55,4 +55,4 @@ We organize [`Cargo.toml`](../../Cargo.toml) as a **9-crate Directed Acyclic Gra
 - `cargo test -p web-engine --features adblock`
 - `--no-default-features` checks for `browser-migrator`, `web-engine`, `file-normalizer`, and `browser-app`
 - `cargo deny check licenses bans sources`
-- `./scripts/check_docs_sync.sh`
+- `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync`

@@ -119,7 +119,7 @@ Each on-disk manifest file contains a JSON array of its corresponding entry type
 
 ## Verification
 
-- `./scripts/check_docs_sync.sh`
+- `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync`
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`

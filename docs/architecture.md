@@ -10,7 +10,7 @@
 
 ## 1. 9-Crate Workspace Dependency DAG
 
-The workspace defined in [`Cargo.toml`](../Cargo.toml) is a strict **Directed Acyclic Graph (DAG)** with zero circular dependencies, continuously verified by [`scripts/check_docs_sync.sh`](../scripts/check_docs_sync.sh):
+The workspace defined in [`Cargo.toml`](../Cargo.toml) is a strict **Directed Acyclic Graph (DAG)** with zero circular dependencies, continuously verified by [`tools/repo-tool`](../tools/repo-tool/Cargo.toml) (`check-docs-sync`):
 
 ```text
                          ┌─────────────────────────────────────┐

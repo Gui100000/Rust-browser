@@ -90,3 +90,40 @@ fn cli_unknown_arguments_fail_with_actionable_stderr_hint() {
     assert!(headless_stderr.contains("--extra"));
     assert!(headless_stderr.contains("--help"));
 }
+
+#[test]
+fn cli_mcp_http_and_remote_debugging_port_dry_run_and_fail_closed() {
+    let ok_output = Command::new(browser_app_bin())
+        .args([
+            "--mcp-http",
+            "127.0.0.1:8787",
+            "--remote-debugging-port",
+            "9222",
+            "--dry-run",
+        ])
+        .output()
+        .expect("browser-app live transport dry-run should execute");
+    assert!(
+        ok_output.status.success(),
+        "expected exit code 0, stderr: {}",
+        String::from_utf8_lossy(&ok_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_output.stdout);
+    assert!(stdout.contains("mode=Headless"));
+    assert!(stdout.contains("http://127.0.0.1:8787/mcp"));
+    assert!(stdout.contains("http://127.0.0.1:9222/json/version"));
+
+    let non_loopback = Command::new(browser_app_bin())
+        .args(["--mcp-http", "0.0.0.0:8787", "--dry-run"])
+        .output()
+        .expect("non-loopback --mcp-http should execute and fail closed");
+    assert!(!non_loopback.status.success());
+    assert!(String::from_utf8_lossy(&non_loopback.stderr).contains("non-loopback"));
+
+    let zero_port = Command::new(browser_app_bin())
+        .args(["--remote-debugging-port", "0", "--dry-run"])
+        .output()
+        .expect("port 0 --remote-debugging-port should execute and fail closed");
+    assert!(!zero_port.status.success());
+    assert!(String::from_utf8_lossy(&zero_port.stderr).contains("1..=65535"));
+}

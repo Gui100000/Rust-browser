@@ -27,6 +27,10 @@ search = ["file-normalizer/search"]
 ocr = ["file-normalizer/ocr"]
 accesskit = ["browser-ui/accesskit"]
 gui-wgpu = ["browser-ui/gui-wgpu"]
+net = ["web-engine/net"]
+persistence = ["browser-core/persistence"]
+desktop-keyring = ["browser-core/desktop-keyring"]
+media = ["file-normalizer/media"]
 
 [dependencies]
 agent-mcp.workspace = true

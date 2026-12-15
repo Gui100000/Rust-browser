@@ -56,6 +56,50 @@ pub enum TlsProviderProfile {
 }
 
 impl TlsProviderProfile {
+    /// Returns `true` when the opt-in Pure-Rust `net` TLS stack (`rustls` + `rustls-rustcrypto`
+    /// + `webpki-roots`) is compiled into this binary.
+    #[must_use]
+    pub const fn is_live_tls_compiled() -> bool {
+        cfg!(feature = "net")
+    }
+
+    /// Returns the [`TlsProviderProfile`] corresponding to the compiled-in `net` feature:
+    /// - [`Self::PureRustRustCryptoExperimental`] when `feature = "net"` is enabled.
+    /// - [`Self::PureRustOfflineDefault`] (fail-closed disabled state) when `feature = "net"` is
+    ///   disabled.
+    #[must_use]
+    pub const fn compiled_net_profile() -> Self {
+        #[cfg(feature = "net")]
+        {
+            Self::PureRustRustCryptoExperimental
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            Self::PureRustOfflineDefault
+        }
+    }
+
+    /// Returns `true` if live Pure-Rust HTTPS/TLS (`rustls-rustcrypto`) is both compiled in
+    /// (`feature = "net"`) and active on this profile.
+    ///
+    /// Fails closed (`false`) whenever `feature = "net"` is disabled or the profile is offline.
+    #[must_use]
+    pub const fn live_tls_active(&self) -> bool {
+        cfg!(feature = "net") && matches!(self, Self::PureRustRustCryptoExperimental)
+    }
+
+    /// Verifies that the compiled-in Pure-Rust `rustls-rustcrypto` provider can construct a
+    /// valid `rustls::ClientConfig` with Mozilla `webpki-roots` CA certificates.
+    ///
+    /// # Errors
+    /// Returns [`web_engine::HttpFetchError`] if TLS configuration construction fails.
+    #[cfg(feature = "net")]
+    pub fn verify_compiled_tls_provider() -> Result<(), web_engine::HttpFetchError> {
+        let provider = web_engine::default_pure_rust_crypto_provider();
+        let _config = web_engine::build_pure_rust_tls_config(provider)?;
+        Ok(())
+    }
+
     /// Returns `true` if this TLS provider profile is 100% Pure Rust with zero C/C++ `-sys`
     /// or assembly FFI crates.
     #[must_use]
@@ -97,8 +141,8 @@ impl TlsProviderProfile {
     }
 
     /// Formats a human- and log-readable policy diagnostic summarizing Pure-Rust compliance,
-    /// post-quantum `X25519MLKEM768` capability, production release eligibility, and `deny.toml`
-    /// governance alignment.
+    /// live TLS feature status, post-quantum `X25519MLKEM768` capability, production release
+    /// eligibility, and `deny.toml` governance alignment.
     #[must_use]
     pub fn diagnostic(&self) -> String {
         let guidance = match self {
@@ -113,9 +157,11 @@ impl TlsProviderProfile {
             }
         };
         format!(
-            "tls_provider={} pure_rust={} post_quantum_x25519mlkem768={} production_release_allowed={} | {}",
+            "tls_provider={} pure_rust={} live_tls_compiled={} live_tls_active={} post_quantum_x25519mlkem768={} production_release_allowed={} | {}",
             self.provider_name(),
             self.is_pure_rust(),
+            Self::is_live_tls_compiled(),
+            self.live_tls_active(),
             self.supports_post_quantum_x25519mlkem768(),
             self.is_production_release_allowed(),
             guidance,
@@ -170,5 +216,42 @@ mod tests {
         assert!(pq_diag.contains("pure_rust=false"));
         assert!(pq_diag.contains("post_quantum_x25519mlkem768=true"));
         assert!(pq_diag.contains("production_release_allowed=false"));
+    }
+
+    #[test]
+    fn tls_provider_net_feature_parity() {
+        #[cfg(feature = "net")]
+        {
+            assert!(TlsProviderProfile::is_live_tls_compiled());
+            assert_eq!(
+                TlsProviderProfile::compiled_net_profile(),
+                TlsProviderProfile::PureRustRustCryptoExperimental
+            );
+            assert!(!TlsProviderProfile::PureRustOfflineDefault.live_tls_active());
+            assert!(TlsProviderProfile::PureRustRustCryptoExperimental.live_tls_active());
+            assert!(!TlsProviderProfile::AuditedPostQuantumExternal.live_tls_active());
+            assert!(TlsProviderProfile::verify_compiled_tls_provider().is_ok());
+            assert!(
+                TlsProviderProfile::PureRustRustCryptoExperimental
+                    .diagnostic()
+                    .contains("live_tls_compiled=true live_tls_active=true")
+            );
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            assert!(!TlsProviderProfile::is_live_tls_compiled());
+            assert_eq!(
+                TlsProviderProfile::compiled_net_profile(),
+                TlsProviderProfile::PureRustOfflineDefault
+            );
+            assert!(!TlsProviderProfile::PureRustOfflineDefault.live_tls_active());
+            assert!(!TlsProviderProfile::PureRustRustCryptoExperimental.live_tls_active());
+            assert!(!TlsProviderProfile::AuditedPostQuantumExternal.live_tls_active());
+            assert!(
+                TlsProviderProfile::PureRustOfflineDefault
+                    .diagnostic()
+                    .contains("live_tls_compiled=false live_tls_active=false")
+            );
+        }
     }
 }

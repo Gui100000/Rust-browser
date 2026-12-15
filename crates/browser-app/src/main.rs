@@ -19,13 +19,20 @@
 
 use std::env;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
 use agent_mcp::JsonRpcFraming;
 #[cfg(feature = "desktop-profiles")]
 use browser_app::DesktopTerminalRunnerConfig;
-use browser_app::{AppHostTarget, BrowserApp, default_mcp_stdio_config, parse_mcp_framing};
+use browser_app::{
+    AppHostTarget, BrowserApp, default_cdp_server_config, default_mcp_http_config,
+    default_mcp_stdio_config, parse_loopback_socket_addr, parse_mcp_framing,
+    parse_remote_debugging_port,
+};
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
 use browser_ui::LayoutMode;
 
@@ -35,9 +42,11 @@ Usage: browser-app [OPTIONS]
 Options:
   --gui                              Launch in desktop GUI mode (default; requires --features gui-wgpu)
   --headless                         Launch in Headless Grounding mode
-  --dry-run                          Initialize BrowserApp without entering GUI or MCP stdio loop
+  --dry-run                          Initialize BrowserApp without entering GUI or transport server loops
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (Headless)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
+  --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787)
+  --remote-debugging-port <PORT>     Serve loopback CDP discovery & WebSocket on 127.0.0.1:<PORT> (1..=65535)
   --terminal-workdir <PATH>          Opt-in desktop HITL terminal allowlisted working directory (requires desktop-profiles)
   -h, --help                         Print this help message and exit";
 
@@ -72,6 +81,8 @@ struct CliOptions {
     show_help: bool,
     mcp_stdio: bool,
     mcp_framing: JsonRpcFraming,
+    mcp_http: Option<SocketAddr>,
+    remote_debugging_port: Option<u16>,
     terminal_workdir: Option<PathBuf>,
 }
 
@@ -86,6 +97,8 @@ impl CliOptions {
         let mut show_help = false;
         let mut mcp_stdio = false;
         let mut mcp_framing = JsonRpcFraming::AutoDetect;
+        let mut mcp_http: Option<SocketAddr> = None;
+        let mut remote_debugging_port: Option<u16> = None;
         let mut terminal_workdir: Option<PathBuf> = None;
 
         let mut iter = args.into_iter();
@@ -93,6 +106,14 @@ impl CliOptions {
             let text = arg.as_ref();
             if let Some(value) = text.strip_prefix("--mcp-framing=") {
                 mcp_framing = parse_mcp_framing(value)?;
+                continue;
+            }
+            if let Some(value) = text.strip_prefix("--mcp-http=") {
+                mcp_http = Some(parse_loopback_socket_addr(value)?);
+                continue;
+            }
+            if let Some(value) = text.strip_prefix("--remote-debugging-port=") {
+                remote_debugging_port = Some(parse_remote_debugging_port(value)?);
                 continue;
             }
             if let Some(value) = text.strip_prefix("--terminal-workdir=") {
@@ -120,6 +141,24 @@ impl CliOptions {
                     };
                     mcp_framing = parse_mcp_framing(next.as_ref())?;
                 }
+                "--mcp-http" => {
+                    let Some(next) = iter.next() else {
+                        return Err(
+                            "missing value for --mcp-http; expected a loopback address such as 127.0.0.1:8787"
+                                .to_owned(),
+                        );
+                    };
+                    mcp_http = Some(parse_loopback_socket_addr(next.as_ref())?);
+                }
+                "--remote-debugging-port" => {
+                    let Some(next) = iter.next() else {
+                        return Err(
+                            "missing value for --remote-debugging-port; expected a TCP port in 1..=65535"
+                                .to_owned(),
+                        );
+                    };
+                    remote_debugging_port = Some(parse_remote_debugging_port(next.as_ref())?);
+                }
                 "--terminal-workdir" => {
                     let Some(next) = iter.next() else {
                         return Err(
@@ -144,7 +183,14 @@ impl CliOptions {
             }
         }
 
-        if mcp_stdio {
+        if mcp_stdio && (mcp_http.is_some() || remote_debugging_port.is_some()) {
+            return Err(
+                "--mcp-stdio cannot be combined with --mcp-http or --remote-debugging-port"
+                    .to_owned(),
+            );
+        }
+
+        if mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some() {
             mode = ExecutionMode::Headless;
         }
 
@@ -154,6 +200,8 @@ impl CliOptions {
             show_help,
             mcp_stdio,
             mcp_framing,
+            mcp_http,
+            remote_debugging_port,
             terminal_workdir,
         })
     }
@@ -259,6 +307,69 @@ fn main() -> ExitCode {
         };
     }
 
+    if options.mcp_http.is_some() || options.remote_debugging_port.is_some() {
+        let mcp_http_label = options.mcp_http.map_or_else(
+            || "disabled".to_owned(),
+            |addr| format!("http://{addr}/mcp"),
+        );
+        let cdp_label = options.remote_debugging_port.map_or_else(
+            || "disabled".to_owned(),
+            |port| format!("http://127.0.0.1:{port}/json/version"),
+        );
+
+        println!(
+            "Rust-browser live loopback transports initialized | host={} mode={} mcp_http=\"{}\" cdp=\"{}\" tabs={} handoff=\"{}\"",
+            format_host_target(summary.host_target),
+            format_execution_mode(summary.execution_mode),
+            mcp_http_label,
+            cdp_label,
+            summary.active_tab_count,
+            summary.handoff_badge,
+        );
+
+        if options.dry_run {
+            return ExitCode::SUCCESS;
+        }
+
+        let mcp_cfg = options.mcp_http.map(default_mcp_http_config);
+        let cdp_cfg = match options.remote_debugging_port {
+            Some(port) => match default_cdp_server_config(port) {
+                Ok(cfg) => Some(cfg),
+                Err(err) => {
+                    eprintln!("Rust-browser CLI error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+
+        let _handles = match app.start_live_transports(mcp_cfg, cdp_cfg) {
+            Ok(handles) => {
+                if let Some(mcp_handle) = handles.mcp_http() {
+                    println!(
+                        "Rust-browser Streamable-HTTP MCP listening on {}",
+                        mcp_handle.endpoint_url()
+                    );
+                }
+                if let Some(cdp_handle) = handles.cdp() {
+                    println!(
+                        "Rust-browser CDP discovery listening on {}",
+                        cdp_handle.version_url()
+                    );
+                }
+                handles
+            }
+            Err(err) => {
+                eprintln!("Rust-browser live transport startup error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
     println!(
         "Rust-browser initialized | host={} mode={} layout=\"{}\" tabs={} desktop_profiles={} handoff=\"{}\"",
         format_host_target(summary.host_target),
@@ -312,6 +423,8 @@ mod tests {
                 show_help: false,
                 mcp_stdio: false,
                 mcp_framing: JsonRpcFraming::AutoDetect,
+                mcp_http: None,
+                remote_debugging_port: None,
                 terminal_workdir: None,
             })
         );
@@ -399,6 +512,8 @@ mod tests {
                 show_help: false,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::AutoDetect,
+                mcp_http: None,
+                remote_debugging_port: None,
                 terminal_workdir: None,
             })
         );
@@ -413,6 +528,8 @@ mod tests {
                 show_help: false,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::NewlineDelimited,
+                mcp_http: None,
+                remote_debugging_port: None,
                 terminal_workdir: None,
             })
         );
@@ -427,6 +544,8 @@ mod tests {
                 show_help: false,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::ContentLength,
+                mcp_http: None,
+                remote_debugging_port: None,
                 terminal_workdir: None,
             })
         );
@@ -474,6 +593,82 @@ mod tests {
         assert!(CliOptions::from_args(["--terminal-workdir="]).is_err());
         assert!(CliOptions::from_args(["--terminal-workdir", "   "]).is_err());
         assert!(CLI_USAGE.contains("--terminal-workdir"));
+    }
+
+    #[test]
+    fn cli_options_parse_and_fail_closed_for_mcp_http_and_remote_debugging_port() {
+        let parsed = CliOptions::from_args([
+            "--mcp-http",
+            "127.0.0.1:8787",
+            "--remote-debugging-port",
+            "9222",
+            "--dry-run",
+        ]);
+        assert_eq!(
+            parsed,
+            Ok(CliOptions {
+                mode: ExecutionMode::Headless,
+                dry_run: true,
+                show_help: false,
+                mcp_stdio: false,
+                mcp_framing: JsonRpcFraming::AutoDetect,
+                mcp_http: Some("127.0.0.1:8787".parse().expect("valid loopback addr")),
+                remote_debugging_port: Some(9222),
+                terminal_workdir: None,
+            })
+        );
+
+        let parsed_eq =
+            CliOptions::from_args(["--mcp-http=[::1]:8788", "--remote-debugging-port=9333"]);
+        assert!(parsed_eq.is_ok());
+        if let Ok(opts) = parsed_eq {
+            assert_eq!(opts.mode, ExecutionMode::Headless);
+            assert_eq!(
+                opts.mcp_http,
+                Some("[::1]:8788".parse().expect("valid ipv6 loopback"))
+            );
+            assert_eq!(opts.remote_debugging_port, Some(9333));
+        }
+
+        // Fail-closed: non-loopback addresses must be rejected.
+        for bad_addr in [
+            "0.0.0.0:8787",
+            "192.168.1.10:8787",
+            "[::]:8787",
+            "example.com:8787",
+            "not-an-addr",
+            "",
+        ] {
+            assert!(
+                CliOptions::from_args(["--mcp-http", bad_addr]).is_err(),
+                "must reject --mcp-http {bad_addr}"
+            );
+            assert!(
+                CliOptions::from_args([&format!("--mcp-http={bad_addr}")]).is_err(),
+                "must reject --mcp-http={bad_addr}"
+            );
+        }
+        assert!(CliOptions::from_args(["--mcp-http"]).is_err());
+
+        // Fail-closed: port 0 and invalid ports must be rejected.
+        for bad_port in ["0", "65536", "-1", "abc", ""] {
+            assert!(
+                CliOptions::from_args(["--remote-debugging-port", bad_port]).is_err(),
+                "must reject --remote-debugging-port {bad_port}"
+            );
+            assert!(
+                CliOptions::from_args([&format!("--remote-debugging-port={bad_port}")]).is_err(),
+                "must reject --remote-debugging-port={bad_port}"
+            );
+        }
+        assert!(CliOptions::from_args(["--remote-debugging-port"]).is_err());
+
+        // Combining --mcp-stdio with network transports must fail closed.
+        assert!(CliOptions::from_args(["--mcp-stdio", "--mcp-http", "127.0.0.1:8787"]).is_err());
+        assert!(CliOptions::from_args(["--mcp-stdio", "--remote-debugging-port", "9222"]).is_err());
+
+        assert!(CLI_USAGE.contains("--mcp-http"));
+        assert!(CLI_USAGE.contains("--remote-debugging-port"));
     }
 
     #[test]

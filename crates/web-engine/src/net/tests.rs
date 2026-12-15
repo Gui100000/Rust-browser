@@ -559,12 +559,339 @@ fn pure_rust_tls_provider_and_client_config_construct_offline() {
 #[cfg(not(feature = "net"))]
 #[test]
 fn https_returns_tls_feature_disabled_without_net_feature() {
-    let (base_url, handle) = spawn_mock_server(1, |_| Vec::new());
-    let https_url = base_url.replacen("http://", "https://", 1);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let addr = listener.local_addr().expect("listener local_addr");
+    let https_url = format!("https://127.0.0.1:{}/secure", addr.port());
     let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
     let err = fetcher
         .get(&https_url)
         .expect_err("HTTPS must report TlsFeatureDisabled when `net` feature is off");
     assert!(matches!(err, HttpFetchError::TlsFeatureDisabled { .. }));
+    assert!(
+        listener.accept().is_err(),
+        "no TCP socket should be opened before returning TlsFeatureDisabled"
+    );
+
+    let unresolvable_err = PureRustHttpFetcher::new()
+        .get("https://nonexistent.invalid/api")
+        .expect_err("HTTPS must fail before DNS lookup when `net` feature is off");
+    assert!(matches!(
+        unresolvable_err,
+        HttpFetchError::TlsFeatureDisabled { .. }
+    ));
+}
+
+#[test]
+fn post_put_delete_with_bounded_bodies_and_crlf_rejection() {
+    let (base_url, handle) = spawn_mock_server(4, |req| {
+        let first_line = req.lines().next().unwrap_or("");
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let resp_body = format!("{first_line}|{body}");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{resp_body}",
+            resp_body.len()
+        )
+        .into_bytes()
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+
+    let post_resp = fetcher
+        .fetch(&HttpRequest::post(
+            format!("{base_url}/submit"),
+            "application/json",
+            b"{\"k\":\"v\"}".to_vec(),
+        ))
+        .expect("POST should succeed");
+    assert_eq!(
+        post_resp.body_text_lossy(),
+        "POST /submit HTTP/1.1|{\"k\":\"v\"}"
+    );
+
+    let put_resp = fetcher
+        .fetch(&HttpRequest::put(
+            format!("{base_url}/item/1"),
+            "text/plain",
+            b"updated".to_vec(),
+        ))
+        .expect("PUT should succeed");
+    assert_eq!(put_resp.body_text_lossy(), "PUT /item/1 HTTP/1.1|updated");
+
+    let del_resp = fetcher
+        .fetch(&HttpRequest::delete(format!("{base_url}/item/1")))
+        .expect("DELETE should succeed");
+    assert_eq!(del_resp.body_text_lossy(), "DELETE /item/1 HTTP/1.1|");
+
+    // CRLF header injection must fail closed.
+    let crlf_err = fetcher
+        .fetch(
+            &HttpRequest::post(format!("{base_url}/crlf"), "text/plain", b"ok".to_vec())
+                .with_header("X-Bad", "val\r\nInjected: yes"),
+        )
+        .expect_err("CRLF header injection must fail");
+    assert!(matches!(crlf_err, HttpFetchError::ProtocolError { .. }));
+
+    // Oversized request body must fail closed before network I/O.
+    let small_fetcher = PureRustHttpFetcher::new()
+        .with_limits(HttpFetchLimits {
+            max_body_bytes: 4,
+            ..HttpFetchLimits::default()
+        })
+        .with_allow_loopback_for_tests(true);
+    let size_err = small_fetcher
+        .fetch(&HttpRequest::post(
+            format!("{base_url}/too-big"),
+            "text/plain",
+            b"0123456789".to_vec(),
+        ))
+        .expect_err("oversized request body must fail");
+    assert!(matches!(
+        size_err,
+        HttpFetchError::RequestTooLarge { limit_bytes: 4, .. }
+    ));
+
     handle.join().expect("server thread finished");
+}
+
+#[test]
+fn rfc9110_redirect_method_semantics_301_302_303_vs_307_308() {
+    // 5 redirect pairs = 10 requests total.
+    let (base_url, handle) = spawn_mock_server(10, |req| {
+        let first_line = req.lines().next().unwrap_or("");
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+        if first_line.starts_with("POST /r301 ") {
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n"
+                .to_vec()
+        } else if first_line.starts_with("POST /r302 ") {
+            b"HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n".to_vec()
+        } else if first_line.starts_with("POST /r303 ") {
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n".to_vec()
+        } else if first_line.starts_with("POST /r307 ") {
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n"
+                .to_vec()
+        } else if first_line.starts_with("POST /r308 ") {
+            b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n"
+                .to_vec()
+        } else {
+            let out = format!("{first_line}|{body}");
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
+                out.len()
+            )
+            .into_bytes()
+        }
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+
+    for path in ["/r301", "/r302", "/r303"] {
+        let resp = fetcher
+            .fetch(&HttpRequest::post(
+                format!("{base_url}{path}"),
+                "application/json",
+                b"payload".to_vec(),
+            ))
+            .expect("301/302/303 redirect should succeed");
+        assert_eq!(
+            resp.body_text_lossy(),
+            "GET /target HTTP/1.1|",
+            "{path} must switch POST to GET and drop body"
+        );
+    }
+
+    for path in ["/r307", "/r308"] {
+        let resp = fetcher
+            .fetch(&HttpRequest::post(
+                format!("{base_url}{path}"),
+                "application/json",
+                b"payload".to_vec(),
+            ))
+            .expect("307/308 redirect should succeed");
+        assert_eq!(
+            resp.body_text_lossy(),
+            "POST /target HTTP/1.1|payload",
+            "{path} must preserve POST method and body"
+        );
+    }
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn multi_value_set_cookie_headers_are_not_comma_folded_and_cookie_jar_enforces_rfc6265() {
+    use super::{CookieJar, HttpMethod, SameSite};
+    use std::sync::Arc;
+
+    let (base_url, handle) = spawn_mock_server(2, |req| {
+        if req.starts_with("GET /login ") {
+            b"HTTP/1.1 200 OK\r\n\
+              Set-Cookie: sid=abc123; Path=/; HttpOnly; SameSite=Strict; Expires=Wed, 21 Oct 2099 07:28:00 GMT\r\n\
+              Set-Cookie: theme=dark; Path=/app\r\n\
+              Set-Cookie: sec=onlyhttps; Path=/; Secure\r\n\
+              Content-Length: 2\r\n\r\nok"
+                .to_vec()
+        } else {
+            let cookie_line = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .unwrap_or("NO_COOKIE");
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{cookie_line}",
+                cookie_line.len()
+            )
+            .into_bytes()
+        }
+    });
+
+    let jar = Arc::new(CookieJar::new());
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(Arc::clone(&jar))
+        .with_allow_loopback_for_tests(true);
+
+    let login_resp = fetcher
+        .get(&format!("{base_url}/login"))
+        .expect("login request should succeed");
+
+    let set_cookies = login_resp.metadata.header_values("Set-Cookie");
+    assert_eq!(
+        set_cookies.len(),
+        3,
+        "Set-Cookie headers must not be folded"
+    );
+    assert!(set_cookies[0].starts_with("sid=abc123;"));
+    assert!(set_cookies[0].contains("Expires=Wed, 21 Oct 2099 07:28:00 GMT"));
+    assert_eq!(set_cookies[1], "theme=dark; Path=/app");
+
+    // Next request to /app/home over HTTP should send `theme=dark` (longer path first) and `sid=abc123`,
+    // but NOT `sec=onlyhttps` because Secure cookies are HTTPS-only.
+    let app_resp = fetcher
+        .get(&format!("{base_url}/app/home"))
+        .expect("app request should succeed");
+    let sent_cookie = app_resp.body_text_lossy();
+    assert!(sent_cookie.contains("theme=dark"));
+    assert!(sent_cookie.contains("sid=abc123"));
+    assert!(!sent_cookie.contains("sec=onlyhttps"));
+
+    // HttpOnly enforcement: script access (`include_http_only = false`) must hide `sid`.
+    let script_cookies = jar.cookies_for_url(&format!("{base_url}/app/home"), false);
+    assert!(script_cookies.iter().any(|c| c.name == "theme"));
+    assert!(!script_cookies.iter().any(|c| c.name == "sid"));
+
+    // Domain, SameSite, Secure, and Max-Age=0 unit checks.
+    let unit_jar = CookieJar::new();
+    unit_jar.store_from_response(
+        "https://app.example.org/dashboard",
+        &[
+            "dom=1; Domain=example.org; Path=/; SameSite=Strict; Secure",
+            "lax=2; Path=/; SameSite=Lax",
+            "bad_none=3; SameSite=None", // rejected without Secure
+            "bad_tld=4; Domain=org",     // rejected single-label public suffix
+        ],
+    );
+    assert_eq!(unit_jar.len(), 2);
+    // Same-site HTTPS to sibling subdomain matches `dom` (`Domain=example.org`).
+    let same_site = unit_jar
+        .cookie_header_for_request("https://api.example.org/v1", HttpMethod::Get, false)
+        .expect("Domain cookie should match sibling subdomain");
+    assert_eq!(same_site, "dom=1");
+    // Cross-site request strips SameSite=Strict cookie.
+    assert_eq!(
+        unit_jar.cookie_header_for_request(
+            "https://app.example.org/dashboard",
+            HttpMethod::Get,
+            true
+        ),
+        Some("lax=2".to_owned())
+    );
+    // Cross-site POST strips SameSite=Lax cookie as well.
+    assert_eq!(
+        unit_jar.cookie_header_for_request(
+            "https://app.example.org/dashboard",
+            HttpMethod::Post,
+            true
+        ),
+        None
+    );
+    // Max-Age=0 deletes cookie.
+    unit_jar.store_from_response(
+        "https://app.example.org/",
+        &["lax=deleted; Path=/; Max-Age=0"],
+    );
+    assert_eq!(unit_jar.len(), 1);
+    assert_eq!(SameSite::default(), SameSite::Lax);
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn cross_origin_redirect_strips_authorization_and_strict_cookies() {
+    use super::CookieJar;
+    use std::sync::Arc;
+
+    // Server B (different port => different origin).
+    let (origin_b, handle_b) = spawn_mock_server(1, |req| {
+        let has_auth = req.to_ascii_lowercase().contains("authorization:");
+        let has_cookie = req.to_ascii_lowercase().contains("cookie:");
+        let out = format!("auth={has_auth};cookie={has_cookie}");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
+            out.len()
+        )
+        .into_bytes()
+    });
+
+    let origin_b_clone = origin_b.clone();
+    let (origin_a, handle_a) = spawn_mock_server(1, move |_| {
+        format!(
+            "HTTP/1.1 302 Found\r\n\
+             Set-Cookie: strict_sid=secret; Path=/; SameSite=Strict\r\n\
+             Location: {origin_b_clone}/dest\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+
+    let jar = Arc::new(CookieJar::new());
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(jar)
+        .with_allow_loopback_for_tests(true);
+
+    let resp = fetcher
+        .fetch(
+            &HttpRequest::get(format!("{origin_a}/start"))
+                .with_header("Authorization", "Bearer TOP_SECRET")
+                .with_header("Cookie", "explicit=secret"),
+        )
+        .expect("cross-origin redirect should succeed");
+
+    assert_eq!(resp.body_text_lossy(), "auth=false;cookie=false");
+    handle_a.join().expect("server A finished");
+    handle_b.join().expect("server B finished");
+}
+
+#[test]
+fn multi_member_gzip_decodes_concatenated_streams_and_enforces_cumulative_limit() {
+    let part1 = b"First gzip member payload. ";
+    let part2 = b"Second gzip member payload! ";
+    let part3 = b"Third gzip member payload.";
+    let mut multi = gzip_compress(part1);
+    multi.extend_from_slice(&gzip_compress(part2));
+    multi.extend_from_slice(&gzip_compress(part3));
+
+    let expected = [part1.as_slice(), part2.as_slice(), part3.as_slice()].concat();
+    let decoded = decode_content_encoding(&multi, "gzip", "http://example.org/multi", 4096)
+        .expect("multi-member gzip must decode");
+    assert_eq!(decoded, expected);
+
+    // Cumulative output exceeds max_output_bytes across members -> ResponseTooLarge.
+    let limit = part1.len() + 5;
+    let err = decode_content_encoding(&multi, "gzip", "http://example.org/multi", limit)
+        .expect_err("multi-member gzip exceeding cumulative limit must fail");
+    assert!(matches!(
+        err,
+        HttpFetchError::ResponseTooLarge { limit_bytes, .. } if limit_bytes == limit
+    ));
 }

@@ -399,8 +399,9 @@ fn cross_scheme_redirect_to_https_fails_closed_against_non_tls_server() {
     let http_url = format!("http://127.0.0.1:{port}/upgrade");
     let https_target = format!("https://127.0.0.1:{port}/secure?api_key=SECRET_DOWNGRADE");
 
+    let expected_connections = if cfg!(feature = "net") { 2 } else { 1 };
     let handle = thread::spawn(move || {
-        for idx in 0..2 {
+        for idx in 0..expected_connections {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -899,6 +900,7 @@ fn deterministic_splitmix64_malformed_http_response_fuzz_never_panics() {
             },
             url: format!("{base_url}/fuzz-{idx}?secret=FUZZ_SECRET_{idx}"),
             headers: BTreeMap::new(),
+            body: None,
         };
         if let Err(err) = fetcher.fetch(&req) {
             assert!(!err.to_string().contains(&format!("FUZZ_SECRET_{idx}")));
@@ -963,15 +965,31 @@ mod net_tls_adversarial_tests {
 #[cfg(not(feature = "net"))]
 #[test]
 fn https_direct_request_returns_tls_feature_disabled_with_redaction() {
-    let (http_url, handle) = spawn_mock_server(1, |_| Vec::new());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let addr = listener.local_addr().expect("listener local_addr");
     let https_url = format!(
-        "{}/secure?api_key=TOP_SECRET_NO_NET",
-        http_url.replacen("http://", "https://", 1)
+        "https://127.0.0.1:{}/secure?api_key=TOP_SECRET_NO_NET",
+        addr.port()
     );
     let err = loopback_fetcher()
         .get(&https_url)
         .expect_err("HTTPS without `net` feature must return TlsFeatureDisabled");
     assert!(matches!(err, HttpFetchError::TlsFeatureDisabled { .. }));
     assert!(!err.to_string().contains("TOP_SECRET_NO_NET"));
-    handle.join().expect("no-net server finished");
+
+    // Fail-closed: zero TCP connections should have been attempted.
+    assert!(
+        listener.accept().is_err(),
+        "HTTPS without `net` feature must not open a TCP socket"
+    );
+
+    // Fail-closed before DNS lookup as well: unresolvable hostname still returns TlsFeatureDisabled.
+    let dns_err = PureRustHttpFetcher::new()
+        .get("https://nonexistent.invalid/secure?token=DNS_SECRET")
+        .expect_err("HTTPS hostname without `net` feature must return TlsFeatureDisabled");
+    assert!(matches!(dns_err, HttpFetchError::TlsFeatureDisabled { .. }));
+    assert!(!dns_err.to_string().contains("DNS_SECRET"));
 }

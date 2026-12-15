@@ -52,12 +52,13 @@ pub use js::BoaJsRuntime;
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
 pub use layout::{LayoutBoundsMap, LayoutViewport, compute_layout, compute_layout_with_scale};
 pub use net::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_COUNT,
-    DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_READ_TIMEOUT,
+    CookieJar, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES,
+    DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_COUNT, DEFAULT_MAX_REDIRECTS,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_READ_TIMEOUT,
     DEFAULT_USER_AGENT, DEFAULT_WRITE_TIMEOUT, DisabledHttpFetcher, FetchedPageMetadata,
     HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest, HttpResponse,
-    HttpResponseMetadata, InMemoryHttpFetcher, PureRustHttpFetcher, origin_robots_txt_url,
-    redact_url_for_error,
+    HttpResponseMetadata, InMemoryHttpFetcher, PureRustHttpFetcher, SameSite, StoredCookie,
+    origin_robots_txt_url, redact_url_for_error,
 };
 #[cfg(feature = "net")]
 pub use net::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
@@ -78,12 +79,16 @@ pub use semantic::{
     extract_semantic_graph_from_dom,
 };
 pub use translation::{
-    AgentTranslationOverride, AuthorizedAgentTranslationOverride, DEFAULT_MAX_TRANSLATION_BYTES,
-    DEFAULT_MAX_TRANSLATION_SEGMENTS, DEFAULT_TRANSLATION_CACHE_CAPACITY, DictionaryPageTranslator,
-    PageTranslator, PassthroughPageTranslator, ResolvedTranslationTarget, TranslatedPageResult,
-    TranslatedSegment, TranslationAudience, TranslationOverrideProvenance, TranslationPolicy,
-    TranslationSegment, TranslationTargetLanguage, WebPageTranslationEngine,
-    sanitize_untrusted_text,
+    AgentTranslationOverride, AuthorizedAgentTranslationOverride, ByokLlmPageTranslator,
+    ByokLlmTranslatorConfig, CallbackCredentialProvider, DEFAULT_LLM_MAX_TOKENS,
+    DEFAULT_MAX_TRANSLATION_BYTES, DEFAULT_MAX_TRANSLATION_SEGMENTS, DEFAULT_PROVIDER_BATCH_SIZE,
+    DEFAULT_TRANSLATION_CACHE_CAPACITY, DictionaryPageTranslator, FallbackPageTranslator,
+    HttpTranslationApiConfig, HttpTranslationApiProvider, LlmApiProtocol, PageTranslator,
+    PassthroughPageTranslator, ResolvedTranslationTarget, TranslatedPageResult, TranslatedSegment,
+    TranslationApiFormat, TranslationAudience, TranslationCredentialProvider,
+    TranslationOverrideProvenance, TranslationPolicy, TranslationSegment,
+    TranslationTargetLanguage, WebPageTranslationEngine, ZeroizingHeaderCredential,
+    ZeroizingSecret, sanitize_untrusted_text,
 };
 #[cfg(feature = "wasmi")]
 pub use wasm::WasmiRuntime;

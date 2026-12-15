@@ -15,6 +15,7 @@
 
 mod client;
 mod codec;
+mod cookies;
 #[cfg(feature = "net")]
 mod tls;
 mod url_util;
@@ -29,6 +30,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use self::client::PureRustHttpFetcher;
+pub use self::cookies::{
+    CookieJar, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES, SameSite, StoredCookie,
+};
 #[cfg(feature = "net")]
 pub use self::tls::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
 pub use self::url_util::redact_url_for_error;
@@ -39,6 +43,9 @@ pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 /// Default maximum HTTP response body size in bytes (`10 MiB`), applied to both raw wire bytes
 /// and decompressed gzip/deflate payloads.
 pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+/// Default maximum HTTP request body size in bytes (`10 MiB`).
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
 
 /// Default maximum total size of HTTP response status line + headers (`64 KiB`).
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -66,6 +73,12 @@ pub enum HttpMethod {
     Get,
     /// HTTP `HEAD` request (headers only, no response body).
     Head,
+    /// HTTP `POST` request (submits a request body).
+    Post,
+    /// HTTP `PUT` request (replaces target resource with request body).
+    Put,
+    /// HTTP `DELETE` request (deletes target resource).
+    Delete,
 }
 
 impl HttpMethod {
@@ -75,6 +88,9 @@ impl HttpMethod {
         match self {
             Self::Get => "GET",
             Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
         }
     }
 }
@@ -82,13 +98,16 @@ impl HttpMethod {
 /// Outbound HTTP/HTTPS request descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpRequest {
-    /// HTTP method (`GET` or `HEAD`).
+    /// HTTP method (`GET`, `HEAD`, `POST`, `PUT`, or `DELETE`).
     pub method: HttpMethod,
     /// Target `http://` or `https://` URL.
     pub url: String,
     /// Optional additional request headers.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Optional bounded request body bytes.
+    #[serde(default)]
+    pub body: Option<Vec<u8>>,
 }
 
 impl HttpRequest {
@@ -99,6 +118,7 @@ impl HttpRequest {
             method: HttpMethod::Get,
             url: url.into(),
             headers: BTreeMap::new(),
+            body: None,
         }
     }
 
@@ -109,6 +129,52 @@ impl HttpRequest {
             method: HttpMethod::Head,
             url: url.into(),
             headers: BTreeMap::new(),
+            body: None,
+        }
+    }
+
+    /// Creates an HTTP `POST` request for `url` with the given `Content-Type` and `body`.
+    #[must_use]
+    pub fn post(
+        url: impl Into<String>,
+        content_type: impl Into<String>,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_owned(), content_type.into());
+        Self {
+            method: HttpMethod::Post,
+            url: url.into(),
+            headers,
+            body: Some(body.into()),
+        }
+    }
+
+    /// Creates an HTTP `PUT` request for `url` with the given `Content-Type` and `body`.
+    #[must_use]
+    pub fn put(
+        url: impl Into<String>,
+        content_type: impl Into<String>,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_owned(), content_type.into());
+        Self {
+            method: HttpMethod::Put,
+            url: url.into(),
+            headers,
+            body: Some(body.into()),
+        }
+    }
+
+    /// Creates an HTTP `DELETE` request for `url`.
+    #[must_use]
+    pub fn delete(url: impl Into<String>) -> Self {
+        Self {
+            method: HttpMethod::Delete,
+            url: url.into(),
+            headers: BTreeMap::new(),
+            body: None,
         }
     }
 
@@ -116,6 +182,13 @@ impl HttpRequest {
     #[must_use]
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    /// Attaches a request body payload and returns `self`.
+    #[must_use]
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = Some(body.into());
         self
     }
 }
@@ -170,9 +243,15 @@ pub struct HttpResponseMetadata {
     pub tdm_reservation: Option<String>,
     /// Captured `TDM-Policy` header value, if present.
     pub tdm_policy: Option<String>,
-    /// All captured response headers normalized to lowercase header names.
+    /// All captured response headers normalized to lowercase header names (single-value
+    /// backwards-compatible map; duplicate `Set-Cookie` headers are preserved individually in
+    /// [`Self::raw_headers`] and accessible via [`Self::header_values`]).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// All captured response headers in wire order with lowercase header names, preserving
+    /// duplicate headers (such as multiple `Set-Cookie` headers) without comma-folding.
+    #[serde(default)]
+    pub raw_headers: Vec<(String, String)>,
 }
 
 impl HttpResponseMetadata {
@@ -183,6 +262,10 @@ impl HttpResponseMetadata {
         status_code: u16,
         headers: BTreeMap<String, String>,
     ) -> Self {
+        let raw_headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
         let content_type = headers.get("content-type").cloned();
         let content_language = headers.get("content-language").cloned();
         let x_robots_tag = headers.get("x-robots-tag").cloned();
@@ -197,7 +280,76 @@ impl HttpResponseMetadata {
             tdm_reservation,
             tdm_policy,
             headers,
+            raw_headers,
         }
+    }
+
+    /// Constructs [`HttpResponseMetadata`] from wire-ordered `(lowercase_name, value)` pairs,
+    /// preserving duplicate headers (especially `set-cookie`) without comma-folding while
+    /// maintaining backwards-compatible single-value lookups in [`Self::headers`].
+    #[must_use]
+    pub fn from_raw_headers(
+        final_url: String,
+        status_code: u16,
+        raw_headers: Vec<(String, String)>,
+    ) -> Self {
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
+        for (name, value) in &raw_headers {
+            if name == "set-cookie" {
+                headers.entry(name.clone()).or_insert_with(|| value.clone());
+            } else {
+                headers
+                    .entry(name.clone())
+                    .and_modify(|existing| {
+                        existing.push_str(", ");
+                        existing.push_str(value);
+                    })
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        let content_type = headers.get("content-type").cloned();
+        let content_language = headers.get("content-language").cloned();
+        let x_robots_tag = headers.get("x-robots-tag").cloned();
+        let tdm_reservation = headers.get("tdm-reservation").cloned();
+        let tdm_policy = headers.get("tdm-policy").cloned();
+        Self {
+            final_url,
+            status_code,
+            content_type,
+            content_language,
+            x_robots_tag,
+            tdm_reservation,
+            tdm_policy,
+            headers,
+            raw_headers,
+        }
+    }
+
+    /// Returns all individual response header values matching `name` (case-insensitive) in wire
+    /// order without comma-folding (ideal for `set-cookie`).
+    #[must_use]
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        let target = name.to_ascii_lowercase();
+        if !self.raw_headers.is_empty() {
+            return self
+                .raw_headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(&target))
+                .map(|(_, v)| v.as_str())
+                .collect();
+        }
+        self.headers
+            .get(&target)
+            .map(|v| vec![v.as_str()])
+            .unwrap_or_default()
+    }
+
+    /// Returns the backwards-compatible single/folded response header value matching `name`
+    /// (case-insensitive).
+    #[must_use]
+    pub fn header_value(&self, name: &str) -> Option<&str> {
+        let target = name.to_ascii_lowercase();
+        self.headers.get(&target).map(String::as_str)
     }
 }
 
@@ -301,6 +453,15 @@ pub enum HttpFetchError {
         redacted_url: String,
         /// Limit detail.
         reason: String,
+    },
+
+    /// Outbound request body exceeded configured `max_body_bytes`.
+    #[error("HTTP request body exceeded limit of {limit_bytes} bytes ({redacted_url})")]
+    RequestTooLarge {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+        /// Maximum allowed body size in bytes.
+        limit_bytes: usize,
     },
 
     /// Raw or decompressed response body exceeded configured `max_body_bytes`.

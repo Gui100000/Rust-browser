@@ -125,7 +125,7 @@ impl BrowserApp {
     pub fn handle_input_command(&mut self, event: InputEvent) -> InputOutcome {
         let outcome = self.ui.handle_input_command(event);
         if let InputOutcome::Command(ref command) = outcome {
-            match *command {
+            match command {
                 UiCommand::EmergencyStop => {
                     self.orchestrator.emergency_stop();
                     if let Some(active_tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
@@ -143,6 +143,7 @@ impl BrowserApp {
                     self.sync_active_tab_navigation_state();
                 }
                 UiCommand::SelectTab { tab_id } => {
+                    let tab_id = *tab_id;
                     if self.tabs.activate_tab(tab_id).is_ok() {
                         let _ = self.orchestrator.set_active_tab(tab_id);
                         self.ui.sync_tabs(&self.tabs.list_tabs());
@@ -151,12 +152,12 @@ impl BrowserApp {
                     }
                 }
                 UiCommand::ToggleTabExpanded { tab_id, expanded } => {
-                    if self.tabs.set_tab_expanded(tab_id, expanded).is_ok() {
+                    if self.tabs.set_tab_expanded(*tab_id, *expanded).is_ok() {
                         self.ui.sync_tabs(&self.tabs.list_tabs());
                     }
                 }
                 UiCommand::ResolveSafetyPrompt { action } => {
-                    match action {
+                    match *action {
                         SafetyPromptActionKind::TakeManualControl => {
                             if matches!(
                                 self.orchestrator.handoff().state(),
@@ -211,9 +212,13 @@ impl BrowserApp {
                     self.ui.sync_handoff(self.orchestrator.handoff().state());
                     self.ui.sync_tabs(&self.tabs.list_tabs());
                 }
-                UiCommand::FocusUrlBar
-                | UiCommand::ActivateViewportNode { .. }
-                | UiCommand::PerformViewportAccessibilityAction { .. } => {}
+                UiCommand::ActivateViewportNode { node_id } => {
+                    let _ = self.execute_viewport_node_activation(*node_id);
+                }
+                UiCommand::PerformViewportAccessibilityAction { node_id, action } => {
+                    let _ = self.execute_viewport_accessibility_action(*node_id, action.clone());
+                }
+                UiCommand::FocusUrlBar => {}
             }
         }
         self.drain_and_apply_shell_commands();

@@ -130,6 +130,14 @@ pub enum ChromeFocusTarget {
     TabContextPanel,
     /// Optional **Human -> Agent** text input inside an active modal safety prompt.
     SafetyPromptMessageInput,
+    /// Agent Translation Override controls region landmark.
+    TranslationOverrideSection,
+    /// Custom BCP-47 language input field inside the Agent Translation Override section.
+    TranslationOverrideLanguageInput,
+    /// Post-Capture Screenshot & Video Editor panel landmark.
+    MediaEditorPanel,
+    /// Universal File Metadata & Properties Inspector panel landmark.
+    MetadataInspectorPanel,
 }
 
 /// Visibility mode for the keyboard focus indicator (WCAG 2.2 SC 2.4.7).

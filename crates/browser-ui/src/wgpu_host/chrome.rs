@@ -5,16 +5,23 @@
 //! pixel interactive targets, high-contrast option, font scaling, and safe Escape dismissal
 //! of blocking safety prompts).
 
+use std::collections::BTreeMap;
+
 use browser_core::{ControlMode, TabId};
 
+use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, ViewportBounds};
 use crate::browsing::BrowserDrawerKind;
 use crate::host::SurfaceAttachmentState;
-use crate::input::{InputEvent, InputOutcome, UiCommand};
+use crate::input::InputEvent;
 use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
 use crate::settings::GranularSettingsModel;
 use crate::shell::{HeadlessUiShell, UiShell};
 use crate::wgpu_host::drawers::{
     ChromeDrawerInputState, render_settings_drawer, render_utility_drawer,
+};
+use crate::wgpu_host::keyboard::{
+    record_chrome_bounds, route_desktop_keyboard_events, safety_prompt_message_egui_id,
+    sync_egui_focus_from_shell, url_bar_egui_id,
 };
 use crate::wgpu_host::media_and_metadata::{
     render_media_editor_drawer, render_metadata_inspector_drawer,
@@ -90,6 +97,9 @@ pub struct ChromeRenderResult {
     pub compatibility_notice_count: usize,
     /// Whether a right-hand drawer (Settings or utility drawer) was rendered.
     pub right_drawer_visible: bool,
+    /// Live physical-pixel chrome widget bounds captured for [`AccessKitBridge`] when
+    /// accessibility is attached (empty when detached to avoid per-frame allocations).
+    pub chrome_bounds: BTreeMap<accesskit::NodeId, ViewportBounds>,
 }
 
 /// Applies the approved Stitch desktop light (or high-contrast) theme and `font_scale` to `ctx`.
@@ -136,6 +146,15 @@ pub fn render_desktop_chrome(
         ..ChromeRenderResult::default()
     };
 
+    let keyboard_moved_focus = route_desktop_keyboard_events(ui, shell, drawer_state, &mut result);
+    record_chrome_bounds(
+        ui,
+        shell,
+        &mut result,
+        AccessKitBridge::ROOT_NODE_ID,
+        ui.ctx().content_rect(),
+    );
+
     // 1. Top Navigation Bar (URL/omnibox, Back/Forward/Reload-Stop, Handoff switch, Emergency Stop, Drawers)
     egui::Panel::top("rust_browser_top_bar")
         .frame(
@@ -144,7 +163,7 @@ pub fn render_desktop_chrome(
                 .inner_margin(egui::Margin::symmetric(10, 6)),
         )
         .show(ui, |ui| {
-            render_top_nav_bar(ui, shell, drawer_state, &mut result);
+            render_top_nav_bar(ui, shell, drawer_state, &mut result, keyboard_moved_focus);
         });
 
     // 2. Non-blocking CompatibilityNotice banners (never steal keyboard focus)
@@ -168,7 +187,7 @@ pub fn render_desktop_chrome(
     }
 
     // 3. Bottom Status Bar (GPU/CPU surface status + Accessibility Tree status)
-    egui::Panel::bottom("rust_browser_status_bar")
+    let status_panel = egui::Panel::bottom("rust_browser_status_bar")
         .frame(
             egui::Frame::side_top_panel(ui.style())
                 .fill(COLOR_SURFACE_CONTAINER_LOW)
@@ -177,10 +196,17 @@ pub fn render_desktop_chrome(
         .show(ui, |ui| {
             render_status_bar(ui, shell, attachment, viewport_binding);
         });
+    record_chrome_bounds(
+        ui,
+        shell,
+        &mut result,
+        AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID,
+        status_panel.response.rect,
+    );
 
     // 4. Left Vertical Tab Tree Sidebar (240px wide, matching Stitch mockup)
     if shell.layout().show_tab_sidebar && !shell.is_tab_sidebar_collapsed() {
-        egui::Panel::left("rust_browser_tab_tree_sidebar")
+        let tab_panel = egui::Panel::left("rust_browser_tab_tree_sidebar")
             .default_size(240.0)
             .min_size(180.0)
             .max_size(360.0)
@@ -192,6 +218,13 @@ pub fn render_desktop_chrome(
             .show(ui, |ui| {
                 render_tab_tree_sidebar(ui, shell, &mut result);
             });
+        record_chrome_bounds(
+            ui,
+            shell,
+            &mut result,
+            AccessKitBridge::TAB_TREE_NODE_ID,
+            tab_panel.response.rect,
+        );
     }
 
     // 5. Right Collapsible Drawer (Settings, Media Editor, Metadata Inspector, Dual Tab Context, OR utility drawer)
@@ -204,7 +237,7 @@ pub fn render_desktop_chrome(
         || active_drawer.is_some()
     {
         result.right_drawer_visible = true;
-        egui::Panel::right("rust_browser_right_drawer")
+        let drawer_panel = egui::Panel::right("rust_browser_right_drawer")
             .default_size(280.0)
             .min_size(240.0)
             .max_size(440.0)
@@ -226,6 +259,26 @@ pub fn render_desktop_chrome(
                     render_utility_drawer(ui, shell, drawer, drawer_state, &mut result);
                 }
             });
+        let drawer_node_id = if drawer_state.settings_open {
+            Some(AccessKitBridge::SETTINGS_PANEL_NODE_ID)
+        } else if drawer_state.media_editor_open {
+            Some(AccessKitBridge::MEDIA_EDITOR_SECTION_NODE_ID)
+        } else if drawer_state.metadata_inspector_open {
+            Some(AccessKitBridge::METADATA_INSPECTOR_SECTION_NODE_ID)
+        } else if tab_context_open {
+            Some(AccessKitBridge::TAB_CONTEXT_PANEL_NODE_ID)
+        } else {
+            active_drawer.map(|d| match d {
+                BrowserDrawerKind::Bookmarks => AccessKitBridge::BOOKMARKS_DRAWER_NODE_ID,
+                BrowserDrawerKind::History => AccessKitBridge::HISTORY_DRAWER_NODE_ID,
+                BrowserDrawerKind::Downloads => AccessKitBridge::DOWNLOADS_DRAWER_NODE_ID,
+                BrowserDrawerKind::AiInspector => AccessKitBridge::AI_INSPECTOR_PANEL_NODE_ID,
+                BrowserDrawerKind::ActionLog => AccessKitBridge::ACTION_LOG_PANEL_NODE_ID,
+            })
+        };
+        if let Some(node_id) = drawer_node_id {
+            record_chrome_bounds(ui, shell, &mut result, node_id, drawer_panel.response.rect);
+        }
     }
 
     // 6. Central Elevated White Web Content Viewport
@@ -239,6 +292,13 @@ pub fn render_desktop_chrome(
             let rect = ui.available_rect_before_wrap();
             result.viewport_rect_points =
                 Some([rect.min.x, rect.min.y, rect.width(), rect.height()]);
+            record_chrome_bounds(
+                ui,
+                shell,
+                &mut result,
+                AccessKitBridge::WEB_VIEWPORT_NODE_ID,
+                rect,
+            );
             render_central_viewport(ui, shell, viewport_binding);
         });
 
@@ -246,6 +306,10 @@ pub fn render_desktop_chrome(
     if shell.active_safety_prompt().is_some() {
         result.safety_prompt_visible = true;
         render_safety_prompt_modal(ui.ctx(), shell, &mut result);
+    }
+
+    if keyboard_moved_focus {
+        sync_egui_focus_from_shell(ui.ctx(), shell);
     }
 
     result
@@ -256,30 +320,43 @@ fn render_top_nav_bar(
     shell: &mut HeadlessUiShell,
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
+    keyboard_moved_focus: bool,
 ) {
     ui.horizontal(|ui| {
         ui.strong("Rust-browser");
         ui.add_space(4.0);
 
         let nav = shell.navigation_state();
-        if ui
+        let back_resp = ui
             .add_enabled(
                 nav.can_go_back,
                 egui::Button::new("←").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
             )
-            .on_hover_text("Back")
-            .clicked()
-        {
+            .on_hover_text("Back");
+        record_chrome_bounds(
+            ui,
+            shell,
+            result,
+            AccessKitBridge::BACK_BUTTON_NODE_ID,
+            back_resp.rect,
+        );
+        if back_resp.clicked() {
             let _ = shell.navigate_back();
         }
-        if ui
+        let fwd_resp = ui
             .add_enabled(
                 nav.can_go_forward,
                 egui::Button::new("→").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
             )
-            .on_hover_text("Forward")
-            .clicked()
-        {
+            .on_hover_text("Forward");
+        record_chrome_bounds(
+            ui,
+            shell,
+            result,
+            AccessKitBridge::FORWARD_BUTTON_NODE_ID,
+            fwd_resp.rect,
+        );
+        if fwd_resp.clicked() {
             let _ = shell.navigate_forward();
         }
         let reload_label = if nav.is_loading { "×" } else { "↻" };
@@ -288,11 +365,17 @@ fn render_top_nav_bar(
         } else {
             "Reload"
         };
-        if ui
+        let reload_resp = ui
             .add(egui::Button::new(reload_label).min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)))
-            .on_hover_text(reload_tip)
-            .clicked()
-        {
+            .on_hover_text(reload_tip);
+        record_chrome_bounds(
+            ui,
+            shell,
+            result,
+            AccessKitBridge::RELOAD_STOP_BUTTON_NODE_ID,
+            reload_resp.rect,
+        );
+        if reload_resp.clicked() {
             let _ = shell.reload_or_stop();
         }
 
@@ -315,8 +398,20 @@ fn render_top_nav_bar(
         let address_width = (ui.available_width() - 420.0).max(160.0);
         let url_resp = ui.add_sized(
             [address_width, 28.0],
-            egui::TextEdit::singleline(&mut url_draft).hint_text("Enter URL or search..."),
+            egui::TextEdit::singleline(&mut url_draft)
+                .id(url_bar_egui_id())
+                .hint_text("Enter URL or search..."),
         );
+        record_chrome_bounds(
+            ui,
+            shell,
+            result,
+            AccessKitBridge::URL_BAR_NODE_ID,
+            url_resp.rect,
+        );
+        if !keyboard_moved_focus && url_resp.gained_focus() {
+            shell.set_focus(ChromeFocusTarget::UrlBar);
+        }
         if url_resp.changed() {
             shell.set_url_bar_draft(url_draft);
         }
@@ -333,8 +428,14 @@ fn render_top_nav_bar(
             if ui.add(settings_btn).on_hover_text("Settings").clicked() {
                 drawer_state.settings_open = !drawer_state.settings_open;
                 if drawer_state.settings_open {
+                    if drawer_state.previous_focus.is_none() {
+                        drawer_state.previous_focus = Some(shell.focus_state().active_target);
+                    }
                     drawer_state.media_editor_open = false;
                     drawer_state.metadata_inspector_open = false;
+                    shell.set_focus(ChromeFocusTarget::SettingsPanel);
+                } else if let Some(prev) = drawer_state.previous_focus.take() {
+                    shell.set_focus(prev);
                 }
             }
 
@@ -350,8 +451,14 @@ fn render_top_nav_bar(
             {
                 drawer_state.metadata_inspector_open = !drawer_state.metadata_inspector_open;
                 if drawer_state.metadata_inspector_open {
+                    if drawer_state.previous_focus.is_none() {
+                        drawer_state.previous_focus = Some(shell.focus_state().active_target);
+                    }
                     drawer_state.settings_open = false;
                     drawer_state.media_editor_open = false;
+                    shell.set_focus(ChromeFocusTarget::MetadataInspectorPanel);
+                } else if let Some(prev) = drawer_state.previous_focus.take() {
+                    shell.set_focus(prev);
                 }
             }
 
@@ -367,8 +474,14 @@ fn render_top_nav_bar(
             {
                 drawer_state.media_editor_open = !drawer_state.media_editor_open;
                 if drawer_state.media_editor_open {
+                    if drawer_state.previous_focus.is_none() {
+                        drawer_state.previous_focus = Some(shell.focus_state().active_target);
+                    }
                     drawer_state.settings_open = false;
                     drawer_state.metadata_inspector_open = false;
+                    shell.set_focus(ChromeFocusTarget::MediaEditorPanel);
+                } else if let Some(prev) = drawer_state.previous_focus.take() {
+                    shell.set_focus(prev);
                 }
             }
 
@@ -445,11 +558,17 @@ fn render_top_nav_bar(
             )
             .fill(COLOR_EMERGENCY_CRIMSON)
             .min_size(egui::vec2(MIN_TARGET_PX, 28.0));
-            if ui
+            let stop_resp = ui
                 .add(stop_btn)
-                .on_hover_text("Halt AI agent immediately and activate Zero-Token Sleep")
-                .clicked()
-            {
+                .on_hover_text("Halt AI agent immediately and activate Zero-Token Sleep");
+            record_chrome_bounds(
+                ui,
+                shell,
+                result,
+                AccessKitBridge::EMERGENCY_STOP_NODE_ID,
+                stop_resp.rect,
+            );
+            if stop_resp.clicked() {
                 let _ = shell.handle_input_command(InputEvent::EmergencyStopHotkey);
                 result.actions.push(ChromeRenderAction::EmergencyStop);
             }
@@ -470,12 +589,10 @@ fn render_top_nav_bar(
                 }))
                 .selected(is_headless)
                 .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
-            if ui
+            let headless_resp = ui
                 .add(headless_btn)
-                .on_hover_text("Detach desktop window and continue in Headless Grounding mode")
-                .clicked()
-                && !is_headless
-            {
+                .on_hover_text("Detach desktop window and continue in Headless Grounding mode");
+            if headless_resp.clicked() && !is_headless {
                 result.actions.push(ChromeRenderAction::RequestControlMode(
                     ControlMode::HeadlessGrounding,
                 ));
@@ -488,7 +605,8 @@ fn render_top_nav_bar(
             }))
             .selected(is_ai)
             .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
-            if ui.add(ai_btn).clicked() && !is_ai {
+            let ai_resp = ui.add(ai_btn);
+            if ai_resp.clicked() && !is_ai {
                 result.actions.push(ChromeRenderAction::RequestControlMode(
                     ControlMode::AutonomousAgent,
                 ));
@@ -501,11 +619,23 @@ fn render_top_nav_bar(
             }))
             .selected(is_human)
             .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
-            if ui.add(human_btn).clicked() && !is_human {
+            let human_resp = ui.add(human_btn);
+            if human_resp.clicked() && !is_human {
                 result.actions.push(ChromeRenderAction::RequestControlMode(
                     ControlMode::HumanGui,
                 ));
             }
+            let handoff_union = headless_resp
+                .rect
+                .union(ai_resp.rect)
+                .union(human_resp.rect);
+            record_chrome_bounds(
+                ui,
+                shell,
+                result,
+                AccessKitBridge::HANDOFF_SWITCH_NODE_ID,
+                handoff_union,
+            );
         });
     });
 }
@@ -553,13 +683,18 @@ fn render_tab_tree_sidebar(
                     } else {
                         egui::RichText::new(display_title).color(COLOR_ON_SURFACE_VARIANT)
                     };
-                    if ui
-                        .add(
-                            egui::Button::selectable(active, label)
-                                .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                        )
-                        .clicked()
-                    {
+                    let tab_resp = ui.add(
+                        egui::Button::selectable(active, label)
+                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                    );
+                    record_chrome_bounds(
+                        ui,
+                        shell,
+                        result,
+                        AccessKitBridge::tab_node_id(tab_id),
+                        tab_resp.rect,
+                    );
+                    if tab_resp.clicked() {
                         result.actions.push(ChromeRenderAction::SelectTab(tab_id));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -580,10 +715,15 @@ fn render_tab_tree_sidebar(
     }
 
     ui.separator();
-    if ui
-        .add_sized([ui.available_width(), 32.0], egui::Button::new("+ New Tab"))
-        .clicked()
-    {
+    let new_tab_resp = ui.add_sized([ui.available_width(), 32.0], egui::Button::new("+ New Tab"));
+    record_chrome_bounds(
+        ui,
+        shell,
+        result,
+        AccessKitBridge::NEW_TAB_BUTTON_NODE_ID,
+        new_tab_resp.rect,
+    );
+    if new_tab_resp.clicked() {
         let _ = shell.new_tab();
     }
 }
@@ -619,16 +759,6 @@ fn render_safety_prompt_modal(
     shell: &mut HeadlessUiShell,
     result: &mut ChromeRenderResult,
 ) {
-    // Allow Escape key to safely dismiss the modal and restore prior focus.
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if shell.handle_input_command(InputEvent::DismissOverlay)
-            == InputOutcome::Command(UiCommand::DismissSafetyPrompt)
-        {
-            result.actions.push(ChromeRenderAction::DismissSafetyPrompt);
-        }
-        return;
-    }
-
     let Some(prompt) = shell.active_safety_prompt().cloned() else {
         return;
     };
@@ -638,90 +768,130 @@ fn render_safety_prompt_modal(
     let mut human_draft = prompt.human_message_draft.clone();
     let is_over_limit = prompt.is_human_message_over_limit();
     let counter_label = prompt.human_message_counter_label();
+    let mut msg_gained_focus = false;
 
-    egui::Modal::new(egui::Id::unique("rust_browser_safety_prompt_modal")).show(ctx, |ui| {
-        ui.set_min_width(420.0);
-        ui.set_max_width(560.0);
+    let modal_resp =
+        egui::Modal::new(egui::Id::unique("rust_browser_safety_prompt_modal")).show(ctx, |ui| {
+            ui.set_min_width(420.0);
+            ui.set_max_width(560.0);
 
-        ui.heading(&prompt.title);
-        ui.separator();
-        ui.label(&prompt.description);
-        ui.add_space(6.0);
-        ui.weak(&prompt.provenance_or_reason);
+            ui.heading(&prompt.title);
+            ui.separator();
+            ui.label(&prompt.description);
+            ui.add_space(6.0);
+            ui.weak(&prompt.provenance_or_reason);
 
-        if let Some(agent_msg) = &prompt.agent_message {
-            ui.add_space(8.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong("Message from AI Agent");
-                ui.label(agent_msg);
-            });
-        }
-
-        if let Some(details) = &prompt.pre_auth_details {
-            ui.add_space(8.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!(
-                        "Risk: {} ({}/100)",
-                        details.risk_level, details.risk_score
-                    ));
-                    ui.separator();
-                    ui.label(format!(
-                        "Trust: {}/100 ({:?})",
-                        details.trust_score, details.source_trust
-                    ));
+            if let Some(agent_msg) = &prompt.agent_message {
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.strong("Message from AI Agent");
+                    ui.label(agent_msg);
                 });
-                ui.label(format!("Origin: {}", details.origin));
-                ui.label(format!("Action: {}", details.action_kind));
-                if let Some(taint) = &details.taint_source {
-                    ui.colored_label(
-                        COLOR_EMERGENCY_CRIMSON,
-                        format!("Taint provenance: {taint}"),
+            }
+
+            if let Some(details) = &prompt.pre_auth_details {
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!(
+                            "Risk: {} ({}/100)",
+                            details.risk_level, details.risk_score
+                        ));
+                        ui.separator();
+                        ui.label(format!(
+                            "Trust: {}/100 ({:?})",
+                            details.trust_score, details.source_trust
+                        ));
+                    });
+                    ui.label(format!("Origin: {}", details.origin));
+                    ui.label(format!("Action: {}", details.action_kind));
+                    if let Some(taint) = &details.taint_source {
+                        ui.colored_label(
+                            COLOR_EMERGENCY_CRIMSON,
+                            format!("Taint provenance: {taint}"),
+                        );
+                    }
+                    for reason in &details.risk_reasons {
+                        ui.weak(format!("• {reason}"));
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.strong("Optional Message to AI Agent (max 1,000 chars)");
+            let msg_resp = ui.add(
+                egui::TextEdit::multiline(&mut human_draft)
+                    .id(safety_prompt_message_egui_id())
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Explain your decision or suggest an alternative for the agent..."),
+            );
+            record_chrome_bounds(
+                ui,
+                shell,
+                result,
+                AccessKitBridge::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
+                msg_resp.rect,
+            );
+            if msg_resp.gained_focus() {
+                msg_gained_focus = true;
+            }
+            if msg_resp.changed() {
+                updated_human_draft = Some(human_draft.clone());
+            }
+            if is_over_limit {
+                ui.colored_label(COLOR_EMERGENCY_CRIMSON, &counter_label);
+            } else {
+                ui.weak(&counter_label);
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                for (action_idx, action) in prompt.actions.iter().enumerate() {
+                    let btn = if action.is_default_safe {
+                        egui::Button::new(
+                            egui::RichText::new(&action.label)
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(COLOR_EMERGENCY_CRIMSON)
+                        .min_size(egui::vec2(MIN_TARGET_PX, 28.0))
+                    } else {
+                        egui::Button::new(&action.label).min_size(egui::vec2(MIN_TARGET_PX, 28.0))
+                    };
+                    let btn_resp = ui.add_enabled(!is_over_limit, btn);
+                    record_chrome_bounds(
+                        ui,
+                        shell,
+                        result,
+                        AccessKitBridge::safety_prompt_action_node_id(action_idx),
+                        btn_resp.rect,
                     );
-                }
-                for reason in &details.risk_reasons {
-                    ui.weak(format!("• {reason}"));
+                    if btn_resp.clicked() {
+                        chosen = Some((action.kind, action.pre_auth_decision));
+                    }
                 }
             });
-        }
-
-        ui.add_space(8.0);
-        ui.strong("Optional Message to AI Agent (max 1,000 chars)");
-        let msg_resp = ui.add(
-            egui::TextEdit::multiline(&mut human_draft)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text("Explain your decision or suggest an alternative for the agent..."),
-        );
-        if msg_resp.changed() {
-            updated_human_draft = Some(human_draft.clone());
-        }
-        if is_over_limit {
-            ui.colored_label(COLOR_EMERGENCY_CRIMSON, &counter_label);
-        } else {
-            ui.weak(&counter_label);
-        }
-
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            for action in &prompt.actions {
-                let btn = if action.is_default_safe {
-                    egui::Button::new(
-                        egui::RichText::new(&action.label)
-                            .color(egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(COLOR_EMERGENCY_CRIMSON)
-                    .min_size(egui::vec2(MIN_TARGET_PX, 28.0))
-                } else {
-                    egui::Button::new(&action.label).min_size(egui::vec2(MIN_TARGET_PX, 28.0))
-                };
-                if ui.add_enabled(!is_over_limit, btn).clicked() {
-                    chosen = Some((action.kind, action.pre_auth_decision));
-                }
-            }
         });
-    });
+    if shell.is_accessibility_attached() {
+        let ppp = ctx.pixels_per_point();
+        let rect = modal_resp.response.rect;
+        if ppp.is_finite() && ppp > 0.0 && rect.is_finite() {
+            result.chrome_bounds.insert(
+                AccessKitBridge::SAFETY_PROMPT_NODE_ID,
+                ViewportBounds::new(
+                    rect.min.x * ppp,
+                    rect.min.y * ppp,
+                    (rect.width() * ppp).max(0.0),
+                    (rect.height() * ppp).max(0.0),
+                ),
+            );
+        }
+    }
+
+    if msg_gained_focus {
+        shell.set_focus(ChromeFocusTarget::SafetyPromptMessageInput);
+    }
 
     if let Some(draft) = updated_human_draft
         && let Some(active) = shell.active_safety_prompt_mut()

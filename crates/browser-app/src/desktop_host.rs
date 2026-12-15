@@ -390,9 +390,13 @@ fn dispatch_core_ui_command(app: &mut BrowserApp, command: UiCommand, errors: &m
         UiCommand::DismissSafetyPrompt => {
             let _outcome = app.handle_input_command(InputEvent::DismissOverlay);
         }
-        UiCommand::FocusUrlBar
-        | UiCommand::ActivateViewportNode { .. }
-        | UiCommand::PerformViewportAccessibilityAction { .. } => {}
+        UiCommand::ActivateViewportNode { node_id } => {
+            let _ = app.execute_viewport_node_activation(node_id);
+        }
+        UiCommand::PerformViewportAccessibilityAction { node_id, action } => {
+            let _ = app.execute_viewport_accessibility_action(node_id, action);
+        }
+        UiCommand::FocusUrlBar => {}
     }
 }
 
@@ -713,6 +717,13 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
         dst.active_file = app_meta.active_file.clone();
         dst.recent_files = app_meta.recent_files.clone();
         dst.last_error = app_meta.last_error.clone();
+    }
+
+    // 12. Projected web viewport accessibility subtree
+    if let Some(subtree) = app.ui().viewport_accessibility().cloned()
+        && shell.viewport_accessibility() != Some(&subtree)
+    {
+        shell.mount_viewport_accessibility(subtree);
     }
 }
 

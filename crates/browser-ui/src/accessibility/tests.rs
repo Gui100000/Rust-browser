@@ -60,6 +60,7 @@ fn recording_accessibility_bridge_captures_published_snapshots() {
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        layout: None,
     };
 
     let mut noop = NoopAccessibilityBridge;
@@ -130,6 +131,7 @@ fn accesskit_bridge_builds_deterministic_tree_update_with_roles_lang_and_focus()
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        layout: None,
     };
 
     let update_a = AccessKitBridge::build_tree_update(&snapshot);
@@ -233,6 +235,7 @@ fn accesskit_bridge_records_published_updates_and_handles_focus_fallbacks() {
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        layout: None,
     };
 
     bridge.publish(snapshot);
@@ -399,6 +402,7 @@ fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        layout: None,
     };
 
     let update = AccessKitBridge::build_tree_update(&snapshot);
@@ -616,4 +620,112 @@ fn accesskit_bridge_emits_collision_free_media_editor_and_metadata_inspector_nod
             .expect("meta status value")
             .contains("invoice.jpg")
     );
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_emits_chrome_actions_fallback_bounds_and_live_overlay() {
+    use crate::shell::HeadlessUiShell;
+    use browser_core::ViewportSize;
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::AutonomousAgent,
+        },
+    );
+    let mut tabs = InMemoryTabManager::new("bounds-test");
+    let tab_id = tabs.create_tab("https://example.org").expect("tab");
+    shell.sync_tabs(&tabs.list_tabs());
+
+    let bridge = AccessKitBridge::new();
+    let snapshot = shell.accessibility_snapshot();
+    assert!(snapshot.layout.is_some());
+
+    // Without live egui bounds, fallback ResponsiveLayout bounds and interactive actions are emitted.
+    let fallback_update = bridge.build_tree_update_for_bridge(&snapshot);
+    let fallback_by_id: BTreeMap<accesskit::NodeId, &accesskit::Node> = fallback_update
+        .nodes
+        .iter()
+        .map(|(id, node)| (*id, node))
+        .collect();
+    let url_node = fallback_by_id[&AccessKitBridge::URL_BAR_NODE_ID];
+    assert!(url_node.supports_action(accesskit::Action::Focus));
+    assert!(url_node.supports_action(accesskit::Action::Click));
+    assert!(url_node.supports_action(accesskit::Action::SetValue));
+    assert!(url_node.bounds().is_some());
+
+    let stop_node = fallback_by_id[&AccessKitBridge::EMERGENCY_STOP_NODE_ID];
+    assert!(stop_node.supports_action(accesskit::Action::Focus));
+    assert!(stop_node.supports_action(accesskit::Action::Click));
+    assert!(stop_node.bounds().is_some());
+
+    let tab_node = fallback_by_id[&AccessKitBridge::tab_node_id(tab_id)];
+    assert!(tab_node.supports_action(accesskit::Action::Focus));
+    assert!(tab_node.supports_action(accesskit::Action::Click));
+    assert!(tab_node.bounds().is_some());
+
+    // Live egui bounds overlay takes precedence over fallback bounds.
+    let mut live_bounds = BTreeMap::new();
+    let custom_url_rect = ViewportBounds::new(100.0, 12.0, 540.0, 32.0);
+    live_bounds.insert(AccessKitBridge::URL_BAR_NODE_ID, custom_url_rect);
+    assert!(bridge.set_chrome_bounds(&live_bounds));
+    assert!(!bridge.set_chrome_bounds(&live_bounds));
+
+    let live_update = bridge.build_tree_update_for_bridge(&snapshot);
+    let live_url = live_update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::URL_BAR_NODE_ID)
+        .map(|(_, node)| node)
+        .expect("url node");
+    assert_eq!(live_url.bounds(), Some(custom_url_rect.to_accesskit_rect()));
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_resolves_auxiliary_panel_focus_targets_with_root_fallback() {
+    use crate::shell::HeadlessUiShell;
+    use browser_core::ViewportSize;
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+
+    let cases = [
+        (
+            ChromeFocusTarget::TranslationOverrideSection,
+            AccessKitBridge::TRANSLATION_OVERRIDE_SECTION_NODE_ID,
+        ),
+        (
+            ChromeFocusTarget::TranslationOverrideLanguageInput,
+            AccessKitBridge::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
+        ),
+        (
+            ChromeFocusTarget::MediaEditorPanel,
+            AccessKitBridge::MEDIA_EDITOR_SECTION_NODE_ID,
+        ),
+        (
+            ChromeFocusTarget::MetadataInspectorPanel,
+            AccessKitBridge::METADATA_INSPECTOR_SECTION_NODE_ID,
+        ),
+    ];
+
+    for (target, expected_id) in cases {
+        shell.set_focus(target);
+        let present_snapshot = shell.accessibility_snapshot();
+        let present_update = AccessKitBridge::build_tree_update(&present_snapshot);
+        assert_eq!(present_update.focus, expected_id);
+
+        // When the auxiliary section is absent from the snapshot, focus falls back to ROOT_NODE_ID.
+        let mut absent_snapshot = present_snapshot;
+        absent_snapshot.translation_override = None;
+        absent_snapshot.media_editor = None;
+        absent_snapshot.metadata_inspector = None;
+        let absent_update = AccessKitBridge::build_tree_update(&absent_snapshot);
+        assert_eq!(absent_update.focus, AccessKitBridge::ROOT_NODE_ID);
+    }
 }

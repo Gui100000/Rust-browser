@@ -1,0 +1,382 @@
+//! Desktop `egui` keyboard router, deterministic widget `egui::Id` registry, live chrome
+//! bounding-box capture, and bidirectional `egui` <-> [`HeadlessUiShell`] focus synchronization.
+
+use crate::accessibility::{ChromeFocusTarget, ViewportBounds};
+use crate::input::{
+    ArrowDirection, InputEvent, InputOutcome, ShellActionCommand, ShortcutAction, UiCommand,
+};
+use crate::shell::{HeadlessUiShell, UiShell};
+use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
+use crate::wgpu_host::drawers::ChromeDrawerInputState;
+
+/// Deterministic `egui::Id` for the desktop top-bar URL / omnibox [`egui::TextEdit`].
+#[must_use]
+pub(crate) fn url_bar_egui_id() -> egui::Id {
+    egui::Id::unique("rust_browser_url_bar_input")
+}
+
+/// Deterministic `egui::Id` for the safety-prompt Human -> Agent message [`egui::TextEdit`].
+#[must_use]
+pub(crate) fn safety_prompt_message_egui_id() -> egui::Id {
+    egui::Id::unique("rust_browser_safety_prompt_human_message")
+}
+
+/// Deterministic `egui::Id` for the Settings drawer BCP-47 custom translation language input.
+#[must_use]
+pub(crate) fn translation_language_egui_id() -> egui::Id {
+    egui::Id::unique("rust_browser_translation_override_lang_input")
+}
+
+/// Records the live physical-pixel bounding rectangle of a rendered `egui` chrome widget into
+/// `result.chrome_bounds` **only** when `shell.is_accessibility_attached()` is `true`.
+///
+/// When accessibility is detached (e.g., Headless Grounding mode), this performs zero allocations.
+pub(crate) fn record_chrome_bounds(
+    ui: &egui::Ui,
+    shell: &HeadlessUiShell,
+    result: &mut ChromeRenderResult,
+    node_id: accesskit::NodeId,
+    rect: egui::Rect,
+) {
+    if !shell.is_accessibility_attached() {
+        return;
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    if !ppp.is_finite() || ppp <= 0.0 || !rect.is_finite() {
+        return;
+    }
+    let w = (rect.width() * ppp).max(0.0);
+    let h = (rect.height() * ppp).max(0.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    result.chrome_bounds.insert(
+        node_id,
+        ViewportBounds::new(rect.min.x * ppp, rect.min.y * ppp, w, h),
+    );
+}
+
+/// Synchronizes `egui` keyboard focus on text-input widgets with `shell.focus_state()`.
+pub(crate) fn sync_egui_focus_from_shell(ctx: &egui::Context, shell: &HeadlessUiShell) {
+    let url_id = url_bar_egui_id();
+    let msg_id = safety_prompt_message_egui_id();
+    let lang_id = translation_language_egui_id();
+
+    let desired_text_id = match shell.focus_state().active_target {
+        ChromeFocusTarget::UrlBar => Some(url_id),
+        ChromeFocusTarget::SafetyPromptMessageInput => Some(msg_id),
+        ChromeFocusTarget::TranslationOverrideLanguageInput => Some(lang_id),
+        _ => None,
+    };
+
+    ctx.memory_mut(|mem| {
+        if let Some(target_id) = desired_text_id {
+            if !mem.has_focus(target_id) {
+                mem.request_focus(target_id);
+            }
+        } else {
+            for id in [url_id, msg_id, lang_id] {
+                if mem.has_focus(id) {
+                    mem.surrender_focus(id);
+                }
+            }
+        }
+    });
+}
+
+/// Frame-level desktop keyboard router invoked at the start of `render_desktop_chrome`.
+///
+/// Inspects pressed `egui::Event::Key` events, translates them into [`InputEvent`]s for
+/// [`HeadlessUiShell::handle_input_command`], consumes intercepted shortcuts, `Tab`, `Shift+Tab`,
+/// and `Escape` from `egui::InputState` before widget rendering, and routes any resulting
+/// [`UiCommand`]s into `result.actions` or `shell.push_shell_command(...)`.
+pub(crate) fn route_desktop_keyboard_events(
+    ui: &egui::Ui,
+    shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
+) -> bool {
+    let wants_kb = ui.ctx().egui_wants_keyboard_input();
+    let events: Vec<egui::Event> = ui.ctx().input(|i| i.events.clone());
+    let mut consumed_indices: Vec<usize> = Vec::new();
+    let mut focus_changed = false;
+
+    for (idx, event) in events.iter().enumerate() {
+        let egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+
+        let has_cmd_or_ctrl = modifiers.ctrl || modifiers.mac_cmd || modifiers.command;
+        let has_non_shift_modifier = has_cmd_or_ctrl || modifiers.alt;
+
+        // 1. Unmodified Escape always dismisses safety prompts, host-owned panels, or shell drawers.
+        if *key == egui::Key::Escape && !has_non_shift_modifier && !modifiers.shift {
+            if handle_escape_dismissal(shell, drawer_state, result) {
+                consumed_indices.push(idx);
+                focus_changed = true;
+            }
+            continue;
+        }
+
+        // 2. Tab / Shift+Tab (without Ctrl/Alt/Cmd) drives WCAG 2.2 focus order without focus traps.
+        if *key == egui::Key::Tab && !has_non_shift_modifier {
+            let input_ev = if modifiers.shift {
+                InputEvent::FocusPrevious
+            } else {
+                InputEvent::FocusNext
+            };
+            let outcome = shell.handle_input_command(input_ev);
+            if outcome != InputOutcome::Unhandled {
+                route_input_outcome(ui.ctx(), shell, outcome, result);
+                consumed_indices.push(idx);
+                focus_changed = true;
+            }
+            continue;
+        }
+
+        // 3. Shortcut lookup: modifier shortcuts always route (even when TextEdit has focus);
+        //    unmodified named shortcuts route only when no TextEdit wants keyboard input.
+        if (has_non_shift_modifier || !wants_kb)
+            && let Some(combo) = format_egui_shortcut_combo(*key, *modifiers)
+            && let Some(action) = shell.settings().shortcuts.resolve_combo(&combo)
+        {
+            if is_shell_drawer_shortcut(action) {
+                drawer_state.settings_open = false;
+                drawer_state.media_editor_open = false;
+                drawer_state.metadata_inspector_open = false;
+                drawer_state.previous_focus = None;
+            }
+            let outcome = shell.handle_input_command(InputEvent::KeyboardShortcut { combo });
+            if outcome != InputOutcome::Unhandled {
+                route_input_outcome(ui.ctx(), shell, outcome, result);
+                consumed_indices.push(idx);
+                focus_changed = true;
+            }
+            continue;
+        }
+
+        // 4. Unmodified arrow keys and Enter/Space when no TextEdit wants keyboard input.
+        if !wants_kb && !has_non_shift_modifier && !modifiers.shift {
+            let nav_event = match key {
+                egui::Key::ArrowUp => Some(InputEvent::ArrowMove {
+                    direction: ArrowDirection::Up,
+                }),
+                egui::Key::ArrowDown => Some(InputEvent::ArrowMove {
+                    direction: ArrowDirection::Down,
+                }),
+                egui::Key::ArrowLeft => Some(InputEvent::ArrowMove {
+                    direction: ArrowDirection::Left,
+                }),
+                egui::Key::ArrowRight => Some(InputEvent::ArrowMove {
+                    direction: ArrowDirection::Right,
+                }),
+                egui::Key::Enter | egui::Key::Space => Some(InputEvent::ActivateFocused),
+                _ => None,
+            };
+            if let Some(ev) = nav_event {
+                let outcome = shell.handle_input_command(ev);
+                if outcome != InputOutcome::Unhandled {
+                    route_input_outcome(ui.ctx(), shell, outcome, result);
+                    consumed_indices.push(idx);
+                    focus_changed = true;
+                }
+            }
+        }
+    }
+
+    if !consumed_indices.is_empty() {
+        ui.ctx().input_mut(|i| {
+            let mut idx = 0usize;
+            i.events.retain(|_| {
+                let keep = !consumed_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+        });
+    }
+
+    if focus_changed {
+        sync_egui_focus_from_shell(ui.ctx(), shell);
+    }
+    focus_changed
+}
+
+fn handle_escape_dismissal(
+    shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
+) -> bool {
+    // Priority 1: Blocking modal safety prompt always takes precedence.
+    if shell.active_safety_prompt().is_some() {
+        let outcome = shell.handle_input_command(InputEvent::DismissOverlay);
+        if outcome == InputOutcome::Command(UiCommand::DismissSafetyPrompt) {
+            result.actions.push(ChromeRenderAction::DismissSafetyPrompt);
+            return true;
+        }
+        return outcome != InputOutcome::Unhandled;
+    }
+
+    // Priority 2: Host-owned right-hand panels (Settings, Media Editor, Metadata Inspector).
+    if drawer_state.settings_open
+        || drawer_state.media_editor_open
+        || drawer_state.metadata_inspector_open
+    {
+        drawer_state.settings_open = false;
+        drawer_state.media_editor_open = false;
+        drawer_state.metadata_inspector_open = false;
+        if let Some(prev) = drawer_state.previous_focus.take() {
+            shell.set_focus(prev);
+        }
+        return true;
+    }
+
+    // Priority 3: Shell-owned drawers / Tab Context / overlays.
+    let outcome = shell.handle_input_command(InputEvent::DismissOverlay);
+    outcome != InputOutcome::Unhandled
+}
+
+fn route_input_outcome(
+    ctx: &egui::Context,
+    shell: &mut HeadlessUiShell,
+    outcome: InputOutcome,
+    result: &mut ChromeRenderResult,
+) {
+    if let InputOutcome::Command(cmd) = outcome {
+        match cmd {
+            UiCommand::EmergencyStop => {
+                result.actions.push(ChromeRenderAction::EmergencyStop);
+            }
+            UiCommand::FocusUrlBar => {
+                ctx.memory_mut(|m| m.request_focus(url_bar_egui_id()));
+            }
+            UiCommand::DismissSafetyPrompt => {
+                result.actions.push(ChromeRenderAction::DismissSafetyPrompt);
+            }
+            UiCommand::SelectTab { tab_id } => {
+                result.actions.push(ChromeRenderAction::SelectTab(tab_id));
+            }
+            UiCommand::ResolveSafetyPrompt { action } => {
+                result
+                    .actions
+                    .push(ChromeRenderAction::ResolveSafetyPrompt {
+                        action,
+                        pre_auth: None,
+                    });
+            }
+            other => {
+                shell.push_shell_command(ShellActionCommand::Core(other));
+            }
+        }
+    }
+}
+
+const fn is_shell_drawer_shortcut(action: ShortcutAction) -> bool {
+    matches!(
+        action,
+        ShortcutAction::ToggleBookmarksDrawer
+            | ShortcutAction::ToggleHistoryDrawer
+            | ShortcutAction::ToggleDownloadsDrawer
+            | ShortcutAction::ToggleAiInspector
+            | ShortcutAction::ToggleActionLog
+            | ShortcutAction::ToggleTabContextPanel
+    )
+}
+
+/// Formats an `egui::Key` + `egui::Modifiers` pair into the canonical combo string accepted by
+/// [`crate::ShortcutMap::resolve_combo`] (for example `"Ctrl+L"`, `"Cmd+L"`, `"Ctrl+Shift+Escape"`,
+/// `"Alt+Left"`).
+#[must_use]
+pub(crate) fn format_egui_shortcut_combo(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> Option<String> {
+    let key_name = egui_key_to_shortcut_name(key)?;
+    let mut parts: Vec<&'static str> = Vec::with_capacity(5);
+    if modifiers.ctrl {
+        parts.push("Ctrl");
+    } else if modifiers.mac_cmd || modifiers.command {
+        parts.push("Cmd");
+    }
+    if modifiers.alt {
+        parts.push("Alt");
+    }
+    if modifiers.shift {
+        parts.push("Shift");
+    }
+    parts.push(key_name);
+    Some(parts.join("+"))
+}
+
+const fn egui_key_to_shortcut_name(key: egui::Key) -> Option<&'static str> {
+    match key {
+        egui::Key::A => Some("A"),
+        egui::Key::B => Some("B"),
+        egui::Key::C => Some("C"),
+        egui::Key::D => Some("D"),
+        egui::Key::E => Some("E"),
+        egui::Key::F => Some("F"),
+        egui::Key::G => Some("G"),
+        egui::Key::H => Some("H"),
+        egui::Key::I => Some("I"),
+        egui::Key::J => Some("J"),
+        egui::Key::K => Some("K"),
+        egui::Key::L => Some("L"),
+        egui::Key::M => Some("M"),
+        egui::Key::N => Some("N"),
+        egui::Key::O => Some("O"),
+        egui::Key::P => Some("P"),
+        egui::Key::Q => Some("Q"),
+        egui::Key::R => Some("R"),
+        egui::Key::S => Some("S"),
+        egui::Key::T => Some("T"),
+        egui::Key::U => Some("U"),
+        egui::Key::V => Some("V"),
+        egui::Key::W => Some("W"),
+        egui::Key::X => Some("X"),
+        egui::Key::Y => Some("Y"),
+        egui::Key::Z => Some("Z"),
+        egui::Key::Num0 => Some("0"),
+        egui::Key::Num1 => Some("1"),
+        egui::Key::Num2 => Some("2"),
+        egui::Key::Num3 => Some("3"),
+        egui::Key::Num4 => Some("4"),
+        egui::Key::Num5 => Some("5"),
+        egui::Key::Num6 => Some("6"),
+        egui::Key::Num7 => Some("7"),
+        egui::Key::Num8 => Some("8"),
+        egui::Key::Num9 => Some("9"),
+        egui::Key::Escape => Some("Escape"),
+        egui::Key::Tab => Some("Tab"),
+        egui::Key::Enter => Some("Enter"),
+        egui::Key::Space => Some("Space"),
+        egui::Key::Backspace => Some("Backspace"),
+        egui::Key::Delete => Some("Delete"),
+        egui::Key::ArrowLeft => Some("Left"),
+        egui::Key::ArrowRight => Some("Right"),
+        egui::Key::ArrowUp => Some("Up"),
+        egui::Key::ArrowDown => Some("Down"),
+        egui::Key::Home => Some("Home"),
+        egui::Key::End => Some("End"),
+        egui::Key::PageUp => Some("PageUp"),
+        egui::Key::PageDown => Some("PageDown"),
+        egui::Key::F1 => Some("F1"),
+        egui::Key::F2 => Some("F2"),
+        egui::Key::F3 => Some("F3"),
+        egui::Key::F4 => Some("F4"),
+        egui::Key::F5 => Some("F5"),
+        egui::Key::F6 => Some("F6"),
+        egui::Key::F7 => Some("F7"),
+        egui::Key::F8 => Some("F8"),
+        egui::Key::F9 => Some("F9"),
+        egui::Key::F10 => Some("F10"),
+        egui::Key::F11 => Some("F11"),
+        egui::Key::F12 => Some("F12"),
+        _ => None,
+    }
+}

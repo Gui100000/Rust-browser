@@ -219,6 +219,7 @@ impl HeadlessUiShell {
             multi_agent_chat: Some(self.ai_inspector.chat_controls_accessibility_summary()),
             media_editor: Some(self.media_editor.accessibility_summary()),
             metadata_inspector: Some(self.metadata_inspector.accessibility_summary()),
+            layout: Some(self.layout),
         }
     }
 

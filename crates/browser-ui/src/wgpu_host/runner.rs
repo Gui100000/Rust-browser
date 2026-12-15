@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use browser_core::ViewportSize;
 
 use crate::host::{UiHost, UiHostCommand, UiHostError};
+use crate::input::{AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand};
 use crate::shell::HeadlessUiShell;
 
 use super::chrome::{ChromeRenderAction, ChromeRenderResult};
@@ -123,7 +124,54 @@ impl WgpuHostProxy {
     }
 }
 
+/// Translates an incoming [`accesskit::ActionRequest`] from the OS assistive technology layer
+/// into a toolkit-agnostic [`InputEvent::AccessibilityAction`].
+///
+/// Unsupported AccessKit actions (or `SetValue` requests without a string [`accesskit::ActionData::Value`])
+/// return `None`.
+#[must_use]
+pub fn translate_accesskit_action_request(
+    request: &accesskit::ActionRequest,
+) -> Option<InputEvent> {
+    let target_node_id = request.target_node.0;
+    let action = match request.action {
+        accesskit::Action::Focus => AccessibilityActionKind::Focus,
+        accesskit::Action::Click => AccessibilityActionKind::Click,
+        accesskit::Action::ScrollIntoView => AccessibilityActionKind::ScrollIntoView,
+        accesskit::Action::SetValue => match request.data.as_ref() {
+            Some(accesskit::ActionData::Value(val)) => AccessibilityActionKind::SetValue {
+                value: val.to_string(),
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(InputEvent::AccessibilityAction {
+        target_node_id,
+        action,
+    })
+}
+
 impl WgpuEguiUiHost {
+    /// Translates an incoming [`accesskit::ActionRequest`] into [`InputEvent::AccessibilityAction`],
+    /// dispatches it through `shell`, queues any resulting core [`crate::UiCommand`] onto
+    /// `shell`'s pending command queue, and flushes pending AccessKit tree updates.
+    pub fn handle_accesskit_action_request(
+        &mut self,
+        shell: &mut HeadlessUiShell,
+        request: &accesskit::ActionRequest,
+    ) -> InputOutcome {
+        let Some(event) = translate_accesskit_action_request(request) else {
+            return InputOutcome::Unhandled;
+        };
+        let outcome = shell.handle_input_command(event);
+        if let InputOutcome::Command(ref cmd) = outcome {
+            shell.push_shell_command(ShellActionCommand::Core(cmd.clone()));
+        }
+        let _ = self.accesskit_adapter.flush_pending();
+        outcome
+    }
+
     /// Processes a native window resize (`WindowEvent::Resized`) by computing the sanitized
     /// logical [`ViewportSize`], updating this host's viewport state, and invoking
     /// `on_viewport_resized` so the application coordinator can synchronize
@@ -283,7 +331,17 @@ where
                         .accesskit_adapter
                         .detach_accessibility_adapter(self.shell);
                 }
-                accesskit_winit::WindowEvent::ActionRequested(_) => {
+                accesskit_winit::WindowEvent::ActionRequested(request) => {
+                    let _ = self
+                        .host
+                        .handle_accesskit_action_request(self.shell, &request);
+                    if !self.shell.pending_shell_commands().is_empty() {
+                        (self.on_event)(
+                            self.shell,
+                            DesktopLoopCallbackEvent::FrameActions(&[]),
+                            &self.host_proxy,
+                        );
+                    }
                     if let Some(gpu) = &self.host.gpu_surface {
                         gpu.window.request_redraw();
                     }
@@ -298,6 +356,11 @@ where
         _window_id: winit::window::WindowId,
         event: winit::event::WindowEvent,
     ) {
+        if let Some(gpu) = self.host.gpu_surface.as_ref() {
+            self.host
+                .accesskit_adapter
+                .process_window_event(Some(&gpu.window), &event);
+        }
         if let Some(gpu) = self.host.gpu_surface.as_mut() {
             let response = gpu.egui_state.on_window_event(&gpu.window, &event);
             if response.repaint {

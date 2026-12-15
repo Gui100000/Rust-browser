@@ -1,8 +1,8 @@
-use crate::accessibility::{ChromeFocusTarget, FocusVisibleMode, VIEWPORT_NODE_ID_BASE};
+use crate::accessibility::{ChromeFocusTarget, FocusVisibleMode};
 use crate::browsing::BrowserDrawerKind;
 use crate::input::{
-    AccessibilityActionKind, ArrowDirection, FocusExitDirection, InputEvent, InputOutcome,
-    PointerButton, ShellActionCommand, ShortcutAction, SwipeDirection, UiCommand,
+    ArrowDirection, FocusExitDirection, InputEvent, InputOutcome, PointerButton,
+    ShellActionCommand, ShortcutAction, SwipeDirection, UiCommand,
 };
 
 use super::{HeadlessUiShell, SWIPE_GESTURE_THRESHOLD_PX};
@@ -629,72 +629,6 @@ impl HeadlessUiShell {
         InputOutcome::FocusChanged { target }
     }
 
-    fn handle_accessibility_action(
-        &mut self,
-        target_node_id: u64,
-        action: AccessibilityActionKind,
-    ) -> InputOutcome {
-        if self.active_safety_prompt.is_some() {
-            return InputOutcome::Unhandled;
-        }
-        let local_id = {
-            let Some(subtree) = self.viewport_subtree.as_ref() else {
-                return InputOutcome::Unhandled;
-            };
-            if subtree.nodes.contains_key(&target_node_id) {
-                target_node_id
-            } else if target_node_id >= VIEWPORT_NODE_ID_BASE {
-                let stripped = target_node_id - VIEWPORT_NODE_ID_BASE;
-                if subtree.nodes.contains_key(&stripped) {
-                    stripped
-                } else {
-                    return InputOutcome::Unhandled;
-                }
-            } else {
-                return InputOutcome::Unhandled;
-            }
-        };
-
-        let Some(node) = self
-            .viewport_subtree
-            .as_ref()
-            .and_then(|subtree| subtree.nodes.get(&local_id))
-        else {
-            return InputOutcome::Unhandled;
-        };
-        if node.disabled || node.hidden {
-            return InputOutcome::Unhandled;
-        }
-
-        match action {
-            AccessibilityActionKind::Focus => {
-                if !node.can_receive_focus() {
-                    return InputOutcome::Unhandled;
-                }
-                let target = ChromeFocusTarget::ViewportNode(local_id);
-                self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
-                self.sync_focus_derived_state();
-                InputOutcome::FocusChanged { target }
-            }
-            AccessibilityActionKind::Click => {
-                if node.can_receive_focus() {
-                    self.focus_state.move_to(
-                        ChromeFocusTarget::ViewportNode(local_id),
-                        FocusVisibleMode::Keyboard,
-                    );
-                    self.sync_focus_derived_state();
-                }
-                InputOutcome::Command(UiCommand::ActivateViewportNode { node_id: local_id })
-            }
-            AccessibilityActionKind::ScrollIntoView | AccessibilityActionKind::SetValue { .. } => {
-                InputOutcome::Command(UiCommand::PerformViewportAccessibilityAction {
-                    node_id: local_id,
-                    action,
-                })
-            }
-        }
-    }
-
     fn handle_arrow_move(&mut self, direction: ArrowDirection) -> InputOutcome {
         if let Some(prompt) = self.active_safety_prompt.as_mut() {
             match direction {
@@ -781,7 +715,10 @@ impl HeadlessUiShell {
         }
     }
 
-    fn handle_set_safety_prompt_human_message(&mut self, message: String) -> InputOutcome {
+    pub(super) fn handle_set_safety_prompt_human_message(
+        &mut self,
+        message: String,
+    ) -> InputOutcome {
         let Some(prompt) = self.active_safety_prompt.as_mut() else {
             return InputOutcome::Unhandled;
         };
@@ -797,7 +734,7 @@ impl HeadlessUiShell {
         }
     }
 
-    fn handle_activate_focused(&mut self) -> InputOutcome {
+    pub(super) fn handle_activate_focused(&mut self) -> InputOutcome {
         if let Some((action_kind, pre_auth, has_draft)) =
             self.active_safety_prompt.as_ref().and_then(|prompt| {
                 prompt.focused_action().map(|a| {

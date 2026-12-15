@@ -25,6 +25,21 @@ pub enum DesktopBrowserKind {
     Arc,
 }
 
+impl fmt::Display for DesktopBrowserKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Chrome => "Chrome",
+            Self::Chromium => "Chromium",
+            Self::Firefox => "Firefox",
+            Self::Edge => "Edge",
+            Self::Brave => "Brave",
+            Self::Safari => "Safari",
+            Self::Arc => "Arc",
+        };
+        f.write_str(name)
+    }
+}
+
 /// Discovered desktop browser profile directory descriptor.
 ///
 /// Implements a redacted [`fmt::Debug`] representation so local filesystem
@@ -117,7 +132,7 @@ impl ProfileScrapeAuthorization {
         }
         if self.browser != browser {
             return Err(MigrationError::Unauthorized(format!(
-                "authorization granted for {:?} cannot be used to scrape {:?}",
+                "authorization granted for {} cannot be used to scrape {}",
                 self.browser, browser
             )));
         }

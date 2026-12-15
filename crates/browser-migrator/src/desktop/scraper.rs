@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use browser_core::config::validate_safe_url;
+use browser_core::redact_url_query_secrets;
 
 use crate::portable::{MigrationError, PortableBookmark, PortableMigrationBundle};
 use crate::sqlite_reader::{MAX_SQLITE_DB_BYTES, SqliteReader};
@@ -13,6 +14,9 @@ use super::path_policy::{
     ProfileEnv, allowed_profile_roots, anchored_profile_roots_in_env,
     resolve_with_existing_ancestor, validate_profile_path, validate_profile_path_in_env,
 };
+
+const MAX_BOOKMARK_TREE_DEPTH: usize = 64;
+const MAX_EXTRACTED_BOOKMARKS: usize = 100_000;
 
 const ALL_DESKTOP_BROWSERS: [DesktopBrowserKind; 7] = [
     DesktopBrowserKind::Chrome,
@@ -54,6 +58,7 @@ fn read_confined_profile_file(
         || file_name == "."
         || file_name == ".."
         || file_name.contains(['/', '\\', '\0'])
+        || file_name.chars().any(char::is_control)
     {
         return Err(MigrationError::InvalidProfilePath(
             "SQLite snapshot file_name must be a single safe filename".to_owned(),
@@ -187,7 +192,7 @@ impl LocalDesktopProfileScraper {
         let mut bookmarks = Vec::new();
         if let Some(roots) = value.get("roots").and_then(serde_json::Value::as_object) {
             for (root_name, node) in roots {
-                collect_chromium_bookmark_nodes(node, Some(root_name), &mut bookmarks)?;
+                collect_chromium_bookmark_nodes(node, Some(root_name), 0, &mut bookmarks)?;
             }
         }
         Ok(bookmarks)
@@ -197,8 +202,14 @@ impl LocalDesktopProfileScraper {
 fn collect_chromium_bookmark_nodes(
     node: &serde_json::Value,
     folder: Option<&str>,
+    depth: usize,
     out: &mut Vec<PortableBookmark>,
 ) -> Result<(), MigrationError> {
+    if depth > MAX_BOOKMARK_TREE_DEPTH {
+        return Err(MigrationError::Validation(format!(
+            "Chromium Bookmarks tree exceeds maximum nesting depth of {MAX_BOOKMARK_TREE_DEPTH}"
+        )));
+    }
     let Some(obj) = node.as_object() else {
         return Ok(());
     };
@@ -211,16 +222,22 @@ fn collect_chromium_bookmark_nodes(
     match node_type {
         Some("url") => {
             if let Some(url) = obj.get("url").and_then(serde_json::Value::as_str) {
+                if out.len() >= MAX_EXTRACTED_BOOKMARKS {
+                    return Err(MigrationError::Validation(format!(
+                        "Chromium Bookmarks exceeds maximum supported count of {MAX_EXTRACTED_BOOKMARKS}"
+                    )));
+                }
                 validate_safe_url(url).map_err(|err| {
                     MigrationError::Validation(format!("disallowed Chromium bookmark URL: {err}"))
                 })?;
+                let safe_url = redact_url_query_secrets(url);
                 out.push(PortableBookmark {
                     title: if name.is_empty() {
-                        url.to_owned()
+                        safe_url.clone()
                     } else {
                         name.to_owned()
                     },
-                    url: url.to_owned(),
+                    url: safe_url,
                     folder: folder.map(str::to_owned),
                 });
             }
@@ -229,7 +246,7 @@ fn collect_chromium_bookmark_nodes(
             let next_folder = if name.is_empty() { folder } else { Some(name) };
             if let Some(children) = obj.get("children").and_then(serde_json::Value::as_array) {
                 for child in children {
-                    collect_chromium_bookmark_nodes(child, next_folder, out)?;
+                    collect_chromium_bookmark_nodes(child, next_folder, depth + 1, out)?;
                 }
             }
         }

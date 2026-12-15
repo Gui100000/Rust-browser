@@ -751,6 +751,7 @@ fn desktop_process_frame_executes_viewport_activation_and_set_value_actions() {
 
 #[test]
 fn desktop_omnibox_bare_domain_rasterizes_and_presents_non_empty_rgba_frame_to_wgpu_host() {
+    use std::fmt::Write as _;
     use std::sync::Arc;
 
     use browser_ui::{FrameSurfaceUpdate, ViewportSurfaceBinding};
@@ -764,16 +765,29 @@ fn desktop_omnibox_bare_domain_rasterizes_and_presents_non_empty_rgba_frame_to_w
 
     // Seed deterministic HTML pages via InMemoryHttpFetcher so the test exercises real HTTP
     // fetch + html5ever + layout + CpuSoftwareRenderer/vello_cpu rasterization without network I/O.
-    let fetcher = InMemoryHttpFetcher::new()
-        .with_html(
-            "https://google.com",
-            r#"<html><head><title>Google</title></head><body>
+    // Include enough block paragraph elements so the laid-out document exceeds viewport height
+    // under both Taffy (`layout` feature) and the `--no-default-features` fallback layout.
+    let mut tall_paragraphs = String::new();
+    for idx in 1..=50 {
+        let _ = writeln!(
+            tall_paragraphs,
+            "<p>Search result #{idx}: Pure Rust browser rendering and scrolling verification.</p>"
+        );
+    }
+    let google_html = format!(
+        r#"<html><head><title>Google</title></head><body>
             <header style="width: 800px; height: 80px;"><h1>Google Search</h1></header>
             <main style="width: 800px; height: 1800px;">
                 <input id="q" type="text" value="Pure Rust browser" style="width: 400px; height: 40px;" />
                 <button style="width: 120px; height: 36px;">Search</button>
+                {tall_paragraphs}
             </main>
-        </body></html>"#,
+        </body></html>"#
+    );
+    let fetcher = InMemoryHttpFetcher::new()
+        .with_html(
+            "https://google.com",
+            &google_html,
             std::collections::BTreeMap::new(),
         )
         .with_html(

@@ -557,6 +557,67 @@ impl AudioDecoder for SymphoniaAudioDecoder {
 }
 
 #[cfg(feature = "media")]
+fn prevalidate_riff_wave_for_symphonia(bytes: &[u8]) -> Result<(), NormalizerError> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Ok(());
+    }
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let riff_end = 8usize.saturating_add(riff_size).min(bytes.len());
+    let mut offset = 12usize;
+    while offset.saturating_add(8) <= riff_end {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        let Some(data_end) = data_start.checked_add(chunk_len) else {
+            return Err(NormalizerError::ConversionFailed(
+                "WAV chunk size overflow".to_owned(),
+            ));
+        };
+        if chunk_id == b"fmt " {
+            if data_start.saturating_add(16) > riff_end {
+                return Err(NormalizerError::ConversionFailed(
+                    "truncated WAV fmt chunk".to_owned(),
+                ));
+            }
+            let channels = u16::from_le_bytes([bytes[data_start + 2], bytes[data_start + 3]]);
+            let sample_rate = u32::from_le_bytes([
+                bytes[data_start + 4],
+                bytes[data_start + 5],
+                bytes[data_start + 6],
+                bytes[data_start + 7],
+            ]);
+            let bits_per_sample =
+                u16::from_le_bytes([bytes[data_start + 14], bytes[data_start + 15]]);
+            if channels == 0 || channels > 64 {
+                return Err(NormalizerError::ConversionFailed(format!(
+                    "WAV fmt chunk has invalid channel count {channels}"
+                )));
+            }
+            if sample_rate == 0 {
+                return Err(NormalizerError::ConversionFailed(
+                    "WAV fmt chunk has zero sample rate".to_owned(),
+                ));
+            }
+            if channels.checked_mul(bits_per_sample / 8).is_none() {
+                return Err(NormalizerError::ConversionFailed(
+                    "WAV fmt chunk block_align multiplication overflow".to_owned(),
+                ));
+            }
+        }
+        if data_end > riff_end {
+            break;
+        }
+        offset = data_end.saturating_add(chunk_len & 1).min(riff_end);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "media")]
 fn probe_symphonia_format(
     bytes: &[u8],
     mime_or_ext: Option<&str>,
@@ -566,6 +627,8 @@ fn probe_symphonia_format(
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
     use symphonia::core::meta::MetadataOptions;
+
+    prevalidate_riff_wave_for_symphonia(bytes)?;
 
     let mut hint = Hint::new();
     if let Some(raw_hint) = mime_or_ext {

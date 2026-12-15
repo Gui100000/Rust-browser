@@ -67,16 +67,25 @@ const MAX_DEBUG_FIELD_CHARS: usize = 160;
 /// save, verify, and consume browser-hosted session handoff packets.
 pub const LOOPED_AGENT_HANDOFF_SKILL_MD: &str = r#"---
 name: looped-agent-session-handoff
-version: 2.0.0
+version: 3.0.0
 description: Structure, save, verify, and consume browser-hosted session handoff packets across looped AI agent sessions without leaking secrets or elevating taint.
 audience: agent
 ---
 
-# Looped AI Agent Session Handoff Skill (v2 — Dec 2026)
+# Looped AI Agent Session Handoff Skill (v3 — Dec 2026)
 
 Use the browser-hosted `SessionHandoffWorkspace` whenever an autonomous agent session approaches its context budget, pauses for restart, or hands off a multi-step browser workflow to a fresh session.
 
-## 1. Structuring a `HandoffPacket`
+## 1. Live Loopback Transports & Tool Surface
+- **`--mcp-stdio`**: 41-tool canonical catalog over JSON-RPC stdio with server-side `ActorIdentity` binding and fail-closed `max_trust_level` ceiling.
+- **`--mcp-http <ADDR>`**: Streamable-HTTP MCP `2026-07-28` with DNS-rebinding `Host`/`Origin` & `Content-Type` CSRF guards and SSE **Zero-Token Sleep** during `WaitingForHuman`.
+- **`--remote-debugging-port <PORT>`**: RFC 6455 CDP WebSocket server exposing 7 governed CDP commands under the same Zero-Token Sleep and circuit-breaker invariants.
+
+## 2. Pure-Rust Runtime, Rendering, Media, Persistence & Accessibility Context
+- Record active opt-in capabilities when relevant to continuation: `net` (`rustls` + `rustls-rustcrypto`, HTTP `GET`/`POST`/`PUT`/`DELETE`, RFC 6265 cookies, Brotli/gzip, charset decoding), `vector-render` (`vello_cpu` + `parley` + CSS visual styling), `persistence` (`redb`), `desktop-keyring`, `media` (`symphonia 0.6`), `ocr`/`candle` seams, and `wasmi 2.0` (`AggregateStoreLimiter` + `fuel_consumed`).
+- **Translation & Accessibility Parity**: `translate_page` enforces exact `en` (`DefaultEnglish`) for AI agents with `UserDirect`-only `AgentTranslationOverride` (`OriginalLanguage` or custom BCP-47); semantic extraction maintains W3C AccName / `lang` / `AccessKit` / Android `AccessibilityNodeProvider` parity.
+
+## 3. Structuring a `HandoffPacket`
 Before ending the current session, assemble a concise, verifiable `HandoffPacket`:
 - **`objective` / `completed_steps` / `pending_steps`**: State exact user goals, verified completed actions, and ordered remaining steps.
 - **`verified_facts` / `open_blockers`**: Capture DOM/tool-verified facts, `WaitingForHuman` blockers, active **`TabContextMode`** (`DualIsolated` vs `UnifiedShared`) plus any **`Human -> Agent`** copied context, active **`AgentTranslationOverride`** (`DefaultEnglish`, `OriginalLanguage`, or custom BCP-47), and any **`human_message`** directives from bidirectional 1,000-char pre-authorization decisions.
@@ -84,11 +93,12 @@ Before ending the current session, assemble a concise, verifiable `HandoffPacket
 - **`artifacts`**: Reference exported logs, normalized bundles, exact-copy **`> 10,000`-char** auto-exported handoff artifacts, post-capture edited media exports (**`edit_captured_media`** / **`export_captured_media`**), and **`inspect_file_metadata`** **SHA-256** + extension-spoofing verification reports.
 - **`next_session_prompt` / `taint_watermark`**: Provide actionable next-session instructions and preserve the lowest `TrustLevel` (`untrusted_web_content` < `external_tool_output` < `user_direct` < `trusted_system`).
 
-## 2. Saving & Trust-Boundary Invariants (`handoff_workspace_save`)
-- Never embed raw secrets, tokens, or cookies; `redact_sensitive_text` scrubs fields automatically, and multi-agent chat remains text-only (**10,000-char** cap, **1 msg/sec** rate limit, **permanent spam ban** on violations).
-- `SessionHandoffWorkspace` enforces strict fail-closed trust boundaries on overwrite and eviction: elevating trust fails with `TaintEscalationDenied`, lower-trust overwrites fail with `TrustDowngradeOverwriteDenied`, and lower-trust eviction floods fail with `EvictionTrustBoundaryDenied`.
+## 4. Saving & Hardened Security Governance (`handoff_workspace_save`)
+- Never embed raw secrets, tokens, or cookies; `redact_sensitive_text` scrubs fields automatically, and `MultiAgentBridge` enforces secret redaction, text-only chat (**10,000-char** cap, **1 msg/sec** rate limit, **permanent spam ban** on violations), and `UserDirect`-only `ban`/`silence` moderation.
+- `SessionHandoffWorkspace` enforces fail-closed trust-tier boundaries on save, delete, and cleanup: elevating trust fails with `TaintEscalationDenied`, lower-trust overwrites fail with `TrustDowngradeOverwriteDenied`, lower-trust deletes/clears fail with `TrustBoundaryDeleteDenied`, and lower-trust eviction floods fail with `EvictionTrustBoundaryDenied`.
+- Respect hardened tool boundaries across sessions: fail-closed `exact_copy_text` confinement (`UserDirect`-only `export_dir` override, no `..` traversal), `pre_auth_check` untrusted-grant & actor-spoofing protection, and linear single-use `TerminalApprovalToken` with SHA-256 verification.
 
-## 3. Verifying & Consuming (`handoff_workspace_load` / `handoff_workspace_list`)
+## 5. Verifying & Consuming (`handoff_workspace_load` / `handoff_workspace_list`)
 - Read back via `handoff_workspace_load` (omitting `handoff_id` loads latest) to verify tabs, artifacts, redaction, and `TAINT WARNING` banners whenever `taint_watermark < user_direct`.
 - Treat `effective_trust` (`min(packet.taint_watermark, caller_trust)`) as a hard ceiling; re-verify live `semantic_merkle_root` and URL before resuming `pending_steps`, and delete completed packets with `handoff_workspace_delete`.
 "#;
@@ -894,7 +904,10 @@ impl SessionHandoffWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use browser_core::{SkillAudienceProfile, parse_skill_markdown};
+    use browser_core::{
+        InMemorySkillRegistry, SkillAudienceProfile, SkillRegistry, TrustLevel,
+        parse_skill_markdown,
+    };
 
     use super::LOOPED_AGENT_HANDOFF_SKILL_MD;
 
@@ -935,6 +948,72 @@ mod tests {
             assert!(
                 skill.body.contains(required),
                 "LOOPED_AGENT_HANDOFF_SKILL_MD missing `{required}`"
+            );
+        }
+    }
+
+    #[test]
+    fn looped_agent_handoff_skill_md_v3_registers_and_covers_refreshed_capabilities() {
+        assert!(
+            LOOPED_AGENT_HANDOFF_SKILL_MD.contains("version: 3.0.0"),
+            "LOOPED_AGENT_HANDOFF_SKILL_MD must declare version 3.0.0 in frontmatter"
+        );
+
+        let mut registry = InMemorySkillRegistry::new();
+        let registered = registry
+            .register_markdown(LOOPED_AGENT_HANDOFF_SKILL_MD, TrustLevel::TrustedSystem)
+            .expect("LOOPED_AGENT_HANDOFF_SKILL_MD must register cleanly in SkillRegistry");
+        assert_eq!(registered.name, "looped-agent-session-handoff");
+        assert_eq!(registered.audience, Some(SkillAudienceProfile::AiAgent));
+
+        let fetched = registry
+            .get("looped-agent-session-handoff")
+            .expect("registered skill must be retrievable by name");
+        assert_eq!(fetched.name, registered.name);
+
+        for required in [
+            "--mcp-stdio",
+            "41-tool",
+            "ActorIdentity",
+            "--mcp-http",
+            "2026-07-28",
+            "Host",
+            "Origin",
+            "Content-Type",
+            "Zero-Token Sleep",
+            "--remote-debugging-port",
+            "RFC 6455",
+            "7 governed CDP commands",
+            "rustls-rustcrypto",
+            "RFC 6265",
+            "Brotli/gzip",
+            "vector-render",
+            "vello_cpu",
+            "parley",
+            "translate_page",
+            "persistence",
+            "redb",
+            "desktop-keyring",
+            "symphonia 0.6",
+            "ocr",
+            "candle",
+            "wasmi 2.0",
+            "AggregateStoreLimiter",
+            "fuel_consumed",
+            "TrustBoundaryDeleteDenied",
+            "exact_copy_text",
+            "pre_auth_check",
+            "TerminalApprovalToken",
+            "MultiAgentBridge",
+            "ban",
+            "silence",
+            "W3C AccName",
+            "AccessKit",
+            "AccessibilityNodeProvider",
+        ] {
+            assert!(
+                fetched.body.contains(required),
+                "LOOPED_AGENT_HANDOFF_SKILL_MD v3 missing `{required}`"
             );
         }
     }

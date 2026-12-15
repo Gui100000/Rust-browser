@@ -7,7 +7,12 @@ use muskitty_css_parser::{
 };
 
 use super::media::{MediaQueryContext, parse_stylesheet_rules_with_media};
-use super::{ComputedStyle, CssDisplay, CssRule, CssWhiteSpace, ElementData};
+use super::values::{
+    MAX_BORDER_RADIUS_PX, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX, parse_background_shorthand_color,
+    parse_border_shorthand, parse_border_width_px, parse_css_color, parse_css_length_px,
+    parse_font_weight, parse_opacity, split_css_value_tokens,
+};
+use super::{ComputedStyle, CssDisplay, CssRule, CssTextAlign, CssWhiteSpace, ElementData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Combinator {
@@ -367,8 +372,16 @@ pub(super) fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
         "head" | "script" | "style" | "meta" | "link" | "title" | "template" | "noscript" => {
             style.display = CssDisplay::None;
         }
-        "span" | "a" | "strong" | "em" | "b" | "i" | "small" | "label" | "abbr" | "sub" | "sup" => {
+        "strong" | "b" => {
             style.display = CssDisplay::Inline;
+            style.font_weight = 700;
+        }
+        "span" | "a" | "em" | "i" | "small" | "label" | "abbr" | "sub" | "sup" => {
+            style.display = CssDisplay::Inline;
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th" => {
+            style.display = CssDisplay::Block;
+            style.font_weight = 700;
         }
         "button" | "input" | "select" | "textarea" | "img" => {
             style.display = CssDisplay::InlineBlock;
@@ -411,7 +424,14 @@ pub(super) fn split_important_value(value: &str) -> (&str, bool) {
     (trimmed, false)
 }
 
-pub(super) fn apply_css_declaration(prop: &str, value: &str, style: &mut ComputedStyle) {
+pub(super) fn apply_css_declaration(
+    prop: &str,
+    value: &str,
+    style: &mut ComputedStyle,
+    parent_font_size_px: f32,
+    root_font_size_px: f32,
+    parent_font_weight: u16,
+) {
     let (val, _) = split_important_value(value);
     match prop {
         "display" => {
@@ -438,12 +458,12 @@ pub(super) fn apply_css_declaration(prop: &str, value: &str, style: &mut Compute
             }
         }
         "width" => {
-            if let Some(px) = parse_px(val) {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
                 style.width_px = Some(px);
             }
         }
         "height" => {
-            if let Some(px) = parse_px(val) {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
                 style.height_px = Some(px);
             }
         }
@@ -451,27 +471,89 @@ pub(super) fn apply_css_declaration(prop: &str, value: &str, style: &mut Compute
             style.flex_direction_row = !val.to_ascii_lowercase().starts_with("column");
         }
         "padding" => {
-            if let Some(px) = parse_px(val.split_ascii_whitespace().next().unwrap_or(val)) {
+            if let Some(first) = split_css_value_tokens(val).into_iter().next()
+                && let Some(px) = parse_css_length_px(first, parent_font_size_px, root_font_size_px)
+            {
                 style.padding_px = px;
             }
         }
         "margin" => {
-            if let Some(px) = parse_px(val.split_ascii_whitespace().next().unwrap_or(val)) {
+            if let Some(first) = split_css_value_tokens(val).into_iter().next()
+                && let Some(px) = parse_css_length_px(first, parent_font_size_px, root_font_size_px)
+            {
                 style.margin_px = px;
             }
         }
+        "color" => {
+            if let Some(rgba) = parse_css_color(val) {
+                style.color = Some(rgba);
+            }
+        }
+        "background-color" => {
+            if let Some(rgba) = parse_css_color(val) {
+                style.background_color = Some(rgba);
+            }
+        }
+        "background" => {
+            if let Some(rgba) = parse_background_shorthand_color(val) {
+                style.background_color = Some(rgba);
+            }
+        }
+        "border-color" => {
+            if let Some(first) = split_css_value_tokens(val).into_iter().next()
+                && let Some(rgba) = parse_css_color(first)
+            {
+                style.border_color = Some(rgba);
+            }
+        }
+        "border-width" => {
+            if let Some(w) = parse_border_width_px(val, parent_font_size_px, root_font_size_px) {
+                style.border_width = w;
+            }
+        }
+        "border" => {
+            let (width, color, saw_none) =
+                parse_border_shorthand(val, parent_font_size_px, root_font_size_px);
+            if saw_none {
+                style.border_width = 0.0;
+                style.border_color = None;
+            } else {
+                if let Some(w) = width {
+                    style.border_width = w;
+                }
+                if let Some(c) = color {
+                    style.border_color = Some(c);
+                }
+            }
+        }
+        "border-radius" => {
+            if let Some(first) = split_css_value_tokens(val).into_iter().next()
+                && let Some(px) = parse_css_length_px(first, parent_font_size_px, root_font_size_px)
+            {
+                style.border_radius = px.clamp(0.0, MAX_BORDER_RADIUS_PX);
+            }
+        }
+        "font-size" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.font_size = Some(px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX));
+            }
+        }
+        "font-weight" => {
+            if let Some(w) = parse_font_weight(val, parent_font_weight) {
+                style.font_weight = w;
+            }
+        }
+        "text-align" => {
+            if let Some(align) = CssTextAlign::parse(val) {
+                style.text_align = align;
+            }
+        }
+        "opacity" => {
+            if let Some(op) = parse_opacity(val) {
+                style.opacity = op;
+            }
+        }
         _ => {}
-    }
-}
-
-fn parse_px(value: &str) -> Option<f32> {
-    let trimmed = value.trim().to_ascii_lowercase();
-    if let Some(num) = trimmed.strip_suffix("px") {
-        num.trim().parse::<f32>().ok().filter(|v| *v >= 0.0)
-    } else if trimmed == "0" {
-        Some(0.0)
-    } else {
-        None
     }
 }
 

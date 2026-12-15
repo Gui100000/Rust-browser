@@ -447,4 +447,265 @@ mod tests {
             png.len()
         );
     }
+
+    #[cfg(feature = "vector-render")]
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_paints_css_background_color_border_radius_and_opacity() {
+        use crate::dom::NodeVisualStyle;
+        use crate::semantic::{BoundingBox, NodeId, SemanticNode};
+
+        let mut graph = SemanticGraph::new("https://example.org/styled", "Styled");
+        // Solid red box with rounded corners (20px radius)
+        graph.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Region, "").with_bounds(BoundingBox {
+                x: 20.0,
+                y: 20.0,
+                width: 100.0,
+                height: 80.0,
+            }),
+        );
+        graph.set_visual_style(
+            NodeId(1),
+            NodeVisualStyle {
+                background_color: Some([255, 0, 0, 255]),
+                border_radius: 20.0,
+                ..NodeVisualStyle::default()
+            },
+        );
+
+        // Semi-transparent blue box (opacity 0.5) over canvas #F8FAFC
+        graph.upsert_node(
+            SemanticNode::new(NodeId(2), AriaRole::Region, "").with_bounds(BoundingBox {
+                x: 150.0,
+                y: 20.0,
+                width: 100.0,
+                height: 80.0,
+            }),
+        );
+        graph.set_visual_style(
+            NodeId(2),
+            NodeVisualStyle {
+                background_color: Some([0, 0, 255, 255]),
+                opacity: 0.5,
+                ..NodeVisualStyle::default()
+            },
+        );
+
+        // Fully transparent box (opacity 0.0) must leave canvas untouched
+        graph.upsert_node(
+            SemanticNode::new(NodeId(3), AriaRole::Region, "Invisible").with_bounds(BoundingBox {
+                x: 20.0,
+                y: 120.0,
+                width: 100.0,
+                height: 40.0,
+            }),
+        );
+        graph.set_visual_style(
+            NodeId(3),
+            NodeVisualStyle {
+                background_color: Some([0, 255, 0, 255]),
+                color: Some([0, 0, 0, 255]),
+                opacity: 0.0,
+                ..NodeVisualStyle::default()
+            },
+        );
+
+        // Bordered box with orange 4px border
+        graph.upsert_node(
+            SemanticNode::new(NodeId(4), AriaRole::Region, "").with_bounds(BoundingBox {
+                x: 150.0,
+                y: 120.0,
+                width: 100.0,
+                height: 60.0,
+            }),
+        );
+        graph.set_visual_style(
+            NodeId(4),
+            NodeVisualStyle {
+                background_color: Some([255, 255, 255, 255]),
+                border_color: Some([255, 128, 0, 255]),
+                border_width: 4.0,
+                ..NodeVisualStyle::default()
+            },
+        );
+
+        let renderer = CpuSoftwareRenderer::new();
+        let (w, _h, rgba, _) =
+            renderer.rasterize_rgba(&graph, None, LayoutViewport::from_dimensions(300, 200));
+
+        // Center of red rounded box must be pure red.
+        let center_red = pixel_at(&rgba, w, 70, 60);
+        assert!(
+            center_red[0] > 245 && center_red[1] < 10 && center_red[2] < 10,
+            "expected red interior pixel, got {center_red:?}"
+        );
+        // Outer corner (20, 20) clipped by 20px border-radius must remain light canvas (#F8FAFC).
+        let corner = pixel_at(&rgba, w, 20, 20);
+        assert!(
+            corner[0] > 235 && corner[1] > 235 && corner[2] > 235,
+            "expected rounded corner outside curve to remain canvas bg, got {corner:?}"
+        );
+
+        // Center of 50% opacity blue box over #F8FAFC (~248, 250, 252) -> blended (~124, 125, 253).
+        let half_blue = pixel_at(&rgba, w, 200, 60);
+        assert!(
+            (90..=160).contains(&half_blue[0])
+                && (90..=160).contains(&half_blue[1])
+                && half_blue[2] > 240,
+            "expected 50% opacity blue blend, got {half_blue:?}"
+        );
+
+        // Opacity 0.0 box must leave canvas #F8FAFC completely untouched.
+        let invisible_px = pixel_at(&rgba, w, 60, 140);
+        assert_eq!(invisible_px, [248, 250, 252, 255]);
+
+        // Top edge of orange-bordered box (170, 120) must be orange.
+        let border_px = pixel_at(&rgba, w, 170, 120);
+        assert!(
+            border_px[0] > 240 && (100..=160).contains(&border_px[1]) && border_px[2] < 25,
+            "expected orange border pixel, got {border_px:?}"
+        );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_applies_css_text_color_alignment_and_font_weight() {
+        use crate::dom::{CssTextAlign, NodeVisualStyle};
+        use crate::semantic::{BoundingBox, NodeId, SemanticNode};
+
+        let render_box = |text_align: CssTextAlign, font_weight: u16, font_size: f32| {
+            let mut graph = SemanticGraph::new("https://example.org/text", "Text");
+            graph.upsert_node(
+                SemanticNode::new(NodeId(1), AriaRole::Paragraph, "Hi").with_bounds(BoundingBox {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 220.0,
+                    height: 50.0,
+                }),
+            );
+            graph.set_visual_style(
+                NodeId(1),
+                NodeVisualStyle {
+                    color: Some([0, 255, 0, 255]),
+                    background_color: Some([0, 0, 0, 255]),
+                    font_size: Some(font_size),
+                    font_weight,
+                    text_align,
+                    ..NodeVisualStyle::default()
+                },
+            );
+            let renderer = CpuSoftwareRenderer::new();
+            renderer.rasterize_rgba(&graph, None, LayoutViewport::from_dimensions(240, 70))
+        };
+
+        // Count green glyph pixels in left vs right halves for Left vs Right alignment.
+        let (w, h, rgba_left, _) = render_box(CssTextAlign::Left, 400, 20.0);
+        let (_, _, rgba_right, _) = render_box(CssTextAlign::Right, 400, 20.0);
+        let (_, _, rgba_bold, _) = render_box(CssTextAlign::Left, 700, 20.0);
+
+        let count_green_in_x = |rgba: &[u8], x_start: u32, x_end: u32| -> u64 {
+            let mut sum = 0u64;
+            for y in 10..(h - 10) {
+                for x in x_start..x_end {
+                    let px = pixel_at(rgba, w, x, y);
+                    if px[1] > 40 && px[0] < 30 && px[2] < 30 {
+                        sum += u64::from(px[1]);
+                    }
+                }
+            }
+            sum
+        };
+
+        let left_in_left_half = count_green_in_x(&rgba_left, 10, 120);
+        let left_in_right_half = count_green_in_x(&rgba_left, 120, 230);
+        assert!(
+            left_in_left_half > 1000 && left_in_right_half == 0,
+            "left-aligned green text should render in left half: left={left_in_left_half}, right={left_in_right_half}"
+        );
+
+        let right_in_left_half = count_green_in_x(&rgba_right, 10, 120);
+        let right_in_right_half = count_green_in_x(&rgba_right, 120, 230);
+        assert!(
+            right_in_right_half > 1000 && right_in_left_half == 0,
+            "right-aligned green text should render in right half: left={right_in_left_half}, right={right_in_right_half}"
+        );
+
+        // Bold (700) should produce strictly more green ink coverage than regular (400).
+        let bold_ink = count_green_in_x(&rgba_bold, 10, 120);
+        assert!(
+            bold_ink > left_in_left_half,
+            "bold text should have more ink coverage than regular: bold={bold_ink}, regular={left_in_left_half}"
+        );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn pure_rust_engine_end_to_end_renders_css_colors_and_records_paint_diagnostics() {
+        use crate::backend::{PureRustWebEngine, WebEngineBackend};
+        use crate::diagnostics::{CompatibilitySeverity, WebFeatureCategory};
+
+        let mut engine = PureRustWebEngine::new();
+        engine.set_viewport(320, 200);
+        engine.load_html(
+            "https://example.org/styled-e2e",
+            r#"<!doctype html>
+            <html>
+              <head>
+                <style>
+                  section {
+                    background-color: #dc2626;
+                    color: #ffffff;
+                    border-radius: 8px;
+                    width: 280px;
+                    height: 80px;
+                  }
+                  .fx {
+                    background: linear-gradient(90deg, red, blue);
+                    box-shadow: 0 2px 4px black;
+                  }
+                </style>
+              </head>
+              <body>
+                <section id="banner">Alert Banner</section>
+                <p class="fx">Gradient fallback</p>
+              </body>
+            </html>"#,
+        );
+
+        let graph = engine.extract_semantic_graph();
+        let renderer = CpuSoftwareRenderer::new();
+        let (_w, _h, rgba, _) =
+            renderer.rasterize_rgba(&graph, None, LayoutViewport::from_dimensions(320, 200));
+
+        // Verify red pixels from `#dc2626` (220, 38, 38) appear in the rendered framebuffer.
+        let red_pixels = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] >= 210 && px[1] <= 50 && px[2] <= 50)
+            .count();
+        assert!(
+            red_pixels > 500,
+            "expected CSS #dc2626 background pixels in rendered framebuffer, found {red_pixels}"
+        );
+
+        // Verify CompatibilityDiagnostic warnings were recorded for linear-gradient & box-shadow.
+        let diags = engine.diagnostics();
+        assert!(diags.iter().any(|d| {
+            d.category == WebFeatureCategory::NonStandardCss
+                && d.severity == CompatibilitySeverity::Warning
+                && d.feature == "linear-gradient"
+        }));
+        assert!(diags.iter().any(|d| {
+            d.category == WebFeatureCategory::NonStandardCss
+                && d.severity == CompatibilitySeverity::Warning
+                && d.feature == "box-shadow"
+        }));
+    }
 }

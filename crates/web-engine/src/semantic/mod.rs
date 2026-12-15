@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dom::MAX_DOM_DEPTH;
+use crate::dom::{MAX_DOM_DEPTH, NodeVisualStyle};
 
 pub use self::aria::{
     AriaLive, AriaRole, AriaStates, BoundingBox, DiffStats, NavigationLink, NodeId,
@@ -242,6 +242,8 @@ pub struct SemanticGraph {
     /// All semantic nodes in deterministic [`NodeId`] order.
     pub nodes: BTreeMap<NodeId, SemanticNode>,
     #[serde(skip)]
+    visual_styles: BTreeMap<NodeId, NodeVisualStyle>,
+    #[serde(skip)]
     node_hashes: BTreeMap<NodeId, u64>,
     #[serde(skip)]
     subtree_hash_cache: BTreeMap<NodeId, u64>,
@@ -271,6 +273,7 @@ impl SemanticGraph {
             root_id: None,
             focused_id: None,
             nodes: BTreeMap::new(),
+            visual_styles: BTreeMap::new(),
             node_hashes: BTreeMap::new(),
             subtree_hash_cache: BTreeMap::new(),
             parent_links: BTreeMap::new(),
@@ -298,10 +301,22 @@ impl SemanticGraph {
         self.mark_dirty(id);
     }
 
+    /// Returns the extracted [`NodeVisualStyle`] for `id`, if visual style metadata was recorded.
+    #[must_use]
+    pub fn visual_style(&self, id: NodeId) -> Option<&NodeVisualStyle> {
+        self.visual_styles.get(&id)
+    }
+
+    /// Associates a [`NodeVisualStyle`] with `id` for CSS-styled vector/software rendering.
+    pub fn set_visual_style(&mut self, id: NodeId, style: NodeVisualStyle) {
+        self.visual_styles.insert(id, style);
+    }
+
     /// Removes a semantic node from the graph, clears its parent links, invalidates its cached
     /// content hash, and marks its former parent chain dirty.
     pub fn remove_node(&mut self, id: NodeId) -> Option<SemanticNode> {
         let parent = self.parent_links.remove(&id);
+        self.visual_styles.remove(&id);
         self.node_hashes.remove(&id);
         self.subtree_hash_cache.remove(&id);
         self.dirty_nodes.remove(&id);
@@ -589,6 +604,9 @@ impl SemanticGraph {
             }
             used_tokens += cost;
             view.nodes.insert(*id, cloned);
+            if let Some(&style) = self.visual_styles.get(id) {
+                view.visual_styles.insert(*id, style);
+            }
         }
 
         // Prune child pointers to nodes excluded by the filter/budget.
@@ -671,6 +689,9 @@ impl SemanticGraph {
             }
             used_tokens += cost;
             view.nodes.insert(id, node);
+            if let Some(&style) = self.visual_styles.get(&id) {
+                view.visual_styles.insert(id, style);
+            }
         }
 
         let retained: BTreeSet<NodeId> = view.nodes.keys().copied().collect();

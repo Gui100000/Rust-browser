@@ -286,6 +286,9 @@ impl NodeIdRegistry {
                 .filter_map(|cid| mapping.get(cid).copied())
                 .collect();
             reconciled.nodes.insert(new_id, remapped);
+            if let Some(&style) = extracted.visual_style(old_id) {
+                reconciled.set_visual_style(new_id, style);
+            }
         }
         reconciled.rebuild_hash_cache();
         self.index_graph(&reconciled);

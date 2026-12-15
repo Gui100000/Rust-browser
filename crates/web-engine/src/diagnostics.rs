@@ -178,6 +178,52 @@ impl CompatibilityAnalyzer {
                 });
             }
         }
+
+        const UNSUPPORTED_PAINT_CSS: &[(&str, &str)] = &[
+            (
+                "linear-gradient(",
+                "CSS linear-gradient() paint is not yet supported by the Pure-Rust vector renderer; solid fallback colors will be used.",
+            ),
+            (
+                "radial-gradient(",
+                "CSS radial-gradient() paint is not yet supported by the Pure-Rust vector renderer; solid fallback colors will be used.",
+            ),
+            (
+                "conic-gradient(",
+                "CSS conic-gradient() paint is not yet supported by the Pure-Rust vector renderer; solid fallback colors will be used.",
+            ),
+            (
+                "backdrop-filter",
+                "CSS backdrop-filter compositing is not yet supported by the Pure-Rust vector renderer.",
+            ),
+            (
+                "box-shadow",
+                "CSS box-shadow blur/spread rendering is not yet supported by the Pure-Rust vector renderer.",
+            ),
+        ];
+
+        for &(pattern, msg) in UNSUPPORTED_PAINT_CSS {
+            if lower.contains(pattern) {
+                let feature_name = pattern.trim_end_matches('(');
+                out.push(CompatibilityDiagnostic {
+                    category: WebFeatureCategory::NonStandardCss,
+                    severity: CompatibilitySeverity::Warning,
+                    feature: feature_name.to_owned(),
+                    message: msg.to_owned(),
+                });
+            }
+        }
+
+        if contains_css_property_token(&lower, "filter") {
+            out.push(CompatibilityDiagnostic {
+                category: WebFeatureCategory::NonStandardCss,
+                severity: CompatibilitySeverity::Warning,
+                feature: "filter".to_owned(),
+                message:
+                    "CSS filter effects are not yet supported by the Pure-Rust vector renderer."
+                        .to_owned(),
+            });
+        }
     }
 
     fn analyze_script_into(script: &str, out: &mut Vec<CompatibilityDiagnostic>) {
@@ -263,6 +309,38 @@ impl CompatibilityAnalyzer {
     }
 }
 
+/// Returns `true` when `lower_css` contains a standalone CSS property declaration `prop:` (e.g.
+/// `filter:`) without falsely matching prefixed properties like `backdrop-filter:` or `-ms-filter:`.
+fn contains_css_property_token(lower_css: &str, prop: &str) -> bool {
+    let bytes = lower_css.as_bytes();
+    let prop_len = prop.len();
+    let mut search_from = 0usize;
+
+    while let Some(rel_idx) = lower_css[search_from..].find(prop) {
+        let start = search_from + rel_idx;
+        let end = start + prop_len;
+
+        let valid_before = start == 0
+            || !matches!(
+                bytes[start - 1],
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'
+            );
+
+        if valid_before {
+            let mut cursor = end;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if bytes.get(cursor) == Some(&b':') {
+                return true;
+            }
+        }
+        search_from = end;
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +375,46 @@ mod tests {
                 .iter()
                 .any(|d| d.category == WebFeatureCategory::LegacyWebApi && d.feature == "<embed>")
         );
+    }
+
+    #[test]
+    fn analyzer_emits_warnings_for_unsupported_advanced_css_paint_properties() {
+        let html = r#"<html><head><style>
+            .hero {
+                background: linear-gradient(90deg, #ff0000, #0000ff);
+                box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+                backdrop-filter: blur(8px);
+            }
+            .orb {
+                background-image: radial-gradient(circle, white, black);
+                filter: drop-shadow(2px 4px 6px black);
+            }
+        </style></head><body><div class="hero">Hero</div></body></html>"#;
+
+        let doc = DomDocument::parse_html(html);
+        let diags = CompatibilityAnalyzer::analyze_document(&doc);
+
+        for expected in [
+            "linear-gradient",
+            "radial-gradient",
+            "backdrop-filter",
+            "box-shadow",
+            "filter",
+        ] {
+            assert!(
+                diags.iter().any(|d| {
+                    d.category == WebFeatureCategory::NonStandardCss
+                        && d.severity == CompatibilitySeverity::Warning
+                        && d.feature == expected
+                }),
+                "expected Warning diagnostic for {expected}, got {diags:?}"
+            );
+        }
+
+        // `backdrop-filter` alone must not trigger a false-positive standalone `filter` warning.
+        let backdrop_only =
+            CompatibilityAnalyzer::analyze_css(".glass { backdrop-filter: blur(4px); }");
+        assert!(backdrop_only.iter().any(|d| d.feature == "backdrop-filter"));
+        assert!(!backdrop_only.iter().any(|d| d.feature == "filter"));
     }
 }

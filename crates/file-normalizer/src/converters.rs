@@ -5,12 +5,17 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::bundle::{FourChannelBundle, NormalizedBundle};
+use crate::audio::{AudioDecodeLimits, default_audio_decoder};
+use crate::bundle::{
+    AudioManifestEntry, FourChannelBundle, FourChannelManifests, MediaManifestEntry,
+    NormalizedBundle,
+};
 use crate::html::HtmlNormalizer;
 use crate::normalizer::{
     DocumentNormalizer, NormalizationInput, NormalizerError, PlainTextNormalizer,
     validate_source_uri,
 };
+use crate::video::{VideoExtractionLimits, VideoNormalizer};
 
 /// Modular OCR transcription trait for populating `ImageManifestEntry::ocr_text`.
 pub trait OcrTranscriber: Send + Sync {
@@ -377,6 +382,78 @@ impl UniversalNormalizer {
             return Ok(FourChannelBundle { bundle, manifests });
         }
 
+        if clean_mime.starts_with("audio/") {
+            let decoder = default_audio_decoder();
+            let limits = AudioDecodeLimits {
+                max_input_bytes: self.max_bytes,
+                ..AudioDecodeLimits::default()
+            };
+            let hint = filename_hint.unwrap_or(clean_mime.as_str());
+            let info = decoder.inspect_audio(bytes, Some(hint), &provenance, limits)?;
+            let markdown = info.searchable_markdown(&provenance);
+            let mut bundle = PlainTextNormalizer.normalize_with_provenance(
+                provenance.clone(),
+                "text/markdown",
+                &markdown,
+            )?;
+            bundle.raw.mime_type = clean_mime.clone();
+            bundle.audios.push(MediaManifestEntry {
+                uri: provenance.clone(),
+                mime_type: info.mime_type.clone(),
+                alt_text: info.title.clone(),
+            });
+            let manifests = FourChannelManifests {
+                images: Vec::new(),
+                videos: Vec::new(),
+                audios: vec![info.to_manifest_entry("aud_1", provenance)],
+            };
+            return Ok(FourChannelBundle { bundle, manifests });
+        }
+
+        if clean_mime.starts_with("video/") {
+            let video_normalizer = VideoNormalizer::new()
+                .with_limits(VideoExtractionLimits::default().with_max_file_bytes(self.max_bytes));
+            let video_manifest = video_normalizer.normalize_container_bytes(
+                &provenance,
+                Some(&clean_mime),
+                bytes,
+            )?;
+            let markdown = video_manifest.searchable_text();
+            let mut bundle = PlainTextNormalizer.normalize_with_provenance(
+                provenance.clone(),
+                "text/markdown",
+                &markdown,
+            )?;
+            bundle.raw.mime_type = clean_mime.clone();
+            bundle.videos.push(MediaManifestEntry {
+                uri: video_manifest.source_uri.clone(),
+                mime_type: video_manifest.mime_type.clone(),
+                alt_text: video_manifest.poster_uri.clone(),
+            });
+
+            let handoff_audios =
+                video_normalizer.extract_handoff_audio_tracks(bytes, &video_manifest);
+            let mut audio_entries: Vec<AudioManifestEntry> =
+                Vec::with_capacity(handoff_audios.len());
+            for (idx, audio_info) in handoff_audios.into_iter().enumerate() {
+                let track_uri = format!("{provenance}#audio-track-{}", idx + 1);
+                bundle.audios.push(MediaManifestEntry {
+                    uri: track_uri.clone(),
+                    mime_type: audio_info.mime_type.clone(),
+                    alt_text: audio_info.title.clone(),
+                });
+                audio_entries
+                    .push(audio_info.to_manifest_entry(format!("aud_{}", idx + 1), track_uri));
+            }
+
+            let manifests = FourChannelManifests {
+                images: Vec::new(),
+                videos: vec![video_manifest.to_manifest_entry("vid_1")],
+                audios: audio_entries,
+            };
+            return Ok(FourChannelBundle { bundle, manifests });
+        }
+
         #[cfg(feature = "pdf")]
         if clean_mime == "application/pdf" {
             let bundle = YolowPdfNormalizer.normalize_bytes_with_provenance(provenance, bytes)?;
@@ -412,6 +489,8 @@ impl DocumentNormalizer for UniversalNormalizer {
             .to_ascii_lowercase();
         HtmlNormalizer.supports_mime(&lower)
             || PlainTextNormalizer.supports_mime(&lower)
+            || lower.starts_with("audio/")
+            || lower.starts_with("video/")
             || lower == "text/csv"
             || lower == "application/pdf"
             || lower.contains("officedocument")
@@ -489,6 +568,16 @@ fn infer_mime_from_path(path: &Path) -> String {
         }
         Some("rtf") => "application/rtf".to_owned(),
         Some("epub") => "application/epub+zip".to_owned(),
+        Some("mp3") => "audio/mpeg".to_owned(),
+        Some("flac") => "audio/flac".to_owned(),
+        Some("ogg" | "oga") => "audio/ogg".to_owned(),
+        Some("aac") => "audio/aac".to_owned(),
+        Some("m4a") => "audio/mp4".to_owned(),
+        Some("wav" | "wave") => "audio/wav".to_owned(),
+        Some("mp4" | "m4v") => "video/mp4".to_owned(),
+        Some("mov") => "video/quicktime".to_owned(),
+        Some("webm") => "video/webm".to_owned(),
+        Some("mkv") => "video/x-matroska".to_owned(),
         _ => "application/octet-stream".to_owned(),
     }
 }

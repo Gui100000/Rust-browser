@@ -380,7 +380,8 @@ impl FileMetadataInspector {
         }
 
         let magic_format = sniff::sniff_magic_format(bytes);
-        let filename_extension_format = filename_hint.and_then(MediaFormat::from_extension);
+        let filename_extension_format =
+            filename_hint.and_then(sniff::extension_format_for_metadata);
 
         let extension_mismatch = match (&magic_format, &filename_extension_format) {
             (Some(magic), Some(ext)) => sniff::is_extension_mismatch(magic, ext),

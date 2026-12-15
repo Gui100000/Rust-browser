@@ -54,14 +54,27 @@ allow = [
 confidence-threshold = 0.8
 
 # Isolated license exceptions:
-# - MPL-2.0 strictly scoped to optional adblock/audio components (do NOT add MPL-2.0 globally).
+# - MPL-2.0 strictly scoped to optional adblock/audio components and ammonia's cssparser/dtoa-short (do NOT add MPL-2.0 globally).
 # - CDLA-Permissive-2.0 strictly scoped to webpki-roots (Mozilla CA root certificate data).
 exceptions = [
     { allow = ["MPL-2.0"], crate = "adblock" },
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
     { allow = ["MPL-2.0"], crate = "symphonia" },
+    { allow = ["MPL-2.0"], crate = "symphonia-bundle-flac" },
+    { allow = ["MPL-2.0"], crate = "symphonia-bundle-mp3" },
+    { allow = ["MPL-2.0"], crate = "symphonia-codec-aac" },
+    { allow = ["MPL-2.0"], crate = "symphonia-codec-adpcm" },
+    { allow = ["MPL-2.0"], crate = "symphonia-codec-alac" },
+    { allow = ["MPL-2.0"], crate = "symphonia-codec-pcm" },
+    { allow = ["MPL-2.0"], crate = "symphonia-codec-vorbis" },
+    { allow = ["MPL-2.0"], crate = "symphonia-common" },
     { allow = ["MPL-2.0"], crate = "symphonia-core" },
+    { allow = ["MPL-2.0"], crate = "symphonia-format-isomp4" },
+    { allow = ["MPL-2.0"], crate = "symphonia-format-mkv" },
+    { allow = ["MPL-2.0"], crate = "symphonia-format-ogg" },
+    { allow = ["MPL-2.0"], crate = "symphonia-format-riff" },
     { allow = ["MPL-2.0"], crate = "symphonia-metadata" },
-    { allow = ["MPL-2.0"], crate = "symphonia-utils-xiph" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
 

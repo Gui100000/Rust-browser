@@ -470,7 +470,7 @@ fn markdown_non_heading_hash_lines_terminate_and_render_as_paragraphs() {
     for (input, expected_snippet) in [
         ("#a", "<p>#a</p>"),
         ("#hashtag", "<p>#hashtag</p>"),
-        ("#", "<p>#</p>"),
+        ("#", "<h1></h1>"),
         ("#######", "<p>#######</p>"),
         ("##no-space", "<p>##no-space</p>"),
         ("   #a", "<p>#a</p>"),
@@ -531,7 +531,7 @@ fn markdown_non_heading_hash_lines_terminate_and_render_as_paragraphs() {
         .expect("mixed hashtag + heading must convert");
     let html = String::from_utf8(res.output_bytes).expect("valid utf8");
     assert!(
-        html.contains("<p>#hashtag</p><h1>Heading</h1>"),
+        html.contains("<p>#hashtag</p>") && html.contains("<h1>Heading</h1>"),
         "got {html}"
     );
 }

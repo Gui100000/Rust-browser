@@ -103,6 +103,26 @@ pub(super) fn sniff_magic_format(bytes: &[u8]) -> Option<MediaFormat> {
     None
 }
 
+/// Infers the filename extension format for metadata inspection, preserving legacy
+/// `ExternalMedia("jpg")` reporting for `.jpg` extension-spoofing callers while mapping other
+/// extensions via [`MediaFormat::from_extension`].
+pub(super) fn extension_format_for_metadata(filename_or_ext: &str) -> Option<MediaFormat> {
+    let trimmed = filename_or_ext.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ext = trimmed
+        .rsplit('.')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if ext == "jpg" {
+        return Some(MediaFormat::ExternalMedia("jpg".to_owned()));
+    }
+    MediaFormat::from_extension(filename_or_ext)
+}
+
 /// Returns `true` when `magic` and `ext` formats disagree in a way that indicates extension
 /// spoofing (allowing legitimate aliases such as `jpg`/`jpeg` and ZIP-backed containers like
 /// `docx`/`epub`/`xlsx`/`pptx`).
@@ -111,6 +131,24 @@ pub(super) fn is_extension_mismatch(magic: &MediaFormat, ext: &MediaFormat) -> b
         return false;
     }
     match (magic, ext) {
+        (MediaFormat::Jpeg, MediaFormat::ExternalMedia(e))
+        | (MediaFormat::ExternalMedia(e), MediaFormat::Jpeg) => {
+            normalize_ext_alias(&e.to_ascii_lowercase()) != "jpeg"
+        }
+        (MediaFormat::Webp, MediaFormat::ExternalMedia(e))
+        | (MediaFormat::ExternalMedia(e), MediaFormat::Webp) => !e.eq_ignore_ascii_case("webp"),
+        (MediaFormat::Gif, MediaFormat::ExternalMedia(e))
+        | (MediaFormat::ExternalMedia(e), MediaFormat::Gif) => !e.eq_ignore_ascii_case("gif"),
+        (MediaFormat::Mp3, MediaFormat::ExternalMedia(e))
+        | (MediaFormat::ExternalMedia(e), MediaFormat::Mp3) => !e.eq_ignore_ascii_case("mp3"),
+        (MediaFormat::Flac, MediaFormat::ExternalMedia(e))
+        | (MediaFormat::ExternalMedia(e), MediaFormat::Flac) => !e.eq_ignore_ascii_case("flac"),
+        (MediaFormat::Ogg, MediaFormat::ExternalMedia(e))
+        | (MediaFormat::ExternalMedia(e), MediaFormat::Ogg) => {
+            !matches!(e.to_ascii_lowercase().as_str(), "ogg" | "oga")
+        }
+        (MediaFormat::Aac, MediaFormat::ExternalMedia(e))
+        | (MediaFormat::ExternalMedia(e), MediaFormat::Aac) => !e.eq_ignore_ascii_case("aac"),
         (MediaFormat::ExternalMedia(m), MediaFormat::ExternalMedia(e)) => {
             let m_norm = normalize_ext_alias(m);
             let e_norm = normalize_ext_alias(e);
@@ -168,6 +206,9 @@ pub(super) fn inspect_properties(
 ) -> MediaProperties {
     match format {
         Some(MediaFormat::Png) => MediaProperties::Image(inspect_png(bytes)),
+        Some(MediaFormat::Jpeg) => MediaProperties::Image(inspect_jpeg(bytes)),
+        Some(MediaFormat::Webp) => MediaProperties::Image(inspect_webp(bytes)),
+        Some(MediaFormat::Gif) => MediaProperties::Image(inspect_gif(bytes)),
         Some(MediaFormat::Ppm) => MediaProperties::Image(inspect_ppm(bytes)),
         Some(MediaFormat::RawRgba) => MediaProperties::Image(inspect_raw_rgba(bytes, media_hint)),
         Some(MediaFormat::AviPng) => MediaProperties::Video(inspect_avi_png(bytes, warnings)),
@@ -175,6 +216,17 @@ pub(super) fn inspect_properties(
             MediaProperties::Video(inspect_pfs1(bytes, warnings))
         }
         Some(MediaFormat::Wav) => MediaProperties::Audio(inspect_wav(bytes, warnings)),
+        Some(MediaFormat::Flac) => MediaProperties::Audio(inspect_flac(bytes)),
+        Some(MediaFormat::Mp3) => inspect_external(bytes, "mp3", config, warnings),
+        Some(MediaFormat::Ogg) => inspect_external(bytes, "ogg", config, warnings),
+        Some(MediaFormat::Aac) => MediaProperties::Audio(AudioMetadata {
+            sample_rate: None,
+            channels: None,
+            bits_per_sample: None,
+            estimated_duration_ms: None,
+            container: "aac".to_owned(),
+            codec: Some("aac".to_owned()),
+        }),
         Some(
             fmt @ (MediaFormat::Html
             | MediaFormat::Markdown

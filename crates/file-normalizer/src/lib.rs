@@ -9,11 +9,13 @@
 //!   CSS `white-space: pre`/`pre-wrap`/`break-spaces` ([`CodeSourceStyle::CssWhiteSpacePre`]), and
 //!   monospace web editors such as GitHub, Monaco, CodeMirror, and Google Colab
 //!   ([`CodeSourceStyle::MonospaceEditor`]).
-//! - Optional Cargo features (`documents`, `pdf`, `ocr`, `search`) enable Pure-Rust converters
-//!   and local [`Bm25ChunkIndex`] search.
+//! - Optional Cargo features (`documents`, `pdf`, `ocr`, `search`, `media`) enable Pure-Rust
+//!   converters, audio/video demuxing (`symphonia`), and local [`Bm25ChunkIndex`] search.
 
 #![warn(missing_docs)]
 
+/// Pure-Rust audio decoding and metadata extraction via [`AudioDecoder`].
+pub mod audio;
 /// Two-layer 4-channel bundle, channel projection, and on-disk manifest types.
 pub mod bundle;
 /// 100% Pure-Rust bidirectional media and file format conversion pipeline.
@@ -36,6 +38,12 @@ pub mod search;
 pub mod slicer;
 pub mod video;
 
+#[cfg(feature = "media")]
+pub use audio::SymphoniaAudioDecoder;
+pub use audio::{
+    AudioDecodeLimits, AudioDecoder, DEFAULT_MAX_AUDIO_INPUT_BYTES, DEFAULT_MAX_DECODED_PCM_BYTES,
+    DecodedAudioInfo, DecodedAudioPcm, WavFallbackAudioDecoder, default_audio_decoder,
+};
 pub use browser_core::RightsMetadata;
 pub use bundle::{
     AudioManifestEntry, ChannelSelection, CodeBlock, CodeSourceStyle, FourChannelBundle,

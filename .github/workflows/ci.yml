@@ -106,6 +106,8 @@ jobs:
             feature: search
           - crate: file-normalizer
             feature: ocr
+          - crate: file-normalizer
+            feature: media
           - crate: agent-mcp
             feature: wasmi
           - crate: browser-migrator
@@ -182,7 +184,7 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|adblock|rustls|rustls-rustcrypto|webpki-roots|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite) '
+          banned='^(boa_engine|taffy|wasmi|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|webpki-roots|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite) '
           for pkg in browser-core web-engine file-normalizer agent-mcp media-describer browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then

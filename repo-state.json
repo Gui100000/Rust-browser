@@ -32,10 +32,23 @@
     "global_mpl2_allowed": false,
     "scoped_mpl2_crates": [
       "adblock",
+      "cssparser",
+      "dtoa-short",
       "symphonia",
+      "symphonia-bundle-flac",
+      "symphonia-bundle-mp3",
+      "symphonia-codec-aac",
+      "symphonia-codec-adpcm",
+      "symphonia-codec-alac",
+      "symphonia-codec-pcm",
+      "symphonia-codec-vorbis",
+      "symphonia-common",
       "symphonia-core",
-      "symphonia-metadata",
-      "symphonia-utils-xiph"
+      "symphonia-format-isomp4",
+      "symphonia-format-mkv",
+      "symphonia-format-ogg",
+      "symphonia-format-riff",
+      "symphonia-metadata"
     ],
     "external_cpp_engine_fallback_allowed": false
   }

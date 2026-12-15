@@ -243,7 +243,7 @@ fn ffi_edit_captured_media_base64_and_mobile_fail_closed() {
     let mobile_req = json!({
         "payload_base64": png_b64,
         "source_format": "png",
-        "target_format": "jpeg"
+        "target_format": "mp4"
     })
     .to_string();
     let mobile_cstr = CString::new(mobile_req).expect("valid cstr");

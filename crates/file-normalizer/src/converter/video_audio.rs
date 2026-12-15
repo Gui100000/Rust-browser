@@ -1,3 +1,5 @@
+use std::io::Cursor;
+
 use web_engine::recorder::PFS_MAGIC;
 
 use super::image::validate_dimensions;
@@ -19,7 +21,7 @@ const AVIF_HASINDEX: u32 = 0x0000_0010;
 /// Standard AVI index entry flag marking an intra-coded keyframe (`AVIIF_KEYFRAME`).
 const AVIIF_KEYFRAME: u32 = 0x0000_0010;
 
-/// Encodes raw PCM audio samples into a canonical 44-byte-header RIFF/WAVE PCM container.
+/// Encodes raw linear PCM audio samples into a canonical RIFF/WAVE PCM container via `hound`.
 pub fn encode_wav_pcm(
     sample_rate: u32,
     channels: u16,
@@ -27,8 +29,24 @@ pub fn encode_wav_pcm(
     pcm_data: &[u8],
     limits: ConversionLimits,
 ) -> Result<Vec<u8>, ConversionError> {
+    encode_wav_with_format(sample_rate, channels, bits_per_sample, 1, pcm_data, limits)
+}
+
+pub(super) fn encode_wav_with_format(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    audio_format: u16,
+    pcm_data: &[u8],
+    limits: ConversionLimits,
+) -> Result<Vec<u8>, ConversionError> {
     let limits = limits.sanitized();
     validate_wav_params(sample_rate, channels, bits_per_sample)?;
+    if audio_format != 1 && !(audio_format == 3 && bits_per_sample == 32) {
+        return Err(ConversionError::MalformedInput(format!(
+            "unsupported WAV audio_format {audio_format} with {bits_per_sample} bits/sample"
+        )));
+    }
     let bytes_per_sample = bits_per_sample / 8;
     let block_align = channels
         .checked_mul(bytes_per_sample)
@@ -49,34 +67,88 @@ pub fn encode_wav_pcm(
             max: limits.max_output_bytes,
         });
     }
-    let data_len_u32 = u32::try_from(pcm_data.len())
+    let _ = u32::try_from(pcm_data.len())
         .map_err(|_| ConversionError::MalformedInput("WAV data chunk exceeds u32".to_owned()))?;
-    let riff_len_u32 = 36u32
-        .checked_add(data_len_u32)
-        .ok_or_else(|| ConversionError::MalformedInput("WAV RIFF size exceeds u32".to_owned()))?;
-    let byte_rate = sample_rate
-        .checked_mul(u32::from(block_align))
-        .ok_or_else(|| ConversionError::MalformedInput("WAV byte_rate overflow".to_owned()))?;
 
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_len_u32.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-    out.extend_from_slice(&1u16.to_le_bytes()); // AudioFormat = 1 (PCM)
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&bits_per_sample.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len_u32.to_le_bytes());
-    out.extend_from_slice(pcm_data);
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate,
+        bits_per_sample,
+        sample_format: if audio_format == 3 {
+            hound::SampleFormat::Float
+        } else {
+            hound::SampleFormat::Int
+        },
+    };
+    let mut cursor = Cursor::new(Vec::with_capacity(total_len));
+    {
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)
+            .map_err(|e| ConversionError::MalformedInput(format!("WAV encode init failed: {e}")))?;
+        match (audio_format, bits_per_sample) {
+            (3, 32) => {
+                for &chunk in pcm_data.as_chunks::<4>().0 {
+                    let s = f32::from_le_bytes(chunk);
+                    writer.write_sample(s).map_err(|e| {
+                        ConversionError::MalformedInput(format!("WAV float write failed: {e}"))
+                    })?;
+                }
+            }
+            (1, 8) => {
+                for &b in pcm_data {
+                    // WAV 8-bit PCM is unsigned (0..=255); hound expects signed i8 (-128..=127).
+                    let signed = (b as i16 - 128) as i8;
+                    writer.write_sample(signed).map_err(|e| {
+                        ConversionError::MalformedInput(format!("WAV 8-bit write failed: {e}"))
+                    })?;
+                }
+            }
+            (1, 16) => {
+                for &chunk in pcm_data.as_chunks::<2>().0 {
+                    let s = i16::from_le_bytes(chunk);
+                    writer.write_sample(s).map_err(|e| {
+                        ConversionError::MalformedInput(format!("WAV 16-bit write failed: {e}"))
+                    })?;
+                }
+            }
+            (1, 24) => {
+                for &[b0, b1, b2] in pcm_data.as_chunks::<3>().0 {
+                    let sign = if (b2 & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let s = i32::from_le_bytes([b0, b1, b2, sign]);
+                    writer.write_sample(s).map_err(|e| {
+                        ConversionError::MalformedInput(format!("WAV 24-bit write failed: {e}"))
+                    })?;
+                }
+            }
+            (1, 32) => {
+                for &chunk in pcm_data.as_chunks::<4>().0 {
+                    let s = i32::from_le_bytes(chunk);
+                    writer.write_sample(s).map_err(|e| {
+                        ConversionError::MalformedInput(format!("WAV 32-bit write failed: {e}"))
+                    })?;
+                }
+            }
+            _ => {
+                return Err(ConversionError::MalformedInput(format!(
+                    "unsupported WAV bit depth {bits_per_sample}"
+                )));
+            }
+        }
+        writer
+            .finalize()
+            .map_err(|e| ConversionError::MalformedInput(format!("WAV finalize failed: {e}")))?;
+    }
+    let out = cursor.into_inner();
+    if out.len() > limits.max_output_bytes {
+        return Err(ConversionError::OutputTooLarge {
+            actual: out.len(),
+            max: limits.max_output_bytes,
+        });
+    }
     Ok(out)
 }
 
-/// Validates and decodes a PCM RIFF/WAVE audio container.
+/// Validates and decodes a linear PCM (`audio_format == 1`) or 32-bit IEEE float
+/// (`audio_format == 3`) RIFF/WAVE audio container via `hound 3.5`.
 pub fn decode_wav_pcm(
     bytes: &[u8],
     limits: ConversionLimits,
@@ -109,10 +181,11 @@ pub fn decode_wav_pcm(
         )));
     }
 
+    // Pre-validate RIFF chunk framing, block_align, and byte_rate consistency so corrupt headers
+    // are rejected strictly before hound reads samples.
     let mut offset = 12usize;
-    let mut fmt_header: Option<(u16, u16, u32, u32, u16, u16)> = None;
-    let mut pcm_data: Option<Vec<u8>> = None;
-
+    let mut saw_fmt = false;
+    let mut saw_data = false;
     while offset < riff_end {
         if offset.saturating_add(8) > riff_end {
             return Err(ConversionError::MalformedInput(
@@ -130,22 +203,29 @@ pub fn decode_wav_pcm(
                 "WAV chunk extends past RIFF boundary".to_owned(),
             ));
         }
-
         if chunk_id == b"fmt " {
             if chunk_len < 16 {
                 return Err(ConversionError::MalformedInput(
                     "WAV fmt chunk shorter than 16 bytes".to_owned(),
                 ));
             }
-            let audio_format = read_u16_le(bytes, data_start)?;
+            let raw_audio_format = read_u16_le(bytes, data_start)?;
             let channels = read_u16_le(bytes, data_start + 2)?;
             let sample_rate = read_u32_le(bytes, data_start + 4)?;
             let byte_rate = read_u32_le(bytes, data_start + 8)?;
             let block_align = read_u16_le(bytes, data_start + 12)?;
             let bits_per_sample = read_u16_le(bytes, data_start + 14)?;
-            if audio_format != 1 {
+            let effective_audio_format = if raw_audio_format == 0xFFFE && chunk_len >= 40 {
+                // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID starts at offset 24; first 2 bytes are format tag.
+                read_u16_le(bytes, data_start + 24)?
+            } else {
+                raw_audio_format
+            };
+            let is_supported_fmt = effective_audio_format == 1
+                || (effective_audio_format == 3 && bits_per_sample == 32);
+            if !is_supported_fmt {
                 return Err(ConversionError::MalformedInput(format!(
-                    "unsupported WAV audio_format {audio_format}; only linear PCM (1) is supported"
+                    "unsupported WAV audio_format {raw_audio_format} with {bits_per_sample} bits/sample; only linear PCM (1) and 32-bit IEEE float (3) are supported"
                 )));
             }
             validate_wav_params(sample_rate, channels, bits_per_sample)?;
@@ -161,14 +241,7 @@ pub fn decode_wav_pcm(
                     "WAV byte_rate {byte_rate} does not match expected {expected_byte_rate}"
                 )));
             }
-            fmt_header = Some((
-                audio_format,
-                channels,
-                sample_rate,
-                byte_rate,
-                block_align,
-                bits_per_sample,
-            ));
+            saw_fmt = true;
         } else if chunk_id == b"data" {
             if chunk_len > limits.max_output_bytes {
                 return Err(ConversionError::OutputTooLarge {
@@ -176,18 +249,108 @@ pub fn decode_wav_pcm(
                     max: limits.max_output_bytes,
                 });
             }
-            pcm_data = Some(bytes[data_start..data_end].to_vec());
+            saw_data = true;
         }
-
-        // RIFF chunks are padded to an even byte boundary.
-        let padded_end = data_end.saturating_add(chunk_len & 1);
-        offset = padded_end.min(riff_end);
+        offset = data_end.saturating_add(chunk_len & 1).min(riff_end);
     }
 
-    let (audio_format, channels, sample_rate, byte_rate, block_align, bits_per_sample) = fmt_header
-        .ok_or_else(|| ConversionError::MalformedInput("WAV missing fmt chunk".to_owned()))?;
-    let pcm_data = pcm_data
-        .ok_or_else(|| ConversionError::MalformedInput("WAV missing data chunk".to_owned()))?;
+    if !saw_fmt {
+        return Err(ConversionError::MalformedInput(
+            "WAV missing fmt chunk".to_owned(),
+        ));
+    }
+    if !saw_data {
+        return Err(ConversionError::MalformedInput(
+            "WAV missing data chunk".to_owned(),
+        ));
+    }
+
+    let mut reader = hound::WavReader::new(Cursor::new(&bytes[..riff_end]))
+        .map_err(|e| ConversionError::MalformedInput(format!("WAV decode failed: {e}")))?;
+    let spec = reader.spec();
+    validate_wav_params(spec.sample_rate, spec.channels, spec.bits_per_sample)?;
+
+    let audio_format: u16 = match spec.sample_format {
+        hound::SampleFormat::Int => 1,
+        hound::SampleFormat::Float => {
+            if spec.bits_per_sample != 32 {
+                return Err(ConversionError::MalformedInput(format!(
+                    "unsupported IEEE float WAV bit depth {}",
+                    spec.bits_per_sample
+                )));
+            }
+            3
+        }
+    };
+
+    let bytes_per_sample = usize::from(spec.bits_per_sample / 8);
+    let block_align = spec.channels.saturating_mul(spec.bits_per_sample / 8);
+    let byte_rate = spec.sample_rate.saturating_mul(u32::from(block_align));
+    let expected_samples = reader.len() as usize;
+    let expected_bytes = expected_samples
+        .checked_mul(bytes_per_sample)
+        .ok_or_else(|| {
+            ConversionError::MalformedInput("WAV sample byte count overflow".to_owned())
+        })?;
+    if expected_bytes > limits.max_output_bytes {
+        return Err(ConversionError::OutputTooLarge {
+            actual: expected_bytes,
+            max: limits.max_output_bytes,
+        });
+    }
+
+    let mut pcm_data = Vec::with_capacity(expected_bytes);
+    match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => {
+            for sample in reader.samples::<f32>() {
+                let s = sample.map_err(|e| {
+                    ConversionError::MalformedInput(format!("WAV float sample error: {e}"))
+                })?;
+                pcm_data.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        (hound::SampleFormat::Int, 8) => {
+            for sample in reader.samples::<i8>() {
+                let s = sample.map_err(|e| {
+                    ConversionError::MalformedInput(format!("WAV 8-bit sample error: {e}"))
+                })?;
+                // Store canonical WAV unsigned 8-bit PCM byte.
+                pcm_data.push((i16::from(s) + 128) as u8);
+            }
+        }
+        (hound::SampleFormat::Int, 16) => {
+            for sample in reader.samples::<i16>() {
+                let s = sample.map_err(|e| {
+                    ConversionError::MalformedInput(format!("WAV 16-bit sample error: {e}"))
+                })?;
+                pcm_data.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        (hound::SampleFormat::Int, 24) => {
+            for sample in reader.samples::<i32>() {
+                let s = sample.map_err(|e| {
+                    ConversionError::MalformedInput(format!("WAV 24-bit sample error: {e}"))
+                })?;
+                let le = s.to_le_bytes();
+                pcm_data.extend_from_slice(&le[0..3]);
+            }
+        }
+        (hound::SampleFormat::Int, 32) => {
+            for sample in reader.samples::<i32>() {
+                let s = sample.map_err(|e| {
+                    ConversionError::MalformedInput(format!("WAV 32-bit sample error: {e}"))
+                })?;
+                pcm_data.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        _ => {
+            return Err(ConversionError::MalformedInput(format!(
+                "unsupported WAV format {:?} / {} bits",
+                spec.sample_format, spec.bits_per_sample
+            )));
+        }
+    }
+
     if !pcm_data.len().is_multiple_of(usize::from(block_align)) {
         return Err(ConversionError::MalformedInput(format!(
             "WAV data length {} is not aligned to block_align {block_align}",
@@ -200,11 +363,11 @@ pub fn decode_wav_pcm(
     Ok(ParsedWav {
         header: WavHeader {
             audio_format,
-            channels,
-            sample_rate,
+            channels: spec.channels,
+            sample_rate: spec.sample_rate,
             byte_rate,
             block_align,
-            bits_per_sample,
+            bits_per_sample: spec.bits_per_sample,
             data_bytes,
         },
         pcm_data,

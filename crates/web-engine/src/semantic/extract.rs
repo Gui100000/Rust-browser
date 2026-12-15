@@ -275,6 +275,9 @@ fn extract_subtree(
                     children: child_ids,
                     bounds: bounds.get(&dom_id).copied(),
                 });
+                if let Some(dom_node) = doc.node(dom_id) {
+                    graph.set_visual_style(my_id, dom_node.computed_style.visual_style());
+                }
                 if let Some(parent_children) = accum.last_mut() {
                     parent_children.push(my_id);
                 }
@@ -286,7 +289,9 @@ fn extract_subtree(
                 direct_text,
             } => {
                 let child_ids = accum.pop().unwrap_or_default();
-                if let Some(DomNodeData::Element(el)) = doc.node(dom_id).map(|n| &n.data) {
+                if let Some(dom_node) = doc.node(dom_id)
+                    && let DomNodeData::Element(el) = &dom_node.data
+                {
                     let accessible_text =
                         accessible_name(doc, acc_index, dom_id, el, &role, &direct_text);
                     let attributes = extract_essential_attributes(doc, acc_index, dom_id, el);
@@ -298,6 +303,7 @@ fn extract_subtree(
                         children: child_ids,
                         bounds: bounds.get(&dom_id).copied(),
                     });
+                    graph.set_visual_style(my_id, dom_node.computed_style.visual_style());
                     if let Some(parent_children) = accum.last_mut() {
                         parent_children.push(my_id);
                     }

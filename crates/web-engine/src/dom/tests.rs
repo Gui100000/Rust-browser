@@ -315,3 +315,181 @@ fn sibling_and_child_combinators_match_accurately() {
         CssDisplay::Flex
     );
 }
+
+#[test]
+fn css_color_length_weight_and_opacity_parsers_handle_valid_and_malformed_inputs() {
+    // Hex colors: #rgb, #rgba, #rrggbb, #rrggbbaa
+    assert_eq!(parse_css_color("#f0a"), Some([255, 0, 170, 255]));
+    assert_eq!(parse_css_color("#0f8c"), Some([0, 255, 136, 204]));
+    assert_eq!(parse_css_color("#1e293b"), Some([30, 41, 59, 255]));
+    assert_eq!(parse_css_color("#1e293b80"), Some([30, 41, 59, 128]));
+
+    // rgb() / rgba() comma and CSS Color 4 space/slash syntaxes
+    assert_eq!(
+        parse_css_color("rgb(255, 128, 0)"),
+        Some([255, 128, 0, 255])
+    );
+    assert_eq!(
+        parse_css_color("rgba(10, 20, 30, 0.5)"),
+        Some([10, 20, 30, 128])
+    );
+    assert_eq!(
+        parse_css_color("rgb(100%, 0%, 50%)"),
+        Some([255, 0, 128, 255])
+    );
+    assert_eq!(
+        parse_css_color("rgb(64 128 192 / 50%)"),
+        Some([64, 128, 192, 128])
+    );
+
+    // Common named colors (case-insensitive)
+    assert_eq!(parse_css_color("black"), Some([0, 0, 0, 255]));
+    assert_eq!(parse_css_color("WHITE"), Some([255, 255, 255, 255]));
+    assert_eq!(parse_css_color("red"), Some([255, 0, 0, 255]));
+    assert_eq!(parse_css_color("green"), Some([0, 128, 0, 255]));
+    assert_eq!(parse_css_color("blue"), Some([0, 0, 255, 255]));
+    assert_eq!(parse_css_color("gray"), Some([128, 128, 128, 255]));
+    assert_eq!(parse_css_color("grey"), Some([128, 128, 128, 255]));
+    assert_eq!(parse_css_color("yellow"), Some([255, 255, 0, 255]));
+    assert_eq!(parse_css_color("orange"), Some([255, 165, 0, 255]));
+    assert_eq!(parse_css_color("purple"), Some([128, 0, 128, 255]));
+    assert_eq!(parse_css_color("navy"), Some([0, 0, 128, 255]));
+    assert_eq!(parse_css_color("teal"), Some([0, 128, 128, 255]));
+    assert_eq!(parse_css_color("transparent"), Some([0, 0, 0, 0]));
+
+    // Malformed colors must return None without panicking
+    for bad in [
+        "",
+        "#",
+        "#12",
+        "#12345",
+        "#gggggg",
+        "rgb()",
+        "rgb(1, 2)",
+        "rgb(1, 2, 3, 4, 5)",
+        "rgb(NaN, 0, 0)",
+        "rgba(255, 0, 0 / 0.5)",
+        "rgb(1 2 3 / 0.5 / 0.5)",
+        "not-a-color",
+    ] {
+        assert_eq!(parse_css_color(bad), None, "expected None for {bad:?}");
+    }
+
+    // Lengths: 0, px, em, rem + malformed
+    assert_eq!(parse_css_length_px("0", 16.0, 16.0), Some(0.0));
+    assert_eq!(parse_css_length_px("24px", 16.0, 16.0), Some(24.0));
+    assert_eq!(parse_css_length_px("1.5em", 20.0, 16.0), Some(30.0));
+    assert_eq!(parse_css_length_px("2rem", 20.0, 18.0), Some(36.0));
+    for bad in ["", "-10px", "NaNpx", "infem", "auto", "10%"] {
+        assert_eq!(
+            parse_css_length_px(bad, 16.0, 16.0),
+            None,
+            "expected None for length {bad:?}"
+        );
+    }
+
+    // Font weights
+    assert_eq!(parse_font_weight("normal", 700), Some(400));
+    assert_eq!(parse_font_weight("BOLD", 400), Some(700));
+    assert_eq!(parse_font_weight("600", 400), Some(600));
+    assert_eq!(parse_font_weight("bolder", 400), Some(700));
+    assert_eq!(parse_font_weight("lighter", 700), Some(400));
+    for bad in ["", "50", "950", "NaN", "heavy"] {
+        assert_eq!(
+            parse_font_weight(bad, 400),
+            None,
+            "expected None for font-weight {bad:?}"
+        );
+    }
+
+    // Opacity
+    assert_eq!(parse_opacity("0.5"), Some(0.5));
+    assert_eq!(parse_opacity("50%"), Some(0.5));
+    assert_eq!(parse_opacity("1.8"), Some(1.0));
+    assert_eq!(parse_opacity("-0.2"), Some(0.0));
+    for bad in ["", "NaN", "inf", "half"] {
+        assert_eq!(
+            parse_opacity(bad),
+            None,
+            "expected None for opacity {bad:?}"
+        );
+    }
+
+    // Text-align
+    assert_eq!(CssTextAlign::parse("left"), Some(CssTextAlign::Left));
+    assert_eq!(CssTextAlign::parse("CENTER"), Some(CssTextAlign::Center));
+    assert_eq!(CssTextAlign::parse("right"), Some(CssTextAlign::Right));
+    assert_eq!(CssTextAlign::parse("justify"), None);
+}
+
+#[test]
+fn visual_css_properties_cascade_and_inherit_cleanly() {
+    let html = r#"<html style="font-size: 20px;">
+        <head><style>
+            .card {
+                color: #112233;
+                background-color: rgb(240, 244, 248);
+                border: 2px solid navy;
+                border-radius: 12px;
+                font-size: 1.5rem;
+                font-weight: 700;
+                text-align: center;
+                opacity: 0.75;
+            }
+            .child {
+                font-size: 0.5em;
+            }
+            .malformed {
+                color: #zzz;
+                opacity: nope;
+                font-weight: 9999;
+                border-radius: -5px;
+            }
+        </style></head>
+        <body>
+            <section id="card" class="card">
+                <p id="child" class="child">Inherited text</p>
+                <p id="bad" class="malformed">Fallback stays intact</p>
+            </section>
+        </body>
+    </html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let find_by_id = |target: &str| {
+        doc.nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(target)))
+            .unwrap_or_else(|| panic!("missing element #{target}"))
+    };
+
+    let card = &find_by_id("card").computed_style;
+    assert_eq!(card.color, Some([0x11, 0x22, 0x33, 255]));
+    assert_eq!(card.background_color, Some([240, 244, 248, 255]));
+    assert_eq!(card.border_color, Some([0, 0, 128, 255]));
+    assert_eq!(card.border_width, 2.0);
+    assert_eq!(card.border_radius, 12.0);
+    assert_eq!(card.font_size, Some(30.0)); // 1.5 * 20px root
+    assert_eq!(card.font_weight, 700);
+    assert_eq!(card.text_align, CssTextAlign::Center);
+    assert!((card.opacity - 0.75).abs() < f32::EPSILON);
+
+    // Inherited properties (`color`, `font_size`, `font_weight`, `text_align`) propagate down,
+    // while box-paint properties (`background_color`, `border_*`, `opacity`) do NOT inherit.
+    let child = &find_by_id("child").computed_style;
+    assert_eq!(child.color, Some([0x11, 0x22, 0x33, 255]));
+    assert_eq!(child.font_size, Some(15.0)); // 0.5 * 30px parent
+    assert_eq!(child.font_weight, 700);
+    assert_eq!(child.text_align, CssTextAlign::Center);
+    assert_eq!(child.background_color, None);
+    assert_eq!(child.border_color, None);
+    assert_eq!(child.border_width, 0.0);
+    assert_eq!(child.border_radius, 0.0);
+    assert!((child.opacity - 1.0).abs() < f32::EPSILON);
+
+    // Malformed declarations are safely ignored without clobbering inherited values.
+    let bad = &find_by_id("bad").computed_style;
+    assert_eq!(bad.color, Some([0x11, 0x22, 0x33, 255]));
+    assert_eq!(bad.font_weight, 700);
+    assert_eq!(bad.border_radius, 0.0);
+    assert!((bad.opacity - 1.0).abs() < f32::EPSILON);
+}

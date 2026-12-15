@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use parley::fontique::{Collection, CollectionOptions, SourceCache};
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, GenericFamily, Layout,
-    LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
+    Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontWeight,
+    GenericFamily, Layout, LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
 };
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Rect, RoundedRect, Shape, Stroke};
@@ -18,6 +18,7 @@ use vello_cpu::peniko::{Blob, ImageAlphaType};
 use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 
 use crate::backend::{SetOfMarkItem, SetOfMarkOverlay};
+use crate::dom::{CssTextAlign, DEFAULT_FONT_WEIGHT, NodeVisualStyle};
 use crate::layout::LayoutViewport;
 use crate::semantic::{AriaRole, BoundingBox, SemanticGraph, SemanticNode};
 
@@ -107,12 +108,14 @@ fn rasterize_rgba_vector_with_contexts(
 
     // Draw semantic nodes in deterministic NodeId order.
     for node in graph.nodes.values() {
+        let visual = graph.visual_style(node.id).copied().unwrap_or_default();
         draw_semantic_node_vector(
             &mut ctx,
             &mut resources,
             font_cx,
             layout_cx,
             node,
+            &visual,
             sanitized,
             viewport_w,
             viewport_h,
@@ -180,6 +183,28 @@ fn create_embedded_font_context() -> FontContext {
 #[inline]
 fn rgba_to_color(rgba: [u8; 4]) -> AlphaColor<Srgb> {
     AlphaColor::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+/// Scales the alpha channel of `rgba` by `opacity` (clamped to `0.0..=1.0`).
+#[inline]
+fn apply_opacity(rgba: [u8; 4], opacity: f32) -> [u8; 4] {
+    let clamped = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let alpha = (f32::from(rgba[3]) * clamped).round().clamp(0.0, 255.0) as u8;
+    [rgba[0], rgba[1], rgba[2], alpha]
+}
+
+/// Maps [`CssTextAlign`] to Parley [`Alignment`].
+#[inline]
+const fn map_text_align(align: CssTextAlign) -> Alignment {
+    match align {
+        CssTextAlign::Left => Alignment::Start,
+        CssTextAlign::Center => Alignment::Center,
+        CssTextAlign::Right => Alignment::End,
+    }
 }
 
 /// Sanitizes a [`BoundingBox`] and clips it to `[0, viewport_w] x [0, viewport_h]`.
@@ -255,27 +280,36 @@ fn truncate_display_text(text: &str) -> &str {
     }
 }
 
-/// Shapes `text` into a Parley [`Layout`] using the embedded sans-serif font.
+/// Shapes `text` into a Parley [`Layout`] using the embedded sans-serif font, applying CSS
+/// `font-size`, `font-weight`, and `text-align`.
 fn shape_text(
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<()>,
     text: &str,
     font_size: f32,
+    font_weight: u16,
+    text_align: CssTextAlign,
     max_advance: Option<f32>,
 ) -> Layout<()> {
     let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
     builder.push_default(StyleProperty::FontSize(font_size));
+    builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+        font_weight.clamp(100, 900),
+    ))));
     builder.push_default(StyleProperty::FontFamily(FontFamily::Single(
         FontFamilyName::Generic(GenericFamily::SansSerif),
     )));
     builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(1.2)));
     let mut layout = builder.build(text);
-    layout.set_alignment(Alignment::Start, AlignmentOptions::default());
+    layout.set_alignment(map_text_align(text_align), AlignmentOptions::default());
     layout.break_all_lines(max_advance);
     layout
 }
 
 /// Draws every glyph run in `layout` translated by `(origin_x, origin_y)` with `color`.
+///
+/// When `synthetic_bold_offset_px > 0.0`, renders a slight horizontal emboldening pass so
+/// `font-weight: bold` (`>= 600`) remains visually distinct with the single embedded regular TTF.
 fn draw_shaped_layout(
     ctx: &mut RenderContext,
     resources: &mut Resources,
@@ -283,7 +317,11 @@ fn draw_shaped_layout(
     origin_x: f32,
     origin_y: f32,
     color: [u8; 4],
+    synthetic_bold_offset_px: f32,
 ) {
+    if color[3] == 0 {
+        return;
+    }
     ctx.set_paint(rgba_to_color(color));
     for line in layout.lines() {
         for item in line.items() {
@@ -305,11 +343,32 @@ fn draw_shaped_layout(
                     })
                     .collect();
                 if !glyphs.is_empty() {
-                    let _ = ctx
-                        .glyph_run(resources, run.font())
-                        .font_size(run.font_size())
-                        .hint(true)
-                        .fill_glyphs(glyphs.into_iter());
+                    if synthetic_bold_offset_px > 0.0 {
+                        let shifted: Vec<Glyph> = glyphs
+                            .iter()
+                            .map(|g| Glyph {
+                                id: g.id,
+                                x: g.x + synthetic_bold_offset_px,
+                                y: g.y,
+                            })
+                            .collect();
+                        let _ = ctx
+                            .glyph_run(resources, run.font())
+                            .font_size(run.font_size())
+                            .hint(true)
+                            .fill_glyphs(glyphs.into_iter());
+                        let _ = ctx
+                            .glyph_run(resources, run.font())
+                            .font_size(run.font_size())
+                            .hint(true)
+                            .fill_glyphs(shifted.into_iter());
+                    } else {
+                        let _ = ctx
+                            .glyph_run(resources, run.font())
+                            .font_size(run.font_size())
+                            .hint(true)
+                            .fill_glyphs(glyphs.into_iter());
+                    }
                 }
             }
         }
@@ -323,11 +382,20 @@ fn draw_semantic_node_vector(
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<()>,
     node: &SemanticNode,
+    visual: &NodeVisualStyle,
     viewport: LayoutViewport,
     viewport_w: f64,
     viewport_h: f64,
 ) {
     if node.is_hidden() {
+        return;
+    }
+    let opacity = if visual.opacity.is_finite() {
+        visual.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if opacity <= 0.0 {
         return;
     }
     let Some(bounds) = node.bounds else {
@@ -338,23 +406,67 @@ fn draw_semantic_node_vector(
     };
 
     let scale = f64::from(viewport.scale_factor);
-    let (fill, border) = role_palette(&node.role);
-    let corner_radius = role_corner_radius(&node.role, scale)
-        .min(rect.width() * 0.5)
-        .min(rect.height() * 0.5);
+    let (role_fill, role_border) = role_palette(&node.role);
+    let explicit_box = visual.has_explicit_box_paint();
 
-    ctx.set_paint(rgba_to_color(fill));
+    let fill_rgba = if let Some(bg) = visual.background_color {
+        Some(apply_opacity(bg, opacity))
+    } else if !explicit_box {
+        Some(apply_opacity(role_fill, opacity))
+    } else {
+        None
+    };
+
+    let border_paint = if visual.border_width.is_finite() && visual.border_width > 0.0 {
+        let stroke_w = (f64::from(visual.border_width) * scale).clamp(0.5, 128.0);
+        let color = visual.border_color.or(visual.color).unwrap_or(role_border);
+        Some((apply_opacity(color, opacity), stroke_w))
+    } else if let Some(bc) = visual.border_color {
+        Some((apply_opacity(bc, opacity), scale.clamp(1.0, 3.0)))
+    } else if !explicit_box {
+        Some((apply_opacity(role_border, opacity), scale.clamp(1.0, 3.0)))
+    } else {
+        None
+    };
+
+    let raw_radius = if visual.border_radius.is_finite() && visual.border_radius > 0.0 {
+        f64::from(visual.border_radius) * scale
+    } else if !explicit_box {
+        role_corner_radius(&node.role, scale)
+    } else {
+        0.0
+    };
+    let corner_radius = raw_radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+
     if corner_radius > 0.25 {
         let path = RoundedRect::from_rect(rect, corner_radius).to_path(0.1);
-        ctx.fill_path(&path);
-        ctx.set_paint(rgba_to_color(border));
-        ctx.set_stroke(Stroke::new(scale.clamp(1.0, 3.0)));
-        ctx.stroke_path(&path);
+        if let Some(fill) = fill_rgba
+            && fill[3] > 0
+        {
+            ctx.set_paint(rgba_to_color(fill));
+            ctx.fill_path(&path);
+        }
+        if let Some((border, stroke_w)) = border_paint
+            && border[3] > 0
+        {
+            ctx.set_paint(rgba_to_color(border));
+            ctx.set_stroke(Stroke::new(stroke_w));
+            ctx.stroke_path(&path);
+        }
     } else {
-        ctx.fill_rect(&rect);
-        ctx.set_paint(rgba_to_color(border));
-        ctx.set_stroke(Stroke::new(scale.clamp(1.0, 3.0)));
-        ctx.stroke_rect(&rect);
+        if let Some(fill) = fill_rgba
+            && fill[3] > 0
+        {
+            ctx.set_paint(rgba_to_color(fill));
+            ctx.fill_rect(&rect);
+        }
+        if let Some((border, stroke_w)) = border_paint
+            && border[3] > 0
+        {
+            ctx.set_paint(rgba_to_color(border));
+            ctx.set_stroke(Stroke::new(stroke_w));
+            ctx.stroke_rect(&rect);
+        }
     }
 
     let display_text = truncate_display_text(&node.text);
@@ -362,13 +474,35 @@ fn draw_semantic_node_vector(
         return;
     }
 
-    let pad_x = (4.0 * scale).min(rect.width() * 0.25);
-    let pad_y = (2.0 * scale).min(rect.height() * 0.25);
+    let border_inset = border_paint.map_or(0.0, |(_, w)| w * 0.5);
+    let pad_x = (4.0 * scale + border_inset).min(rect.width() * 0.25);
+    let pad_y = (2.0 * scale + border_inset).min(rect.height() * 0.25);
     let inner_w = (rect.width() - pad_x * 2.0).max(1.0) as f32;
-    let font_size = (role_base_font_size(&node.role) * viewport.font_scale * viewport.scale_factor)
-        .clamp(6.0, 96.0);
+    let base_font_size = visual
+        .font_size
+        .filter(|fs| fs.is_finite() && *fs > 0.0)
+        .unwrap_or_else(|| role_base_font_size(&node.role));
+    let font_size =
+        (base_font_size * viewport.font_scale * viewport.scale_factor).clamp(6.0, 256.0);
+    let text_color = apply_opacity(
+        visual.color.unwrap_or_else(|| role_text_color(&node.role)),
+        opacity,
+    );
+    let synthetic_bold = if visual.font_weight >= 600 {
+        (0.55 * viewport.scale_factor).clamp(0.4, 2.0)
+    } else {
+        0.0
+    };
 
-    let layout = shape_text(font_cx, layout_cx, display_text, font_size, Some(inner_w));
+    let layout = shape_text(
+        font_cx,
+        layout_cx,
+        display_text,
+        font_size,
+        visual.font_weight,
+        visual.text_align,
+        Some(inner_w),
+    );
     ctx.push_clip_rect(&rect);
     draw_shaped_layout(
         ctx,
@@ -376,7 +510,8 @@ fn draw_semantic_node_vector(
         &layout,
         (rect.x0 + pad_x) as f32,
         (rect.y0 + pad_y) as f32,
-        role_text_color(&node.role),
+        text_color,
+        synthetic_bold,
     );
     ctx.pop_clip();
 }
@@ -408,7 +543,15 @@ fn draw_som_item_vector(
     // Anti-aliased Set-of-Mark numeric pill badge scaled by `viewport.scale_factor`.
     let label = item.mark_id.to_string();
     let badge_font_size = (11.0 * viewport.scale_factor).clamp(8.0, 48.0);
-    let layout = shape_text(font_cx, layout_cx, &label, badge_font_size, None);
+    let layout = shape_text(
+        font_cx,
+        layout_cx,
+        &label,
+        badge_font_size,
+        DEFAULT_FONT_WEIGHT,
+        CssTextAlign::Left,
+        None,
+    );
 
     let text_w = f64::from(layout.width()).max(f64::from(badge_font_size) * 0.6);
     let text_h = f64::from(layout.height()).max(f64::from(badge_font_size));
@@ -445,6 +588,7 @@ fn draw_som_item_vector(
         (badge_rect.x0 + pad_x) as f32,
         (badge_rect.y0 + pad_y) as f32,
         WHITE_RGBA,
+        0.0,
     );
     ctx.pop_clip();
 

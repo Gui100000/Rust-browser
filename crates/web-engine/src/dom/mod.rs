@@ -7,6 +7,7 @@ mod css;
 mod media;
 mod parser;
 mod style;
+mod values;
 
 #[cfg(test)]
 mod tests;
@@ -22,7 +23,11 @@ pub use self::media::{
     MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation, MediaQueryContext,
     PreferredColorScheme, PreferredContrast, PreferredReducedMotion, evaluate_media_query_list,
 };
-pub use self::style::{ComputedStyle, CssDisplay, CssRule, CssWhiteSpace};
+pub use self::style::{
+    ComputedStyle, CssDisplay, CssRule, CssTextAlign, CssWhiteSpace, DEFAULT_FONT_WEIGHT,
+    DEFAULT_OPACITY, NodeVisualStyle,
+};
+pub use self::values::{parse_css_color, parse_css_length_px, parse_font_weight, parse_opacity};
 
 use self::css::{
     Combinator, ParsedCompoundSelector, ParsedSelector, SelectorIndex, apply_css_declaration,
@@ -437,11 +442,17 @@ impl DomDocument {
         rules: &[CssRule],
         selector_index: &SelectorIndex,
     ) {
-        let mut stack: Vec<(DomNodeId, ComputedStyle, usize)> =
-            vec![(root_id, root_parent_style.clone(), 0)];
+        let mut stack: Vec<(DomNodeId, ComputedStyle, f32, usize)> = vec![(
+            root_id,
+            root_parent_style.clone(),
+            DEFAULT_ROOT_FONT_SIZE_PX,
+            0,
+        )];
         let mut matched: Vec<(u32, usize)> = Vec::new();
 
-        while let Some((node_id, parent_style, depth)) = stack.pop() {
+        while let Some((node_id, parent_style, root_font_size_px, depth)) = stack.pop() {
+            let parent_font_size_px = parent_style.font_size.unwrap_or(DEFAULT_ROOT_FONT_SIZE_PX);
+            let parent_font_weight = parent_style.font_weight;
             let mut style = ComputedStyle {
                 display: CssDisplay::Block,
                 visibility_hidden: parent_style.visibility_hidden,
@@ -452,7 +463,17 @@ impl DomDocument {
                 flex_direction_row: true,
                 padding_px: 0.0,
                 margin_px: 0.0,
+                color: parent_style.color,
+                background_color: None,
+                border_color: None,
+                border_width: 0.0,
+                border_radius: 0.0,
+                font_size: parent_style.font_size,
+                font_weight: parent_style.font_weight,
+                text_align: parent_style.text_align,
+                opacity: DEFAULT_OPACITY,
             };
+            let mut next_root_font_size_px = root_font_size_px;
 
             if let Some(DomNode {
                 data: DomNodeData::Element(el),
@@ -475,7 +496,14 @@ impl DomDocument {
                         for (prop, val) in &rules[order].declarations {
                             let (_, is_important) = split_important_value(val);
                             if !is_important {
-                                apply_css_declaration(prop, val, &mut style);
+                                apply_css_declaration(
+                                    prop,
+                                    val,
+                                    &mut style,
+                                    parent_font_size_px,
+                                    root_font_size_px,
+                                    parent_font_weight,
+                                );
                             }
                         }
                     }
@@ -486,7 +514,14 @@ impl DomDocument {
                     for (prop, val) in decls {
                         let (_, is_important) = split_important_value(val);
                         if !is_important {
-                            apply_css_declaration(prop, val, &mut style);
+                            apply_css_declaration(
+                                prop,
+                                val,
+                                &mut style,
+                                parent_font_size_px,
+                                root_font_size_px,
+                                parent_font_weight,
+                            );
                         }
                     }
                 }
@@ -497,7 +532,14 @@ impl DomDocument {
                         for (prop, val) in &rules[order].declarations {
                             let (_, is_important) = split_important_value(val);
                             if is_important {
-                                apply_css_declaration(prop, val, &mut style);
+                                apply_css_declaration(
+                                    prop,
+                                    val,
+                                    &mut style,
+                                    parent_font_size_px,
+                                    root_font_size_px,
+                                    parent_font_weight,
+                                );
                             }
                         }
                     }
@@ -508,16 +550,29 @@ impl DomDocument {
                     for (prop, val) in decls {
                         let (_, is_important) = split_important_value(val);
                         if is_important {
-                            apply_css_declaration(prop, val, &mut style);
+                            apply_css_declaration(
+                                prop,
+                                val,
+                                &mut style,
+                                parent_font_size_px,
+                                root_font_size_px,
+                                parent_font_weight,
+                            );
                         }
                     }
+                }
+
+                if el.tag_name == "html"
+                    && let Some(root_fs) = style.font_size
+                {
+                    next_root_font_size_px = root_fs;
                 }
             }
 
             if let Some(node) = self.nodes.get_mut(node_id) {
                 if depth < MAX_DOM_DEPTH {
                     for &child in node.children.iter().rev() {
-                        stack.push((child, style.clone(), depth + 1));
+                        stack.push((child, style.clone(), next_root_font_size_px, depth + 1));
                     }
                 }
                 node.computed_style = style;

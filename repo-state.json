@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 228,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #228 (a9b414b, including PR #223-#228: agent-mcp sync/async governance parity & stdio hardening, ADR 0003/0005 & exception audit sync, Display impls for domain types, Pure-Rust vello_cpu + parley vector-render rasterizer, translate_page MCP tool & orchestrator-owned MultiAgentBridge moderation, and browser-app/browser-ui vault, HTTP fetcher, live translation, --terminal-workdir CLI, nav sync & handoff workspace UI wiring); anyrender_vello/blitz-dom GPU web viewport rendering, browser-app/net runtime TLS gate, concrete rmcp/CDP network transports, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 239,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #239 (8b7ca84, including PR #229-#239: Pure-Rust Brotli & encoding_rs decoding (#229), Docs CI --terminal-workdir parity (#230), loopback Streamable-HTTP MCP 2026-07-28 & RFC 6455 CDP WebSocket servers (#231), unified BrowserApp moderation & translation engine (#232), HTML lang + W3C AccName + aria-describedby extraction (#233), real CSS visual styling in vello_cpu + parley (#236), desktop AccessKit OS events/actions + egui keyboard/focus router (#237), C-ABI assistive action dispatch + Android AccessibilityNodeProvider virtual tree (#239), and adversarial security test suites for agent-mcp (#234), media-describer (#235), and browser-core (#238)); anyrender_vello/blitz-dom GPU web viewport rendering, browser-app/net runtime TLS gate, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

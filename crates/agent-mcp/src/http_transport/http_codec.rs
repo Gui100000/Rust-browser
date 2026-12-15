@@ -37,6 +37,14 @@ impl HttpRequest {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+
+    /// Iterates over all header values matching `name` (ASCII case-insensitive).
+    pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// Errors encountered while reading and parsing a bounded HTTP/1.1 request.
@@ -117,6 +125,11 @@ pub fn read_http_request<R: Read>(
         .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.is_empty())
         .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP request line".to_owned()))?;
+    if request_line.contains('\r') || request_line.contains('\0') {
+        return Err(HttpReadError::MalformedRequest(
+            "invalid control character in HTTP request line".to_owned(),
+        ));
+    }
 
     let mut parts = request_line.split_whitespace();
     let method = parts
@@ -142,10 +155,17 @@ pub fn read_http_request<R: Read>(
     };
 
     let mut headers = Vec::new();
+    let mut host_count = 0usize;
+    let mut content_length_count = 0usize;
     for raw_line in lines {
         let line = raw_line.trim_end_matches('\r');
         if line.is_empty() {
             continue;
+        }
+        if line.contains('\r') || line.contains('\0') {
+            return Err(HttpReadError::MalformedRequest(
+                "invalid control character in HTTP header line".to_owned(),
+            ));
         }
         if headers.len() >= MAX_HTTP_HEADERS {
             return Err(HttpReadError::HeadersTooLarge);
@@ -155,13 +175,32 @@ pub fn read_http_request<R: Read>(
                 "malformed HTTP header line".to_owned(),
             ));
         };
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b':' | b'(' | b')'))
+        {
             return Err(HttpReadError::MalformedRequest(
-                "empty HTTP header name".to_owned(),
+                "invalid HTTP header name".to_owned(),
             ));
         }
-        headers.push((trimmed_name.to_owned(), val.trim().to_owned()));
+        if name.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            if host_count > 1 {
+                return Err(HttpReadError::MalformedRequest(
+                    "duplicate Host header is not allowed".to_owned(),
+                ));
+            }
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length_count += 1;
+            if content_length_count > 1 {
+                return Err(HttpReadError::MalformedRequest(
+                    "duplicate Content-Length header is not allowed".to_owned(),
+                ));
+            }
+        }
+        headers.push((name.to_owned(), val.trim().to_owned()));
     }
 
     if headers
@@ -233,10 +272,7 @@ pub fn write_http_response<W: Write>(
         body.len()
     );
     for (name, value) in extra_headers {
-        head.push_str(name);
-        head.push_str(": ");
-        head.push_str(value);
-        head.push_str("\r\n");
+        append_sanitized_header(&mut head, name, value);
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -244,6 +280,21 @@ pub fn write_http_response<W: Write>(
         stream.write_all(body)?;
     }
     stream.flush()
+}
+
+fn append_sanitized_header(head: &mut String, name: &str, value: &str) {
+    for ch in name.chars() {
+        if !matches!(ch, '\r' | '\n' | '\0') {
+            head.push(ch);
+        }
+    }
+    head.push_str(": ");
+    for ch in value.chars() {
+        if !matches!(ch, '\r' | '\n' | '\0') {
+            head.push(ch);
+        }
+    }
+    head.push_str("\r\n");
 }
 
 /// Writes HTTP/1.1 Server-Sent Events (`text/event-stream`) response headers and flushes.
@@ -258,10 +309,7 @@ pub fn write_sse_headers<W: Write>(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n",
     );
     for (name, value) in extra_headers {
-        head.push_str(name);
-        head.push_str(": ");
-        head.push_str(value);
-        head.push_str("\r\n");
+        append_sanitized_header(&mut head, name, value);
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;

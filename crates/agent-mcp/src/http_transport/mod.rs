@@ -162,6 +162,12 @@ impl StreamableHttpConfig {
             self.max_concurrent_connections
         }
     }
+
+    /// Returns the effective bounded SSE poll interval (at least 5 ms to prevent busy polling).
+    #[must_use]
+    pub fn effective_sse_poll_interval(&self) -> Duration {
+        self.sse_poll_interval.max(Duration::from_millis(5))
+    }
 }
 
 /// Handle to a running [`StreamableHttpServer`] background listener.
@@ -356,10 +362,11 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
         Err(HttpReadError::Io(_)) => return,
     };
 
-    // Fail-closed DNS-rebinding defense: validate Origin and Host headers.
-    if !validate_loopback_origin(req.header("origin"))
-        || !validate_loopback_host_header(req.header("host"))
-    {
+    // Fail-closed DNS-rebinding defense: validate every Origin and Host header.
+    let origins_valid = req
+        .header_values("origin")
+        .all(|origin| validate_loopback_origin(Some(origin)));
+    if !origins_valid || !validate_loopback_host_header(req.header("host")) {
         let _ = write_http_response(
             &mut stream,
             403,
@@ -410,6 +417,14 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
     }
 }
 
+fn is_json_content_type(header_val: Option<&str>) -> bool {
+    let Some(raw) = header_val else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
 fn handle_post_mcp<E: WebEngineBackend>(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -417,6 +432,18 @@ fn handle_post_mcp<E: WebEngineBackend>(
     sessions: &Arc<Mutex<McpSessionStore>>,
     config: &StreamableHttpConfig,
 ) {
+    if !is_json_content_type(req.header("content-type")) {
+        let _ = write_http_response(
+            stream,
+            415,
+            "Unsupported Media Type",
+            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
+            "application/json",
+            br#"{"error":"POST /mcp requires Content-Type: application/json"}"#,
+        );
+        return;
+    }
+
     let raw_body = match std::str::from_utf8(&req.body) {
         Ok(s) => s,
         Err(_) => {
@@ -483,7 +510,11 @@ fn handle_post_mcp<E: WebEngineBackend>(
         }
     };
 
-    let mut assigned_session_id = client_session_id;
+    let mut assigned_session_id = if is_initialize {
+        None
+    } else {
+        client_session_id
+    };
     if is_initialize
         && response.as_ref().is_some_and(|r| r.error.is_none())
         && let Ok(mut store) = sessions.lock()
@@ -626,7 +657,7 @@ fn handle_get_mcp_sse<E: WebEngineBackend>(
             }
         }
 
-        thread::sleep(config.sse_poll_interval);
+        thread::sleep(config.effective_sse_poll_interval());
     }
 }
 

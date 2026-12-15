@@ -5,6 +5,9 @@ use std::ffi::c_char;
 use std::path::PathBuf;
 
 use browser_app_ffi::{
+    BROWSER_APP_A11Y_ACTION_CLICK, BROWSER_APP_A11Y_ACTION_COLLAPSE,
+    BROWSER_APP_A11Y_ACTION_EXPAND, BROWSER_APP_A11Y_ACTION_FOCUS,
+    BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW, BROWSER_APP_A11Y_ACTION_SET_VALUE,
     BROWSER_APP_COLOR_SCHEME_DARK, BROWSER_APP_COLOR_SCHEME_LIGHT,
     BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE, BROWSER_APP_CONTRAST_LESS, BROWSER_APP_CONTRAST_MORE,
     BROWSER_APP_CONTRAST_NO_PREFERENCE, BROWSER_APP_HANDOFF_AI_AGENT,
@@ -26,17 +29,17 @@ use browser_app_ffi::{
     BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, BrowserAppHandle, FfiStatus,
     browser_app_accessibility_snapshot_json, browser_app_active_tab_context_mode,
     browser_app_active_tab_json, browser_app_close_tab, browser_app_create, browser_app_destroy,
-    browser_app_dismiss_overlay, browser_app_dispatch_pointer_click,
-    browser_app_dispatch_touch_swipe, browser_app_dispatch_touch_tap,
-    browser_app_edit_captured_media_json, browser_app_emergency_stop,
-    browser_app_get_agent_translation_override_json, browser_app_handle_viewport_resize,
-    browser_app_handoff_mode, browser_app_handoff_state_json, browser_app_hot_swap_mode,
-    browser_app_inspect_file_metadata_json, browser_app_navigate_tab, browser_app_open_tab,
-    browser_app_selective_copy_to_agent, browser_app_set_agent_translation_override,
-    browser_app_set_media_preferences, browser_app_set_tab_context_mode,
-    browser_app_status_summary_json, browser_app_string_free, browser_app_submit_preauth_decision,
-    browser_app_submit_preauth_decision_with_message, browser_app_switch_tab,
-    browser_app_tab_context_summary_json, browser_app_tab_count,
+    browser_app_dismiss_overlay, browser_app_dispatch_accessibility_action,
+    browser_app_dispatch_pointer_click, browser_app_dispatch_touch_swipe,
+    browser_app_dispatch_touch_tap, browser_app_edit_captured_media_json,
+    browser_app_emergency_stop, browser_app_get_agent_translation_override_json,
+    browser_app_handle_viewport_resize, browser_app_handoff_mode, browser_app_handoff_state_json,
+    browser_app_hot_swap_mode, browser_app_inspect_file_metadata_json, browser_app_navigate_tab,
+    browser_app_open_tab, browser_app_selective_copy_to_agent,
+    browser_app_set_agent_translation_override, browser_app_set_media_preferences,
+    browser_app_set_tab_context_mode, browser_app_status_summary_json, browser_app_string_free,
+    browser_app_submit_preauth_decision, browser_app_submit_preauth_decision_with_message,
+    browser_app_switch_tab, browser_app_tab_context_summary_json, browser_app_tab_count,
     browser_app_update_viewport_geometry_json,
 };
 
@@ -170,6 +173,13 @@ fn c_header_declares_all_exported_symbols_and_constants() {
     ) -> i32 = browser_app_get_agent_translation_override_json;
     let _a11y: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
         browser_app_accessibility_snapshot_json;
+    let _a11y_action: unsafe extern "C" fn(
+        *mut BrowserAppHandle,
+        u64,
+        i32,
+        *const c_char,
+        *mut *mut c_char,
+    ) -> i32 = browser_app_dispatch_accessibility_action;
     let _media_prefs: unsafe extern "C" fn(*mut BrowserAppHandle, u32, u32, u32) -> i32 =
         browser_app_set_media_preferences;
     let _status: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
@@ -221,6 +231,7 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         "int32_t browser_app_set_agent_translation_override(",
         "int32_t browser_app_get_agent_translation_override_json(",
         "int32_t browser_app_accessibility_snapshot_json(",
+        "int32_t browser_app_dispatch_accessibility_action(",
         "int32_t browser_app_set_media_preferences(",
         "int32_t browser_app_status_summary_json(",
         "int32_t browser_app_inspect_file_metadata_json(",
@@ -388,6 +399,30 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         (
             "BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED",
             i64::from(BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED),
+        ),
+        (
+            "BROWSER_APP_A11Y_ACTION_FOCUS",
+            i64::from(BROWSER_APP_A11Y_ACTION_FOCUS),
+        ),
+        (
+            "BROWSER_APP_A11Y_ACTION_CLICK",
+            i64::from(BROWSER_APP_A11Y_ACTION_CLICK),
+        ),
+        (
+            "BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW",
+            i64::from(BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW),
+        ),
+        (
+            "BROWSER_APP_A11Y_ACTION_SET_VALUE",
+            i64::from(BROWSER_APP_A11Y_ACTION_SET_VALUE),
+        ),
+        (
+            "BROWSER_APP_A11Y_ACTION_EXPAND",
+            i64::from(BROWSER_APP_A11Y_ACTION_EXPAND),
+        ),
+        (
+            "BROWSER_APP_A11Y_ACTION_COLLAPSE",
+            i64::from(BROWSER_APP_A11Y_ACTION_COLLAPSE),
         ),
         ("BROWSER_APP_FFI_OK", i64::from(FfiStatus::Ok as i32)),
         (

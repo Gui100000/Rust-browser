@@ -89,7 +89,8 @@ mod viewport;
 mod tests;
 
 pub use accessibility::{
-    browser_app_accessibility_snapshot_json, browser_app_set_media_preferences,
+    browser_app_accessibility_snapshot_json, browser_app_dispatch_accessibility_action,
+    browser_app_set_media_preferences,
 };
 pub use handoff::{
     browser_app_emergency_stop, browser_app_handoff_mode, browser_app_handoff_state_json,
@@ -115,6 +116,9 @@ pub use translation::{
     browser_app_get_agent_translation_override_json, browser_app_set_agent_translation_override,
 };
 pub use types::{
+    BROWSER_APP_A11Y_ACTION_CLICK, BROWSER_APP_A11Y_ACTION_COLLAPSE,
+    BROWSER_APP_A11Y_ACTION_EXPAND, BROWSER_APP_A11Y_ACTION_FOCUS,
+    BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW, BROWSER_APP_A11Y_ACTION_SET_VALUE,
     BROWSER_APP_COLOR_SCHEME_DARK, BROWSER_APP_COLOR_SCHEME_LIGHT,
     BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE, BROWSER_APP_CONTRAST_LESS, BROWSER_APP_CONTRAST_MORE,
     BROWSER_APP_CONTRAST_NO_PREFERENCE, BROWSER_APP_HANDOFF_AI_AGENT,

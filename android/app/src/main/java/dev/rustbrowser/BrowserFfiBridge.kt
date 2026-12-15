@@ -155,6 +155,16 @@ class BrowserFfiBridge : Closeable {
         return nativeAccessibilitySnapshotJson(handle)
     }
 
+    fun dispatchAccessibilityAction(
+        targetNodeId: Long,
+        action: Int,
+        value: String? = null
+    ): String? {
+        val handle = nativeHandle
+        if (handle == 0L || targetNodeId < 0L) return null
+        return nativeDispatchAccessibilityAction(handle, targetNodeId, action, value)
+    }
+
     fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
@@ -202,6 +212,12 @@ class BrowserFfiBridge : Closeable {
     private external fun nativeHandoffStateJson(handle: Long): String?
     private external fun nativeEmergencyStop(handle: Long): Int
     private external fun nativeAccessibilitySnapshotJson(handle: Long): String?
+    private external fun nativeDispatchAccessibilityAction(
+        handle: Long,
+        targetNodeId: Long,
+        action: Int,
+        value: String?
+    ): String?
     private external fun nativeSetMediaPreferences(
         handle: Long,
         colorScheme: Int,
@@ -249,6 +265,13 @@ class BrowserFfiBridge : Closeable {
 
         const val REDUCED_MOTION_NO_PREFERENCE = 0
         const val REDUCED_MOTION_REDUCE = 1
+
+        const val A11Y_ACTION_FOCUS = 0
+        const val A11Y_ACTION_CLICK = 1
+        const val A11Y_ACTION_SCROLL_INTO_VIEW = 2
+        const val A11Y_ACTION_SET_VALUE = 3
+        const val A11Y_ACTION_EXPAND = 4
+        const val A11Y_ACTION_COLLAPSE = 5
 
         const val FFI_OK = 0
         const val FFI_ERR_NULL_POINTER = 1

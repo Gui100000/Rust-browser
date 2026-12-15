@@ -10,14 +10,12 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -74,7 +72,7 @@ class MainActivity : Activity() {
     private lateinit var modeToggleButton: Button
     private lateinit var a11ySnapshotButton: Button
     private lateinit var statusBanner: TextView
-    private lateinit var viewportSurface: TextView
+    private lateinit var viewportSurface: AccessibleViewportView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -251,15 +249,19 @@ class MainActivity : Activity() {
 
         a11ySnapshotButton = makeControlButton(
             "A11y Tree",
-            "Inspect and announce accessibility snapshot from Rust engine",
+            "Refresh accessibility virtual tree from Rust engine",
             touchMinPx
         ) {
             val snapshot = bridge.accessibilitySnapshotJson()
             if (snapshot != null) {
-                val summary = formatAccessibilitySummary(snapshot)
-                viewportSurface.text = summary
-                viewportSurface.announceForAccessibility("Accessibility snapshot updated")
-                statusBanner.text = "A11y snapshot loaded (${snapshot.length} bytes)"
+                val activeUrl = tabHistories[activeTabId]?.current()
+                    ?: urlInput.text.toString().trim()
+                val nodeCount = viewportSurface.updateFromSnapshot(
+                    snapshotJson = snapshot,
+                    activeUrl = activeUrl,
+                    handoffSummary = statusBanner.text.toString()
+                )
+                statusBanner.text = "A11y virtual tree synced ($nodeCount nodes)"
             } else {
                 statusBanner.text = "A11y snapshot unavailable"
             }
@@ -283,29 +285,20 @@ class MainActivity : Activity() {
         }
         rootLayout.addView(statusBanner)
 
-        // Viewport surface displaying live FFI state & forwarding touch taps to Rust FFI
-        viewportSurface = TextView(this).apply {
-            textSize = 13f
-            typeface = Typeface.MONOSPACE
-            setPadding(padPx, padPx, padPx, padPx)
-            contentDescription = "Browser viewport surface"
-            setOnTouchListener { view, event ->
-                if (event.action == MotionEvent.ACTION_UP) {
-                    val density = resources.displayMetrics.density.coerceAtLeast(1f)
-                    val tapX = event.x / density
-                    val tapY = event.y / density
-                    bridge.dispatchTouchTap(tapX, tapY, 0)
-                    view.performClick()
-                }
-                true
+        // Interactive viewport view backed by AccessibilityNodeProvider virtual tree
+        viewportSurface = AccessibleViewportView(
+            context = this,
+            bridge = bridge,
+            onActionDispatched = { outcomeJson ->
+                viewportSurface.announceFromOutcomeJson(outcomeJson)
+                refreshUiState("Assistive action dispatched")
             }
+        ).apply {
+            setPadding(padPx, padPx, padPx, padPx)
         }
 
-        val scrollContainer = ScrollView(this).apply {
-            addView(viewportSurface)
-        }
         rootLayout.addView(
-            scrollContainer,
+            viewportSurface,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -544,41 +537,15 @@ class MainActivity : Activity() {
 
         statusBanner.text = "$eventMessage | $handoffSummary"
 
-        val layoutJson = reportViewportGeometry()
-        val activeTabJson = bridge.activeTabJson()
-        val summaryJson = bridge.statusSummaryJson()
-
-        viewportSurface.text = buildString {
-            appendLine("=== Rust-browser Android Shell ===")
-            appendLine("Active Tab ID: $activeTabId (Total Tabs: $count)")
-            appendLine("Handoff: $handoffSummary")
-            appendLine()
-            if (activeTabJson != null) {
-                appendLine("--- Active Tab State ---")
-                appendLine(prettyJson(activeTabJson))
-                appendLine()
-            }
-            if (layoutJson != null) {
-                appendLine("--- Responsive Viewport Geometry ---")
-                appendLine(prettyJson(layoutJson))
-                appendLine()
-            }
-            if (summaryJson != null) {
-                appendLine("--- App Status Summary ---")
-                appendLine(prettyJson(summaryJson))
-            }
-        }
-    }
-
-    private fun formatAccessibilitySummary(snapshotJson: String): String = buildString {
-        appendLine("=== Accessibility Snapshot (TalkBack / WCAG 2.2) ===")
-        appendLine(prettyJson(snapshotJson))
-    }
-
-    private fun prettyJson(raw: String): String = try {
-        JSONObject(raw).toString(2)
-    } catch (_: Throwable) {
-        raw
+        reportViewportGeometry()
+        val snapshotJson = bridge.accessibilitySnapshotJson()
+        val activeUrl = tabHistories[activeTabId]?.current()
+            ?: urlInput.text.toString().trim()
+        viewportSurface.updateFromSnapshot(
+            snapshotJson = snapshotJson,
+            activeUrl = activeUrl,
+            handoffSummary = "Active Tab #$activeTabId (Tabs: $count) | $handoffSummary"
+        )
     }
 
     private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).roundToInt()

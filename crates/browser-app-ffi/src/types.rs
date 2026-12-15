@@ -120,6 +120,36 @@ pub const BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE: u32 = 1;
 /// Agent translation override mode constant for explicit user-requested BCP-47 target language.
 pub const BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED: u32 = 2;
 
+/// Assistive accessibility action constant for moving focus to the target node.
+pub const BROWSER_APP_A11Y_ACTION_FOCUS: i32 = 0;
+/// Assistive accessibility action constant for activating/clicking the target node.
+pub const BROWSER_APP_A11Y_ACTION_CLICK: i32 = 1;
+/// Assistive accessibility action constant for scrolling the target node into view.
+pub const BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW: i32 = 2;
+/// Assistive accessibility action constant for setting the text value of an editable control.
+pub const BROWSER_APP_A11Y_ACTION_SET_VALUE: i32 = 3;
+/// Assistive accessibility action constant for expanding a collapsible control or tree node.
+pub const BROWSER_APP_A11Y_ACTION_EXPAND: i32 = 4;
+/// Assistive accessibility action constant for collapsing an expandable control or tree node.
+pub const BROWSER_APP_A11Y_ACTION_COLLAPSE: i32 = 5;
+
+/// Decoded C-ABI assistive accessibility action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FfiAccessibilityAction {
+    /// Move focus to the target node.
+    Focus,
+    /// Activate or click the target node.
+    Click,
+    /// Scroll the target node into the visible viewport.
+    ScrollIntoView,
+    /// Replace the text value of an editable control.
+    SetValue(String),
+    /// Expand a collapsible control or tab tree node.
+    Expand,
+    /// Collapse an expandable control or tab tree node.
+    Collapse,
+}
+
 /// Explicit integer status codes returned by all `browser_app_*` C-ABI functions.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +196,7 @@ pub struct BrowserAppHandle {
     pub(crate) tab_url_overrides: BTreeMap<TabId, String>,
     pub(crate) tab_translation_overrides: BTreeMap<TabId, FfiAgentTranslationOverride>,
     pub(crate) orientation: u32,
+    pub(crate) accessibility_snapshot_revision: u64,
 }
 
 impl BrowserAppHandle {
@@ -268,6 +299,26 @@ pub(crate) fn decode_reduced_motion(raw: u32) -> Result<PreferredReducedMotion, 
     match raw {
         BROWSER_APP_REDUCED_MOTION_NO_PREFERENCE => Ok(PreferredReducedMotion::NoPreference),
         BROWSER_APP_REDUCED_MOTION_REDUCE => Ok(PreferredReducedMotion::Reduce),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_accessibility_action(
+    raw: i32,
+    value: Option<String>,
+) -> Result<(FfiAccessibilityAction, &'static str), FfiStatus> {
+    match raw {
+        BROWSER_APP_A11Y_ACTION_FOCUS => Ok((FfiAccessibilityAction::Focus, "focus")),
+        BROWSER_APP_A11Y_ACTION_CLICK => Ok((FfiAccessibilityAction::Click, "click")),
+        BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW => {
+            Ok((FfiAccessibilityAction::ScrollIntoView, "scroll_into_view"))
+        }
+        BROWSER_APP_A11Y_ACTION_SET_VALUE => {
+            let text = value.ok_or(FfiStatus::NullPointer)?;
+            Ok((FfiAccessibilityAction::SetValue(text), "set_value"))
+        }
+        BROWSER_APP_A11Y_ACTION_EXPAND => Ok((FfiAccessibilityAction::Expand, "expand")),
+        BROWSER_APP_A11Y_ACTION_COLLAPSE => Ok((FfiAccessibilityAction::Collapse, "collapse")),
         _ => Err(FfiStatus::InvalidArgument),
     }
 }

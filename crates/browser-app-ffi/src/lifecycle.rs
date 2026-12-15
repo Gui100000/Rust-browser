@@ -67,6 +67,7 @@ pub unsafe extern "C" fn browser_app_create(
             tab_url_overrides: BTreeMap::new(),
             tab_translation_overrides: BTreeMap::new(),
             orientation,
+            accessibility_snapshot_revision: 0,
         });
 
         // SAFETY: `out_handle` is non-null and writable per the safety contract.

@@ -709,3 +709,192 @@ fn ffi_prompt_replacement_attack_fails_closed_and_matching_approval_emits_stored
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }
+
+#[test]
+fn dispatch_accessibility_action_on_mounted_viewport_subtree_and_safety_prompt_gate() {
+    use std::collections::BTreeMap;
+
+    use browser_ui::{
+        VIEWPORT_NODE_ID_BASE, ViewportAccessibilityNode, ViewportAccessibilitySubtree,
+        ViewportBounds, ViewportNodeRole,
+    };
+
+    use crate::{
+        BROWSER_APP_A11Y_ACTION_CLICK, BROWSER_APP_A11Y_ACTION_COLLAPSE,
+        BROWSER_APP_A11Y_ACTION_EXPAND, BROWSER_APP_A11Y_ACTION_FOCUS,
+        BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW, BROWSER_APP_A11Y_ACTION_SET_VALUE,
+        browser_app_dispatch_accessibility_action,
+    };
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                390,
+                844,
+                3.0,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!handle.is_null());
+
+    // Mount a synthetic web viewport accessibility subtree with interactive button & textbox.
+    let mut nodes = BTreeMap::new();
+    let mut btn = ViewportAccessibilityNode::new(10, ViewportNodeRole::Button, "Submit Order");
+    btn.viewport_bounds = Some(ViewportBounds::new(12.0, 24.0, 160.0, 48.0));
+    let mut input = ViewportAccessibilityNode::new(20, ViewportNodeRole::TextBox, "Search");
+    input.viewport_bounds = Some(ViewportBounds::new(12.0, 96.0, 280.0, 48.0));
+    nodes.insert(10, btn);
+    nodes.insert(20, input);
+
+    let subtree = ViewportAccessibilitySubtree {
+        url: "https://example.com".to_owned(),
+        title: "Example Shop".to_owned(),
+        root_ids: vec![10, 20],
+        nodes,
+        focus_order: vec![10, 20],
+        ..ViewportAccessibilitySubtree::default()
+    };
+    unsafe { &mut *handle }
+        .app
+        .ui_mut()
+        .mount_viewport_accessibility(subtree);
+
+    let take_json = |ptr: *mut c_char| -> serde_json::Value {
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .expect("valid UTF-8")
+            .to_owned();
+        assert_eq!(
+            unsafe { browser_app_string_free(ptr) },
+            FfiStatus::Ok as i32
+        );
+        serde_json::from_str(&text).expect("valid JSON")
+    };
+
+    // 1. Focus moves active focus target to ViewportNode(10).
+    let mut out_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_dispatch_accessibility_action(
+                handle,
+                VIEWPORT_NODE_ID_BASE + 10,
+                BROWSER_APP_A11Y_ACTION_FOCUS,
+                ptr::null(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let focused = take_json(out_ptr);
+    assert_eq!(focused["consumed"], true);
+    assert_eq!(focused["focus_target"]["target"], "viewport_node");
+    assert_eq!(focused["focus_target"]["id"], 10);
+
+    // 2. Click emits ActivateViewportNode { node_id: 10 }.
+    assert_eq!(
+        unsafe {
+            browser_app_dispatch_accessibility_action(
+                handle,
+                VIEWPORT_NODE_ID_BASE + 10,
+                BROWSER_APP_A11Y_ACTION_CLICK,
+                ptr::null(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let clicked = take_json(out_ptr);
+    assert_eq!(clicked["consumed"], true);
+    assert_eq!(clicked["outcome"]["outcome"], "command");
+    assert_eq!(clicked["outcome"]["command"], "activate_viewport_node");
+    assert_eq!(clicked["outcome"]["node_id"], 10);
+
+    // 3. ScrollIntoView emits PerformViewportAccessibilityAction.
+    assert_eq!(
+        unsafe {
+            browser_app_dispatch_accessibility_action(
+                handle,
+                VIEWPORT_NODE_ID_BASE + 20,
+                BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW,
+                ptr::null(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let scrolled = take_json(out_ptr);
+    assert_eq!(scrolled["consumed"], true);
+    assert_eq!(
+        scrolled["outcome"]["command"],
+        "perform_viewport_accessibility_action"
+    );
+    assert_eq!(scrolled["outcome"]["action"]["action"], "scroll_into_view");
+
+    // 4. SetValue forwards UTF-8 text into PerformViewportAccessibilityAction.
+    let value = CString::new("Rust 2024").expect("valid C string");
+    assert_eq!(
+        unsafe {
+            browser_app_dispatch_accessibility_action(
+                handle,
+                VIEWPORT_NODE_ID_BASE + 20,
+                BROWSER_APP_A11Y_ACTION_SET_VALUE,
+                value.as_ptr(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let set_val = take_json(out_ptr);
+    assert_eq!(set_val["consumed"], true);
+    assert_eq!(set_val["outcome"]["action"]["action"], "set_value");
+    assert_eq!(set_val["outcome"]["action"]["value"], "Rust 2024");
+
+    // 5. Expand and Collapse toggle disclosure controls cleanly.
+    for action in [
+        BROWSER_APP_A11Y_ACTION_EXPAND,
+        BROWSER_APP_A11Y_ACTION_COLLAPSE,
+    ] {
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_accessibility_action(
+                    handle,
+                    VIEWPORT_NODE_ID_BASE + 10,
+                    action,
+                    ptr::null(),
+                    &mut out_ptr,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        let toggled = take_json(out_ptr);
+        assert_eq!(toggled["consumed"], true);
+    }
+
+    // 6. Active modal safety prompt blocks background viewport actions fail-closed.
+    unsafe { &mut *handle }.app.ui_mut().open_safety_prompt(
+        SafetyPromptModel::from_handoff_reason(HandoffReason::UserRequested),
+    );
+    assert_eq!(
+        unsafe {
+            browser_app_dispatch_accessibility_action(
+                handle,
+                VIEWPORT_NODE_ID_BASE + 10,
+                BROWSER_APP_A11Y_ACTION_CLICK,
+                ptr::null(),
+                &mut out_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let blocked = take_json(out_ptr);
+    assert_eq!(blocked["consumed"], false);
+    assert_eq!(blocked["outcome"]["outcome"], "unhandled");
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}

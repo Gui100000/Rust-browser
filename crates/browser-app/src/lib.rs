@@ -56,6 +56,7 @@ mod browsing;
 ))]
 pub mod desktop_host;
 mod handoff_ui;
+mod handoff_workspace;
 mod mcp_stdio;
 mod media_and_metadata;
 mod media_editor;
@@ -72,14 +73,18 @@ mod terminal_runner;
 mod tests;
 pub mod tls_policy;
 mod ui_controls;
+mod vault;
+#[cfg(test)]
+mod wiring_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use agent_mcp::SharedStateOrchestrator;
 use browser_core::authorization::ZeroizingOAuthCookieVault;
 use browser_core::{
-    BookmarkStore, BrowserConfig, BrowsingHistoryStore, DownloadRegistry, ExecutionMode,
-    InMemoryTabManager, WasiResourceLimits,
+    BookmarkStore, BrowserConfig, BrowsingHistoryStore, DefaultTaintFirewall, DownloadRegistry,
+    ExecutionMode, InMemoryTabManager, TaintGuardedVault, WasiResourceLimits, ZeroizingMemoryVault,
 };
 use browser_migrator::JsonPortableMigrator;
 use browser_ui::{HeadlessUiShell, HostBridgeState, LayoutMode};
@@ -89,8 +94,8 @@ use media_describer::MetadataFallbackDescriber;
 use pre_auth::PendingPreAuthRequest;
 use sandbox_terminal::PendingTerminalApproval;
 use serde::{Deserialize, Serialize};
-use web_engine::PureRustWebEngine;
 use web_engine::translation::{AgentTranslationOverride, WebPageTranslationEngine};
+use web_engine::{HttpFetcher, PureRustWebEngine};
 
 pub use accessibility_bridge::{
     map_aria_role_to_viewport_role, project_semantic_graph_to_viewport_subtree,
@@ -173,6 +178,8 @@ pub struct BrowserApp {
     migrator: JsonPortableMigrator,
     media_describer: MetadataFallbackDescriber,
     oauth_cookie_vault: ZeroizingOAuthCookieVault,
+    byok_vault: Arc<TaintGuardedVault<ZeroizingMemoryVault, DefaultTaintFirewall>>,
+    http_fetcher: Option<Arc<dyn HttpFetcher>>,
     pending_pre_auth: Option<PendingPreAuthRequest>,
     pending_terminal_approval: Option<PendingTerminalApproval>,
     translation_engine: WebPageTranslationEngine,

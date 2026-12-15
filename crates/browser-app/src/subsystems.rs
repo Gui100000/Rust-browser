@@ -2,8 +2,12 @@
 //! Bidirectional Format Conversion, and Granular Screenshot/Video Capture into [`BrowserApp`].
 
 use std::path::Path;
+use std::sync::Arc;
 
-use browser_core::{DeviceFormFactor, TabManager};
+use browser_core::{
+    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, CoreError,
+    DeviceFormFactor, TabManager, TaintDecision, TaintFirewall, TrustLevel, VaultKeyHandle,
+};
 use browser_ui::{UiShell, ViewportOrientation as UiViewportOrientation};
 use file_normalizer::NormalizerError;
 use file_normalizer::converter::{
@@ -25,10 +29,14 @@ use web_engine::capture::{
 };
 use web_engine::recorder::{CaptureOutcome, RecordingError, ViewportRecording};
 use web_engine::translation::{
-    AgentTranslationOverride, TranslatedPageResult, TranslationAudience,
+    AgentTranslationOverride, ByokLlmPageTranslator, ByokLlmTranslatorConfig,
+    FallbackPageTranslator, HttpTranslationApiConfig, HttpTranslationApiProvider, LlmApiProtocol,
+    PageTranslator, TranslatedPageResult, TranslationApiFormat, TranslationAudience,
     TranslationOverrideProvenance, TranslationTargetLanguage, WebPageTranslationEngine,
 };
-use web_engine::{AriaRole, DomNodeId, SemanticGraph, WebEngineBackend, WebEngineError};
+use web_engine::{
+    AriaRole, DomNodeId, HttpFetcher, SemanticGraph, WebEngineBackend, WebEngineError,
+};
 
 use crate::{AppHostTarget, BrowserApp};
 
@@ -226,6 +234,176 @@ impl BrowserApp {
     #[must_use]
     pub const fn translation_engine(&self) -> &WebPageTranslationEngine {
         &self.translation_engine
+    }
+
+    /// Constructs and attaches a live [`ByokLlmPageTranslator`] backed by `fetcher` and a
+    /// zeroizing [`crate::BrowserApp::byok_vault`] credential callback for `key_handle`.
+    ///
+    /// Wraps the live provider in [`FallbackPageTranslator`] so callers can choose fail-closed
+    /// error propagation (`fallback_to_dictionary = false`) or local dictionary fallback
+    /// (`fallback_to_dictionary = true`). Enforces fail-closed [`TaintFirewall`] verification on
+    /// `trust` before wiring credentials and records a redacted [`AuditRecord`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::TaintBlocked`] if `trust` is not permitted for credential access.
+    pub fn configure_byok_llm_translator(
+        &mut self,
+        trust: TrustLevel,
+        config: ByokLlmTranslatorConfig,
+        key_handle: VaultKeyHandle,
+        fetcher: Arc<dyn HttpFetcher>,
+        fallback_to_dictionary: bool,
+    ) -> Result<(), CoreError> {
+        match self
+            .byok_vault
+            .firewall()
+            .evaluate(trust, ActionSensitivity::CredentialAccess)
+        {
+            TaintDecision::Allow => {}
+            TaintDecision::RequireHumanApproval { reason } | TaintDecision::Deny { reason } => {
+                self.orchestrator.audit_sink().record(AuditRecord::new(
+                    ActorIdentity::AnonymousUntrusted,
+                    trust,
+                    AuditEventKind::TaintDecision,
+                    AuditOutcome::Denied {
+                        reason: reason.clone(),
+                    },
+                    format!(
+                        "configure_byok_llm_translator denied for handle={} trust={trust:?}",
+                        key_handle.as_str()
+                    ),
+                ));
+                return Err(CoreError::TaintBlocked(reason));
+            }
+        }
+
+        let (header_name, value_prefix) = match config.protocol {
+            LlmApiProtocol::OpenAiCompatible => {
+                ("Authorization".to_owned(), Some("Bearer ".to_owned()))
+            }
+            LlmApiProtocol::AnthropicCompatible => ("x-api-key".to_owned(), None),
+        };
+        let credentials = self.build_vault_credential_provider(
+            trust,
+            key_handle.clone(),
+            header_name,
+            value_prefix,
+        );
+        let protocol = config.protocol;
+        let provider = ByokLlmPageTranslator::new(fetcher, config).with_credentials(credentials);
+        let wrapped = FallbackPageTranslator::new(Box::new(provider), fallback_to_dictionary);
+        let policy = self.translation_engine.policy().clone();
+        self.translation_engine =
+            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy);
+        self.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            trust,
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Allowed,
+            format!(
+                "configured ByokLlmPageTranslator protocol={protocol:?} handle={} fallback={fallback_to_dictionary}",
+                key_handle.as_str()
+            ),
+        ));
+        Ok(())
+    }
+
+    /// Constructs and attaches a live [`HttpTranslationApiProvider`] (LibreTranslate or
+    /// DeepL-compatible) backed by `fetcher` and an optional zeroizing
+    /// [`crate::BrowserApp::byok_vault`] credential callback.
+    ///
+    /// Wraps the live provider in [`FallbackPageTranslator`] and records a redacted
+    /// [`AuditRecord`]. When `key_handle` is `Some(_)`, enforces fail-closed [`TaintFirewall`]
+    /// verification on `trust` before wiring credentials.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::TaintBlocked`] if `trust` is not permitted for credential access.
+    pub fn configure_http_translation_api_provider(
+        &mut self,
+        trust: TrustLevel,
+        config: HttpTranslationApiConfig,
+        key_handle: Option<VaultKeyHandle>,
+        fetcher: Arc<dyn HttpFetcher>,
+        fallback_to_dictionary: bool,
+    ) -> Result<(), CoreError> {
+        let format = config.format;
+        let mut provider = HttpTranslationApiProvider::new(fetcher, config);
+        let handle_label = if let Some(handle) = key_handle {
+            match self
+                .byok_vault
+                .firewall()
+                .evaluate(trust, ActionSensitivity::CredentialAccess)
+            {
+                TaintDecision::Allow => {}
+                TaintDecision::RequireHumanApproval { reason } | TaintDecision::Deny { reason } => {
+                    self.orchestrator.audit_sink().record(AuditRecord::new(
+                        ActorIdentity::AnonymousUntrusted,
+                        trust,
+                        AuditEventKind::TaintDecision,
+                        AuditOutcome::Denied {
+                            reason: reason.clone(),
+                        },
+                        format!(
+                            "configure_http_translation_api_provider denied for handle={} trust={trust:?}",
+                            handle.as_str()
+                        ),
+                    ));
+                    return Err(CoreError::TaintBlocked(reason));
+                }
+            }
+            let prefix = match format {
+                TranslationApiFormat::DeepL => Some("DeepL-Auth-Key ".to_owned()),
+                TranslationApiFormat::LibreTranslate => Some("Bearer ".to_owned()),
+            };
+            let label = handle.as_str().to_owned();
+            let credentials = self.build_vault_credential_provider(
+                trust,
+                handle,
+                "Authorization".to_owned(),
+                prefix,
+            );
+            provider = provider.with_credentials(credentials);
+            label
+        } else {
+            "none".to_owned()
+        };
+
+        let wrapped = FallbackPageTranslator::new(Box::new(provider), fallback_to_dictionary);
+        let policy = self.translation_engine.policy().clone();
+        self.translation_engine =
+            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy);
+        self.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            trust,
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Allowed,
+            format!(
+                "configured HttpTranslationApiProvider format={format:?} handle={handle_label} fallback={fallback_to_dictionary}"
+            ),
+        ));
+        Ok(())
+    }
+
+    /// Wraps a custom primary [`PageTranslator`] inside [`FallbackPageTranslator`] and installs it
+    /// as the active [`WebPageTranslationEngine`] while preserving the current [`web_engine::TranslationPolicy`].
+    pub fn configure_fallback_page_translator(
+        &mut self,
+        primary: Box<dyn PageTranslator>,
+        fallback_enabled: bool,
+    ) {
+        let policy = self.translation_engine.policy().clone();
+        let wrapped = FallbackPageTranslator::new(primary, fallback_enabled);
+        self.translation_engine =
+            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy);
+    }
+
+    /// Resets the active [`WebPageTranslationEngine`] back to the safe offline
+    /// [`web_engine::DictionaryPageTranslator`] default while preserving the current
+    /// [`web_engine::TranslationPolicy`].
+    pub fn reset_translation_engine_to_default_dictionary(&mut self) {
+        let policy = self.translation_engine.policy().clone();
+        self.translation_engine =
+            WebPageTranslationEngine::with_default_dictionary().with_policy(policy);
     }
 
     /// Translates `graph` for `audience` into the policy-resolved target language.

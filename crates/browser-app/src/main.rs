@@ -19,9 +19,12 @@
 
 use std::env;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_mcp::JsonRpcFraming;
+#[cfg(feature = "desktop-profiles")]
+use browser_app::DesktopTerminalRunnerConfig;
 use browser_app::{AppHostTarget, BrowserApp, default_mcp_stdio_config, parse_mcp_framing};
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
 use browser_ui::LayoutMode;
@@ -35,6 +38,7 @@ Options:
   --dry-run                          Initialize BrowserApp without entering GUI or MCP stdio loop
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (Headless)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
+  --terminal-workdir <PATH>          Opt-in desktop HITL terminal allowlisted working directory (requires desktop-profiles)
   -h, --help                         Print this help message and exit";
 
 const fn format_host_target(target: AppHostTarget) -> &'static str {
@@ -61,13 +65,14 @@ const fn format_layout_mode(mode: LayoutMode) -> &'static str {
 }
 
 /// Parsed CLI options for the desktop `browser-app` binary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
     mode: ExecutionMode,
     dry_run: bool,
     show_help: bool,
     mcp_stdio: bool,
     mcp_framing: JsonRpcFraming,
+    terminal_workdir: Option<PathBuf>,
 }
 
 impl CliOptions {
@@ -81,12 +86,23 @@ impl CliOptions {
         let mut show_help = false;
         let mut mcp_stdio = false;
         let mut mcp_framing = JsonRpcFraming::AutoDetect;
+        let mut terminal_workdir: Option<PathBuf> = None;
 
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
             let text = arg.as_ref();
             if let Some(value) = text.strip_prefix("--mcp-framing=") {
                 mcp_framing = parse_mcp_framing(value)?;
+                continue;
+            }
+            if let Some(value) = text.strip_prefix("--terminal-workdir=") {
+                if value.trim().is_empty() {
+                    return Err(
+                        "missing value for --terminal-workdir; expected an existing directory path"
+                            .to_owned(),
+                    );
+                }
+                terminal_workdir = Some(PathBuf::from(value));
                 continue;
             }
             match text {
@@ -103,6 +119,22 @@ impl CliOptions {
                         );
                     };
                     mcp_framing = parse_mcp_framing(next.as_ref())?;
+                }
+                "--terminal-workdir" => {
+                    let Some(next) = iter.next() else {
+                        return Err(
+                            "missing value for --terminal-workdir; expected an existing directory path"
+                                .to_owned(),
+                        );
+                    };
+                    let raw = next.as_ref();
+                    if raw.trim().is_empty() {
+                        return Err(
+                            "missing value for --terminal-workdir; expected an existing directory path"
+                                .to_owned(),
+                        );
+                    }
+                    terminal_workdir = Some(PathBuf::from(raw));
                 }
                 unexpected => {
                     return Err(format!(
@@ -122,7 +154,37 @@ impl CliOptions {
             show_help,
             mcp_stdio,
             mcp_framing,
+            terminal_workdir,
         })
+    }
+}
+
+fn apply_cli_terminal_workdir(
+    app: BrowserApp,
+    terminal_workdir: Option<&Path>,
+) -> Result<BrowserApp, String> {
+    let Some(workdir) = terminal_workdir else {
+        return Ok(app);
+    };
+
+    #[cfg(feature = "desktop-profiles")]
+    {
+        app.with_desktop_os_terminal_runner(DesktopTerminalRunnerConfig::with_working_dir(workdir))
+            .map_err(|err| {
+                format!(
+                    "failed to configure --terminal-workdir `{}`: {err}",
+                    workdir.display()
+                )
+            })
+    }
+
+    #[cfg(not(feature = "desktop-profiles"))]
+    {
+        let _ = (app, workdir);
+        Err(
+            "--terminal-workdir requires the `desktop-profiles` Cargo feature; desktop OS terminal execution is disabled in this build"
+                .to_owned(),
+        )
     }
 }
 
@@ -147,7 +209,14 @@ fn main() -> ExitCode {
         ..BrowserConfig::default()
     };
 
-    let mut app = BrowserApp::new(AppHostTarget::Desktop, config, initial_viewport);
+    let app = BrowserApp::new(AppHostTarget::Desktop, config, initial_viewport);
+    let mut app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
+        Ok(configured) => configured,
+        Err(err) => {
+            eprintln!("Rust-browser CLI error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let summary = app.status_summary();
 
     if options.mcp_stdio {
@@ -243,6 +312,7 @@ mod tests {
                 show_help: false,
                 mcp_stdio: false,
                 mcp_framing: JsonRpcFraming::AutoDetect,
+                terminal_workdir: None,
             })
         );
     }
@@ -329,6 +399,7 @@ mod tests {
                 show_help: false,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::AutoDetect,
+                terminal_workdir: None,
             })
         );
 
@@ -342,6 +413,7 @@ mod tests {
                 show_help: false,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::NewlineDelimited,
+                terminal_workdir: None,
             })
         );
 
@@ -355,6 +427,7 @@ mod tests {
                 show_help: false,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::ContentLength,
+                terminal_workdir: None,
             })
         );
 
@@ -375,6 +448,67 @@ mod tests {
 
         let invalid_eq = CliOptions::from_args(["--mcp-stdio", "--mcp-framing=msgpack"]);
         assert!(invalid_eq.is_err());
+    }
+
+    #[test]
+    fn cli_options_parse_and_validate_terminal_workdir() {
+        let parsed = CliOptions::from_args(["--headless", "--terminal-workdir", "/tmp"]);
+        assert_eq!(
+            parsed
+                .as_ref()
+                .ok()
+                .and_then(|o| o.terminal_workdir.as_deref()),
+            Some(Path::new("/tmp"))
+        );
+
+        let parsed_eq = CliOptions::from_args(["--headless", "--terminal-workdir=/tmp"]);
+        assert_eq!(
+            parsed_eq
+                .as_ref()
+                .ok()
+                .and_then(|o| o.terminal_workdir.as_deref()),
+            Some(Path::new("/tmp"))
+        );
+
+        assert!(CliOptions::from_args(["--terminal-workdir"]).is_err());
+        assert!(CliOptions::from_args(["--terminal-workdir="]).is_err());
+        assert!(CliOptions::from_args(["--terminal-workdir", "   "]).is_err());
+        assert!(CLI_USAGE.contains("--terminal-workdir"));
+    }
+
+    #[test]
+    fn apply_cli_terminal_workdir_validates_and_fails_closed_on_invalid_dir() {
+        let viewport = ViewportSize::new(1440, 900, 1.0);
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+
+        // Omitting --terminal-workdir succeeds in all feature builds (Noop on desktop, Disabled on minimal).
+        let default_app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport);
+        assert!(apply_cli_terminal_workdir(default_app, None).is_ok());
+
+        // Nonexistent directory must always fail closed.
+        let missing_dir = env::temp_dir().join("rust-browser-nonexistent-terminal-workdir-test");
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        let bad_app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport);
+        assert!(apply_cli_terminal_workdir(bad_app, Some(&missing_dir)).is_err());
+
+        // Valid existing directory attaches DesktopOsTerminalRunner when `desktop-profiles` is enabled,
+        // and fails closed when `--no-default-features` disables `desktop-profiles`.
+        let valid_dir = env::temp_dir();
+        let app = BrowserApp::new(AppHostTarget::Desktop, config, viewport);
+        let res = apply_cli_terminal_workdir(app, Some(&valid_dir));
+        #[cfg(feature = "desktop-profiles")]
+        assert!(
+            res.is_ok(),
+            "valid workdir should attach DesktopOsTerminalRunner"
+        );
+        #[cfg(not(feature = "desktop-profiles"))]
+        assert!(
+            res.is_err(),
+            "--terminal-workdir must fail closed when desktop-profiles is disabled"
+        );
     }
 
     #[cfg(all(

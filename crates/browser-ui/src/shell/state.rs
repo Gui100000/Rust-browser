@@ -10,7 +10,7 @@ use crate::ai_inspector::AiInspectorModel;
 use crate::browsing::{
     BookmarksDrawerModel, DownloadsDrawerModel, HistoryDrawerModel, TabNavigationState,
 };
-use crate::handoff_ui::HandoffSwitchState;
+use crate::handoff_ui::{HandoffSwitchState, HandoffWorkspaceSummaryModel};
 use crate::layout::{ResponsiveLayout, SafeAreaInsets};
 use crate::media_editor_ui::PostCaptureMediaEditorModel;
 use crate::metadata_inspector_ui::FileMetadataInspectorModel;
@@ -77,6 +77,8 @@ impl HeadlessUiShell {
         media_editor.lang.clone_from(&lang);
         let mut metadata_inspector = FileMetadataInspectorModel::default();
         metadata_inspector.lang.clone_from(&lang);
+        let mut handoff_workspace = HandoffWorkspaceSummaryModel::default();
+        handoff_workspace.lang.clone_from(&lang);
 
         Self {
             viewport,
@@ -99,6 +101,7 @@ impl HeadlessUiShell {
             metadata_inspector,
             pending_shell_commands: Vec::new(),
             handoff_switch,
+            handoff_workspace,
             settings,
             emergency_stop_triggered: false,
             announcement_sequence: 1,

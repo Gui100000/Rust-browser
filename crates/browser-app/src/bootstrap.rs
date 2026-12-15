@@ -3,6 +3,7 @@
 
 #[cfg(feature = "desktop-profiles")]
 use std::path::Path;
+use std::sync::Arc;
 
 use agent_mcp::SharedStateOrchestrator;
 use browser_core::authorization::ZeroizingOAuthCookieVault;
@@ -10,9 +11,9 @@ use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink, BookmarkStore,
     BrowserConfig, BrowsingHistoryStore, ControlMode, DefaultTaintFirewall,
     DisabledTerminalBackend, DownloadRegistry, ExecutionMode, InMemoryHookBus, InMemoryTabManager,
-    RightsPolicyEvaluator, SandboxExecutionPolicy, TabManager, TaintFirewall, TerminalBackend,
-    TrustLevel, VaultConfig, ViewportSize, WasiResourceLimits, WasiSandbox,
-    register_builtin_modern_web_guidance,
+    RightsPolicyEvaluator, SandboxExecutionPolicy, TabManager, TaintFirewall, TaintGuardedVault,
+    TerminalBackend, TrustLevel, VaultConfig, ViewportSize, WasiResourceLimits, WasiSandbox,
+    ZeroizingMemoryVault, register_builtin_modern_web_guidance,
 };
 #[cfg(feature = "desktop-profiles")]
 use browser_core::{
@@ -27,8 +28,17 @@ use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use std::collections::{BTreeMap, BTreeSet};
 use web_engine::translation::{AgentTranslationOverride, WebPageTranslationEngine};
 use web_engine::{
-    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
+    HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, PreferredColorScheme,
+    PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
 };
+
+struct ArcHttpFetcher(Arc<dyn HttpFetcher>);
+
+impl HttpFetcher for ArcHttpFetcher {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        self.0.fetch(request)
+    }
+}
 
 #[cfg(feature = "desktop-profiles")]
 use crate::privacy_migration::load_skills_from_dir_into;
@@ -210,6 +220,11 @@ impl BrowserApp {
                 host_bridge.request_mode_transition(ExecutionMode::Gui, initial_layout.viewport);
         }
 
+        let byok_vault = Arc::new(TaintGuardedVault::new(
+            ZeroizingMemoryVault::new(),
+            DefaultTaintFirewall::new(config.privacy.strict_taint_firewall),
+        ));
+
         let mut app = Self {
             host_target,
             config,
@@ -225,6 +240,8 @@ impl BrowserApp {
             migrator: JsonPortableMigrator,
             media_describer: MetadataFallbackDescriber,
             oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
+            byok_vault,
+            http_fetcher: None,
             pending_pre_auth: None,
             pending_terminal_approval: None,
             translation_engine: WebPageTranslationEngine::with_default_dictionary(),
@@ -243,6 +260,49 @@ impl BrowserApp {
         app.sync_active_tab_navigation_state();
         app.sync_active_tab_context_panel();
         app
+    }
+
+    /// Attaches a custom or [`web_engine::PureRustHttpFetcher`] to the live
+    /// [`PureRustWebEngine`] so network navigations fetch real HTTP/HTTPS documents instead of
+    /// synthetic fallback shells, and emits a compliance [`AuditRecord`].
+    pub fn with_http_fetcher(&mut self, fetcher: Arc<dyn HttpFetcher>) -> &mut Self {
+        let boxed: Box<dyn HttpFetcher> = Box::new(ArcHttpFetcher(Arc::clone(&fetcher)));
+        self.orchestrator.engine_mut().set_http_fetcher(Some(boxed));
+        self.http_fetcher = Some(fetcher);
+        self.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::TrustedSystem,
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            "attached HttpFetcher transport to PureRustWebEngine",
+        ));
+        self
+    }
+
+    /// Detaches any configured [`HttpFetcher`] from [`PureRustWebEngine`], restoring offline
+    /// fallback behavior, and emits a compliance [`AuditRecord`].
+    pub fn clear_http_fetcher(&mut self) {
+        self.orchestrator.engine_mut().set_http_fetcher(None);
+        self.http_fetcher = None;
+        self.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::TrustedSystem,
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            "detached HttpFetcher transport from PureRustWebEngine (offline mode)",
+        ));
+    }
+
+    /// Returns `true` when an [`HttpFetcher`] is currently attached to [`PureRustWebEngine`].
+    #[must_use]
+    pub fn has_http_fetcher(&self) -> bool {
+        self.orchestrator.engine().has_http_fetcher()
+    }
+
+    /// Returns a cloned handle to the configured [`HttpFetcher`], if any.
+    #[must_use]
+    pub fn http_fetcher(&self) -> Option<Arc<dyn HttpFetcher>> {
+        self.http_fetcher.as_ref().map(Arc::clone)
     }
 
     /// Configures a custom compliance [`AuditSink`] (for example, [`browser_core::InMemoryAuditSink`]

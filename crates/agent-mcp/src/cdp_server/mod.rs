@@ -17,8 +17,8 @@
 pub mod sha1;
 pub mod ws_frame;
 
-use std::io::{self, ErrorKind, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -39,6 +39,7 @@ use crate::protocol::{
     CdpBridge, CdpCommand, DEFAULT_MAX_JSONRPC_FRAME_BYTES, JSONRPC_INVALID_PARAMS,
     JSONRPC_PARSE_ERROR, JsonRpcError, redact_json_value,
 };
+use crate::wasi_runtime::decode_base64_bounded;
 
 pub use sha1::{WEBSOCKET_GUID, compute_websocket_accept, sha1_digest};
 pub use ws_frame::{
@@ -328,10 +329,11 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
         }
     };
 
-    // Fail-closed DNS-rebinding defense: validate Origin and Host headers.
-    if !validate_loopback_origin(req.header("origin"))
-        || !validate_loopback_host_header(req.header("host"))
-    {
+    // Fail-closed DNS-rebinding defense: validate every Origin and Host header.
+    let origins_valid = req
+        .header_values("origin")
+        .all(|origin| validate_loopback_origin(Some(origin)));
+    if !origins_valid || !validate_loopback_host_header(req.header("host")) {
         let _ = write_http_response(
             &mut stream,
             403,
@@ -364,14 +366,36 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
         other => {
             if let Some(raw_tab_id) = other.strip_prefix("/devtools/page/") {
                 match raw_tab_id.parse::<u64>() {
-                    Ok(id) => handle_ws_upgrade(
-                        &mut stream,
-                        &req,
-                        Some(TabId(id)),
-                        &orchestrator,
-                        &shutdown,
-                        &config,
-                    ),
+                    Ok(id) => {
+                        let tab_id = TabId(id);
+                        let tab_exists = orchestrator
+                            .lock()
+                            .map(|orch| {
+                                orch.tab_targets_snapshot()
+                                    .iter()
+                                    .any(|t| t.tab_id == tab_id)
+                            })
+                            .unwrap_or(false);
+                        if !tab_exists {
+                            let _ = write_http_response(
+                                &mut stream,
+                                404,
+                                "Not Found",
+                                &[],
+                                "application/json",
+                                br#"{"error":"unknown tab_id in /devtools/page/{tab_id}"}"#,
+                            );
+                            return;
+                        }
+                        handle_ws_upgrade(
+                            &mut stream,
+                            &req,
+                            Some(tab_id),
+                            &orchestrator,
+                            &shutdown,
+                            &config,
+                        );
+                    }
                     Err(_) => {
                         let _ = write_http_response(
                             &mut stream,
@@ -462,6 +486,12 @@ fn handle_json_list<E: WebEngineBackend>(
     );
 }
 
+fn is_valid_rfc6455_websocket_key(key: &str) -> bool {
+    key.len() == 24
+        && key.bytes().all(|b| b > 0x20 && b < 0x7f)
+        && decode_base64_bounded(key, 16).is_ok_and(|decoded| decoded.len() == 16)
+}
+
 fn handle_ws_upgrade<E: WebEngineBackend>(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -473,16 +503,17 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
     let upgrade_ok = req
         .header("upgrade")
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    let connection_ok = req
-        .header("connection")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+    let connection_ok = req.header("connection").is_some_and(|v| {
+        v.split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+    });
     let version_ok = req
         .header("sec-websocket-version")
         .is_some_and(|v| v.trim() == "13");
     let Some(ws_key) = req
         .header("sec-websocket-key")
         .map(str::trim)
-        .filter(|k| !k.is_empty())
+        .filter(|k| is_valid_rfc6455_websocket_key(k))
     else {
         let _ = write_http_response(
             stream,
@@ -490,7 +521,7 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
             "Bad Request",
             &[],
             "application/json",
-            br#"{"error":"missing Sec-WebSocket-Key header"}"#,
+            br#"{"error":"missing or malformed Sec-WebSocket-Key header"}"#,
         );
         return;
     };
@@ -529,11 +560,11 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
                 }
                 WsOpcode::Pong => {}
                 WsOpcode::Close => {
-                    let _ = write_server_close(stream, 1000);
+                    close_ws_gracefully(stream, 1000);
                     break;
                 }
                 WsOpcode::Binary | WsOpcode::Continuation => {
-                    let _ = write_server_close(stream, 1003);
+                    close_ws_gracefully(stream, 1003);
                     break;
                 }
                 WsOpcode::Text => {
@@ -554,16 +585,30 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
                 continue;
             }
             Err(WsReadError::FrameTooLarge { .. }) => {
-                let _ = write_server_close(stream, 1009);
+                close_ws_gracefully(stream, 1009);
                 break;
             }
-            Err(WsReadError::UnmaskedClientFrame | WsReadError::ProtocolError(_)) => {
-                let _ = write_server_close(stream, 1002);
+            Err(
+                WsReadError::UnmaskedClientFrame
+                | WsReadError::ProtocolError(_)
+                | WsReadError::InvalidOpcode(_),
+            ) => {
+                close_ws_gracefully(stream, 1002);
                 break;
             }
             Err(_) => break,
         }
     }
+}
+
+fn close_ws_gracefully(stream: &mut TcpStream, status_code: u16) {
+    let _ = write_server_close(stream, status_code);
+    let _ = stream.shutdown(Shutdown::Write);
+    // Drain a small bounded amount of already-buffered client bytes so closing
+    // the socket does not emit a TCP RST that clobbers the Close frame.
+    let _ = stream.set_nonblocking(true);
+    let mut drain_buf = [0u8; 256];
+    let _ = stream.read(&mut drain_buf);
 }
 
 fn dispatch_cdp_text_frame<E: WebEngineBackend>(

@@ -4,10 +4,36 @@
 //! into a live desktop OS accessibility sink (`accesskit_winit::Adapter` on Linux/macOS/Windows,
 //! or an in-memory recording sink for headless CI verification).
 
+use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::accessibility::{AccessKitBridge, AccessibilitySnapshot};
+use crate::accessibility::{AccessKitBridge, AccessibilitySnapshot, ViewportBounds};
 use crate::shell::HeadlessUiShell;
+
+/// Summary of a `winit::event::WindowEvent` recorded by [`RecordingAccessKitSink`] during
+/// headless verification.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedWindowEvent {
+    /// Window gained (`true`) or lost (`false`) OS keyboard focus.
+    Focused(bool),
+    /// Window inner size changed to `(width, height)` physical pixels.
+    Resized {
+        /// New physical width in pixels.
+        width: u32,
+        /// New physical height in pixels.
+        height: u32,
+    },
+    /// Window moved to `(x, y)` physical screen coordinates.
+    Moved {
+        /// New physical X coordinate.
+        x: i32,
+        /// New physical Y coordinate.
+        y: i32,
+    },
+    /// Any other `winit::event::WindowEvent` forwarded to the sink.
+    Other,
+}
 
 /// Abstract sink receiving live [`accesskit::TreeUpdate`] payloads from [`DesktopAccessKitAdapter`].
 ///
@@ -17,6 +43,16 @@ use crate::shell::HeadlessUiShell;
 pub trait AccessKitForwardingSink {
     /// Forwards a single [`accesskit::TreeUpdate`] to the underlying OS accessibility layer.
     fn push_tree_update(&mut self, update: accesskit::TreeUpdate);
+
+    /// Forwards a desktop `winit::event::WindowEvent` into the underlying OS accessibility adapter
+    /// so window focus, resize, and move transitions stay synchronized with screen readers.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn process_window_event(
+        &mut self,
+        _window: Option<&winit::window::Window>,
+        _event: &winit::event::WindowEvent,
+    ) {
+    }
 }
 
 /// Live OS accessibility sink wrapping [`accesskit_winit::Adapter`] for desktop `winit` windows.
@@ -68,12 +104,24 @@ impl AccessKitForwardingSink for WinitAccessKitSink {
     fn push_tree_update(&mut self, update: accesskit::TreeUpdate) {
         self.adapter.update_if_active(|| update);
     }
+
+    fn process_window_event(
+        &mut self,
+        window: Option<&winit::window::Window>,
+        event: &winit::event::WindowEvent,
+    ) {
+        if let Some(window) = window {
+            self.adapter.process_event(window, event);
+        }
+    }
 }
 
 /// Deterministic in-memory [`AccessKitForwardingSink`] for headless testing and diagnostics.
 #[derive(Debug, Default)]
 pub struct RecordingAccessKitSink {
     forwarded: Vec<accesskit::TreeUpdate>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    window_events: Vec<RecordedWindowEvent>,
 }
 
 impl RecordingAccessKitSink {
@@ -89,6 +137,13 @@ impl RecordingAccessKitSink {
         &self.forwarded
     }
 
+    /// Returns all forwarded `winit` window events recorded in delivery order.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[must_use]
+    pub fn window_events(&self) -> &[RecordedWindowEvent] {
+        &self.window_events
+    }
+
     /// Returns the total count of forwarded [`accesskit::TreeUpdate`] payloads.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -101,15 +156,37 @@ impl RecordingAccessKitSink {
         self.forwarded.is_empty()
     }
 
-    /// Clears all recorded updates.
+    /// Clears all recorded updates and window events.
     pub fn clear(&mut self) {
         self.forwarded.clear();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.window_events.clear();
     }
 }
 
 impl AccessKitForwardingSink for RecordingAccessKitSink {
     fn push_tree_update(&mut self, update: accesskit::TreeUpdate) {
         self.forwarded.push(update);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn process_window_event(
+        &mut self,
+        _window: Option<&winit::window::Window>,
+        event: &winit::event::WindowEvent,
+    ) {
+        let recorded = match event {
+            winit::event::WindowEvent::Focused(focused) => RecordedWindowEvent::Focused(*focused),
+            winit::event::WindowEvent::Resized(size) => RecordedWindowEvent::Resized {
+                width: size.width,
+                height: size.height,
+            },
+            winit::event::WindowEvent::Moved(pos) => {
+                RecordedWindowEvent::Moved { x: pos.x, y: pos.y }
+            }
+            _ => RecordedWindowEvent::Other,
+        };
+        self.window_events.push(recorded);
     }
 }
 
@@ -191,7 +268,50 @@ impl DesktopAccessKitAdapter {
         shell.detach_accessibility_adapter();
         self.attached = false;
         self.sink = None;
+        self.bridge.clear_chrome_bounds();
         let _ = self.bridge.drain_updates();
+    }
+
+    /// Forwards a `winit::event::WindowEvent` to the attached [`AccessKitForwardingSink`].
+    ///
+    /// No-ops cleanly when the adapter is detached.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn process_window_event(
+        &mut self,
+        window: Option<&winit::window::Window>,
+        event: &winit::event::WindowEvent,
+    ) {
+        if !self.attached {
+            return;
+        }
+        if let Some(sink) = self.sink.as_mut() {
+            sink.process_window_event(window, event);
+        }
+    }
+
+    /// Updates live `egui` chrome bounds on the underlying [`AccessKitBridge`] when attached,
+    /// pushing a refreshed [`accesskit::TreeUpdate`] only when bounds actually changed.
+    ///
+    /// Returns `1` if an updated tree was forwarded, or `0` when detached or unchanged.
+    pub fn update_chrome_bounds_if_attached(
+        &mut self,
+        bounds: &BTreeMap<accesskit::NodeId, ViewportBounds>,
+        shell: &HeadlessUiShell,
+    ) -> usize {
+        if !self.attached || bounds.is_empty() {
+            return 0;
+        }
+        if !self.bridge.set_chrome_bounds(bounds) {
+            return 0;
+        }
+        let Some(sink) = self.sink.as_mut() else {
+            return 0;
+        };
+        let snapshot = shell.accessibility_snapshot();
+        let update = self.bridge.build_tree_update_for_bridge(&snapshot);
+        sink.push_tree_update(update);
+        self.forwarded_count = self.forwarded_count.saturating_add(1);
+        1
     }
 
     /// Drains any pending [`accesskit::TreeUpdate`] payloads from [`AccessKitBridge`] and forwards
@@ -226,7 +346,7 @@ impl DesktopAccessKitAdapter {
         let Some(sink) = self.sink.as_mut() else {
             return false;
         };
-        let update = AccessKitBridge::build_tree_update(snapshot);
+        let update = self.bridge.build_tree_update_for_bridge(snapshot);
         sink.push_tree_update(update);
         self.forwarded_count = self.forwarded_count.saturating_add(1);
         true

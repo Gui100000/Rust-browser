@@ -3,10 +3,12 @@
 
 use browser_core::{ActionActorSegment, ActionLogFileFormat, AgentAutonomyLevel, ImportMode};
 
+use crate::accessibility::{AccessKitBridge, ChromeFocusTarget};
 use crate::browsing::{BrowserDrawerKind, DownloadStatus};
 use crate::shell::{HeadlessUiShell, UiShell};
 use crate::translation_ui::AgentTranslationOverrideMode;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
+use crate::wgpu_host::keyboard::{record_chrome_bounds, translation_language_egui_id};
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
 const MIN_DRAWER_TARGET_PX: f32 = 24.0;
@@ -27,6 +29,9 @@ pub struct ChromeDrawerInputState {
     pub rollback_steps: usize,
     /// Optional JSON/NDJSON import payload draft for the Action Log viewer.
     pub action_log_import_draft: String,
+    /// Focus target captured before opening a host-owned right-hand drawer (Settings, Media
+    /// Editor, or Metadata Inspector) so Escape dismissal restores prior focus.
+    pub previous_focus: Option<ChromeFocusTarget>,
 }
 
 impl Default for ChromeDrawerInputState {
@@ -38,6 +43,7 @@ impl Default for ChromeDrawerInputState {
             rollback_reason_draft: String::new(),
             rollback_steps: 2,
             action_log_import_draft: String::new(),
+            previous_focus: None,
         }
     }
 }
@@ -157,71 +163,96 @@ pub(crate) fn render_settings_drawer(
 
     ui.add_space(8.0);
     ui.separator();
-    render_translation_override_section(ui, shell);
+    render_translation_override_section(ui, shell, result);
 }
 
 /// Renders the Agent Translation Override controls (`DefaultEnglish`, `OriginalLanguage`, or
 /// validated BCP-47 `UserRequestedLanguage`) with >=24px WCAG 2.2 touch targets.
-pub(crate) fn render_translation_override_section(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
-    ui.strong("Agent Translation Override");
-    let active_mode = shell.translation_override().active_mode.clone();
-    ui.weak(format!(
-        "Active: {}",
-        shell.translation_override().active_mode_badge()
-    ));
+pub(crate) fn render_translation_override_section(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    result: &mut ChromeRenderResult,
+) {
+    let section_resp = ui.vertical(|ui| {
+        ui.strong("Agent Translation Override");
+        let active_mode = shell.translation_override().active_mode.clone();
+        ui.weak(format!(
+            "Active: {}",
+            shell.translation_override().active_mode_badge()
+        ));
 
-    ui.horizontal_wrapped(|ui| {
-        let is_default = matches!(active_mode, AgentTranslationOverrideMode::DefaultEnglish);
-        if ui
-            .add(
-                egui::Button::new("Default English (en)")
-                    .selected(is_default)
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            )
-            .clicked()
-        {
-            let _ = shell.set_agent_translation_override_default_english();
-        }
+        ui.horizontal_wrapped(|ui| {
+            let is_default = matches!(active_mode, AgentTranslationOverrideMode::DefaultEnglish);
+            if ui
+                .add(
+                    egui::Button::new("Default English (en)")
+                        .selected(is_default)
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                )
+                .clicked()
+            {
+                let _ = shell.set_agent_translation_override_default_english();
+            }
 
-        let is_original = matches!(active_mode, AgentTranslationOverrideMode::OriginalLanguage);
-        if ui
-            .add(
-                egui::Button::new("Original Language")
-                    .selected(is_original)
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            )
-            .clicked()
-        {
-            let _ = shell.set_agent_translation_override_original_language();
+            let is_original = matches!(active_mode, AgentTranslationOverrideMode::OriginalLanguage);
+            if ui
+                .add(
+                    egui::Button::new("Original Language")
+                        .selected(is_original)
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                )
+                .clicked()
+            {
+                let _ = shell.set_agent_translation_override_original_language();
+            }
+        });
+
+        ui.horizontal(|ui| {
+            let mut draft = shell.translation_override().custom_language_draft.clone();
+            let edit_resp = ui.add_sized(
+                [
+                    (ui.available_width() - 72.0).max(96.0),
+                    MIN_DRAWER_TARGET_PX,
+                ],
+                egui::TextEdit::singleline(&mut draft)
+                    .id(translation_language_egui_id())
+                    .hint_text("BCP-47 (e.g. fr, pt-BR, zh-Hans)"),
+            );
+            record_chrome_bounds(
+                ui,
+                shell,
+                result,
+                AccessKitBridge::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
+                edit_resp.rect,
+            );
+            if edit_resp.gained_focus() {
+                shell.set_focus(ChromeFocusTarget::TranslationOverrideLanguageInput);
+            }
+            if edit_resp.changed() {
+                shell
+                    .translation_override_mut()
+                    .set_custom_language_draft(draft);
+            }
+            if ui
+                .add(egui::Button::new("Apply").min_size(egui::vec2(60.0, MIN_DRAWER_TARGET_PX)))
+                .clicked()
+            {
+                let tag = shell.translation_override().custom_language_draft.clone();
+                let _ = shell.set_agent_translation_override_language(&tag);
+            }
+        });
+
+        if let Some(err) = shell.translation_override().last_error.clone() {
+            ui.colored_label(egui::Color32::from_rgb(0xb4, 0x23, 0x18), err);
         }
     });
-
-    ui.horizontal(|ui| {
-        let mut draft = shell.translation_override().custom_language_draft.clone();
-        let edit_resp = ui.add_sized(
-            [
-                (ui.available_width() - 72.0).max(96.0),
-                MIN_DRAWER_TARGET_PX,
-            ],
-            egui::TextEdit::singleline(&mut draft).hint_text("BCP-47 (e.g. fr, pt-BR, zh-Hans)"),
-        );
-        if edit_resp.changed() {
-            shell
-                .translation_override_mut()
-                .set_custom_language_draft(draft);
-        }
-        if ui
-            .add(egui::Button::new("Apply").min_size(egui::vec2(60.0, MIN_DRAWER_TARGET_PX)))
-            .clicked()
-        {
-            let tag = shell.translation_override().custom_language_draft.clone();
-            let _ = shell.set_agent_translation_override_language(&tag);
-        }
-    });
-
-    if let Some(err) = shell.translation_override().last_error.clone() {
-        ui.colored_label(egui::Color32::from_rgb(0xb4, 0x23, 0x18), err);
-    }
+    record_chrome_bounds(
+        ui,
+        shell,
+        result,
+        AccessKitBridge::TRANSLATION_OVERRIDE_SECTION_NODE_ID,
+        section_resp.response.rect,
+    );
 }
 
 /// Renders the active utility drawer or inspector panel from [`HeadlessUiShell::active_drawer`].
@@ -250,7 +281,9 @@ pub(crate) fn render_utility_drawer(
         BrowserDrawerKind::Bookmarks => render_bookmarks_drawer(ui, shell, result),
         BrowserDrawerKind::History => render_history_drawer(ui, shell, result),
         BrowserDrawerKind::Downloads => render_downloads_drawer(ui, shell, result),
-        BrowserDrawerKind::AiInspector => render_ai_inspector_drawer(ui, shell, drawer_state),
+        BrowserDrawerKind::AiInspector => {
+            render_ai_inspector_drawer(ui, shell, drawer_state, result);
+        }
         BrowserDrawerKind::ActionLog => render_action_log_drawer(ui, shell, drawer_state),
     }
 }
@@ -438,6 +471,7 @@ fn render_ai_inspector_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
     drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
 ) {
     let is_paused = shell.ai_inspector().is_paused;
     let active_agent = shell
@@ -570,7 +604,7 @@ fn render_ai_inspector_drawer(
 
     ui.add_space(8.0);
     ui.separator();
-    render_translation_override_section(ui, shell);
+    render_translation_override_section(ui, shell, result);
 
     ui.add_space(8.0);
     ui.separator();

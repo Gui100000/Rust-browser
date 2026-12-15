@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::ai_inspector::MultiAgentChatAccessibilitySummary;
 use crate::browsing::{BrowserDrawerKind, TabNavigationState};
 use crate::handoff_ui::HandoffSwitchState;
+use crate::layout::ResponsiveLayout;
 use crate::media_editor_ui::PostCaptureMediaEditorAccessibilitySummary;
 use crate::metadata_inspector_ui::FileMetadataInspectorAccessibilitySummary;
 use crate::safety_prompt::SafetyPromptModel;
@@ -61,6 +62,9 @@ pub struct AccessibilitySnapshot {
     /// Active Universal File Metadata & Properties Inspector accessibility summary, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_inspector: Option<FileMetadataInspectorAccessibilitySummary>,
+    /// Active responsive layout geometry used as deterministic headless fallback chrome bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<ResponsiveLayout>,
 }
 
 /// Toolkit-agnostic observer interface receiving [`AccessibilitySnapshot`] updates on every

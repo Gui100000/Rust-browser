@@ -6,9 +6,12 @@
 //! tree-tab hierarchy, and URL-bar metadata suitable for Phase 4+ `AccessKit` adapters.
 
 #[cfg(feature = "accesskit")]
+mod accesskit_bounds;
+#[cfg(feature = "accesskit")]
 mod accesskit_bridge;
 mod bridge;
 mod focus;
+pub(crate) mod node_ids;
 mod tab_tree;
 mod viewport;
 

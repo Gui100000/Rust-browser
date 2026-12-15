@@ -679,3 +679,72 @@ fn desktop_window_resized_callback_syncs_browser_app_and_web_engine_viewport_met
         ViewportSize::new(1440, 900, 2.0)
     );
 }
+
+#[test]
+fn desktop_process_frame_executes_viewport_activation_and_set_value_actions() {
+    use browser_ui::{
+        AccessKitBridge, AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand,
+    };
+    use web_engine::WebEngineBackend;
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let html = r#"<html><head><title>A11y Form</title></head><body>
+        <input id="agree" type="checkbox" role="checkbox" aria-checked="false" />
+        <input id="email" type="text" value="" />
+        <a id="docs" href="about:blank">Docs</a>
+    </body></html>"#;
+    app.orchestrator_mut()
+        .engine_mut()
+        .load_html("https://example.org/form", html);
+    app.sync_viewport_accessibility();
+    sync_shell_from_app(&app, &mut live_shell);
+
+    let graph = app.orchestrator().engine().extract_semantic_graph();
+    let checkbox_id = graph
+        .nodes
+        .iter()
+        .find(|(_, n)| n.attributes.get("id").map(String::as_str) == Some("agree"))
+        .map(|(id, _)| id.0)
+        .expect("checkbox node");
+    let textbox_id = graph
+        .nodes
+        .iter()
+        .find(|(_, n)| n.attributes.get("id").map(String::as_str) == Some("email"))
+        .map(|(id, _)| id.0)
+        .expect("textbox node");
+
+    // 1. Accessibility Click on checkbox toggles aria-checked="true" inside PureRustWebEngine.
+    let click_outcome = live_shell.handle_input_command(InputEvent::AccessibilityAction {
+        target_node_id: AccessKitBridge::VIEWPORT_NODE_ID_BASE + checkbox_id,
+        action: AccessibilityActionKind::Click,
+    });
+    if let InputOutcome::Command(cmd) = click_outcome {
+        live_shell.push_shell_command(ShellActionCommand::Core(cmd));
+    }
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+
+    let updated_sub = live_shell
+        .viewport_accessibility()
+        .expect("viewport subtree");
+    assert_eq!(updated_sub.nodes[&checkbox_id].checked, Some(true));
+
+    // 2. Accessibility SetValue on textbox updates DOM value attribute and refreshes subtree.
+    let val_outcome = live_shell.handle_input_command(InputEvent::AccessibilityAction {
+        target_node_id: AccessKitBridge::VIEWPORT_NODE_ID_BASE + textbox_id,
+        action: AccessibilityActionKind::SetValue {
+            value: "ada@example.org".to_owned(),
+        },
+    });
+    if let InputOutcome::Command(cmd) = val_outcome {
+        live_shell.push_shell_command(ShellActionCommand::Core(cmd));
+    }
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+
+    let updated_sub_2 = live_shell
+        .viewport_accessibility()
+        .expect("viewport subtree");
+    assert_eq!(
+        updated_sub_2.nodes[&textbox_id].value.as_deref(),
+        Some("ada@example.org")
+    );
+}

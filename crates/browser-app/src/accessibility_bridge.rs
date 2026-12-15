@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use browser_ui::{
-    LivePoliteness, ResponsiveLayout, UiShell, ViewportAccessibilityNode,
-    ViewportAccessibilitySubtree, ViewportBounds, ViewportNodeRole,
+    AccessibilityActionKind, ChromeFocusTarget, LivePoliteness, ResponsiveLayout, UiShell,
+    ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds, ViewportNodeRole,
 };
-use web_engine::{AriaLive, AriaRole, SemanticGraph, WebEngineBackend};
+use web_engine::{AriaLive, AriaRole, DomMutation, NodeId, SemanticGraph, WebEngineBackend};
 
 use crate::BrowserApp;
 
@@ -28,6 +28,169 @@ impl BrowserApp {
     pub fn sync_viewport_accessibility(&mut self) {
         let graph = self.orchestrator.engine().extract_semantic_graph();
         self.mount_semantic_graph_accessibility(&graph);
+    }
+
+    /// Executes an assistive-technology activation (`Click` / `ActivateViewportNode`) on the
+    /// engine-local `node_id` inside [`web_engine::PureRustWebEngine`], then refreshes the
+    /// projected [`ViewportAccessibilitySubtree`].
+    ///
+    /// - Links with an `http://`, `https://`, or `about:` `href` navigate the active tab.
+    /// - Checkboxes/radios toggle `aria-checked`.
+    /// - Expandable controls toggle `aria-expanded`; tabs toggle `aria-selected`.
+    /// - Other interactive buttons toggle `aria-pressed` (or record `data-activated="true"`).
+    ///
+    /// Returns `true` when the node existed and was enabled/visible, or `false` otherwise.
+    pub fn execute_viewport_node_activation(&mut self, node_id: u64) -> bool {
+        let graph = self.orchestrator.engine().extract_semantic_graph();
+        let Some(node) = graph.nodes.get(&NodeId(node_id)) else {
+            return false;
+        };
+        let states = node.aria_states();
+        if states.disabled || states.hidden {
+            return false;
+        }
+        let role = node.role.clone();
+        let href = node.attributes.get("href").cloned();
+        let has_checked = node.attributes.contains_key("aria-checked");
+        let has_expanded = node.attributes.contains_key("aria-expanded");
+        let has_selected = node.attributes.contains_key("aria-selected");
+        let has_pressed = node.attributes.contains_key("aria-pressed");
+        let pressed_val = node.attributes.get("aria-pressed").cloned();
+
+        if role == AriaRole::Link
+            && let Some(raw_href) = href
+        {
+            let trimmed = raw_href.trim();
+            if trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("about:")
+            {
+                let _ = self.navigate_active_tab(trimmed);
+                self.sync_viewport_accessibility();
+                return true;
+            }
+        }
+
+        let mutation = if matches!(role, AriaRole::CheckBox | AriaRole::Radio) || has_checked {
+            let next = if states.checked == Some(true) {
+                "false"
+            } else {
+                "true"
+            };
+            DomMutation::SetAttribute {
+                node_id: NodeId(node_id),
+                name: "aria-checked".to_owned(),
+                value: Some(next.to_owned()),
+            }
+        } else if has_expanded {
+            let next = if states.expanded == Some(true) {
+                "false"
+            } else {
+                "true"
+            };
+            DomMutation::SetAttribute {
+                node_id: NodeId(node_id),
+                name: "aria-expanded".to_owned(),
+                value: Some(next.to_owned()),
+            }
+        } else if role == AriaRole::Tab || has_selected {
+            let next = if states.selected == Some(true) {
+                "false"
+            } else {
+                "true"
+            };
+            DomMutation::SetAttribute {
+                node_id: NodeId(node_id),
+                name: "aria-selected".to_owned(),
+                value: Some(next.to_owned()),
+            }
+        } else if has_pressed {
+            let next = if pressed_val
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            {
+                "false"
+            } else {
+                "true"
+            };
+            DomMutation::SetAttribute {
+                node_id: NodeId(node_id),
+                name: "aria-pressed".to_owned(),
+                value: Some(next.to_owned()),
+            }
+        } else {
+            DomMutation::SetAttribute {
+                node_id: NodeId(node_id),
+                name: "data-activated".to_owned(),
+                value: Some("true".to_owned()),
+            }
+        };
+
+        let _diff = self
+            .orchestrator
+            .engine_mut()
+            .apply_mutations(vec![mutation]);
+        self.sync_viewport_accessibility();
+        true
+    }
+
+    /// Executes an assistive-technology [`AccessibilityActionKind`] on the engine-local `node_id`
+    /// inside [`web_engine::PureRustWebEngine`], then refreshes the projected
+    /// [`ViewportAccessibilitySubtree`].
+    pub fn execute_viewport_accessibility_action(
+        &mut self,
+        node_id: u64,
+        action: AccessibilityActionKind,
+    ) -> bool {
+        match action {
+            AccessibilityActionKind::Focus => {
+                let can_focus = self
+                    .ui
+                    .viewport_accessibility()
+                    .and_then(|sub| sub.nodes.get(&node_id))
+                    .is_some_and(ViewportAccessibilityNode::can_receive_focus);
+                if !can_focus {
+                    return false;
+                }
+                self.ui.set_focus(ChromeFocusTarget::ViewportNode(node_id));
+                true
+            }
+            AccessibilityActionKind::Click => self.execute_viewport_node_activation(node_id),
+            AccessibilityActionKind::SetValue { value } => {
+                let exists_and_enabled = {
+                    let graph = self.orchestrator.engine().extract_semantic_graph();
+                    graph.nodes.get(&NodeId(node_id)).is_some_and(|node| {
+                        let st = node.aria_states();
+                        !st.disabled && !st.hidden
+                    })
+                };
+                if !exists_and_enabled {
+                    return false;
+                }
+                let _diff = self.orchestrator.engine_mut().apply_mutations(vec![
+                    DomMutation::SetAttribute {
+                        node_id: NodeId(node_id),
+                        name: "value".to_owned(),
+                        value: Some(value),
+                    },
+                ]);
+                self.sync_viewport_accessibility();
+                true
+            }
+            AccessibilityActionKind::ScrollIntoView => {
+                let exists = self
+                    .orchestrator
+                    .engine()
+                    .extract_semantic_graph()
+                    .nodes
+                    .contains_key(&NodeId(node_id));
+                if !exists {
+                    return false;
+                }
+                self.sync_viewport_accessibility();
+                true
+            }
+        }
     }
 }
 

@@ -5,9 +5,13 @@ use browser_core::TabId;
 
 use crate::browsing::BrowserDrawerKind;
 
+use super::accesskit_bounds::{
+    apply_node_bounds, compute_fallback_chrome_bounds, effective_layout,
+};
+use super::node_ids;
 use super::{
-    AccessibilityBridge, AccessibilitySnapshot, AccessibleRole, ChromeFocusTarget, LivePoliteness,
-    VIEWPORT_NODE_ID_BASE, ViewportBounds,
+    AccessibilityBridge, AccessibilitySnapshot, AccessibleRole, LivePoliteness,
+    VIEWPORT_NODE_ID_BASE, ViewportBounds, ViewportNodeRole,
 };
 
 /// Thread-safe, cloneable [`AccessibilityBridge`] that converts every published
@@ -22,6 +26,7 @@ use super::{
 #[derive(Debug, Default, Clone)]
 pub struct AccessKitBridge {
     updates: Arc<Mutex<Vec<accesskit::TreeUpdate>>>,
+    chrome_bounds: Arc<Mutex<BTreeMap<accesskit::NodeId, ViewportBounds>>>,
 }
 
 impl AccessKitBridge {
@@ -92,9 +97,9 @@ impl AccessKitBridge {
     pub const METADATA_INSPECTOR_STATUS_NODE_ID: accesskit::NodeId = accesskit::NodeId(32);
 
     /// Base offset for modal safety prompt action button node IDs.
-    const SAFETY_PROMPT_ACTION_BASE: u64 = 1_000;
+    const SAFETY_PROMPT_ACTION_BASE: u64 = node_ids::SAFETY_PROMPT_ACTION_BASE;
     /// Base offset for per-tab [`accesskit::Role::TreeItem`] node IDs.
-    const TAB_NODE_BASE: u64 = 1_000_000;
+    const TAB_NODE_BASE: u64 = node_ids::TAB_NODE_BASE;
     /// Base offset partitioning mounted web viewport nodes into a namespace completely disjoint
     /// from chrome landmarks, modal actions, and tree-tab nodes.
     pub const VIEWPORT_NODE_ID_BASE: u64 = VIEWPORT_NODE_ID_BASE;
@@ -103,6 +108,44 @@ impl AccessKitBridge {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Replaces the live desktop chrome bounds overlay (scaled by `pixels_per_point`) used by
+    /// subsequent [`AccessibilityBridge::publish`] calls, returning `true` if the overlay changed.
+    pub fn set_chrome_bounds(&self, bounds: &BTreeMap<accesskit::NodeId, ViewportBounds>) -> bool {
+        let mut guard = self
+            .chrome_bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == *bounds {
+            return false;
+        }
+        guard.clone_from(bounds);
+        true
+    }
+
+    /// Clears any cached live desktop chrome bounds overlay so subsequent updates fall back to
+    /// [`crate::ResponsiveLayout`] rectangles.
+    pub fn clear_chrome_bounds(&self) {
+        self.chrome_bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Builds an [`accesskit::TreeUpdate`] from `snapshot` using any live chrome bounds overlay
+    /// currently stored on this bridge (falling back to [`crate::ResponsiveLayout`] rectangles).
+    #[must_use]
+    pub fn build_tree_update_for_bridge(
+        &self,
+        snapshot: &AccessibilitySnapshot,
+    ) -> accesskit::TreeUpdate {
+        let guard = self
+            .chrome_bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let overlay = (!guard.is_empty()).then_some(&*guard);
+        Self::build_tree_update_with_bounds(snapshot, overlay)
     }
 
     /// Returns the deterministic [`accesskit::NodeId`] assigned to a tab with `tab_id`.
@@ -168,11 +211,26 @@ impl AccessKitBridge {
     /// Converts an [`AccessibilitySnapshot`] into a deterministic [`accesskit::TreeUpdate`].
     ///
     /// Every emitted node has a stable [`accesskit::NodeId`], accurate [`accesskit::Role`],
-    /// BCP 47 `language` metadata, and valid parent-child linkage rooted at [`Self::ROOT_NODE_ID`].
-    /// The returned `focus` target is guaranteed to reference a node present in `nodes`.
+    /// BCP 47 `language` metadata, bounding box (falling back to [`crate::ResponsiveLayout`]
+    /// rectangles), supported [`accesskit::Action`] flags, and valid parent-child linkage rooted
+    /// at [`Self::ROOT_NODE_ID`]. The returned `focus` target is guaranteed to reference a node
+    /// present in `nodes`.
     #[must_use]
     pub fn build_tree_update(snapshot: &AccessibilitySnapshot) -> accesskit::TreeUpdate {
+        Self::build_tree_update_with_bounds(snapshot, None)
+    }
+
+    /// Converts an [`AccessibilitySnapshot`] into a deterministic [`accesskit::TreeUpdate`],
+    /// applying optional live desktop `chrome_bounds` overrides with [`crate::ResponsiveLayout`]
+    /// rectangles as the headless fallback.
+    #[must_use]
+    pub fn build_tree_update_with_bounds(
+        snapshot: &AccessibilitySnapshot,
+        chrome_bounds: Option<&BTreeMap<accesskit::NodeId, ViewportBounds>>,
+    ) -> accesskit::TreeUpdate {
         let mut nodes = Vec::new();
+        let layout = effective_layout(snapshot);
+        let fallback_bounds = compute_fallback_chrome_bounds(snapshot, &layout);
 
         // 1. Root chrome window node.
         let mut root_children = vec![
@@ -215,6 +273,12 @@ impl AccessKitBridge {
         root_node.set_label("Rust Browser");
         root_node.set_language(snapshot.lang.clone());
         root_node.set_children(root_children);
+        apply_node_bounds(
+            &mut root_node,
+            Self::ROOT_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::ROOT_NODE_ID, root_node));
 
         // 2. URL / address bar node.
@@ -227,6 +291,15 @@ impl AccessKitBridge {
         } else {
             "Non-HTTPS or blank address"
         });
+        url_bar_node.add_action(accesskit::Action::Focus);
+        url_bar_node.add_action(accesskit::Action::Click);
+        url_bar_node.add_action(accesskit::Action::SetValue);
+        apply_node_bounds(
+            &mut url_bar_node,
+            Self::URL_BAR_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::URL_BAR_NODE_ID, url_bar_node));
 
         // 3. Tab tree container and hierarchical tab items.
@@ -250,6 +323,7 @@ impl AccessKitBridge {
         let mut tab_tree_node = accesskit::Node::new(Self::map_role(snapshot.tab_tree.role));
         tab_tree_node.set_label(snapshot.tab_tree.accessible_name.clone());
         tab_tree_node.set_language(snapshot.tab_tree.lang.clone());
+        tab_tree_node.add_action(accesskit::Action::Focus);
         if let Some(root_tab_ids) = tab_children_map.get(&None) {
             tab_tree_node.set_children(root_tab_ids.clone());
         }
@@ -260,9 +334,16 @@ impl AccessKitBridge {
         {
             tab_tree_node.set_active_descendant(Self::tab_node_id(active_id));
         }
+        apply_node_bounds(
+            &mut tab_tree_node,
+            Self::TAB_TREE_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::TAB_TREE_NODE_ID, tab_tree_node));
 
         for tab in &snapshot.tab_tree.nodes {
+            let tab_ak_id = Self::tab_node_id(tab.tab_id);
             let mut item_node = accesskit::Node::new(Self::map_role(tab.role));
             item_node.set_label(tab.accessible_name.clone());
             if !tab.url.is_empty() {
@@ -276,11 +357,15 @@ impl AccessKitBridge {
             }
             if !tab.visible {
                 item_node.set_hidden();
+            } else {
+                item_node.add_action(accesskit::Action::Focus);
+                item_node.add_action(accesskit::Action::Click);
             }
             if let Some(children) = tab_children_map.get(&Some(tab.tab_id)) {
                 item_node.set_children(children.clone());
             }
-            nodes.push((Self::tab_node_id(tab.tab_id), item_node));
+            apply_node_bounds(&mut item_node, tab_ak_id, chrome_bounds, &fallback_bounds);
+            nodes.push((tab_ak_id, item_node));
         }
 
         // 4. Human <-> AI handoff switch control.
@@ -288,6 +373,8 @@ impl AccessKitBridge {
         handoff_node.set_label("Human-AI Handoff Switch");
         handoff_node.set_value(snapshot.handoff_switch.status_badge.clone());
         handoff_node.set_language(snapshot.handoff_switch.lang.clone());
+        handoff_node.add_action(accesskit::Action::Focus);
+        handoff_node.add_action(accesskit::Action::Click);
         if snapshot.handoff_switch.waiting_for_human {
             let desc = if snapshot.handoff_switch.zero_token_sleep_active {
                 "Waiting for human intervention (Zero-Token Sleep active)"
@@ -296,6 +383,12 @@ impl AccessKitBridge {
             };
             handoff_node.set_description(desc);
         }
+        apply_node_bounds(
+            &mut handoff_node,
+            Self::HANDOFF_SWITCH_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::HANDOFF_SWITCH_NODE_ID, handoff_node));
 
         // 5. Emergency stop action button.
@@ -304,22 +397,39 @@ impl AccessKitBridge {
         emergency_stop_node.set_language(snapshot.handoff_switch.lang.clone());
         if !snapshot.handoff_switch.emergency_stop_armed {
             emergency_stop_node.set_disabled();
+        } else {
+            emergency_stop_node.add_action(accesskit::Action::Focus);
+            emergency_stop_node.add_action(accesskit::Action::Click);
         }
+        apply_node_bounds(
+            &mut emergency_stop_node,
+            Self::EMERGENCY_STOP_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::EMERGENCY_STOP_NODE_ID, emergency_stop_node));
 
         // 6. Granular settings panel landmark (exposes reduced-motion state).
         let mut settings_node = accesskit::Node::new(accesskit::Role::Region);
         settings_node.set_label("Settings");
         settings_node.set_language(snapshot.lang.clone());
+        settings_node.add_action(accesskit::Action::Focus);
         settings_node.set_description(if snapshot.prefers_reduced_motion {
             "Reduced motion enabled"
         } else {
             "Standard motion"
         });
+        apply_node_bounds(
+            &mut settings_node,
+            Self::SETTINGS_PANEL_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::SETTINGS_PANEL_NODE_ID, settings_node));
 
         // 7. Primary web content viewport landmark and mounted viewport accessibility subtree.
         let mut viewport_node = accesskit::Node::new(accesskit::Role::Document);
+        viewport_node.add_action(accesskit::Action::Focus);
         if let Some(subtree) = &snapshot.viewport_subtree {
             if subtree.title.trim().is_empty() {
                 viewport_node.set_label("Web content");
@@ -327,9 +437,19 @@ impl AccessKitBridge {
                 viewport_node.set_label(subtree.title.clone());
             }
             viewport_node.set_language(subtree.lang.clone());
-            if let Some(rect) = subtree.viewport_rect {
+            if let Some(bounds) = chrome_bounds.and_then(|map| map.get(&Self::WEB_VIEWPORT_NODE_ID))
+            {
+                viewport_node.set_bounds(bounds.to_accesskit_rect());
+            } else if let Some(rect) = subtree.viewport_rect {
                 viewport_node
                     .set_bounds(ViewportBounds::from_layout_rect(rect).to_accesskit_rect());
+            } else {
+                apply_node_bounds(
+                    &mut viewport_node,
+                    Self::WEB_VIEWPORT_NODE_ID,
+                    chrome_bounds,
+                    &fallback_bounds,
+                );
             }
 
             let mut attached_roots = Vec::new();
@@ -367,6 +487,13 @@ impl AccessKitBridge {
                 }
                 if vp_node.role.is_interactive() && !vp_node.disabled && !vp_node.hidden {
                     ak_node.add_action(accesskit::Action::Click);
+                }
+                if !vp_node.hidden {
+                    ak_node.add_action(accesskit::Action::ScrollIntoView);
+                }
+                if vp_node.role == ViewportNodeRole::TextBox && !vp_node.disabled && !vp_node.hidden
+                {
+                    ak_node.add_action(accesskit::Action::SetValue);
                 }
                 if let Some(checked) = vp_node.checked {
                     ak_node.set_toggled(if checked {
@@ -409,6 +536,12 @@ impl AccessKitBridge {
         } else {
             viewport_node.set_label("Web content");
             viewport_node.set_language(snapshot.lang.clone());
+            apply_node_bounds(
+                &mut viewport_node,
+                Self::WEB_VIEWPORT_NODE_ID,
+                chrome_bounds,
+                &fallback_bounds,
+            );
             nodes.push((Self::WEB_VIEWPORT_NODE_ID, viewport_node));
         }
 
@@ -418,6 +551,12 @@ impl AccessKitBridge {
         live_node.set_live(Self::map_live(snapshot.latest_announcement.politeness));
         live_node.set_live_atomic();
         live_node.set_language(snapshot.latest_announcement.lang.clone());
+        apply_node_bounds(
+            &mut live_node,
+            Self::LIVE_ANNOUNCEMENT_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::LIVE_ANNOUNCEMENT_NODE_ID, live_node));
 
         // 9. Optional modal safety confirmation dialog, bidirectional message nodes, and action buttons.
@@ -428,6 +567,12 @@ impl AccessKitBridge {
                 agent_msg_node.set_label("Message from AI Agent");
                 agent_msg_node.set_value(agent_msg.clone());
                 agent_msg_node.set_language(prompt.lang.clone());
+                apply_node_bounds(
+                    &mut agent_msg_node,
+                    Self::SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID,
+                    chrome_bounds,
+                    &fallback_bounds,
+                );
                 nodes.push((Self::SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID, agent_msg_node));
                 dialog_children.push(Self::SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID);
             }
@@ -441,6 +586,15 @@ impl AccessKitBridge {
                 human_msg_node.set_value(prompt.human_message_draft.clone());
                 human_msg_node.set_description(prompt.human_message_counter_label());
                 human_msg_node.set_language(prompt.lang.clone());
+                human_msg_node.add_action(accesskit::Action::Focus);
+                human_msg_node.add_action(accesskit::Action::Click);
+                human_msg_node.add_action(accesskit::Action::SetValue);
+                apply_node_bounds(
+                    &mut human_msg_node,
+                    Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
+                    chrome_bounds,
+                    &fallback_bounds,
+                );
                 nodes.push((Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID, human_msg_node));
                 dialog_children.push(Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID);
             }
@@ -451,15 +605,19 @@ impl AccessKitBridge {
                 let mut action_node = accesskit::Node::new(Self::map_role(action.role));
                 action_node.set_label(action.label.clone());
                 action_node.set_language(prompt.lang.clone());
+                action_node.add_action(accesskit::Action::Focus);
+                action_node.add_action(accesskit::Action::Click);
                 if action.is_default_safe {
                     action_node.set_description("Default safe action");
                 }
+                apply_node_bounds(&mut action_node, action_id, chrome_bounds, &fallback_bounds);
                 nodes.push((action_id, action_node));
             }
 
             let mut dialog_node = accesskit::Node::new(Self::map_role(prompt.role));
             dialog_node.set_modal();
             dialog_node.set_label(prompt.title.clone());
+            dialog_node.add_action(accesskit::Action::Focus);
             let mut desc = format!("{} {}", prompt.description, prompt.provenance_or_reason);
             if let Some(agent_msg) = &prompt.agent_message {
                 desc.push_str(" Agent message: ");
@@ -468,6 +626,12 @@ impl AccessKitBridge {
             dialog_node.set_description(desc);
             dialog_node.set_language(prompt.lang.clone());
             dialog_node.set_children(dialog_children);
+            apply_node_bounds(
+                &mut dialog_node,
+                Self::SAFETY_PROMPT_NODE_ID,
+                chrome_bounds,
+                &fallback_bounds,
+            );
             nodes.push((Self::SAFETY_PROMPT_NODE_ID, dialog_node));
         }
 
@@ -477,7 +641,16 @@ impl AccessKitBridge {
         back_node.set_language(snapshot.lang.clone());
         if !snapshot.navigation_state.can_go_back {
             back_node.set_disabled();
+        } else {
+            back_node.add_action(accesskit::Action::Focus);
+            back_node.add_action(accesskit::Action::Click);
         }
+        apply_node_bounds(
+            &mut back_node,
+            Self::BACK_BUTTON_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::BACK_BUTTON_NODE_ID, back_node));
 
         let mut forward_node = accesskit::Node::new(accesskit::Role::Button);
@@ -485,7 +658,16 @@ impl AccessKitBridge {
         forward_node.set_language(snapshot.lang.clone());
         if !snapshot.navigation_state.can_go_forward {
             forward_node.set_disabled();
+        } else {
+            forward_node.add_action(accesskit::Action::Focus);
+            forward_node.add_action(accesskit::Action::Click);
         }
+        apply_node_bounds(
+            &mut forward_node,
+            Self::FORWARD_BUTTON_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::FORWARD_BUTTON_NODE_ID, forward_node));
 
         let mut reload_stop_node = accesskit::Node::new(accesskit::Role::Button);
@@ -495,18 +677,36 @@ impl AccessKitBridge {
             "Reload page"
         });
         reload_stop_node.set_language(snapshot.lang.clone());
+        reload_stop_node.add_action(accesskit::Action::Focus);
+        reload_stop_node.add_action(accesskit::Action::Click);
+        apply_node_bounds(
+            &mut reload_stop_node,
+            Self::RELOAD_STOP_BUTTON_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::RELOAD_STOP_BUTTON_NODE_ID, reload_stop_node));
 
         let mut new_tab_node = accesskit::Node::new(accesskit::Role::Button);
         new_tab_node.set_label("New Tab");
         new_tab_node.set_language(snapshot.lang.clone());
+        new_tab_node.add_action(accesskit::Action::Focus);
+        new_tab_node.add_action(accesskit::Action::Click);
+        apply_node_bounds(
+            &mut new_tab_node,
+            Self::NEW_TAB_BUTTON_NODE_ID,
+            chrome_bounds,
+            &fallback_bounds,
+        );
         nodes.push((Self::NEW_TAB_BUTTON_NODE_ID, new_tab_node));
 
         // 11. Active browsing drawer or inspector panel landmark.
         if let Some(drawer) = snapshot.active_drawer {
+            let drawer_id = Self::drawer_node_id(drawer);
             let mut drawer_node = accesskit::Node::new(accesskit::Role::Region);
             drawer_node.set_label(drawer.accessible_name());
             drawer_node.set_language(snapshot.lang.clone());
+            drawer_node.add_action(accesskit::Action::Focus);
             if drawer == BrowserDrawerKind::AiInspector
                 && let Some(chat) = &snapshot.multi_agent_chat
             {
@@ -514,6 +714,12 @@ impl AccessKitBridge {
                 policy_node.set_label("Multi-Agent Text Chat Policy");
                 policy_node.set_value(chat.policy_summary.clone());
                 policy_node.set_language(snapshot.lang.clone());
+                apply_node_bounds(
+                    &mut policy_node,
+                    Self::MULTI_AGENT_CHAT_POLICY_NODE_ID,
+                    chrome_bounds,
+                    &fallback_bounds,
+                );
                 nodes.push((Self::MULTI_AGENT_CHAT_POLICY_NODE_ID, policy_node));
 
                 let mut banned_node = accesskit::Node::new(accesskit::Role::Status);
@@ -531,6 +737,12 @@ impl AccessKitBridge {
                     ));
                 }
                 banned_node.set_language(snapshot.lang.clone());
+                apply_node_bounds(
+                    &mut banned_node,
+                    Self::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID,
+                    chrome_bounds,
+                    &fallback_bounds,
+                );
                 nodes.push((Self::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID, banned_node));
 
                 drawer_node.set_children(vec![
@@ -538,7 +750,8 @@ impl AccessKitBridge {
                     Self::MULTI_AGENT_CHAT_BANNED_LIST_NODE_ID,
                 ]);
             }
-            nodes.push((Self::drawer_node_id(drawer), drawer_node));
+            apply_node_bounds(&mut drawer_node, drawer_id, chrome_bounds, &fallback_bounds);
+            nodes.push((drawer_id, drawer_node));
         }
 
         // 12. Dual/Secondary Per-Tab Context panel landmark & un-bypassable sandbox badge.
@@ -547,12 +760,24 @@ impl AccessKitBridge {
             mode_badge.set_label("Tab Context Isolation Mode");
             mode_badge.set_value(ctx.mode_badge.clone());
             mode_badge.set_language(snapshot.lang.clone());
+            apply_node_bounds(
+                &mut mode_badge,
+                Self::TAB_CONTEXT_MODE_BADGE_NODE_ID,
+                chrome_bounds,
+                &fallback_bounds,
+            );
             nodes.push((Self::TAB_CONTEXT_MODE_BADGE_NODE_ID, mode_badge));
 
             let mut sandbox_badge = accesskit::Node::new(accesskit::Role::Status);
             sandbox_badge.set_label("Terminal Security Boundary");
             sandbox_badge.set_value(ctx.sandbox_invariant_badge.clone());
             sandbox_badge.set_language(snapshot.lang.clone());
+            apply_node_bounds(
+                &mut sandbox_badge,
+                Self::TAB_CONTEXT_SANDBOX_BADGE_NODE_ID,
+                chrome_bounds,
+                &fallback_bounds,
+            );
             nodes.push((Self::TAB_CONTEXT_SANDBOX_BADGE_NODE_ID, sandbox_badge));
 
             let mut panel_node = accesskit::Node::new(accesskit::Role::Region);
@@ -562,107 +787,29 @@ impl AccessKitBridge {
                 ctx.mode_badge, ctx.sandbox_invariant_badge
             ));
             panel_node.set_language(snapshot.lang.clone());
+            panel_node.add_action(accesskit::Action::Focus);
             panel_node.set_children(vec![
                 Self::TAB_CONTEXT_MODE_BADGE_NODE_ID,
                 Self::TAB_CONTEXT_SANDBOX_BADGE_NODE_ID,
             ]);
+            apply_node_bounds(
+                &mut panel_node,
+                Self::TAB_CONTEXT_PANEL_NODE_ID,
+                chrome_bounds,
+                &fallback_bounds,
+            );
             nodes.push((Self::TAB_CONTEXT_PANEL_NODE_ID, panel_node));
         }
 
-        // 13. Agent Translation Override controls region, mode status, and BCP-47 input.
-        if let Some(tr) = &snapshot.translation_override {
-            let mut mode_node = accesskit::Node::new(accesskit::Role::Status);
-            mode_node.set_label("Agent Translation Override Mode");
-            mode_node.set_value(tr.mode_badge.clone());
-            mode_node.set_language(snapshot.lang.clone());
-            nodes.push((Self::TRANSLATION_OVERRIDE_MODE_NODE_ID, mode_node));
+        // 13..=15. Translation Override, Media Editor, and Metadata Inspector auxiliary regions.
+        super::accesskit_bounds::push_auxiliary_panel_nodes(
+            snapshot,
+            chrome_bounds,
+            &fallback_bounds,
+            &mut nodes,
+        );
 
-            let mut lang_input_node = accesskit::Node::new(accesskit::Role::TextInput);
-            lang_input_node.set_label("Custom BCP-47 Agent Translation Language");
-            lang_input_node.set_value(tr.custom_language_draft.clone());
-            if let Some(err) = &tr.validation_error {
-                lang_input_node.set_description(format!("Validation error: {err}"));
-            } else {
-                lang_input_node.set_description(
-                    "Enter RFC 5646 BCP-47 language tag (e.g., fr, pt-BR, zh-Hans)",
-                );
-            }
-            lang_input_node.set_language(snapshot.lang.clone());
-            nodes.push((
-                Self::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
-                lang_input_node,
-            ));
-
-            let mut section_node = accesskit::Node::new(accesskit::Role::Region);
-            section_node.set_label("Agent Translation Override");
-            section_node.set_description(tr.mode_badge.clone());
-            section_node.set_language(snapshot.lang.clone());
-            section_node.set_children(vec![
-                Self::TRANSLATION_OVERRIDE_MODE_NODE_ID,
-                Self::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
-            ]);
-            nodes.push((Self::TRANSLATION_OVERRIDE_SECTION_NODE_ID, section_node));
-        }
-
-        // 14. Post-Capture Screenshot & Video Editor region and status/validation node (NodeId 29..=30).
-        if let Some(editor) = &snapshot.media_editor {
-            let status_role = if editor.validation_error.is_some() {
-                accesskit::Role::Alert
-            } else {
-                accesskit::Role::Status
-            };
-            let mut status_node = accesskit::Node::new(status_role);
-            status_node.set_label("Post-Capture Media Editor Status");
-            status_node.set_value(editor.status_summary.clone());
-            if let Some(err) = &editor.validation_error {
-                status_node.set_description(format!("Validation error: {err}"));
-                status_node.set_live(accesskit::Live::Assertive);
-            } else {
-                status_node.set_live(accesskit::Live::Polite);
-            }
-            status_node.set_language(snapshot.lang.clone());
-            nodes.push((Self::MEDIA_EDITOR_STATUS_NODE_ID, status_node));
-
-            let mut section_node = accesskit::Node::new(accesskit::Role::Region);
-            section_node.set_label("Post-Capture Media Editor");
-            section_node.set_description(editor.status_summary.clone());
-            section_node.set_language(snapshot.lang.clone());
-            section_node.set_children(vec![Self::MEDIA_EDITOR_STATUS_NODE_ID]);
-            nodes.push((Self::MEDIA_EDITOR_SECTION_NODE_ID, section_node));
-        }
-
-        // 15. Universal File Metadata & Properties Inspector region and status/spoofing alert node (NodeId 31..=32).
-        if let Some(inspector) = &snapshot.metadata_inspector {
-            let status_role = if inspector.extension_mismatch_warning {
-                accesskit::Role::Alert
-            } else {
-                accesskit::Role::Status
-            };
-            let mut status_node = accesskit::Node::new(status_role);
-            status_node.set_label("File Metadata Inspector Status");
-            status_node.set_value(inspector.status_summary.clone());
-            if inspector.extension_mismatch_warning {
-                status_node.set_description("Extension mismatch spoofing warning active");
-                status_node.set_live(accesskit::Live::Assertive);
-            } else {
-                status_node.set_description(format!(
-                    "Recent inspected files: {}",
-                    inspector.recent_file_count
-                ));
-                status_node.set_live(accesskit::Live::Polite);
-            }
-            status_node.set_language(snapshot.lang.clone());
-            nodes.push((Self::METADATA_INSPECTOR_STATUS_NODE_ID, status_node));
-
-            let mut section_node = accesskit::Node::new(accesskit::Role::Region);
-            section_node.set_label("Universal File Metadata Inspector");
-            section_node.set_description(inspector.status_summary.clone());
-            section_node.set_language(snapshot.lang.clone());
-            section_node.set_children(vec![Self::METADATA_INSPECTOR_STATUS_NODE_ID]);
-            nodes.push((Self::METADATA_INSPECTOR_SECTION_NODE_ID, section_node));
-        }
-
-        let focus = Self::resolve_focus_node_id(snapshot, &known_tab_ids);
+        let focus = super::accesskit_bounds::resolve_focus_node_id(snapshot, &known_tab_ids);
 
         let mut tree_info = accesskit::TreeInfo::new(Self::ROOT_NODE_ID);
         tree_info.toolkit_name = Some("browser-ui".to_owned());
@@ -683,113 +830,6 @@ impl AccessKitBridge {
             BrowserDrawerKind::Downloads => Self::DOWNLOADS_DRAWER_NODE_ID,
             BrowserDrawerKind::AiInspector => Self::AI_INSPECTOR_PANEL_NODE_ID,
             BrowserDrawerKind::ActionLog => Self::ACTION_LOG_PANEL_NODE_ID,
-        }
-    }
-
-    fn resolve_focus_node_id(
-        snapshot: &AccessibilitySnapshot,
-        known_tab_ids: &HashSet<TabId>,
-    ) -> accesskit::NodeId {
-        match snapshot.focus.active_target {
-            ChromeFocusTarget::UrlBar => Self::URL_BAR_NODE_ID,
-            ChromeFocusTarget::TabTree => Self::TAB_TREE_NODE_ID,
-            ChromeFocusTarget::TabItem(tab_id) => {
-                if known_tab_ids.contains(&tab_id) {
-                    Self::tab_node_id(tab_id)
-                } else {
-                    Self::TAB_TREE_NODE_ID
-                }
-            }
-            ChromeFocusTarget::HandoffSwitch => Self::HANDOFF_SWITCH_NODE_ID,
-            ChromeFocusTarget::EmergencyStopButton => Self::EMERGENCY_STOP_NODE_ID,
-            ChromeFocusTarget::SettingsPanel => Self::SETTINGS_PANEL_NODE_ID,
-            ChromeFocusTarget::WebViewport => Self::WEB_VIEWPORT_NODE_ID,
-            ChromeFocusTarget::ViewportNode(node_id) => {
-                if snapshot
-                    .viewport_subtree
-                    .as_ref()
-                    .is_some_and(|subtree| subtree.nodes.contains_key(&node_id))
-                {
-                    Self::viewport_node_id(node_id)
-                } else {
-                    Self::WEB_VIEWPORT_NODE_ID
-                }
-            }
-            ChromeFocusTarget::SafetyPromptAction(index) => {
-                if let Some(prompt) = &snapshot.safety_prompt {
-                    if index < prompt.actions.len() {
-                        Self::safety_prompt_action_node_id(index)
-                    } else {
-                        Self::SAFETY_PROMPT_NODE_ID
-                    }
-                } else {
-                    Self::ROOT_NODE_ID
-                }
-            }
-            ChromeFocusTarget::BackButton => Self::BACK_BUTTON_NODE_ID,
-            ChromeFocusTarget::ForwardButton => Self::FORWARD_BUTTON_NODE_ID,
-            ChromeFocusTarget::ReloadStopButton => Self::RELOAD_STOP_BUTTON_NODE_ID,
-            ChromeFocusTarget::NewTabButton => Self::NEW_TAB_BUTTON_NODE_ID,
-            ChromeFocusTarget::BookmarksDrawer => {
-                if snapshot.active_drawer == Some(BrowserDrawerKind::Bookmarks) {
-                    Self::BOOKMARKS_DRAWER_NODE_ID
-                } else {
-                    Self::ROOT_NODE_ID
-                }
-            }
-            ChromeFocusTarget::HistoryDrawer => {
-                if snapshot.active_drawer == Some(BrowserDrawerKind::History) {
-                    Self::HISTORY_DRAWER_NODE_ID
-                } else {
-                    Self::ROOT_NODE_ID
-                }
-            }
-            ChromeFocusTarget::DownloadsDrawer => {
-                if snapshot.active_drawer == Some(BrowserDrawerKind::Downloads) {
-                    Self::DOWNLOADS_DRAWER_NODE_ID
-                } else {
-                    Self::ROOT_NODE_ID
-                }
-            }
-            ChromeFocusTarget::AiInspectorPanel => {
-                if snapshot.active_drawer == Some(BrowserDrawerKind::AiInspector) {
-                    Self::AI_INSPECTOR_PANEL_NODE_ID
-                } else {
-                    Self::ROOT_NODE_ID
-                }
-            }
-            ChromeFocusTarget::ActionLogPanel => {
-                if snapshot.active_drawer == Some(BrowserDrawerKind::ActionLog) {
-                    Self::ACTION_LOG_PANEL_NODE_ID
-                } else {
-                    Self::ROOT_NODE_ID
-                }
-            }
-            ChromeFocusTarget::TabContextPanel => {
-                if snapshot
-                    .tab_context
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.panel_open)
-                {
-                    Self::TAB_CONTEXT_PANEL_NODE_ID
-                } else {
-                    Self::ROOT_NODE_ID
-                }
-            }
-            ChromeFocusTarget::SafetyPromptMessageInput => {
-                if let Some(prompt) = &snapshot.safety_prompt {
-                    if prompt.pre_auth_details.is_some()
-                        || prompt.agent_message.is_some()
-                        || !prompt.human_message_draft.is_empty()
-                    {
-                        Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID
-                    } else {
-                        Self::SAFETY_PROMPT_NODE_ID
-                    }
-                } else {
-                    Self::ROOT_NODE_ID
-                }
-            }
         }
     }
 
@@ -848,7 +888,7 @@ impl AccessKitBridge {
 
 impl AccessibilityBridge for AccessKitBridge {
     fn publish(&mut self, snapshot: AccessibilitySnapshot) {
-        let update = Self::build_tree_update(&snapshot);
+        let update = self.build_tree_update_for_bridge(&snapshot);
         self.updates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

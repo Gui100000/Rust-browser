@@ -1,5 +1,6 @@
 //! Toolkit-agnostic [`UiShell`] trait and state-only [`HeadlessUiShell`] implementation.
 
+mod accessibility_actions;
 mod drawers;
 mod input_routing;
 mod state;

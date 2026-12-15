@@ -18,6 +18,8 @@ pub mod accessibility;
 pub mod chrome;
 /// Collapsible right-hand drawers (Settings, Bookmarks, History, Downloads, AI Inspector, Action Log).
 pub mod drawers;
+/// Desktop `egui` keyboard shortcut, Tab/Shift+Tab focus cycle, and Escape dismissal router.
+pub(crate) mod keyboard;
 /// Right-hand collapsible Post-Capture Media Editor and File Metadata Inspector drawers.
 pub(crate) mod media_and_metadata;
 /// Thread-safe [`WgpuHostProxy`] and single-use `winit 0.30` desktop event-loop runner.
@@ -44,18 +46,20 @@ use crate::host::{
 };
 use crate::shell::HeadlessUiShell;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use self::accessibility::WinitAccessKitSink;
 pub use self::accessibility::{
     AccessKitForwardingSink, DesktopAccessKitAdapter, RecordingAccessKitSink,
 };
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use self::accessibility::{RecordedWindowEvent, WinitAccessKitSink};
 pub use self::chrome::{
     ChromeRenderAction, ChromeRenderResult, apply_desktop_theme, render_desktop_chrome,
 };
 pub use self::drawers::ChromeDrawerInputState;
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 pub(crate) use self::runner::should_dispatch_frame_actions;
-pub use self::runner::{DesktopLoopCallbackEvent, WgpuHostProxy};
+pub use self::runner::{
+    DesktopLoopCallbackEvent, WgpuHostProxy, translate_accesskit_action_request,
+};
 pub use self::viewport::{ViewportSurfaceBinding, ViewportTextureStore};
 
 /// Maximum number of recorded [`UiHostEvent`] values retained in [`WgpuEguiUiHost`]'s ring buffer.
@@ -328,6 +332,9 @@ impl WgpuEguiUiHost {
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             render_result = render_desktop_chrome(ui, shell, attachment, binding, drawer_state);
         });
+        let _ = self
+            .accesskit_adapter
+            .update_chrome_bounds_if_attached(&render_result.chrome_bounds, shell);
         let _ = self.accesskit_adapter.flush_pending();
         (full_output, render_result)
     }
@@ -483,7 +490,7 @@ impl WgpuEguiUiHost {
                 f64::from(viewport.width.max(320)),
                 f64::from(viewport.height.max(240)),
             ))
-            .with_visible(true);
+            .with_visible(false);
         let window = std::sync::Arc::new(
             event_loop
                 .create_window(attrs)
@@ -559,6 +566,7 @@ impl WgpuEguiUiHost {
         let _ = self
             .accesskit_adapter
             .attach_accessibility_adapter(shell, Box::new(accesskit_sink));
+        window.set_visible(true);
 
         self.gpu_surface = Some(DesktopGpuSurface {
             window,
@@ -604,6 +612,9 @@ impl WgpuEguiUiHost {
 
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
+        let _ = self
+            .accesskit_adapter
+            .update_chrome_bounds_if_attached(&render_result.chrome_bounds, shell);
         let _ = self.accesskit_adapter.flush_pending();
 
         let clipped_primitives = self

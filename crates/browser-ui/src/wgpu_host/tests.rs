@@ -848,3 +848,611 @@ fn wgpu_host_handle_window_resized_updates_viewport_and_invokes_callback() {
         }
     );
 }
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn desktop_accesskit_forwards_window_events_and_dispatches_actions() {
+    use crate::accessibility::{
+        AccessKitBridge, ChromeFocusTarget, ViewportAccessibilityNode,
+        ViewportAccessibilitySubtree, ViewportNodeRole,
+    };
+    use crate::browsing::BrowserControlCommand;
+    use crate::input::{AccessibilityActionKind, InputOutcome, ShellActionCommand, UiCommand};
+    use crate::safety_prompt::SafetyPromptModel;
+    use browser_core::{InMemoryTabManager, TabManager, TaintDecision};
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let mut tabs = InMemoryTabManager::new("ak-actions");
+    let tab_a = tabs.create_tab("https://example.org/a").expect("tab a");
+    let tab_b = tabs.create_tab("https://example.org/b").expect("tab b");
+    shell.sync_tabs(&tabs.list_tabs());
+
+    let mut nodes = std::collections::BTreeMap::new();
+    nodes.insert(
+        7,
+        ViewportAccessibilityNode::new(7, ViewportNodeRole::Button, "Submit"),
+    );
+    shell.mount_viewport_accessibility(ViewportAccessibilitySubtree {
+        url: "https://example.org/a".to_owned(),
+        title: "Test".to_owned(),
+        root_ids: vec![7],
+        nodes,
+        focus_order: vec![7],
+        focused_node_id: None,
+        viewport_rect: None,
+        scale_factor: 1.0,
+        lang: "en-US".to_owned(),
+    });
+
+    use crate::wgpu_host::accessibility::RecordingAccessKitSink;
+
+    // Attach recording sink and verify WindowEvent forwarding.
+    let _ = host
+        .accesskit_adapter_mut()
+        .attach_accessibility_adapter(&mut shell, Box::new(RecordingAccessKitSink::new()));
+
+    let focus_ev = winit::event::WindowEvent::Focused(true);
+    let resize_ev = winit::event::WindowEvent::Resized(winit::dpi::PhysicalSize::new(1440, 900));
+    let move_ev = winit::event::WindowEvent::Moved(winit::dpi::PhysicalPosition::new(40, 60));
+    host.accesskit_adapter_mut()
+        .process_window_event(None, &focus_ev);
+    host.accesskit_adapter_mut()
+        .process_window_event(None, &resize_ev);
+    host.accesskit_adapter_mut()
+        .process_window_event(None, &move_ev);
+
+    // Chrome URL bar SetValue
+    let set_url_req = accesskit::ActionRequest {
+        action: accesskit::Action::SetValue,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::URL_BAR_NODE_ID,
+        data: Some(accesskit::ActionData::Value("https://rust-lang.org".into())),
+    };
+    let outcome = host.handle_accesskit_action_request(&mut shell, &set_url_req);
+    assert_eq!(
+        outcome,
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::UrlBar
+        }
+    );
+    assert_eq!(shell.url_bar().value, "https://rust-lang.org");
+
+    // Chrome New Tab Click
+    let new_tab_req = accesskit::ActionRequest {
+        action: accesskit::Action::Click,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::NEW_TAB_BUTTON_NODE_ID,
+        data: None,
+    };
+    let _ = host.handle_accesskit_action_request(&mut shell, &new_tab_req);
+    assert!(
+        shell
+            .drain_shell_commands()
+            .contains(&ShellActionCommand::BrowserControl(
+                BrowserControlCommand::NewTab
+            ))
+    );
+
+    // Tab item Click -> SelectTab queued as ShellActionCommand::Core
+    let tab_click_req = accesskit::ActionRequest {
+        action: accesskit::Action::Click,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::tab_node_id(tab_b),
+        data: None,
+    };
+    let tab_outcome = host.handle_accesskit_action_request(&mut shell, &tab_click_req);
+    assert_eq!(
+        tab_outcome,
+        InputOutcome::Command(UiCommand::SelectTab { tab_id: tab_b })
+    );
+    assert!(
+        shell
+            .drain_shell_commands()
+            .contains(&ShellActionCommand::Core(UiCommand::SelectTab {
+                tab_id: tab_b
+            }))
+    );
+
+    // Viewport node Click -> ActivateViewportNode queued
+    let vp_click_req = accesskit::ActionRequest {
+        action: accesskit::Action::Click,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::viewport_node_id(7),
+        data: None,
+    };
+    let vp_outcome = host.handle_accesskit_action_request(&mut shell, &vp_click_req);
+    assert_eq!(
+        vp_outcome,
+        InputOutcome::Command(UiCommand::ActivateViewportNode { node_id: 7 })
+    );
+    assert!(
+        shell
+            .drain_shell_commands()
+            .contains(&ShellActionCommand::Core(UiCommand::ActivateViewportNode {
+                node_id: 7
+            }))
+    );
+
+    // Viewport node SetValue -> PerformViewportAccessibilityAction queued
+    let vp_val_req = accesskit::ActionRequest {
+        action: accesskit::Action::SetValue,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::viewport_node_id(7),
+        data: Some(accesskit::ActionData::Value("typed".into())),
+    };
+    let vp_val_outcome = host.handle_accesskit_action_request(&mut shell, &vp_val_req);
+    assert_eq!(
+        vp_val_outcome,
+        InputOutcome::Command(UiCommand::PerformViewportAccessibilityAction {
+            node_id: 7,
+            action: AccessibilityActionKind::SetValue {
+                value: "typed".to_owned()
+            }
+        })
+    );
+    let _ = shell.drain_shell_commands();
+
+    // Modal safety prompt fail-closed containment: background tab/chrome actions rejected,
+    // while safety prompt message SetValue and action Click succeed.
+    let prompt = SafetyPromptModel::from_taint_decision(
+        &TaintDecision::RequireHumanApproval {
+            reason: "untrusted form".to_owned(),
+        },
+        "dom:form#checkout",
+    )
+    .expect("prompt");
+    shell.open_safety_prompt(prompt);
+
+    let bg_tab_req = accesskit::ActionRequest {
+        action: accesskit::Action::Click,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::tab_node_id(tab_a),
+        data: None,
+    };
+    assert_eq!(
+        host.handle_accesskit_action_request(&mut shell, &bg_tab_req),
+        InputOutcome::Unhandled
+    );
+    assert_eq!(
+        host.handle_accesskit_action_request(&mut shell, &vp_click_req),
+        InputOutcome::Unhandled
+    );
+
+    let prompt_msg_req = accesskit::ActionRequest {
+        action: accesskit::Action::SetValue,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
+        data: Some(accesskit::ActionData::Value("Use sandbox card".into())),
+    };
+    let msg_outcome = host.handle_accesskit_action_request(&mut shell, &prompt_msg_req);
+    assert!(matches!(
+        msg_outcome,
+        InputOutcome::SafetyPromptMessageUpdated { valid: true, .. }
+    ));
+
+    let prompt_action_req = accesskit::ActionRequest {
+        action: accesskit::Action::Click,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::safety_prompt_action_node_id(0),
+        data: None,
+    };
+    let resolve_outcome = host.handle_accesskit_action_request(&mut shell, &prompt_action_req);
+    assert!(matches!(
+        resolve_outcome,
+        InputOutcome::Command(UiCommand::ResolveSafetyPrompt { .. })
+    ));
+    assert!(shell.active_safety_prompt().is_none());
+}
+
+#[test]
+fn desktop_chrome_captures_live_bounds_only_when_accessibility_attached() {
+    use crate::accessibility::AccessKitBridge;
+    use crate::wgpu_host::accessibility::RecordingAccessKitSink;
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+
+    // Detached: chrome_bounds stays empty (zero per-frame allocations).
+    shell.detach_accessibility_adapter();
+    let raw_detached = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..egui::RawInput::default()
+    };
+    let (mut out_detached, detached_res) = host.render_chrome_frame(&mut shell, raw_detached);
+    out_detached.textures_delta.clear();
+    assert!(detached_res.chrome_bounds.is_empty());
+
+    // Attached: live bounds captured and forwarded to AccessKitBridge.
+    let _ = host
+        .accesskit_adapter_mut()
+        .attach_accessibility_adapter(&mut shell, Box::new(RecordingAccessKitSink::new()));
+    let mut raw_attached = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..egui::RawInput::default()
+    };
+    raw_attached.viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            native_pixels_per_point: Some(2.0),
+            ..egui::ViewportInfo::default()
+        },
+    );
+    let (mut out_attached, attached_res) = host.render_chrome_frame(&mut shell, raw_attached);
+    out_attached.textures_delta.clear();
+    assert!(
+        attached_res
+            .chrome_bounds
+            .contains_key(&AccessKitBridge::ROOT_NODE_ID)
+    );
+    assert!(
+        attached_res
+            .chrome_bounds
+            .contains_key(&AccessKitBridge::URL_BAR_NODE_ID)
+    );
+    assert!(
+        attached_res
+            .chrome_bounds
+            .contains_key(&AccessKitBridge::EMERGENCY_STOP_NODE_ID)
+    );
+    assert!(
+        attached_res
+            .chrome_bounds
+            .contains_key(&AccessKitBridge::WEB_VIEWPORT_NODE_ID)
+    );
+    let url_bounds = attached_res.chrome_bounds[&AccessKitBridge::URL_BAR_NODE_ID];
+    assert!(url_bounds.width > 0.0 && url_bounds.height > 0.0);
+    assert!(host.accesskit_adapter().forwarded_count() >= 2);
+}
+
+#[test]
+fn desktop_keyboard_router_handles_shortcuts_remapping_disabling_and_mac_cmd() {
+    use crate::accessibility::ChromeFocusTarget;
+    use crate::browsing::{BrowserControlCommand, BrowserDrawerKind};
+    use crate::input::{ShellActionCommand, ShortcutAction, ShortcutBinding};
+    use crate::wgpu_host::chrome::ChromeRenderResult;
+
+    fn key_frame(
+        host: &mut WgpuEguiUiHost,
+        shell: &mut HeadlessUiShell,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> ChromeRenderResult {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..egui::RawInput::default()
+        };
+        let (mut out, res) = host.render_chrome_frame(shell, raw);
+        out.textures_delta.clear();
+        res
+    }
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..egui::Modifiers::NONE
+    };
+    let ctrl_shift = egui::Modifiers {
+        ctrl: true,
+        shift: true,
+        command: true,
+        ..egui::Modifiers::NONE
+    };
+    let alt = egui::Modifiers {
+        alt: true,
+        ..egui::Modifiers::NONE
+    };
+    let mac_cmd = egui::Modifiers {
+        mac_cmd: true,
+        command: true,
+        ..egui::Modifiers::NONE
+    };
+
+    // Ctrl+L focuses URL bar
+    shell.set_focus(ChromeFocusTarget::WebViewport);
+    let _ = key_frame(&mut host, &mut shell, egui::Key::L, ctrl);
+    assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+
+    // Cmd+B (macOS alias) focuses the tab sidebar tree
+    let _ = key_frame(&mut host, &mut shell, egui::Key::B, mac_cmd);
+    assert_eq!(
+        shell.focus_state().active_target,
+        ChromeFocusTarget::TabTree
+    );
+
+    // Ctrl+T queues NewTab, Ctrl+W queues CloseTab, Ctrl+R queues Reload, Ctrl+Shift+S queues StopLoading
+    shell.set_navigation_state(crate::browsing::TabNavigationState {
+        can_go_back: true,
+        can_go_forward: true,
+        is_loading: false,
+    });
+    let _ = key_frame(&mut host, &mut shell, egui::Key::T, ctrl);
+    let _ = key_frame(&mut host, &mut shell, egui::Key::W, ctrl);
+    let _ = key_frame(&mut host, &mut shell, egui::Key::R, ctrl);
+    let _ = key_frame(&mut host, &mut shell, egui::Key::S, ctrl_shift);
+    let _ = key_frame(&mut host, &mut shell, egui::Key::ArrowLeft, alt);
+    let _ = key_frame(&mut host, &mut shell, egui::Key::ArrowRight, alt);
+    let cmds = shell.drain_shell_commands();
+    assert!(cmds.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::NewTab
+    )));
+    assert!(cmds.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::ReloadPage
+    )));
+    assert!(cmds.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::StopLoading
+    )));
+    assert!(cmds.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::NavigateBack
+    )));
+    assert!(cmds.contains(&ShellActionCommand::BrowserControl(
+        BrowserControlCommand::NavigateForward
+    )));
+
+    // Drawer toggles clear host-owned settings_open so the toggled drawer renders visibly.
+    host.drawer_state_mut().settings_open = true;
+    let _ = key_frame(&mut host, &mut shell, egui::Key::O, ctrl_shift);
+    assert!(!host.drawer_state_mut().settings_open);
+    assert_eq!(shell.active_drawer(), Some(BrowserDrawerKind::Bookmarks));
+
+    let _ = key_frame(&mut host, &mut shell, egui::Key::H, ctrl);
+    assert_eq!(shell.active_drawer(), Some(BrowserDrawerKind::History));
+
+    let _ = key_frame(&mut host, &mut shell, egui::Key::J, ctrl);
+    assert_eq!(shell.active_drawer(), Some(BrowserDrawerKind::Downloads));
+
+    let _ = key_frame(&mut host, &mut shell, egui::Key::I, ctrl_shift);
+    assert_eq!(shell.active_drawer(), Some(BrowserDrawerKind::AiInspector));
+
+    let _ = key_frame(&mut host, &mut shell, egui::Key::L, ctrl_shift);
+    assert_eq!(shell.active_drawer(), Some(BrowserDrawerKind::ActionLog));
+
+    let _ = key_frame(&mut host, &mut shell, egui::Key::C, ctrl_shift);
+    assert!(shell.is_tab_context_panel_open());
+
+    // Ctrl+Shift+Escape triggers EmergencyStop action
+    let stop_res = key_frame(&mut host, &mut shell, egui::Key::Escape, ctrl_shift);
+    assert!(
+        stop_res
+            .actions
+            .contains(&ChromeRenderAction::EmergencyStop)
+    );
+    assert!(shell.emergency_stop_triggered());
+
+    // Remapping and disabling (WCAG 2.2 SC 2.1.4)
+    let mut updated = shell.settings().clone();
+    updated.remap_shortcut(
+        ShortcutAction::NewTab,
+        ShortcutBinding::new("N", true, false, false, false),
+    );
+    updated.disable_shortcut(ShortcutAction::ToggleHistoryDrawer);
+    shell.update_settings(updated);
+    let _ = shell.drain_shell_commands();
+
+    let _ = key_frame(&mut host, &mut shell, egui::Key::T, ctrl);
+    assert!(shell.drain_shell_commands().is_empty());
+    let _ = key_frame(&mut host, &mut shell, egui::Key::N, ctrl);
+    assert!(
+        shell
+            .drain_shell_commands()
+            .contains(&ShellActionCommand::BrowserControl(
+                BrowserControlCommand::NewTab
+            ))
+    );
+    shell.close_drawer();
+    let _ = key_frame(&mut host, &mut shell, egui::Key::H, ctrl);
+    assert_eq!(shell.active_drawer(), None);
+}
+
+#[test]
+fn desktop_keyboard_router_url_typing_tab_cycle_and_escape_restores_focus() {
+    use crate::accessibility::{
+        ChromeFocusTarget, ViewportAccessibilityNode, ViewportAccessibilitySubtree,
+        ViewportNodeRole,
+    };
+    use crate::browsing::BrowserControlCommand;
+    use crate::input::ShellActionCommand;
+    use crate::safety_prompt::SafetyPromptModel;
+    use browser_core::TaintDecision;
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+
+    // Mount a focusable viewport node so Tab cycles through landmarks + viewport without trapping.
+    let mut nodes = std::collections::BTreeMap::new();
+    nodes.insert(
+        42,
+        ViewportAccessibilityNode::new(42, ViewportNodeRole::Button, "Continue"),
+    );
+    shell.mount_viewport_accessibility(ViewportAccessibilitySubtree {
+        url: "https://example.org".to_owned(),
+        title: "Example".to_owned(),
+        root_ids: vec![42],
+        nodes,
+        focus_order: vec![42],
+        focused_node_id: None,
+        viewport_rect: None,
+        scale_factor: 1.0,
+        lang: "en-US".to_owned(),
+    });
+
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..egui::Modifiers::NONE
+    };
+    let screen = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1280.0, 800.0),
+    ));
+
+    fn run_frame(
+        host: &mut WgpuEguiUiHost,
+        shell: &mut HeadlessUiShell,
+        raw: egui::RawInput,
+    ) -> crate::wgpu_host::chrome::ChromeRenderResult {
+        let (mut out, res) = host.render_chrome_frame(shell, raw);
+        out.textures_delta.clear();
+        res
+    }
+
+    // 1. Ctrl+L focuses URL bar; typing unmodified text updates draft; Enter submits NavigateToUrl.
+    let _ = run_frame(
+        &mut host,
+        &mut shell,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![egui::Event::Key {
+                key: egui::Key::L,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+            ..egui::RawInput::default()
+        },
+    );
+    assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+
+    let _ = run_frame(
+        &mut host,
+        &mut shell,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::Text("https://rust-lang.org".to_owned()),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..egui::RawInput::default()
+        },
+    );
+    assert!(shell.drain_shell_commands().iter().any(|cmd| {
+        matches!(
+            cmd,
+            ShellActionCommand::BrowserControl(BrowserControlCommand::NavigateToUrl { url })
+                if url.contains("rust-lang.org")
+        )
+    }));
+
+    // 2. Tab cycles through chrome landmarks and into ViewportNode(42) and back out (no focus trap).
+    let mut visited = Vec::new();
+    for _ in 0..16 {
+        let _ = run_frame(
+            &mut host,
+            &mut shell,
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..egui::RawInput::default()
+            },
+        );
+        visited.push(shell.focus_state().active_target);
+    }
+    assert!(visited.contains(&ChromeFocusTarget::ViewportNode(42)));
+    assert!(visited.contains(&ChromeFocusTarget::UrlBar));
+
+    // 3. Escape dismisses host-owned Settings/Media/Metadata panels and restores previous focus.
+    shell.set_focus(ChromeFocusTarget::UrlBar);
+    host.drawer_state_mut().previous_focus = Some(ChromeFocusTarget::UrlBar);
+    host.drawer_state_mut().settings_open = true;
+    shell.set_focus(ChromeFocusTarget::SettingsPanel);
+    let _ = run_frame(
+        &mut host,
+        &mut shell,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        },
+    );
+    assert!(!host.drawer_state_mut().settings_open);
+    assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+
+    // 4. Escape dismisses safety prompt modal and emits DismissSafetyPrompt.
+    let prompt = SafetyPromptModel::from_taint_decision(
+        &TaintDecision::RequireHumanApproval {
+            reason: "untrusted form".to_owned(),
+        },
+        "dom:form#pay",
+    )
+    .expect("prompt");
+    shell.open_safety_prompt(prompt);
+    let esc_res = run_frame(
+        &mut host,
+        &mut shell,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        },
+    );
+    assert!(
+        esc_res
+            .actions
+            .contains(&ChromeRenderAction::DismissSafetyPrompt)
+    );
+    assert!(shell.active_safety_prompt().is_none());
+    assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+}

@@ -2,7 +2,7 @@
 
 This document is the authoritative English roadmap for **Rust-browser** (`Gui100000/Rust-browser`), defining explicit entry and exit gates for Phases 1 through 6.
 
-> **Current Status:** **Phases 1–2** are **Implemented on `main`**, and core foundations for **Phases 3–5** (9-crate modularization, `--mcp-stdio` CLI, opt-in `web-engine/net` HTTP/HTTPS, `gui-wgpu` desktop host, dual tab context, hardened multi-agent bridge, C-ABI FFI, Android APK shell) are **Merged on `main`** on Rust 2024 (`1.100.1`). GPU viewport, `rmcp`/CDP sockets, desktop scrapers, iOS shell, and **Phase 6** ML remain **Planned**. See [`CHANGELOG.md`](../CHANGELOG.md).
+> **Current Status:** **Phases 1–2** are **Implemented on `main`**, and core foundations for **Phases 3–5** (9-crate modularization, stdio/HTTP MCP & CDP WebSocket servers, opt-in `web-engine/net` + Brotli/charset, `vello_cpu`+`parley` CSS rendering, `gui-wgpu` + AccessKit/keyboard router, C-ABI FFI + Android `AccessibilityNodeProvider` shell) are **Merged on `main`**. GPU viewport, `rmcp`, scrapers, iOS shell, and **Phase 6** ML remain **Planned**. See [`CHANGELOG.md`](../CHANGELOG.md).
 
 ---
 
@@ -12,9 +12,9 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
 | --- | --- | --- | --- |
 | **Phase 1** | **Implemented & Merged on `main`** | All 9 workspace crates | Workspace DAG (Rust 2024 / `1.100.1`), Pure-Rust governance (`deny.toml`), core policies, cross-device boundaries, community health files, and smoke tests. |
 | **Phase 2** | **Implemented & Merged on `main`** | `web-engine`, `file-normalizer` | Pure-Rust HTML/CSS/layout/JS/`wasmi 2.0`/adblock engine, Merkle semantic diffing, Set-of-Mark, 4-channel normalization, bidirectional media format converter, 100% code indentation preservation, and `tantivy` BM25 indexing. |
-| **Phase 3** | **In Progress (Foundations & Stdio CLI Merged)** | `agent-mcp`, `browser-core`, `web-engine`, `file-normalizer`, `media-describer`, `browser-app` | `<1,000`-line modularization & zero prod panics across all 9 crates, opt-in `net` HTTP/HTTPS with SSRF hardening, sans-I/O `GovernanceCore`, `--mcp-stdio` CLI, `WasmiWasiSandbox`, translation, `exact_copy`, media editor/metadata inspector, dual tab context, hardened multi-agent bridge, and adversarial QA suites; `rmcp`/CDP planned. |
-| **Phase 4** | **In Progress (Opt-In `gui-wgpu` Host & UX Merged; GPU Viewport Planned)** | `browser-ui`, `browser-app`, `web-engine` | Opt-in `gui-wgpu` `WgpuEguiUiHost` (`egui 0.38`/`wgpu 30`/`winit 0.30`/AccessKit `0.25.2`), persistent desktop loop & live chrome wiring, `HostBridgeState`, end-to-end CSS `@media` cascade, browsing/pre-auth/dual-context/translation/moderation controls, and WCAG 2.2 accessibility. |
-| **Phase 5** | **In Progress (Consolidation, FFI & Android Shell Merged; Scrapers/iOS Planned)** | `browser-migrator`, `browser-app`, `browser-app-ffi` | `BrowserApp` consolidation onto `PureRustWebEngine`, SQLite 3 B-tree reader, HTML/CSV & encrypted exports, modularized `browser-app-ffi` C-ABI & C99 header, `arm64-v8a` Android APK shell (`android/`), build-artifacts CI, and 8-target mobile cross-check matrix. |
+| **Phase 3** | **In Progress (Foundations, Stdio/HTTP MCP & CDP WS Merged)** | `agent-mcp`, `browser-core`, `web-engine`, `file-normalizer`, `media-describer`, `browser-app` | `<1,000`-line modularization & zero prod panics, opt-in `net` + Brotli/`encoding_rs`, sans-I/O `GovernanceCore`, stdio & loopback HTTP MCP + CDP WebSocket servers, `WasmiWasiSandbox`, unified translation/moderation, `exact_copy`, media editor/metadata, dual context, and adversarial suites; `rmcp` planned. |
+| **Phase 4** | **In Progress (Opt-In `gui-wgpu` Host, AccessKit & CSS Render Merged; GPU Viewport Planned)** | `browser-ui`, `browser-app`, `web-engine` | Opt-in `gui-wgpu` `WgpuEguiUiHost` (`egui 0.38`/`wgpu 30`/`winit 0.30`/AccessKit `0.25.2`), OS AccessKit events/actions & `egui` keyboard/focus router, `vello_cpu`+`parley` CSS styling, HTML `lang`/W3C AccName extraction, `HostBridgeState`, CSS `@media` cascade, and WCAG 2.2 accessibility. |
+| **Phase 5** | **In Progress (Consolidation, FFI & Android Virtual Tree Merged; Scrapers/iOS Planned)** | `browser-migrator`, `browser-app`, `browser-app-ffi` | `BrowserApp` consolidation onto `PureRustWebEngine`, SQLite 3 B-tree reader, HTML/CSV & encrypted exports, modularized `browser-app-ffi` C-ABI & assistive action dispatch, `arm64-v8a` Android APK shell with `AccessibilityNodeProvider` virtual tree (`android/`), and 8-target mobile CI matrix. |
 | **Phase 6** | **Upcoming (Planned)** | `media-describer`, `file-normalizer` | Local Pure-Rust multimodal ML (`candle` + `ocrs` + `symphonia`) for offline image, audio, and video description/transcription. |
 
 ---
@@ -70,7 +70,7 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
 
 ## Phase 3: Concrete MCP/CDP Server, Grounding API & Security Enforcement
 
-**Status:** **In Progress — Core Foundations, Live Pure-Rust MCP Stdio CLI & Opt-In HTTP/HTTPS Transport Implemented on `main`; Concrete `rmcp`/CDP Transports Planned**
+**Status:** **In Progress — Core Foundations, Stdio/Loopback HTTP MCP & CDP WebSocket Servers, and Opt-In HTTP/HTTPS Transport Implemented on `main`; `rmcp` Transport & Production TLS Gate Planned**
 
 ### Entry Gate
 - Phase 2 exit gate satisfied on `main`.
@@ -83,22 +83,21 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
   - Modularized all 9 crates to `<1,000` production lines per module with zero production `.unwrap()`/`.expect()`/`panic!()`, keeping `Cargo Deny` green across all features.
 - **MCP Orchestration, Sans-I/O Governance, WASI & Multi-Agent Bridge (`web-engine`, `agent-mcp`, `browser-app`):**
   - Sans-I/O `GovernanceCore` powering `SharedStateOrchestrator` and 100%-parity per-tab `AsyncSharedStateOrchestrator` with fine-grained lock splitting and off-lock preparation.
-  - Pure-Rust zero-dependency JSON-RPC 2.0 / MCP `2026-07-28` stdio server (`stdio_transport.rs`) wired live into `browser-app` CLI (`--mcp-stdio`, `--mcp-framing`, `--help`) with fail-closed `max_trust_level` ceiling and server-side actor binding.
-  - Pure-Rust `WasmiWasiSandbox` wired end-to-end in `browser-app`, plus MCP `2026-07-28` handoff tickets, Zero-Token Sleep `HandoffWaitGate`, and `Arc<SemanticGraph>` rollback checkpoints.
+  - Pure-Rust zero-dependency JSON-RPC 2.0 / MCP `2026-07-28` stdio server (`stdio_transport.rs`) wired into `browser-app` CLI, plus hardened loopback Streamable-HTTP MCP (`http_transport/`) and RFC 6455 CDP WebSocket (`cdp_server/`) servers with resource subscriptions.
+  - Pure-Rust `WasmiWasiSandbox` wired end-to-end in `browser-app`, plus MCP `2026-07-28` handoff tickets, Zero-Token Sleep `HandoffWaitGate`, unified `BrowserApp` moderation/translation orchestration, and `Arc<SemanticGraph>` rollback checkpoints.
   - Hardened `MultiAgentBridge` (text-only chat controls, 10k-char cap, 1 msg/sec rate limit, spam bans, trust clamping, `ActorIdentity` binding, secret redaction, Unicode bidi/zero-width rejection) and fail-closed `SessionHandoffWorkspace::save_packet`.
-  - Opt-in 100% Pure-Rust HTTP/1.1 & HTTPS transport layer (`web-engine/src/net/`, `feature = "net"` with `rustls 0.23` + `rustls-rustcrypto` + `webpki-roots`, SSRF/DNS-rebinding protection, and bounded `miniz_oxide` decompression).
+  - Opt-in 100% Pure-Rust HTTP/1.1 & HTTPS transport layer (`web-engine/src/net/`, `feature = "net"` with `rustls 0.23` + `rustls-rustcrypto` + `webpki-roots`, SSRF/DNS-rebinding protection, bounded `miniz_oxide` + Brotli decompression, and `encoding_rs` charset-aware HTML decoding).
 - **Visual Grounding, Capture, Translation & Media Conversion (`web-engine`, `file-normalizer`, `media-describer`):**
-  - GPU-free CPU PNG/SoM rasterizer with compressed `miniz_oxide` PNG codec and static-frame deduplication, viewport video recorder, and granular capture profiles.
-  - Pure-Rust web page translation (`translation/`) with agent translation overrides, `exact_copy.rs` (100% indentation, non-rendering char markers, confined `>10k`-char auto-export), and functional/visual `site_description/`.
+  - GPU-free CPU PNG/SoM rasterizer with compressed `miniz_oxide` PNG codec, opt-in `vello_cpu` + `parley` vector renderer painting real CSS visual styling, viewport video recorder, and granular capture profiles.
+  - Pure-Rust web page translation (`translation/`) with live providers & agent overrides, HTML `lang` + W3C AccName + `aria-describedby` semantic extraction, `exact_copy.rs`, and functional/visual `site_description/`.
   - Zero-panic audited bidirectional media `converter/`, `PostCaptureMediaEditor` (`media_editor/`), `FileMetadataInspector` (`metadata/` with format-spoofing detection), persistent worker-thread `BoaJsRuntime`, and normalization/Merkle diff fast paths.
 - **Security, Compliance, Browsing Stores & Adversarial QA (`browser-core`, `agent-mcp`, `browser-app`):**
-  - Non-pausable `AuditSink`/`FileAuditSink`, `AgentDisclosure`, `RightsPolicyEvaluator` (`robots.txt`/TDM opt-out), BYOK `ApiKeyVault`/`TaintGuardedVault`, and Pure-Rust `TlsProviderProfile` ([ADR 0005](./adr/0005-tls-crypto-provider-policy.md)).
+  - Non-pausable `AuditSink`/`FileAuditSink`, `AgentDisclosure`, `RightsPolicyEvaluator` (`robots.txt`/TDM opt-out), BYOK `ApiKeyVault`/`TaintGuardedVault`, opt-in `redb`/OS keyring persistence, and Pure-Rust `TlsProviderProfile` ([ADR 0005](./adr/0005-tls-crypto-provider-policy.md)).
   - Per-tab navigation history, hardened `BookmarkStore`/`BrowsingHistoryStore`/`DownloadRegistry`, segmented `action_log/`, granular pre-auth/OAuth with bidirectional 1,000-char messages, `TabContextMode::DualIsolated` default ON, and WASI/terminal HITL boundaries.
-  - Hardened IPv6 SSRF classifiers in `browser-core` and `web-engine`, refreshed built-in Modern Web Guidance `SKILL.md` profiles, and black-box adversarial security, Red-Team, sync/async parity, and E2E test suites across all 9 workspace crates.
+  - Hardened IPv6 SSRF classifiers in `browser-core` and `web-engine`, refreshed built-in Modern Web Guidance `SKILL.md` profiles, and adversarial security suites across all 9 crates (including HTTP MCP/CDP, `media-describer` OCR/candle, and `browser-core` persistence/keyring/vault).
 
 ### Remaining Planned Scope
-- Wire concrete `rmcp` v2.2+ transport in `agent-mcp` with live **MCP Elicitation** and **Resource Subscriptions**.
-- Implement live CDP WebSocket/JSON-RPC bridge (`CdpBridge`) and headless CLI/HTTP Web Search Grounding endpoint (`GroundingEndpoint`) backed by `PureRustWebEngine` and `UniversalNormalizer`.
+- Wire concrete `rmcp` v2.2+ transport in `agent-mcp` alongside the Pure-Rust stdio and loopback Streamable-HTTP MCP servers, and expose headless CLI/HTTP Web Search Grounding (`GroundingEndpoint`).
 - Wire `web-engine/net` outbound HTTPS/TLS transport into default/production-audited TLS profiles per [ADR 0005](./adr/0005-tls-crypto-provider-policy.md).
 
 ### Exit Gate
@@ -123,8 +122,8 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
   - Core browsing controls, granular pre-auth prompts, per-tab dual context controls (`AccessKit` `NodeId(19..=23)`), agent translation override & multi-agent chat moderation controls (`NodeId(24..=28)`), AI inspector/rollback, and segmented action log viewer.
   - Responsive Desktop/Tablet/Phone Portrait & Landscape ergonomics verified by adversarial UX, WCAG 2.2, and Unicode fuzzing suites.
 - **Unified Accessibility & CSS `@media` Cascade (`browser-ui`, `browser-app`, `web-engine`):**
-  - Pure-Rust CSS `@media` query parsing wired end-to-end across `PureRustWebEngine`, `browser-app`, and `browser-app-ffi` (`browser_app_set_media_preferences`) for responsive viewport and WCAG 2.2 preferences.
-  - Unified `AccessKitBridge` (`0.25.2`) chrome+viewport bridge, `prefers_reduced_motion`, `font_scale`, BCP 47 `lang`, and HiDPI `scale_factor` propagation.
+  - Pure-Rust CSS `@media` query parsing wired end-to-end across `PureRustWebEngine`, `browser-app`, and `browser-app-ffi` (`browser_app_set_media_preferences`), plus HTML `lang` preservation, W3C AccName computation, and `aria-describedby` extraction.
+  - Unified `AccessKitBridge` (`0.25.2`) chrome+viewport bridge with live `egui` chrome bounds, `accesskit_winit` OS `WindowEvent`/`ActionRequested` dispatch, frame-level `egui` keyboard/focus router, `prefers_reduced_motion`, `font_scale`, BCP 47 `lang`, and HiDPI `scale_factor`.
 
 ### Remaining Planned Scope
 - Integrate GPU-accelerated web viewport rendering (`anyrender_vello`/`blitz-dom`) with zero-copy `TextureHandleId` composition into `WgpuEguiUiHost`.
@@ -148,8 +147,8 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
 - **Modularized Pure-Rust Migration Parsers & Encrypted Exports (`browser-migrator`):**
   - Zero-dependency, `#![forbid(unsafe_code)]`, read-only SQLite 3 B-tree page & record parser (`sqlite_reader/`), Netscape HTML & RFC 4180 CSV import/export (`formats.rs`), Argon2id+XChaCha20Poly1305 encrypted exports (`portable/`), and `desktop/` profile scaffolding.
 - **Mobile Host Embedding, Android APK Packaging & Cross-Compilation CI (`browser-app-ffi`, `android/`):**
-  - Modularized panic-safe Pure-Rust C-ABI FFI crate (`rlib`/`staticlib`/`cdylib`) with checked-in C99 header (`include/browser_app_ffi.h`) covering tabs, viewport/safe-area, overlay dismissal, handoff, pre-auth, dual context, translation overrides, WCAG 2.2 snapshots, and `@media` preferences.
-  - Installable `arm64-v8a` Android `.apk` packaging shell (`android/` with JNI `browser_jni.c`, `BrowserFfiBridge.kt`, `MainActivity.kt`), on-demand build-artifacts CI workflow, and 8-target Android/iOS/ARM64 cross-check matrix.
+  - Modularized panic-safe Pure-Rust C-ABI FFI crate (`rlib`/`staticlib`/`cdylib`) with C99 header (`include/browser_app_ffi.h`) covering tabs, viewport/safe-area, overlay dismissal, handoff, pre-auth, dual context, translation, WCAG 2.2 snapshots, assistive action dispatch (`browser_app_dispatch_accessibility_action`), and `@media` preferences.
+  - Installable `arm64-v8a` Android `.apk` packaging shell (`android/` with JNI `browser_jni.c`, `BrowserFfiBridge.kt`, `AccessibleViewportView.kt` `AccessibilityNodeProvider` virtual tree, `MainActivity.kt`), on-demand build-artifacts CI, and 8-target mobile cross-check matrix.
 
 ### Remaining Planned Scope
 - Implement concrete desktop profile detection and bidirectional import/export in `browser-migrator` (gated behind `desktop-profiles`) for the top 25–30 browsers across Linux, Windows, and macOS (Chromium family, Gecko/Firefox family, WebKit/other).

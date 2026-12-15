@@ -41,6 +41,7 @@ jobs:
     name: Validate Prerelease Manifest
     runs-on: ubuntu-latest
     outputs:
+      target_sha: ${{ steps.validate.outputs.target_sha }}
       version: ${{ steps.validate.outputs.version }}
       publish_windows: ${{ steps.validate.outputs.publish_windows }}
       windows_tag: ${{ steps.validate.outputs.windows_tag }}
@@ -58,6 +59,11 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PUBLISH_WINDOWS: ${{ inputs.publish_windows }}
           INPUT_PUBLISH_ANDROID: ${{ inputs.publish_android }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_SAME_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -65,6 +71,7 @@ jobs:
           import os
           import pathlib
           import re
+          import subprocess
           import sys
 
           manifest_path = pathlib.Path(".github/prerelease-manifest.json")
@@ -133,7 +140,35 @@ jobs:
                   f"ERROR: windows.tag and android.tag must be distinct (both are {resolved['windows']['tag']!r})"
               )
 
-          event_name = os.environ.get("EVENT_NAME", "")
+          event_name = os.environ.get("EVENT_NAME", "").strip()
+          pr_same_repo = os.environ.get("PR_SAME_REPO", "").strip().lower() == "true"
+          pr_author = os.environ.get("PR_AUTHOR", "").strip()
+          authorized_pr_authors = ("google-labs-stitch[bot]", "Gui100000")
+
+          allow_publish = (
+              event_name in ("push", "workflow_dispatch")
+              or (
+                  event_name == "pull_request"
+                  and pr_same_repo
+                  and pr_author in authorized_pr_authors
+              )
+          )
+
+          if event_name == "pull_request" and allow_publish:
+              subprocess.run(
+                  ["git", "fetch", "origin", "main", "--depth=1"],
+                  check=True,
+              )
+              target_sha = subprocess.check_output(
+                  ["git", "rev-parse", "FETCH_HEAD"],
+                  text=True,
+              ).strip()
+          else:
+              target_sha = os.environ.get("GITHUB_SHA", "").strip()
+
+          if not target_sha:
+              raise SystemExit("ERROR: Failed to resolve target_sha")
+
           if event_name == "workflow_dispatch":
               raw_win = os.environ.get("INPUT_PUBLISH_WINDOWS", "").strip().lower()
               raw_and = os.environ.get("INPUT_PUBLISH_ANDROID", "").strip().lower()
@@ -147,7 +182,37 @@ jobs:
               publish_windows = resolved["windows"]["enabled"]
               publish_android = resolved["android"]["enabled"]
 
+          if not allow_publish:
+              publish_windows = False
+              publish_android = False
+          else:
+              repo = os.environ.get("REPO", "").strip()
+              if repo:
+                  for platform, enabled in (
+                      ("windows", publish_windows),
+                      ("android", publish_android),
+                  ):
+                      if not enabled:
+                          continue
+                      tag = resolved[platform]["tag"]
+                      probe = subprocess.run(
+                          ["gh", "release", "view", tag, "--repo", repo],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL,
+                          check=False,
+                      )
+                      if probe.returncode == 0:
+                          print(
+                              f"Release {tag} already exists on {repo}; "
+                              f"skipping {platform} build and publish."
+                          )
+                          if platform == "windows":
+                              publish_windows = False
+                          else:
+                              publish_android = False
+
           outputs = {
+              "target_sha": target_sha,
               "version": version,
               "publish_windows": "true" if publish_windows else "false",
               "windows_tag": resolved["windows"]["tag"],
@@ -171,11 +236,13 @@ jobs:
   build-windows:
     name: Build Windows x86_64 Prerelease
     needs: validate-manifest
-    if: github.event_name != 'pull_request' && needs.validate-manifest.outputs.publish_windows == 'true'
+    if: needs.validate-manifest.outputs.publish_windows == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate-manifest.outputs.target_sha }}
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -570,7 +637,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          TARGET_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ needs.validate-manifest.outputs.target_sha }}
           VERSION: ${{ needs.validate-manifest.outputs.version }}
           TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
           TITLE: ${{ needs.validate-manifest.outputs.windows_title }}
@@ -633,11 +700,13 @@ jobs:
   build-android-ffi:
     name: Build Android ARM64 FFI
     needs: validate-manifest
-    if: github.event_name != 'pull_request' && needs.validate-manifest.outputs.publish_android == 'true'
+    if: needs.validate-manifest.outputs.publish_android == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate-manifest.outputs.target_sha }}
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -701,6 +770,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate-manifest.outputs.target_sha }}
 
       - name: Download Android FFI staging artifact
         uses: actions/download-artifact@v8
@@ -899,7 +970,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          TARGET_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ needs.validate-manifest.outputs.target_sha }}
           VERSION: ${{ needs.validate-manifest.outputs.version }}
           TAG: ${{ needs.validate-manifest.outputs.android_tag }}
           TITLE: ${{ needs.validate-manifest.outputs.android_title }}

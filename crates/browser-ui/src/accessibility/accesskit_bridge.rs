@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use browser_core::TabId;
+use browser_core::{TabId, default_ui_language, sanitize_display_text, validate_bcp47_tag};
 
 use crate::browsing::BrowserDrawerKind;
 
@@ -431,12 +431,23 @@ impl AccessKitBridge {
         let mut viewport_node = accesskit::Node::new(accesskit::Role::Document);
         viewport_node.add_action(accesskit::Action::Focus);
         if let Some(subtree) = &snapshot.viewport_subtree {
-            if subtree.title.trim().is_empty() {
+            let clean_title = sanitize_display_text(&subtree.title, 512);
+            if clean_title.is_empty() {
                 viewport_node.set_label("Web content");
             } else {
-                viewport_node.set_label(subtree.title.clone());
+                viewport_node.set_label(clean_title);
             }
-            viewport_node.set_language(subtree.lang.clone());
+            let snapshot_lang = if validate_bcp47_tag(&snapshot.lang) {
+                snapshot.lang.clone()
+            } else {
+                default_ui_language()
+            };
+            let subtree_lang = if validate_bcp47_tag(subtree.lang.trim()) {
+                subtree.lang.trim().to_owned()
+            } else {
+                snapshot_lang
+            };
+            viewport_node.set_language(subtree_lang.clone());
             if let Some(bounds) = chrome_bounds.and_then(|map| map.get(&Self::WEB_VIEWPORT_NODE_ID))
             {
                 viewport_node.set_bounds(bounds.to_accesskit_rect());
@@ -455,8 +466,9 @@ impl AccessKitBridge {
             let mut attached_roots = Vec::new();
             let mut seen_roots = HashSet::new();
             for &root_id in &subtree.root_ids {
-                if subtree.nodes.contains_key(&root_id) && seen_roots.insert(root_id) {
-                    attached_roots.push(Self::viewport_node_id(root_id));
+                let ak_root_id = Self::viewport_node_id(root_id);
+                if subtree.nodes.contains_key(&root_id) && seen_roots.insert(ak_root_id) {
+                    attached_roots.push(ak_root_id);
                 }
             }
             if !attached_roots.is_empty() {
@@ -464,23 +476,34 @@ impl AccessKitBridge {
             }
             nodes.push((Self::WEB_VIEWPORT_NODE_ID, viewport_node));
 
+            let mut seen_viewport_ak_ids = HashSet::new();
             for (&node_id, vp_node) in &subtree.nodes {
+                let ak_node_id = Self::viewport_node_id(node_id);
+                if !seen_viewport_ak_ids.insert(ak_node_id) {
+                    continue;
+                }
                 let mut ak_node = accesskit::Node::new(vp_node.role.to_accesskit_role());
-                if !vp_node.name.is_empty() {
-                    ak_node.set_label(vp_node.name.clone());
+                let clean_name = sanitize_display_text(&vp_node.name, 512);
+                if !clean_name.is_empty() {
+                    ak_node.set_label(clean_name);
                 }
                 if let Some(description) = vp_node
                     .description
                     .as_deref()
-                    .map(str::trim)
+                    .map(|raw| sanitize_display_text(raw, 1_024))
                     .filter(|s| !s.is_empty())
                 {
-                    ak_node.set_description(description.to_owned());
+                    ak_node.set_description(description);
                 }
                 if let Some(value) = &vp_node.value {
                     ak_node.set_value(value.clone());
                 }
-                ak_node.set_language(vp_node.lang.clone());
+                let node_lang = if validate_bcp47_tag(vp_node.lang.trim()) {
+                    vp_node.lang.trim().to_owned()
+                } else {
+                    subtree_lang.clone()
+                };
+                ak_node.set_language(node_lang);
                 if let Some(bounds) = vp_node.window_bounds.or(vp_node.viewport_bounds) {
                     ak_node.set_bounds(bounds.to_accesskit_rect());
                 }
@@ -528,18 +551,24 @@ impl AccessKitBridge {
                     .children
                     .iter()
                     .copied()
-                    .filter(|&cid| {
-                        cid != node_id
+                    .filter_map(|cid| {
+                        let child_ak_id = Self::viewport_node_id(cid);
+                        if cid != node_id
+                            && child_ak_id != ak_node_id
                             && subtree.nodes.contains_key(&cid)
-                            && seen_children.insert(cid)
+                            && seen_children.insert(child_ak_id)
+                        {
+                            Some(child_ak_id)
+                        } else {
+                            None
+                        }
                     })
-                    .map(Self::viewport_node_id)
                     .collect();
                 if !child_ids.is_empty() {
                     ak_node.set_children(child_ids);
                 }
 
-                nodes.push((Self::viewport_node_id(node_id), ak_node));
+                nodes.push((ak_node_id, ak_node));
             }
         } else {
             viewport_node.set_label("Web content");

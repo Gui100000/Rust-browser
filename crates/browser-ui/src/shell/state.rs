@@ -1,4 +1,6 @@
-use browser_core::{BrowserConfig, ExecutionMode, HandoffState, TabSummary, ViewportSize};
+use browser_core::{
+    BrowserConfig, ExecutionMode, HandoffState, TabSummary, ViewportSize, validate_bcp47_tag,
+};
 
 use crate::accessibility::{
     AccessibilityBridge, AccessibilitySnapshot, ChromeFocusTarget, FocusState, FocusVisibleMode,
@@ -170,9 +172,23 @@ impl HeadlessUiShell {
     /// viewport landmark, translating viewport-relative bounds into window coordinates using the
     /// active [`ResponsiveLayout`] and [`SafeAreaInsets`].
     pub fn mount_viewport_accessibility(&mut self, mut subtree: ViewportAccessibilitySubtree) {
-        let lang = self.settings.sanitized_ui_language();
-        if subtree.lang.trim().is_empty() {
-            subtree.set_lang(lang);
+        let fallback_lang = self.settings.sanitized_ui_language();
+        let trimmed_root = subtree.lang.trim();
+        let resolved_root_lang = if validate_bcp47_tag(trimmed_root) {
+            trimmed_root.to_owned()
+        } else {
+            fallback_lang
+        };
+        subtree.lang.clone_from(&resolved_root_lang);
+        for node in subtree.nodes.values_mut() {
+            let trimmed_node = node.lang.trim();
+            if validate_bcp47_tag(trimmed_node) {
+                if node.lang != trimmed_node {
+                    node.lang = trimmed_node.to_owned();
+                }
+            } else {
+                node.lang.clone_from(&resolved_root_lang);
+            }
         }
         subtree.translate_bounds(&self.layout);
         self.viewport_subtree = Some(subtree);

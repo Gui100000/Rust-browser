@@ -146,7 +146,7 @@ pub(crate) fn route_desktop_keyboard_events(
             && let Some(combo) = format_egui_shortcut_combo(*key, *modifiers)
             && let Some(action) = shell.settings().shortcuts.resolve_combo(&combo)
         {
-            if is_shell_drawer_shortcut(action) {
+            if shell.active_safety_prompt().is_none() && is_shell_drawer_shortcut(action) {
                 drawer_state.settings_open = false;
                 drawer_state.media_editor_open = false;
                 drawer_state.metadata_inspector_open = false;

@@ -248,12 +248,17 @@ impl fmt::Debug for OsKeyringVault {
 impl OsKeyringVault {
     /// Creates an [`OsKeyringVault`] scoped to `service_name`.
     ///
-    /// Rejects empty or whitespace-only service names.
+    /// Rejects empty, whitespace-only, or control-character-bearing service names.
     pub fn new(service_name: impl Into<String>) -> Result<Self, CoreError> {
         let service_name = service_name.into();
         if service_name.trim().is_empty() {
             return Err(CoreError::ConfigError(
                 "OS keyring service name must not be empty".to_owned(),
+            ));
+        }
+        if service_name.chars().any(char::is_control) {
+            return Err(CoreError::ConfigError(
+                "OS keyring service name must not contain control characters".to_owned(),
             ));
         }
 

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::current_utc_timestamp_ms;
 use crate::error::CoreError;
+use crate::persistence::{MAX_PERSISTED_JSON_BYTES, validate_store_path};
 use crate::tab::{
     ClearBrowsingDataScope, DEFAULT_MAX_TAB_HISTORY_ENTRIES, ErasureReceipt, SessionId,
     StoragePartitionId, TabHistoryEntry, TabHistorySnapshot, TabId, TabManager, TabState,
@@ -142,7 +143,9 @@ impl RedbTabManager {
         path: impl AsRef<Path>,
         default_session_id: impl Into<String>,
     ) -> Result<Self, CoreError> {
-        let db = Database::create(path.as_ref()).map_err(|err| {
+        let path = path.as_ref();
+        validate_store_path(path)?;
+        let db = Database::create(path).map_err(|err| {
             CoreError::ConfigError(format!("failed to open redb tab store: {err}"))
         })?;
 
@@ -153,6 +156,12 @@ impl RedbTabManager {
         let existing_meta = match read_txn.open_table(META_TABLE) {
             Ok(table) => match table.get(META_STATE_KEY) {
                 Ok(Some(raw)) => {
+                    if raw.value().len() > MAX_PERSISTED_JSON_BYTES {
+                        return Err(CoreError::ConfigError(
+                            "persisted tab session metadata exceeds maximum allowed size"
+                                .to_owned(),
+                        ));
+                    }
                     let meta: PersistedSessionMeta =
                         serde_json::from_str(raw.value()).map_err(|err| {
                             CoreError::ConfigError(format!(
@@ -186,6 +195,11 @@ impl RedbTabManager {
                     let (key, value) = entry.map_err(|err| {
                         CoreError::ConfigError(format!("failed to read persisted tab row: {err}"))
                     })?;
+                    if value.value().len() > MAX_PERSISTED_JSON_BYTES {
+                        return Err(CoreError::ConfigError(
+                            "persisted tab record exceeds maximum allowed size".to_owned(),
+                        ));
+                    }
                     let tab: TabSummary = serde_json::from_str(value.value()).map_err(|err| {
                         CoreError::ConfigError(format!("failed to decode persisted tab: {err}"))
                     })?;
@@ -204,12 +218,22 @@ impl RedbTabManager {
                             "failed to read persisted history row: {err}"
                         ))
                     })?;
-                    let stack: PersistedHistoryStack = serde_json::from_str(value.value())
+                    if value.value().len() > MAX_PERSISTED_JSON_BYTES {
+                        return Err(CoreError::ConfigError(
+                            "persisted history stack exceeds maximum allowed size".to_owned(),
+                        ));
+                    }
+                    let mut stack: PersistedHistoryStack = serde_json::from_str(value.value())
                         .map_err(|err| {
                             CoreError::ConfigError(format!(
                                 "failed to decode persisted history stack: {err}"
                             ))
                         })?;
+                    if stack.entries.is_empty() {
+                        stack.current_index = 0;
+                    } else if stack.current_index >= stack.entries.len() {
+                        stack.current_index = stack.entries.len() - 1;
+                    }
                     history.insert(TabId(key.value()), stack);
                 }
             }
@@ -291,6 +315,11 @@ impl RedbTabManager {
         let encoded_meta = serde_json::to_string(meta).map_err(|err| {
             CoreError::ConfigError(format!("failed to encode tab session metadata: {err}"))
         })?;
+        if encoded_meta.len() > MAX_PERSISTED_JSON_BYTES {
+            return Err(CoreError::ConfigError(
+                "persisted tab session metadata exceeds maximum allowed size".to_owned(),
+            ));
+        }
         let write_txn = self.db.begin_write().map_err(|err| {
             CoreError::ConfigError(format!("failed to begin redb write transaction: {err}"))
         })?;
@@ -318,11 +347,21 @@ impl RedbTabManager {
         let encoded_meta = serde_json::to_string(meta).map_err(|err| {
             CoreError::ConfigError(format!("failed to encode tab session metadata: {err}"))
         })?;
+        if encoded_meta.len() > MAX_PERSISTED_JSON_BYTES {
+            return Err(CoreError::ConfigError(
+                "persisted tab session metadata exceeds maximum allowed size".to_owned(),
+            ));
+        }
         let mut encoded_tabs = Vec::with_capacity(tabs.len());
         for (id, tab) in tabs {
             let json = serde_json::to_string(tab).map_err(|err| {
                 CoreError::ConfigError(format!("failed to encode tab {}: {err}", id.0))
             })?;
+            if json.len() > MAX_PERSISTED_JSON_BYTES {
+                return Err(CoreError::ConfigError(
+                    "persisted tab record exceeds maximum allowed size".to_owned(),
+                ));
+            }
             encoded_tabs.push((id.0, json));
         }
         let mut encoded_history = Vec::with_capacity(history.len());
@@ -330,6 +369,11 @@ impl RedbTabManager {
             let json = serde_json::to_string(stack).map_err(|err| {
                 CoreError::ConfigError(format!("failed to encode history {}: {err}", id.0))
             })?;
+            if json.len() > MAX_PERSISTED_JSON_BYTES {
+                return Err(CoreError::ConfigError(
+                    "persisted history stack exceeds maximum allowed size".to_owned(),
+                ));
+            }
             encoded_history.push((id.0, json));
         }
 

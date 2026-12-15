@@ -83,7 +83,7 @@ pub use hooks::{HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook};
 #[cfg(feature = "desktop-keyring")]
 pub use os_keyring::{DEFAULT_KEYRING_SERVICE, OsKeyringBackendKind, OsKeyringVault};
 #[cfg(feature = "persistence")]
-pub use persistence::{RedbAuditSink, RedbTabManager};
+pub use persistence::{MAX_PERSISTED_JSON_BYTES, RedbAuditSink, RedbTabManager};
 pub use rights::{
     DEFAULT_RIGHTS_CACHE_MAX_ENTRIES, DEFAULT_RIGHTS_CACHE_TTL, DEFAULT_RIGHTS_USER_AGENT,
     OfflineRightsFetcher, OriginRightsBundle, RightsDecision, RightsMetadata, RightsOriginFetcher,

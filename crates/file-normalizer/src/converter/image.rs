@@ -328,6 +328,19 @@ pub(super) fn validate_png_header(
     let width = read_u32_be(ihdr_data, 0)?;
     let height = read_u32_be(ihdr_data, 4)?;
     validate_dimensions(width, height, limits.max_dimension)?;
+    let bit_depth = ihdr_data[8];
+    let color_type = ihdr_data[9];
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !valid_depth {
+        return Err(ConversionError::MalformedInput(format!(
+            "invalid PNG IHDR bit_depth={bit_depth} for color_type={color_type}"
+        )));
+    }
     Ok((width, height))
 }
 

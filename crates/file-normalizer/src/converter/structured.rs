@@ -146,9 +146,7 @@ pub(super) fn format_rfc4180_csv(
 
     for row in rows {
         if let Err(err) = writer.write_record(row) {
-            if let Ok(inner) = writer.into_inner()
-                && let Some(actual) = inner.exceeded
-            {
+            if let Some(actual) = writer.get_ref().exceeded {
                 return Err(ConversionError::OutputTooLarge {
                     actual,
                     max: limits.max_output_bytes,
@@ -161,9 +159,7 @@ pub(super) fn format_rfc4180_csv(
     }
 
     if let Err(err) = writer.flush() {
-        if let Ok(inner) = writer.into_inner()
-            && let Some(actual) = inner.exceeded
-        {
+        if let Some(actual) = writer.get_ref().exceeded {
             return Err(ConversionError::OutputTooLarge {
                 actual,
                 max: limits.max_output_bytes,
@@ -174,9 +170,20 @@ pub(super) fn format_rfc4180_csv(
         )));
     }
 
-    let inner = writer
-        .into_inner()
-        .map_err(|e| ConversionError::MalformedInput(format!("CSV finalize error: {e}")))?;
+    let inner = match writer.into_inner() {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(actual) = e.into_inner().get_ref().exceeded {
+                return Err(ConversionError::OutputTooLarge {
+                    actual,
+                    max: limits.max_output_bytes,
+                });
+            }
+            return Err(ConversionError::MalformedInput(
+                "CSV finalize error: failed to flush writer".to_owned(),
+            ));
+        }
+    };
     if let Some(actual) = inner.exceeded {
         return Err(ConversionError::OutputTooLarge {
             actual,

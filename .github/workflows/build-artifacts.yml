@@ -728,7 +728,7 @@ jobs:
           set -euo pipefail
           debug_apk="android/app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "${debug_apk}" ]; then
-            echo "ERROR: Expected debug APK not found or empty at ${debug_apk}" >&2
+            echo "::error::Expected debug APK not found or empty at ${debug_apk}"
             exit 1
           fi
 
@@ -750,25 +750,38 @@ jobs:
               infos = {info.filename: info for info in zf.infolist()}
               for entry in required:
                   if entry not in infos:
-                      raise SystemExit(f"ERROR: Missing required APK entry: {entry}")
+                      sample = ", ".join(sorted(infos.keys())[:25])
+                      print(f"::error::Missing required APK entry: {entry} (entries sample: {sample})")
+                      raise SystemExit(1)
                   if infos[entry].file_size <= 0:
-                      raise SystemExit(f"ERROR: APK entry is empty: {entry}")
+                      print(f"::error::APK entry is empty: {entry}")
+                      raise SystemExit(1)
                   print(f"PASS: {entry} ({infos[entry].file_size} bytes)")
           PY
 
           aapt2_bin="$(ls "${ANDROID_HOME}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -z "${aapt2_bin}" ] || [ ! -x "${aapt2_bin}" ]; then
-            echo "ERROR: aapt2 not found under ${ANDROID_HOME}/build-tools" >&2
+            echo "::error::aapt2 not found under ${ANDROID_HOME}/build-tools"
             exit 1
           fi
 
           echo "=== aapt2 dump badging ==="
-          badging="$("${aapt2_bin}" dump badging "${debug_apk}")"
+          if ! badging="$("${aapt2_bin}" dump badging "${debug_apk}" 2>&1)"; then
+            echo "${badging}"
+            echo "::error::aapt2 dump badging failed: $(printf '%s' "${badging}" | tr '\n' ' ' | head -c 500)"
+            exit 1
+          fi
           echo "${badging}"
-          echo "${badging}" | grep -q "package: name='dev.rustbrowser'"
-          echo "${badging}" | grep -q "sdkVersion:'26'"
-          echo "${badging}" | grep -q "targetSdkVersion:'35'"
-          echo "${badging}" | grep -q "arm64-v8a"
+          for expected in \
+            "package: name='dev.rustbrowser'" \
+            "sdkVersion:'26'" \
+            "targetSdkVersion:'35'" \
+            "arm64-v8a"; do
+            if ! grep -Fq "${expected}" <<< "${badging}"; then
+              echo "::error::aapt2 badging missing expected token [${expected}]; got: $(printf '%s' "${badging}" | tr '\n' ' ' | head -c 500)"
+              exit 1
+            fi
+          done
           echo "PASS: aapt2 badging verified"
 
       - name: Stage Android APK artifact and generate SHA-256 checksums

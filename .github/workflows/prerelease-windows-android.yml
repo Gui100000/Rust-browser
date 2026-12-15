@@ -704,12 +704,30 @@ jobs:
           pathlib.Path("notes.md").write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
           PY
 
-          gh release create "$TAG" release-assets/* \
-            --repo "$REPO" \
-            --prerelease \
-            --target "$TARGET_SHA" \
-            --title "$TITLE" \
-            --notes-file notes.md
+          max_attempts=3
+          delay=10
+          for attempt in $(seq 1 "${max_attempts}"); do
+            echo "Publishing Windows prerelease ${TAG} (attempt ${attempt}/${max_attempts})..."
+            if [ "${attempt}" -gt 1 ] && gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              if gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber; then
+                exit 0
+              fi
+            elif gh release create "$TAG" release-assets/* \
+              --repo "$REPO" \
+              --prerelease \
+              --target "$TARGET_SHA" \
+              --title "$TITLE" \
+              --notes-file notes.md; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Windows prerelease publish attempt ${attempt} failed; retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "ERROR: Failed to publish Windows prerelease ${TAG} after ${max_attempts} attempts" >&2
+          exit 1
 
   build-android-ffi:
     name: Build Android ARM64 FFI
@@ -1134,9 +1152,27 @@ jobs:
           pathlib.Path("notes.md").write_text(notes, encoding="utf-8")
           PY
 
-          gh release create "$TAG" release-assets/* \
-            --repo "$REPO" \
-            --prerelease \
-            --target "$TARGET_SHA" \
-            --title "$TITLE" \
-            --notes-file notes.md
+          max_attempts=3
+          delay=10
+          for attempt in $(seq 1 "${max_attempts}"); do
+            echo "Publishing Android prerelease ${TAG} (attempt ${attempt}/${max_attempts})..."
+            if [ "${attempt}" -gt 1 ] && gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              if gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber; then
+                exit 0
+              fi
+            elif gh release create "$TAG" release-assets/* \
+              --repo "$REPO" \
+              --prerelease \
+              --target "$TARGET_SHA" \
+              --title "$TITLE" \
+              --notes-file notes.md; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Android prerelease publish attempt ${attempt} failed; retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "ERROR: Failed to publish Android prerelease ${TAG} after ${max_attempts} attempts" >&2
+          exit 1

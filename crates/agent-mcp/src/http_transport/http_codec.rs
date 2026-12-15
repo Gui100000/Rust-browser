@@ -1,0 +1,414 @@
+//! Bounded, zero-dependency HTTP/1.1 request/response & SSE codec with loopback origin validation.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::io::{self, Read, Write};
+
+/// Hard cap on inbound HTTP header section bytes (16 KiB) to prevent header-flood OOM.
+pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+
+/// Hard cap on the number of HTTP headers parsed per request.
+pub const MAX_HTTP_HEADERS: usize = 64;
+
+/// Parsed HTTP/1.1 request with bounded headers and body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequest {
+    /// HTTP method (e.g., `"GET"`, `"POST"`, `"DELETE"`).
+    pub method: String,
+    /// Request path without query string (e.g., `"/mcp"`).
+    pub path: String,
+    /// Optional raw query string (after `?`).
+    pub query: Option<String>,
+    /// HTTP version token (e.g., `"HTTP/1.1"`).
+    pub version: String,
+    /// Parsed header `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Raw request body bytes.
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    /// Looks up the first header value matching `name` (ASCII case-insensitive).
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Errors encountered while reading and parsing a bounded HTTP/1.1 request.
+#[derive(Debug)]
+pub enum HttpReadError {
+    /// Underlying socket or stream I/O failure.
+    Io(io::Error),
+    /// Peer closed the connection cleanly before sending a request.
+    Eof,
+    /// Malformed request line or header syntax.
+    MalformedRequest(String),
+    /// Header section exceeded [`MAX_HTTP_HEADER_BYTES`] or [`MAX_HTTP_HEADERS`].
+    HeadersTooLarge,
+    /// Declared `Content-Length` exceeded the configured `max_body_bytes`.
+    BodyTooLarge {
+        /// Maximum permitted body size in bytes.
+        max_bytes: usize,
+    },
+    /// Unsupported `Transfer-Encoding` (e.g., chunked) on loopback endpoint.
+    UnsupportedTransferEncoding,
+}
+
+impl From<io::Error> for HttpReadError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Reads and parses a single HTTP/1.1 request from `stream`, enforcing [`MAX_HTTP_HEADER_BYTES`]
+/// and `max_body_bytes` strictly BEFORE allocating the body buffer.
+///
+/// # Errors
+/// Returns [`HttpReadError`] on I/O failure, EOF, malformed syntax, or limit violations.
+pub fn read_http_request<R: Read>(
+    stream: &mut R,
+    max_body_bytes: usize,
+) -> Result<HttpRequest, HttpReadError> {
+    let mut header_buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    let header_end;
+
+    loop {
+        if let Some(pos) = find_header_end(&header_buf) {
+            header_end = pos;
+            break;
+        }
+        if header_buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(HttpReadError::HeadersTooLarge);
+        }
+        let remaining = MAX_HTTP_HEADER_BYTES - header_buf.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read])?;
+        if n == 0 {
+            if header_buf.is_empty() {
+                return Err(HttpReadError::Eof);
+            }
+            return Err(HttpReadError::MalformedRequest(
+                "unexpected EOF while reading HTTP headers".to_owned(),
+            ));
+        }
+        header_buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let (header_bytes, leftover) = header_buf.split_at(header_end);
+    let body_prefix = if leftover.starts_with(b"\r\n\r\n") {
+        &leftover[4..]
+    } else if leftover.starts_with(b"\n\n") {
+        &leftover[2..]
+    } else {
+        leftover
+    };
+
+    let header_text = std::str::from_utf8(header_bytes)
+        .map_err(|_| HttpReadError::MalformedRequest("HTTP headers must be valid UTF-8".into()))?;
+    let mut lines = header_text.split('\n');
+    let request_line = lines
+        .next()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP request line".to_owned()))?;
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP method".to_owned()))?
+        .to_owned();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP target".to_owned()))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP version".to_owned()))?
+        .to_owned();
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return Err(HttpReadError::MalformedRequest(
+            "invalid HTTP/1.x request line".to_owned(),
+        ));
+    }
+
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (raw_target.to_owned(), None),
+    };
+
+    let mut headers = Vec::new();
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if headers.len() >= MAX_HTTP_HEADERS {
+            return Err(HttpReadError::HeadersTooLarge);
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(HttpReadError::MalformedRequest(
+                "malformed HTTP header line".to_owned(),
+            ));
+        };
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(HttpReadError::MalformedRequest(
+                "empty HTTP header name".to_owned(),
+            ));
+        }
+        headers.push((trimmed_name.to_owned(), val.trim().to_owned()));
+    }
+
+    if headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return Err(HttpReadError::UnsupportedTransferEncoding);
+    }
+
+    let content_length = match headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+    {
+        None => 0usize,
+        Some((_, raw_len)) => raw_len.parse::<usize>().map_err(|_| {
+            HttpReadError::MalformedRequest("invalid Content-Length header".to_owned())
+        })?,
+    };
+
+    if content_length > max_body_bytes {
+        return Err(HttpReadError::BodyTooLarge {
+            max_bytes: max_body_bytes,
+        });
+    }
+
+    let mut body = Vec::with_capacity(content_length);
+    if content_length > 0 {
+        let copy_len = body_prefix.len().min(content_length);
+        body.extend_from_slice(&body_prefix[..copy_len]);
+        let remaining = content_length - copy_len;
+        if remaining > 0 {
+            let start = body.len();
+            body.resize(content_length, 0);
+            stream.read_exact(&mut body[start..])?;
+        }
+    }
+
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        version,
+        headers,
+        body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(pos);
+    }
+    buf.windows(2).position(|w| w == b"\n\n")
+}
+
+/// Writes a complete HTTP/1.1 response with `Content-Length` and `Connection: close`.
+///
+/// # Errors
+/// Returns any underlying [`io::Error`].
+pub fn write_http_response<W: Write>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+/// Writes HTTP/1.1 Server-Sent Events (`text/event-stream`) response headers and flushes.
+///
+/// # Errors
+/// Returns any underlying [`io::Error`].
+pub fn write_sse_headers<W: Write>(
+    stream: &mut W,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<()> {
+    let mut head = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n",
+    );
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
+}
+
+/// Writes a single SSE event frame (`event: <name>\ndata: <line>\n\n`) and flushes.
+///
+/// # Errors
+/// Returns any underlying [`io::Error`].
+pub fn write_sse_event<W: Write>(
+    stream: &mut W,
+    event_name: &str,
+    data_json: &str,
+) -> io::Result<()> {
+    let mut frame = String::with_capacity(event_name.len() + data_json.len() + 24);
+    frame.push_str("event: ");
+    frame.push_str(event_name);
+    frame.push('\n');
+    for line in data_json.lines() {
+        frame.push_str("data: ");
+        frame.push_str(line);
+        frame.push('\n');
+    }
+    frame.push('\n');
+    stream.write_all(frame.as_bytes())?;
+    stream.flush()
+}
+
+/// Writes an SSE comment heartbeat frame (`: <comment>\n\n`) and flushes.
+///
+/// # Errors
+/// Returns any underlying [`io::Error`].
+pub fn write_sse_comment<W: Write>(stream: &mut W, comment: &str) -> io::Result<()> {
+    let sanitized: String = comment
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
+    let frame = format!(": {sanitized}\n\n");
+    stream.write_all(frame.as_bytes())?;
+    stream.flush()
+}
+
+/// Fail-closed DNS-rebinding defense for `Origin` headers on loopback endpoints.
+///
+/// - Missing `Origin` (`None`) is allowed (non-browser CLI/MCP/CDP clients omit `Origin`).
+/// - Present `Origin` MUST strictly match `http(s)://127.0.0.1[:port]`,
+///   `http(s)://localhost[:port]`, or `http(s)://[::1][:port]`.
+/// - All other origins (including `null`, `file://`, `http://localhost.evil.com`,
+///   userinfo `@`, or paths) are rejected fail-closed (`false`).
+#[must_use]
+pub fn validate_loopback_origin(origin: Option<&str>) -> bool {
+    let Some(raw) = origin else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let rest = if let Some(after) = trimmed.strip_prefix("http://") {
+        after
+    } else if let Some(after) = trimmed.strip_prefix("https://") {
+        after
+    } else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return false;
+    }
+    is_loopback_authority(rest)
+}
+
+/// Fail-closed DNS-rebinding defense for `Host` headers on loopback endpoints.
+///
+/// When a `Host` header is present, it MUST strictly match `127.0.0.1[:port]`,
+/// `localhost[:port]`, or `[::1][:port]`.
+#[must_use]
+pub fn validate_loopback_host_header(host: Option<&str>) -> bool {
+    let Some(raw) = host else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    is_loopback_authority(trimmed)
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty() || is_valid_port_suffix(rest);
+    }
+    let (host, port_suffix) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+    if !host_ok {
+        return false;
+    }
+    match port_suffix {
+        None => true,
+        Some(port_str) => !port_str.is_empty() && port_str.parse::<u16>().is_ok(),
+    }
+}
+
+fn is_valid_port_suffix(rest: &str) -> bool {
+    let Some(port_str) = rest.strip_prefix(':') else {
+        return false;
+    };
+    !port_str.is_empty() && port_str.parse::<u16>().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_origin_validation_accepts_strict_loopback_and_rejects_rebinding() {
+        assert!(validate_loopback_origin(None));
+        assert!(validate_loopback_origin(Some("http://127.0.0.1")));
+        assert!(validate_loopback_origin(Some("http://127.0.0.1:8080")));
+        assert!(validate_loopback_origin(Some("http://localhost:3000")));
+        assert!(validate_loopback_origin(Some("https://localhost")));
+        assert!(validate_loopback_origin(Some("http://[::1]")));
+        assert!(validate_loopback_origin(Some("http://[::1]:9222")));
+
+        assert!(!validate_loopback_origin(Some("null")));
+        assert!(!validate_loopback_origin(Some("file:///etc/passwd")));
+        assert!(!validate_loopback_origin(Some("http://evil.example")));
+        assert!(!validate_loopback_origin(Some("http://localhost.evil.com")));
+        assert!(!validate_loopback_origin(Some("http://127.0.0.1.evil.com")));
+        assert!(!validate_loopback_origin(Some(
+            "http://127.0.0.1@evil.example"
+        )));
+        assert!(!validate_loopback_origin(Some("http://127.0.0.1/path")));
+        assert!(!validate_loopback_origin(Some("http://127.0.0.1:99999")));
+    }
+
+    #[test]
+    fn read_http_request_rejects_oversized_body_before_allocation() {
+        let raw = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 9999999\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&raw[..]);
+        let err = read_http_request(&mut cursor, 1024);
+        assert!(matches!(
+            err,
+            Err(HttpReadError::BodyTooLarge { max_bytes: 1024 })
+        ));
+    }
+}

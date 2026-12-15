@@ -440,11 +440,44 @@ pub(crate) struct PreparedSemanticDiff {
     pub max_diff_nodes: usize,
 }
 
-/// Validated pre-I/O state for a CDP `Page.navigate` command.
-pub(crate) struct PreparedCdpNavigate {
-    pub command_id: u64,
-    pub validated_url: ValidatedUrl,
-    pub mode: ControlMode,
+/// Metadata describing an open browser tab for CDP `Target.getTargets`, `/json/list`,
+/// and MCP `resources/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabTargetSnapshot {
+    /// Registered tab identifier.
+    pub tab_id: TabId,
+    /// Current URL loaded in the tab (or `"about:blank"`).
+    pub url: String,
+    /// Current page title (or empty string).
+    pub title: String,
+    /// Whether this tab is currently the active tab.
+    pub active: bool,
+}
+
+/// Validated pre-I/O state for a governed CDP command.
+pub(crate) enum PreparedCdpCommand {
+    /// `Page.navigate` targeting a validated URL.
+    Navigate {
+        command_id: u64,
+        validated_url: ValidatedUrl,
+        mode: ControlMode,
+    },
+    /// `Page.reload` targeting the tab's validated current URL.
+    Reload {
+        command_id: u64,
+        validated_url: ValidatedUrl,
+        mode: ControlMode,
+    },
+    /// `Page.captureScreenshot` capturing a PNG viewport screenshot.
+    CaptureScreenshot { command_id: u64, include_som: bool },
+    /// `DOM.getDocument` returning the tab's semantic document representation.
+    GetDocument { command_id: u64, depth: Option<i64> },
+    /// `Runtime.evaluate` evaluating a JavaScript expression.
+    RuntimeEvaluate { command_id: u64, expression: String },
+    /// `Target.getTargets` enumerating registered browser tabs.
+    GetTargets { command_id: u64 },
+    /// `Browser.getVersion` returning browser and CDP protocol version metadata.
+    BrowserGetVersion { command_id: u64 },
 }
 
 /// Validated pre-I/O state for a headless grounding request.

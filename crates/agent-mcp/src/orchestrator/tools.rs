@@ -591,57 +591,6 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         }
     }
 
-    fn dispatch_cdp_inner(
-        &mut self,
-        command: CdpCommand,
-        actor: &ActorIdentity,
-        correlation_id: Option<&str>,
-    ) -> Result<CdpResponse, AgentError> {
-        if !self.handoff.can_emit_agent_updates() {
-            return Err(AgentError::ZeroTokenSleepActive);
-        }
-
-        let target_tab = self.resolve_tab_id(command.tab_id)?;
-        let can_emit = self.handoff.can_emit_agent_updates();
-        let mode = self.current_control_mode();
-
-        let prep_outcome = self.core.prepare_cdp(
-            &self.services,
-            target_tab,
-            mode,
-            can_emit,
-            &command,
-            actor,
-            correlation_id,
-        );
-        let prepared = self.unwrap_gate(prep_outcome)?;
-
-        self.engine.navigate(prepared.validated_url.as_str())?;
-        let current_url = self.engine.current_url().to_owned();
-        let current_graph = self.engine.extract_semantic_graph();
-
-        let commit_outcome = {
-            let tab = self
-                .tabs
-                .get_mut(&target_tab)
-                .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
-            self.core.commit_cdp_navigate(
-                &self.services,
-                &prepared,
-                target_tab,
-                &mut tab.gov,
-                &mut self.rollback_journal,
-                can_emit,
-                current_url,
-                current_graph,
-                actor,
-                command.trust,
-                correlation_id,
-            )
-        };
-        self.unwrap_gate(commit_outcome)
-    }
-
     fn ground_inner(
         &mut self,
         request: GroundingRequest,
@@ -833,6 +782,34 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
 
     fn pending_elicitation(&self) -> Option<&McpElicitationRequest> {
         self.pending_elicitation.as_ref()
+    }
+
+    fn can_emit_agent_updates(&self) -> bool {
+        self.handoff.can_emit_agent_updates()
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        filter: &crate::protocol::SubscriptionFilter,
+    ) -> Result<(), AgentError> {
+        SharedStateOrchestrator::accepted_subscription_filter(self, filter)
+    }
+
+    fn drain_subscription_events(
+        &mut self,
+        filter: &crate::protocol::SubscriptionFilter,
+    ) -> Result<Vec<crate::protocol::SubscriptionEvent>, AgentError> {
+        Ok(SharedStateOrchestrator::drain_subscription_events(
+            self, filter,
+        ))
+    }
+
+    fn list_resources(&self) -> Vec<serde_json::Value> {
+        self.list_mcp_resources()
+    }
+
+    fn read_resource(&mut self, resource_uri: &str) -> Result<serde_json::Value, AgentError> {
+        self.read_mcp_resource(resource_uri)
     }
 }
 

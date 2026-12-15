@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::protocol::{
-    AgentError, ClientCapabilities, JsonRpcError, McpServerInterface, McpToolCall, McpToolOutcome,
-    mcp_tool_catalog, redact_json_value,
+    AgentError, ClientCapabilities, McpJsonRpcDispatcher, McpServerInfo, McpServerInterface,
+    McpToolCall, McpToolOutcome, redact_json_value,
 };
 use crate::stdio_framing::{FrameReadOutcome, read_next_frame, write_frame};
 
@@ -349,14 +349,15 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
 
         match method {
             "initialize" => Some(self.handle_initialize(request_id, params)),
-            "ping" => Some(encode_jsonrpc_result(request_id, json!({}))),
-            "tools/list" => Some(encode_jsonrpc_result(
-                request_id,
-                json!({ "tools": mcp_tool_catalog() }),
-            )),
             "tools/call" => Some(self.handle_tools_call(request_id, params)),
-            "resources/subscribe" => Some(self.handle_resources_subscribe(request_id, params)),
-            "resources/unsubscribe" => Some(self.handle_resources_unsubscribe(request_id, params)),
+            "ping"
+            | "tools/list"
+            | "resources/list"
+            | "resources/read"
+            | "resources/templates/list"
+            | "resources/subscribe"
+            | "resources/unsubscribe"
+            | "subscriptions/listen" => Some(self.dispatch_via_jsonrpc(trimmed)),
             other => {
                 self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
                 let safe_method = redact_error_message(other);
@@ -366,6 +367,36 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                     &format!("Method not found: {safe_method}"),
                 ))
             }
+        }
+    }
+
+    fn dispatch_via_jsonrpc(&mut self, raw_line: &str) -> String {
+        let dispatcher = McpJsonRpcDispatcher::new()
+            .with_server_info(McpServerInfo {
+                name: self.config.server_name.clone(),
+                version: self.config.server_version.clone(),
+            })
+            .with_max_frame_bytes(self.config.effective_max_frame_bytes())
+            .with_max_trust_level(self.config.effective_max_trust_level());
+
+        match dispatcher.handle_raw_json_server(self.server, raw_line) {
+            Some(mut response) => {
+                if let Some(ref mut err) = response.error {
+                    self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
+                    err.message = redact_error_message(&err.message);
+                    if let Some(ref mut data) = err.data {
+                        redact_stdio_json_value(data);
+                    }
+                }
+                if let Some(ref mut result) = response.result {
+                    redact_stdio_json_value(result);
+                }
+                response.to_json_string().unwrap_or_else(|_| {
+                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
+                        .to_owned()
+                })
+            }
+            None => encode_jsonrpc_error(Value::Null, -32603, "Internal error"),
         }
     }
 
@@ -386,6 +417,9 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                         "subscribe": true,
                         "listChanged": false
                     },
+                    "subscriptions": {
+                        "listen": true
+                    },
                     "elicitation": {
                         "inputRequired": true,
                         "credentialFormMode": false
@@ -397,75 +431,6 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 }
             }),
         )
-    }
-
-    fn handle_resources_subscribe(&mut self, request_id: Value, params: Option<&Value>) -> String {
-        let Some(uri) = params
-            .and_then(Value::as_object)
-            .and_then(|obj| obj.get("uri"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-            return encode_jsonrpc_error(
-                request_id,
-                JSONRPC_INVALID_PARAMS,
-                "Invalid params: `uri` must be a non-empty string",
-            );
-        };
-
-        match self.server.subscribe_resource(uri) {
-            Ok(sub) => encode_jsonrpc_result(
-                request_id,
-                json!({
-                    "subscription_id": sub.subscription_id,
-                    "resource_uri": sub.resource_uri,
-                    "paused_for_human": sub.paused_for_human,
-                }),
-            ),
-            Err(err) => {
-                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                let rpc_err = JsonRpcError::from_agent_error(&err);
-                let redacted = redact_error_message(&rpc_err.message);
-                encode_jsonrpc_error(request_id, i64::from(rpc_err.code), &redacted)
-            }
-        }
-    }
-
-    fn handle_resources_unsubscribe(
-        &mut self,
-        request_id: Value,
-        params: Option<&Value>,
-    ) -> String {
-        let Some(sub_id) = params
-            .and_then(Value::as_object)
-            .and_then(|obj| obj.get("subscription_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-            return encode_jsonrpc_error(
-                request_id,
-                JSONRPC_INVALID_PARAMS,
-                "Invalid params: `subscription_id` must be a non-empty string",
-            );
-        };
-
-        match self.server.unsubscribe_resource(sub_id) {
-            Ok(removed) => encode_jsonrpc_result(
-                request_id,
-                json!({
-                    "unsubscribed": removed,
-                    "subscription_id": sub_id,
-                }),
-            ),
-            Err(err) => {
-                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                let rpc_err = JsonRpcError::from_agent_error(&err);
-                let redacted = redact_error_message(&rpc_err.message);
-                encode_jsonrpc_error(request_id, i64::from(rpc_err.code), &redacted)
-            }
-        }
     }
 
     fn handle_tools_call(&mut self, request_id: Value, params: Option<&Value>) -> String {

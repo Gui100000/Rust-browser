@@ -8,6 +8,7 @@
 //! orchestrators share a single source of truth with zero duplicated pipelines.
 
 mod audit;
+mod cdp;
 mod core;
 mod dispatch;
 mod handlers;
@@ -20,6 +21,8 @@ mod tab_context;
 mod translate_page;
 mod translation_and_copy;
 
+pub use cdp::CDP_PROTOCOL_VERSION;
+pub use services::TabTargetSnapshot;
 pub use tab_context::TabContextInspection;
 
 pub(crate) use audit::{audit_outcome_for_error, record_mcp_action_log};
@@ -51,7 +54,7 @@ pub(crate) use policy::{
 };
 pub(crate) use services::{
     ActiveHandoffEntry, CommittedGroundNav, CompletedHandoffRecord, GateOutcome, GovernanceCore,
-    GovernanceServices, HandoffTriggerRequest, PreparedCdpNavigate, PreparedGround,
+    GovernanceServices, HandoffTriggerRequest, PreparedCdpCommand, PreparedGround,
     PreparedNavigate, PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
 };
 pub(crate) use tab_context::{

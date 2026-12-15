@@ -1,6 +1,7 @@
 //! Shared-state orchestrator coordinating MCP, CDP, headless grounding, per-tab isolation,
 //! fail-closed taint policy enforcement, Zero-Token Sleep, and anti-loop circuit breaking.
 
+mod cdp;
 mod handoff;
 mod media_and_metadata;
 mod subsystems;

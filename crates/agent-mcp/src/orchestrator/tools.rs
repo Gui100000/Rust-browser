@@ -7,8 +7,8 @@ use web_engine::WebEngineBackend;
 use crate::governance_core::{
     GateOutcome, GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome, attach_rollback_notice,
     audit_outcome_for_error, classify_mcp_tool, parse_list_checkpoints_arguments,
-    parse_optional_auth_message_arg, parse_rollback_arguments, record_mcp_action_log,
-    try_execute_privileged_mcp_tool, validate_resource_uri,
+    parse_optional_auth_message_arg, parse_rollback_arguments, try_execute_privileged_mcp_tool,
+    validate_resource_uri,
 };
 use crate::protocol::{
     AgentError, AttributedGroundingRequest, CdpBridge, CdpCommand, CdpResponse, ClientCapabilities,
@@ -49,11 +49,24 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     Ok(_) => AuditOutcome::Allowed,
                     Err(err) => audit_outcome_for_error(err),
                 };
+                let audit_tab = requested_tab.or(Some(self.active_tab_id));
+                self.services.record_browser_action(
+                    "mcp",
+                    &actor,
+                    self.current_control_mode(),
+                    trust,
+                    audit_tab,
+                    "handoff_status",
+                    None,
+                    "mcp v2 tool `handoff_status`",
+                    correlation_id.as_deref(),
+                    result.as_ref().err(),
+                );
                 self.services.record_audit(
                     actor,
                     trust,
                     correlation_id.as_deref(),
-                    requested_tab.or(Some(self.active_tab_id)),
+                    audit_tab,
                     AuditEventKind::McpToolCall,
                     outcome,
                     "mcp v2 tool `handoff_status`",
@@ -65,19 +78,62 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 let result = self
                     .core
                     .handle_resume_handoff(is_waiting, can_emit, &call.arguments);
+                let audit_tab = requested_tab.or(Some(self.active_tab_id));
+                let mode = self.current_control_mode();
                 let outcome = match &result {
-                    Ok(McpToolOutcome::Complete(_)) => AuditOutcome::Allowed,
+                    Ok(McpToolOutcome::Complete(_)) => {
+                        self.services.record_browser_action(
+                            "mcp",
+                            &actor,
+                            mode,
+                            trust,
+                            audit_tab,
+                            "resume_handoff",
+                            None,
+                            "mcp v2 tool `resume_handoff`",
+                            correlation_id.as_deref(),
+                            None,
+                        );
+                        AuditOutcome::Allowed
+                    }
                     Ok(
                         McpToolOutcome::InputRequired { .. }
                         | McpToolOutcome::WaitingForHumanFallback { .. },
-                    ) => AuditOutcome::HumanApprovalRequired,
-                    Err(err) => audit_outcome_for_error(err),
+                    ) => {
+                        self.services.record_browser_action_waiting(
+                            "mcp",
+                            &actor,
+                            mode,
+                            trust,
+                            audit_tab,
+                            "resume_handoff",
+                            None,
+                            "mcp v2 tool `resume_handoff` waiting for human",
+                            correlation_id.as_deref(),
+                        );
+                        AuditOutcome::HumanApprovalRequired
+                    }
+                    Err(err) => {
+                        self.services.record_browser_action(
+                            "mcp",
+                            &actor,
+                            mode,
+                            trust,
+                            audit_tab,
+                            "resume_handoff",
+                            None,
+                            "mcp v2 tool `resume_handoff`",
+                            correlation_id.as_deref(),
+                            Some(err),
+                        );
+                        audit_outcome_for_error(err)
+                    }
                 };
                 self.services.record_audit(
                     actor,
                     trust,
                     correlation_id.as_deref(),
-                    requested_tab.or(Some(self.active_tab_id)),
+                    audit_tab,
                     AuditEventKind::McpToolCall,
                     outcome,
                     "mcp v2 tool `resume_handoff`",
@@ -90,6 +146,19 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let target_tab = match self.resolve_tab_id(call.tab_id) {
             Ok(tab) => tab,
             Err(err) => {
+                let summary = format!("mcp v2 tool `{tool_name}` failed tab resolution");
+                self.services.record_browser_action(
+                    "mcp",
+                    &actor,
+                    self.current_control_mode(),
+                    trust,
+                    requested_tab,
+                    &tool_name,
+                    None,
+                    summary.clone(),
+                    correlation_id.as_deref(),
+                    Some(&err),
+                );
                 self.services.record_audit(
                     actor,
                     trust,
@@ -97,7 +166,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     requested_tab,
                     AuditEventKind::McpToolCall,
                     audit_outcome_for_error(&err),
-                    format!("mcp v2 tool `{tool_name}` failed tab resolution"),
+                    summary,
                 );
                 return Err(err);
             }
@@ -105,6 +174,21 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
 
         if is_waiting {
             let ticket = self.current_or_issued_ticket_for_waiting(target_tab);
+            let summary = format!(
+                "mcp v2 tool `{tool_name}` paused under WaitingForHuman (ticket={})",
+                ticket.handoff_id
+            );
+            self.services.record_browser_action_waiting(
+                "mcp",
+                &actor,
+                self.current_control_mode(),
+                trust,
+                Some(target_tab),
+                &tool_name,
+                None,
+                summary.clone(),
+                correlation_id.as_deref(),
+            );
             self.services.record_audit(
                 actor,
                 trust,
@@ -112,10 +196,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 Some(target_tab),
                 AuditEventKind::McpToolCall,
                 AuditOutcome::HumanApprovalRequired,
-                format!(
-                    "mcp v2 tool `{tool_name}` paused under WaitingForHuman (ticket={})",
-                    ticket.handoff_id
-                ),
+                summary,
             );
             return Ok(self.core.build_handoff_outcome(ticket));
         }
@@ -150,11 +231,24 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             Ok(resp) => format!("grounding completed for {}", resp.url),
             Err(_) => format!("grounding failed for {requested_url}"),
         };
+        let audit_tab = requested_tab.or(Some(self.active_tab_id));
+        self.services.record_browser_action(
+            "grounding",
+            &effective_actor,
+            self.current_control_mode(),
+            trust,
+            audit_tab,
+            "ground",
+            Some(&requested_url),
+            summary.clone(),
+            correlation_id.as_deref(),
+            result.as_ref().err(),
+        );
         self.services.record_audit(
             effective_actor,
             trust,
             correlation_id.as_deref(),
-            requested_tab.or(Some(self.active_tab_id)),
+            audit_tab,
             AuditEventKind::GroundingRequest,
             outcome,
             summary,
@@ -246,9 +340,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             });
         }
 
+        let target_tab = self.resolve_tab_id(call.tab_id)?;
+
         if let Some(privileged_result) = try_execute_privileged_mcp_tool(
             &self.services,
-            call.tab_id.or(Some(self.active_tab_id)),
+            Some(target_tab),
             &call,
             actor,
             correlation_id,
@@ -260,7 +356,6 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             return Err(AgentError::ZeroTokenSleepActive);
         }
 
-        let target_tab = self.resolve_tab_id(call.tab_id)?;
         let can_emit = self.handoff.can_emit_agent_updates();
         let mode = self.current_control_mode();
 
@@ -637,8 +732,8 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
             None => format!("mcp tool `{tool_name}`"),
         };
         let audit_tab = requested_tab.or(Some(self.active_tab_id));
-        record_mcp_action_log(
-            &self.services.action_log,
+        self.services.record_browser_action(
+            "mcp",
             &actor,
             self.current_control_mode(),
             trust,
@@ -735,15 +830,28 @@ impl<E: WebEngineBackend> CdpBridge for SharedStateOrchestrator<E> {
             Ok(_) => AuditOutcome::Allowed,
             Err(err) => audit_outcome_for_error(err),
         };
-        let summary = match url_hint {
+        let summary = match url_hint.as_deref() {
             Some(url) => format!("cdp `{method}` ({url})"),
             None => format!("cdp `{method}`"),
         };
+        let audit_tab = requested_tab.or(Some(self.active_tab_id));
+        self.services.record_browser_action(
+            "cdp",
+            &actor,
+            self.current_control_mode(),
+            trust,
+            audit_tab,
+            &method,
+            url_hint.as_deref(),
+            summary.clone(),
+            correlation_id.as_deref(),
+            result.as_ref().err(),
+        );
         self.services.record_audit(
             actor,
             trust,
             correlation_id.as_deref(),
-            requested_tab.or(Some(self.active_tab_id)),
+            audit_tab,
             AuditEventKind::CdpCommand,
             outcome,
             summary,

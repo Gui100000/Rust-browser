@@ -58,6 +58,14 @@ DOC_CRATE_TABLE_ROW_RE = re.compile(
     re.MULTILINE,
 )
 ADR_0001_REL_PATH = "docs/adr/0001-pure-rust-workspace-boundaries.md"
+ADR_0003_REL_PATH = "docs/adr/0003-pure-rust-policy-and-exception-registry.md"
+ADR_0003_BACKTICK_TOKEN_RE = re.compile(r"`([A-Za-z0-9_.-]+)`")
+ADR_0003_LICENSE_SCOPE_RE = re.compile(
+    r"Crate-scoped\s+`([A-Za-z0-9_.-]+)`", re.IGNORECASE
+)
+ADR_0003_BAN_WRAPPER_SCOPE_RE = re.compile(
+    r"`?wrappers?`?\s+on\s+`([A-Za-z0-9_.-]+)`", re.IGNORECASE
+)
 CI_MATRIX_ENTRY_RE = re.compile(
     r"-\s+crate:\s*([A-Za-z0-9_-]+)\s*\n\s+feature:\s*([A-Za-z0-9_-]+)"
 )
@@ -577,6 +585,50 @@ def _check_workspace_dependency_inheritance(repo_root: Path) -> list[str]:
     return errors
 
 
+def _parse_adr_0003_active_exceptions(
+    adr_path: Path,
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]], list[str]]:
+    """Parse active license exceptions and ban wrappers from ADR 0003's registry table."""
+    if not adr_path.is_file():
+        return set(), set(), [f"Required ADR 0003 exception registry not found at {adr_path}"]
+
+    active_license_pairs: set[tuple[str, str]] = set()
+    active_ban_wrapper_pairs: set[tuple[str, str]] = set()
+
+    for raw_line in adr_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped.startswith("|") or not stripped.endswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) < 6:
+            continue
+
+        exc_id_cell, crates_cell, scope_cell, _gate_cell, _exit_cell, status_cell = cells[:6]
+        if not re.match(r"^`EXC-\d+`$", exc_id_cell):
+            continue
+        if not status_cell.lower().startswith("active"):
+            continue
+
+        crates = ADR_0003_BACKTICK_TOKEN_RE.findall(crates_cell)
+        if not crates:
+            continue
+
+        wrapper_match = ADR_0003_BAN_WRAPPER_SCOPE_RE.search(scope_cell)
+        if wrapper_match:
+            banned_crate = wrapper_match.group(1)
+            for wrapper_crate in crates:
+                active_ban_wrapper_pairs.add((banned_crate, wrapper_crate))
+            continue
+
+        license_match = ADR_0003_LICENSE_SCOPE_RE.search(scope_cell)
+        if license_match:
+            spdx_license = license_match.group(1)
+            for crate_name in crates:
+                active_license_pairs.add((spdx_license, crate_name))
+
+    return active_license_pairs, active_ban_wrapper_pairs, []
+
+
 def validate_repo_state(
     repo_root: Path,
     manifest_path: Path,
@@ -703,6 +755,45 @@ def validate_repo_state(
         errors.append("manifest.pure_rust_policy.scoped_mpl2_crates must be a list of strings")
         scoped_mpl2 = []
 
+    raw_scoped_license_exceptions = policy.get("scoped_license_exceptions")
+    manifest_license_exceptions: dict[str, list[str]] | None = None
+    if not isinstance(raw_scoped_license_exceptions, dict) or not all(
+        isinstance(lic, str)
+        and lic.strip()
+        and isinstance(crates, list)
+        and all(isinstance(c, str) and c.strip() for c in crates)
+        for lic, crates in raw_scoped_license_exceptions.items()
+    ):
+        errors.append(
+            "manifest.pure_rust_policy.scoped_license_exceptions must be an object "
+            "mapping SPDX license IDs to lists of crate names"
+        )
+    else:
+        manifest_license_exceptions = {
+            lic: sorted(set(crates))
+            for lic, crates in raw_scoped_license_exceptions.items()
+        }
+
+    raw_allowed_ban_wrappers = policy.get("allowed_ban_wrappers")
+    manifest_ban_wrappers: dict[str, list[str]] | None = None
+    if not isinstance(raw_allowed_ban_wrappers, dict) or not all(
+        isinstance(crate, str)
+        and crate.strip()
+        and isinstance(wrappers, list)
+        and all(isinstance(w, str) and w.strip() for w in wrappers)
+        for crate, wrappers in raw_allowed_ban_wrappers.items()
+    ):
+        errors.append(
+            "manifest.pure_rust_policy.allowed_ban_wrappers must be an object "
+            "mapping banned crate names to lists of allowed wrapper crate names"
+        )
+    else:
+        manifest_ban_wrappers = {
+            crate: sorted(set(wrappers))
+            for crate, wrappers in raw_allowed_ban_wrappers.items()
+            if wrappers
+        }
+
     deny_toml_path = repo_root / "deny.toml"
     if not deny_toml_path.is_file():
         errors.append(f"deny.toml not found at {deny_toml_path}")
@@ -721,19 +812,88 @@ def validate_repo_state(
                 "but deny.toml [licenses].allow contains MPL-2.0"
             )
 
-        deny_mpl2_crates = sorted(
-            entry["crate"]
-            for entry in licenses_cfg.get("exceptions", [])
-            if isinstance(entry, dict)
-            and "MPL-2.0" in entry.get("allow", [])
-            and isinstance(entry.get("crate"), str)
-        )
+        deny_license_map: dict[str, set[str]] = {}
+        for entry in licenses_cfg.get("exceptions", []):
+            if not isinstance(entry, dict) or not isinstance(entry.get("crate"), str):
+                continue
+            crate_name = entry["crate"]
+            for lic in entry.get("allow", []):
+                if isinstance(lic, str) and lic.strip():
+                    deny_license_map.setdefault(lic, set()).add(crate_name)
+        deny_license_exceptions = {
+            lic: sorted(crates) for lic, crates in sorted(deny_license_map.items())
+        }
+
+        deny_mpl2_crates = deny_license_exceptions.get("MPL-2.0", [])
         if sorted(scoped_mpl2) != deny_mpl2_crates:
             errors.append(
                 "Policy drift: manifest.pure_rust_policy.scoped_mpl2_crates "
                 f"{sorted(scoped_mpl2)} does not match deny.toml [licenses].exceptions "
                 f"MPL-2.0 crates {deny_mpl2_crates}"
             )
+
+        if manifest_license_exceptions is not None and manifest_license_exceptions != deny_license_exceptions:
+            errors.append(
+                "Policy drift: manifest.pure_rust_policy.scoped_license_exceptions "
+                f"{manifest_license_exceptions} does not match deny.toml [licenses].exceptions "
+                f"{deny_license_exceptions}"
+            )
+
+        deny_ban_wrapper_map: dict[str, set[str]] = {}
+        for entry in deny_data.get("bans", {}).get("deny", []):
+            if not isinstance(entry, dict) or not isinstance(entry.get("crate"), str):
+                continue
+            wrappers = entry.get("wrappers")
+            if isinstance(wrappers, list) and wrappers:
+                crate_name = entry["crate"]
+                for wrapper in wrappers:
+                    if isinstance(wrapper, str) and wrapper.strip():
+                        deny_ban_wrapper_map.setdefault(crate_name, set()).add(wrapper)
+        deny_ban_wrappers = {
+            crate: sorted(wrappers)
+            for crate, wrappers in sorted(deny_ban_wrapper_map.items())
+        }
+
+        if manifest_ban_wrappers is not None and manifest_ban_wrappers != deny_ban_wrappers:
+            errors.append(
+                "Policy drift: manifest.pure_rust_policy.allowed_ban_wrappers "
+                f"{manifest_ban_wrappers} does not match deny.toml [bans].deny wrappers "
+                f"{deny_ban_wrappers}"
+            )
+
+        adr_license_pairs, adr_wrapper_pairs, adr_errors = _parse_adr_0003_active_exceptions(
+            repo_root / ADR_0003_REL_PATH
+        )
+        errors.extend(adr_errors)
+        if not adr_errors:
+            deny_license_pairs = {
+                (lic, crate)
+                for lic, crates in deny_license_exceptions.items()
+                for crate in crates
+            }
+            unregistered_license_pairs = sorted(deny_license_pairs - adr_license_pairs)
+            if unregistered_license_pairs:
+                formatted = [f"{crate} ({lic})" for lic, crate in unregistered_license_pairs]
+                errors.append(
+                    f"ADR 0003 drift: deny.toml [licenses].exceptions entry(s) {formatted} "
+                    f"lack a matching active row in {ADR_0003_REL_PATH}"
+                )
+
+            deny_wrapper_pairs = {
+                (banned, wrapper)
+                for banned, wrappers in deny_ban_wrappers.items()
+                for wrapper in wrappers
+            }
+            unregistered_wrapper_pairs = sorted(deny_wrapper_pairs - adr_wrapper_pairs)
+            if unregistered_wrapper_pairs:
+                formatted = [
+                    f"{wrapper} (wrapper on {banned})"
+                    for banned, wrapper in unregistered_wrapper_pairs
+                ]
+                errors.append(
+                    f"ADR 0003 drift: deny.toml [bans].deny wrapper(s) {formatted} "
+                    f"lack a matching active row in {ADR_0003_REL_PATH}"
+                )
 
         if policy.get("zero_sys_crates_default") is True:
             denied_crates = {
@@ -1142,6 +1302,87 @@ def run_self_test(
                 f"workspace dependency inheritance error: {target_dep_errors}"
             )
 
+        # 10. Unregistered license exception, ban wrapper, and ADR 0003 registry drift checks
+        exc_repo = tmp / "adr_0003_exception_drift_repo"
+        _setup_temp_repo_copy(repo_root, exc_repo)
+        exc_deny_path = exc_repo / "deny.toml"
+        original_exc_deny = exc_deny_path.read_text(encoding="utf-8")
+
+        # 10a. Unregistered license exception in deny.toml
+        mutated_lic_deny = original_exc_deny.replace(
+            '{ allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },',
+            '{ allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },\n'
+            '    { allow = ["CDLA-Permissive-2.0"], crate = "unregistered-roots-probe" },',
+            1,
+        )
+        exc_deny_path.write_text(mutated_lic_deny, encoding="utf-8")
+        unreg_lic_errors = validate_repo_state(
+            exc_repo, exc_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any(
+            "scoped_license_exceptions" in err and "unregistered-roots-probe" in err
+            for err in unreg_lic_errors
+        ):
+            failures.append(
+                "Adding unregistered license exception to deny.toml did not trigger "
+                f"scoped_license_exceptions drift error: {unreg_lic_errors}"
+            )
+        if not any(
+            "ADR 0003 drift" in err and "unregistered-roots-probe" in err
+            for err in unreg_lic_errors
+        ):
+            failures.append(
+                "Adding unregistered license exception to deny.toml did not trigger "
+                f"ADR 0003 drift error: {unreg_lic_errors}"
+            )
+
+        # 10b. Unregistered ban wrapper in deny.toml
+        mutated_wrap_deny = original_exc_deny.replace(
+            'wrappers = ["android-activity"]',
+            'wrappers = ["android-activity", "unregistered-wrapper-probe"]',
+            1,
+        )
+        exc_deny_path.write_text(mutated_wrap_deny, encoding="utf-8")
+        unreg_wrap_errors = validate_repo_state(
+            exc_repo, exc_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any(
+            "allowed_ban_wrappers" in err and "unregistered-wrapper-probe" in err
+            for err in unreg_wrap_errors
+        ):
+            failures.append(
+                "Adding unregistered ban wrapper to deny.toml did not trigger "
+                f"allowed_ban_wrappers drift error: {unreg_wrap_errors}"
+            )
+        if not any(
+            "ADR 0003 drift" in err and "unregistered-wrapper-probe" in err
+            for err in unreg_wrap_errors
+        ):
+            failures.append(
+                "Adding unregistered ban wrapper to deny.toml did not trigger "
+                f"ADR 0003 drift error: {unreg_wrap_errors}"
+            )
+
+        # 10c. Missing active ADR 0003 row for registered deny.toml exception
+        exc_deny_path.write_text(original_exc_deny, encoding="utf-8")
+        exc_adr_path = exc_repo / ADR_0003_REL_PATH
+        original_exc_adr = exc_adr_path.read_text(encoding="utf-8")
+        mutated_exc_adr = "\n".join(
+            line for line in original_exc_adr.splitlines() if "`EXC-0003`" not in line
+        ) + "\n"
+        exc_adr_path.write_text(mutated_exc_adr, encoding="utf-8")
+        missing_adr_row_errors = validate_repo_state(
+            exc_repo, exc_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any(
+            "ADR 0003 drift" in err and "webpki-roots" in err
+            for err in missing_adr_row_errors
+        ):
+            failures.append(
+                "Removing EXC-0003 from ADR 0003 did not trigger expected ADR 0003 drift error: "
+                f"{missing_adr_row_errors}"
+            )
+
     if failures:
         print("Self-test FAILED:", file=sys.stderr)
         for item in failures:
@@ -1151,6 +1392,7 @@ def run_self_test(
     print(
         "Self-test PASSED "
         "(live repo-state.json & CI manifest parity validation, wasmtime/wasmtime-wasi ban enforcement, "
+        "deny.toml/ADR 0003 exception & ban-wrapper parity enforcement, "
         "workspace dependency inheritance enforcement, manifest & doc crate-count drift detection, "
         "milestone freshness detection, CI parity drift detection, stale-claim detection, "
         "policy-contradiction detection, and clean-spec verification)."

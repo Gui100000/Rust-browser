@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use browser_core::{
     ActorIdentity, AgentConfig, AgentDisclosure, AuditEventKind, AuditOutcome, AuditRecord,
@@ -173,14 +173,17 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
     /// Overrides the configured lifecycle [`InMemoryHookBus`] (builder pattern).
     #[must_use]
-    pub fn with_hook_bus(self, hook_bus: InMemoryHookBus) -> Self {
-        self.write_core().hook_bus = hook_bus;
+    pub fn with_hook_bus(mut self, hook_bus: InMemoryHookBus) -> Self {
+        self.base_hook_bus = Arc::new(hook_bus);
         self
     }
 
-    /// Registers a [`LifecycleHook`] on the orchestrator's [`InMemoryHookBus`].
+    /// Registers a [`LifecycleHook`] on the orchestrator's lock-free hook dispatch chain.
     pub fn register_hook<H: LifecycleHook + 'static>(&self, hook: H) {
-        self.write_core().hook_bus.register(hook);
+        self.extra_hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::new(hook));
     }
 
     /// Overrides the configured [`InMemorySkillRegistry`] (builder pattern).
@@ -636,7 +639,13 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         self.services
             .clear_agent_translation_override_for_tab(tab_id);
 
-        // Wake parked waiters strictly outside any registry lock.
+        // Remove any active handoff ticket for the closed tab under a short write lock before
+        // waking parked waiters.
+        {
+            self.write_core().active_handoff_tickets.remove(&tab_id);
+        }
+
+        // Wake parked waiters strictly outside any registry or core lock.
         removed.handoff_gate.notify_closed();
         Ok(())
     }
@@ -846,6 +855,58 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             actor,
             None,
         )
+    }
+
+    /// Asynchronously rolls back `steps` (`>= 1`) recorded mutating actions on `tab_id` on behalf
+    /// of a local human operator and navigates the tab's async engine to `receipt.target_url`
+    /// outside all locks.
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Rollback`] if `steps == 0`, `human_reason` is empty/too long, or
+    ///   `steps` exceeds retained history.
+    pub fn rollback_agent_steps_async<'a>(
+        &'a self,
+        tab_id: TabId,
+        steps: usize,
+        human_reason: &'a str,
+    ) -> BoxFuture<'a, Result<RollbackReceipt, AgentError>> {
+        Box::pin(async move {
+            let receipt = self.rollback_agent_steps(tab_id, steps, human_reason)?;
+            if !receipt.target_url.is_empty()
+                && let Ok(session) = self.tab_session(tab_id)
+            {
+                let engine = session.engine();
+                let _ = engine.navigate(&receipt.target_url).await;
+            }
+            Ok(receipt)
+        })
+    }
+
+    /// Asynchronously restores `tab_id` to a specific retained [`ActionCheckpointId`] on behalf
+    /// of a local human operator and navigates the tab's async engine to `receipt.target_url`
+    /// outside all locks.
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Rollback`] if `human_reason` is invalid, `checkpoint_id` is not
+    ///   found, or `tab_id` is already at `checkpoint_id`.
+    pub fn restore_agent_to_checkpoint_async<'a>(
+        &'a self,
+        tab_id: TabId,
+        checkpoint_id: ActionCheckpointId,
+        human_reason: &'a str,
+    ) -> BoxFuture<'a, Result<RollbackReceipt, AgentError>> {
+        Box::pin(async move {
+            let receipt = self.restore_agent_to_checkpoint(tab_id, checkpoint_id, human_reason)?;
+            if !receipt.target_url.is_empty()
+                && let Ok(session) = self.tab_session(tab_id)
+            {
+                let engine = session.engine();
+                let _ = engine.navigate(&receipt.target_url).await;
+            }
+            Ok(receipt)
+        })
     }
 
     pub(super) fn execute_rollback_inner(

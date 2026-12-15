@@ -64,6 +64,8 @@ pub mod protocol;
 pub mod rollback;
 /// Browser-hosted structured session handoff workspace for looped AI agents.
 pub mod session_handoff;
+/// Bounded wire framing helpers for [`stdio_transport`].
+pub(crate) mod stdio_framing;
 /// Pure-Rust JSON-RPC 2.0 / MCP `2026-07-28` stdio transport server over `BufRead`/`Write`.
 pub mod stdio_transport;
 /// Pure-Rust WebAssembly/WASI sandbox adapters and bounded base64 decoding.

@@ -33,19 +33,19 @@ The following rules are authoritative and currently enforced in [`deny.toml`](..
    - Workspace dependencies in [`Cargo.toml`](../../Cargo.toml) use `default-features = false` with explicit Pure-Rust feature flags.
    - Default workspace builds and mobile portable builds (`--no-default-features`) must resolve with **zero** C/C++ `-sys`, `cc`, `cmake`, or `bindgen` crates.
    - Currently banned in `deny.toml` `[bans].deny`:
-     - Build toolchains & header generators: `cc`, `cmake`, `bindgen`
+     - Build toolchains & header generators: `cc` (with scoped unreachable cross-target phantom wrapper `android-activity`; see `EXC-0004`), `cmake`, `bindgen`
      - TLS & crypto C/assembly FFI: `openssl-sys`, `native-tls`, `aws-lc-sys`, `ring`
-     - C++ JS/OCR runtimes: `deno_core`, `v8`, `tesseract-sys`
+     - C++ JS/OCR runtimes & JIT Wasm runtimes: `deno_core`, `v8`, `tesseract-sys`, `wasmtime`, `wasmtime-wasi`
      - Native system-library FFI: `zstd-sys`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`
-2. **Permissive Global Licenses (No Global `MPL-2.0`):**
+2. **Permissive Global Licenses (No Global `MPL-2.0` or `CDLA-Permissive-2.0`):**
    - `deny.toml` `[licenses].allow` permits only permissive licenses: `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`.
-   - Additional permissive SPDX licenses (such as `BSL-1.0` or `CDLA-Permissive-2.0`) are **not** globally enabled today and may only be added via an explicit Architecture-reviewed PR updating `deny.toml` and this ADR.
+   - Additional permissive SPDX licenses (such as `BSL-1.0` or `CDLA-Permissive-2.0`) are **not** globally enabled in `[licenses].allow` and may only be added via an explicit Architecture-reviewed PR updating `deny.toml` and this ADR.
    - Copyleft licenses (`GPL`, `AGPL`, `LGPL`) and **global `MPL-2.0` approval** in `[licenses].allow` are strictly prohibited.
-3. **Crate-Scoped `MPL-2.0` Exceptions Only:**
-   - `MPL-2.0` is permitted **only** via explicit crate-scoped entries in `deny.toml` `[licenses].exceptions`:
-     - `adblock` (gated behind the optional `web-engine/adblock` feature)
-     - `symphonia`, `symphonia-core`, `symphonia-metadata`, `symphonia-utils-xiph` (reserved for Phase 6 Pure-Rust audio decoding)
-   - Any future verified crate-scoped `MPL-2.0` exceptions (for example, an audited set of `blitz-dom`/Servo crates) must be added as one single canonical list via an ADR update, never via global `MPL-2.0` approval.
+3. **Crate-Scoped License Exceptions Only:**
+   - Non-global licenses are permitted **only** via explicit crate-scoped entries in `deny.toml` `[licenses].exceptions`, mirrored in [`repo-state.json`](../../repo-state.json) (`pure_rust_policy.scoped_license_exceptions`) and registered in the table below:
+     - `MPL-2.0`: `adblock` (`EXC-0001`, optional `web-engine/adblock`), the `symphonia` 0.6 crate family (`EXC-0002`, `file-normalizer/media`, disabled under `--no-default-features`), and `cssparser`/`dtoa-short` (`EXC-0005`, transitive via `ammonia` in `file-normalizer`).
+     - `CDLA-Permissive-2.0`: `webpki-roots` (`EXC-0003`, optional `web-engine/net`).
+   - Any future verified crate-scoped license exceptions (for example, an audited set of `blitz-dom`/Servo crates) must be added as one single canonical list via an ADR update, never via global `MPL-2.0` approval.
 4. **Explicit Rejections:**
    - **External C++ browser engine fallbacks** (out-of-process Blink/Chromium, V8, or Gecko IPC adapters) are explicitly rejected to preserve the 100% Pure-Rust runtime architecture.
    - **Uncoordinated C/C++ FFI exceptions** (`rusqlite`, `ring`, `aws-lc-sys`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`) are explicitly rejected.
@@ -62,7 +62,10 @@ Any future exception to the default Pure-Rust or permissive-license rules (for e
 | Exception ID | Crate(s) | Scope / Category | Feature Gate (Off by Default?) | Pure-Rust / Permissive Exit Criterion | Status |
 | --- | --- | --- | --- | --- | --- |
 | `EXC-0001` | `adblock` | Crate-scoped `MPL-2.0` (`deny.toml`) | `web-engine/adblock` (Yes — opt-in) | Replace if a comparable `MIT`/`Apache-2.0` Pure-Rust EasyList engine matures | Active (Pure Rust) |
-| `EXC-0002` | `symphonia`, `symphonia-core`, `symphonia-metadata`, `symphonia-utils-xiph` | Crate-scoped `MPL-2.0` (`deny.toml`) | Phase 6 `media-describer` audio backend (Yes — deferred) | Replace if a comparable `MIT`/`Apache-2.0` Pure-Rust audio demuxer/decoder matures | Active (Pure Rust, Deferred) |
+| `EXC-0002` | `symphonia`, `symphonia-bundle-flac`, `symphonia-bundle-mp3`, `symphonia-codec-aac`, `symphonia-codec-adpcm`, `symphonia-codec-alac`, `symphonia-codec-pcm`, `symphonia-codec-vorbis`, `symphonia-common`, `symphonia-core`, `symphonia-format-isomp4`, `symphonia-format-mkv`, `symphonia-format-ogg`, `symphonia-format-riff`, `symphonia-metadata` | Crate-scoped `MPL-2.0` (`deny.toml`) | `file-normalizer/media` (Off in `--no-default-features` minimal/mobile builds) | Replace if a comparable `MIT`/`Apache-2.0` Pure-Rust audio demuxer/decoder matures | Active (Pure Rust) |
+| `EXC-0003` | `webpki-roots` | Crate-scoped `CDLA-Permissive-2.0` (`deny.toml`) | `web-engine/net` (Yes — opt-in) | Replace if an audited `MIT`/`Apache-2.0` Pure-Rust CA root bundle or zero-`-sys` trust-store seam matures | Active (Pure Rust) |
+| `EXC-0004` | `android-activity` | Scoped `[bans].deny` `wrappers` on `cc` (`deny.toml`) | `browser-ui/gui-wgpu` (Yes — opt-in; unreachable cross-target phantom edge from `winit`, cfg-gated out of Android/iOS) | Remove wrapper once `winit` or `krates`/`cargo-deny` stops resolving the unreachable `cfg(target_os = "android")` `android-activity -> cc` edge on non-Android hosts | Active (Phantom Cross-Target Edge) |
+| `EXC-0005` | `cssparser`, `dtoa-short` | Crate-scoped `MPL-2.0` (`deny.toml`) | Transitive via `ammonia` HTML sanitizer in `file-normalizer` (Pure Rust) | Replace if `ammonia` drops `cssparser`/`dtoa-short` or a comparable `MIT`/`Apache-2.0` Pure-Rust HTML sanitizer matures | Active (Pure Rust) |
 | _Template_ | _Future PQ TLS / Wasmtime / Servo / Legacy C FFI_ | _Must be crate-scoped & justified_ | _Mandatory opt-in Cargo feature (never default)_ | _Explicit Pure-Rust crate/version replacement trigger required before approval_ | _None Approved_ |
 
 ### 4. Triaged Transitive `unmaintained` Advisory Exceptions & Upstream Upgrade Triggers

@@ -19,9 +19,11 @@ As of **December 2026**, outbound HTTPS/TLS architecture faces a concrete ecosys
 2. **Pure-Rust `rustls` Crypto Provider Maturity:**
    - Pure-Rust `rustls` custom providers backed by `RustCrypto` (`rustls-rustcrypto`) eliminate C/assembly FFI, but as of December 2026 remain explicitly marked **experimental / unaudited** for production TLS and do not yet provide a formally audited Pure-Rust `X25519MLKEM768` provider.
 3. **Current Workspace State:**
-   - The workspace currently operates with an offline/local Pure-Rust runtime baseline (`PureRustOfflineDefault`) and zero TLS `-sys` crates in `Cargo.lock`.
+   - Default workspace and `--no-default-features` mobile builds operate with an offline/local Pure-Rust runtime baseline (`TlsProviderProfile::PureRustOfflineDefault`) and zero TLS `-sys` crates in `Cargo.lock`.
+   - `crates/web-engine` provides an **opt-in** `net` feature (`rustls` with `default-features = false`, `rustls-rustcrypto`, and `webpki-roots` under ADR 0003 `EXC-0003`), kept strictly disabled in default features.
+   - Forwarding an opt-in `browser-app/net` feature (`net = ["web-engine/net"]`) and wiring the fail-closed runtime enforcement gate in `BrowserApp` is planned for the dedicated follow-up runtime PR.
 
-Without an explicit architectural policy and runtime governance surface in `crates/browser-app/`, future networking PRs risk either silently pulling in `aws-lc-sys`/`ring` via default Cargo features or prematurely shipping an unaudited experimental Pure-Rust crypto provider in production releases.
+Without an explicit architectural policy and fail-closed runtime governance surface in `crates/browser-app/`, future networking PRs risk either silently pulling in `aws-lc-sys`/`ring` via default Cargo features or prematurely shipping an unaudited experimental Pure-Rust crypto provider in production releases.
 
 ## Decision
 
@@ -29,27 +31,32 @@ Without an explicit architectural policy and runtime governance surface in `crat
 
 - [`deny.toml`](../../deny.toml) continues to ban `aws-lc-sys`, `ring`, `openssl-sys`, `native-tls`, `cc`, `cmake`, and `bindgen` across all default workspace builds and `--no-default-features` mobile builds.
 - No C/assembly TLS provider may be enabled by default. Any future opt-in exception for an audited external post-quantum provider must satisfy all four admission criteria in [ADR 0003](./0003-pure-rust-policy-and-exception-registry.md) (feature-gated off by default, Architecture ADR sign-off, documented Pure-Rust exit criterion, and automated `cargo-deny` verification).
+- Both `web-engine/net` (implemented) and the planned `browser-app/net = ["web-engine/net"]` feature **must** remain opt-in and excluded from `default` Cargo features so default desktop builds and `--no-default-features` mobile builds stay offline and zero-`-sys`.
 
-### 2. Runtime Policy Governance via `TlsProviderProfile` in `browser-app`
+### 2. Runtime Policy Governance & Fail-Closed Enforcement Contract in `browser-app`
 
 - `crates/browser-app/src/tls_policy.rs` (re-exported from `crates/browser-app/src/lib.rs`) defines [`TlsProviderProfile`](../../crates/browser-app/src/tls_policy.rs) with three explicit governance profiles:
 
 | Profile | `is_pure_rust()` | `supports_post_quantum_x25519mlkem768()` | `is_production_release_allowed()` | `provider_name()` | Policy Posture |
 | --- | --- | --- | --- | --- | --- |
-| `PureRustOfflineDefault` | `true` | `false` | `true` | `"pure-rust-offline-default"` | Default baseline: zero `-sys` crates, full `deny.toml` compliance across Desktop/Android/iOS. |
+| `PureRustOfflineDefault` | `true` | `false` | `true` | `"pure-rust-offline-default"` | Default baseline: zero `-sys` crates, offline/local only, full `deny.toml` compliance across Desktop/Android/iOS. |
 | `PureRustRustCryptoExperimental` | `true` | `false` | `false` | `"pure-rust-rustcrypto-experimental"` | Experimental Pure-Rust `rustls-rustcrypto` testing only; forbidden in production releases until audited. |
 | `AuditedPostQuantumExternal` | `false` | `true` | `false` | `"audited-post-quantum-external"` | External C/assembly PQ provider (e.g. `aws-lc-rs` / `X25519MLKEM768`); banned in default builds without an ADR 0003 exception. |
 
 - `BrowserApp` defaults to `TlsProviderProfile::PureRustOfflineDefault` and exposes:
   - `BrowserApp::tls_provider_profile(&self) -> TlsProviderProfile`
   - `BrowserApp::tls_policy_diagnostic(&self) -> String`
+- **Fail-Closed Runtime Enforcement Contract (Planned for `browser-app/net` Runtime Wiring):**
+  - Under `TlsProviderProfile::PureRustOfflineDefault`, `BrowserApp` **must** refuse to attach `PureRustHttpFetcher` and remain strictly offline even if compiled with `--features net`.
+  - When compiled with `browser-app/net`, `BrowserApp` may attach `PureRustHttpFetcher` with an explicitly injected `rustls::crypto::CryptoProvider` **only** when the caller selects `TlsProviderProfile::PureRustRustCryptoExperimental` with explicit non-production opt-in, and **must** emit a structured audit record to `AuditSink`.
+  - A fail-closed production release guard **must** reject any configuration attempting to attach live HTTPS transport while `TlsProviderProfile::is_production_release_allowed()` returns `false` (strictly disallowing `PureRustRustCryptoExperimental` and `AuditedPostQuantumExternal` in production releases).
 
-### 3. Decoupled `rustls-no-provider` / `custom-provider` Seam for Future Outbound Networking
+### 3. Decoupled `rustls-no-provider` / `custom-provider` Seam for Opt-In Outbound Networking
 
-When outbound HTTPS transport is wired into `web-engine` or a future networking crate:
+For `web-engine/net` and any future networking crate:
 
 - `rustls` **must** be declared with `default-features = false` (the `rustls-no-provider` / `custom-provider` seam, enabling only `std`, `tls12`, and `logging` as needed — **never** `aws_lc_rs` or `ring` by default).
-- The transport layer **must** accept an injected `rustls::crypto::CryptoProvider` configured by the host application according to `TlsProviderProfile`, keeping protocol logic strictly decoupled from cryptographic backend selection.
+- `crates/web-engine/src/net/` **must** support explicit `rustls::crypto::CryptoProvider` injection configured by the host application according to `TlsProviderProfile`, keeping protocol logic strictly decoupled from cryptographic backend selection without weakening SSRF or DNS-rebinding protections.
 
 ### 4. Review Trigger for Adopting an Audited Pure-Rust `X25519MLKEM768` Provider
 

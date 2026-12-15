@@ -5,9 +5,10 @@ use zeroize::ZeroizeOnDrop;
 use crate::DESKTOP_PROFILES_ENABLED;
 use crate::portable::MigrationError;
 
+#[cfg(unix)]
+use super::path_policy::validate_profile_path_in_home;
 use super::path_policy::{
-    ProfileEnv, anchored_profile_roots_in_env, normalize_lexical_path,
-    validate_profile_path_in_env, validate_profile_path_in_home,
+    ProfileEnv, anchored_profile_roots_in_env, normalize_lexical_path, validate_profile_path_in_env,
 };
 use super::scraper::discover_stub_profiles_from_roots;
 use super::*;

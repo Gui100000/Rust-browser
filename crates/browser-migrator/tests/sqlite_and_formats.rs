@@ -983,13 +983,17 @@ fn csv_history_round_trip_bom_and_size_caps() {
 fn desktop_profile_sqlite_snapshot_enforces_authorization_and_filename_safety() {
     use browser_migrator::{
         DesktopBrowserKind, DesktopProfileLocation, ProfileScrapeAuthorization,
-        read_profile_sqlite_snapshot,
+        allowed_profile_roots, read_profile_sqlite_snapshot,
     };
 
+    let profile_path = allowed_profile_roots(DesktopBrowserKind::Firefox)
+        .first()
+        .map(|root| root.join("default-release").to_string_lossy().into_owned())
+        .unwrap_or_else(|| "~/.mozilla/firefox/default-release".to_owned());
     let loc = DesktopProfileLocation {
         browser: DesktopBrowserKind::Firefox,
         profile_name: "default-release".to_owned(),
-        profile_path: "~/.mozilla/firefox/default-release".to_owned(),
+        profile_path,
     };
 
     // Missing authorization rejected

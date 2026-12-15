@@ -2,20 +2,29 @@
 //! shared engine navigation sync, and `SessionHandoffWorkspace` UI projection in [`BrowserApp`].
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
-use agent_mcp::{HandoffPacket, SessionHandoffError, SessionHandoffId};
+use agent_mcp::{
+    HandoffPacket, JsonRpcFraming, ParticipantDescriptor, ParticipantRole, SessionHandoffError,
+    SessionHandoffId,
+};
 use browser_core::{
     AuditOutcome, BrowserConfig, CoreError, ExecutionMode, SecretApiKey, TabManager, TrustLevel,
     VaultAccessOutcome, VaultKeyHandle, ViewportSize,
 };
+use browser_ui::{
+    AgentTranslationOverrideMode, ChatModerationAction, ChatModerationCommand,
+    TranslationOverrideCommand,
+};
 use web_engine::{
     ByokLlmTranslatorConfig, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse,
-    HttpResponseMetadata, HttpTranslationApiConfig, InMemoryHttpFetcher, TranslationAudience,
-    WebEngineBackend,
+    HttpResponseMetadata, HttpTranslationApiConfig, InMemoryHttpFetcher, PageTranslator,
+    TranslatedSegment, TranslationAudience, TranslationSegment, TranslationTargetLanguage,
+    WebEngineBackend, WebEngineError,
 };
 
-use crate::{AppHostTarget, BrowserApp};
+use crate::{AppHostTarget, BrowserApp, default_mcp_stdio_config};
 
 fn make_test_app() -> BrowserApp {
     BrowserApp::new(
@@ -452,4 +461,316 @@ fn handoff_workspace_accessors_and_ui_projection_enforce_trust_boundaries() {
         .expect("UserDirect clear succeeds");
     assert_eq!(cleared, 1);
     assert_eq!(app.ui().handoff_workspace().packet_count(), 0);
+}
+
+fn call_mcp_stdio_tool_with_config(
+    app: &mut BrowserApp,
+    tool_name: &str,
+    arguments_json: &str,
+    trust: Option<&str>,
+    config: agent_mcp::StdioTransportConfig,
+) -> String {
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}"#;
+    let trust_field = trust
+        .map(|t| format!(r#","trust":"{t}""#))
+        .unwrap_or_default();
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"{tool_name}","arguments":{arguments_json}{trust_field}}}}}"#
+    );
+    let payload = format!("{init}\n{call}\n");
+    let mut output = Vec::new();
+    let stats = app
+        .serve_mcp_stdio(Cursor::new(payload.as_bytes()), &mut output, config)
+        .expect("serve_mcp_stdio must succeed");
+    assert_eq!(stats.requests_handled, 2);
+    let stdout = String::from_utf8(output).expect("valid UTF-8 MCP stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 JSON-RPC responses: {lines:?}");
+    lines[1].to_owned()
+}
+
+fn call_mcp_stdio_tool(app: &mut BrowserApp, tool_name: &str, arguments_json: &str) -> String {
+    call_mcp_stdio_tool_with_config(
+        app,
+        tool_name,
+        arguments_json,
+        None,
+        default_mcp_stdio_config(JsonRpcFraming::NewlineDelimited),
+    )
+}
+
+#[test]
+fn mcp_stdio_bridge_send_message_obeys_browser_app_silence_and_ban_controls() {
+    let mut app = make_test_app();
+    app.bridge_register_participant(ParticipantDescriptor::new(
+        "worker-agent",
+        ParticipantRole::AiAgent,
+        "Worker Agent",
+        TrustLevel::ExternalToolOutput,
+        vec!["chat".to_owned()],
+    ))
+    .expect("register worker-agent");
+
+    let agent_stdio_config = || {
+        let mut cfg = default_mcp_stdio_config(JsonRpcFraming::NewlineDelimited);
+        cfg.max_trust_level = TrustLevel::ExternalToolOutput;
+        cfg.bound_actor = Some(browser_core::ActorIdentity::AutonomousAgent {
+            agent_id: "worker-agent".to_owned(),
+        });
+        cfg
+    };
+
+    let send_args = r#"{"channel_id":"team-room","sender_id":"worker-agent","payload_summary":"status update","payload_body":"ready for review","trust_level":"external_tool_output"}"#;
+
+    // 1. Silence via BrowserApp UI control -> live MCP bridge_send_message is immediately blocked.
+    app.handle_chat_moderation_command(
+        ChatModerationCommand {
+            participant_id: "worker-agent".to_owned(),
+            action: ChatModerationAction::SilenceParticipant,
+            reason: Some("pause during review".to_owned()),
+            intended_trust: TrustLevel::UserDirect,
+        },
+        TrustLevel::UserDirect,
+    )
+    .expect("silence command succeeds");
+    assert!(app.is_multi_agent_participant_silenced("worker-agent"));
+
+    let silenced_resp = call_mcp_stdio_tool_with_config(
+        &mut app,
+        "bridge_send_message",
+        send_args,
+        Some("external_tool_output"),
+        agent_stdio_config(),
+    );
+    assert!(
+        silenced_resp.contains(r#""isError":true"#),
+        "silenced agent must be blocked over StdioMcpServer: {silenced_resp}"
+    );
+    assert!(
+        silenced_resp.to_ascii_lowercase().contains("silenced"),
+        "expected silenced error message, got: {silenced_resp}"
+    );
+
+    // 2. Unsilence via BrowserApp -> live MCP bridge_send_message succeeds again.
+    let was_silenced = app
+        .unsilence_multi_agent_participant("worker-agent", TrustLevel::UserDirect)
+        .expect("unsilence succeeds");
+    assert!(was_silenced);
+    assert!(!app.is_multi_agent_participant_silenced("worker-agent"));
+
+    let allowed_resp = call_mcp_stdio_tool_with_config(
+        &mut app,
+        "bridge_send_message",
+        send_args,
+        Some("external_tool_output"),
+        agent_stdio_config(),
+    );
+    assert!(
+        allowed_resp.contains(r#""isError":false"#),
+        "unsilenced agent should send over StdioMcpServer: {allowed_resp}"
+    );
+
+    // 3. Ban via BrowserApp UI control -> live MCP bridge_send_message is immediately blocked.
+    app.handle_chat_moderation_command(
+        ChatModerationCommand {
+            participant_id: "worker-agent".to_owned(),
+            action: ChatModerationAction::BanParticipant,
+            reason: Some("policy violation".to_owned()),
+            intended_trust: TrustLevel::UserDirect,
+        },
+        TrustLevel::UserDirect,
+    )
+    .expect("ban command succeeds");
+    assert!(app.is_multi_agent_participant_effectively_banned("worker-agent"));
+
+    let banned_resp = call_mcp_stdio_tool_with_config(
+        &mut app,
+        "bridge_send_message",
+        send_args,
+        Some("external_tool_output"),
+        agent_stdio_config(),
+    );
+    assert!(
+        banned_resp.contains(r#""isError":true"#),
+        "banned agent must be blocked over StdioMcpServer: {banned_resp}"
+    );
+    assert!(
+        banned_resp.to_ascii_lowercase().contains("banned"),
+        "expected banned error message, got: {banned_resp}"
+    );
+}
+
+struct TaggingTestTranslator {
+    tag: &'static str,
+}
+
+impl PageTranslator for TaggingTestTranslator {
+    fn detect_language(&self, _text: &str) -> String {
+        "it".to_owned()
+    }
+
+    fn translate_batch(
+        &self,
+        segments: &[TranslationSegment],
+        source_lang_hint: Option<&str>,
+        target_language: &TranslationTargetLanguage,
+    ) -> Result<Vec<TranslatedSegment>, WebEngineError> {
+        let src = source_lang_hint.unwrap_or("it").to_owned();
+        let target = target_language.as_str().to_owned();
+        Ok(segments
+            .iter()
+            .map(|seg| TranslatedSegment {
+                node_id: seg.node_id,
+                source_language: src.clone(),
+                target_language: target.clone(),
+                original_text: seg.original_text.clone(),
+                translated_text: if seg.translatable {
+                    format!("[{}:{target}] {}", self.tag, seg.original_text)
+                } else {
+                    seg.original_text.clone()
+                },
+                preserved_verbatim: !seg.translatable,
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn mcp_stdio_translate_page_obeys_browser_app_override_and_live_translator() {
+    use agent_mcp::McpServerInterface;
+
+    let mut app = make_test_app();
+    let page_fetcher = InMemoryHttpFetcher::new().with_html(
+        "https://it.example.org/docs",
+        "<html><head><title>Guida</title></head><body><main><p>Questo testo verifica la traduzione MCP.</p></main></body></html>",
+        BTreeMap::new(),
+    );
+    app.with_http_fetcher(Arc::new(page_fetcher));
+    app.orchestrator_mut()
+        .handle_tool_call(agent_mcp::McpToolCall::navigate(
+            "https://it.example.org/docs",
+            TrustLevel::UserDirect,
+        ))
+        .expect("navigate to Italian docs succeeds");
+
+    let handle = VaultKeyHandle::new("byok:openai:mcp-sync").expect("valid handle");
+    app.store_byok_api_key(
+        TrustLevel::UserDirect,
+        &handle,
+        SecretApiKey::new("sk-mcp-sync-token-123").expect("valid key"),
+    )
+    .expect("store key succeeds");
+
+    let graph = app.orchestrator().engine().extract_semantic_graph();
+    let para_id = graph
+        .nodes
+        .iter()
+        .find(|(_, node)| node.text.contains("Questo testo"))
+        .map(|(id, _)| id.0)
+        .expect("paragraph node exists");
+    let llm_endpoint = "https://api.openai.com/v1/chat/completions";
+    let llm_body = format!(
+        r#"{{"choices":[{{"message":{{"content":"[{{\"id\":{para_id},\"text\":\"This text verifies MCP translation.\"}}]"}}}}]}}"#
+    );
+    let mock_fetcher = Arc::new(RecordingMockFetcher::new(llm_endpoint, &llm_body));
+
+    // 1. Configure live BYOK LLM translator through BrowserApp -> MCP translate_page uses it!
+    app.configure_byok_llm_translator(
+        TrustLevel::UserDirect,
+        ByokLlmTranslatorConfig::openai_compatible(llm_endpoint, "gpt-4o-mini"),
+        handle,
+        Arc::clone(&mock_fetcher) as Arc<dyn HttpFetcher>,
+        false,
+    )
+    .expect("configure BYOK translator succeeds");
+
+    let translate_args = r#"{"source_language":"it"}"#;
+    let default_resp = call_mcp_stdio_tool(&mut app, "translate_page", translate_args);
+    assert!(
+        default_resp.contains(r#""isError":false"#),
+        "MCP translate_page must succeed: {default_resp}"
+    );
+    assert!(
+        default_resp.contains(r#"\"target_language\":\"en\""#),
+        "MCP translate_page must default to en: {default_resp}"
+    );
+    assert!(
+        default_resp.contains("This text verifies MCP translation."),
+        "MCP translate_page must use BrowserApp's live BYOK translator: {default_resp}"
+    );
+    assert_eq!(mock_fetcher.captured_headers().len(), 1);
+
+    // 2. Set OriginalLanguage override via BrowserApp UI control -> MCP translate_page honors it.
+    app.handle_translation_override_command(
+        TranslationOverrideCommand::SetAgentTranslationOverride {
+            override_mode: AgentTranslationOverrideMode::OriginalLanguage,
+            intended_trust: TrustLevel::UserDirect,
+        },
+        TrustLevel::UserDirect,
+    )
+    .expect("set OriginalLanguage override");
+
+    let orig_resp = call_mcp_stdio_tool(&mut app, "translate_page", translate_args);
+    assert!(
+        orig_resp.contains(r#""isError":false"#),
+        "OriginalLanguage translate_page must succeed: {orig_resp}"
+    );
+    assert!(
+        orig_resp.contains(r#"\"target_language\":\"it\""#),
+        "OriginalLanguage override must target source language it: {orig_resp}"
+    );
+    assert!(
+        orig_resp.contains("Questo testo verifica la traduzione MCP."),
+        "OriginalLanguage override must keep original prose: {orig_resp}"
+    );
+
+    // 3. Set custom BCP-47 override ("fr") + configure_fallback_page_translator -> MCP uses both!
+    app.handle_translation_override_command(
+        TranslationOverrideCommand::SetAgentTranslationOverride {
+            override_mode: AgentTranslationOverrideMode::UserRequestedLanguage("fr".to_owned()),
+            intended_trust: TrustLevel::UserDirect,
+        },
+        TrustLevel::UserDirect,
+    )
+    .expect("set fr override");
+    app.configure_fallback_page_translator(
+        Box::new(TaggingTestTranslator { tag: "custom" }),
+        false,
+    );
+
+    let custom_resp = call_mcp_stdio_tool(&mut app, "translate_page", translate_args);
+    assert!(
+        custom_resp.contains(r#""isError":false"#),
+        "custom fr translate_page must succeed: {custom_resp}"
+    );
+    assert!(
+        custom_resp.contains(r#"\"target_language\":\"fr\""#),
+        "custom override must target fr: {custom_resp}"
+    );
+    assert!(
+        custom_resp.contains("[custom:fr] Questo testo verifica la traduzione MCP."),
+        "MCP translate_page must use fallback-wrapped custom translator + fr override: {custom_resp}"
+    );
+
+    // 4. Reset override to DefaultEnglish + reset translator to default dictionary -> MCP reflects both.
+    app.handle_translation_override_command(
+        TranslationOverrideCommand::ResetToDefaultEnglish,
+        TrustLevel::UserDirect,
+    )
+    .expect("reset override");
+    app.reset_translation_engine_to_default_dictionary();
+
+    let reset_resp = call_mcp_stdio_tool(&mut app, "translate_page", translate_args);
+    assert!(
+        reset_resp.contains(r#""isError":false"#),
+        "reset translate_page must succeed: {reset_resp}"
+    );
+    assert!(
+        reset_resp.contains(r#"\"target_language\":\"en\""#),
+        "reset override must target en: {reset_resp}"
+    );
+    assert!(
+        !reset_resp.contains("[custom:"),
+        "resetting to default dictionary must replace custom translator in MCP orchestrator: {reset_resp}"
+    );
 }

@@ -77,7 +77,7 @@ mod vault;
 #[cfg(test)]
 mod wiring_tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agent_mcp::SharedStateOrchestrator;
@@ -94,7 +94,7 @@ use media_describer::MetadataFallbackDescriber;
 use pre_auth::PendingPreAuthRequest;
 use sandbox_terminal::PendingTerminalApproval;
 use serde::{Deserialize, Serialize};
-use web_engine::translation::{AgentTranslationOverride, WebPageTranslationEngine};
+use web_engine::translation::WebPageTranslationEngine;
 use web_engine::{HttpFetcher, PureRustWebEngine};
 
 pub use accessibility_bridge::{
@@ -182,16 +182,13 @@ pub struct BrowserApp {
     http_fetcher: Option<Arc<dyn HttpFetcher>>,
     pending_pre_auth: Option<PendingPreAuthRequest>,
     pending_terminal_approval: Option<PendingTerminalApproval>,
-    translation_engine: WebPageTranslationEngine,
+    translation_engine: Arc<WebPageTranslationEngine>,
     format_converter: BidirectionalFormatConverter,
     post_capture_media_editor: PostCaptureMediaEditor,
     file_metadata_inspector: FileMetadataInspector,
     stored_media_captures: BTreeMap<String, media_editor::StoredMediaCapture>,
     last_media_edit_result: Option<MediaEditResult>,
     inspectable_files: BTreeMap<String, metadata_inspector::InspectableFileRecord>,
-    active_agent_translation_override: AgentTranslationOverride,
-    manually_banned_chat_participants: BTreeMap<String, String>,
-    silenced_chat_participants: BTreeSet<String>,
     inspector_entry_seq: u64,
     capture_buffers: media_and_metadata::CaptureBufferRegistry,
 }

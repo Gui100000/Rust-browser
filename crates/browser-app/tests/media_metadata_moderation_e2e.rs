@@ -426,7 +426,7 @@ fn translation_override_ui_command_dispatch_and_gating_e2e() {
 
     assert_eq!(
         app.active_agent_translation_override(),
-        &AgentTranslationOverride::DefaultEnglish
+        AgentTranslationOverride::DefaultEnglish
     );
 
     // 1. Switch to OriginalLanguage via UI shell + handle_input_command.
@@ -436,7 +436,7 @@ fn translation_override_ui_command_dispatch_and_gating_e2e() {
     let _ = app.handle_input_command(InputEvent::FocusNext);
     assert_eq!(
         app.active_agent_translation_override(),
-        &AgentTranslationOverride::OriginalLanguage
+        AgentTranslationOverride::OriginalLanguage
     );
     let passthrough = app
         .translate_active_tab_for_agent_with_active_override(Some("es"))
@@ -464,7 +464,7 @@ fn translation_override_ui_command_dispatch_and_gating_e2e() {
     let _ = app.handle_input_command(InputEvent::FocusNext);
     assert_eq!(
         app.active_agent_translation_override(),
-        &AgentTranslationOverride::DefaultEnglish
+        AgentTranslationOverride::DefaultEnglish
     );
 
     // 4. Direct call with non-UserDirect trust fails closed.
@@ -480,7 +480,7 @@ fn translation_override_ui_command_dispatch_and_gating_e2e() {
     assert!(matches!(denied, AgentError::TaintDenied(_)));
     assert_eq!(
         app.active_agent_translation_override(),
-        &AgentTranslationOverride::DefaultEnglish
+        AgentTranslationOverride::DefaultEnglish
     );
 
     // Verify direct ResetToDefaultEnglish outcome + audit log.

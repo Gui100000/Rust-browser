@@ -25,8 +25,7 @@ use browser_ui::{GraphicsStackProfile, HeadlessUiShell, HostBridgeState, UiShell
 use file_normalizer::converter::BidirectionalFormatConverter;
 use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor, UniversalNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
-use std::collections::{BTreeMap, BTreeSet};
-use web_engine::translation::{AgentTranslationOverride, WebPageTranslationEngine};
+use std::collections::BTreeMap;
 use web_engine::{
     HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, PreferredColorScheme,
     PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
@@ -224,6 +223,7 @@ impl BrowserApp {
             ZeroizingMemoryVault::new(),
             DefaultTaintFirewall::new(config.privacy.strict_taint_firewall),
         ));
+        let translation_engine = orchestrator.translation_engine();
 
         let mut app = Self {
             host_target,
@@ -244,16 +244,13 @@ impl BrowserApp {
             http_fetcher: None,
             pending_pre_auth: None,
             pending_terminal_approval: None,
-            translation_engine: WebPageTranslationEngine::with_default_dictionary(),
+            translation_engine,
             format_converter: BidirectionalFormatConverter::new(),
             post_capture_media_editor: PostCaptureMediaEditor::new(),
             file_metadata_inspector: FileMetadataInspector::new(),
             stored_media_captures: BTreeMap::new(),
             last_media_edit_result: None,
             inspectable_files: BTreeMap::new(),
-            active_agent_translation_override: AgentTranslationOverride::DefaultEnglish,
-            manually_banned_chat_participants: BTreeMap::new(),
-            silenced_chat_participants: BTreeSet::new(),
             inspector_entry_seq: 0,
             capture_buffers: crate::media_and_metadata::CaptureBufferRegistry::default(),
         };

@@ -19,6 +19,9 @@ use crate::error::CoreError;
 use crate::tab::TabId;
 use crate::taint::TrustLevel;
 
+/// Current supported schema version for persisted [`AuditRecord`] payloads.
+pub const AUDIT_RECORD_SCHEMA_VERSION: u32 = 1;
+
 /// Default maximum number of records retained by [`InMemoryAuditSink`].
 pub const DEFAULT_AUDIT_SINK_CAPACITY: usize = 1024;
 
@@ -486,7 +489,12 @@ fn truncate_for_debug(text: &str, max_chars: usize) -> String {
 /// Implements a redacted and bounded [`fmt::Debug`] representation so sensitive tokens
 /// or unbounded summaries cannot leak into diagnostic logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuditRecord {
+    /// Persisted audit record schema version (`0` for legacy unversioned records; upgraded to
+    /// [`AUDIT_RECORD_SCHEMA_VERSION`] on migration).
+    #[serde(default)]
+    pub schema_version: u32,
     /// Monotonic sequence number assigned by the [`AuditSink`].
     pub sequence: u64,
     /// UTC timestamp in milliseconds since the Unix epoch.
@@ -507,6 +515,25 @@ pub struct AuditRecord {
     pub summary: String,
 }
 
+impl Default for AuditRecord {
+    fn default() -> Self {
+        Self {
+            schema_version: AUDIT_RECORD_SCHEMA_VERSION,
+            sequence: 0,
+            timestamp_utc_ms: 0,
+            actor: ActorIdentity::AnonymousUntrusted,
+            trust: TrustLevel::UntrustedWebContent,
+            correlation_id: None,
+            tab_id: None,
+            event: AuditEventKind::SensitiveAction,
+            outcome: AuditOutcome::Denied {
+                reason: "uninitialized".to_owned(),
+            },
+            summary: String::new(),
+        }
+    }
+}
+
 impl AuditRecord {
     /// Constructs a new [`AuditRecord`] stamped with the current UTC millisecond timestamp
     /// and with sensitive values redacted from `summary` and `outcome`.
@@ -519,6 +546,7 @@ impl AuditRecord {
         summary: impl Into<String>,
     ) -> Self {
         Self {
+            schema_version: AUDIT_RECORD_SCHEMA_VERSION,
             sequence: 0,
             timestamp_utc_ms: current_utc_timestamp_ms(),
             actor,
@@ -562,7 +590,10 @@ impl AuditRecord {
         let mut out = String::with_capacity(256);
         out.push('{');
 
-        out.push_str("\"sequence\":");
+        out.push_str("\"schema_version\":");
+        out.push_str(&self.schema_version.to_string());
+
+        out.push_str(",\"sequence\":");
         out.push_str(&self.sequence.to_string());
 
         out.push_str(",\"timestamp_utc_ms\":");

@@ -5,18 +5,100 @@
 //! storage crates.
 
 use std::io::ErrorKind;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
+use redb::{Database, WriteTransaction};
+
+use crate::config_store::{backup_path_for, create_atomic_backup};
 use crate::error::CoreError;
 
 mod audit_store;
 mod tab_store;
 
-pub use self::audit_store::RedbAuditSink;
-pub use self::tab_store::RedbTabManager;
+pub use self::audit_store::{AUDIT_STORE_SCHEMA_VERSION, RedbAuditSink};
+pub use self::tab_store::{RedbTabManager, TAB_STORE_SCHEMA_VERSION};
+
+/// Metadata key storing the integer schema version inside `redb` metadata tables.
+pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// Maximum permitted byte length for a single serialized JSON value stored in `redb`.
 pub const MAX_PERSISTED_JSON_BYTES: usize = 1024 * 1024;
+
+/// Creates a verified atomic `.bak` snapshot of `path` before running an in-place schema upgrade.
+pub(crate) fn backup_store_file(path: &Path) -> Result<PathBuf, CoreError> {
+    create_atomic_backup(path)
+}
+
+/// Runs sequential `vN -> vN+1` migrations on an open `redb` [`Database`] inside a single atomic
+/// write transaction after writing a verified `.bak` snapshot of `path`.
+///
+/// - If `current_version > target_version`, fails closed with [`CoreError::ConfigError`] without
+///   modifying disk state and points the operator to the `.bak` backup file.
+/// - If `current_version == target_version`, performs no work and returns `Ok(None)`.
+/// - If `current_version < target_version`, writes a verified `<path>.bak` copy first, runs each
+///   `v -> v + 1` step inside a single `redb` write transaction, updates the stored schema version,
+///   and commits atomically. On any step failure, the transaction is aborted, the `.bak` snapshot
+///   remains intact, and an actionable [`CoreError::ConfigError`] is returned.
+pub(crate) fn migrate_redb_store<F, W>(
+    path: &Path,
+    db: &Database,
+    store_label: &str,
+    current_version: u32,
+    target_version: u32,
+    mut migrate_step: F,
+    mut write_version: W,
+) -> Result<Option<PathBuf>, CoreError>
+where
+    F: FnMut(&WriteTransaction, u32) -> Result<(), CoreError>,
+    W: FnMut(&WriteTransaction, u32) -> Result<(), CoreError>,
+{
+    if current_version > target_version {
+        let backup = backup_path_for(path);
+        return Err(CoreError::ConfigError(format!(
+            "unsupported future {store_label} schema_version {current_version} (maximum supported is {target_version}); leaving '{}' unchanged — upgrade browser-app or restore from '{}'",
+            path.display(),
+            backup.display()
+        )));
+    }
+    if current_version == target_version {
+        return Ok(None);
+    }
+
+    let backup = backup_store_file(path)?;
+    let write_txn = db.begin_write().map_err(|err| {
+        CoreError::ConfigError(format!(
+            "failed to begin {store_label} migration transaction: {err}; pre-upgrade backup preserved at '{}'",
+            backup.display()
+        ))
+    })?;
+
+    let mut version = current_version;
+    while version < target_version {
+        if let Err(err) = migrate_step(&write_txn, version) {
+            return Err(CoreError::ConfigError(format!(
+                "{store_label} migration v{version} -> v{} failed: {err}; pre-upgrade backup preserved at '{}'",
+                version + 1,
+                backup.display()
+            )));
+        }
+        version += 1;
+        if let Err(err) = write_version(&write_txn, version) {
+            return Err(CoreError::ConfigError(format!(
+                "{store_label} migration failed recording schema_version {version}: {err}; pre-upgrade backup preserved at '{}'",
+                backup.display()
+            )));
+        }
+    }
+
+    write_txn.commit().map_err(|err| {
+        CoreError::ConfigError(format!(
+            "failed to commit {store_label} migration to schema_version {target_version}: {err}; pre-upgrade backup preserved at '{}'",
+            backup.display()
+        ))
+    })?;
+
+    Ok(Some(backup))
+}
 
 /// Validates a filesystem path before opening or creating a `redb` store.
 ///

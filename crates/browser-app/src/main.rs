@@ -21,7 +21,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod updater;
+
 use std::env;
+use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -39,6 +42,8 @@ use browser_app::{
 };
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
 use browser_ui::LayoutMode;
+use updater::CliUpdateChannel;
+use web_engine::WebEngineBackend;
 
 const CLI_USAGE: &str = "\
 Usage: browser-app [OPTIONS]
@@ -48,11 +53,16 @@ Options:
   --headless                         Launch in Headless Grounding mode
   --offline                          Disable live HTTP/HTTPS fetching and use offline fallback pages
   --dry-run                          Initialize BrowserApp without entering GUI or transport server loops
+  --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, and audit.redb
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (Headless)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
   --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787)
   --remote-debugging-port <PORT>     Serve loopback CDP discovery & WebSocket on 127.0.0.1:<PORT> (1..=65535)
   --terminal-workdir <PATH>          Opt-in desktop HITL terminal allowlisted working directory (requires desktop-profiles)
+  --check-update                     Check for a signed update manifest on the selected channel (requires updater,net)
+  --apply-update                     Download, verify, stage, and atomically apply a signed desktop update (requires updater,net)
+  --update-channel <CHANNEL>         Release channel for updates: stable (default) or prerelease
+  -V, --version                      Print version and target triple and exit
   -h, --help                         Print this help message and exit";
 
 const fn format_host_target(target: AppHostTarget) -> &'static str {
@@ -118,13 +128,121 @@ fn validate_terminal_workdir_arg(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn validate_profile_dir_arg(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("missing value for --profile-dir; expected a directory path".to_owned());
+    }
+    if raw.chars().any(is_bidi_or_control_char) {
+        return Err(
+            "invalid --profile-dir; control and bidirectional override characters are not permitted"
+                .to_owned(),
+        );
+    }
+    let path = PathBuf::from(raw);
+    validate_profile_dir_path(&path)?;
+    Ok(path)
+}
+
+fn validate_profile_dir_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("profile directory path must not be empty".to_owned());
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err("profile directory path must not contain NUL bytes".to_owned());
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(
+            "invalid --profile-dir; parent directory traversal ('..') is not permitted".to_owned(),
+        );
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("invalid --profile-dir; symbolic links are not permitted".to_owned());
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "invalid --profile-dir '{}'; path exists and is not a directory",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the stable OS profile directory using Pure-Rust `std::env::var_os` rules
+/// (`XDG_CONFIG_HOME`/`XDG_DATA_HOME` on Linux, `Library/Application Support` on macOS,
+/// `APPDATA`/`LOCALAPPDATA` on Windows), or validates an explicit `--profile-dir` override.
+fn resolve_profile_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        validate_profile_dir_path(path)?;
+        return Ok(path.to_path_buf());
+    }
+
+    const APP_DIR_NAME: &str = "rust-browser";
+
+    #[cfg(target_os = "macos")]
+    let resolved = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join(APP_DIR_NAME)
+        })
+        .ok_or_else(|| "unable to resolve macOS profile directory: HOME is not set".to_owned())?;
+
+    #[cfg(target_os = "windows")]
+    let resolved = env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()))
+        .map(|base| PathBuf::from(base).join(APP_DIR_NAME))
+        .ok_or_else(|| {
+            "unable to resolve Windows profile directory: APPDATA and LOCALAPPDATA are not set"
+                .to_owned()
+        })?;
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let resolved = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        })
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
+        .map(|base| base.join(APP_DIR_NAME))
+        .ok_or_else(|| {
+            "unable to resolve Linux profile directory: XDG_CONFIG_HOME, XDG_DATA_HOME, and HOME are not set"
+                .to_owned()
+        })?;
+
+    validate_profile_dir_path(&resolved)?;
+    Ok(resolved)
+}
+
 /// Parsed CLI options for the desktop `browser-app` binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
     mode: ExecutionMode,
+    mode_explicit: bool,
     offline: bool,
     dry_run: bool,
     show_help: bool,
+    show_version: bool,
+    check_update: bool,
+    apply_update: bool,
+    update_channel: CliUpdateChannel,
+    profile_dir: Option<PathBuf>,
     mcp_stdio: bool,
     mcp_framing: JsonRpcFraming,
     mcp_http: Option<SocketAddr>,
@@ -139,9 +257,15 @@ impl CliOptions {
         S: AsRef<str>,
     {
         let mut mode = ExecutionMode::Gui;
+        let mut mode_explicit = false;
         let mut offline = false;
         let mut dry_run = false;
         let mut show_help = false;
+        let mut show_version = false;
+        let mut check_update = false;
+        let mut apply_update = false;
+        let mut update_channel = CliUpdateChannel::Stable;
+        let mut profile_dir: Option<PathBuf> = None;
         let mut mcp_stdio = false;
         let mut mcp_framing = JsonRpcFraming::AutoDetect;
         let mut mcp_http: Option<SocketAddr> = None;
@@ -167,13 +291,47 @@ impl CliOptions {
                 terminal_workdir = Some(validate_terminal_workdir_arg(value)?);
                 continue;
             }
+            if let Some(value) = text.strip_prefix("--profile-dir=") {
+                profile_dir = Some(validate_profile_dir_arg(value)?);
+                continue;
+            }
+            if let Some(value) = text.strip_prefix("--update-channel=") {
+                update_channel = value.parse::<CliUpdateChannel>()?;
+                continue;
+            }
             match text {
-                "--gui" => mode = ExecutionMode::Gui,
-                "--headless" => mode = ExecutionMode::Headless,
+                "--gui" => {
+                    mode = ExecutionMode::Gui;
+                    mode_explicit = true;
+                }
+                "--headless" => {
+                    mode = ExecutionMode::Headless;
+                    mode_explicit = true;
+                }
                 "--offline" => offline = true,
                 "--dry-run" => dry_run = true,
                 "--help" | "-h" => show_help = true,
+                "--version" | "-V" => show_version = true,
+                "--check-update" => check_update = true,
+                "--apply-update" => apply_update = true,
                 "--mcp-stdio" => mcp_stdio = true,
+                "--profile-dir" => {
+                    let Some(next) = iter.next() else {
+                        return Err(
+                            "missing value for --profile-dir; expected a directory path".to_owned()
+                        );
+                    };
+                    profile_dir = Some(validate_profile_dir_arg(next.as_ref())?);
+                }
+                "--update-channel" => {
+                    let Some(next) = iter.next() else {
+                        return Err(
+                            "missing value for --update-channel; expected 'stable' or 'prerelease'"
+                                .to_owned(),
+                        );
+                    };
+                    update_channel = next.as_ref().parse::<CliUpdateChannel>()?;
+                }
                 "--mcp-framing" => {
                     let Some(next) = iter.next() else {
                         return Err(
@@ -228,13 +386,20 @@ impl CliOptions {
 
         if mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some() {
             mode = ExecutionMode::Headless;
+            mode_explicit = true;
         }
 
         Ok(Self {
             mode,
+            mode_explicit,
             offline,
             dry_run,
             show_help,
+            show_version,
+            check_update,
+            apply_update,
+            update_channel,
+            profile_dir,
             mcp_stdio,
             mcp_framing,
             mcp_http,
@@ -289,6 +454,134 @@ fn configure_http_fetcher(app: BrowserApp, offline: bool) -> BrowserApp {
     }
 }
 
+fn configure_desktop_subsystems(
+    mut app: BrowserApp,
+    config: &BrowserConfig,
+    profile_dir: Option<&Path>,
+    explicit_profile_dir: bool,
+) -> Result<BrowserApp, String> {
+    // Propagate adblock policy from BrowserConfig to the web engine.
+    app.orchestrator_mut()
+        .engine_mut()
+        .set_adblock_enabled(config.privacy.adblock_enabled);
+
+    #[cfg(feature = "desktop-keyring")]
+    {
+        app = app
+            .with_default_os_keyring_vault()
+            .map_err(|err| format!("failed to attach desktop OS keyring vault: {err}"))?;
+    }
+
+    #[cfg(feature = "persistence")]
+    if let Some(dir) = profile_dir {
+        use browser_core::TabManager as _;
+
+        fs::create_dir_all(dir).map_err(|err| {
+            format!(
+                "failed to create profile directory '{}': {err}",
+                dir.display()
+            )
+        })?;
+        let audit_path = dir.join("audit.redb");
+        let tabs_path = dir.join("tabs.redb");
+
+        match attach_redb_stores_with_retry(app, &audit_path, &tabs_path, explicit_profile_dir) {
+            Ok((mut wired_app, attached)) => {
+                if attached
+                    && wired_app.tabs().list_tabs().is_empty()
+                    && wired_app.open_tab(&config.default_homepage).is_err()
+                {
+                    let _ = wired_app.open_tab("about:blank");
+                }
+                app = wired_app;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    #[cfg(not(feature = "persistence"))]
+    let _ = (profile_dir, explicit_profile_dir);
+
+    Ok(app)
+}
+
+#[cfg(feature = "persistence")]
+fn is_redb_lock_contention(err: &browser_core::CoreError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("already open") || msg.contains("locked")
+}
+
+#[cfg(feature = "persistence")]
+fn attach_redb_stores_with_retry(
+    mut app: BrowserApp,
+    audit_path: &Path,
+    tabs_path: &Path,
+    explicit_profile_dir: bool,
+) -> Result<(BrowserApp, bool), String> {
+    let max_attempts = if explicit_profile_dir { 1 } else { 5 };
+    for attempt in 0..max_attempts {
+        match browser_core::RedbAuditSink::open(audit_path) {
+            Ok(audit_sink) => {
+                app = app.with_audit_sink(Box::new(audit_sink));
+                break;
+            }
+            Err(err) if !explicit_profile_dir && is_redb_lock_contention(&err) => {
+                if attempt + 1 < max_attempts {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                eprintln!(
+                    "Rust-browser notice: profile audit store '{}' is locked by another instance; continuing with in-memory stores",
+                    audit_path.display()
+                );
+                return Ok((app, false));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to open profile audit store '{}': {err}",
+                    audit_path.display()
+                ));
+            }
+        }
+    }
+
+    for attempt in 0..max_attempts {
+        match browser_core::RedbTabManager::open(tabs_path, "desktop-profile") {
+            Ok(manager) => {
+                drop(manager);
+                app = app
+                    .with_redb_tab_manager(tabs_path, "desktop-profile")
+                    .map_err(|err| {
+                        format!(
+                            "failed to attach profile tab store '{}': {err}",
+                            tabs_path.display()
+                        )
+                    })?;
+                return Ok((app, true));
+            }
+            Err(err) if !explicit_profile_dir && is_redb_lock_contention(&err) => {
+                if attempt + 1 < max_attempts {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                eprintln!(
+                    "Rust-browser notice: profile tab store '{}' is locked by another instance; continuing with in-memory tab manager",
+                    tabs_path.display()
+                );
+                return Ok((app, false));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to open profile tab store '{}': {err}",
+                    tabs_path.display()
+                ));
+            }
+        }
+    }
+
+    Ok((app, false))
+}
+
 fn main() -> ExitCode {
     let options = match CliOptions::from_args(env::args().skip(1)) {
         Ok(opts) => opts,
@@ -303,15 +596,84 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let initial_viewport = ViewportSize::new(1440, 900, 1.0);
+    if options.show_version {
+        println!("{}", updater::format_version_banner());
+        return ExitCode::SUCCESS;
+    }
 
-    let config = BrowserConfig {
-        execution_mode: options.mode,
-        ..BrowserConfig::default()
+    if options.check_update || options.apply_update {
+        return match updater::handle_cli_update_command(
+            options.apply_update,
+            options.update_channel,
+        ) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Rust-browser updater error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let explicit_profile = options.profile_dir.is_some();
+    let profile_dir = match resolve_profile_dir(options.profile_dir.as_deref()) {
+        Ok(dir) => Some(dir),
+        Err(err) if explicit_profile => {
+            eprintln!("Rust-browser CLI error: {err}");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => None,
     };
 
-    let app = BrowserApp::new(AppHostTarget::Desktop, config, initial_viewport);
+    let mut config = if let Some(ref dir) = profile_dir {
+        let config_path = dir.join("config.toml");
+        match BrowserConfig::load_or_migrate_file(&config_path) {
+            Ok(report) => {
+                if report.migrated
+                    && let Some(ref backup) = report.backup_path
+                {
+                    eprintln!(
+                        "Rust-browser migrated '{}' to schema_version {} (backup saved at '{}')",
+                        config_path.display(),
+                        report.config.schema_version,
+                        backup.display()
+                    );
+                }
+                report.config
+            }
+            Err(err) => {
+                eprintln!(
+                    "Rust-browser config error for '{}': {err}",
+                    config_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        BrowserConfig::default()
+    };
+
+    if options.mode_explicit {
+        config.execution_mode = options.mode;
+    }
+
+    let initial_viewport = ViewportSize::new(1440, 900, 1.0);
+    let app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), initial_viewport);
     let app = configure_http_fetcher(app, options.offline);
+    let app = match configure_desktop_subsystems(
+        app,
+        &config,
+        profile_dir.as_deref(),
+        explicit_profile,
+    ) {
+        Ok(configured) => configured,
+        Err(err) => {
+            eprintln!("Rust-browser profile error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
         Ok(configured) => configured,
         Err(err) => {
@@ -438,7 +800,7 @@ fn main() -> ExitCode {
         feature = "gui-wgpu",
         not(any(target_os = "android", target_os = "ios"))
     )))]
-    if options.mode == ExecutionMode::Gui && !options.dry_run {
+    if config.execution_mode == ExecutionMode::Gui && !options.dry_run {
         eprintln!(
             "Rust-browser desktop GUI mode is unavailable because `gui-wgpu` is not enabled in this build.\n\
              Rebuild with GUI support: cargo run -p browser-app --features gui-wgpu -- --gui\n\
@@ -451,7 +813,7 @@ fn main() -> ExitCode {
         feature = "gui-wgpu",
         not(any(target_os = "android", target_os = "ios"))
     ))]
-    if options.mode == ExecutionMode::Gui {
+    if config.execution_mode == ExecutionMode::Gui {
         return browser_app::desktop_host::run_desktop_gui(
             &mut app,
             initial_viewport,
@@ -473,9 +835,15 @@ mod tests {
             opts,
             Ok(CliOptions {
                 mode: ExecutionMode::Gui,
+                mode_explicit: false,
                 offline: false,
                 dry_run: false,
                 show_help: false,
+                show_version: false,
+                check_update: false,
+                apply_update: false,
+                update_channel: CliUpdateChannel::Stable,
+                profile_dir: None,
                 mcp_stdio: false,
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: None,
@@ -563,9 +931,15 @@ mod tests {
             stdio_default,
             Ok(CliOptions {
                 mode: ExecutionMode::Headless,
+                mode_explicit: true,
                 offline: false,
                 dry_run: false,
                 show_help: false,
+                show_version: false,
+                check_update: false,
+                apply_update: false,
+                update_channel: CliUpdateChannel::Stable,
+                profile_dir: None,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: None,
@@ -580,9 +954,15 @@ mod tests {
             stdio_overrides_gui,
             Ok(CliOptions {
                 mode: ExecutionMode::Headless,
+                mode_explicit: true,
                 offline: false,
                 dry_run: false,
                 show_help: false,
+                show_version: false,
+                check_update: false,
+                apply_update: false,
+                update_channel: CliUpdateChannel::Stable,
+                profile_dir: None,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::NewlineDelimited,
                 mcp_http: None,
@@ -597,9 +977,15 @@ mod tests {
             equals_syntax,
             Ok(CliOptions {
                 mode: ExecutionMode::Headless,
+                mode_explicit: true,
                 offline: false,
                 dry_run: true,
                 show_help: false,
+                show_version: false,
+                check_update: false,
+                apply_update: false,
+                update_channel: CliUpdateChannel::Stable,
+                profile_dir: None,
                 mcp_stdio: true,
                 mcp_framing: JsonRpcFraming::ContentLength,
                 mcp_http: None,
@@ -666,9 +1052,15 @@ mod tests {
             parsed,
             Ok(CliOptions {
                 mode: ExecutionMode::Headless,
+                mode_explicit: true,
                 offline: false,
                 dry_run: true,
                 show_help: false,
+                show_version: false,
+                check_update: false,
+                apply_update: false,
+                update_channel: CliUpdateChannel::Stable,
+                profile_dir: None,
                 mcp_stdio: false,
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: Some("127.0.0.1:8787".parse().expect("valid loopback addr")),

@@ -13,6 +13,9 @@ use crate::error::CoreError;
 use crate::url_policy::NavigationPolicy;
 use crate::vault::VaultConfig;
 
+/// Current supported schema version for persisted [`BrowserConfig`] TOML files.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
 /// Minimum permitted consecutive non-mutating repeats before tripping the circuit breaker.
 pub const MIN_CIRCUIT_BREAKER_REPEATS: u32 = 1;
 
@@ -46,6 +49,7 @@ pub enum ExecutionMode {
 
 /// Privacy and content-blocking configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PrivacyConfig {
     /// Enables built-in tracker and advertisement blocking when supported by the web engine.
     ///
@@ -167,6 +171,7 @@ impl AccessibilityConfig {
 
 /// AI agent orchestration and safety limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentConfig {
     /// Number of consecutive non-mutating agent actions before tripping the circuit breaker.
     pub circuit_breaker_max_repeats: u32,
@@ -243,7 +248,12 @@ pub struct ShortcutBindingConfig {
 /// assert_eq!(parsed, cfg);
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrowserConfig {
+    /// Persisted configuration schema version (`0` for legacy unversioned TOML; upgraded to
+    /// [`CONFIG_SCHEMA_VERSION`] on load).
+    #[serde(default)]
+    pub schema_version: u32,
     /// Runtime execution mode (`gui` or `headless`).
     pub execution_mode: ExecutionMode,
     /// Default homepage URL opened for new sessions; must pass [`validate_safe_url`].
@@ -271,6 +281,7 @@ pub struct BrowserConfig {
 impl Default for BrowserConfig {
     fn default() -> Self {
         Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
             execution_mode: ExecutionMode::Gui,
             default_homepage: "about:blank".to_owned(),
             form_factor_override: None,
@@ -287,6 +298,13 @@ impl Default for BrowserConfig {
 impl BrowserConfig {
     /// Validates security-critical policy bounds and URL safety on this configuration.
     pub fn validate(&self) -> Result<(), CoreError> {
+        if self.schema_version > CONFIG_SCHEMA_VERSION {
+            return Err(CoreError::ConfigError(format!(
+                "unsupported future config schema_version {} (maximum supported is {}); restore from the pre-upgrade .bak backup or upgrade browser-app",
+                self.schema_version, CONFIG_SCHEMA_VERSION
+            )));
+        }
+
         validate_safe_url(&self.default_homepage)?;
 
         if !(MIN_CIRCUIT_BREAKER_REPEATS..=MAX_CIRCUIT_BREAKER_REPEATS)
@@ -332,12 +350,44 @@ impl BrowserConfig {
         Ok(())
     }
 
-    /// Parses and validates a [`BrowserConfig`] from a TOML string.
+    /// Parses a [`BrowserConfig`] from a TOML string, running sequential `vN -> vN+1`
+    /// schema migrations from legacy versions (missing `schema_version` is treated as `0`)
+    /// up to [`CONFIG_SCHEMA_VERSION`], rejecting unsupported future schema versions fail-closed,
+    /// and enforcing [`Self::validate`].
     pub fn from_toml(input: &str) -> Result<Self, CoreError> {
-        let config: Self =
-            toml::from_str(input).map_err(|err| CoreError::ConfigError(err.to_string()))?;
-        config.validate()?;
+        let (config, _raw_version) = Self::parse_and_migrate_toml(input)?;
         Ok(config)
+    }
+
+    /// Parses a [`BrowserConfig`] from TOML, returning `(migrated_config, original_schema_version)`.
+    pub(crate) fn parse_and_migrate_toml(input: &str) -> Result<(Self, u32), CoreError> {
+        let mut config: Self =
+            toml::from_str(input).map_err(|err| CoreError::ConfigError(err.to_string()))?;
+        let raw_version = config.schema_version;
+        if raw_version > CONFIG_SCHEMA_VERSION {
+            return Err(CoreError::ConfigError(format!(
+                "unsupported future config schema_version {raw_version} (maximum supported is {CONFIG_SCHEMA_VERSION}); restore from the pre-upgrade .bak backup or upgrade browser-app"
+            )));
+        }
+        let mut current = raw_version;
+        while current < CONFIG_SCHEMA_VERSION {
+            match current {
+                0 => {
+                    // v0 -> v1: struct-level serde defaults fill any newly introduced fields;
+                    // stamp explicit schema_version = 1.
+                    config.schema_version = 1;
+                }
+                other => {
+                    return Err(CoreError::ConfigError(format!(
+                        "missing sequential config migrator for schema_version {other} -> {}",
+                        other + 1
+                    )));
+                }
+            }
+            current += 1;
+        }
+        config.validate()?;
+        Ok((config, raw_version))
     }
 
     /// Serializes this [`BrowserConfig`] into a TOML string.

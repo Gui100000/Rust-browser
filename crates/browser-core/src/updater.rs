@@ -1,0 +1,734 @@
+//! 100% Pure-Rust Ed25519 signed update manifest verifier and streaming SHA-256 checker.
+//!
+//! Enabled only when the opt-in `updater` Cargo feature is active so minimal and
+//! `--no-default-features` builds remain lightweight. Enforces fail-closed cryptographic
+//! verification against a pinned Ed25519 public key ring (with `key_id` rotation),
+//! monotonic `semver` anti-downgrade checks, optional manifest expiration, strict HTTPS-only
+//! artifact URLs via [`NavigationPolicy`], and streaming SHA-256 verification.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::Read;
+use std::str::FromStr;
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+pub use semver::Version as UpdateVersion;
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::CoreError;
+use crate::url_policy::NavigationPolicy;
+
+/// Current supported schema version for canonical `update-manifest.json` payloads.
+pub const UPDATE_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum permitted byte length for a raw `update-manifest.json` payload (256 KiB).
+pub const MAX_UPDATE_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Maximum permitted byte length for a raw `update-manifest.json.sig` envelope (16 KiB).
+pub const MAX_UPDATE_SIGNATURE_BYTES: usize = 16 * 1024;
+
+/// Pinned Ed25519 public key entry identified by `key_id` for zero-downtime key rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedUpdateKey {
+    /// Stable key identifier referenced by `update-manifest.json.sig`.
+    pub key_id: &'static str,
+    /// Lowercase 64-character hex encoding of the 32-byte Ed25519 verifying key.
+    pub public_key_hex: &'static str,
+}
+
+/// Default pinned Ed25519 release signing key ring embedded in `browser-core`.
+///
+/// Maintainers rotate signing keys by appending a new `key_id` entry before retiring an older
+/// key so active clients verify both generations seamlessly.
+pub const PINNED_UPDATE_KEYS: &[PinnedUpdateKey] = &[PinnedUpdateKey {
+    key_id: "rust-browser-release-2026-v1",
+    // Standard Ed25519 compressed basepoint (placeholder until release secret rotation replaces it).
+    public_key_hex: "5866666666666666666666666666666666666666666666666666666666666666",
+}];
+
+/// Release channel tracked by the updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Production stable releases.
+    #[default]
+    Stable,
+    /// Pre-release / nightly / canary builds.
+    Prerelease,
+}
+
+impl UpdateChannel {
+    /// Returns the canonical lowercase channel identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Prerelease => "prerelease",
+        }
+    }
+}
+
+impl fmt::Display for UpdateChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UpdateChannel {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stable" => Ok(Self::Stable),
+            "prerelease" => Ok(Self::Prerelease),
+            other => Err(CoreError::ConfigError(format!(
+                "unsupported update channel '{other}'; expected 'stable' or 'prerelease'"
+            ))),
+        }
+    }
+}
+
+/// Target-specific downloadable artifact entry inside [`UpdateManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTargetArtifact {
+    /// Rust target triple (e.g. `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`).
+    pub target: String,
+    /// Strict `https://` download URL for the release artifact.
+    pub url: String,
+    /// Lowercase 64-character hex SHA-256 digest of the artifact bytes.
+    pub sha256: String,
+    /// Exact expected byte length of the artifact.
+    pub size_bytes: u64,
+    /// Archive or payload format label (e.g. `tar.gz`, `zip`, `apk`, `bin`).
+    #[serde(default)]
+    pub archive_format: String,
+}
+
+/// Canonical `update-manifest.json` payload signed by the release pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateManifest {
+    /// Manifest schema version (must equal [`UPDATE_MANIFEST_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Release channel this manifest targets.
+    pub channel: UpdateChannel,
+    /// Semantic version string (e.g. `0.2.0` or `0.2.0-rc.1`).
+    pub version: String,
+    /// RFC 3339 publication timestamp string.
+    pub published_at_utc: String,
+    /// Optional UTC epoch-millisecond expiration deadline; expired manifests fail closed.
+    #[serde(default)]
+    pub expires_at_utc_ms: Option<u64>,
+    /// Optional minimum installed version required to upgrade directly to this release.
+    #[serde(default)]
+    pub min_supported_version: Option<String>,
+    /// Target-specific release artifacts keyed by Rust target triple.
+    pub artifacts: BTreeMap<String, UpdateTargetArtifact>,
+}
+
+/// Detached signature envelope (`update-manifest.json.sig`) enabling key rotation via `key_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSignatureEnvelope {
+    /// Identifier of the pinned Ed25519 key used to sign the raw manifest bytes.
+    pub key_id: String,
+    /// Lowercase 128-character hex encoding of the 64-byte Ed25519 signature.
+    pub signature_hex: String,
+}
+
+/// Pinned Ed25519 public key ring used to verify [`UpdateSignatureEnvelope`] payloads.
+#[derive(Debug, Clone)]
+pub struct UpdateKeyRing {
+    keys: BTreeMap<String, VerifyingKey>,
+}
+
+impl UpdateKeyRing {
+    /// Constructs the default pinned key ring from [`PINNED_UPDATE_KEYS`].
+    pub fn default_pinned() -> Result<Self, CoreError> {
+        let mut keys = BTreeMap::new();
+        for entry in PINNED_UPDATE_KEYS {
+            let key = parse_verifying_key_hex(entry.public_key_hex)?;
+            keys.insert(entry.key_id.to_owned(), key);
+        }
+        Ok(Self { keys })
+    }
+
+    /// Constructs a custom key ring from `(key_id, public_key_hex)` pairs (useful for testing
+    /// key rotation and verification).
+    pub fn from_hex_keys<I, K, V>(entries: I) -> Result<Self, CoreError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: AsRef<str>,
+    {
+        let mut keys = BTreeMap::new();
+        for (id, hex_key) in entries {
+            let key_id = id.into();
+            if key_id.trim().is_empty() {
+                return Err(CoreError::ConfigError(
+                    "update key_id must not be empty".to_owned(),
+                ));
+            }
+            let key = parse_verifying_key_hex(hex_key.as_ref())?;
+            keys.insert(key_id, key);
+        }
+        if keys.is_empty() {
+            return Err(CoreError::ConfigError(
+                "update key ring must contain at least one pinned key".to_owned(),
+            ));
+        }
+        Ok(Self { keys })
+    }
+
+    /// Looks up a pinned [`VerifyingKey`] by `key_id`.
+    #[must_use]
+    pub fn get(&self, key_id: &str) -> Option<&VerifyingKey> {
+        self.keys.get(key_id)
+    }
+}
+
+/// Cryptographically verified update metadata for a specific target triple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedUpdate {
+    /// Parsed target semantic version.
+    pub version: Version,
+    /// Verified release channel.
+    pub channel: UpdateChannel,
+    /// Verified target-specific artifact metadata (strictly HTTPS URL + SHA-256 digest).
+    pub artifact: UpdateTargetArtifact,
+    /// Key identifier that verified the manifest signature.
+    pub key_id: String,
+    /// Publication timestamp string from the manifest.
+    pub published_at_utc: String,
+}
+
+/// Outcome of verifying a signed update manifest against the installed version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    /// The installed version already matches the verified manifest version.
+    UpToDate {
+        /// Installed semantic version string.
+        current_version: String,
+        /// Key identifier that verified the manifest signature.
+        key_id: String,
+    },
+    /// A newer verified release is available for the requested target triple.
+    UpdateAvailable(VerifiedUpdate),
+}
+
+/// Computes the lowercase hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    encode_hex_lower(&digest)
+}
+
+/// Streams bytes from `reader`, computing SHA-256 in 8 KiB chunks and failing closed on
+/// byte-length mismatch or SHA-256 digest mismatch.
+pub fn verify_reader_sha256<R: Read>(
+    mut reader: R,
+    expected_sha256_hex: &str,
+    expected_size_bytes: u64,
+) -> Result<u64, CoreError> {
+    let expected_digest = decode_hex_fixed::<32>(expected_sha256_hex)
+        .map_err(|err| CoreError::ConfigError(format!("invalid expected SHA-256 digest: {err}")))?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+
+    loop {
+        let read_n = reader.read(&mut buf).map_err(|err| {
+            CoreError::ConfigError(format!("failed to read update payload for hashing: {err}"))
+        })?;
+        if read_n == 0 {
+            break;
+        }
+        total = total.checked_add(read_n as u64).ok_or_else(|| {
+            CoreError::ConfigError("update payload byte length overflow".to_owned())
+        })?;
+        if total > expected_size_bytes {
+            return Err(CoreError::ConfigError(format!(
+                "update payload exceeded expected size of {expected_size_bytes} bytes"
+            )));
+        }
+        hasher.update(&buf[..read_n]);
+    }
+
+    if total != expected_size_bytes {
+        return Err(CoreError::ConfigError(format!(
+            "update payload size mismatch: expected {expected_size_bytes} bytes, got {total}"
+        )));
+    }
+
+    let actual_digest = hasher.finalize();
+    if !constant_time_eq(&actual_digest, &expected_digest) {
+        return Err(CoreError::ConfigError(format!(
+            "update payload SHA-256 mismatch: expected {expected_sha256_hex}, got {}",
+            encode_hex_lower(&actual_digest)
+        )));
+    }
+
+    Ok(total)
+}
+
+/// Verifies an Ed25519 [`UpdateSignatureEnvelope`] over raw `manifest_bytes` against `key_ring`.
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    envelope: &UpdateSignatureEnvelope,
+    key_ring: &UpdateKeyRing,
+) -> Result<(), CoreError> {
+    if manifest_bytes.is_empty() {
+        return Err(CoreError::ConfigError(
+            "update manifest payload must not be empty".to_owned(),
+        ));
+    }
+    if manifest_bytes.len() > MAX_UPDATE_MANIFEST_BYTES {
+        return Err(CoreError::ConfigError(format!(
+            "update manifest exceeds maximum allowed size of {MAX_UPDATE_MANIFEST_BYTES} bytes"
+        )));
+    }
+    let verifying_key = key_ring.get(&envelope.key_id).ok_or_else(|| {
+        CoreError::ConfigError(format!(
+            "unknown update signing key_id '{}'; rejecting untrusted manifest",
+            envelope.key_id
+        ))
+    })?;
+    let sig_bytes = decode_hex_fixed::<64>(&envelope.signature_hex)
+        .map_err(|err| CoreError::ConfigError(format!("malformed Ed25519 signature hex: {err}")))?;
+    let signature = Signature::from_bytes(&sig_bytes);
+    verifying_key
+        .verify(manifest_bytes, &signature)
+        .map_err(|_| {
+            CoreError::ConfigError(format!(
+                "Ed25519 signature verification failed for key_id '{}'",
+                envelope.key_id
+            ))
+        })
+}
+
+/// Verifies the detached signature, parses `update-manifest.json`, enforces monotonic `semver`
+/// anti-downgrade, expiration, channel, and HTTPS-only [`NavigationPolicy`] checks, and returns
+/// an [`UpdateCheckOutcome`] for `target_triple`.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_and_verify_manifest(
+    manifest_bytes: &[u8],
+    signature_envelope_bytes: &[u8],
+    key_ring: &UpdateKeyRing,
+    expected_channel: UpdateChannel,
+    current_version: &str,
+    target_triple: &str,
+    now_utc_ms: u64,
+) -> Result<UpdateCheckOutcome, CoreError> {
+    if signature_envelope_bytes.is_empty() {
+        return Err(CoreError::ConfigError(
+            "missing update manifest signature envelope".to_owned(),
+        ));
+    }
+    if signature_envelope_bytes.len() > MAX_UPDATE_SIGNATURE_BYTES {
+        return Err(CoreError::ConfigError(format!(
+            "update signature envelope exceeds maximum allowed size of {MAX_UPDATE_SIGNATURE_BYTES} bytes"
+        )));
+    }
+
+    let envelope: UpdateSignatureEnvelope = serde_json::from_slice(signature_envelope_bytes)
+        .map_err(|err| {
+            CoreError::ConfigError(format!("failed to parse update signature envelope: {err}"))
+        })?;
+
+    // Verify cryptographic signature over exact raw bytes BEFORE parsing JSON fields.
+    verify_manifest_signature(manifest_bytes, &envelope, key_ring)?;
+
+    let manifest: UpdateManifest = serde_json::from_slice(manifest_bytes).map_err(|err| {
+        CoreError::ConfigError(format!("failed to parse verified update manifest: {err}"))
+    })?;
+
+    if manifest.schema_version != UPDATE_MANIFEST_SCHEMA_VERSION {
+        return Err(CoreError::ConfigError(format!(
+            "unsupported update manifest schema_version {} (expected {UPDATE_MANIFEST_SCHEMA_VERSION})",
+            manifest.schema_version
+        )));
+    }
+
+    if manifest.channel != expected_channel {
+        return Err(CoreError::ConfigError(format!(
+            "update manifest channel '{}' does not match requested channel '{expected_channel}'",
+            manifest.channel
+        )));
+    }
+
+    if let Some(expires_at) = manifest.expires_at_utc_ms
+        && now_utc_ms > expires_at
+    {
+        return Err(CoreError::ConfigError(format!(
+            "update manifest expired at {expires_at} ms UTC (current time {now_utc_ms} ms UTC)"
+        )));
+    }
+
+    let installed = Version::parse(current_version.trim()).map_err(|err| {
+        CoreError::ConfigError(format!(
+            "invalid installed semver '{current_version}': {err}"
+        ))
+    })?;
+    let candidate = Version::parse(manifest.version.trim()).map_err(|err| {
+        CoreError::ConfigError(format!(
+            "invalid manifest semver '{}': {err}",
+            manifest.version
+        ))
+    })?;
+
+    if candidate < installed {
+        return Err(CoreError::ConfigError(format!(
+            "downgrade rejected: manifest version {candidate} is older than installed version {installed}"
+        )));
+    }
+
+    if let Some(ref min_ver_raw) = manifest.min_supported_version {
+        let min_ver = Version::parse(min_ver_raw.trim()).map_err(|err| {
+            CoreError::ConfigError(format!(
+                "invalid min_supported_version '{min_ver_raw}': {err}"
+            ))
+        })?;
+        if installed < min_ver {
+            return Err(CoreError::ConfigError(format!(
+                "installed version {installed} is below minimum supported upgrade version {min_ver}"
+            )));
+        }
+    }
+
+    if candidate == installed {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current_version: installed.to_string(),
+            key_id: envelope.key_id,
+        });
+    }
+
+    let artifact = manifest
+        .artifacts
+        .get(target_triple)
+        .cloned()
+        .ok_or_else(|| {
+            CoreError::ConfigError(format!(
+                "verified update manifest {candidate} has no artifact for target '{target_triple}'"
+            ))
+        })?;
+
+    if artifact.target != target_triple {
+        return Err(CoreError::ConfigError(format!(
+            "artifact target mismatch: map key '{target_triple}' vs entry target '{}'",
+            artifact.target
+        )));
+    }
+
+    validate_https_update_url(&artifact.url)?;
+
+    if artifact.size_bytes == 0 {
+        return Err(CoreError::ConfigError(
+            "update artifact size_bytes must be greater than zero".to_owned(),
+        ));
+    }
+    let _ = decode_hex_fixed::<32>(&artifact.sha256)
+        .map_err(|err| CoreError::ConfigError(format!("invalid artifact sha256 digest: {err}")))?;
+
+    Ok(UpdateCheckOutcome::UpdateAvailable(VerifiedUpdate {
+        version: candidate,
+        channel: manifest.channel,
+        artifact,
+        key_id: envelope.key_id,
+        published_at_utc: manifest.published_at_utc,
+    }))
+}
+
+/// Enforces strict HTTPS-only, public-host URL validation via [`NavigationPolicy`].
+pub fn validate_https_update_url(raw_url: &str) -> Result<String, CoreError> {
+    let trimmed = raw_url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err(CoreError::ConfigError(format!(
+            "update URL must use strict https:// scheme (HTTP downgrades are forbidden): '{trimmed}'"
+        )));
+    }
+    let validated = NavigationPolicy::default().validate_url(trimmed)?;
+    Ok(validated.into_inner())
+}
+
+fn parse_verifying_key_hex(hex: &str) -> Result<VerifyingKey, CoreError> {
+    let bytes = decode_hex_fixed::<32>(hex)?;
+    VerifyingKey::from_bytes(&bytes)
+        .map_err(|err| CoreError::ConfigError(format!("invalid Ed25519 verifying key: {err}")))
+}
+
+fn decode_hex_fixed<const N: usize>(hex: &str) -> Result<[u8; N], CoreError> {
+    let trimmed = hex.trim();
+    if trimmed.len() != N * 2 {
+        return Err(CoreError::ConfigError(format!(
+            "expected {} hex characters, got {}",
+            N * 2,
+            trimmed.len()
+        )));
+    }
+    let mut out = [0u8; N];
+    let raw = trimmed.as_bytes();
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(raw[idx * 2])?;
+        let lo = hex_nibble(raw[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, CoreError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(CoreError::ConfigError(format!(
+            "invalid hex character '{}'",
+            byte as char
+        ))),
+    }
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn test_keypair(seed: u8) -> (SigningKey, String) {
+        let signing = SigningKey::from_bytes(&[seed; 32]);
+        let verifying_hex = encode_hex_lower(signing.verifying_key().as_bytes());
+        (signing, verifying_hex)
+    }
+
+    fn sign_manifest(manifest_bytes: &[u8], key_id: &str, signing: &SigningKey) -> Vec<u8> {
+        let sig = signing.sign(manifest_bytes);
+        let envelope = UpdateSignatureEnvelope {
+            key_id: key_id.to_owned(),
+            signature_hex: encode_hex_lower(&sig.to_bytes()),
+        };
+        serde_json::to_vec(&envelope).expect("serialize envelope")
+    }
+
+    fn sample_manifest(version: &str, url: &str, payload: &[u8]) -> Vec<u8> {
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "x86_64-unknown-linux-gnu".to_owned(),
+            UpdateTargetArtifact {
+                target: "x86_64-unknown-linux-gnu".to_owned(),
+                url: url.to_owned(),
+                sha256: sha256_hex(payload),
+                size_bytes: payload.len() as u64,
+                archive_format: "bin".to_owned(),
+            },
+        );
+        let manifest = UpdateManifest {
+            schema_version: UPDATE_MANIFEST_SCHEMA_VERSION,
+            channel: UpdateChannel::Stable,
+            version: version.to_owned(),
+            published_at_utc: "2026-12-15T00:00:00Z".to_owned(),
+            expires_at_utc_ms: Some(2_000_000_000_000),
+            min_supported_version: Some("0.1.0".to_owned()),
+            artifacts,
+        };
+        serde_json::to_vec(&manifest).expect("serialize manifest")
+    }
+
+    #[test]
+    fn default_pinned_key_ring_parses_cleanly() {
+        let ring = UpdateKeyRing::default_pinned().expect("default pinned key ring must be valid");
+        assert!(ring.get("rust-browser-release-2026-v1").is_some());
+    }
+
+    #[test]
+    fn valid_signed_manifest_and_key_rotation_succeed() {
+        let (k1, k1_hex) = test_keypair(7);
+        let (k2, k2_hex) = test_keypair(9);
+        let ring = UpdateKeyRing::from_hex_keys([("key-v1", k1_hex), ("key-v2", k2_hex)])
+            .expect("ring with rotated keys");
+
+        let payload = b"verified-browser-app-binary-payload";
+        let manifest_bytes = sample_manifest(
+            "0.2.0",
+            "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/browser-app",
+            payload,
+        );
+
+        for (kid, signer) in [("key-v1", &k1), ("key-v2", &k2)] {
+            let sig_bytes = sign_manifest(&manifest_bytes, kid, signer);
+            let outcome = parse_and_verify_manifest(
+                &manifest_bytes,
+                &sig_bytes,
+                &ring,
+                UpdateChannel::Stable,
+                "0.1.0",
+                "x86_64-unknown-linux-gnu",
+                1_800_000_000_000,
+            )
+            .expect("valid signed manifest must pass");
+
+            match outcome {
+                UpdateCheckOutcome::UpdateAvailable(update) => {
+                    assert_eq!(update.version, Version::new(0, 2, 0));
+                    assert_eq!(update.key_id, kid);
+                    let verified_len = verify_reader_sha256(
+                        &payload[..],
+                        &update.artifact.sha256,
+                        update.artifact.size_bytes,
+                    )
+                    .expect("streaming sha256 must pass");
+                    assert_eq!(verified_len, payload.len() as u64);
+                }
+                UpdateCheckOutcome::UpToDate { .. } => panic!("expected UpdateAvailable"),
+            }
+        }
+
+        // Same version reports UpToDate.
+        let sig_bytes = sign_manifest(&manifest_bytes, "key-v2", &k2);
+        let same = parse_and_verify_manifest(
+            &manifest_bytes,
+            &sig_bytes,
+            &ring,
+            UpdateChannel::Stable,
+            "0.2.0",
+            "x86_64-unknown-linux-gnu",
+            1_800_000_000_000,
+        )
+        .expect("same version should report UpToDate");
+        assert!(matches!(same, UpdateCheckOutcome::UpToDate { .. }));
+    }
+
+    #[test]
+    fn tampered_manifest_wrong_key_downgrade_expiry_http_and_bad_hash_fail_closed() {
+        let (k1, k1_hex) = test_keypair(11);
+        let (wrong_key, _) = test_keypair(99);
+        let ring = UpdateKeyRing::from_hex_keys([("key-v1", k1_hex)]).expect("ring");
+
+        let payload = b"legit-payload";
+        let manifest_bytes = sample_manifest(
+            "0.2.0",
+            "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/browser-app",
+            payload,
+        );
+        let sig_bytes = sign_manifest(&manifest_bytes, "key-v1", &k1);
+
+        // 1. Tampered manifest fails signature check.
+        let mut tampered = manifest_bytes.clone();
+        tampered[10] ^= 0x01;
+        assert!(
+            parse_and_verify_manifest(
+                &tampered,
+                &sig_bytes,
+                &ring,
+                UpdateChannel::Stable,
+                "0.1.0",
+                "x86_64-unknown-linux-gnu",
+                1_800_000_000_000,
+            )
+            .is_err()
+        );
+
+        // 2. Wrong signing key fails closed.
+        let wrong_sig = sign_manifest(&manifest_bytes, "key-v1", &wrong_key);
+        assert!(
+            parse_and_verify_manifest(
+                &manifest_bytes,
+                &wrong_sig,
+                &ring,
+                UpdateChannel::Stable,
+                "0.1.0",
+                "x86_64-unknown-linux-gnu",
+                1_800_000_000_000,
+            )
+            .is_err()
+        );
+
+        // 3. Unknown key_id fails closed.
+        let unknown_kid_sig = sign_manifest(&manifest_bytes, "unknown-key", &k1);
+        assert!(
+            parse_and_verify_manifest(
+                &manifest_bytes,
+                &unknown_kid_sig,
+                &ring,
+                UpdateChannel::Stable,
+                "0.1.0",
+                "x86_64-unknown-linux-gnu",
+                1_800_000_000_000,
+            )
+            .is_err()
+        );
+
+        // 4. Downgrade fails closed (installed 0.3.0 > manifest 0.2.0).
+        let downgrade = parse_and_verify_manifest(
+            &manifest_bytes,
+            &sig_bytes,
+            &ring,
+            UpdateChannel::Stable,
+            "0.3.0",
+            "x86_64-unknown-linux-gnu",
+            1_800_000_000_000,
+        );
+        assert!(downgrade.is_err());
+
+        // 5. Expired manifest fails closed.
+        let expired = parse_and_verify_manifest(
+            &manifest_bytes,
+            &sig_bytes,
+            &ring,
+            UpdateChannel::Stable,
+            "0.1.0",
+            "x86_64-unknown-linux-gnu",
+            2_500_000_000_000,
+        );
+        assert!(expired.is_err());
+
+        // 6. HTTP downgrade URL fails closed even with valid signature.
+        let http_manifest = sample_manifest(
+            "0.2.0",
+            "http://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/browser-app",
+            payload,
+        );
+        let http_sig = sign_manifest(&http_manifest, "key-v1", &k1);
+        assert!(
+            parse_and_verify_manifest(
+                &http_manifest,
+                &http_sig,
+                &ring,
+                UpdateChannel::Stable,
+                "0.1.0",
+                "x86_64-unknown-linux-gnu",
+                1_800_000_000_000,
+            )
+            .is_err()
+        );
+
+        // 7. Streaming SHA-256 mismatch fails closed.
+        assert!(
+            verify_reader_sha256(
+                &b"tampered-load"[..],
+                &sha256_hex(payload),
+                payload.len() as u64
+            )
+            .is_err()
+        );
+    }
+}

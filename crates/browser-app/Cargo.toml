@@ -32,6 +32,7 @@ net = ["web-engine/net"]
 persistence = ["browser-core/persistence"]
 desktop-keyring = ["browser-core/desktop-keyring"]
 media = ["file-normalizer/media"]
+updater = ["browser-core/updater"]
 
 [dependencies]
 agent-mcp.workspace = true

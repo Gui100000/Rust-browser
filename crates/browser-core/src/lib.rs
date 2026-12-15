@@ -15,6 +15,7 @@ pub mod browsing;
 pub mod builtin_skills;
 pub mod circuit_breaker;
 pub mod config;
+pub mod config_store;
 pub mod device;
 pub mod error;
 pub mod handoff;
@@ -29,6 +30,8 @@ pub mod skills;
 pub mod tab;
 pub mod tab_context;
 pub mod taint;
+#[cfg(feature = "updater")]
+pub mod updater;
 pub mod url_policy;
 pub mod vault;
 
@@ -41,9 +44,9 @@ pub use action_log::{
     redact_action_log_text,
 };
 pub use audit::{
-    ActorIdentity, AgentDisclosure, AuditEventKind, AuditOutcome, AuditRecord, AuditSink,
-    DEFAULT_AUDIT_SINK_CAPACITY, InMemoryAuditSink, MAX_DEBUG_SUMMARY_CHARS,
-    current_utc_timestamp_ms, redact_sensitive_text,
+    AUDIT_RECORD_SCHEMA_VERSION, ActorIdentity, AgentDisclosure, AuditEventKind, AuditOutcome,
+    AuditRecord, AuditSink, DEFAULT_AUDIT_SINK_CAPACITY, InMemoryAuditSink,
+    MAX_DEBUG_SUMMARY_CHARS, current_utc_timestamp_ms, redact_sensitive_text,
 };
 pub use authorization::{
     ActionRiskLevel, AgentOAuthCookieVault, AuthorizationRequest, AuthorizationRiskAssessment,
@@ -73,8 +76,12 @@ pub use circuit_breaker::{
     CompositeProgressFingerprint, MerkleCircuitBreaker, MutationOrigin,
 };
 pub use config::{
-    AccessibilityConfig, AgentAutonomyLevel, AgentConfig, BrowserConfig, DEFAULT_UI_LANGUAGE,
-    ExecutionMode, PrivacyConfig, ShortcutBindingConfig, default_ui_language, validate_bcp47_tag,
+    AccessibilityConfig, AgentAutonomyLevel, AgentConfig, BrowserConfig, CONFIG_SCHEMA_VERSION,
+    DEFAULT_UI_LANGUAGE, ExecutionMode, PrivacyConfig, ShortcutBindingConfig, default_ui_language,
+    validate_bcp47_tag,
+};
+pub use config_store::{
+    ConfigLoadReport, MAX_CONFIG_FILE_BYTES, backup_path_for, create_atomic_backup,
 };
 pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
 pub use error::CoreError;
@@ -83,7 +90,10 @@ pub use hooks::{HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook};
 #[cfg(feature = "desktop-keyring")]
 pub use os_keyring::{DEFAULT_KEYRING_SERVICE, OsKeyringBackendKind, OsKeyringVault};
 #[cfg(feature = "persistence")]
-pub use persistence::{MAX_PERSISTED_JSON_BYTES, RedbAuditSink, RedbTabManager};
+pub use persistence::{
+    AUDIT_STORE_SCHEMA_VERSION, MAX_PERSISTED_JSON_BYTES, RedbAuditSink, RedbTabManager,
+    SCHEMA_VERSION_KEY, TAB_STORE_SCHEMA_VERSION,
+};
 pub use rights::{
     DEFAULT_RIGHTS_CACHE_MAX_ENTRIES, DEFAULT_RIGHTS_CACHE_TTL, DEFAULT_RIGHTS_USER_AGENT,
     OfflineRightsFetcher, OriginRightsBundle, RightsDecision, RightsMetadata, RightsOriginFetcher,
@@ -116,6 +126,14 @@ pub use tab_context::{
 };
 pub use taint::{
     ActionSensitivity, DefaultTaintFirewall, TaintDecision, TaintFirewall, TaintedValue, TrustLevel,
+};
+#[cfg(feature = "updater")]
+pub use updater::{
+    MAX_UPDATE_MANIFEST_BYTES, MAX_UPDATE_SIGNATURE_BYTES, PINNED_UPDATE_KEYS, PinnedUpdateKey,
+    UPDATE_MANIFEST_SCHEMA_VERSION, UpdateChannel, UpdateCheckOutcome, UpdateKeyRing,
+    UpdateManifest, UpdateSignatureEnvelope, UpdateTargetArtifact, UpdateVersion, VerifiedUpdate,
+    parse_and_verify_manifest, sha256_hex, validate_https_update_url, verify_manifest_signature,
+    verify_reader_sha256,
 };
 pub use url_policy::{NavigationPolicy, UrlPolicy, ValidatedUrl};
 pub use vault::{

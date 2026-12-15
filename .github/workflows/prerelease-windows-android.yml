@@ -265,7 +265,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p browser-app --features desktop-profiles,gui-wgpu,vector-render,wasmi,net,persistence,desktop-keyring,media
+          cargo build --release -p browser-app --features desktop-profiles,gui-wgpu,vector-render,wasmi,net,persistence,desktop-keyring,media,updater
           bin_path="target/release/browser-app.exe"
           if [ ! -f "${bin_path}" ]; then
             echo "ERROR: Expected binary not found at ${bin_path}" >&2
@@ -675,7 +675,7 @@ jobs:
           - **Version:** `{version}`
           - **Commit:** `{target_sha}`
           - **Platform:** Windows (`x86_64-pc-windows-msvc`)
-          - **Enabled Cargo Features:** `desktop-profiles,gui-wgpu,vector-render,wasmi,net,persistence,desktop-keyring,media`
+          - **Enabled Cargo Features:** `desktop-profiles,gui-wgpu,vector-render,wasmi,net,persistence,desktop-keyring,media,updater`
 
           ### Quickstart
 

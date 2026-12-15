@@ -23,9 +23,11 @@ cargo test --workspace
 
 # 2. Run the unified CLI entrypoint (add `--features gui-wgpu` for the persistent desktop event loop)
 cargo run -p browser-app -- --help
+cargo run -p browser-app -- --version
 cargo run -p browser-app --features gui-wgpu -- --gui
 cargo run -p browser-app --features gui-wgpu -- --dry-run
 cargo run -p browser-app -- --headless
+cargo run -p browser-app -- --profile-dir <PATH> --dry-run
 cargo run -p browser-app -- --mcp-stdio
 cargo run -p browser-app -- --mcp-stdio --mcp-framing auto
 cargo run -p browser-app -- --mcp-stdio --mcp-framing ndjson
@@ -34,8 +36,10 @@ cargo run -p browser-app -- --mcp-http 127.0.0.1:8787 --dry-run
 cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
-# 3. Enable opt-in Pure-Rust runtime features (`net`, `persistence`, `desktop-keyring`, `media`)
-cargo run -p browser-app --features net,persistence,desktop-keyring,media -- --headless --dry-run
+# 3. Enable opt-in Pure-Rust runtime features (`net`, `persistence`, `desktop-keyring`, `media`, `updater`)
+cargo run -p browser-app --features net,persistence,desktop-keyring,media,updater -- --headless --dry-run
+cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
+cargo run -p browser-app --features updater,net -- --apply-update --update-channel prerelease
 
 # 4. Verify mobile/portable builds (--no-default-features) and governance sync
 cargo test -p browser-app-ffi --no-default-features
@@ -194,8 +198,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Run the unified application binary:
-# - Help (-h / --help): prints CLI usage and exits cleanly
+# - Help (-h / --help) and Version (-V / --version): print CLI usage or version + target triple and exit cleanly
 cargo run -p browser-app -- --help
+cargo run -p browser-app -- --version
 
 # - Default (no flags) or explicit GUI mode (--gui): selects ExecutionMode::Gui and prints a clean status line
 #   (when built with `--features gui-wgpu` on desktop with a display server, launches WgpuEguiUiHost):
@@ -229,10 +234,14 @@ cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
 
 # - Opt-in `browser-app` Cargo features:
 #   `net` (Pure-Rust rustls-rustcrypto HTTPS/TLS; pass `--offline` to force offline fallback),
-#   `persistence` (redb tab store), `desktop-keyring` (OS keyring API key vault), and `media` (Symphonia audio decoding):
+#   `persistence` (redb tab/audit store + versioned `config.toml`; override path with `--profile-dir <PATH>`),
+#   `desktop-keyring` (OS keyring API key vault), `media` (Symphonia audio decoding), and
+#   `updater` (Pure-Rust Ed25519 signed update manifest verifier; pair with `net`):
 cargo run -p browser-app --features net -- --headless --dry-run
 cargo run -p browser-app --features net -- --headless --offline --dry-run
-cargo run -p browser-app --features persistence,desktop-keyring,media -- --headless --dry-run
+cargo run -p browser-app --features persistence,desktop-keyring,media -- --profile-dir <PATH> --headless --dry-run
+cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
+cargo run -p browser-app --features updater,net -- --apply-update --update-channel prerelease
 cargo test -p browser-app --features net,persistence,desktop-keyring,media --test live_features
 
 # - Opt-in desktop HITL terminal allowlisted working directory (--terminal-workdir <PATH>, requires desktop-profiles):

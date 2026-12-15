@@ -1,0 +1,95 @@
+name: Security Hardening or Compatibility Regression
+description: Report a non-embargoed security hardening gap, invariant failure, or cross-platform compatibility regression
+title: "[Regression]: "
+labels:
+  - "regression"
+  - "needs-triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Private Vulnerability Reporting:** Do **NOT** post exploitable security vulnerabilities or sensitive zero-day details in public issues.
+        > Use [GitHub Private Vulnerability Reporting](https://github.com/Gui100000/Rust-browser/security/advisories/new) as documented in `SECURITY.md`.
+        >
+        > Use this form for **non-embargoed** security hardening improvements, public taint/SSRF/sandbox invariant regressions, or cross-platform compatibility regressions.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Regression / Hardening Category
+      options:
+        - Security Hardening / Policy Gap (Public / Non-Embargoed)
+        - Taint Firewall / SSRF / Zero-Token Sleep Invariant Regression
+        - WASI / Terminal HITL / Multi-Agent Sandbox Regression
+        - Cross-Platform Build or Runtime Compatibility Regression
+        - Pure-Rust / License / Supply-Chain Regression (deny.toml)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Affected Platform
+      options:
+        - All Platforms / Workspace-Wide
+        - Windows (Desktop)
+        - Android (Phone / Tablet)
+        - macOS (Desktop)
+        - Linux (Desktop / Headless / CI)
+        - iOS / iPadOS
+    validations:
+      required: true
+
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Primary Crate / Area
+      options:
+        - browser-core
+        - web-engine
+        - file-normalizer
+        - agent-mcp
+        - browser-migrator
+        - media-describer
+        - browser-ui
+        - browser-app
+        - browser-app-ffi
+        - CI / Packaging / DevContainer
+    validations:
+      required: true
+
+  - type: input
+    id: last_known_good
+    attributes:
+      label: Last Known Good Commit or Release Tag
+      description: Commit SHA, PR number, or release tag where this last worked cleanly (if known).
+      placeholder: "e.g., v0.1.0-pre.2 or commit SHA"
+    validations:
+      required: false
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Regression Details & Expected Invariant
+      description: Explain what regressed or what security/compatibility invariant should hold.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps & Verification Command
+      description: Minimal test, command, or input demonstrating the regression.
+      placeholder: |
+        1. Run `cargo test -p ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Disclosure & Scope Confirmation
+      options:
+        - label: I confirm this report does NOT contain an undisclosed, exploitable vulnerability (those belong in Private Vulnerability Reporting).
+          required: true

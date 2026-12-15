@@ -1,9 +1,161 @@
 //! UI view model for the Human <-> AI Handoff switch and Emergency Stop indicator.
 
-use browser_core::{ControlMode, HandoffReason, HandoffState, default_ui_language};
+use browser_core::{ControlMode, HandoffReason, HandoffState, TrustLevel, default_ui_language};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::StatusAnnouncement;
+
+/// Maximum number of Unicode scalar values retained for a projected handoff packet title.
+pub const MAX_HANDOFF_SUMMARY_TITLE_CHARS: usize = 160;
+
+/// Lightweight operator-facing summary of a stored session handoff packet.
+///
+/// Projected from `agent_mcp::SessionHandoffWorkspace` by `browser-app` so desktop and mobile
+/// shells can display packet IDs, titles, and taint watermarks without coupling `browser-ui`
+/// to `agent-mcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffPacketSummaryItem {
+    /// Stable handoff packet identifier (e.g., `"handoff-1"`).
+    pub handoff_id: String,
+    /// Redacted, bounded summary title derived from the packet objective.
+    pub title: String,
+    /// Identifier of the outgoing agent that created the packet.
+    #[serde(default)]
+    pub source_agent_id: String,
+    /// Identifier of the outgoing session that created the packet.
+    #[serde(default)]
+    pub source_session_id: String,
+    /// Monotonic [`TrustLevel`] taint watermark recorded on the packet.
+    pub taint_watermark: TrustLevel,
+    /// UTC creation timestamp in milliseconds since Unix epoch.
+    pub created_at_ms: u64,
+    /// Number of remaining pending steps recorded in the packet.
+    pub pending_steps_count: usize,
+    /// Number of open blockers recorded in the packet.
+    pub open_blockers_count: usize,
+    /// Number of active tab snapshots attached to the packet.
+    pub active_tabs_count: usize,
+    /// `true` whenever `taint_watermark < TrustLevel::UserDirect`.
+    pub requires_taint_warning: bool,
+}
+
+impl HandoffPacketSummaryItem {
+    /// Constructs a [`HandoffPacketSummaryItem`] with a bounded title and derived taint warning.
+    #[must_use]
+    pub fn new(
+        handoff_id: impl Into<String>,
+        title: impl Into<String>,
+        taint_watermark: TrustLevel,
+    ) -> Self {
+        let raw_title = title.into();
+        let bounded_title = truncate_summary_title(&raw_title, MAX_HANDOFF_SUMMARY_TITLE_CHARS);
+        Self {
+            handoff_id: handoff_id.into(),
+            title: bounded_title,
+            source_agent_id: String::new(),
+            source_session_id: String::new(),
+            taint_watermark,
+            created_at_ms: 0,
+            pending_steps_count: 0,
+            open_blockers_count: 0,
+            active_tabs_count: 0,
+            requires_taint_warning: taint_watermark < TrustLevel::UserDirect,
+        }
+    }
+}
+
+fn truncate_summary_title(input: &str, max_chars: usize) -> String {
+    let mut chars = input.trim().chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+/// Lightweight UI view model for inspecting saved looped-agent session handoff packets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffWorkspaceSummaryModel {
+    /// Projected handoff packet summaries in newest-first order.
+    #[serde(default)]
+    pub packets: Vec<HandoffPacketSummaryItem>,
+    /// Currently selected packet ID in the operator inspection list, if any.
+    #[serde(default)]
+    pub selected_packet_id: Option<String>,
+    /// Maximum capacity of the backing session handoff workspace.
+    pub capacity: usize,
+    /// BCP 47 language tag for this panel (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
+}
+
+impl Default for HandoffWorkspaceSummaryModel {
+    fn default() -> Self {
+        Self {
+            packets: Vec::new(),
+            selected_packet_id: None,
+            capacity: 0,
+            lang: default_ui_language(),
+        }
+    }
+}
+
+impl HandoffWorkspaceSummaryModel {
+    /// Replaces the projected packet list and workspace capacity, preserving the active selection
+    /// if the selected packet ID is still present.
+    pub fn sync_packets(&mut self, packets: Vec<HandoffPacketSummaryItem>, capacity: usize) {
+        self.packets = packets;
+        self.capacity = capacity;
+        if let Some(selected) = self.selected_packet_id.as_deref()
+            && !self
+                .packets
+                .iter()
+                .any(|item| item.handoff_id.as_str() == selected)
+        {
+            self.selected_packet_id = None;
+        }
+    }
+
+    /// Selects a packet by ID if present in [`Self::packets`], returning `true` when selected.
+    pub fn select_packet(&mut self, handoff_id: &str) -> bool {
+        if self
+            .packets
+            .iter()
+            .any(|item| item.handoff_id.as_str() == handoff_id)
+        {
+            self.selected_packet_id = Some(handoff_id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the currently selected [`HandoffPacketSummaryItem`], if any.
+    #[must_use]
+    pub fn selected_packet(&self) -> Option<&HandoffPacketSummaryItem> {
+        let selected = self.selected_packet_id.as_deref()?;
+        self.packets
+            .iter()
+            .find(|item| item.handoff_id.as_str() == selected)
+    }
+
+    /// Returns the number of projected packets currently in the workspace.
+    #[must_use]
+    pub fn packet_count(&self) -> usize {
+        self.packets.len()
+    }
+
+    /// Returns the number of projected packets carrying a taint watermark below
+    /// [`TrustLevel::UserDirect`].
+    #[must_use]
+    pub fn tainted_packet_count(&self) -> usize {
+        self.packets
+            .iter()
+            .filter(|item| item.requires_taint_warning)
+            .count()
+    }
+}
 
 /// UI view model for the Human <-> AI Handoff switch and Emergency Stop control.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,5 +345,48 @@ mod tests {
         assert_eq!(breaker.announcement.role, AccessibleRole::Alert);
         assert_eq!(breaker.announcement.politeness, LivePoliteness::Assertive);
         assert_eq!(breaker.announcement.sequence, 3);
+    }
+
+    #[test]
+    fn handoff_workspace_summary_projects_taint_watermarks_and_selection() {
+        let mut model = HandoffWorkspaceSummaryModel::default();
+        assert_eq!(model.packet_count(), 0);
+        assert_eq!(model.tainted_packet_count(), 0);
+
+        let user_packet = HandoffPacketSummaryItem::new(
+            "handoff-1",
+            "User-approved checkout summary",
+            TrustLevel::UserDirect,
+        );
+        let untrusted_packet = HandoffPacketSummaryItem::new(
+            "handoff-2",
+            "Scraped external vendor quote",
+            TrustLevel::UntrustedWebContent,
+        );
+        assert!(!user_packet.requires_taint_warning);
+        assert!(untrusted_packet.requires_taint_warning);
+
+        model.sync_packets(vec![untrusted_packet, user_packet], 64);
+        assert_eq!(model.packet_count(), 2);
+        assert_eq!(model.tainted_packet_count(), 1);
+        assert_eq!(model.capacity, 64);
+
+        assert!(model.select_packet("handoff-2"));
+        assert_eq!(
+            model.selected_packet().map(|p| p.handoff_id.as_str()),
+            Some("handoff-2")
+        );
+        assert!(!model.select_packet("missing-id"));
+
+        // Removing the selected packet clears selection automatically.
+        model.sync_packets(
+            vec![HandoffPacketSummaryItem::new(
+                "handoff-1",
+                "User-approved checkout summary",
+                TrustLevel::UserDirect,
+            )],
+            64,
+        );
+        assert!(model.selected_packet().is_none());
     }
 }

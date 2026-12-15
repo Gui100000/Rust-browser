@@ -114,7 +114,10 @@ pub use browsing::{
     BookmarkEntry, BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadItem,
     DownloadStatus, DownloadsDrawerModel, HistoryDrawerModel, HistoryEntry, TabNavigationState,
 };
-pub use handoff_ui::HandoffSwitchState;
+pub use handoff_ui::{
+    HandoffPacketSummaryItem, HandoffSwitchState, HandoffWorkspaceSummaryModel,
+    MAX_HANDOFF_SUMMARY_TITLE_CHARS,
+};
 pub use host::{
     DEFAULT_MAX_PENDING_COMMANDS, DirtyRect, FramePayloadRef, FrameSurfaceUpdate,
     GraphicsStackProfile, HeadlessStubUiHost, HostBridgeState, SurfaceAttachmentState,

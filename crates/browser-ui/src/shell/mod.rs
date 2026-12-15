@@ -21,7 +21,7 @@ use crate::browsing::{
     BookmarksDrawerModel, BrowserDrawerKind, DownloadsDrawerModel, HistoryDrawerModel,
     TabNavigationState,
 };
-use crate::handoff_ui::HandoffSwitchState;
+use crate::handoff_ui::{HandoffSwitchState, HandoffWorkspaceSummaryModel};
 use crate::input::{InputEvent, InputOutcome, ShellActionCommand};
 use crate::layout::{ResponsiveLayout, SafeAreaInsets};
 use crate::media_editor_ui::PostCaptureMediaEditorModel;
@@ -196,6 +196,7 @@ pub struct HeadlessUiShell {
     metadata_inspector: FileMetadataInspectorModel,
     pending_shell_commands: Vec<ShellActionCommand>,
     handoff_switch: HandoffSwitchState,
+    handoff_workspace: HandoffWorkspaceSummaryModel,
     settings: GranularSettingsModel,
     emergency_stop_triggered: bool,
     announcement_sequence: u64,
@@ -234,6 +235,7 @@ impl fmt::Debug for HeadlessUiShell {
             .field("metadata_inspector", &self.metadata_inspector)
             .field("pending_shell_commands", &self.pending_shell_commands)
             .field("handoff_switch", &self.handoff_switch)
+            .field("handoff_workspace", &self.handoff_workspace)
             .field("settings", &self.settings)
             .field("emergency_stop_triggered", &self.emergency_stop_triggered)
             .field("announcement_sequence", &self.announcement_sequence)
@@ -274,6 +276,7 @@ impl Clone for HeadlessUiShell {
             metadata_inspector: self.metadata_inspector.clone(),
             pending_shell_commands: self.pending_shell_commands.clone(),
             handoff_switch: self.handoff_switch.clone(),
+            handoff_workspace: self.handoff_workspace.clone(),
             settings: self.settings.clone(),
             emergency_stop_triggered: self.emergency_stop_triggered,
             announcement_sequence: self.announcement_sequence,
@@ -344,6 +347,7 @@ impl UiShell for HeadlessUiShell {
         self.translation_override.lang.clone_from(&lang);
         self.media_editor.lang.clone_from(&lang);
         self.metadata_inspector.lang.clone_from(&lang);
+        self.handoff_workspace.lang.clone_from(&lang);
         self.handoff_switch.set_lang(&lang);
         if let Some(prompt) = self.active_safety_prompt.as_mut() {
             prompt.set_lang(&lang);

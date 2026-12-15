@@ -1,10 +1,24 @@
 //! Tab lifecycle management and synchronized UI/orchestrator tab operations for [`BrowserApp`].
 
 use browser_core::{CoreError, TabId, TabManager};
+use web_engine::WebEngineBackend;
 
 use crate::BrowserApp;
 
 impl BrowserApp {
+    /// Drives `self.orchestrator.engine_mut().navigate(url)` when `url` is non-empty and
+    /// refreshes mounted viewport accessibility state so human navigation stays synchronized
+    /// with the shared [`web_engine::PureRustWebEngine`].
+    pub(crate) fn sync_engine_to_url(&mut self, url: &str) {
+        if url.trim().is_empty() {
+            return;
+        }
+        let _ = self.orchestrator.engine_mut().navigate(url);
+        if self.ui.viewport_accessibility().is_some() {
+            self.sync_viewport_accessibility();
+        }
+    }
+
     /// Opens a new tab in the shared session manager after validating `url` against the
     /// configured [`browser_core::NavigationPolicy`], registering its isolated runtime context
     /// in [`agent_mcp::SharedStateOrchestrator`] and synchronizing the UI tab tree and URL bar.
@@ -36,10 +50,14 @@ impl BrowserApp {
     }
 
     /// Activates an existing tab by ID in both [`browser_core::InMemoryTabManager`] and
-    /// [`agent_mcp::SharedStateOrchestrator`], then synchronizes the UI tab tree and URL bar.
+    /// [`agent_mcp::SharedStateOrchestrator`], navigates [`web_engine::PureRustWebEngine`] to the
+    /// activated tab's URL, and synchronizes the UI tab tree and URL bar.
     pub fn activate_tab(&mut self, id: TabId) -> Result<(), CoreError> {
         self.tabs.activate_tab(id)?;
         let _ = self.orchestrator.set_active_tab(id);
+        if let Some(url) = self.tabs.get_tab(id).map(|tab| tab.url.clone()) {
+            self.sync_engine_to_url(&url);
+        }
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();

@@ -10,6 +10,7 @@ use crate::browsing::{
     BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadsDrawerModel,
     HistoryDrawerModel, TabNavigationState,
 };
+use crate::handoff_ui::HandoffWorkspaceSummaryModel;
 use crate::input::ShellActionCommand;
 use crate::layout::Rect;
 use crate::media_editor_ui::{
@@ -824,6 +825,17 @@ impl HeadlessUiShell {
             toggle_w,
             row.height,
         ))
+    }
+
+    /// Returns a shared reference to the projected [`HandoffWorkspaceSummaryModel`].
+    #[must_use]
+    pub const fn handoff_workspace(&self) -> &HandoffWorkspaceSummaryModel {
+        &self.handoff_workspace
+    }
+
+    /// Returns a mutable reference to the projected [`HandoffWorkspaceSummaryModel`].
+    pub fn handoff_workspace_mut(&mut self) -> &mut HandoffWorkspaceSummaryModel {
+        &mut self.handoff_workspace
     }
 
     pub(super) fn reconcile_hidden_tab_focus(&mut self) -> bool {

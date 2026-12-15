@@ -766,7 +766,7 @@ jobs:
           badging="$("${aapt2_bin}" dump badging "${debug_apk}")"
           echo "${badging}"
           echo "${badging}" | grep -q "package: name='dev.rustbrowser'"
-          echo "${badging}" | grep -q "sdkVersion:'26'"
+          echo "${badging}" | grep -Eq "(minSdkVersion|sdkVersion):'26'"
           echo "${badging}" | grep -q "targetSdkVersion:'35'"
           echo "${badging}" | grep -q "arm64-v8a"
           echo "PASS: aapt2 badging verified"

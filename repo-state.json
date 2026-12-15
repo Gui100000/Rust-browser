@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #208 (f09af81, including PR #127-#214: modularization <1,000 prod lines/module and zero production unwrap/expect/panic across all 9 of 9 workspace crates, opt-in gui-wgpu desktop event loop and live chrome wiring, opt-in wasmi 2.0 WASI sandbox with memory/table budgets, Pure-Rust MCP 2026-07-28 stdio CLI & server-side trust hardening, DualIsolated tab context & 1,000-char auth messages, multi-agent chat controls & Red-Team hardening, agent translation overrides & confined exact-copy export, opt-in Pure-Rust HTTP/1.1 & HTTPS net transport with SSRF/IPv6 hardening, PostCaptureMediaEditor & FileMetadataInspector, arm64-v8a Android APK shell, opt-in redb/keyring/SQLite scraper, Pure-Rust CSS/language/OCR crates, and hardened CLI parsing/startup output); anyrender_vello/blitz-dom GPU web viewport rendering, concrete rmcp/CDP network transports, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 222,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #222 (c79fe05, including PR #209-#222: daily security watch & CI feature/manifest parity guards, desktop chrome & hot-swap host command/handoff/inspector wiring, Android Gradle 9.9.4 & Kotlin compilerOptions migration, doc readability & human-centric quality guardrails, terminal linear single-use SHA-256 tokens & tab binding, Pure-Rust CSS/language/OCR/Symphonia 0.6 codecs, HTTP POST/cookies/multi-gzip & live translation providers, and workspace dependency inheritance enforcement); anyrender_vello/blitz-dom GPU web viewport rendering, browser-app/net runtime TLS gate, concrete rmcp/CDP network transports, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",
@@ -50,6 +51,36 @@
       "symphonia-format-riff",
       "symphonia-metadata"
     ],
+    "scoped_license_exceptions": {
+      "CDLA-Permissive-2.0": [
+        "webpki-roots"
+      ],
+      "MPL-2.0": [
+        "adblock",
+        "cssparser",
+        "dtoa-short",
+        "symphonia",
+        "symphonia-bundle-flac",
+        "symphonia-bundle-mp3",
+        "symphonia-codec-aac",
+        "symphonia-codec-adpcm",
+        "symphonia-codec-alac",
+        "symphonia-codec-pcm",
+        "symphonia-codec-vorbis",
+        "symphonia-common",
+        "symphonia-core",
+        "symphonia-format-isomp4",
+        "symphonia-format-mkv",
+        "symphonia-format-ogg",
+        "symphonia-format-riff",
+        "symphonia-metadata"
+      ]
+    },
+    "allowed_ban_wrappers": {
+      "cc": [
+        "android-activity"
+      ]
+    },
     "external_cpp_engine_fallback_allowed": false
   }
 }

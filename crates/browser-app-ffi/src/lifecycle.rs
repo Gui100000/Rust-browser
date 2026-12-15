@@ -61,7 +61,12 @@ pub unsafe extern "C" fn browser_app_create(
         } else {
             BROWSER_APP_ORIENTATION_PORTRAIT
         };
-        let app = BrowserApp::new(target, config, viewport);
+        let mut app = BrowserApp::new(target, config, viewport);
+        #[cfg(feature = "net")]
+        {
+            app = app.with_live_http_fetcher();
+        }
+        app.sync_viewport_accessibility();
         let boxed = Box::new(BrowserAppHandle {
             app,
             tab_url_overrides: BTreeMap::new(),

@@ -20,6 +20,9 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [features]
 default = []
 desktop-profiles = ["browser-app/desktop-profiles"]
+net = ["browser-app/net"]
+vector-render = ["browser-app/vector-render"]
+layout = ["browser-app/layout"]
 
 [dependencies]
 browser-app.workspace = true

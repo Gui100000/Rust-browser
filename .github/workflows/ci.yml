@@ -144,6 +144,12 @@ jobs:
             feature: media
           - crate: browser-app-ffi
             feature: desktop-profiles
+          - crate: browser-app-ffi
+            feature: net
+          - crate: browser-app-ffi
+            feature: vector-render
+          - crate: browser-app-ffi
+            feature: layout
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

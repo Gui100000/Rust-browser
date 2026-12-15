@@ -898,3 +898,242 @@ fn dispatch_accessibility_action_on_mounted_viewport_subtree_and_safety_prompt_g
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }
+
+#[test]
+fn navigate_tab_syncs_viewport_subtree_and_renders_scrollable_rgba_pixels() {
+    use crate::{
+        browser_app_accessibility_snapshot_json, browser_app_bytes_free, browser_app_navigate_tab,
+        browser_app_render_viewport_rgba, browser_app_scroll_viewport, browser_app_switch_tab,
+    };
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                360,
+                640,
+                2.0,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!handle.is_null());
+
+    // Under the `net` feature, browser_app_create must attach the live PureRustHttpFetcher.
+    #[cfg(feature = "net")]
+    assert!(
+        unsafe { &*handle }.app.has_http_fetcher(),
+        "browser_app_create must attach live PureRustHttpFetcher when `net` feature is enabled"
+    );
+
+    // Detach live network transport for deterministic offline test execution while keeping
+    // the full navigation, accessibility sync, and RGBA rasterizer pipeline active.
+    unsafe { &mut *handle }.app.clear_http_fetcher();
+
+    let take_snapshot = |h: *const BrowserAppHandle| -> serde_json::Value {
+        let mut snap_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { browser_app_accessibility_snapshot_json(h, &mut snap_ptr) },
+            FfiStatus::Ok as i32
+        );
+        assert!(!snap_ptr.is_null());
+        let text = unsafe { CStr::from_ptr(snap_ptr) }
+            .to_str()
+            .expect("valid UTF-8")
+            .to_owned();
+        assert_eq!(
+            unsafe { browser_app_string_free(snap_ptr) },
+            FfiStatus::Ok as i32
+        );
+        serde_json::from_str(&text).expect("valid JSON")
+    };
+
+    // 1. Initial create immediately populates viewport_subtree.
+    let initial_snap = take_snapshot(handle);
+    assert!(
+        initial_snap["viewport_subtree"].is_object(),
+        "browser_app_create must populate viewport_subtree"
+    );
+
+    // 2. Open tab + navigate tab + switch tab all keep viewport_subtree populated.
+    let url_a = CString::new("https://example.com").expect("valid C string");
+    let mut tab_id: u64 = 0;
+    assert_eq!(
+        unsafe { browser_app_open_tab(handle, url_a.as_ptr(), &mut tab_id) },
+        FfiStatus::Ok as i32
+    );
+    assert!(tab_id > 0);
+    assert!(take_snapshot(handle)["viewport_subtree"].is_object());
+
+    let url_b = CString::new("https://www.rust-lang.org").expect("valid C string");
+    assert_eq!(
+        unsafe { browser_app_navigate_tab(handle, tab_id, url_b.as_ptr()) },
+        FfiStatus::Ok as i32
+    );
+    let nav_snap = take_snapshot(handle);
+    assert!(
+        nav_snap["viewport_subtree"].is_object(),
+        "browser_app_navigate_tab must populate viewport_subtree"
+    );
+    assert_eq!(
+        nav_snap["viewport_subtree"]["url"],
+        "https://www.rust-lang.org"
+    );
+
+    assert_eq!(
+        unsafe { browser_app_switch_tab(handle, 1) },
+        FfiStatus::Ok as i32
+    );
+    assert!(take_snapshot(handle)["viewport_subtree"].is_object());
+    assert_eq!(
+        unsafe { browser_app_switch_tab(handle, tab_id) },
+        FfiStatus::Ok as i32
+    );
+
+    // 3. Load a tall HTML page so scrolling visibly moves content across the RGBA viewport.
+    let mut tall_html = String::from(
+        "<html><head><title>Tall Scroll Page</title></head><body>\
+         <main><h1>Top Banner Heading</h1>",
+    );
+    for i in 0..40 {
+        tall_html.push_str(&format!(
+            "<p>Paragraph line {i}: Rust-browser Android live RGBA viewport rendering check.</p>"
+        ));
+    }
+    tall_html.push_str("</main></body></html>");
+    unsafe { &mut *handle }
+        .app
+        .web_engine_mut()
+        .load_html("https://www.rust-lang.org", &tall_html);
+    unsafe { &mut *handle }.app.sync_viewport_accessibility();
+
+    // Fail-closed guards for render & scroll & bytes_free.
+    let mut rgba_ptr: *mut u8 = ptr::null_mut();
+    let mut rgba_len: usize = 0;
+    let mut out_w: u32 = 0;
+    let mut out_h: u32 = 0;
+    assert_eq!(
+        unsafe {
+            browser_app_render_viewport_rgba(
+                ptr::null_mut(),
+                320,
+                240,
+                &mut rgba_ptr,
+                &mut rgba_len,
+                &mut out_w,
+                &mut out_h,
+            )
+        },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(
+        unsafe {
+            browser_app_render_viewport_rgba(
+                handle,
+                0,
+                240,
+                &mut rgba_ptr,
+                &mut rgba_len,
+                &mut out_w,
+                &mut out_h,
+            )
+        },
+        FfiStatus::InvalidArgument as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_bytes_free(ptr::null_mut(), 0) },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(
+        unsafe {
+            browser_app_scroll_viewport(
+                ptr::null_mut(),
+                0.0,
+                40.0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(
+        unsafe {
+            browser_app_scroll_viewport(handle, 0.0, f32::NAN, ptr::null_mut(), ptr::null_mut())
+        },
+        FfiStatus::InvalidArgument as i32
+    );
+
+    // 4. Render initial RGBA frame at 320x240.
+    assert_eq!(
+        unsafe {
+            browser_app_render_viewport_rgba(
+                handle,
+                320,
+                240,
+                &mut rgba_ptr,
+                &mut rgba_len,
+                &mut out_w,
+                &mut out_h,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!rgba_ptr.is_null());
+    assert!(out_w > 0 && out_h > 0);
+    assert_eq!(rgba_len, (out_w as usize) * (out_h as usize) * 4);
+    let before_bytes = unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) }.to_vec();
+    assert!(
+        before_bytes.iter().any(|&b| b != 0),
+        "rendered RGBA pixels must be non-empty"
+    );
+    assert_eq!(
+        unsafe { browser_app_bytes_free(rgba_ptr, rgba_len) },
+        FfiStatus::Ok as i32
+    );
+
+    // 5. Scroll down and verify scroll_y advances and RGBA pixels change.
+    let mut scroll_x: f32 = -1.0;
+    let mut scroll_y: f32 = -1.0;
+    assert_eq!(
+        unsafe { browser_app_scroll_viewport(handle, 0.0, 120.0, &mut scroll_x, &mut scroll_y) },
+        FfiStatus::Ok as i32
+    );
+    assert!(
+        scroll_y > 0.0,
+        "scrolling down a tall page must advance scroll_y"
+    );
+
+    rgba_ptr = ptr::null_mut();
+    rgba_len = 0;
+    out_w = 0;
+    out_h = 0;
+    assert_eq!(
+        unsafe {
+            browser_app_render_viewport_rgba(
+                handle,
+                320,
+                240,
+                &mut rgba_ptr,
+                &mut rgba_len,
+                &mut out_w,
+                &mut out_h,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!rgba_ptr.is_null());
+    let after_bytes = unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) }.to_vec();
+    assert_eq!(
+        unsafe { browser_app_bytes_free(rgba_ptr, rgba_len) },
+        FfiStatus::Ok as i32
+    );
+    assert_ne!(
+        before_bytes, after_bytes,
+        "scrolling must change the rendered RGBA viewport pixels"
+    );
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}

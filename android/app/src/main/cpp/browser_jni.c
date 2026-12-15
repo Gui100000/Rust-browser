@@ -458,3 +458,68 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeStatusSummaryJson(
     int32_t status = browser_app_status_summary_json(ptr, &out_json);
     return consume_ffi_json(env, status, out_json);
 }
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderViewportRgba(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jint width,
+    jint height,
+    jintArray out_dimensions
+) {
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL || width <= 0 || height <= 0) {
+        return NULL;
+    }
+
+    uint8_t *rgba_ptr = NULL;
+    size_t rgba_len = 0;
+    uint32_t out_w = 0;
+    uint32_t out_h = 0;
+    int32_t status = browser_app_render_viewport_rgba(
+        ptr,
+        (uint32_t)width,
+        (uint32_t)height,
+        &rgba_ptr,
+        &rgba_len,
+        &out_w,
+        &out_h
+    );
+    if (status != BROWSER_APP_FFI_OK || rgba_ptr == NULL || rgba_len == 0 ||
+        rgba_len > (size_t)INT32_MAX || out_w == 0 || out_h == 0) {
+        if (rgba_ptr != NULL) {
+            (void)browser_app_bytes_free(rgba_ptr, rgba_len);
+        }
+        return NULL;
+    }
+
+    jbyteArray result = (*env)->NewByteArray(env, (jsize)rgba_len);
+    if (result != NULL) {
+        (*env)->SetByteArrayRegion(env, result, 0, (jsize)rgba_len, (const jbyte *)rgba_ptr);
+        if (out_dimensions != NULL && (*env)->GetArrayLength(env, out_dimensions) >= 2) {
+            jint dims[2] = { (jint)out_w, (jint)out_h };
+            (*env)->SetIntArrayRegion(env, out_dimensions, 0, 2, dims);
+        }
+    }
+    (void)browser_app_bytes_free(rgba_ptr, rgba_len);
+    return result;
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jfloat delta_x,
+    jfloat delta_y
+) {
+    (void)env;
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    return (jint)browser_app_scroll_viewport(ptr, (float)delta_x, (float)delta_y, NULL, NULL);
+}

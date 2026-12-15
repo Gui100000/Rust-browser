@@ -526,6 +526,42 @@ int32_t browser_app_edit_captured_media_json(
 );
 
 /**
+ * Rasterizes the active tab's viewport into tightly packed RGBA8 pixels
+ * (4 * out_width * out_height bytes). On success, writes a heap-allocated
+ * buffer pointer into *out_rgba_ptr, its byte length into *out_rgba_len, and
+ * pixel dimensions into *out_width / *out_height. The caller must free
+ * *out_rgba_ptr with browser_app_bytes_free().
+ */
+int32_t browser_app_render_viewport_rgba(
+    BrowserAppHandle *handle,
+    uint32_t width,
+    uint32_t height,
+    uint8_t **out_rgba_ptr,
+    size_t *out_rgba_len,
+    uint32_t *out_width,
+    uint32_t *out_height
+);
+
+/**
+ * Frees a heap-allocated byte buffer returned by
+ * browser_app_render_viewport_rgba().
+ */
+int32_t browser_app_bytes_free(uint8_t *ptr, size_t len);
+
+/**
+ * Scrolls the active tab's rendered viewport by (delta_x, delta_y) in logical
+ * CSS pixels (positive delta_y scrolls down), clamped to document bounds.
+ * out_scroll_x and out_scroll_y are optional (may be NULL).
+ */
+int32_t browser_app_scroll_viewport(
+    BrowserAppHandle *handle,
+    float delta_x,
+    float delta_y,
+    float *out_scroll_x,
+    float *out_scroll_y
+);
+
+/**
  * Frees a heap-allocated UTF-8 JSON C string returned by any browser_app_* FFI
  * function.
  */

@@ -15,6 +15,9 @@ Pure-Rust, panic-safe **C-ABI FFI bridge** for embedding [`browser-app`](../brow
 | Feature | Default | Description |
 | --- | --- | --- |
 | `desktop-profiles` | No | Opts into `browser-app/desktop-profiles` for desktop embeddings. Omit (or pass `--no-default-features`) on Android and iOS builds. |
+| `net` | No | Opts into `browser-app/net` (`PureRustHttpFetcher` with `rustls-rustcrypto`) so `browser_app_create` attaches live HTTP/HTTPS fetching. |
+| `vector-render` | No | Opts into `browser-app/vector-render` (`vello_cpu` + `parley`) for anti-aliased RGBA viewport rasterization. |
+| `layout` | No | Opts into `browser-app/layout` (`taffy`) for CSS Flexbox/Grid layout computation. |
 
 ## Exported C-ABI Entrypoints
 
@@ -51,6 +54,9 @@ All functions are declared in [`include/browser_app_ffi.h`](./include/browser_ap
 | `browser_app_accessibility_snapshot_json` | Serializes the WCAG 2.2 accessibility tree and mounted semantic nodes as UTF-8 JSON for Android TalkBack and iOS VoiceOver hosts. |
 | `browser_app_set_media_preferences` | Synchronizes WCAG 2.2 user media preferences (`prefers-color-scheme`, `prefers-contrast`, `prefers-reduced-motion`). |
 | `browser_app_status_summary_json` | Serializes `AppStatusSummary` as a heap-allocated UTF-8 JSON C string. |
+| `browser_app_render_viewport_rgba` | Rasterizes the active tab's viewport into tightly packed RGBA8 pixels for direct native bitmap presentation. |
+| `browser_app_bytes_free` | Frees a heap-allocated byte buffer returned by `browser_app_render_viewport_rgba`. |
+| `browser_app_scroll_viewport` | Scrolls the active tab's rendered viewport by `(delta_x, delta_y)` in logical CSS pixels. |
 | `browser_app_string_free` | Frees any heap-allocated UTF-8 JSON C string returned by `browser_app_*` FFI functions. |
 
 ## Header Maintenance Note

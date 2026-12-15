@@ -403,3 +403,182 @@ pub unsafe extern "C" fn browser_app_dismiss_overlay(
         unsafe { write_json_string(serde_json::to_string(&payload), out_outcome_json) }
     })
 }
+
+/// Rasterizes the active tab's rendered viewport into tightly packed RGBA8 pixels
+/// (`4 * out_width * out_height` bytes) suitable for direct presentation to an Android `Bitmap`
+/// or iOS `CGImage`.
+///
+/// Rejects null pointers with [`FfiStatus::NullPointer`] and zero dimensions with
+/// [`FfiStatus::InvalidArgument`]. Updates the web engine's logical viewport size to `(width,
+/// height)` while preserving the active display scale and accessibility font scale, then
+/// rasterizes via [`browser_app::BrowserApp::web_engine`].
+///
+/// On success, writes a heap-allocated pixel buffer pointer into `out_rgba_ptr`, its exact byte
+/// length into `out_rgba_len`, and the rendered pixel dimensions into `out_width` / `out_height`.
+/// The caller owns the buffer and must free it with [`browser_app_bytes_free`].
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid, exclusively borrowed pointer from
+///   [`browser_app_create`](crate::browser_app_create).
+/// - `out_rgba_ptr`, `out_rgba_len`, `out_width`, and `out_height` must each be null (rejected
+///   with [`FfiStatus::NullPointer`]) or valid, properly aligned writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_render_viewport_rgba(
+    handle: *mut BrowserAppHandle,
+    width: u32,
+    height: u32,
+    out_rgba_ptr: *mut *mut u8,
+    out_rgba_len: *mut usize,
+    out_width: *mut u32,
+    out_height: *mut u32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if !out_rgba_ptr.is_null() {
+            // SAFETY: `out_rgba_ptr` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_rgba_ptr = ptr::null_mut();
+            }
+        }
+        if !out_rgba_len.is_null() {
+            // SAFETY: `out_rgba_len` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_rgba_len = 0;
+            }
+        }
+        if !out_width.is_null() {
+            // SAFETY: `out_width` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_width = 0;
+            }
+        }
+        if !out_height.is_null() {
+            // SAFETY: `out_height` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_height = 0;
+            }
+        }
+        if handle.is_null()
+            || out_rgba_ptr.is_null()
+            || out_rgba_len.is_null()
+            || out_width.is_null()
+            || out_height.is_null()
+        {
+            return FfiStatus::NullPointer;
+        }
+        if width == 0 || height == 0 {
+            return FfiStatus::InvalidArgument;
+        }
+
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        let current_metrics = handle_ref.app.web_engine().viewport_metrics();
+        if current_metrics.width != width || current_metrics.height != height {
+            handle_ref.app.web_engine_mut().set_viewport_metrics(
+                width,
+                height,
+                current_metrics.scale_factor,
+                current_metrics.font_scale,
+            );
+        }
+
+        let (rendered_w, rendered_h, rgba) =
+            handle_ref.app.web_engine().render_viewport_rgba(false);
+        let boxed = rgba.into_boxed_slice();
+        let len = boxed.len();
+        let raw_ptr = Box::into_raw(boxed).cast::<u8>();
+
+        // SAFETY: All four output pointers were verified non-null and writable.
+        unsafe {
+            *out_rgba_ptr = raw_ptr;
+            *out_rgba_len = len;
+            *out_width = rendered_w;
+            *out_height = rendered_h;
+        }
+        FfiStatus::Ok
+    })
+}
+
+/// Frees a heap-allocated byte buffer previously returned by [`browser_app_render_viewport_rgba`].
+///
+/// Returns [`FfiStatus::NullPointer`] if `ptr` is null.
+///
+/// # Safety
+///
+/// `ptr` must be either null or a pointer previously returned by
+/// [`browser_app_render_viewport_rgba`] paired with its exact `len`, and must not have already
+/// been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_bytes_free(ptr: *mut u8, len: usize) -> i32 {
+    run_ffi_boundary(|| {
+        if ptr.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        let slice_ptr = ptr::slice_from_raw_parts_mut(ptr, len);
+        // SAFETY: `ptr` and `len` originated from `Box<[u8]>::into_raw` in this library.
+        let owned = unsafe { Box::from_raw(slice_ptr) };
+        drop(owned);
+        FfiStatus::Ok
+    })
+}
+
+/// Scrolls the active tab's rendered viewport by `(delta_x, delta_y)` in logical CSS pixels
+/// (positive `delta_y` scrolls down the page), clamped to the document's laid-out bounds.
+///
+/// Rejects null `handle` with [`FfiStatus::NullPointer`] and non-finite `delta_x` or `delta_y`
+/// with [`FfiStatus::InvalidArgument`]. `out_scroll_x` and `out_scroll_y` are optional: when
+/// non-null, they receive the updated clamped scroll offsets.
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid, exclusively borrowed pointer from
+///   [`browser_app_create`](crate::browser_app_create).
+/// - `out_scroll_x` and `out_scroll_y` must each be either null or a valid writable pointer to an
+///   `f32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_scroll_viewport(
+    handle: *mut BrowserAppHandle,
+    delta_x: f32,
+    delta_y: f32,
+    out_scroll_x: *mut f32,
+    out_scroll_y: *mut f32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if !out_scroll_x.is_null() {
+            // SAFETY: `out_scroll_x` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_scroll_x = 0.0;
+            }
+        }
+        if !out_scroll_y.is_null() {
+            // SAFETY: `out_scroll_y` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_scroll_y = 0.0;
+            }
+        }
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return FfiStatus::InvalidArgument;
+        }
+
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        let (scroll_x, scroll_y) = handle_ref.app.web_engine_mut().scroll_by(delta_x, delta_y);
+
+        if !out_scroll_x.is_null() {
+            // SAFETY: `out_scroll_x` was verified non-null and writable.
+            unsafe {
+                *out_scroll_x = scroll_x;
+            }
+        }
+        if !out_scroll_y.is_null() {
+            // SAFETY: `out_scroll_y` was verified non-null and writable.
+            unsafe {
+                *out_scroll_y = scroll_y;
+            }
+        }
+        FfiStatus::Ok
+    })
+}

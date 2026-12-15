@@ -9,6 +9,15 @@ import java.io.Closeable
  */
 class BrowserFfiBridge : Closeable {
 
+    data class ViewportRgbaFrame(
+        val width: Int,
+        val height: Int,
+        val rgbaBytes: ByteArray
+    )
+
+    private val ffiLock = Any()
+
+    @Volatile
     private var nativeHandle: Long = 0L
 
     val isInitialized: Boolean
@@ -19,7 +28,7 @@ class BrowserFfiBridge : Closeable {
         viewportHeight: Int,
         scaleFactor: Float,
         executionMode: Int = MODE_GUI
-    ): Boolean {
+    ): Boolean = synchronized(ffiLock) {
         if (nativeHandle != 0L) {
             return true
         }
@@ -27,26 +36,26 @@ class BrowserFfiBridge : Closeable {
         val safeH = viewportHeight.coerceAtLeast(1)
         val safeScale = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1.0f
         nativeHandle = nativeCreate(HOST_ANDROID, executionMode, safeW, safeH, safeScale)
-        return nativeHandle != 0L
+        nativeHandle != 0L
     }
 
-    fun destroy(): Int {
+    fun destroy(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) {
             return FFI_OK
         }
         nativeHandle = 0L
-        return nativeDestroy(handle)
+        nativeDestroy(handle)
     }
 
     override fun close() {
         destroy()
     }
 
-    fun hotSwapMode(executionMode: Int): Int {
+    fun hotSwapMode(executionMode: Int): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
-        return nativeHotSwapMode(handle, executionMode)
+        nativeHotSwapMode(handle, executionMode)
     }
 
     fun updateViewportGeometryJson(
@@ -58,10 +67,10 @@ class BrowserFfiBridge : Closeable {
         safeBottom: Int,
         safeLeft: Int,
         orientation: Int
-    ): String? {
+    ): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        return nativeUpdateViewportGeometryJson(
+        nativeUpdateViewportGeometryJson(
             handle,
             width.coerceAtLeast(1),
             height.coerceAtLeast(1),
@@ -77,104 +86,125 @@ class BrowserFfiBridge : Closeable {
     /**
      * Opens a new tab for [url]. Returns a positive tab ID on success, or a negative FFI error code.
      */
-    fun openTab(url: String): Long {
+    fun openTab(url: String): Long = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return -FFI_ERR_NULL_POINTER.toLong()
-        return nativeOpenTab(handle, url)
+        nativeOpenTab(handle, url)
     }
 
-    fun navigateTab(tabId: Long, url: String): Int {
+    fun navigateTab(tabId: Long, url: String): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
-        return nativeNavigateTab(handle, tabId, url)
+        nativeNavigateTab(handle, tabId, url)
     }
 
-    fun switchTab(tabId: Long): Int {
+    fun switchTab(tabId: Long): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
-        return nativeSwitchTab(handle, tabId)
+        nativeSwitchTab(handle, tabId)
     }
 
-    fun closeTab(tabId: Long): Int {
+    fun closeTab(tabId: Long): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
-        return nativeCloseTab(handle, tabId)
+        nativeCloseTab(handle, tabId)
     }
 
-    fun tabCount(): Long {
+    fun tabCount(): Long = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return 0L
-        return nativeTabCount(handle)
+        nativeTabCount(handle)
     }
 
-    fun activeTabJson(): String? {
+    fun activeTabJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        return nativeActiveTabJson(handle)
+        nativeActiveTabJson(handle)
     }
 
-    fun dispatchTouchTap(x: Float, y: Float, fingerId: Int = 0): String? {
+    fun dispatchTouchTap(x: Float, y: Float, fingerId: Int = 0): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        return nativeDispatchTouchTap(handle, x, y, fingerId)
+        nativeDispatchTouchTap(handle, x, y, fingerId)
     }
 
-    fun dispatchTouchSwipe(direction: Int, distancePx: Float): String? {
+    fun dispatchTouchSwipe(direction: Int, distancePx: Float): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        return nativeDispatchTouchSwipe(handle, direction, distancePx)
+        nativeDispatchTouchSwipe(handle, direction, distancePx)
     }
 
-    fun dismissOverlay(): String? {
+    fun dismissOverlay(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        return nativeDismissOverlay(handle)
+        nativeDismissOverlay(handle)
     }
 
-    fun handoffMode(): Int {
+    fun handoffMode(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return -1
-        return nativeHandoffMode(handle)
+        nativeHandoffMode(handle)
     }
 
-    fun handoffStateJson(): String? {
+    fun handoffStateJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        return nativeHandoffStateJson(handle)
+        nativeHandoffStateJson(handle)
     }
 
-    fun emergencyStop(): Int {
+    fun emergencyStop(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
-        return nativeEmergencyStop(handle)
+        nativeEmergencyStop(handle)
     }
 
-    fun accessibilitySnapshotJson(): String? {
+    fun accessibilitySnapshotJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        return nativeAccessibilitySnapshotJson(handle)
+        nativeAccessibilitySnapshotJson(handle)
     }
 
     fun dispatchAccessibilityAction(
         targetNodeId: Long,
         action: Int,
         value: String? = null
-    ): String? {
+    ): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L || targetNodeId < 0L) return null
-        return nativeDispatchAccessibilityAction(handle, targetNodeId, action, value)
+        nativeDispatchAccessibilityAction(handle, targetNodeId, action, value)
     }
 
-    fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int {
-        val handle = nativeHandle
-        if (handle == 0L) return FFI_ERR_NULL_POINTER
-        return nativeSetMediaPreferences(handle, colorScheme, contrast, reducedMotion)
-    }
+    fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int =
+        synchronized(ffiLock) {
+            val handle = nativeHandle
+            if (handle == 0L) return FFI_ERR_NULL_POINTER
+            nativeSetMediaPreferences(handle, colorScheme, contrast, reducedMotion)
+        }
 
-    fun statusSummaryJson(): String? {
+    fun statusSummaryJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        return nativeStatusSummaryJson(handle)
+        nativeStatusSummaryJson(handle)
+    }
+
+    fun renderViewportRgba(width: Int, height: Int): ViewportRgbaFrame? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L || width <= 0 || height <= 0) return null
+        val dims = IntArray(2)
+        val bytes = nativeRenderViewportRgba(handle, width, height, dims) ?: return null
+        val outW = dims[0]
+        val outH = dims[1]
+        if (outW <= 0 || outH <= 0) return null
+        val expectedBytes = outW.toLong() * outH.toLong() * 4L
+        if (expectedBytes <= 0L || bytes.size.toLong() < expectedBytes) return null
+        ViewportRgbaFrame(outW, outH, bytes)
+    }
+
+    fun scrollViewport(deltaY: Float, deltaX: Float = 0f): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return FFI_ERR_NULL_POINTER
+        if (!deltaX.isFinite() || !deltaY.isFinite()) return FFI_ERR_INVALID_ARGUMENT
+        nativeScrollViewport(handle, deltaX, deltaY)
     }
 
     private external fun nativeCreate(
@@ -226,6 +256,18 @@ class BrowserFfiBridge : Closeable {
     ): Int
 
     private external fun nativeStatusSummaryJson(handle: Long): String?
+    private external fun nativeRenderViewportRgba(
+        handle: Long,
+        width: Int,
+        height: Int,
+        outDimensions: IntArray
+    ): ByteArray?
+
+    private external fun nativeScrollViewport(
+        handle: Long,
+        deltaX: Float,
+        deltaY: Float
+    ): Int
 
     companion object {
         init {

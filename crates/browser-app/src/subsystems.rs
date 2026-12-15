@@ -222,18 +222,26 @@ impl BrowserApp {
     // 2. Web Page Translation Engine
     // =========================================================================
 
+    fn install_translation_engine(&mut self, engine: WebPageTranslationEngine) {
+        let shared = Arc::new(engine);
+        self.orchestrator
+            .set_translation_engine(Arc::clone(&shared));
+        self.translation_engine = shared;
+    }
+
     /// Replaces the active [`WebPageTranslationEngine`] (defaults to
-    /// [`WebPageTranslationEngine::with_default_dictionary`]).
+    /// [`WebPageTranslationEngine::with_default_dictionary`]) in both [`BrowserApp`] and the
+    /// underlying [`agent_mcp::SharedStateOrchestrator`].
     #[must_use]
     pub fn with_translation_engine(mut self, engine: WebPageTranslationEngine) -> Self {
-        self.translation_engine = engine;
+        self.install_translation_engine(engine);
         self
     }
 
     /// Returns a shared reference to the wired [`WebPageTranslationEngine`].
     #[must_use]
-    pub const fn translation_engine(&self) -> &WebPageTranslationEngine {
-        &self.translation_engine
+    pub fn translation_engine(&self) -> &WebPageTranslationEngine {
+        self.translation_engine.as_ref()
     }
 
     /// Constructs and attaches a live [`ByokLlmPageTranslator`] backed by `fetcher` and a
@@ -293,8 +301,9 @@ impl BrowserApp {
         let provider = ByokLlmPageTranslator::new(fetcher, config).with_credentials(credentials);
         let wrapped = FallbackPageTranslator::new(Box::new(provider), fallback_to_dictionary);
         let policy = self.translation_engine.policy().clone();
-        self.translation_engine =
-            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy);
+        self.install_translation_engine(
+            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy),
+        );
         self.orchestrator.audit_sink().record(AuditRecord::new(
             ActorIdentity::Human,
             trust,
@@ -370,8 +379,9 @@ impl BrowserApp {
 
         let wrapped = FallbackPageTranslator::new(Box::new(provider), fallback_to_dictionary);
         let policy = self.translation_engine.policy().clone();
-        self.translation_engine =
-            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy);
+        self.install_translation_engine(
+            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy),
+        );
         self.orchestrator.audit_sink().record(AuditRecord::new(
             ActorIdentity::Human,
             trust,
@@ -393,8 +403,9 @@ impl BrowserApp {
     ) {
         let policy = self.translation_engine.policy().clone();
         let wrapped = FallbackPageTranslator::new(primary, fallback_enabled);
-        self.translation_engine =
-            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy);
+        self.install_translation_engine(
+            WebPageTranslationEngine::new(Box::new(wrapped)).with_policy(policy),
+        );
     }
 
     /// Resets the active [`WebPageTranslationEngine`] back to the safe offline
@@ -402,8 +413,9 @@ impl BrowserApp {
     /// [`web_engine::TranslationPolicy`].
     pub fn reset_translation_engine_to_default_dictionary(&mut self) {
         let policy = self.translation_engine.policy().clone();
-        self.translation_engine =
-            WebPageTranslationEngine::with_default_dictionary().with_policy(policy);
+        self.install_translation_engine(
+            WebPageTranslationEngine::with_default_dictionary().with_policy(policy),
+        );
     }
 
     /// Translates `graph` for `audience` into the policy-resolved target language.
@@ -421,7 +433,7 @@ impl BrowserApp {
         requested_target_language: &TranslationTargetLanguage,
         source_lang_hint: Option<&str>,
     ) -> Result<TranslatedPageResult, WebEngineError> {
-        self.translation_engine.translate_graph(
+        self.orchestrator.translation_engine().translate_graph(
             graph,
             audience,
             requested_target_language,
@@ -485,14 +497,16 @@ impl BrowserApp {
         source_lang_hint: Option<&str>,
     ) -> Result<TranslatedPageResult, WebEngineError> {
         let graph = self.orchestrator.engine().extract_semantic_graph();
-        self.translation_engine.translate_graph_with_override(
-            &graph,
-            TranslationAudience::AiAgent,
-            &TranslationTargetLanguage::english(),
-            &override_req,
-            provenance,
-            source_lang_hint,
-        )
+        self.orchestrator
+            .translation_engine()
+            .translate_graph_with_override(
+                &graph,
+                TranslationAudience::AiAgent,
+                &TranslationTargetLanguage::english(),
+                &override_req,
+                provenance,
+                source_lang_hint,
+            )
     }
 
     // =========================================================================

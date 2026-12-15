@@ -129,10 +129,18 @@ impl BrowserApp {
     // =========================================================================
 
     /// Returns the currently active [`AgentTranslationOverride`] configured by direct human UI
-    /// control (defaults to [`AgentTranslationOverride::DefaultEnglish`]).
+    /// control for the active tab (defaults to [`AgentTranslationOverride::DefaultEnglish`]).
     #[must_use]
-    pub const fn active_agent_translation_override(&self) -> &AgentTranslationOverride {
-        &self.active_agent_translation_override
+    pub fn active_agent_translation_override(&self) -> AgentTranslationOverride {
+        let tab_id = self
+            .tabs
+            .active_tab()
+            .map_or_else(|| self.orchestrator.active_tab_id(), |tab| tab.id);
+        self.orchestrator
+            .agent_translation_override(tab_id)
+            .map_or(AgentTranslationOverride::DefaultEnglish, |authorized| {
+                authorized.override_mode().clone()
+            })
     }
 
     /// Translates the active tab's semantic graph for [`web_engine::translation::TranslationAudience::AiAgent`]
@@ -150,7 +158,7 @@ impl BrowserApp {
         &mut self,
         source_lang_hint: Option<&str>,
     ) -> Result<TranslatedPageResult, WebEngineError> {
-        let override_req = self.active_agent_translation_override.clone();
+        let override_req = self.active_agent_translation_override();
         let provenance = match override_req {
             AgentTranslationOverride::DefaultEnglish => {
                 TranslationOverrideProvenance::PolicyDefault
@@ -241,7 +249,17 @@ impl BrowserApp {
                     }
                 };
 
-                self.active_agent_translation_override = engine_override;
+                let target_tab_id =
+                    active_tab_id.unwrap_or_else(|| self.orchestrator.active_tab_id());
+                if let Err(err) = self.orchestrator.set_agent_translation_override(
+                    target_tab_id,
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    engine_override,
+                ) {
+                    self.ui.translation_override_mut().last_error = Some(err.to_string());
+                    return Err(err);
+                }
                 self.ui
                     .sync_agent_translation_override(canonical_mode.clone());
                 self.record_ui_control_allowed(
@@ -259,7 +277,16 @@ impl BrowserApp {
                 })
             }
             TranslationOverrideCommand::ResetToDefaultEnglish => {
-                self.active_agent_translation_override = AgentTranslationOverride::DefaultEnglish;
+                let target_tab_id =
+                    active_tab_id.unwrap_or_else(|| self.orchestrator.active_tab_id());
+                if let Err(err) = self.orchestrator.clear_agent_translation_override(
+                    target_tab_id,
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                ) {
+                    self.ui.translation_override_mut().last_error = Some(err.to_string());
+                    return Err(err);
+                }
                 self.ui
                     .sync_agent_translation_override(AgentTranslationOverrideMode::DefaultEnglish);
                 self.record_ui_control_allowed(
@@ -279,28 +306,94 @@ impl BrowserApp {
     // =========================================================================
 
     /// Returns `true` if `participant_id` is currently silenced from sending outbound multi-agent
-    /// chat messages.
+    /// chat messages on [`agent_mcp::MultiAgentBridge`].
     #[must_use]
     pub fn is_multi_agent_participant_silenced(&self, participant_id: &str) -> bool {
-        self.silenced_chat_participants
-            .contains(participant_id.trim())
-    }
-
-    /// Returns a sorted snapshot of all currently silenced multi-agent chat participant IDs.
-    #[must_use]
-    pub fn silenced_chat_participants(&self) -> Vec<String> {
-        self.silenced_chat_participants.iter().cloned().collect()
-    }
-
-    /// Returns `true` if `participant_id` is banned either automatically by
-    /// [`agent_mcp::MultiAgentBridge`] or manually via human moderation.
-    #[must_use]
-    pub fn is_multi_agent_participant_effectively_banned(&self, participant_id: &str) -> bool {
-        let trimmed = participant_id.trim();
         self.orchestrator
             .multi_agent_bridge()
-            .is_participant_banned(trimmed)
-            || self.manually_banned_chat_participants.contains_key(trimmed)
+            .is_silenced(participant_id.trim())
+    }
+
+    /// Returns a sorted snapshot of all currently silenced multi-agent chat participant IDs on
+    /// [`agent_mcp::MultiAgentBridge`].
+    #[must_use]
+    pub fn silenced_chat_participants(&self) -> Vec<String> {
+        self.orchestrator
+            .multi_agent_bridge()
+            .silenced_participants()
+    }
+
+    /// Returns `true` if `participant_id` is banned on [`agent_mcp::MultiAgentBridge`] (either
+    /// automatically for spamming or manually via human moderation).
+    #[must_use]
+    pub fn is_multi_agent_participant_effectively_banned(&self, participant_id: &str) -> bool {
+        self.orchestrator
+            .multi_agent_bridge()
+            .is_banned(participant_id.trim())
+    }
+
+    /// Unsilences `participant_id` on [`agent_mcp::MultiAgentBridge`] under
+    /// [`TrustLevel::UserDirect`], synchronizes UI moderation state, and logs redacted audit and
+    /// action-log entries.
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::TaintDenied`] if `operator_trust != TrustLevel::UserDirect`.
+    /// - Returns [`AgentError::Protocol`] if `participant_id` fails validation.
+    /// - Returns [`AgentError::Bridge`] if [`agent_mcp::MultiAgentBridge::unsilence_participant`]
+    ///   rejects the request.
+    pub fn unsilence_multi_agent_participant(
+        &mut self,
+        participant_id: &str,
+        operator_trust: TrustLevel,
+    ) -> Result<bool, AgentError> {
+        let active_tab_id = self.tabs.active_tab().map(|tab| tab.id);
+        let session_id = self.tabs.session_id().0.clone();
+
+        if operator_trust != TrustLevel::UserDirect {
+            let reason = "only direct local human operators (TrustLevel::UserDirect) may moderate multi-agent chat".to_owned();
+            self.ui.ai_inspector_mut().last_moderation_error = Some(reason.clone());
+            self.record_ui_control_denied(
+                active_tab_id,
+                &session_id,
+                operator_trust,
+                "multi_agent_chat.unsilence",
+                "multi_agent_chat",
+                &reason,
+            );
+            return Err(AgentError::TaintDenied(reason));
+        }
+
+        let validated_id = match validate_participant_id(participant_id) {
+            Ok(id) => id,
+            Err(err) => {
+                self.ui.ai_inspector_mut().last_moderation_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let was_silenced = match self
+            .orchestrator
+            .multi_agent_bridge()
+            .unsilence_participant(&validated_id, ActorIdentity::Human, TrustLevel::UserDirect)
+        {
+            Ok(removed) => removed,
+            Err(err) => {
+                self.ui.ai_inspector_mut().last_moderation_error = Some(err.to_string());
+                return Err(AgentError::Bridge(err));
+            }
+        };
+        self.ui.ai_inspector_mut().last_moderation_error = None;
+        self.sync_multi_agent_moderation_ui();
+        self.record_ui_control_allowed(
+            active_tab_id,
+            &session_id,
+            "multi_agent_chat.unsilence",
+            "multi_agent_chat",
+            format!(
+                "multi_agent_chat unsilenced participant={} was_silenced={was_silenced}",
+                redact_sensitive_text(&validated_id)
+            ),
+        );
+        Ok(was_silenced)
     }
 
     pub(crate) fn enforce_chat_moderation_before_send(
@@ -308,24 +401,7 @@ impl BrowserApp {
         sender_id: &str,
     ) -> Result<(), AgentError> {
         let trimmed = sender_id.trim();
-        if let Some(reason) = self.manually_banned_chat_participants.get(trimmed).cloned() {
-            let msg = format!(
-                "participant '{}' is banned by human moderation: {reason}",
-                redact_sensitive_text(trimmed)
-            );
-            let active_tab_id = self.tabs.active_tab().map(|tab| tab.id);
-            let session_id = self.tabs.session_id().0.clone();
-            self.record_ui_control_denied(
-                active_tab_id,
-                &session_id,
-                TrustLevel::UntrustedWebContent,
-                "multi_agent_chat.send_blocked",
-                "multi_agent_chat",
-                &msg,
-            );
-            return Err(AgentError::TaintDenied(msg));
-        }
-        if self.silenced_chat_participants.contains(trimmed) {
+        if self.orchestrator.multi_agent_bridge().is_silenced(trimmed) {
             let msg = format!(
                 "participant '{}' is silenced by human moderation and cannot send outbound chat messages",
                 redact_sensitive_text(trimmed)
@@ -346,29 +422,18 @@ impl BrowserApp {
     }
 
     /// Synchronizes all banned (bridge spam-ban + manual human ban) and silenced participant lists
-    /// into [`browser_ui::HeadlessUiShell::ai_inspector`].
+    /// from [`agent_mcp::MultiAgentBridge`] into [`browser_ui::HeadlessUiShell::ai_inspector`].
     pub fn sync_multi_agent_moderation_ui(&mut self) {
-        let mut records: Vec<BannedParticipantRecord> = self
-            .orchestrator
-            .multi_agent_bridge()
-            .banned_participants()
+        let bridge = self.orchestrator.multi_agent_bridge();
+        let records: Vec<BannedParticipantRecord> = bridge
+            .banned_participant_reasons()
             .into_iter()
-            .map(|participant_id| BannedParticipantRecord {
+            .map(|(participant_id, reason)| BannedParticipantRecord {
                 participant_id,
-                reason: "Permanently banned for violating 1 msg/sec anti-spam rate limit"
-                    .to_owned(),
+                reason,
             })
             .collect();
-        for (participant_id, reason) in &self.manually_banned_chat_participants {
-            if !records.iter().any(|r| r.participant_id == *participant_id) {
-                records.push(BannedParticipantRecord {
-                    participant_id: participant_id.clone(),
-                    reason: reason.clone(),
-                });
-            }
-        }
-        self.ui.ai_inspector_mut().silenced_participants =
-            self.silenced_chat_participants.iter().cloned().collect();
+        self.ui.ai_inspector_mut().silenced_participants = bridge.silenced_participants();
         self.ui.sync_multi_agent_banned_participants(records);
     }
 
@@ -500,8 +565,15 @@ impl BrowserApp {
                 let reason = redacted_reason.unwrap_or_else(|| {
                     "Permanently banned by human operator from AI Inspector".to_owned()
                 });
-                self.manually_banned_chat_participants
-                    .insert(participant_id.clone(), reason.clone());
+                if let Err(err) = self.orchestrator.multi_agent_bridge().ban_participant(
+                    &participant_id,
+                    reason.clone(),
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                ) {
+                    self.ui.ai_inspector_mut().last_moderation_error = Some(err.to_string());
+                    return Err(AgentError::Bridge(err));
+                }
                 self.ui.ai_inspector_mut().last_moderation_error = None;
                 self.sync_multi_agent_moderation_ui();
 
@@ -521,12 +593,18 @@ impl BrowserApp {
                 })
             }
             ChatModerationAction::UnbanParticipant => {
-                self.manually_banned_chat_participants
-                    .remove(&participant_id);
+                if let Err(err) = self.orchestrator.multi_agent_bridge().unban_participant(
+                    &participant_id,
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                ) {
+                    self.ui.ai_inspector_mut().last_moderation_error = Some(err.to_string());
+                    return Err(AgentError::Bridge(err));
+                }
                 let bridge_permanent_ban_remains = self
                     .orchestrator
                     .multi_agent_bridge()
-                    .is_participant_banned(&participant_id);
+                    .is_banned(&participant_id);
                 self.ui.ai_inspector_mut().last_moderation_error = None;
                 self.sync_multi_agent_moderation_ui();
 
@@ -547,22 +625,17 @@ impl BrowserApp {
                 })
             }
             ChatModerationAction::SilenceParticipant => {
-                let role = self
-                    .orchestrator
-                    .multi_agent_bridge()
-                    .participant_role(&participant_id);
-                if role == Some(ParticipantRole::Human) {
-                    let err = BridgeError::InvalidParticipant(
-                        "cannot silence a Human participant".to_owned(),
-                    );
+                if let Err(err) = self.orchestrator.multi_agent_bridge().silence_participant(
+                    &participant_id,
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                ) {
                     self.ui.ai_inspector_mut().last_moderation_error = Some(err.to_string());
                     return Err(AgentError::Bridge(err));
                 }
 
                 let reason = redacted_reason
                     .unwrap_or_else(|| "Silenced by human operator from AI Inspector".to_owned());
-                self.silenced_chat_participants
-                    .insert(participant_id.clone());
                 self.ui.ai_inspector_mut().last_moderation_error = None;
                 self.sync_multi_agent_moderation_ui();
 

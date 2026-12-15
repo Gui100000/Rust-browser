@@ -247,6 +247,12 @@ cargo test -p browser-app --features net,persistence,desktop-keyring,media --tes
 # - Opt-in desktop HITL terminal allowlisted working directory (--terminal-workdir <PATH>, requires desktop-profiles):
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
+# - Version banner (-V / --version), custom profile directory (--profile-dir <PATH>), and Pure-Rust Ed25519 updater (--features updater):
+cargo run -p browser-app -- --version
+cargo run -p browser-app -- --profile-dir <PATH> --headless --dry-run
+cargo run -p browser-app --features net,updater -- --check-update --update-channel stable
+cargo run -p browser-app --features net,updater -- --apply-update --update-channel prerelease
+
 # Verify README documentation, AGENTS.md/repo-state.json counts, compliance docs, and PrivacyConfig defaults stay synced
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 

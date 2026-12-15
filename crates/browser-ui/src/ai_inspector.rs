@@ -289,6 +289,9 @@ pub struct AiInspectorModel {
     /// Identifier of the currently active primary agent, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_agent_id: Option<String>,
+    /// Currently selected multi-agent bridge channel identifier (e.g., `"a2a-bridge"`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_bridge_channel: Option<String>,
     /// Bounded live stream of agent and multi-agent bridge activity entries.
     pub activity_stream: Vec<AgentActivityEntry>,
     /// Maximum number of retained entries in [`Self::activity_stream`].
@@ -337,6 +340,7 @@ impl Default for AiInspectorModel {
         Self {
             is_paused: false,
             active_agent_id: None,
+            selected_bridge_channel: None,
             activity_stream: Vec::new(),
             max_entries: DEFAULT_AI_INSPECTOR_MAX_ENTRIES,
             checkpoints: Vec::new(),
@@ -367,12 +371,71 @@ impl AiInspectorModel {
     /// Appends a live activity entry, evicting the oldest entry if the stream is at capacity.
     pub fn record_activity(&mut self, entry: AgentActivityEntry) {
         self.active_agent_id = Some(entry.agent_id.clone());
+        if self.selected_bridge_channel.is_none()
+            && let Some(channel) = entry
+                .bridge_channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|ch| !ch.is_empty())
+        {
+            self.selected_bridge_channel = Some(channel.to_owned());
+        }
         let cap = self.max_entries.max(1);
         if self.activity_stream.len() >= cap {
             let overflow = self.activity_stream.len() - cap + 1;
             self.activity_stream.drain(..overflow);
         }
         self.activity_stream.push(entry);
+    }
+
+    /// Explicitly selects (or clears) the active multi-agent bridge channel identifier.
+    pub fn set_selected_bridge_channel(&mut self, channel: Option<impl Into<String>>) {
+        self.selected_bridge_channel = channel
+            .map(Into::into)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+    }
+
+    /// Returns the currently selected multi-agent bridge channel, falling back to the most recent
+    /// non-empty `bridge_channel` recorded in [`Self::activity_stream`].
+    #[must_use]
+    pub fn active_bridge_channel(&self) -> Option<&str> {
+        if let Some(selected) = self
+            .selected_bridge_channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|ch| !ch.is_empty())
+        {
+            return Some(selected);
+        }
+        self.activity_stream
+            .iter()
+            .rev()
+            .find_map(|entry| entry.bridge_channel.as_deref().map(str::trim))
+            .filter(|ch| !ch.is_empty())
+    }
+
+    /// Returns a sorted, deduplicated list of known multi-agent bridge channel identifiers.
+    #[must_use]
+    pub fn available_bridge_channels(&self) -> Vec<String> {
+        let mut channels: Vec<String> = self
+            .activity_stream
+            .iter()
+            .filter_map(|entry| entry.bridge_channel.as_deref().map(str::trim))
+            .filter(|ch| !ch.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if let Some(selected) = self
+            .selected_bridge_channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|ch| !ch.is_empty())
+        {
+            channels.push(selected.to_owned());
+        }
+        channels.sort();
+        channels.dedup();
+        channels
     }
 
     /// Records or updates a restorable [`AgentCheckpointSummary`].

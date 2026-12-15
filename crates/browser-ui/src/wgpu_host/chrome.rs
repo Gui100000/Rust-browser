@@ -373,7 +373,10 @@ fn render_top_nav_bar(
             }
 
             // Dual/Secondary Tab Context toggle button
-            let ctx_open = !drawer_state.settings_open && shell.is_tab_context_panel_open();
+            let ctx_open = !drawer_state.settings_open
+                && !drawer_state.media_editor_open
+                && !drawer_state.metadata_inspector_open
+                && shell.is_tab_context_panel_open();
             let ctx_tip = format!(
                 "Dual Tab Context: {} | {}",
                 shell.tab_context_panel().active_mode_badge(),
@@ -389,7 +392,13 @@ fn render_top_nav_bar(
                 .clicked()
             {
                 drawer_state.settings_open = false;
-                shell.toggle_tab_context_panel();
+                drawer_state.media_editor_open = false;
+                drawer_state.metadata_inspector_open = false;
+                if ctx_open {
+                    shell.close_tab_context_panel();
+                } else {
+                    shell.open_tab_context_panel();
+                }
             }
 
             // Utility & AI drawer toggles
@@ -400,7 +409,11 @@ fn render_top_nav_bar(
                 (BrowserDrawerKind::History, "Hist"),
                 (BrowserDrawerKind::Bookmarks, "BM"),
             ] {
-                let is_open = !drawer_state.settings_open && shell.active_drawer() == Some(drawer);
+                let is_open = !drawer_state.settings_open
+                    && !drawer_state.media_editor_open
+                    && !drawer_state.metadata_inspector_open
+                    && !shell.is_tab_context_panel_open()
+                    && shell.active_drawer() == Some(drawer);
                 if ui
                     .add(
                         egui::Button::new(short_label)
@@ -411,7 +424,16 @@ fn render_top_nav_bar(
                     .clicked()
                 {
                     drawer_state.settings_open = false;
-                    shell.toggle_drawer(drawer);
+                    drawer_state.media_editor_open = false;
+                    drawer_state.metadata_inspector_open = false;
+                    if shell.is_tab_context_panel_open() {
+                        shell.close_tab_context_panel();
+                    }
+                    if is_open {
+                        shell.close_drawer();
+                    } else {
+                        shell.open_drawer(drawer);
+                    }
                 }
             }
 
@@ -432,17 +454,41 @@ fn render_top_nav_bar(
                 result.actions.push(ChromeRenderAction::EmergencyStop);
             }
 
-            // Segmented Handoff Switch (Human vs AI Agent Mode)
-            let is_human = shell.handoff_switch().active_mode == ControlMode::HumanGui;
-            let ai_btn =
-                egui::Button::new(egui::RichText::new("AI Agent Mode").color(if !is_human {
+            // Segmented Handoff Switch (Human vs AI Agent Mode vs Headless Grounding)
+            let handoff_switch = shell.handoff_switch();
+            let is_waiting = handoff_switch.waiting_for_human;
+            let active_mode = handoff_switch.active_mode;
+            let is_headless = !is_waiting && active_mode == ControlMode::HeadlessGrounding;
+            let is_ai = !is_waiting && active_mode == ControlMode::AutonomousAgent;
+            let is_human = !is_waiting && active_mode == ControlMode::HumanGui;
+
+            let headless_btn =
+                egui::Button::new(egui::RichText::new("Headless").color(if is_headless {
                     COLOR_PRIMARY
                 } else {
                     COLOR_ON_SURFACE_VARIANT
                 }))
-                .selected(!is_human)
+                .selected(is_headless)
                 .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
-            if ui.add(ai_btn).clicked() && is_human {
+            if ui
+                .add(headless_btn)
+                .on_hover_text("Detach desktop window and continue in Headless Grounding mode")
+                .clicked()
+                && !is_headless
+            {
+                result.actions.push(ChromeRenderAction::RequestControlMode(
+                    ControlMode::HeadlessGrounding,
+                ));
+            }
+
+            let ai_btn = egui::Button::new(egui::RichText::new("AI Agent Mode").color(if is_ai {
+                COLOR_PRIMARY
+            } else {
+                COLOR_ON_SURFACE_VARIANT
+            }))
+            .selected(is_ai)
+            .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
+            if ui.add(ai_btn).clicked() && !is_ai {
                 result.actions.push(ChromeRenderAction::RequestControlMode(
                     ControlMode::AutonomousAgent,
                 ));

@@ -72,6 +72,12 @@ pub struct ActionLogViewerModel {
     /// Latest deterministic error-analysis report computed over [`Self::entries`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_report: Option<ActionLogAnalysisReport>,
+    /// Most recent redacted export payload produced by [`ActionLogCommand::Export`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_export_payload: Option<String>,
+    /// Serialization format of [`Self::last_export_payload`], if an export has completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_export_format: Option<ActionLogFileFormat>,
     /// BCP 47 language tag for assistive technologies (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
@@ -89,6 +95,8 @@ impl Default for ActionLogViewerModel {
             search_query: String::new(),
             selected_entry_ids: Vec::new(),
             analysis_report: None,
+            last_export_payload: None,
+            last_export_format: None,
             lang: default_ui_language(),
         }
     }
@@ -269,6 +277,18 @@ impl ActionLogViewerModel {
             format,
             filter: self.active_filter(),
         }
+    }
+
+    /// Records the latest redacted export payload and format in the viewer model.
+    pub fn record_export(&mut self, format: ActionLogFileFormat, payload: impl Into<String>) {
+        self.last_export_format = Some(format);
+        self.last_export_payload = Some(payload.into());
+    }
+
+    /// Clears any retained export payload preview from the viewer model.
+    pub fn clear_last_export(&mut self) {
+        self.last_export_format = None;
+        self.last_export_payload = None;
     }
 
     /// Builds a JSON or NDJSON import command with the given `payload` and [`ImportMode`].

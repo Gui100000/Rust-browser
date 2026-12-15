@@ -2,19 +2,21 @@
 //! drainer, structured redacted error surfacing, and authoritative state synchronization for
 //! [`BrowserApp`].
 
+use agent_mcp::BridgeChannelId;
 use browser_core::action_log::{
-    ActionActorSegment, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
+    ActionActorSegment, ActionLogFileFormat, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
 };
 use browser_core::{
     BookmarkId, ControlMode, DownloadId, ExecutionMode, HandoffState, HistoryEntryId, TabManager,
-    TrustLevel, ViewportSize, redact_sensitive_text,
+    TabState, TrustLevel, ViewportSize, redact_sensitive_text,
 };
 use browser_ui::{
-    ChromeRenderAction, HeadlessUiShell, InputEvent, PreAuthDecisionCommand,
-    SafetyPromptActionKind, ShellActionCommand, UiCommand, UiShell, WgpuEguiUiHost, WgpuHostConfig,
+    AiInspectorCommand, ChromeRenderAction, DesktopLoopCallbackEvent, HeadlessUiShell, InputEvent,
+    PreAuthDecisionCommand, SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel,
+    ShellActionCommand, UiCommand, UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostProxy,
 };
 
-use crate::BrowserApp;
+use crate::{ActionLogCommandOutcome, BrowserApp};
 
 /// Drains all pending [`browser_ui::UiHostCommand`] items from `app` through `host`,
 /// forwarding any emitted [`browser_ui::UiHostEvent`] back into `app`.
@@ -70,15 +72,19 @@ fn record_redacted_desktop_error(
 /// 1. Drains all queued [`ShellActionCommand`] variants from `live_shell` into [`BrowserApp`].
 /// 2. Applies all emitted [`ChromeRenderAction`] items to [`BrowserApp`] (avoiding duplicate
 ///    pre-auth resolution when a `PreAuthDecision*` shell command already resolved the prompt).
-/// 3. Synchronizes authoritative [`BrowserApp`] state back onto `live_shell` without detaching
+/// 3. Drains any queued [`browser_ui::UiHostCommand`] items from [`BrowserApp::host_bridge`] and
+///    forwards them through `host_proxy` when provided.
+/// 4. Synchronizes authoritative [`BrowserApp`] state back onto `live_shell` without detaching
 ///    its attached `AccessKitBridge`.
-/// 4. Publishes any redacted error status announcement on `live_shell`.
+/// 5. Publishes any redacted error or polite completion status announcement on `live_shell`.
 pub fn process_desktop_frame(
     app: &mut BrowserApp,
     live_shell: &mut HeadlessUiShell,
     actions: &[ChromeRenderAction],
+    host_proxy: Option<&WgpuHostProxy>,
 ) {
     let mut errors: Vec<String> = Vec::new();
+    let mut status_announcements: Vec<String> = Vec::new();
     let mut pre_auth_resolved_via_command = false;
     let mut media_edits_reset = false;
 
@@ -87,6 +93,7 @@ pub fn process_desktop_frame(
         live_shell,
         &mut pre_auth_resolved_via_command,
         &mut media_edits_reset,
+        &mut status_announcements,
         &mut errors,
     );
 
@@ -105,6 +112,18 @@ pub fn process_desktop_frame(
         apply_chrome_action_collecting_errors(app, action, &mut errors);
     }
 
+    if let Some(proxy) = host_proxy {
+        for command in app.drain_host_commands() {
+            if let Err(err) = proxy.send_command(command) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.host_bridge",
+                    &err.to_string(),
+                ));
+            }
+        }
+    }
+
     sync_shell_from_app(app, live_shell);
 
     if media_edits_reset {
@@ -113,6 +132,8 @@ pub fn process_desktop_frame(
 
     if let Some(last_error) = errors.last() {
         live_shell.announce_polite_status(last_error.clone());
+    } else if let Some(last_status) = status_announcements.last() {
+        live_shell.announce_polite_status(last_status.clone());
     }
 }
 
@@ -123,6 +144,7 @@ fn drain_live_shell_commands(
     live_shell: &mut HeadlessUiShell,
     pre_auth_resolved: &mut bool,
     media_edits_reset: &mut bool,
+    status_announcements: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
     for command in live_shell.drain_shell_commands() {
@@ -200,10 +222,44 @@ fn drain_live_shell_commands(
                     ));
                     continue;
                 };
+                if let Some(selected) = live_shell.ai_inspector().selected_bridge_channel.clone() {
+                    app.ui_mut()
+                        .ai_inspector_mut()
+                        .set_selected_bridge_channel(Some(selected));
+                }
+                let entry_channel =
+                    if let AiInspectorCommand::RedactEntry { entry_id } = &inspector_cmd {
+                        live_shell
+                            .ai_inspector()
+                            .activity_stream
+                            .iter()
+                            .chain(app.ui().ai_inspector().activity_stream.iter())
+                            .find(|entry| entry.entry_id == *entry_id)
+                            .and_then(|entry| entry.bridge_channel.as_deref())
+                            .map(str::trim)
+                            .filter(|ch| !ch.is_empty())
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    };
+                let resolved_channel = entry_channel
+                    .or_else(|| {
+                        live_shell
+                            .ai_inspector()
+                            .active_bridge_channel()
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        app.ui()
+                            .ai_inspector()
+                            .active_bridge_channel()
+                            .map(str::to_owned)
+                    })
+                    .map(BridgeChannelId::new);
                 if let Err(err) = app.handle_ai_inspector_command(
                     inspector_cmd,
                     active_tab_id,
-                    None,
+                    resolved_channel.as_ref(),
                     TrustLevel::UserDirect,
                 ) {
                     errors.push(record_redacted_desktop_error(
@@ -236,12 +292,28 @@ fn drain_live_shell_commands(
                 }
             }
             ShellActionCommand::ActionLog(action_log_cmd) => {
-                if let Err(err) = app.handle_action_log_command(*action_log_cmd) {
-                    errors.push(record_redacted_desktop_error(
-                        app,
-                        "desktop.action_log",
-                        &err.to_string(),
-                    ));
+                match app.handle_action_log_command(*action_log_cmd) {
+                    Ok(ActionLogCommandOutcome::Exported { format, payload }) => {
+                        let byte_len = payload.len();
+                        let format_label = match format {
+                            ActionLogFileFormat::Json => "JSON",
+                            ActionLogFileFormat::Ndjson => "NDJSON",
+                        };
+                        app.ui_mut()
+                            .action_log_viewer_mut()
+                            .record_export(format, payload);
+                        status_announcements.push(format!(
+                            "Exported redacted action log as {format_label} ({byte_len} bytes)"
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        errors.push(record_redacted_desktop_error(
+                            app,
+                            "desktop.action_log",
+                            &err.to_string(),
+                        ));
+                    }
                 }
             }
             ShellActionCommand::PostCaptureMediaEdit(media_cmd) => {
@@ -350,6 +422,15 @@ fn apply_chrome_action_collecting_errors(
         ChromeRenderAction::RequestControlMode(mode) => {
             if *mode == ControlMode::HeadlessGrounding {
                 app.hot_swap_mode(ExecutionMode::Headless);
+            } else if let HandoffState::WaitingForHuman { reason, .. } =
+                app.orchestrator().handoff().state()
+            {
+                if *mode == ControlMode::HumanGui {
+                    app.ui_mut()
+                        .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
+                }
+                let handoff_state = app.orchestrator().handoff().state();
+                app.ui_mut().sync_handoff(handoff_state);
             } else {
                 app.orchestrator_mut().switch_control_mode(*mode);
                 let handoff_state = app.orchestrator().handoff().state();
@@ -397,10 +478,18 @@ fn apply_chrome_action_collecting_errors(
                             app.orchestrator_mut()
                                 .switch_control_mode(ControlMode::HumanGui);
                         }
+                        if let Some(active_tab) = app.tabs().active_tab()
+                            && active_tab.state == TabState::WaitingForHuman
+                        {
+                            let active_id = active_tab.id;
+                            let _ = app.tabs.set_tab_state(active_id, TabState::Ready);
+                        }
                         app.reset_emergency_stop();
                         app.ui_mut().dismiss_safety_prompt();
                         let handoff_state = app.orchestrator().handoff().state();
                         app.ui_mut().sync_handoff(handoff_state);
+                        let tabs = app.tabs().list_tabs();
+                        app.ui_mut().sync_tabs(&tabs);
                     }
                     SafetyPromptActionKind::ResumeAgent => {
                         if matches!(
@@ -415,10 +504,18 @@ fn apply_chrome_action_collecting_errors(
                             ));
                             return;
                         }
+                        if let Some(active_tab) = app.tabs().active_tab()
+                            && active_tab.state == TabState::WaitingForHuman
+                        {
+                            let active_id = active_tab.id;
+                            let _ = app.tabs.set_tab_state(active_id, TabState::Ready);
+                        }
                         app.reset_emergency_stop();
                         app.ui_mut().dismiss_safety_prompt();
                         let handoff_state = app.orchestrator().handoff().state();
                         app.ui_mut().sync_handoff(handoff_state);
+                        let tabs = app.tabs().list_tabs();
+                        app.ui_mut().sync_tabs(&tabs);
                     }
                     SafetyPromptActionKind::Approve
                     | SafetyPromptActionKind::Deny
@@ -572,6 +669,9 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
         let dst = shell.ai_inspector_mut();
         dst.is_paused = app_ai.is_paused;
         dst.active_agent_id = app_ai.active_agent_id.clone();
+        if dst.selected_bridge_channel.is_none() {
+            dst.selected_bridge_channel = app_ai.selected_bridge_channel.clone();
+        }
         dst.activity_stream = app_ai.activity_stream.clone();
         dst.checkpoints = app_ai.checkpoints.clone();
         dst.silenced_participants = app_ai.silenced_participants.clone();
@@ -581,6 +681,12 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
 
     // 8. Segmented Action Log viewer (preserve active filter/search/selection)
     shell.sync_action_log(app.action_log_store().snapshot());
+    {
+        let app_log = app.ui().action_log_viewer();
+        let dst_log = shell.action_log_viewer_mut();
+        dst_log.last_export_payload = app_log.last_export_payload.clone();
+        dst_log.last_export_format = app_log.last_export_format;
+    }
 
     // 9. Agent Translation Override (preserve custom_language_draft)
     let app_trans = app.ui().translation_override();
@@ -654,8 +760,23 @@ pub fn run_desktop_gui(
 
     let mut live_shell = app.ui().clone();
     sync_shell_from_app(app, &mut live_shell);
-    match host.run_desktop_event_loop(&mut live_shell, |shell, actions| {
-        process_desktop_frame(app, shell, actions);
+    match host.run_desktop_event_loop_with_handler(&mut live_shell, |shell, event, proxy| {
+        match event {
+            DesktopLoopCallbackEvent::ProxyReady => {
+                for command in app.drain_host_commands() {
+                    if let Err(err) = proxy.send_command(command) {
+                        eprintln!("Rust-browser initial host bridge command skipped: {err}");
+                    }
+                }
+            }
+            DesktopLoopCallbackEvent::FrameActions(actions) => {
+                process_desktop_frame(app, shell, actions, Some(proxy));
+            }
+            DesktopLoopCallbackEvent::ViewportResized(viewport) => {
+                app.handle_viewport_resize(viewport, SafeAreaInsets::default());
+                shell.update_viewport(viewport, SafeAreaInsets::default());
+            }
+        }
     }) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {

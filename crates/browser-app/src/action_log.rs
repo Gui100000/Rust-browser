@@ -224,6 +224,9 @@ impl BrowserApp {
             }
             ActionLogCommand::Export { format, filter } => {
                 let payload = self.export_action_logs(format, &filter)?;
+                self.ui
+                    .action_log_viewer_mut()
+                    .record_export(format, payload.clone());
                 Ok(ActionLogCommandOutcome::Exported { format, payload })
             }
             ActionLogCommand::Import {

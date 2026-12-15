@@ -315,6 +315,16 @@ impl PixelCropRect {
     }
 }
 
+impl std::fmt::Display for PixelCropRect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}x{} at ({}, {})",
+            self.width, self.height, self.x, self.y
+        )
+    }
+}
+
 /// Named spatial zoom presets for Human users to focus on common viewport regions without
 /// computing raw pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

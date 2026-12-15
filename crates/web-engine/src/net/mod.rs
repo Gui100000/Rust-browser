@@ -358,7 +358,7 @@ impl HttpResponseMetadata {
 pub struct HttpResponse {
     /// Structured response status, final URL, and captured compliance/content headers.
     pub metadata: HttpResponseMetadata,
-    /// Decoded response body bytes (already decompressed if `gzip` or `deflate`).
+    /// Decoded response body bytes (already decompressed if `gzip`, `deflate`, or `br`).
     pub body: Vec<u8>,
 }
 
@@ -368,6 +368,92 @@ impl HttpResponse {
     pub fn body_text_lossy(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+
+    /// Decodes the response body into a UTF-8 `String`, respecting UTF-8/UTF-16 BOMs and
+    /// `Content-Type` `charset=` parameters via Pure-Rust `encoding_rs` when the `net` feature
+    /// is enabled, and falling back cleanly to UTF-8 lossy decoding otherwise.
+    #[must_use]
+    pub fn decode_body_text(&self) -> String {
+        #[cfg(feature = "net")]
+        {
+            if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(&self.body) {
+                return decode_with_encoding_rs(encoding, &self.body[bom_len..]);
+            }
+
+            let encoding = self
+                .metadata
+                .content_type
+                .as_deref()
+                .and_then(parse_content_type_charset)
+                .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+                .unwrap_or(encoding_rs::UTF_8);
+
+            decode_with_encoding_rs(encoding, &self.body)
+        }
+
+        #[cfg(not(feature = "net"))]
+        {
+            let bytes = self
+                .body
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(&self.body);
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+}
+
+#[cfg(feature = "net")]
+fn parse_content_type_charset(content_type: &str) -> Option<&str> {
+    for param in content_type.split(';').skip(1) {
+        let trimmed = param.trim();
+        let Some((key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("charset") {
+            let val = raw_val.trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(val)
+                .trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "net")]
+fn decode_with_encoding_rs(encoding: &'static encoding_rs::Encoding, bytes: &[u8]) -> String {
+    if encoding == encoding_rs::UTF_8 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut output = String::with_capacity(bytes.len());
+    let mut scratch = [0u8; 8192];
+    let mut offset = 0usize;
+
+    loop {
+        let (result, read, written, _) =
+            decoder.decode_to_utf8(&bytes[offset..], &mut scratch, true);
+        offset = offset.saturating_add(read);
+        if written > 0 {
+            if let Ok(text) = std::str::from_utf8(&scratch[..written]) {
+                output.push_str(text);
+            } else {
+                output.push_str(&String::from_utf8_lossy(&scratch[..written]));
+            }
+        }
+        match result {
+            encoding_rs::CoderResult::InputEmpty => break,
+            encoding_rs::CoderResult::OutputFull => continue,
+        }
+    }
+
+    output
 }
 
 /// Page-level fetch metadata surfaced by [`crate::PureRustWebEngine::fetch_and_load_url`],
@@ -473,7 +559,7 @@ pub enum HttpFetchError {
         limit_bytes: usize,
     },
 
-    /// Response `gzip` or `deflate` decoding failed.
+    /// Response `gzip`, `deflate`, or `br` decoding failed.
     #[error("HTTP response decompression failed ({redacted_url}): {reason}")]
     DecompressionError {
         /// Credential- and query-redacted URL.

@@ -1,4 +1,5 @@
-//! Pure-Rust HTTP/1.1 wire codec and bounded `miniz_oxide` gzip/deflate decompression.
+//! Pure-Rust HTTP/1.1 wire codec, bounded `miniz_oxide` gzip/deflate decompression, and opt-in
+//! `brotli-decompressor` (`br`) decompression.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -133,6 +134,9 @@ pub(crate) fn write_http1_request<W: Write>(
             .push_str("Accept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8\r\n");
     }
     if !has_accept_encoding {
+        #[cfg(feature = "net")]
+        request_buf.push_str("Accept-Encoding: gzip, deflate, br\r\n");
+        #[cfg(not(feature = "net"))]
         request_buf.push_str("Accept-Encoding: gzip, deflate\r\n");
     }
     if !has_connection {
@@ -510,8 +514,9 @@ fn read_chunked_body<R: BufRead>(
     Ok(body)
 }
 
-/// Decodes `gzip` / `x-gzip` / `deflate` / `identity` content encodings with a strict upper bound
-/// on decompressed size to prevent zip-bomb memory exhaustion.
+/// Decodes `gzip` / `x-gzip` / `deflate` / `br` (when `net` is enabled) / `identity` content
+/// encodings with a strict upper bound on decompressed size to prevent decompression-bomb memory
+/// exhaustion.
 pub(crate) fn decode_content_encoding(
     raw: &[u8],
     encoding_header: &str,
@@ -531,6 +536,20 @@ pub(crate) fn decode_content_encoding(
             "identity" => current,
             "gzip" | "x-gzip" => decompress_gzip_bounded(&current, redacted_url, max_body_bytes)?,
             "deflate" => decompress_deflate_bounded(&current, redacted_url, max_body_bytes)?,
+            "br" => {
+                #[cfg(feature = "net")]
+                {
+                    decompress_brotli_bounded(&current, redacted_url, max_body_bytes)?
+                }
+                #[cfg(not(feature = "net"))]
+                {
+                    return Err(HttpFetchError::DecompressionError {
+                        redacted_url: redacted_url.to_owned(),
+                        reason: "Brotli (br) Content-Encoding requires the opt-in `web-engine/net` Cargo feature"
+                            .to_owned(),
+                    });
+                }
+            }
             other => {
                 return Err(HttpFetchError::DecompressionError {
                     redacted_url: redacted_url.to_owned(),
@@ -540,6 +559,49 @@ pub(crate) fn decode_content_encoding(
         };
     }
     Ok(current)
+}
+
+/// Pure-Rust bounded Brotli (`br`) decompression using `brotli-decompressor` with strict
+/// decompression-bomb enforcement against `max_output_bytes`.
+#[cfg(feature = "net")]
+pub(crate) fn decompress_brotli_bounded(
+    data: &[u8],
+    redacted_url: &str,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, HttpFetchError> {
+    if data.is_empty() {
+        return Err(HttpFetchError::DecompressionError {
+            redacted_url: redacted_url.to_owned(),
+            reason: "empty Brotli stream".to_owned(),
+        });
+    }
+
+    let mut decoder = brotli_decompressor::Decompressor::new(data, 4096);
+    let mut output = Vec::new();
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        let remaining = max_output_bytes.saturating_sub(output.len());
+        let read_len = chunk.len().min(remaining.saturating_add(1));
+        let n = decoder.read(&mut chunk[..read_len]).map_err(|err| {
+            HttpFetchError::DecompressionError {
+                redacted_url: redacted_url.to_owned(),
+                reason: format!("Brotli decompression failed: {err}"),
+            }
+        })?;
+        if n == 0 {
+            break;
+        }
+        if output.len().saturating_add(n) > max_output_bytes {
+            return Err(HttpFetchError::ResponseTooLarge {
+                redacted_url: redacted_url.to_owned(),
+                limit_bytes: max_output_bytes,
+            });
+        }
+        output.extend_from_slice(&chunk[..n]);
+    }
+
+    Ok(output)
 }
 
 /// Pure-Rust RFC 1952 single- and multi-member gzip decompression using `miniz_oxide` with
@@ -732,7 +794,7 @@ fn inflate_raw_deflate_member(
             other => {
                 return Err(HttpFetchError::DecompressionError {
                     redacted_url: redacted_url.to_owned(),
-                    reason: format!("gzip inflate failed ({other:?})"),
+                    reason: format!("gzip inflate failed ({})", tinfl_status_description(other)),
                 });
             }
         }
@@ -764,9 +826,26 @@ pub(crate) fn decompress_deflate_bounded(
                 }
                 _ => HttpFetchError::DecompressionError {
                     redacted_url: redacted_url.to_owned(),
-                    reason: format!("deflate inflate failed ({:?})", err.status),
+                    reason: format!(
+                        "deflate inflate failed ({})",
+                        tinfl_status_description(err.status)
+                    ),
                 },
             }),
+    }
+}
+
+fn tinfl_status_description(status: miniz_oxide::inflate::TINFLStatus) -> &'static str {
+    use miniz_oxide::inflate::TINFLStatus;
+    match status {
+        TINFLStatus::FailedCannotMakeProgress => "stream cannot make progress",
+        TINFLStatus::BadParam => "invalid decompression parameters",
+        TINFLStatus::Adler32Mismatch => "Adler-32 checksum mismatch",
+        TINFLStatus::Failed => "corrupted compressed stream",
+        TINFLStatus::NeedsMoreInput => "truncated compressed stream",
+        TINFLStatus::HasMoreOutput => "decompressed output exceeded buffer limit",
+        TINFLStatus::Done => "completed",
+        _ => "decompression error",
     }
 }
 

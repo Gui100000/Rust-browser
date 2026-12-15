@@ -30,6 +30,7 @@ cargo run -p browser-app -- --mcp-stdio
 cargo run -p browser-app -- --mcp-stdio --mcp-framing auto
 cargo run -p browser-app -- --mcp-stdio --mcp-framing ndjson
 cargo run -p browser-app -- --mcp-stdio --mcp-framing content-length
+cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
 # 3. Verify mobile/portable builds (--no-default-features) and governance sync
 cargo test -p browser-app-ffi --no-default-features
@@ -212,6 +213,9 @@ cargo run -p browser-app -- --mcp-stdio
 cargo run -p browser-app -- --mcp-stdio --mcp-framing auto --dry-run
 cargo run -p browser-app -- --mcp-stdio --mcp-framing ndjson
 cargo run -p browser-app -- --mcp-stdio --mcp-framing content-length
+
+# - Opt-in desktop HITL terminal allowlisted working directory (--terminal-workdir <PATH>, requires desktop-profiles):
+cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
 # Verify README documentation, AGENTS.md/repo-state.json counts, compliance docs, and PrivacyConfig defaults stay synced
 ./scripts/check_docs_sync.sh

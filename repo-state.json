@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 222,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #222 (c79fe05, including PR #209-#222: daily security watch & CI feature/manifest parity guards, desktop chrome & hot-swap host command/handoff/inspector wiring, Android Gradle 9.9.4 & Kotlin compilerOptions migration, doc readability & human-centric quality guardrails, terminal linear single-use SHA-256 tokens & tab binding, Pure-Rust CSS/language/OCR/Symphonia 0.6 codecs, HTTP POST/cookies/multi-gzip & live translation providers, and workspace dependency inheritance enforcement); anyrender_vello/blitz-dom GPU web viewport rendering, browser-app/net runtime TLS gate, concrete rmcp/CDP network transports, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 228,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #228 (a9b414b, including PR #223-#228: agent-mcp sync/async governance parity & stdio hardening, ADR 0003/0005 & exception audit sync, Display impls for domain types, Pure-Rust vello_cpu + parley vector-render rasterizer, translate_page MCP tool & orchestrator-owned MultiAgentBridge moderation, and browser-app/browser-ui vault, HTTP fetcher, live translation, --terminal-workdir CLI, nav sync & handoff workspace UI wiring); anyrender_vello/blitz-dom GPU web viewport rendering, browser-app/net runtime TLS gate, concrete rmcp/CDP network transports, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

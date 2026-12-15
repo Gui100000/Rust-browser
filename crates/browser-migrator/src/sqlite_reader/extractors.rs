@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use browser_core::config::validate_safe_url;
+use browser_core::redact_url_query_secrets;
 use sqlparser::ast::Statement;
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
@@ -9,6 +10,9 @@ use crate::portable::{MigrationError, PortableBookmark, PortableHistoryEntry};
 
 use super::SqliteReader;
 use super::types::SqliteValue;
+
+/// Maximum byte length of a `sqlite_schema` DDL statement passed to `sqlparser`.
+const MAX_SCHEMA_DDL_BYTES: usize = 64 * 1024;
 
 impl<'a> SqliteReader<'a> {
     /// Extracts validated [`PortableHistoryEntry`] records from a Chromium `History`
@@ -47,7 +51,7 @@ impl<'a> SqliteReader<'a> {
                 .unwrap_or(0);
 
             entries.push(PortableHistoryEntry {
-                url: url.to_owned(),
+                url: redact_url_query_secrets(url),
                 title,
                 visit_count,
             });
@@ -92,7 +96,7 @@ impl<'a> SqliteReader<'a> {
                 .unwrap_or(0);
 
             entries.push(PortableHistoryEntry {
-                url: url.to_owned(),
+                url: redact_url_query_secrets(url),
                 title,
                 visit_count,
             });
@@ -202,7 +206,7 @@ impl<'a> SqliteReader<'a> {
 
             bookmarks.push(PortableBookmark {
                 title,
-                url: url.clone(),
+                url: redact_url_query_secrets(url),
                 folder,
             });
         }
@@ -275,7 +279,7 @@ impl<'a> SqliteReader<'a> {
                 .unwrap_or(0);
 
             entries.push(PortableHistoryEntry {
-                url: url.to_owned(),
+                url: redact_url_query_secrets(url),
                 title,
                 visit_count,
             });
@@ -292,6 +296,9 @@ pub(super) fn parse_create_table_columns(sql: Option<&str>) -> HashMap<String, u
     let Some(sql) = sql else {
         return map;
     };
+    if sql.len() > MAX_SCHEMA_DDL_BYTES {
+        return map;
+    }
     let dialect = SQLiteDialect {};
     let Ok(statements) = Parser::parse_sql(&dialect, sql) else {
         return map;

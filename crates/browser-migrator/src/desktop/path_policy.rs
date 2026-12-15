@@ -283,7 +283,12 @@ impl ProfileEnv {
 /// NUL-free, absolute, and free of parent directory (`..`) components.
 fn sanitize_env_path(raw: Option<OsString>) -> Option<PathBuf> {
     let val = raw?;
-    if val.is_empty() || val.as_encoded_bytes().contains(&0) {
+    if val.is_empty()
+        || val
+            .as_encoded_bytes()
+            .iter()
+            .any(|&b| b < 0x20 || b == 0x7F)
+    {
         return None;
     }
 
@@ -462,9 +467,9 @@ pub(super) fn validate_profile_path_in_env(
         ));
     }
 
-    if profile_path.contains('\0') {
+    if profile_path.contains('\0') || profile_path.chars().any(char::is_control) {
         return Err(MigrationError::InvalidProfilePath(
-            "profile path must not contain NUL bytes".to_owned(),
+            "profile path must not contain NUL or control characters".to_owned(),
         ));
     }
 
@@ -523,8 +528,7 @@ pub(super) fn validate_profile_path_in_env(
         .find(|anchored| lexical_path.starts_with(&anchored.root))
         .ok_or_else(|| {
             MigrationError::InvalidProfilePath(format!(
-                "profile path '{profile_path}' is outside allowed {:?} profile roots",
-                browser
+                "profile path '{profile_path}' is outside allowed {browser} profile roots"
             ))
         })?;
 
@@ -532,16 +536,14 @@ pub(super) fn validate_profile_path_in_env(
     let resolved_root = resolve_with_existing_ancestor(&matched.root)?;
     if !resolved_root.starts_with(&resolved_base) {
         return Err(MigrationError::InvalidProfilePath(format!(
-            "allowed {:?} profile root escapes base directory via symlink",
-            browser
+            "allowed {browser} profile root escapes base directory via symlink"
         )));
     }
 
     let resolved_target = resolve_with_existing_ancestor(&lexical_path)?;
     if !resolved_target.starts_with(&resolved_root) {
         return Err(MigrationError::InvalidProfilePath(format!(
-            "profile path '{profile_path}' escapes allowed {:?} profile root via symlink",
-            browser
+            "profile path '{profile_path}' escapes allowed {browser} profile root via symlink"
         )));
     }
 

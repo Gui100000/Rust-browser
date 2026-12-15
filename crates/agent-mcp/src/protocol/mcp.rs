@@ -887,6 +887,28 @@ pub trait AsyncMcpServerInterface: Send + Sync {
         call: McpToolCall,
     ) -> BoxFuture<'_, Result<McpToolResponse, AgentError>>;
 
+    /// Asynchronously dispatches an inbound [`McpToolCall`] using the non-blocking MCP `2026-07-28`
+    /// [`McpToolOutcome`] contract.
+    ///
+    /// By default, delegates to [`Self::handle_tool_call`] and wraps successful responses in
+    /// [`McpToolOutcome::Complete`].
+    fn call_tool_v2(&self, call: McpToolCall) -> BoxFuture<'_, Result<McpToolOutcome, AgentError>> {
+        Box::pin(async move {
+            self.handle_tool_call(call)
+                .await
+                .map(McpToolOutcome::Complete)
+        })
+    }
+
+    /// Asynchronously updates negotiated MCP `2026-07-28` [`ClientCapabilities`] after an
+    /// `initialize` handshake.
+    fn set_client_capabilities(
+        &self,
+        _capabilities: ClientCapabilities,
+    ) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Asynchronously registers a bounded `browser://` resource subscription for semantic diff
     /// notifications.
     fn subscribe_resource<'a>(
@@ -899,6 +921,24 @@ pub trait AsyncMcpServerInterface: Send + Sync {
         &'a self,
         subscription_id: &'a str,
     ) -> BoxFuture<'a, Result<bool, AgentError>>;
+
+    /// Asynchronously validates a [`SubscriptionFilter`] for MCP `2026-07-28`
+    /// `subscriptions/listen`.
+    fn accepted_subscription_filter<'a>(
+        &'a self,
+        _filter: &'a SubscriptionFilter,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Asynchronously drains queued [`SubscriptionEvent`] values matching `filter`, suppressing
+    /// events for tabs paused in Zero-Token Sleep.
+    fn drain_subscription_events<'a>(
+        &'a self,
+        _filter: &'a SubscriptionFilter,
+    ) -> BoxFuture<'a, Result<Vec<SubscriptionEvent>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     /// Asynchronously returns the currently pending [`McpElicitationRequest`] while paused for
     /// human review, if any.

@@ -8,9 +8,9 @@ use browser_core::{
 };
 #[cfg(doc)]
 use browser_core::{AuditSink, HandoffController};
-use web_engine::WebEngineFactory;
+use web_engine::{AsyncWebEngineBackend, SemanticGraph, WebEngineFactory};
 
-use crate::governance_core::{HandoffTriggerRequest, record_mcp_action_log};
+use crate::governance_core::{HandoffTriggerRequest, extract_origin};
 #[cfg(doc)]
 use crate::handoff_gate::HandoffWaitGate;
 use crate::handoff_gate::{BoxFuture, HandoffGateEvent};
@@ -184,20 +184,19 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 fallback_origin,
                 fallback_graph,
             );
-            let _ = core.dispatch_hook(
-                &self.services,
-                true,
-                LifecycleEvent::OnHandoff {
-                    tab_id,
-                    reason: HandoffReason::ManualEmergencyStop,
-                    prompt: prompt.to_owned(),
-                },
-                tab_id,
-                &ActorIdentity::Human,
-                TrustLevel::UserDirect,
-                None,
-            );
         }
+        let _ = self.dispatch_hook_unlocked(
+            true,
+            LifecycleEvent::OnHandoff {
+                tab_id,
+                reason: HandoffReason::ManualEmergencyStop,
+                prompt: prompt.to_owned(),
+            },
+            tab_id,
+            &ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            None,
+        );
         session.handoff_gate.suspend();
         self.services.record_audit(
             ActorIdentity::Human,
@@ -251,6 +250,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             None,
             Some(response.decision.clone()),
             human_message.clone(),
+            None,
         )?;
         let next_mode = match new_state {
             HandoffState::Active { mode } => mode,
@@ -263,6 +263,72 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             decision: response.decision,
             human_message,
             agent_message,
+        })
+    }
+
+    /// Asynchronously resolves a pending [`HandoffState::WaitingForHuman`] pause on `tab_id`
+    /// with a structured [`HumanAuthorizationResponse`], refreshing live URL and
+    /// [`SemanticGraph`] state from the tab's async engine outside all locks before computing the
+    /// post-handoff diff.
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::Core`] with [`CoreError::ConfigError`] if `response` fails validation.
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Core`] with [`CoreError::InvalidTransition`] if `tab_id` is not
+    ///   currently in [`HandoffState::WaitingForHuman`].
+    pub fn resolve_handoff_with_response_async(
+        &self,
+        tab_id: TabId,
+        response: HumanAuthorizationResponse,
+        override_mode: Option<ControlMode>,
+    ) -> BoxFuture<'_, Result<HandoffResolutionReceipt, AgentError>> {
+        Box::pin(async move {
+            response.decision.validate()?;
+            let human_message = sanitize_optional_auth_message(response.human_message.as_deref())?;
+            let resolution = match response.decision {
+                HumanAuthorizationDecision::AllowOnce
+                | HumanAuthorizationDecision::AllowTimes { .. }
+                | HumanAuthorizationDecision::AllowForSession { .. }
+                | HumanAuthorizationDecision::AllowPermanently => HandoffResolution::Approved,
+                HumanAuthorizationDecision::Deny => HandoffResolution::Denied {
+                    reason: human_message
+                        .clone()
+                        .or_else(|| Some("human operator denied handoff".to_owned())),
+                },
+            };
+            let session = self.tab_session(tab_id)?;
+            let engine_snapshot = if matches!(
+                session.handoff_state(),
+                HandoffState::WaitingForHuman { .. }
+            ) {
+                let engine = session.engine();
+                let live_url = engine.current_url().await;
+                let live_graph = engine.extract_semantic_graph().await;
+                Some((live_url, live_graph))
+            } else {
+                None
+            };
+            let (new_state, handoff_id, agent_message) = self.resolve_handoff_inner(
+                tab_id,
+                resolution,
+                override_mode,
+                None,
+                Some(response.decision.clone()),
+                human_message.clone(),
+                engine_snapshot,
+            )?;
+            let next_mode = match new_state {
+                HandoffState::Active { mode } => mode,
+                HandoffState::WaitingForHuman { previous_mode, .. } => previous_mode,
+            };
+            Ok(HandoffResolutionReceipt {
+                tab_id,
+                handoff_id,
+                next_mode,
+                decision: response.decision,
+                human_message,
+                agent_message,
+            })
         })
     }
 
@@ -284,10 +350,51 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         audit_reason: Option<String>,
     ) -> Result<HandoffState, AgentError> {
         let (new_state, _, _) =
-            self.resolve_handoff_inner(tab_id, resolution, None, audit_reason, None, None)?;
+            self.resolve_handoff_inner(tab_id, resolution, None, audit_reason, None, None, None)?;
         Ok(new_state)
     }
 
+    /// Asynchronously resolves a pending [`HandoffState::WaitingForHuman`] pause on `tab_id`,
+    /// refreshing live URL and [`SemanticGraph`] state from the tab's async engine outside all
+    /// locks before computing the post-handoff diff.
+    ///
+    /// # Errors
+    /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
+    /// - Returns [`AgentError::Core`] with [`CoreError::InvalidTransition`] if `tab_id` is not
+    ///   currently in [`HandoffState::WaitingForHuman`].
+    pub fn resolve_handoff_async(
+        &self,
+        tab_id: TabId,
+        resolution: HandoffResolution,
+        audit_reason: Option<String>,
+    ) -> BoxFuture<'_, Result<HandoffState, AgentError>> {
+        Box::pin(async move {
+            let session = self.tab_session(tab_id)?;
+            let engine_snapshot = if matches!(
+                session.handoff_state(),
+                HandoffState::WaitingForHuman { .. }
+            ) {
+                let engine = session.engine();
+                let live_url = engine.current_url().await;
+                let live_graph = engine.extract_semantic_graph().await;
+                Some((live_url, live_graph))
+            } else {
+                None
+            };
+            let (new_state, _, _) = self.resolve_handoff_inner(
+                tab_id,
+                resolution,
+                None,
+                audit_reason,
+                None,
+                None,
+                engine_snapshot,
+            )?;
+            Ok(new_state)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve_handoff_inner(
         &self,
         tab_id: TabId,
@@ -296,6 +403,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         audit_reason: Option<String>,
         human_decision: Option<HumanAuthorizationDecision>,
         human_message: Option<String>,
+        engine_snapshot: Option<(Option<String>, SemanticGraph)>,
     ) -> Result<(HandoffState, Option<String>, Option<String>), AgentError> {
         let session = self.tab_session(tab_id)?;
 
@@ -385,6 +493,16 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             state
                 .handoff
                 .resolve_from_human(resolution.clone(), next_mode)?;
+            if let Some((live_url_opt, live_graph)) = engine_snapshot {
+                let effective_url = live_url_opt
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| state.gov.url_str().to_owned());
+                let effective_origin = extract_origin(&effective_url);
+                let _ =
+                    state
+                        .gov
+                        .commit_navigation(effective_url, effective_origin, live_graph, None);
+            }
             state.gov.reset_circuit_breaker();
             state.gov.last_diff = None;
             state.pending_elicitation = None;
@@ -441,8 +559,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     AgentError::TaintDenied("human operator denied handoff".to_owned()),
                 ),
             };
-            record_mcp_action_log(
-                &self.services.action_log,
+            self.services.record_browser_action(
+                "mcp",
                 &ActorIdentity::Human,
                 next_mode,
                 TrustLevel::UserDirect,
@@ -574,23 +692,22 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 fallback_graph,
                 agent_message.clone(),
             );
-            if fire_on_handoff {
-                let _ = core.dispatch_hook(
-                    &self.services,
-                    true,
-                    LifecycleEvent::OnHandoff {
-                        tab_id,
-                        reason,
-                        prompt: prompt.to_owned(),
-                    },
-                    tab_id,
-                    &audit_actor,
-                    audit_actor.default_trust_level(),
-                    correlation_id.as_deref(),
-                );
-            }
             (ticket, mode_for_log)
         };
+        if fire_on_handoff {
+            let _ = self.dispatch_hook_unlocked(
+                true,
+                LifecycleEvent::OnHandoff {
+                    tab_id,
+                    reason,
+                    prompt: prompt.to_owned(),
+                },
+                tab_id,
+                &audit_actor,
+                audit_actor.default_trust_level(),
+                correlation_id.as_deref(),
+            );
+        }
         session.handoff_gate.suspend();
         let audit_summary = match agent_message.as_deref() {
             Some(msg) => format!(
@@ -610,8 +727,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         );
         if agent_message.is_some() {
             let err_hint = AgentError::HumanApprovalRequired(prompt.to_owned());
-            record_mcp_action_log(
-                &self.services.action_log,
+            self.services.record_browser_action(
+                "mcp",
                 &audit_actor,
                 mode_for_log,
                 audit_actor.default_trust_level(),

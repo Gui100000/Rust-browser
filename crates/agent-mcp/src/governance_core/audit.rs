@@ -194,6 +194,118 @@ pub(crate) fn action_log_classification_for_error(
     }
 }
 
+use super::GovernanceServices;
+
+impl GovernanceServices {
+    /// Records a segmented [`BrowserActionLogEntry`] into [`BrowserActionLogStore`] with an
+    /// explicit source tag (`"mcp"`, `"cdp"`, `"grounding"`, `"human"`), accurate actor segment,
+    /// severity/outcome classification, optional target, and correlation tag.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_browser_action(
+        &self,
+        source_tag: &str,
+        actor: &ActorIdentity,
+        mode: ControlMode,
+        trust: TrustLevel,
+        tab_id: Option<TabId>,
+        action_name: &str,
+        target: Option<&str>,
+        summary: impl Into<String>,
+        correlation_id: Option<&str>,
+        error: Option<&AgentError>,
+    ) {
+        let (severity, outcome, error_code) = match error {
+            None => (ActionSeverity::Info, ActionOutcome::Succeeded, None),
+            Some(err) => {
+                let (sev, out, code) = action_log_classification_for_error(err);
+                (sev, out, Some(code))
+            }
+        };
+        self.record_browser_action_classified(
+            source_tag,
+            actor,
+            mode,
+            trust,
+            tab_id,
+            action_name,
+            target,
+            summary.into(),
+            correlation_id,
+            severity,
+            outcome,
+            error_code,
+        );
+    }
+
+    /// Records a segmented [`BrowserActionLogEntry`] for an action paused under
+    /// [`browser_core::HandoffState::WaitingForHuman`] (e.g., MCP `call_tool_v2` waiting early returns).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_browser_action_waiting(
+        &self,
+        source_tag: &str,
+        actor: &ActorIdentity,
+        mode: ControlMode,
+        trust: TrustLevel,
+        tab_id: Option<TabId>,
+        action_name: &str,
+        target: Option<&str>,
+        summary: impl Into<String>,
+        correlation_id: Option<&str>,
+    ) {
+        self.record_browser_action_classified(
+            source_tag,
+            actor,
+            mode,
+            trust,
+            tab_id,
+            action_name,
+            target,
+            summary.into(),
+            correlation_id,
+            ActionSeverity::Warning,
+            ActionOutcome::WaitingForHuman,
+            Some("WAITING_FOR_HUMAN"),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_browser_action_classified(
+        &self,
+        source_tag: &str,
+        actor: &ActorIdentity,
+        mode: ControlMode,
+        trust: TrustLevel,
+        tab_id: Option<TabId>,
+        action_name: &str,
+        target: Option<&str>,
+        summary: String,
+        correlation_id: Option<&str>,
+        severity: ActionSeverity,
+        outcome: ActionOutcome,
+        error_code: Option<&str>,
+    ) {
+        let segment = action_log_segment_for_actor(actor, mode);
+        let mut entry =
+            BrowserActionLogEntry::new(segment, action_name, summary, severity, outcome)
+                .with_actor_id(action_log_actor_id(actor))
+                .with_trust_level(trust)
+                .with_tag(source_tag);
+        if let Some(tid) = tab_id {
+            entry = entry.with_tab_id(tid.0);
+        }
+        if let Some(t) = target {
+            entry = entry.with_target(t);
+        }
+        if let Some(code) = error_code {
+            entry = entry.with_error_code(code);
+        }
+        if let Some(corr) = correlation_id {
+            entry = entry.with_tag(format!("correlation:{corr}"));
+        }
+        self.action_log.record_discard(entry);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_mcp_action_log(
     store: &BrowserActionLogStore,

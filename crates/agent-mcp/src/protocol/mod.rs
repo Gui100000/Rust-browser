@@ -41,6 +41,8 @@ pub use mcp::{
 pub use sync_adapter::SyncOrchestratorAsyncAdapter;
 pub use tool_catalog::mcp_tool_catalog;
 
+pub(crate) use jsonrpc::redact_json_value;
+
 pub(super) const fn default_untrusted_trust_level() -> TrustLevel {
     TrustLevel::UntrustedWebContent
 }

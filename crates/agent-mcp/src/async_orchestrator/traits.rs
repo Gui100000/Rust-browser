@@ -1,18 +1,18 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use browser_core::{AuditEventKind, AuditOutcome, HandoffState};
+use browser_core::{ActorIdentity, AuditEventKind, AuditOutcome, HandoffState};
 use web_engine::WebEngineFactory;
 
 use crate::governance_core::{
-    MAX_SUBSCRIPTIONS, attach_rollback_notice, audit_outcome_for_error, record_mcp_action_log,
-    validate_resource_uri,
+    MAX_SUBSCRIPTIONS, attach_rollback_notice, audit_outcome_for_error, validate_resource_uri,
 };
 use crate::handoff_gate::BoxFuture;
 use crate::protocol::{
     AgentError, AsyncCdpBridge, AsyncGroundingEndpoint, AsyncMcpServerInterface, CdpCommand,
-    CdpResponse, GroundingRequest, GroundingResponse, McpElicitationRequest,
-    McpResourceSubscription, McpToolCall, McpToolResponse,
+    CdpResponse, ClientCapabilities, GroundingRequest, GroundingResponse, McpElicitationRequest,
+    McpResourceSubscription, McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent,
+    SubscriptionFilter,
 };
 
 use super::{AsyncSharedStateOrchestrator, AsyncTabSession};
@@ -67,8 +67,8 @@ impl<F: WebEngineFactory> AsyncMcpServerInterface for AsyncSharedStateOrchestrat
                     HandoffState::WaitingForHuman { previous_mode, .. } => previous_mode,
                 },
             );
-            record_mcp_action_log(
-                &self.services.action_log,
+            self.services.record_browser_action(
+                "mcp",
                 &actor,
                 active_mode,
                 trust,
@@ -90,6 +90,18 @@ impl<F: WebEngineFactory> AsyncMcpServerInterface for AsyncSharedStateOrchestrat
             );
             result.map(|(_, response)| response)
         })
+    }
+
+    fn call_tool_v2(&self, call: McpToolCall) -> BoxFuture<'_, Result<McpToolOutcome, AgentError>> {
+        AsyncSharedStateOrchestrator::call_tool_v2(self, call)
+    }
+
+    fn set_client_capabilities(
+        &self,
+        capabilities: ClientCapabilities,
+    ) -> BoxFuture<'_, Result<(), AgentError>> {
+        AsyncSharedStateOrchestrator::set_client_capabilities(self, capabilities);
+        Box::pin(async { Ok(()) })
     }
 
     fn subscribe_resource<'a>(
@@ -149,6 +161,22 @@ impl<F: WebEngineFactory> AsyncMcpServerInterface for AsyncSharedStateOrchestrat
         })
     }
 
+    fn accepted_subscription_filter<'a>(
+        &'a self,
+        filter: &'a SubscriptionFilter,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        let res = AsyncSharedStateOrchestrator::accepted_subscription_filter(self, filter);
+        Box::pin(async move { res })
+    }
+
+    fn drain_subscription_events<'a>(
+        &'a self,
+        filter: &'a SubscriptionFilter,
+    ) -> BoxFuture<'a, Result<Vec<SubscriptionEvent>, AgentError>> {
+        let events = AsyncSharedStateOrchestrator::drain_subscription_events(self, filter);
+        Box::pin(async move { Ok(events) })
+    }
+
     fn pending_elicitation(
         &self,
     ) -> BoxFuture<'_, Result<Option<McpElicitationRequest>, AgentError>> {
@@ -199,10 +227,23 @@ impl<F: WebEngineFactory> AsyncCdpBridge for AsyncSharedStateOrchestrator<F> {
                     audit_outcome_for_error(err),
                 ),
             };
-            let summary = match url_hint {
+            let summary = match url_hint.as_deref() {
                 Some(url) => format!("cdp `{method}` ({url})"),
                 None => format!("cdp `{method}`"),
             };
+            let active_mode = self.mode_for_tab(audit_tab);
+            self.services.record_browser_action(
+                "cdp",
+                &actor,
+                active_mode,
+                trust,
+                audit_tab,
+                &method,
+                url_hint.as_deref(),
+                summary.clone(),
+                correlation_id.as_deref(),
+                result.as_ref().err(),
+            );
             self.services.record_audit(
                 actor,
                 trust,
@@ -223,5 +264,14 @@ impl<F: WebEngineFactory> AsyncGroundingEndpoint for AsyncSharedStateOrchestrato
         request: GroundingRequest,
     ) -> BoxFuture<'_, Result<GroundingResponse, AgentError>> {
         self.ground_with_attribution(request, None, None)
+    }
+
+    fn ground_with_attribution(
+        &self,
+        request: GroundingRequest,
+        actor: Option<ActorIdentity>,
+        correlation_id: Option<String>,
+    ) -> BoxFuture<'_, Result<GroundingResponse, AgentError>> {
+        AsyncSharedStateOrchestrator::ground_with_attribution(self, request, actor, correlation_id)
     }
 }

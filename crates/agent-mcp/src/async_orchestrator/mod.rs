@@ -19,6 +19,7 @@
 //! in reverse order. The `services.subscription_events` mutex is strictly a non-nested leaf lock
 //! and is never acquired while holding `core`, `registry`, or `session.state`.
 
+mod cdp_grounding;
 mod handoff;
 mod media_and_metadata;
 mod subsystems;
@@ -35,18 +36,22 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use browser_core::{
-    AgentConfig, ControlMode, HandoffController, HandoffState, StoragePartitionId, TabId,
+    ActorIdentity, AgentConfig, AuditEventKind, AuditOutcome, ControlMode, HandoffController,
+    HandoffReason, HandoffState, HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook,
+    StoragePartitionId, TabId, TrustLevel,
 };
 #[cfg(doc)]
 use browser_core::{
-    AuditSink, InMemoryHookBus, InMemorySkillRegistry, NavigationPolicy, RightsPolicyEvaluator,
-    TaintFirewall, VaultConfig,
+    AuditSink, InMemorySkillRegistry, NavigationPolicy, RightsPolicyEvaluator, TaintFirewall,
+    VaultConfig,
 };
 use web_engine::{AsyncWebEngineBackend, SemanticGraph, WebEngineFactory};
 
-use crate::governance_core::{GovernanceCore, GovernanceServices, TabGovernanceState};
+use crate::governance_core::{
+    GateOutcome, GovernanceCore, GovernanceServices, HandoffTriggerRequest, TabGovernanceState,
+};
 use crate::handoff_gate::HandoffWaitGate;
-use crate::protocol::{McpElicitationRequest, McpResourceSubscription};
+use crate::protocol::{AgentError, McpElicitationRequest, McpResourceSubscription};
 use crate::rollback::{
     ActionCheckpoint, ActionCheckpointSummary, ActionRollbackJournal,
     DEFAULT_CHECKPOINT_CAPACITY_PER_TAB, RollbackNotice,
@@ -251,6 +256,8 @@ pub struct AsyncSharedStateOrchestrator<F: WebEngineFactory> {
     factory: F,
     services: GovernanceServices,
     core: RwLock<GovernanceCore>,
+    base_hook_bus: Arc<InMemoryHookBus>,
+    extra_hooks: RwLock<Vec<Arc<dyn LifecycleHook>>>,
     initial_mode: ControlMode,
     registry: RwLock<TabRegistry<F::Engine>>,
     next_subscription_id: AtomicU64,
@@ -283,12 +290,15 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// [`AgentConfig::skills_enabled`].
     #[must_use]
     pub fn with_config(factory: F, config: AgentConfig) -> Self {
+        let base_hook_bus = Arc::new(InMemoryHookBus::with_enabled(config.hooks_enabled));
         let core = GovernanceCore::with_default_policies(&config);
         let services = GovernanceServices::new(config);
         Self {
             factory,
             services,
             core: RwLock::new(core),
+            base_hook_bus,
+            extra_hooks: RwLock::new(Vec::new()),
             initial_mode: ControlMode::AutonomousAgent,
             registry: RwLock::new(TabRegistry {
                 tabs: BTreeMap::new(),
@@ -296,6 +306,86 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }),
             next_subscription_id: AtomicU64::new(1),
             rollback_capacity_per_tab: DEFAULT_CHECKPOINT_CAPACITY_PER_TAB,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_hook_unlocked(
+        &self,
+        can_emit: bool,
+        event: LifecycleEvent,
+        tab_id: TabId,
+        actor: &ActorIdentity,
+        trust: TrustLevel,
+        correlation_id: Option<&str>,
+    ) -> GateOutcome<()> {
+        if !can_emit {
+            return GateOutcome::Reject {
+                error: AgentError::ZeroTokenSleepActive,
+                trigger_handoff: None,
+            };
+        }
+        let base_bus = Arc::clone(&self.base_hook_bus);
+        if !base_bus.is_enabled() || base_bus.is_paused() {
+            return GateOutcome::Proceed(());
+        }
+        let extra_hooks: Vec<Arc<dyn LifecycleHook>> = self
+            .extra_hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // Zero RwLock or Mutex guards held while invoking LifecycleHook::on_event.
+        let mut decision = base_bus.dispatch(&event);
+        if !decision.is_blocking() {
+            for hook in &extra_hooks {
+                let next = hook.on_event(&event);
+                if next.is_blocking() {
+                    decision = next;
+                    break;
+                }
+            }
+        }
+        match decision {
+            HookDecision::Continue => GateOutcome::Proceed(()),
+            HookDecision::Block { reason } => {
+                self.services.record_audit(
+                    actor.clone(),
+                    trust,
+                    correlation_id,
+                    Some(tab_id),
+                    AuditEventKind::HookBlock,
+                    AuditOutcome::Denied {
+                        reason: reason.clone(),
+                    },
+                    format!("lifecycle hook blocked action: {reason}"),
+                );
+                GateOutcome::Reject {
+                    error: AgentError::HookBlocked(reason),
+                    trigger_handoff: None,
+                }
+            }
+            HookDecision::RequireHumanApproval { reason } => {
+                self.services.record_audit(
+                    actor.clone(),
+                    trust,
+                    correlation_id,
+                    Some(tab_id),
+                    AuditEventKind::HookBlock,
+                    AuditOutcome::HumanApprovalRequired,
+                    format!("lifecycle hook required human approval: {reason}"),
+                );
+                GateOutcome::Reject {
+                    error: AgentError::HumanApprovalRequired(reason.clone()),
+                    trigger_handoff: Some(HandoffTriggerRequest {
+                        tab_id,
+                        reason: HandoffReason::UserRequested,
+                        prompt: reason,
+                        actor: Some(actor.clone()),
+                        correlation_id: correlation_id.map(str::to_owned),
+                        agent_message: None,
+                    }),
+                }
+            }
         }
     }
 

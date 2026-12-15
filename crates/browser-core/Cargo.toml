@@ -24,11 +24,21 @@ desktop-keyring = [
     "dep:oo7",
     "dep:futures-lite",
 ]
+# Opt-in Pure-Rust Ed25519 signed update manifest verifier & streaming SHA-256 checker.
+updater = [
+    "dep:ed25519-dalek",
+    "dep:semver",
+    "dep:serde_json",
+    "dep:sha2",
+]
 
 [dependencies]
+ed25519-dalek = { workspace = true, optional = true }
 redb = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 toml.workspace = true
 

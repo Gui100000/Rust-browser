@@ -894,12 +894,15 @@ dependencies = [
 name = "browser-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "futures-lite",
  "keyring",
  "oo7",
  "redb",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "toml",
 ]
@@ -5270,6 +5273,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "seq-macro"

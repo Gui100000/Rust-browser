@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::current_utc_timestamp_ms;
 use crate::error::CoreError;
-use crate::persistence::{MAX_PERSISTED_JSON_BYTES, validate_store_path};
+use crate::persistence::{
+    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, migrate_redb_store, validate_store_path,
+};
 use crate::tab::{
     ClearBrowsingDataScope, DEFAULT_MAX_TAB_HISTORY_ENTRIES, ErasureReceipt, SessionId,
     StoragePartitionId, TabHistoryEntry, TabHistorySnapshot, TabId, TabManager, TabState,
@@ -16,13 +18,19 @@ use crate::tab::{
 };
 use crate::url_policy::NavigationPolicy;
 
+/// Current supported schema version for [`RedbTabManager`] databases.
+pub const TAB_STORE_SCHEMA_VERSION: u32 = 1;
+
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("tab_manager_meta");
 const TABS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("tab_manager_tabs");
 const HISTORY_TABLE: TableDefinition<u64, &str> = TableDefinition::new("tab_manager_history");
 const META_STATE_KEY: &str = "state";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct PersistedSessionMeta {
+    #[serde(default)]
+    schema_version: u32,
     base_session_id: String,
     session_generation: u64,
     session_id: SessionId,
@@ -31,10 +39,37 @@ struct PersistedSessionMeta {
     max_history_per_tab: usize,
 }
 
+impl Default for PersistedSessionMeta {
+    fn default() -> Self {
+        Self {
+            schema_version: TAB_STORE_SCHEMA_VERSION,
+            base_session_id: "default-session".to_owned(),
+            session_generation: 0,
+            session_id: SessionId("default-session".to_owned()),
+            next_id: 1,
+            active_tab_id: None,
+            max_history_per_tab: DEFAULT_MAX_TAB_HISTORY_ENTRIES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct PersistedHistoryStack {
+    #[serde(default)]
+    schema_version: u32,
     entries: VecDeque<TabHistoryEntry>,
     current_index: usize,
+}
+
+impl Default for PersistedHistoryStack {
+    fn default() -> Self {
+        Self {
+            schema_version: TAB_STORE_SCHEMA_VERSION,
+            entries: VecDeque::new(),
+            current_index: 0,
+        }
+    }
 }
 
 impl PersistedHistoryStack {
@@ -46,6 +81,7 @@ impl PersistedHistoryStack {
             visited_at_ms: current_utc_timestamp_ms(),
         });
         Self {
+            schema_version: TAB_STORE_SCHEMA_VERSION,
             entries,
             current_index: 0,
         }
@@ -133,6 +169,38 @@ impl std::fmt::Debug for RedbTabManager {
     }
 }
 
+fn read_tab_schema_version(read_txn: &redb::ReadTransaction) -> Result<Option<u32>, CoreError> {
+    match read_txn.open_table(META_TABLE) {
+        Ok(table) => {
+            let has_state = table
+                .get(META_STATE_KEY)
+                .map_err(|err| {
+                    CoreError::ConfigError(format!("failed to read tab session metadata: {err}"))
+                })?
+                .is_some();
+            match table.get(SCHEMA_VERSION_KEY).map_err(|err| {
+                CoreError::ConfigError(format!("failed to read tab schema_version: {err}"))
+            })? {
+                Some(raw_ver) => {
+                    let parsed = raw_ver.value().trim().parse::<u32>().map_err(|err| {
+                        CoreError::ConfigError(format!(
+                            "invalid tab store schema_version '{}': {err}",
+                            raw_ver.value()
+                        ))
+                    })?;
+                    Ok(Some(parsed))
+                }
+                None if has_state => Ok(Some(0)),
+                None => Ok(None),
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(err) => Err(CoreError::ConfigError(format!(
+            "failed to open tab metadata table: {err}"
+        ))),
+    }
+}
+
 impl RedbTabManager {
     /// Opens or creates a durable `redb` tab store at `path`.
     ///
@@ -145,9 +213,188 @@ impl RedbTabManager {
     ) -> Result<Self, CoreError> {
         let path = path.as_ref();
         validate_store_path(path)?;
+
+        // Inspect existing database read-only first so unsupported future schema versions
+        // fail closed without opening the file read-write or mutating a single byte on disk.
+        // If an unclean prior shutdown requires redb crash repair (`RepairAborted`), defer
+        // inspection until after `Database::create` completes recovery.
+        let mut needs_post_open_check = false;
+        let mut detected_version = if path.exists() {
+            match redb::ReadOnlyDatabase::open(path) {
+                Ok(ro_db) => {
+                    let read_txn = ro_db.begin_read().map_err(|err| {
+                        CoreError::ConfigError(format!("failed to begin redb read: {err}"))
+                    })?;
+                    read_tab_schema_version(&read_txn)?
+                }
+                Err(redb::DatabaseError::RepairAborted) => {
+                    needs_post_open_check = true;
+                    None
+                }
+                Err(err) => {
+                    return Err(CoreError::ConfigError(format!(
+                        "failed to inspect redb tab store: {err}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(current_version) = detected_version
+            && current_version > TAB_STORE_SCHEMA_VERSION
+        {
+            let backup = crate::config_store::backup_path_for(path);
+            return Err(CoreError::ConfigError(format!(
+                "unsupported future redb tab store schema_version {current_version} (maximum supported is {TAB_STORE_SCHEMA_VERSION}); leaving '{}' unchanged — upgrade browser-app or restore from '{}'",
+                path.display(),
+                backup.display()
+            )));
+        }
+
         let db = Database::create(path).map_err(|err| {
             CoreError::ConfigError(format!("failed to open redb tab store: {err}"))
         })?;
+
+        if needs_post_open_check {
+            let read_txn = db.begin_read().map_err(|err| {
+                CoreError::ConfigError(format!("failed to begin redb read after repair: {err}"))
+            })?;
+            detected_version = read_tab_schema_version(&read_txn)?;
+        }
+
+        if let Some(current_version) = detected_version {
+            migrate_redb_store(
+                path,
+                &db,
+                "redb tab store",
+                current_version,
+                TAB_STORE_SCHEMA_VERSION,
+                |write_txn, from_version| match from_version {
+                    0 => {
+                        // v0 -> v1: upgrade PersistedSessionMeta and PersistedHistoryStack rows
+                        // with explicit schema_version = 1 inside this atomic write transaction.
+                        let mut meta_table = write_txn.open_table(META_TABLE).map_err(|err| {
+                            CoreError::ConfigError(format!(
+                                "failed to open tab metadata table during migration: {err}"
+                            ))
+                        })?;
+                        let upgraded_meta = match meta_table.get(META_STATE_KEY).map_err(|err| {
+                            CoreError::ConfigError(format!(
+                                "failed to read tab metadata during migration: {err}"
+                            ))
+                        })? {
+                            Some(raw) => {
+                                if raw.value().len() > MAX_PERSISTED_JSON_BYTES {
+                                    return Err(CoreError::ConfigError(
+                                        "persisted tab session metadata exceeds maximum allowed size"
+                                            .to_owned(),
+                                    ));
+                                }
+                                let mut meta: PersistedSessionMeta =
+                                    serde_json::from_str(raw.value()).map_err(|err| {
+                                        CoreError::ConfigError(format!(
+                                            "failed to decode legacy tab session metadata: {err}"
+                                        ))
+                                    })?;
+                                meta.schema_version = 1;
+                                Some(serde_json::to_string(&meta).map_err(|err| {
+                                    CoreError::ConfigError(format!(
+                                        "failed to encode migrated tab session metadata: {err}"
+                                    ))
+                                })?)
+                            }
+                            None => None,
+                        };
+                        if let Some(encoded) = upgraded_meta {
+                            meta_table
+                                .insert(META_STATE_KEY, encoded.as_str())
+                                .map_err(|err| {
+                                    CoreError::ConfigError(format!(
+                                        "failed to store migrated tab session metadata: {err}"
+                                    ))
+                                })?;
+                        }
+                        drop(meta_table);
+
+                        let mut history_table =
+                            write_txn.open_table(HISTORY_TABLE).map_err(|err| {
+                                CoreError::ConfigError(format!(
+                                    "failed to open history table during migration: {err}"
+                                ))
+                            })?;
+                        let existing_history: Vec<(u64, String)> = history_table
+                            .iter()
+                            .map_err(|err| {
+                                CoreError::ConfigError(format!(
+                                    "failed to iterate history during migration: {err}"
+                                ))
+                            })?
+                            .map(|entry| {
+                                let (k, v) = entry.map_err(|err| {
+                                    CoreError::ConfigError(format!(
+                                        "failed to read history row during migration: {err}"
+                                    ))
+                                })?;
+                                if v.value().len() > MAX_PERSISTED_JSON_BYTES {
+                                    return Err(CoreError::ConfigError(
+                                        "persisted history stack exceeds maximum allowed size"
+                                            .to_owned(),
+                                    ));
+                                }
+                                let mut stack: PersistedHistoryStack = serde_json::from_str(
+                                    v.value(),
+                                )
+                                .map_err(|err| {
+                                    CoreError::ConfigError(format!(
+                                        "failed to decode legacy history stack for tab {}: {err}",
+                                        k.value()
+                                    ))
+                                })?;
+                                stack.schema_version = 1;
+                                let encoded = serde_json::to_string(&stack).map_err(|err| {
+                                    CoreError::ConfigError(format!(
+                                        "failed to encode migrated history stack for tab {}: {err}",
+                                        k.value()
+                                    ))
+                                })?;
+                                Ok((k.value(), encoded))
+                            })
+                            .collect::<Result<Vec<_>, CoreError>>()?;
+                        for (tab_key, encoded) in existing_history {
+                            history_table
+                                .insert(tab_key, encoded.as_str())
+                                .map_err(|err| {
+                                    CoreError::ConfigError(format!(
+                                        "failed to store migrated history for tab {tab_key}: {err}"
+                                    ))
+                                })?;
+                        }
+                        Ok(())
+                    }
+                    other => Err(CoreError::ConfigError(format!(
+                        "missing tab store migrator for v{other} -> v{}",
+                        other + 1
+                    ))),
+                },
+                |write_txn, next_version| {
+                    let mut meta_table = write_txn.open_table(META_TABLE).map_err(|err| {
+                        CoreError::ConfigError(format!(
+                            "failed to open tab metadata table to write schema_version: {err}"
+                        ))
+                    })?;
+                    let version_str = next_version.to_string();
+                    meta_table
+                        .insert(SCHEMA_VERSION_KEY, version_str.as_str())
+                        .map_err(|err| {
+                            CoreError::ConfigError(format!(
+                                "failed to write tab schema_version: {err}"
+                            ))
+                        })?;
+                    Ok(())
+                },
+            )?;
+        }
 
         let read_txn = db
             .begin_read()
@@ -300,8 +547,34 @@ impl RedbTabManager {
         &self.navigation_policy
     }
 
+    /// Returns the persisted `schema_version` recorded in `META_TABLE`.
+    pub fn schema_version(&self) -> Result<u32, CoreError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|err| CoreError::ConfigError(format!("failed to begin redb read: {err}")))?;
+        let table = read_txn.open_table(META_TABLE).map_err(|err| {
+            CoreError::ConfigError(format!("failed to open tab metadata table: {err}"))
+        })?;
+        let raw = table
+            .get(SCHEMA_VERSION_KEY)
+            .map_err(|err| {
+                CoreError::ConfigError(format!("failed to read tab schema_version: {err}"))
+            })?
+            .ok_or_else(|| {
+                CoreError::ConfigError("tab metadata table missing schema_version key".to_owned())
+            })?;
+        raw.value().trim().parse::<u32>().map_err(|err| {
+            CoreError::ConfigError(format!(
+                "invalid tab store schema_version '{}': {err}",
+                raw.value()
+            ))
+        })
+    }
+
     fn current_meta(&self) -> PersistedSessionMeta {
         PersistedSessionMeta {
+            schema_version: TAB_STORE_SCHEMA_VERSION,
             base_session_id: self.base_session_id.clone(),
             session_generation: self.session_generation,
             session_id: self.session_id.clone(),
@@ -320,6 +593,7 @@ impl RedbTabManager {
                 "persisted tab session metadata exceeds maximum allowed size".to_owned(),
             ));
         }
+        let version_str = TAB_STORE_SCHEMA_VERSION.to_string();
         let write_txn = self.db.begin_write().map_err(|err| {
             CoreError::ConfigError(format!("failed to begin redb write transaction: {err}"))
         })?;
@@ -327,6 +601,11 @@ impl RedbTabManager {
             let mut meta_table = write_txn.open_table(META_TABLE).map_err(|err| {
                 CoreError::ConfigError(format!("failed to open tab metadata table: {err}"))
             })?;
+            meta_table
+                .insert(SCHEMA_VERSION_KEY, version_str.as_str())
+                .map_err(|err| {
+                    CoreError::ConfigError(format!("failed to write tab schema_version: {err}"))
+                })?;
             meta_table
                 .insert(META_STATE_KEY, encoded_meta.as_str())
                 .map_err(|err| {
@@ -377,6 +656,7 @@ impl RedbTabManager {
             encoded_history.push((id.0, json));
         }
 
+        let version_str = TAB_STORE_SCHEMA_VERSION.to_string();
         let write_txn = self.db.begin_write().map_err(|err| {
             CoreError::ConfigError(format!("failed to begin redb write transaction: {err}"))
         })?;
@@ -384,6 +664,11 @@ impl RedbTabManager {
             let mut meta_table = write_txn.open_table(META_TABLE).map_err(|err| {
                 CoreError::ConfigError(format!("failed to open tab metadata table: {err}"))
             })?;
+            meta_table
+                .insert(SCHEMA_VERSION_KEY, version_str.as_str())
+                .map_err(|err| {
+                    CoreError::ConfigError(format!("failed to write tab schema_version: {err}"))
+                })?;
             meta_table
                 .insert(META_STATE_KEY, encoded_meta.as_str())
                 .map_err(|err| {
@@ -766,6 +1051,7 @@ impl TabManager for RedbTabManager {
         };
 
         let next_meta = PersistedSessionMeta {
+            schema_version: TAB_STORE_SCHEMA_VERSION,
             base_session_id: self.base_session_id.clone(),
             session_generation: next_generation,
             session_id: next_session.clone(),
@@ -924,6 +1210,84 @@ mod tests {
         let snap = reopened.tab_history_snapshot(t1).expect("history reset");
         assert_eq!(snap.entries.len(), 1);
         assert!(!snap.can_go_back);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_unversioned_tab_store_backs_up_and_migrates_to_v1() {
+        let path = temp_db_path("legacy-v0");
+        let backup = crate::config_store::backup_path_for(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&backup);
+
+        // Seed a legacy v0 redb database (no schema_version key in META_TABLE, no schema_version in JSON).
+        {
+            let db = Database::create(&path).expect("create legacy db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta table");
+                let legacy_meta = r#"{"base_session_id":"legacy-sess","session_generation":0,"session_id":"legacy-sess","next_id":2,"active_tab_id":1,"max_history_per_tab":64}"#;
+                meta.insert(META_STATE_KEY, legacy_meta)
+                    .expect("insert meta");
+
+                let mut tabs = write_txn.open_table(TABS_TABLE).expect("tabs table");
+                let legacy_tab = r#"{"id":1,"url":"https://example.org","title":"Example","state":"ready","active":true}"#;
+                tabs.insert(1_u64, legacy_tab).expect("insert tab");
+
+                let mut history = write_txn.open_table(HISTORY_TABLE).expect("history table");
+                let legacy_history = r#"{"entries":[{"url":"https://example.org","title":"Example","visited_at_ms":1000}],"current_index":0}"#;
+                history
+                    .insert(1_u64, legacy_history)
+                    .expect("insert history");
+            }
+            write_txn.commit().expect("commit legacy db");
+        }
+
+        let reopened =
+            RedbTabManager::open(&path, "ignored").expect("legacy tab store should migrate");
+        assert!(backup.exists(), "pre-upgrade .bak snapshot must be written");
+        assert_eq!(
+            reopened.schema_version().expect("schema version"),
+            TAB_STORE_SCHEMA_VERSION
+        );
+        assert_eq!(reopened.session_id(), &SessionId("legacy-sess".to_owned()));
+        assert_eq!(reopened.list_tabs().len(), 1);
+        assert_eq!(
+            reopened.get_tab(TabId(1)).map(|t| t.url.as_str()),
+            Some("https://example.org")
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&backup);
+    }
+
+    #[test]
+    fn future_tab_store_schema_version_fails_closed_without_modifying_disk() {
+        let path = temp_db_path("future-v99");
+        let backup = crate::config_store::backup_path_for(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&backup);
+
+        {
+            let db = Database::create(&path).expect("create future db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta table");
+                meta.insert(SCHEMA_VERSION_KEY, "99")
+                    .expect("insert future version");
+            }
+            write_txn.commit().expect("commit");
+        }
+
+        let before = std::fs::read(&path).expect("read bytes before");
+        let err = RedbTabManager::open(&path, "ignored")
+            .expect_err("future schema_version must fail closed");
+        assert!(matches!(err, CoreError::ConfigError(_)));
+        assert!(err.to_string().contains("99"));
+        assert!(err.to_string().contains(".bak"));
+        assert!(!backup.exists(), "future rejection must not create .bak");
+        assert_eq!(std::fs::read(&path).expect("read bytes after"), before);
 
         let _ = std::fs::remove_file(&path);
     }

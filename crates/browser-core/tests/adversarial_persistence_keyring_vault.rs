@@ -499,17 +499,38 @@ mod persistence_tests {
         }
 
         let reopened = RedbAuditSink::open(&db_path).expect("reopen audit sink");
+        // Strict snapshot/export APIs fail closed on corrupted/oversized rows instead of silently dropping them.
+        assert!(
+            matches!(reopened.try_snapshot(), Err(CoreError::ConfigError(_))),
+            "try_snapshot must fail closed on corrupted/oversized rows"
+        );
+        assert!(
+            matches!(reopened.export_jsonl(), Err(CoreError::ConfigError(_))),
+            "export_jsonl must fail closed on corrupted/oversized rows"
+        );
+        // Infallible AuditSink::snapshot surfaces explicit decode-error entries for rows 900, 901, 902.
         let snap = reopened.snapshot();
-        assert_eq!(snap.len(), 1, "corrupted/oversized rows must be skipped");
-        let jsonl = reopened.export_jsonl().expect("export jsonl");
-        assert_eq!(jsonl.lines().count(), 1);
+        assert_eq!(
+            snap.len(),
+            4,
+            "snapshot must surface explicit error entries instead of silently dropping corrupted/oversized rows"
+        );
+        assert_eq!(snap[0].sequence, 1);
+        for (idx, expected_seq) in [(1, 900_u64), (2, 901_u64), (3, 902_u64)] {
+            assert_eq!(snap[idx].sequence, expected_seq);
+            assert!(matches!(
+                snap[idx].outcome,
+                AuditOutcome::Denied { ref reason } if reason.contains("audit_record_decode_error")
+            ));
+        }
+        let valid_json = snap[0].to_json_line();
         for sentinel in [
             sentinel_bearer,
             sentinel_apikey,
             sentinel_pw,
             sentinel_url_pw,
         ] {
-            assert!(!jsonl.contains(sentinel));
+            assert!(!valid_json.contains(sentinel));
         }
 
         // Clear must leave zero residual entries across reopen while keeping monotonic sequence.

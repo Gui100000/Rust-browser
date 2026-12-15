@@ -1,0 +1,952 @@
+name: Publish Windows & Android Prereleases
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/prerelease-manifest.json'
+      - '.github/workflows/prerelease-windows-android.yml'
+  workflow_dispatch:
+    inputs:
+      publish_windows:
+        description: Publish Windows x86_64 prerelease
+        required: false
+        default: true
+        type: boolean
+      publish_android:
+        description: Publish Android ARM64 prerelease
+        required: false
+        default: true
+        type: boolean
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/prerelease-manifest.json'
+      - '.github/workflows/prerelease-windows-android.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-manifest:
+    name: Validate Prerelease Manifest
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      publish_windows: ${{ steps.validate.outputs.publish_windows }}
+      windows_tag: ${{ steps.validate.outputs.windows_tag }}
+      windows_title: ${{ steps.validate.outputs.windows_title }}
+      publish_android: ${{ steps.validate.outputs.publish_android }}
+      android_tag: ${{ steps.validate.outputs.android_tag }}
+      android_title: ${{ steps.validate.outputs.android_title }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate .github/prerelease-manifest.json and resolve publish flags
+        id: validate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUBLISH_WINDOWS: ${{ inputs.publish_windows }}
+          INPUT_PUBLISH_ANDROID: ${{ inputs.publish_android }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+
+          manifest_path = pathlib.Path(".github/prerelease-manifest.json")
+          if not manifest_path.is_file():
+              raise SystemExit(f"ERROR: Missing prerelease manifest at {manifest_path}")
+
+          try:
+              data = json.loads(manifest_path.read_text(encoding="utf-8"))
+          except json.JSONDecodeError as exc:
+              raise SystemExit(f"ERROR: Invalid JSON in {manifest_path}: {exc}") from exc
+
+          if not isinstance(data, dict):
+              raise SystemExit("ERROR: Manifest root must be a JSON object")
+
+          version = data.get("version")
+          if (
+              not isinstance(version, str)
+              or not version.strip()
+              or version != version.strip()
+              or not re.fullmatch(r"[0-9A-Za-z._+-]+", version)
+              or ".." in version
+          ):
+              raise SystemExit(f"ERROR: Invalid 'version' field: {version!r}")
+
+          tag_re = re.compile(r"^v[0-9A-Za-z._+-]+$")
+          resolved = {}
+
+          for target in ("windows", "android"):
+              section = data.get(target)
+              if not isinstance(section, dict):
+                  raise SystemExit(f"ERROR: Missing or invalid '{target}' object in manifest")
+
+              enabled = section.get("enabled")
+              if not isinstance(enabled, bool):
+                  raise SystemExit(f"ERROR: '{target}.enabled' must be a boolean, got {enabled!r}")
+
+              tag = section.get("tag")
+              if (
+                  not isinstance(tag, str)
+                  or not tag_re.fullmatch(tag)
+                  or ".." in tag
+              ):
+                  raise SystemExit(
+                      f"ERROR: '{target}.tag' must be a valid non-empty 'v*' git tag, got {tag!r}"
+                  )
+
+              title = section.get("title")
+              if (
+                  not isinstance(title, str)
+                  or not title.strip()
+                  or "\n" in title
+                  or "\r" in title
+              ):
+                  raise SystemExit(
+                      f"ERROR: '{target}.title' must be a non-empty single-line string, got {title!r}"
+                  )
+
+              resolved[target] = {
+                  "enabled": enabled,
+                  "tag": tag,
+                  "title": title.strip(),
+              }
+
+          if resolved["windows"]["tag"] == resolved["android"]["tag"]:
+              raise SystemExit(
+                  f"ERROR: windows.tag and android.tag must be distinct (both are {resolved['windows']['tag']!r})"
+              )
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          if event_name == "workflow_dispatch":
+              raw_win = os.environ.get("INPUT_PUBLISH_WINDOWS", "").strip().lower()
+              raw_and = os.environ.get("INPUT_PUBLISH_ANDROID", "").strip().lower()
+              publish_windows = (
+                  raw_win == "true" if raw_win in ("true", "false") else resolved["windows"]["enabled"]
+              )
+              publish_android = (
+                  raw_and == "true" if raw_and in ("true", "false") else resolved["android"]["enabled"]
+              )
+          else:
+              publish_windows = resolved["windows"]["enabled"]
+              publish_android = resolved["android"]["enabled"]
+
+          outputs = {
+              "version": version,
+              "publish_windows": "true" if publish_windows else "false",
+              "windows_tag": resolved["windows"]["tag"],
+              "windows_title": resolved["windows"]["title"],
+              "publish_android": "true" if publish_android else "false",
+              "android_tag": resolved["android"]["tag"],
+              "android_title": resolved["android"]["title"],
+          }
+
+          gh_output = os.environ.get("GITHUB_OUTPUT")
+          if gh_output:
+              with open(gh_output, "a", encoding="utf-8") as fh:
+                  for key, value in outputs.items():
+                      fh.write(f"{key}={value}\n")
+
+          print("Prerelease manifest validation PASSED:")
+          for key, value in outputs.items():
+              print(f"  {key}={value}")
+          PY
+
+  build-windows:
+    name: Build Windows x86_64 Prerelease
+    needs: validate-manifest
+    if: github.event_name != 'pull_request' && needs.validate-manifest.outputs.publish_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Build full-feature Windows browser-app release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p browser-app --features desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media
+          bin_path="target/release/browser-app.exe"
+          if [ ! -f "${bin_path}" ]; then
+            echo "ERROR: Expected binary not found at ${bin_path}" >&2
+            exit 1
+          fi
+          echo "BIN_PATH=${bin_path}" >> "$GITHUB_ENV"
+          ls -lh "${bin_path}"
+
+      - name: Smoke test binary (--help, --dry-run, --mcp-stdio, --mcp-http, --remote-debugging-port)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+
+          "$PYTHON" - "$BIN_PATH" <<'PY'
+          import http.client
+          import json
+          import socket
+          import subprocess
+          import sys
+          import time
+
+          bin_path = sys.argv[1]
+
+          def pick_free_port():
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                  sock.bind(("127.0.0.1", 0))
+                  return sock.getsockname()[1]
+
+          def wait_for_port(port, proc, label, timeout_s=10.0):
+              deadline = time.monotonic() + timeout_s
+              while time.monotonic() < deadline:
+                  if proc.poll() is not None:
+                      stdout, stderr = proc.communicate(timeout=5)
+                      raise SystemExit(
+                          f"{label} exited prematurely (rc={proc.returncode})\n"
+                          f"stdout:\n{stdout}\nstderr:\n{stderr}"
+                      )
+                  try:
+                      with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                          return
+                  except OSError:
+                      time.sleep(0.1)
+              raise SystemExit(f"{label} did not listen on 127.0.0.1:{port} within {timeout_s}s")
+
+          def stop_process(proc):
+              if proc.poll() is None:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait(timeout=5)
+              if proc.stdout is not None:
+                  proc.stdout.close()
+              if proc.stderr is not None:
+                  proc.stderr.close()
+
+          # 1. Verify --help
+          help_res = subprocess.run(
+              [bin_path, "--help"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          required_help_tokens = [
+              "Usage: browser-app",
+              "--mcp-http",
+              "--remote-debugging-port",
+              "--terminal-workdir",
+          ]
+          missing_help = [tok for tok in required_help_tokens if tok not in help_res.stdout]
+          if help_res.returncode != 0 or missing_help:
+              raise SystemExit(
+                  f"--help smoke test failed (rc={help_res.returncode}, missing={missing_help})\n"
+                  f"stdout:\n{help_res.stdout}\nstderr:\n{help_res.stderr}"
+              )
+          print("PASS: --help")
+
+          # 2. Verify --dry-run
+          dry_res = subprocess.run(
+              [bin_path, "--dry-run"],
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          if dry_res.returncode != 0 or "Rust-browser initialized" not in dry_res.stdout:
+              raise SystemExit(
+                  f"--dry-run smoke test failed (rc={dry_res.returncode})\n"
+                  f"stdout:\n{dry_res.stdout}\nstderr:\n{dry_res.stderr}"
+              )
+          print("PASS: --dry-run")
+
+          # 3. Verify live --mcp-stdio JSON-RPC 2.0 initialize handshake + tools/list
+          init_payload = {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "initialize",
+              "params": {
+                  "protocolVersion": "2026-07-28",
+                  "capabilities": {},
+                  "clientInfo": {"name": "ci-smoke-test", "version": "1.0.0"},
+              },
+          }
+          tools_list_payload = {
+              "jsonrpc": "2.0",
+              "id": 2,
+              "method": "tools/list",
+              "params": {},
+          }
+          stdio_input = json.dumps(init_payload) + "\n" + json.dumps(tools_list_payload) + "\n"
+
+          mcp_res = subprocess.run(
+              [bin_path, "--mcp-stdio"],
+              input=stdio_input,
+              capture_output=True,
+              text=True,
+              timeout=30,
+              check=False,
+          )
+          if mcp_res.returncode != 0:
+              raise SystemExit(
+                  f"--mcp-stdio exited with rc={mcp_res.returncode}\n"
+                  f"stdout:\n{mcp_res.stdout}\nstderr:\n{mcp_res.stderr}"
+              )
+
+          lines = [line.strip() for line in mcp_res.stdout.splitlines() if line.strip()]
+          if len(lines) < 2:
+              raise SystemExit(
+                  f"--mcp-stdio expected at least 2 responses, got {len(lines)}\n"
+                  f"stdout:\n{mcp_res.stdout}\nstderr:\n{mcp_res.stderr}"
+              )
+
+          resp = json.loads(lines[0])
+          if resp.get("jsonrpc") != "2.0" or resp.get("id") != 1:
+              raise SystemExit(f"Unexpected JSON-RPC envelope: {resp}")
+          result = resp.get("result")
+          if not isinstance(result, dict):
+              raise SystemExit(f"Missing result in initialize response: {resp}")
+          if result.get("protocolVersion") != "2026-07-28":
+              raise SystemExit(
+                  f"Unexpected MCP protocolVersion: {result.get('protocolVersion')!r}"
+              )
+          server_info = result.get("serverInfo") or {}
+          server_name = server_info.get("name", "")
+          if not isinstance(server_name, str) or not server_name.startswith("rust-browser"):
+              raise SystemExit(f"Unexpected MCP serverInfo: {server_info!r}")
+
+          tools_resp = json.loads(lines[1])
+          if tools_resp.get("jsonrpc") != "2.0" or tools_resp.get("id") != 2:
+              raise SystemExit(f"Unexpected tools/list JSON-RPC envelope: {tools_resp}")
+          tools_result = tools_resp.get("result")
+          if not isinstance(tools_result, dict):
+              raise SystemExit(f"Missing result in tools/list response: {tools_resp}")
+          tools = tools_result.get("tools")
+          if not isinstance(tools, list) or len(tools) == 0:
+              raise SystemExit(f"Expected non-empty tools list, got: {tools!r}")
+          print(
+              f"PASS: --mcp-stdio initialize + tools/list "
+              f"(protocolVersion={result['protocolVersion']}, server={server_name}, tools={len(tools)})"
+          )
+
+          # 4. Verify live loopback --mcp-http (POST /mcp initialize + DELETE /mcp)
+          mcp_port = pick_free_port()
+          mcp_proc = subprocess.Popen(
+              [bin_path, "--mcp-http", f"127.0.0.1:{mcp_port}"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          try:
+              wait_for_port(mcp_port, mcp_proc, "--mcp-http", timeout_s=10.0)
+              origin = f"http://127.0.0.1:{mcp_port}"
+
+              conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=5)
+              try:
+                  conn.request(
+                      "POST",
+                      "/mcp",
+                      body=json.dumps(init_payload).encode("utf-8"),
+                      headers={
+                          "Content-Type": "application/json",
+                          "Origin": origin,
+                      },
+                  )
+                  http_resp = conn.getresponse()
+                  http_body = http_resp.read().decode("utf-8")
+                  session_id = http_resp.getheader("MCP-Session-Id")
+                  if http_resp.status != 200:
+                      raise SystemExit(
+                          f"POST /mcp expected HTTP 200, got {http_resp.status}: {http_body}"
+                      )
+                  if not session_id:
+                      raise SystemExit(
+                          f"POST /mcp missing MCP-Session-Id header (headers={http_resp.getheaders()})"
+                      )
+                  rpc_body = json.loads(http_body)
+                  rpc_result = rpc_body.get("result")
+                  if (
+                      rpc_body.get("jsonrpc") != "2.0"
+                      or rpc_body.get("id") != 1
+                      or not isinstance(rpc_result, dict)
+                      or rpc_result.get("protocolVersion") != "2026-07-28"
+                  ):
+                      raise SystemExit(f"Unexpected POST /mcp JSON-RPC response: {rpc_body}")
+              finally:
+                  conn.close()
+
+              del_conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=5)
+              try:
+                  del_conn.request(
+                      "DELETE",
+                      "/mcp",
+                      headers={
+                          "Origin": origin,
+                          "MCP-Session-Id": session_id,
+                      },
+                  )
+                  del_resp = del_conn.getresponse()
+                  del_body = del_resp.read().decode("utf-8")
+                  if del_resp.status not in (200, 204):
+                      raise SystemExit(
+                          f"DELETE /mcp expected HTTP 200/204, got {del_resp.status}: {del_body}"
+                      )
+              finally:
+                  del_conn.close()
+
+              print(f"PASS: --mcp-http initialize + DELETE (port={mcp_port}, status={del_resp.status})")
+          finally:
+              stop_process(mcp_proc)
+
+          # 5. Verify live loopback --remote-debugging-port (/json/version + /json/list)
+          cdp_port = pick_free_port()
+          cdp_proc = subprocess.Popen(
+              [bin_path, "--remote-debugging-port", str(cdp_port)],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          try:
+              wait_for_port(cdp_port, cdp_proc, "--remote-debugging-port", timeout_s=10.0)
+
+              ver_conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=5)
+              try:
+                  ver_conn.request("GET", "/json/version")
+                  ver_resp = ver_conn.getresponse()
+                  ver_body = ver_resp.read().decode("utf-8")
+                  if ver_resp.status != 200:
+                      raise SystemExit(
+                          f"GET /json/version expected HTTP 200, got {ver_resp.status}: {ver_body}"
+                      )
+                  ver_json = json.loads(ver_body)
+                  if (
+                      not isinstance(ver_json, dict)
+                      or not ver_json.get("Browser")
+                      or not ver_json.get("webSocketDebuggerUrl")
+                  ):
+                      raise SystemExit(f"Unexpected /json/version payload: {ver_json}")
+              finally:
+                  ver_conn.close()
+
+              list_conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=5)
+              try:
+                  list_conn.request("GET", "/json/list")
+                  list_resp = list_conn.getresponse()
+                  list_body = list_resp.read().decode("utf-8")
+                  if list_resp.status != 200:
+                      raise SystemExit(
+                          f"GET /json/list expected HTTP 200, got {list_resp.status}: {list_body}"
+                      )
+                  list_json = json.loads(list_body)
+                  if not isinstance(list_json, list):
+                      raise SystemExit(f"Unexpected /json/list payload (expected list): {list_json}")
+              finally:
+                  list_conn.close()
+
+              print(
+                  f"PASS: --remote-debugging-port /json/version + /json/list "
+                  f"(port={cdp_port}, browser={ver_json['Browser']}, targets={len(list_json)})"
+              )
+          finally:
+              stop_process(cdp_proc)
+          PY
+
+      - name: Stage Windows bundle and generate inner SHA-256 checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          stage_dir="dist/rust-browser-${VERSION}-windows-x86_64"
+          rm -rf dist
+          mkdir -p "${stage_dir}"
+
+          cp "${BIN_PATH}" "${stage_dir}/browser-app.exe"
+          cp README.md THIRD_PARTY_LICENSES.md "${stage_dir}/"
+          for license_file in LICENSE*; do
+            cp "${license_file}" "${stage_dir}/"
+          done
+
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+
+          "$PYTHON" - "${stage_dir}" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          stage = pathlib.Path(sys.argv[1])
+          entries = []
+          for file_path in sorted(p for p in stage.iterdir() if p.is_file()):
+              digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+              entries.append(f"{digest}  {file_path.name}")
+
+          checksums_path = stage / "SHA256SUMS.txt"
+          checksums_path.write_text("\n".join(entries) + "\n", encoding="utf-8")
+          print(checksums_path.read_text(encoding="utf-8"))
+          PY
+
+      - name: Package Windows zip archive and outer SHA256SUMS.txt
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleName = "rust-browser-$env:VERSION-windows-x86_64"
+          $stageDir = "dist\$bundleName"
+          $archiveName = "$bundleName.zip"
+          $archivePath = "dist\$archiveName"
+          Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
+          $hash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumsPath = Join-Path (Get-Location) "dist\SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($checksumsPath, "$hash  $archiveName`n", [System.Text.UTF8Encoding]::new($false))
+          Get-Content $checksumsPath
+
+      - name: Upload Windows prerelease artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: prerelease-windows-x86_64
+          path: |
+            dist/rust-browser-${{ needs.validate-manifest.outputs.version }}-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  publish-windows:
+    name: Publish Windows x86_64 Prerelease
+    needs:
+      - validate-manifest
+      - build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows prerelease artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: prerelease-windows-x86_64
+          path: release-assets
+
+      - name: Verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS.txt
+            ls -lh
+          )
+
+      - name: Publish Windows GitHub prerelease (idempotent)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
+          TITLE: ${{ needs.validate-manifest.outputs.windows_title }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "::notice::GitHub prerelease ${TAG} already exists on ${REPO}; skipping creation."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          version = os.environ["VERSION"]
+          target_sha = os.environ["TARGET_SHA"]
+          zip_name = f"rust-browser-{version}-windows-x86_64.zip"
+
+          notes = f"""## Rust-browser {version} — Windows x86_64 Prerelease
+
+          - **Version:** `{version}`
+          - **Commit:** `{target_sha}`
+          - **Platform:** Windows (`x86_64-pc-windows-msvc`)
+          - **Enabled Cargo Features:** `desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media`
+
+          ### Quickstart
+
+          1. Download `{zip_name}` and `SHA256SUMS.txt`.
+          2. Verify the archive checksum before extracting:
+             ```powershell
+             (Get-FileHash .\\{zip_name} -Algorithm SHA256).Hash.ToLowerInvariant()
+             Get-Content .\\SHA256SUMS.txt
+             ```
+          3. Extract `{zip_name}` and run `browser-app.exe`:
+             ```powershell
+             .\\browser-app.exe
+             .\\browser-app.exe --dry-run
+             .\\browser-app.exe --mcp-stdio
+             .\\browser-app.exe --mcp-http 127.0.0.1:3000
+             .\\browser-app.exe --remote-debugging-port 9222
+             ```
+
+          ### Signing Notice
+
+          This is an **unsigned prerelease build**. Windows SmartScreen may display a warning on first launch — select **More info -> Run anyway** after verifying `SHA256SUMS.txt`.
+          """
+
+          # Strip leading indentation from multiline literal
+          lines = [line[10:] if line.startswith(" " * 10) else line for line in notes.splitlines()]
+          pathlib.Path("notes.md").write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+          PY
+
+          gh release create "$TAG" release-assets/* \
+            --repo "$REPO" \
+            --prerelease \
+            --target "$TARGET_SHA" \
+            --title "$TITLE" \
+            --notes-file notes.md
+
+  build-android-ffi:
+    name: Build Android ARM64 FFI
+    needs: validate-manifest
+    if: github.event_name != 'pull_request' && needs.validate-manifest.outputs.publish_android == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-linux-android
+
+      - name: Validate C99 FFI header
+        run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
+
+      - name: Build Android ARM64 FFI shared library (--no-default-features --release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p browser-app-ffi --no-default-features --target aarch64-linux-android
+
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          android_linker=""
+          if [ -n "${ndk_dir}" ] && [ -d "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            android_linker="$(ls "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin"/aarch64-linux-android*-clang 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -z "${android_linker}" ] || [ ! -x "${android_linker}" ]; then
+            echo "ERROR: Android NDK aarch64-linux-android clang linker not found on runner" >&2
+            exit 1
+          fi
+
+          echo "Building Android ARM64 staticlib + cdylib with NDK linker: ${android_linker}"
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${android_linker}" \
+            cargo build -p browser-app-ffi --no-default-features --release --target aarch64-linux-android
+
+          so_path="target/aarch64-linux-android/release/libbrowser_app_ffi.so"
+          if [ ! -s "${so_path}" ]; then
+            echo "ERROR: Expected Android FFI shared library not found at ${so_path}" >&2
+            exit 1
+          fi
+          ls -lh "${so_path}"
+
+      - name: Stage Android FFI shared library
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist/prerelease-android-ffi
+          mkdir -p dist/prerelease-android-ffi/include \
+                   dist/prerelease-android-ffi/lib/android-aarch64
+          cp crates/browser-app-ffi/include/browser_app_ffi.h dist/prerelease-android-ffi/include/
+          cp target/aarch64-linux-android/release/libbrowser_app_ffi.so dist/prerelease-android-ffi/lib/android-aarch64/
+
+      - name: Upload Android FFI staging artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: prerelease-android-ffi-staging
+          path: dist/prerelease-android-ffi
+          retention-days: 1
+
+  build-android-apk:
+    name: Build Android ARM64 APK
+    needs:
+      - validate-manifest
+      - build-android-ffi
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Android FFI staging artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: prerelease-android-ffi-staging
+          path: dist/prerelease-android-ffi
+
+      - name: Stage libbrowser_app_ffi.so into Android jniLibs
+        shell: bash
+        run: |
+          set -euo pipefail
+          so_src="dist/prerelease-android-ffi/lib/android-aarch64/libbrowser_app_ffi.so"
+          if [ ! -s "${so_src}" ]; then
+            echo "ERROR: Missing or empty Android FFI shared library at ${so_src}" >&2
+            exit 1
+          fi
+          if [ ! -f "crates/browser-app-ffi/include/browser_app_ffi.h" ]; then
+            echo "ERROR: Missing crates/browser-app-ffi/include/browser_app_ffi.h" >&2
+            exit 1
+          fi
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp "${so_src}" android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          validate-wrappers: true
+
+      - name: Ensure Android SDK 35, Build-Tools, and CMake are installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="${sdk_root}"
+          export ANDROID_SDK_ROOT="${sdk_root}"
+          echo "ANDROID_HOME=${sdk_root}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${sdk_root}" >> "$GITHUB_ENV"
+
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -n "${ndk_dir}" ] && [ -d "${ndk_dir}" ]; then
+            echo "ANDROID_NDK_HOME=${ndk_dir}" >> "$GITHUB_ENV"
+          fi
+
+          sdkmanager_bin="$(command -v sdkmanager || ls "${sdk_root}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -n "${sdkmanager_bin}" ] && [ -x "${sdkmanager_bin}" ]; then
+            yes | "${sdkmanager_bin}" --sdk_root="${sdk_root}" --licenses >/dev/null || true
+            missing_pkgs=()
+            [ -d "${sdk_root}/platforms/android-35" ] || missing_pkgs+=("platforms;android-35")
+            [ -d "${sdk_root}/build-tools/35.0.0" ] || missing_pkgs+=("build-tools;35.0.0")
+            [ -d "${sdk_root}/cmake/3.22.1" ] || missing_pkgs+=("cmake;3.22.1")
+            if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+              echo "Installing missing Android SDK packages: ${missing_pkgs[*]}"
+              "${sdkmanager_bin}" --sdk_root="${sdk_root}" "${missing_pkgs[@]}"
+            fi
+          fi
+
+      - name: Build Android APKs (debug-signed + unsigned release)
+        shell: bash
+        working-directory: android
+        run: |
+          set -euo pipefail
+          max_attempts=3
+          delay=15
+          for attempt in $(seq 1 "${max_attempts}"); do
+            echo "Gradle APK build attempt ${attempt}/${max_attempts}..."
+            if ./gradlew --no-daemon --max-workers=2 assembleDebug assembleRelease; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Gradle build attempt ${attempt} failed; retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "ERROR: Gradle APK build failed after ${max_attempts} attempts" >&2
+          exit 1
+
+      - name: Verify APK archive structure and aapt2 metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          debug_apk="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "${debug_apk}" ]; then
+            echo "ERROR: Expected debug APK not found or empty at ${debug_apk}" >&2
+            exit 1
+          fi
+
+          echo "=== APK Contents (unzip -l) ==="
+          unzip -l "${debug_apk}"
+
+          python3 - "${debug_apk}" <<'PY'
+          import sys
+          import zipfile
+
+          apk_path = sys.argv[1]
+          required = [
+              "AndroidManifest.xml",
+              "classes.dex",
+              "lib/arm64-v8a/libbrowser_app_ffi.so",
+              "lib/arm64-v8a/libbrowser_jni.so",
+          ]
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              infos = {info.filename: info for info in zf.infolist()}
+              for entry in required:
+                  if entry not in infos:
+                      raise SystemExit(f"ERROR: Missing required APK entry: {entry}")
+                  if infos[entry].file_size <= 0:
+                      raise SystemExit(f"ERROR: APK entry is empty: {entry}")
+                  print(f"PASS: {entry} ({infos[entry].file_size} bytes)")
+          PY
+
+          aapt2_bin="$(ls "${ANDROID_HOME}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${aapt2_bin}" ] || [ ! -x "${aapt2_bin}" ]; then
+            echo "ERROR: aapt2 not found under ${ANDROID_HOME}/build-tools" >&2
+            exit 1
+          fi
+
+          echo "=== aapt2 dump badging ==="
+          badging="$("${aapt2_bin}" dump badging "${debug_apk}")"
+          echo "${badging}"
+          echo "${badging}" | grep -q "package: name='dev.rustbrowser'"
+          echo "${badging}" | grep -Eq "(minSdkVersion|sdkVersion):'26'"
+          echo "${badging}" | grep -q "targetSdkVersion:'35'"
+          echo "${badging}" | grep -q "arm64-v8a"
+          echo "PASS: aapt2 badging verified"
+
+      - name: Stage Android APKs and generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          stage_dir="dist/prerelease-android-arm64"
+          rm -rf "${stage_dir}"
+          mkdir -p "${stage_dir}"
+
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            "${stage_dir}/rust-browser-${VERSION}-android-arm64-debug.apk"
+
+          release_apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ -s "${release_apk}" ]; then
+            cp "${release_apk}" \
+              "${stage_dir}/rust-browser-${VERSION}-android-arm64-release-unsigned.apk"
+          fi
+
+          (
+            cd "${stage_dir}"
+            sha256sum *.apk > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload Android prerelease artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: prerelease-android-arm64
+          path: dist/prerelease-android-arm64
+          retention-days: 7
+
+  publish-android:
+    name: Publish Android ARM64 Prerelease
+    needs:
+      - validate-manifest
+      - build-android-apk
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android prerelease artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: prerelease-android-arm64
+          path: release-assets
+
+      - name: Verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS.txt
+            ls -lh
+          )
+
+      - name: Publish Android GitHub prerelease (idempotent)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          TAG: ${{ needs.validate-manifest.outputs.android_tag }}
+          TITLE: ${{ needs.validate-manifest.outputs.android_title }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "::notice::GitHub prerelease ${TAG} already exists on ${REPO}; skipping creation."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          version = os.environ["VERSION"]
+          target_sha = os.environ["TARGET_SHA"]
+          debug_apk = f"rust-browser-{version}-android-arm64-debug.apk"
+          release_apk = f"rust-browser-{version}-android-arm64-release-unsigned.apk"
+
+          notes = f"""## Rust-browser {version} — Android ARM64 Prerelease
+
+          - **Version:** `{version}`
+          - **Commit:** `{target_sha}`
+          - **Package:** `dev.rustbrowser`
+          - **ABI:** `arm64-v8a`
+          - **Android SDK:** `minSdk 26` (Android 8.0+), `targetSdk 35`
+
+          ### Which APK to Install
+
+          - **`{debug_apk}`** — Debug-signed APK ready for immediate sideloading and testing on an `arm64-v8a` Android device (`adb install {debug_apk}` or install directly on-device).
+          - **`{release_apk}`** — Unsigned release APK for custom signing with your own keystore (`apksigner`).
+
+          ### Checksum Verification
+
+          Download `SHA256SUMS.txt` alongside your chosen `.apk` and verify integrity before installing:
+          ```bash
+          sha256sum -c SHA256SUMS.txt
+          ```
+          """
+
+          lines = [line[10:] if line.startswith(" " * 10) else line for line in notes.splitlines()]
+          pathlib.Path("notes.md").write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+          PY
+
+          gh release create "$TAG" release-assets/* \
+            --repo "$REPO" \
+            --prerelease \
+            --target "$TARGET_SHA" \
+            --title "$TITLE" \
+            --notes-file notes.md

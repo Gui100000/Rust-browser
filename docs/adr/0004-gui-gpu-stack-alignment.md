@@ -73,4 +73,4 @@ To reconcile `winit::EventLoop` with `Headless <-> Gui` hot-swap without introdu
 - `cargo test -p browser-ui --all-features`
 - `RUSTDOCFLAGS="-D warnings" cargo doc -p browser-ui --no-deps`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `./scripts/check_docs_sync.sh`
+- `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync`

@@ -156,10 +156,10 @@ jobs:
         uses: ./.github/actions/setup-rust
 
       - name: Verify THIRD_PARTY_LICENSES.md freshness
-        run: python3 scripts/generate_third_party_licenses.py --check
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
 
       - name: Verify README.md, compliance docs, and PrivacyConfig sync
-        run: ./scripts/check_docs_sync.sh
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 
       - name: Build workspace rustdoc with warnings denied
         env:

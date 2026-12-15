@@ -268,11 +268,14 @@ jobs:
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
 
+      - name: Run repo-tool unit tests
+        run: cargo test --manifest-path tools/repo-tool/Cargo.toml
+
       - name: Verify THIRD_PARTY_LICENSES.md freshness
-        run: python3 scripts/generate_third_party_licenses.py --check
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
 
       - name: Verify compliance docs and PrivacyConfig default alignment
-        run: ./scripts/check_docs_sync.sh
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 
       - name: Run repository state and CI manifest parity self-test
-        run: python3 scripts/audit_repo_state.py --self-test
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test

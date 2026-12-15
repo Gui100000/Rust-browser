@@ -88,7 +88,7 @@ All contributions must comply with [`deny.toml`](./deny.toml):
 
 - **100% Pure Rust & OS FFI Scope:** Do not introduce C/C++ `-sys` crates or FFI traps. `deny.toml` explicitly bans `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, and `yeslogic-fontconfig-sys`. Standard platform ABI and Wasm binding crates (`libc`, `winapi`, `js-sys`) are permitted only as thin transitive OS/Wasm bindings with zero C/C++ build toolchains.
 - **Dependency Hygiene:** Declare dependencies in the root [`Cargo.toml`](./Cargo.toml) with `default-features = false` and enable only the minimal Pure-Rust features required. Wildcard versions are denied.
-- **Permissive Licensing & Attribution:** Global allowed licenses are `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected. Whenever dependencies in `Cargo.lock` change, regenerate [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) using `python3 scripts/generate_third_party_licenses.py`.
+- **Permissive Licensing & Attribution:** Global allowed licenses are `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected. Whenever `Cargo.lock` changes, regenerate [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) with `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses`.
 - **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `[licenses.exceptions]` to `adblock` (behind the optional `web-engine/adblock` feature) and future `symphonia*` audio crates (Phase 6). Do not add `MPL-2.0` to the global `allow` list.
 - **Trusted Sources:** Only crates from `https://github.com/rust-lang/crates.io-index` are permitted in `Cargo.lock` (unknown registries and git dependencies are denied).
 - **External LLM Data-Sharing Boundary:** Features that expose page content, normalized bundles, or tool outputs to external LLM/MCP clients must respect Zero-Token Sleep (`WaitingForHuman`), fail-closed taint checks, and the disclosures in [`PRIVACY.md`](./PRIVACY.md).
@@ -142,8 +142,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # 6. Verify README.md, compliance docs, THIRD_PARTY_LICENSES.md, and PrivacyConfig defaults
-./scripts/check_docs_sync.sh
-python3 scripts/generate_third_party_licenses.py --check
+cargo test --manifest-path tools/repo-tool/Cargo.toml
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
 
 # 7. Verify Pure-Rust and license governance
 cargo deny check licenses bans sources
@@ -156,7 +157,7 @@ cargo audit
 
 ## 6. Human-Centric Quality Standards
 
-Technical builds alone are not sufficient for merge readiness. Every pull request must also meet these human-centric quality rules (enforced by `./scripts/check_docs_sync.sh` and `scripts/audit_repo_state.py`):
+Technical builds alone are not sufficient for merge readiness. Every pull request must also meet these human-centric quality rules (enforced by `tools/repo-tool` `check-docs-sync` and `audit-repo-state`):
 
 - **Doc Readability & Concise Core Guides:** Keep prose bullets and table rows in `README.md`, `AGENTS.md`, `docs/roadmap.md`, and `CONTRIBUTING.md` at or below 500 characters outside fenced code blocks and badge lines. Record granular PR-by-PR history in [`CHANGELOG.md`](./CHANGELOG.md), keeping at most 2 milestone `PR #NNN` citations in each core guide.
 - **Plain-Language CLI & UI Copy:** User-facing CLI banners, help text, and error messages in `crates/browser-app/src/main.rs` and UI prompts must use clear, plain language—never raw `{:?}` Debug output or stale `"Phase 1"` banners.

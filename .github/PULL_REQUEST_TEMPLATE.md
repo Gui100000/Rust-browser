@@ -14,7 +14,7 @@
 - [ ] **Tests & Lints:** `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo test -p web-engine --features adblock` pass cleanly.
 - [ ] **Doc Readability & Hygiene:** Core guides (`README.md`, `AGENTS.md`, `docs/roadmap.md`, `CONTRIBUTING.md`) stay concise (`<= 500`-char lines outside code blocks/badges, `<= 2` milestone PR citations per core guide) with granular PR history placed in `CHANGELOG.md`.
 - [ ] **Plain-Language CLI & UI Copy:** User-facing CLI banners, errors, and UI prompts use clear, plain-language copy without raw `{:?}` Debug formatting or stale phase labels.
-- [ ] **End-to-End UX Wiring:** Any new or modified desktop `ChromeRenderAction` / UI controls are wired end-to-end into `BrowserApp` and verified by `./scripts/check_docs_sync.sh`.
+- [ ] **End-to-End UX Wiring:** Any new or modified desktop `ChromeRenderAction` / UI controls are wired end-to-end into `BrowserApp` and verified by `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync`.
 
 ## Verification
 

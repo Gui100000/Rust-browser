@@ -57,7 +57,7 @@ Any future exception to the default Pure-Rust or permissive-license rules (for e
 1. **Feature-Gated Off by Default:** Must be isolated behind an opt-in Cargo feature that is **disabled** in default workspace builds and in `--no-default-features` mobile/portable builds.
 2. **Architecture Sign-Off via ADR:** Must be registered in the table below through a PR approved by Architecture (`JZkj9YHKRYk`).
 3. **Documented Pure-Rust Exit Criterion:** Must define a concrete, measurable replacement trigger for removing the exception when a Pure-Rust or permissive-licensed alternative matures.
-4. **Automated Verification:** Must pass `cargo deny check advisories licenses bans sources` and `python3 scripts/audit_repo_state.py`.
+4. **Automated Verification:** Must pass `cargo deny check advisories licenses bans sources` and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state`.
 
 | Exception ID | Crate(s) | Scope / Category | Feature Gate (Off by Default?) | Pure-Rust / Permissive Exit Criterion | Status |
 | --- | --- | --- | --- | --- | --- |
@@ -81,7 +81,7 @@ Any future exception to the default Pure-Rust or permissive-license rules (for e
 ### Positive
 - Eliminates cross-loop contradictions by establishing Architecture (`JZkj9YHKRYk`) as the single canonical owner of `deny.toml` policy.
 - Keeps default workspace builds and mobile portable builds 100% Pure Rust with zero C/C++ `-sys` crates and zero global `MPL-2.0` exposure.
-- Gives contributors and governance agents a deterministic, auditable admission process (plus automated verification via [`scripts/audit_repo_state.py`](../../scripts/audit_repo_state.py) and [`repo-state.json`](../../repo-state.json)).
+- Gives contributors and governance agents a deterministic, auditable admission process (plus automated verification via [`tools/repo-tool`](../../tools/repo-tool/Cargo.toml) and [`repo-state.json`](../../repo-state.json)).
 
 ### Negative / Trade-offs
 - Evaluating any future crate that requires a scoped license exception or temporary opt-in C FFI bridge requires an explicit ADR update before modifying `deny.toml`.
@@ -90,8 +90,8 @@ Any future exception to the default Pure-Rust or permissive-license rules (for e
 ## Verification
 
 - `cargo deny check advisories licenses bans sources`
-- `python3 scripts/audit_repo_state.py`
-- `python3 scripts/audit_repo_state.py --self-test`
-- `./scripts/check_docs_sync.sh`
+- `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state`
+- `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test`
+- `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync`
 - `cargo check --workspace && cargo test --workspace`
 - `cargo check -p browser-migrator --no-default-features`

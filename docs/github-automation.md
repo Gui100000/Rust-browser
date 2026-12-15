@@ -38,7 +38,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and `workflow_dis
 
 - Verifies required root documentation, community health, compliance, ADR, and crate `README.md` files exist.
 - Verifies all internal Markdown links (including `llms.txt` relative links) resolve cleanly inside the repository.
-- Verifies `.gitignore` excludes `vendor_reference/`, `THIRD_PARTY_LICENSES.md` is fresh (`scripts/generate_third_party_licenses.py --check`), and `./scripts/check_docs_sync.sh` passes.
+- Verifies `.gitignore` excludes `vendor_reference/`, `THIRD_PARTY_LICENSES.md` is fresh (`cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check`), and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync` passes.
 - Builds workspace rustdoc with `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
 - On `push` to `main` (and `workflow_dispatch`), writes a clean `target/doc/index.html` redirect to `browser_app/index.html` and uploads `target/doc` via `actions/upload-pages-artifact@v5`. A guarded `deploy-pages` job on `push` to `main` checks whether GitHub Pages is configured for GitHub Actions (`build_type == "workflow"`) before invoking `actions/deploy-pages@v5`, so CI never fails if GitHub Pages is not yet enabled on the repository.
 
@@ -63,10 +63,10 @@ Triggers on version tags matching `v*` (e.g., `v0.1.0`).
 ### 6. `alignment-audit.yml` — Post-Merge Alignment Audit
 Triggers on `push` to `main` and manual `workflow_dispatch`. Uses `actions/checkout@v7` with `fetch-depth: 0` (Git SHA-256 compatible with full commit history) to catch manifest, ban-list, and documentation drift automatically after merges:
 
-- Runs `python3 scripts/audit_repo_state.py --self-test` to verify the audit script's own ban-list, drift, and spec-scanning checks.
-- Runs `python3 scripts/audit_repo_state.py --require-git-history` to verify `repo-state.json` matches `Cargo.toml` workspace crates (9 crates including `browser-app-ffi`), `deny.toml` enforces all required bans (including `wasmtime` and `wasmtime-wasi`), `README.md` and `AGENTS.md` match the live crate count, and `repo-state.json` milestone commit metadata does not lag `main` by more than 3 commits.
+- Runs `cargo test --manifest-path tools/repo-tool/Cargo.toml` and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test` to verify the Pure-Rust audit tool's own ban-list, drift, and spec-scanning checks.
+- Runs `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --require-git-history` to verify `repo-state.json` matches `Cargo.toml` workspace crates (9 crates including `browser-app-ffi`), `deny.toml` enforces all required bans (including `wasmtime` and `wasmtime-wasi`), `README.md` and `AGENTS.md` match the live crate count, and `repo-state.json` milestone commit metadata does not lag `main` by more than 3 commits.
 - Verifies workflow hygiene across `.github/workflows/*.yml`, rejecting hardcoded `toolchain:` inputs, direct `dtolnay/rust-toolchain@*` / `@stable` tags (requiring `./.github/actions/setup-rust`), and deprecated Node 20 action majors.
-- Runs `./scripts/check_docs_sync.sh` to verify internal workspace dependency tables, CLI flags, compliance docs, `PrivacyConfig` defaults, and `THIRD_PARTY_LICENSES.md` freshness.
+- Runs `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync` to verify internal workspace dependency tables, CLI flags, compliance docs, `PrivacyConfig` defaults, and `THIRD_PARTY_LICENSES.md` freshness.
 
 ### 7. `repo-metadata-sync.yml` — Automated Repository Metadata & Social Preview Sync
 Triggers on `pull_request` and `push` to `main` when `.github/repo-metadata.json`, `.github/social-preview.png`, `.github/social-preview.svg`, or `.github/workflows/repo-metadata-sync.yml` changes, plus manual `workflow_dispatch`. Uses `actions/checkout@v7` (Git SHA-256 & Node 24 compatible), Python 3 standard library, and the preinstalled `gh` CLI (zero third-party Cargo, npm, or pip dependencies):

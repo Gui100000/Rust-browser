@@ -365,6 +365,7 @@ fn compute_fallback_layout(doc: &DomDocument, viewport: LayoutViewport) -> Layou
             dom_id: DomNodeId,
             start_y: f32,
             width: f32,
+            explicit_height: Option<f32>,
         },
     }
 
@@ -404,6 +405,7 @@ fn compute_fallback_layout(doc: &DomDocument, viewport: LayoutViewport) -> Layou
                         dom_id,
                         start_y,
                         width: node.computed_style.width_px.unwrap_or(viewport_width),
+                        explicit_height: node.computed_style.height_px,
                     });
                     for &child in node.children.iter().rev() {
                         stack.push(FallbackFrame::Enter {
@@ -432,8 +434,13 @@ fn compute_fallback_layout(doc: &DomDocument, viewport: LayoutViewport) -> Layou
                 dom_id,
                 start_y,
                 width,
+                explicit_height,
             } => {
-                let height = (cursor_y - start_y).max(24.0 * viewport.font_scale);
+                let content_height = (cursor_y - start_y).max(24.0 * viewport.font_scale);
+                let height = explicit_height
+                    .filter(|h| h.is_finite() && *h > 0.0)
+                    .map_or(content_height, |h| content_height.max(h));
+                cursor_y = cursor_y.max(start_y + height);
                 bounds.insert(
                     dom_id,
                     snap_bounding_box(
@@ -616,5 +623,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fallback_layout_honors_explicit_container_height_and_advances_cursor() {
+        let html = r#"<html><body>
+            <header style="width: 800px; height: 80px;"><h1>Header</h1></header>
+            <main style="width: 800px; height: 1800px;">
+                <input type="text" style="width: 400px; height: 40px;" />
+                <button style="width: 120px; height: 36px;">Search</button>
+            </main>
+            <footer style="width: 800px; height: 60px;"><p>Footer</p></footer>
+        </body></html>"#;
+        let doc = DomDocument::parse_html(html);
+        let bounds = compute_fallback_layout(&doc, LayoutViewport::from_dimensions(1280, 720));
+
+        let find_tag = |tag: &str| {
+            doc.nodes
+                .iter()
+                .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.tag_name == tag))
+                .expect("tag should exist")
+                .id
+        };
+
+        let header = bounds
+            .get(&find_tag("header"))
+            .expect("header should have layout bounds");
+        let main = bounds
+            .get(&find_tag("main"))
+            .expect("main should have layout bounds");
+        let footer = bounds
+            .get(&find_tag("footer"))
+            .expect("footer should have layout bounds");
+        let body = bounds
+            .get(&doc.body_or_root())
+            .expect("body should have layout bounds");
+
+        assert!((header.height - 80.0).abs() < 0.01);
+        assert!(
+            (main.y - 80.0).abs() < 0.01,
+            "main should start after header, got y={}",
+            main.y
+        );
+        assert!(
+            (main.height - 1800.0).abs() < 0.01,
+            "main should honor explicit 1800px height, got {}",
+            main.height
+        );
+        assert!(
+            footer.y >= main.y + main.height - 0.01,
+            "footer (y={}) must not overlap main (bottom={})",
+            footer.y,
+            main.y + main.height
+        );
+        assert!((footer.height - 60.0).abs() < 0.01);
+        assert!(
+            (body.height - 1940.0).abs() < 0.01,
+            "body height should span all containers, got {}",
+            body.height
+        );
     }
 }

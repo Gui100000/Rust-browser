@@ -2,7 +2,7 @@
 
 This document is the authoritative English roadmap for **Rust-browser** (`Gui100000/Rust-browser`), defining explicit entry and exit gates for Phases 1 through 6.
 
-> **Current Status:** **Phases 1–2** are **Implemented on `main`**, and core foundations for **Phases 3–5** (9-crate modularization, stdio/HTTP MCP & CDP WebSocket servers, opt-in `web-engine/net` + Brotli/charset, `vello_cpu`+`parley` CSS rendering, `gui-wgpu` + AccessKit/keyboard router, C-ABI FFI + Android `AccessibilityNodeProvider` shell) are **Merged on `main`**. GPU viewport, `rmcp`, scrapers, iOS shell, and **Phase 6** ML remain **Planned**. See [`CHANGELOG.md`](../CHANGELOG.md).
+> **Current Status:** **Phases 1–2** are **Implemented on `main`**, and **Phases 3–5** core foundations (9-crate modularization, live stdio/HTTP MCP & CDP WS CLI, opt-in `browser-app` `net`/`persistence`/`desktop-keyring`/`media`, `vello_cpu`+`parley` CSS, `gui-wgpu` + AccessKit, C-ABI FFI + Android shell, and adversarial QA) are **Merged on `main`**. GPU viewport, `rmcp`, scrapers, iOS shell, and **Phase 6** ML remain **Planned**. See [`CHANGELOG.md`](../CHANGELOG.md).
 
 ---
 
@@ -83,7 +83,8 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
   - Modularized all 9 crates to `<1,000` production lines per module with zero production `.unwrap()`/`.expect()`/`panic!()`, keeping `Cargo Deny` green across all features.
 - **MCP Orchestration, Sans-I/O Governance, WASI & Multi-Agent Bridge (`web-engine`, `agent-mcp`, `browser-app`):**
   - Sans-I/O `GovernanceCore` powering `SharedStateOrchestrator` and 100%-parity per-tab `AsyncSharedStateOrchestrator` with fine-grained lock splitting and off-lock preparation.
-  - Pure-Rust zero-dependency JSON-RPC 2.0 / MCP `2026-07-28` stdio server (`stdio_transport.rs`) wired into `browser-app` CLI, plus hardened loopback Streamable-HTTP MCP (`http_transport/`) and RFC 6455 CDP WebSocket (`cdp_server/`) servers with resource subscriptions.
+  - Pure-Rust zero-dependency JSON-RPC 2.0 / MCP `2026-07-28` stdio (`--mcp-stdio`), loopback Streamable-HTTP MCP (`--mcp-http <ADDR>`), and RFC 6455 CDP WebSocket (`--remote-debugging-port <PORT>`) servers wired live into `browser-app` (`live_transports.rs`) with resource subscriptions.
+  - Opt-in `browser-app` runtime features (`net` with `TlsProviderProfile` TLS gating, `persistence` with `redb` tab storage, `desktop-keyring` OS keyring vault, and `media` Symphonia audio decoding) wired end-to-end with black-box CLI and feature integration tests.
   - Pure-Rust `WasmiWasiSandbox` wired end-to-end in `browser-app`, plus MCP `2026-07-28` handoff tickets, Zero-Token Sleep `HandoffWaitGate`, unified `BrowserApp` moderation/translation orchestration, and `Arc<SemanticGraph>` rollback checkpoints.
   - Hardened `MultiAgentBridge` (text-only chat controls, 10k-char cap, 1 msg/sec rate limit, spam bans, trust clamping, `ActorIdentity` binding, secret redaction, Unicode bidi/zero-width rejection) and fail-closed `SessionHandoffWorkspace::save_packet`.
   - Opt-in 100% Pure-Rust HTTP/1.1 & HTTPS transport layer (`web-engine/src/net/`, `feature = "net"` with `rustls 0.23` + `rustls-rustcrypto` + `webpki-roots`, SSRF/DNS-rebinding protection, bounded `miniz_oxide` + Brotli decompression, and `encoding_rs` charset-aware HTML decoding).
@@ -94,7 +95,7 @@ This document is the authoritative English roadmap for **Rust-browser** (`Gui100
 - **Security, Compliance, Browsing Stores & Adversarial QA (`browser-core`, `agent-mcp`, `browser-app`):**
   - Non-pausable `AuditSink`/`FileAuditSink`, `AgentDisclosure`, `RightsPolicyEvaluator` (`robots.txt`/TDM opt-out), BYOK `ApiKeyVault`/`TaintGuardedVault`, opt-in `redb`/OS keyring persistence, and Pure-Rust `TlsProviderProfile` ([ADR 0005](./adr/0005-tls-crypto-provider-policy.md)).
   - Per-tab navigation history, hardened `BookmarkStore`/`BrowsingHistoryStore`/`DownloadRegistry`, segmented `action_log/`, granular pre-auth/OAuth with bidirectional 1,000-char messages, `TabContextMode::DualIsolated` default ON, and WASI/terminal HITL boundaries.
-  - Hardened IPv6 SSRF classifiers in `browser-core` and `web-engine`, refreshed built-in Modern Web Guidance `SKILL.md` profiles, and adversarial security suites across all 9 crates (including HTTP MCP/CDP, `media-describer` OCR/candle, and `browser-core` persistence/keyring/vault).
+  - Hardened IPv6 SSRF classifiers in `browser-core` and `web-engine`, refreshed built-in Modern Web Guidance `SKILL.md` profiles, and adversarial security/regression suites across all 9 crates (including HTTP MCP/CDP, OCR/candle, persistence/keyring/vault, Symphonia codecs, WAL/scraper, FFI `SetValue`, `browser-ui` a11y/focus-trap, and `web-engine` CSS/AccName).
 
 ### Remaining Planned Scope
 - Wire concrete `rmcp` v2.2+ transport in `agent-mcp` alongside the Pure-Rust stdio and loopback Streamable-HTTP MCP servers, and expose headless CLI/HTTP Web Search Grounding (`GroundingEndpoint`).

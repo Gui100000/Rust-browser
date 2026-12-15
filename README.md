@@ -12,7 +12,7 @@ A **100% Pure Rust** (Rust 2024, zero C/C++ `-sys` crates) AI-native hybrid brow
 
 - **Core & Engine Leaves:** `browser-core` (policies, taint firewall, Zero-Token Sleep, BYOK vault, pre-auth/OAuth, dual tab context, action logs, browsing stores, rights, WASI/terminal HITL) and `web-engine` (`html5ever`, CSS `@media`, `taffy`, worker-thread `boa_engine`, `wasmi 2.0`, optional `adblock`/`net`, CPU PNG/SoM, video capture, Pure-Rust translation).
 - **Domain & Orchestration:** `file-normalizer` (4-channel bundles, 100% indentation, `exact_copy`, converter/editor, metadata inspector, `tantivy` BM25), `media-describer` (site description & Phase 6 ML boundary), `agent-mcp` (sans-I/O `GovernanceCore`, sync/async MCP/CDP/grounding, stdio transport, rollback, multi-agent bridge), `browser-migrator` (SQLite B-tree, encrypted JSON, HTML/CSV, `desktop/`), and `browser-ui` (controls, drawers, AccessKit `0.25.2`, opt-in `gui-wgpu`).
-- **App & Mobile FFI:** `browser-app` (embeddable runtime consolidating engine and subsystems into `SharedStateOrchestrator<PureRustWebEngine>` with `HostBridgeState`, opt-in `gui-wgpu` desktop loop, `--mcp-stdio` CLI, `DesktopOsTerminalRunner`, and TLS policy) and `browser-app-ffi` (panic-safe C-ABI FFI bridge & C99 header for Desktop, Android APK shell, and iOS).
+- **App & Mobile FFI:** `browser-app` (embeddable runtime consolidating engine and subsystems into `SharedStateOrchestrator<PureRustWebEngine>` with `HostBridgeState`, opt-in `gui-wgpu` desktop loop, `--mcp-stdio`/`--mcp-http`/`--remote-debugging-port` CLI, opt-in `net`/`persistence`/`desktop-keyring`/`media` features, `DesktopOsTerminalRunner`, and TLS policy) and `browser-app-ffi` (panic-safe C-ABI FFI bridge & C99 header for Desktop, Android APK shell, and iOS).
 
 ### Quickstart (Runnable Today on `main`)
 
@@ -34,15 +34,18 @@ cargo run -p browser-app -- --mcp-http 127.0.0.1:8787 --dry-run
 cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
-# 3. Verify mobile/portable builds (--no-default-features) and governance sync
+# 3. Enable opt-in Pure-Rust runtime features (`net`, `persistence`, `desktop-keyring`, `media`)
+cargo run -p browser-app --features net,persistence,desktop-keyring,media -- --headless --dry-run
+
+# 4. Verify mobile/portable builds (--no-default-features) and governance sync
 cargo test -p browser-app-ffi --no-default-features
 python3 scripts/audit_repo_state.py
 ./scripts/check_docs_sync.sh
 ```
 
 > **Current Workspace Status (Phases 1–2 Implemented; Phases 3–5 Foundations Merged on `main`; Phase 6 Planned):**
-> - **Implemented on `main`:** 9-crate Rust 2024 (`1.100.1`) Pure-Rust workspace (`<1,000` prod lines/module, zero prod panics, `Cargo Deny` green) with `PureRustWebEngine` (`vello_cpu`+`parley` CSS, Brotli/`encoding_rs`, W3C AccName/`lang`), `file-normalizer`, `agent-mcp` (stdio, HTTP MCP & CDP WS), opt-in `gui-wgpu` + AccessKit/keyboard router, `browser-app-ffi` + Android `AccessibilityNodeProvider` shell, and adversarial QA suites. See [`CHANGELOG.md`](./CHANGELOG.md).
-> - **Planned (Behind Clean Traits):** Concrete `rmcp` transport (Phase 3), `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `browser-app/net` runtime TLS gate & live Headless <-> GUI window attach/detach (Phase 4), TOML/desktop profile scrapers, OS keyring decryption & iOS Swift/VoiceOver host shell wrapper (Phase 5), and local multimodal ML backends (`candle`/`symphonia`, Phase 6).
+> - **Implemented on `main`:** 9-crate Rust 2024 (`1.100.1`) Pure-Rust workspace (`<1,000` prod lines/module, zero prod panics, `Cargo Deny` green) with `PureRustWebEngine` (`vello_cpu`+`parley` CSS, Brotli/`encoding_rs`, W3C AccName/`lang`), `file-normalizer`, `agent-mcp`, `browser-app` live loopback MCP/CDP & opt-in `net`/`persistence`/`desktop-keyring`/`media`, `gui-wgpu` + AccessKit, `browser-app-ffi` + Android shell, and adversarial QA suites. See [`CHANGELOG.md`](./CHANGELOG.md).
+> - **Planned (Behind Clean Traits):** Concrete `rmcp` transport (Phase 3), `anyrender_vello`/`blitz-dom` GPU web viewport rendering & live Headless <-> GUI window attach/detach (Phase 4), TOML/desktop profile scrapers, OS keyring decryption & iOS Swift/VoiceOver host shell wrapper (Phase 5), and local multimodal ML backends (`candle`/`symphonia`, Phase 6).
 
 ---
 
@@ -130,7 +133,7 @@ The workspace is structured as a strict **Directed Acyclic Graph (DAG)** with **
 | `crates/browser-migrator` | `browser-core` | Portable JSON migration (`JsonPortableMigrator`), Argon2id+XChaCha20Poly1305 encrypted exports (`portable/`), Netscape HTML/CSV, read-only SQLite 3 B-tree parser (`sqlite_reader/`), and `desktop-profiles` scraping (`desktop/`; TOML planned Phase 5). | `#![forbid(unsafe_code)]`; compiles cleanly with `--no-default-features` for mobile; zero `toml` dependency currently. |
 | `crates/browser-ui` | `browser-core` | Browsing controls, pre-auth prompts, dual tab context, translation & multi-agent moderation UI, AI inspector/rollback, action log viewer, responsive Landscape/Portrait layouts, AccessKit `0.25.2`, `UiHost` boundary, and opt-in `gui-wgpu` `WgpuEguiUiHost` ([ADR 0004](./docs/adr/0004-gui-gpu-stack-alignment.md)). | `#![forbid(unsafe_code)]`; default build (`default = []`) stays decoupled from concrete GPU/GUI toolkits (`gui-wgpu` opt-in). |
 | `crates/agent-mcp` | `browser-core`, `file-normalizer`, `web-engine` | Sans-I/O `GovernanceCore`, sync/async orchestrators, zero-dep JSON-RPC 2.0 / MCP `2026-07-28` stdio server, `WasmiWasiSandbox`, handoff tickets & `HandoffWaitGate`, rollback journal, hardened `MultiAgentBridge`, `SessionHandoffWorkspace`, CDP, and grounding. | `#![forbid(unsafe_code)]`; enforces Zero-Token Sleep, circuit breaker, and fail-closed taint checks; `rmcp` planned Phase 3. |
-| `crates/browser-app` | `agent-mcp`, `browser-core`, `browser-migrator`, `browser-ui`, `file-normalizer`, `media-describer`, `web-engine` | Embeddable `BrowserApp` consolidating `SharedStateOrchestrator<PureRustWebEngine>` & `HostBridgeState`, `gui-wgpu` desktop loop, `--mcp-stdio` CLI, WASI/terminal runners, `FileAuditSink`, and TLS policy ([ADR 0005](./docs/adr/0005-tls-crypto-provider-policy.md)). | `#![forbid(unsafe_code)]`; `--no-default-features` clean; GPU viewport planned Phase 4. |
+| `crates/browser-app` | `agent-mcp`, `browser-core`, `browser-migrator`, `browser-ui`, `file-normalizer`, `media-describer`, `web-engine` | Embeddable `BrowserApp` (`SharedStateOrchestrator`, `HostBridgeState`), `gui-wgpu`, stdio/HTTP MCP & CDP CLI, opt-in `net`/`persistence`/`desktop-keyring`/`media`, WASI/terminal, `FileAuditSink`, and [ADR 0005](./docs/adr/0005-tls-crypto-provider-policy.md) TLS. | `#![forbid(unsafe_code)]`; `--no-default-features` clean; GPU viewport planned Phase 4. |
 | `crates/browser-app-ffi` | `browser-app`, `browser-core`, `browser-ui` | Panic-safe C-ABI FFI bridge (`rlib`, `staticlib`, `cdylib`) and C99 header (`include/browser_app_ffi.h`) for Desktop, Android (`arm64-v8a` APK shell in `android/`), and iOS host shells (tabs, viewport, handoff, pre-auth, dual context, translation, WCAG 2.2 snapshots). | `unsafe` confined strictly to validated `extern "C"` entrypoints wrapped in `catch_unwind`; defaults to `default = []`. |
 
 ---
@@ -217,8 +220,18 @@ cargo run -p browser-app -- --mcp-stdio --mcp-framing ndjson
 cargo run -p browser-app -- --mcp-stdio --mcp-framing content-length
 
 # - Pure-Rust loopback Streamable-HTTP MCP 2026-07-28 (--mcp-http <ADDR>) and CDP WebSocket (--remote-debugging-port <PORT>):
+#   Binds strictly to loopback addresses; omit `--dry-run` to keep serving live HTTP MCP or CDP discovery + WebSocket connections.
+cargo run -p browser-app -- --mcp-http 127.0.0.1:8787
 cargo run -p browser-app -- --mcp-http 127.0.0.1:8787 --dry-run
+cargo run -p browser-app -- --remote-debugging-port 9222
 cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
+
+# - Opt-in `browser-app` Cargo features:
+#   `net` (Pure-Rust rustls-rustcrypto HTTPS/TLS), `persistence` (redb tab store),
+#   `desktop-keyring` (OS keyring API key vault), and `media` (Symphonia audio decoding):
+cargo run -p browser-app --features net -- --headless --dry-run
+cargo run -p browser-app --features persistence,desktop-keyring,media -- --headless --dry-run
+cargo test -p browser-app --features net,persistence,desktop-keyring,media --test live_features
 
 # - Opt-in desktop HITL terminal allowlisted working directory (--terminal-workdir <PATH>, requires desktop-profiles):
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 253,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #253 (f0483f1, including PR #249-#253: governance/doc sync (#249), desktop full-feature build-artifacts workflow (#250), Android Gradle mirror/retry (#251), Unix-only browser-app test import gating (#252), and aapt2 minSdkVersion badging fix (#253)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 256,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #256 (5371f3e2, including PR #254-#257: Pure-Rust zero-dependency tools/repo-tool replacing Python/Shell scripts (#254), Phase (c) live Red-Team binary stress tests & CLI path/bidi validation hardening (#255), LOOPED_AGENT_HANDOFF_SKILL_MD v3.0.0 refresh (#257), and built-in Modern Web Guidance SKILL.md v3.0.0 refresh (#256)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

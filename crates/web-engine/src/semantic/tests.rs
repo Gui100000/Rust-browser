@@ -1,6 +1,6 @@
 use super::*;
 use crate::dom::{DomDocument, MAX_DOM_DEPTH};
-use crate::layout::compute_layout;
+use crate::layout::{LayoutBoundsMap, compute_layout};
 
 fn sample_node(id: u64, role: AriaRole, text: &str) -> SemanticNode {
     SemanticNode {
@@ -995,4 +995,226 @@ fn warm_cache_2000_node_diff_prunes_unchanged_subtrees_with_fallback_parity() {
     // Visited: 1 root + 5 dirty branches + 100 dirty leaves = 106.
     // Pruned: 15 untouched branches + 5 * 79 untouched leaves = 410.
     assert_eq!(stats_pair(stats), (106, 410));
+}
+
+#[test]
+fn preserves_html_and_inline_lang_attributes_with_whitespace_fallback() {
+    // 1. `<html lang>` applies to root SemanticNode when `<body>` has no `lang`,
+    //    and inline `<span lang>` wrappers are preserved instead of hoisted away.
+    let html = r#"<html lang="  en-US  "><head><title>Lang Test</title></head><body>
+        <p>Hello <span lang=" fr "><em>Bonjour</em></span> world</p>
+        <span lang="   "><span>Whitespace Wrapper</span></span>
+    </body></html>"#;
+    let doc = DomDocument::parse_html(html);
+    let bounds = compute_layout(&doc, 1280, 720);
+    let graph = extract_semantic_graph_from_dom("https://lang.example", &doc, &bounds);
+
+    let root_id = graph.root_id.expect("root_id should exist");
+    let root = &graph.nodes[&root_id];
+    assert_eq!(
+        root.attributes.get("lang").map(String::as_str),
+        Some("en-US")
+    );
+
+    let fr_span = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("lang").map(String::as_str) == Some("fr"))
+        .expect("inline <span lang=\"fr\"> wrapper must be preserved");
+    assert!(!fr_span.children.is_empty());
+
+    assert!(
+        !graph.nodes.values().any(|n| n
+            .attributes
+            .get("lang")
+            .is_some_and(|v| v.trim().is_empty())),
+        "whitespace-only lang attributes must not be retained"
+    );
+    // Ensure `select_all_exact_text` behavior via `body_or_root()` is untouched.
+    assert!(doc.select_all_exact_text().contains("Bonjour"));
+
+    // 2. Non-empty `<body lang>` takes precedence over `<html lang>`.
+    let body_override_html = r#"<html lang="en"><body lang="de"><p>Hallo</p></body></html>"#;
+    let doc_override = DomDocument::parse_html(body_override_html);
+    let graph_override = extract_semantic_graph_from_dom(
+        "https://lang.example/de",
+        &doc_override,
+        &LayoutBoundsMap::new(),
+    );
+    let root_override = &graph_override.nodes[&graph_override.root_id.expect("root_id")];
+    assert_eq!(
+        root_override.attributes.get("lang").map(String::as_str),
+        Some("de")
+    );
+
+    // 3. Whitespace-only `<body lang="   ">` falls back to `<html lang="es">`.
+    let ws_body_html = r#"<html lang="es"><body lang="   "><p>Hola</p></body></html>"#;
+    let doc_ws_body = DomDocument::parse_html(ws_body_html);
+    let graph_ws_body = extract_semantic_graph_from_dom(
+        "https://lang.example/es",
+        &doc_ws_body,
+        &LayoutBoundsMap::new(),
+    );
+    let root_ws_body = &graph_ws_body.nodes[&graph_ws_body.root_id.expect("root_id")];
+    assert_eq!(
+        root_ws_body.attributes.get("lang").map(String::as_str),
+        Some("es")
+    );
+
+    // 4. Whitespace-only `<html lang="   ">` leaves root without `lang`.
+    let ws_html = r#"<html lang="   "><body><p>Neutral</p></body></html>"#;
+    let doc_ws = DomDocument::parse_html(ws_html);
+    let graph_ws = extract_semantic_graph_from_dom(
+        "https://lang.example/none",
+        &doc_ws,
+        &LayoutBoundsMap::new(),
+    );
+    let root_ws = &graph_ws.nodes[&graph_ws.root_id.expect("root_id")];
+    assert!(!root_ws.attributes.contains_key("lang"));
+}
+
+#[test]
+fn resolves_aria_labelledby_and_describedby_with_cycle_guards() {
+    let html = r#"<html><body>
+        <span id="lbl-first">Billing</span>
+        <span id="lbl-second" hidden>Address</span>
+        <input id="addr" type="text" aria-labelledby="lbl-first missing lbl-second"
+               aria-label="Fallback Label" placeholder="Ignored"
+               aria-describedby="desc-1 desc-2" />
+        <p id="desc-1">Enter street and number.</p>
+        <p id="desc-2" hidden>PO boxes are not supported.</p>
+
+        <button id="self-ref" aria-labelledby="self-ref" aria-describedby="self-ref">Self Button</button>
+        <div id="cyc-a" role="button" aria-labelledby="cyc-b" aria-describedby="cyc-b">Alpha</div>
+        <div id="cyc-b" role="button" aria-labelledby="cyc-a" aria-describedby="cyc-a">Beta</div>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let graph =
+        extract_semantic_graph_from_dom("https://accname.example", &doc, &LayoutBoundsMap::new());
+
+    let addr = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("addr"))
+        .expect("addr input should exist");
+    assert_eq!(addr.text, "Billing Address");
+    assert_eq!(
+        addr.attributes.get("aria-description").map(String::as_str),
+        Some("Enter street and number. PO boxes are not supported.")
+    );
+
+    let self_ref = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("self-ref"))
+        .expect("self-ref button should exist");
+    assert_eq!(self_ref.text, "Self Button");
+    assert!(!self_ref.attributes.contains_key("aria-description"));
+
+    let cyc_a = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("cyc-a"))
+        .expect("cyc-a should exist");
+    let cyc_b = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("cyc-b"))
+        .expect("cyc-b should exist");
+    assert_eq!(cyc_a.text, "Beta");
+    assert_eq!(
+        cyc_a.attributes.get("aria-description").map(String::as_str),
+        Some("Beta")
+    );
+    assert_eq!(cyc_b.text, "Alpha");
+    assert_eq!(
+        cyc_b.attributes.get("aria-description").map(String::as_str),
+        Some("Alpha")
+    );
+}
+
+#[test]
+fn resolves_label_for_wrapping_label_fieldset_legend_table_caption_and_title_fallback() {
+    let html = r#"<html><body>
+        <label for="email-input">Work Email</label>
+        <input id="email-input" type="email" placeholder="you@corp.example" title="Email tooltip" />
+
+        <label>Account Bio <textarea id="bio-input">Current user bio text</textarea> (public)</label>
+        <label>Region <select id="region-select"><option>US</option><option>EU</option></select></label>
+        <label for="other-id">Wrong Label <input id="unmatched-input" type="text" title="Fallback Title" /></label>
+
+        <fieldset>
+            <legend>Shipping Preferences</legend>
+            <input id="gift-opt" type="checkbox" title="Gift wrap" />
+        </fieldset>
+
+        <table>
+            <caption>Quarterly Revenue</caption>
+            <tr><th>Q1</th><td>100</td></tr>
+        </table>
+
+        <input id="title-only" type="text" placeholder="   " value="   " title="Search query" />
+        <button id="icon-btn" title="Close dialog"></button>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let graph =
+        extract_semantic_graph_from_dom("https://forms.example", &doc, &LayoutBoundsMap::new());
+
+    let email = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("email-input"))
+        .expect("email input should exist");
+    assert_eq!(email.text, "Work Email");
+
+    let bio = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("bio-input"))
+        .expect("bio textarea should exist");
+    assert_eq!(bio.text, "Account Bio (public)");
+
+    let region = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("region-select"))
+        .expect("region select should exist");
+    assert_eq!(region.text, "Region");
+
+    let unmatched = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("unmatched-input"))
+        .expect("unmatched input should exist");
+    assert_eq!(unmatched.text, "Fallback Title");
+
+    let fieldset = graph
+        .nodes
+        .values()
+        .find(|n| n.text == "Shipping Preferences" && !n.children.is_empty())
+        .expect("fieldset should be preserved with legend accessible name");
+    assert_eq!(fieldset.text, "Shipping Preferences");
+
+    let table = graph
+        .nodes
+        .values()
+        .find(|n| n.role == AriaRole::Table)
+        .expect("table should exist");
+    assert_eq!(table.text, "Quarterly Revenue");
+
+    let title_only = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("title-only"))
+        .expect("title-only input should exist");
+    assert_eq!(title_only.text, "Search query");
+
+    let icon_btn = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("icon-btn"))
+        .expect("icon-btn should exist");
+    assert_eq!(icon_btn.text, "Close dialog");
 }

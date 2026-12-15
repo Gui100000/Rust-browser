@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::dom::{DomDocument, DomNodeData, DomNodeId, ElementData, MAX_DOM_DEPTH};
 use crate::layout::LayoutBoundsMap;
 
 use super::{AriaRole, NodeId, SemanticGraph, SemanticNode};
+
+/// Maximum recursion depth for resolving `aria-labelledby` / `aria-describedby` IDREF chains.
+const MAX_IDREF_DEPTH: usize = 16;
 
 /// Essential interactive & ARIA attributes retained in the compact semantic graph.
 const ESSENTIAL_ATTRS: &[&str] = &[
@@ -24,7 +27,60 @@ const ESSENTIAL_ATTRS: &[&str] = &[
     "role",
     "title",
     "tabindex",
+    "lang",
 ];
+
+/// Precomputed per-document indices for W3C AccName IDREF and `<label for="...">` lookups.
+struct AccNameIndex<'a> {
+    by_id: HashMap<&'a str, DomNodeId>,
+    labels_for: HashMap<&'a str, String>,
+}
+
+impl<'a> AccNameIndex<'a> {
+    fn build(doc: &'a DomDocument) -> Self {
+        let mut by_id = HashMap::new();
+        let mut label_targets: Vec<(&'a str, DomNodeId)> = Vec::new();
+
+        for node in &doc.nodes {
+            let DomNodeData::Element(el) = &node.data else {
+                continue;
+            };
+            if let Some(id) = el.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                by_id.entry(id).or_insert(node.id);
+            }
+            if el.tag_name == "label"
+                && !node.is_hidden_for_agent()
+                && let Some(target_id) = el.attr("for").map(str::trim).filter(|s| !s.is_empty())
+            {
+                label_targets.push((target_id, node.id));
+            }
+        }
+
+        let mut labels_for: HashMap<&'a str, String> = HashMap::new();
+        for (target_id, label_dom_id) in label_targets {
+            let exclude_dom_id = by_id.get(target_id).copied();
+            let text = collapse_whitespace(&collect_visible_text_excluding(
+                doc,
+                label_dom_id,
+                exclude_dom_id,
+            ));
+            if text.is_empty() {
+                continue;
+            }
+            labels_for
+                .entry(target_id)
+                .and_modify(|existing| {
+                    if !existing.is_empty() {
+                        existing.push(' ');
+                    }
+                    existing.push_str(&text);
+                })
+                .or_insert(text);
+        }
+
+        Self { by_id, labels_for }
+    }
+}
 
 /// Extracts a compact [`SemanticGraph`] with ARIA roles, accessible names, essential attributes,
 /// parent-child relationships, and optional layout bounding boxes from a parsed [`DomDocument`].
@@ -36,11 +92,31 @@ pub fn extract_semantic_graph_from_dom(
 ) -> SemanticGraph {
     let title = doc.title().unwrap_or_else(|| format!("Page: {url}"));
     let mut graph = SemanticGraph::new(url, title);
+    let acc_index = AccNameIndex::build(doc);
 
     let root_dom_id = doc.body_or_root();
     let mut next_id = 1_u64;
-    let roots = extract_subtree(doc, root_dom_id, bounds, &mut next_id, &mut graph);
+    let roots = extract_subtree(
+        doc,
+        &acc_index,
+        root_dom_id,
+        bounds,
+        &mut next_id,
+        &mut graph,
+    );
     graph.root_id = roots.first().copied();
+    if let Some(root_id) = graph.root_id
+        && let Some(root_node) = graph.nodes.get_mut(&root_id)
+        && root_node
+            .attributes
+            .get("lang")
+            .is_none_or(|v| v.trim().is_empty())
+        && let Some(html_lang) = html_document_lang(doc)
+    {
+        root_node
+            .attributes
+            .insert("lang".to_owned(), html_lang.to_owned());
+    }
     graph.focused_id = graph
         .nodes
         .values()
@@ -50,8 +126,38 @@ pub fn extract_semantic_graph_from_dom(
     graph
 }
 
+fn html_document_lang(doc: &DomDocument) -> Option<&str> {
+    for node in &doc.nodes {
+        if let DomNodeData::Element(el) = &node.data
+            && el.tag_name == "html"
+        {
+            return el.attr("lang").map(str::trim).filter(|s| !s.is_empty());
+        }
+    }
+    None
+}
+
+fn is_semantic(el: &ElementData, role: &AriaRole) -> bool {
+    *role != AriaRole::Generic
+        || matches!(el.tag_name.as_str(), "canvas" | "fieldset")
+        || el.attr("aria-label").is_some()
+        || el
+            .attr("aria-labelledby")
+            .is_some_and(|v| !v.trim().is_empty())
+        || el
+            .attr("aria-describedby")
+            .is_some_and(|v| !v.trim().is_empty())
+        || el.attr("aria-live").is_some()
+        || el.attr("role").is_some()
+        || el.attr("id").is_some()
+        || el.attr("data-testid").is_some()
+        || el.attr("tabindex").is_some()
+        || el.attr("lang").is_some_and(|v| !v.trim().is_empty())
+}
+
 fn extract_subtree(
     doc: &DomDocument,
+    acc_index: &AccNameIndex<'_>,
     root_dom_id: DomNodeId,
     bounds: &LayoutBoundsMap,
     next_id: &mut u64,
@@ -114,20 +220,13 @@ fn extract_subtree(
                         }
 
                         let role = AriaRole::from_html_element(el);
-                        let is_semantic = role != AriaRole::Generic
-                            || el.tag_name == "canvas"
-                            || el.attr("aria-label").is_some()
-                            || el.attr("aria-live").is_some()
-                            || el.attr("role").is_some()
-                            || el.attr("id").is_some()
-                            || el.attr("data-testid").is_some()
-                            || el.attr("tabindex").is_some();
+                        let semantic = is_semantic(el, &role);
 
                         // Collect direct text owned by this element (not descendant elements).
                         let direct_text =
                             direct_element_text(doc, dom_id, role == AriaRole::CodeBlock);
 
-                        if !is_semantic && direct_text.is_empty() {
+                        if !semantic && direct_text.is_empty() {
                             // Transparent structural wrapper (`<div>`/`<span>` with no semantics or direct text):
                             // hoist semantic children to keep the graph compact.
                             if depth < MAX_DOM_DEPTH {
@@ -188,8 +287,9 @@ fn extract_subtree(
             } => {
                 let child_ids = accum.pop().unwrap_or_default();
                 if let Some(DomNodeData::Element(el)) = doc.node(dom_id).map(|n| &n.data) {
-                    let accessible_text = accessible_name(doc, dom_id, el, &role, &direct_text);
-                    let attributes = extract_essential_attributes(el);
+                    let accessible_text =
+                        accessible_name(doc, acc_index, dom_id, el, &role, &direct_text);
+                    let attributes = extract_essential_attributes(doc, acc_index, dom_id, el);
                     graph.upsert_node(SemanticNode {
                         id: my_id,
                         role,
@@ -228,13 +328,43 @@ fn direct_element_text(doc: &DomDocument, dom_id: DomNodeId, preserve_ws: bool) 
 
 fn accessible_name(
     doc: &DomDocument,
+    acc_index: &AccNameIndex<'_>,
     dom_id: DomNodeId,
     el: &ElementData,
     role: &AriaRole,
     direct_text: &str,
 ) -> String {
+    let mut visited = HashSet::new();
+    visited.insert(dom_id);
+    if let Some(labelled_by) = el.attr("aria-labelledby") {
+        let resolved = resolve_idref_text(doc, acc_index, labelled_by, &mut visited, 1);
+        if !resolved.is_empty() {
+            return resolved;
+        }
+    }
     if let Some(aria_label) = el.attr("aria-label").filter(|s| !s.trim().is_empty()) {
         return aria_label.trim().to_owned();
+    }
+    if let Some(id) = el.attr("id").map(str::trim).filter(|s| !s.is_empty())
+        && let Some(label_text) = acc_index.labels_for.get(id)
+        && !label_text.is_empty()
+    {
+        return label_text.clone();
+    }
+    if is_labelable_control(el, role)
+        && let Some(label_text) = wrapping_label_text(doc, dom_id, el)
+    {
+        return label_text;
+    }
+    if el.tag_name == "fieldset"
+        && let Some(legend) = first_child_element_text(doc, dom_id, "legend")
+    {
+        return legend;
+    }
+    if (el.tag_name == "table" || *role == AriaRole::Table)
+        && let Some(caption) = first_child_element_text(doc, dom_id, "caption")
+    {
+        return caption;
     }
     if *role == AriaRole::CodeBlock {
         return doc.collect_visible_text(dom_id);
@@ -263,21 +393,254 @@ fn accessible_name(
     if !direct_text.is_empty() {
         return direct_text.to_owned();
     }
-    if let Some(placeholder) = el.attr("placeholder") {
+    if let Some(placeholder) = el.attr("placeholder").filter(|s| !s.trim().is_empty()) {
         return placeholder.trim().to_owned();
     }
-    if let Some(val) = el.attr("value") {
+    if let Some(val) = el.attr("value").filter(|s| !s.trim().is_empty()) {
         return val.trim().to_owned();
+    }
+    if let Some(title) = el.attr("title").filter(|s| !s.trim().is_empty()) {
+        return title.trim().to_owned();
     }
     String::new()
 }
 
-fn extract_essential_attributes(el: &ElementData) -> BTreeMap<String, String> {
+fn resolve_aria_describedby(
+    doc: &DomDocument,
+    acc_index: &AccNameIndex<'_>,
+    dom_id: DomNodeId,
+    el: &ElementData,
+) -> Option<String> {
+    let described_by = el.attr("aria-describedby")?;
+    let mut visited = HashSet::new();
+    visited.insert(dom_id);
+    let resolved = resolve_idref_text(doc, acc_index, described_by, &mut visited, 1);
+    if resolved.is_empty() {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
+fn resolve_idref_text(
+    doc: &DomDocument,
+    acc_index: &AccNameIndex<'_>,
+    idrefs: &str,
+    visited: &mut HashSet<DomNodeId>,
+    depth: usize,
+) -> String {
+    if depth > MAX_IDREF_DEPTH {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for id in idrefs.split_whitespace() {
+        let Some(&target_id) = acc_index.by_id.get(id) else {
+            continue;
+        };
+        if !visited.insert(target_id) {
+            continue;
+        }
+        let text = referenced_node_text(doc, acc_index, target_id, visited, depth);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.join(" ")
+}
+
+fn referenced_node_text(
+    doc: &DomDocument,
+    acc_index: &AccNameIndex<'_>,
+    target_id: DomNodeId,
+    visited: &mut HashSet<DomNodeId>,
+    depth: usize,
+) -> String {
+    let Some(node) = doc.node(target_id) else {
+        return String::new();
+    };
+    let DomNodeData::Element(el) = &node.data else {
+        return String::new();
+    };
+    if matches!(
+        el.tag_name.as_str(),
+        "script" | "style" | "noscript" | "template"
+    ) {
+        return String::new();
+    }
+    if depth < MAX_IDREF_DEPTH
+        && let Some(nested_labelled_by) = el.attr("aria-labelledby")
+    {
+        let resolved = resolve_idref_text(doc, acc_index, nested_labelled_by, visited, depth + 1);
+        if !resolved.is_empty() {
+            return resolved;
+        }
+    }
+    if let Some(aria_label) = el.attr("aria-label").filter(|s| !s.trim().is_empty()) {
+        return aria_label.trim().to_owned();
+    }
+    if el.tag_name == "img"
+        && let Some(alt) = el.attr("alt").filter(|s| !s.trim().is_empty())
+    {
+        return alt.trim().to_owned();
+    }
+    let raw_text = if node.is_hidden_for_agent() {
+        doc.collect_text(target_id)
+    } else {
+        doc.collect_visible_text(target_id)
+    };
+    let collapsed = collapse_whitespace(&raw_text);
+    if !collapsed.is_empty() {
+        return collapsed;
+    }
+    if let Some(placeholder) = el.attr("placeholder").filter(|s| !s.trim().is_empty()) {
+        return placeholder.trim().to_owned();
+    }
+    if let Some(val) = el.attr("value").filter(|s| !s.trim().is_empty()) {
+        return val.trim().to_owned();
+    }
+    if let Some(title) = el.attr("title").filter(|s| !s.trim().is_empty()) {
+        return title.trim().to_owned();
+    }
+    String::new()
+}
+
+fn is_labelable_control(el: &ElementData, role: &AriaRole) -> bool {
+    if el.tag_name == "input"
+        && el
+            .attr("type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"))
+    {
+        return false;
+    }
+    matches!(
+        el.tag_name.as_str(),
+        "input" | "textarea" | "select" | "button" | "meter" | "output" | "progress"
+    ) || matches!(
+        role,
+        AriaRole::TextBox | AriaRole::CheckBox | AriaRole::Radio | AriaRole::ComboBox
+    )
+}
+
+fn wrapping_label_text(
+    doc: &DomDocument,
+    control_dom_id: DomNodeId,
+    control_el: &ElementData,
+) -> Option<String> {
+    let control_id = control_el
+        .attr("id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut cursor = doc.node(control_dom_id).and_then(|n| n.parent);
+    let mut steps = 0usize;
+    while let Some(anc_id) = cursor {
+        if steps >= MAX_DOM_DEPTH {
+            break;
+        }
+        steps += 1;
+        let Some(anc_node) = doc.node(anc_id) else {
+            break;
+        };
+        if let DomNodeData::Element(anc_el) = &anc_node.data
+            && anc_el.tag_name == "label"
+            && !anc_node.is_hidden_for_agent()
+        {
+            let for_matches = anc_el
+                .attr("for")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|target| control_id == Some(target));
+            if for_matches {
+                let text = collapse_whitespace(&collect_visible_text_excluding(
+                    doc,
+                    anc_id,
+                    Some(control_dom_id),
+                ));
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        cursor = anc_node.parent;
+    }
+    None
+}
+
+fn first_child_element_text(
+    doc: &DomDocument,
+    parent_dom_id: DomNodeId,
+    child_tag: &str,
+) -> Option<String> {
+    let parent = doc.node(parent_dom_id)?;
+    for &child_id in &parent.children {
+        let Some(child_node) = doc.node(child_id) else {
+            continue;
+        };
+        if child_node.is_hidden_for_agent() {
+            continue;
+        }
+        if let DomNodeData::Element(child_el) = &child_node.data
+            && child_el.tag_name == child_tag
+        {
+            let text = collapse_whitespace(&doc.collect_visible_text(child_id));
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn collect_visible_text_excluding(
+    doc: &DomDocument,
+    root_id: DomNodeId,
+    exclude_id: Option<DomNodeId>,
+) -> String {
+    let mut out = String::new();
+    let mut stack = vec![(root_id, 0usize)];
+    while let Some((curr_id, depth)) = stack.pop() {
+        if exclude_id == Some(curr_id) {
+            continue;
+        }
+        let Some(node) = doc.node(curr_id) else {
+            continue;
+        };
+        if node.is_hidden_for_agent() {
+            continue;
+        }
+        match &node.data {
+            DomNodeData::Text(t) => out.push_str(t),
+            DomNodeData::Element(_) | DomNodeData::Document => {
+                if depth < MAX_DOM_DEPTH {
+                    for &child in node.children.iter().rev() {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
+        }
+    }
+    out
+}
+
+fn extract_essential_attributes(
+    doc: &DomDocument,
+    acc_index: &AccNameIndex<'_>,
+    dom_id: DomNodeId,
+    el: &ElementData,
+) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::new();
     for (k, v) in &el.attributes {
-        if ESSENTIAL_ATTRS.contains(&k.as_str()) || k.starts_with("aria-") {
+        if k == "lang" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                attrs.insert(k.clone(), trimmed.to_owned());
+            }
+        } else if ESSENTIAL_ATTRS.contains(&k.as_str()) || k.starts_with("aria-") {
             attrs.insert(k.clone(), v.clone());
         }
+    }
+    if let Some(description) = resolve_aria_describedby(doc, acc_index, dom_id, el) {
+        attrs.insert("aria-description".to_owned(), description);
     }
     if el.tag_name == "canvas" {
         attrs.insert("data-tag".to_owned(), "canvas".to_owned());

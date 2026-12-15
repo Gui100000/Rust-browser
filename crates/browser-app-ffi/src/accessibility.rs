@@ -1,16 +1,16 @@
 //! Assistive accessibility snapshot and action-dispatch C-ABI entrypoints for mobile/desktop
 //! screen readers.
 
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
 use std::ptr;
 
-use browser_core::TabId;
+use browser_core::{TabId, is_bidi_or_zero_width};
 use browser_ui::{
     AccessibilityActionKind, InputEvent, InputOutcome, UiCommand, VIEWPORT_NODE_ID_BASE,
 };
 use serde_json::json;
 
-use crate::string_ffi::{read_c_str_utf8, write_json_string};
+use crate::string_ffi::write_json_string;
 use crate::types::{
     BROWSER_APP_A11Y_ACTION_COLLAPSE, BROWSER_APP_A11Y_ACTION_EXPAND,
     BROWSER_APP_A11Y_ACTION_FOCUS, BROWSER_APP_A11Y_ACTION_SET_VALUE, BrowserAppHandle,
@@ -20,6 +20,32 @@ use crate::types::{
 
 /// Base offset matching `AccessKitBridge::TAB_NODE_BASE` for per-tab tree item node IDs.
 const TAB_NODE_BASE: u64 = 1_000_000;
+
+/// Maximum permitted raw UTF-8 byte length for `value_utf8` in
+/// [`browser_app_dispatch_accessibility_action`].
+const MAX_A11Y_SET_VALUE_BYTES: usize = 64 * 1024;
+
+/// Decodes a non-null, NUL-terminated UTF-8 C string bounded to [`MAX_A11Y_SET_VALUE_BYTES`].
+///
+/// # Safety
+///
+/// `ptr` must be non-null and point to a valid NUL-terminated C string that remains valid for `'a`.
+unsafe fn read_bounded_a11y_value_utf8<'a>(ptr: *const c_char) -> Result<&'a str, FfiStatus> {
+    // SAFETY: Caller guarantees `ptr` is non-null and points to a valid NUL-terminated C string.
+    let c_str = unsafe { CStr::from_ptr(ptr) };
+    if c_str.to_bytes().len() > MAX_A11Y_SET_VALUE_BYTES {
+        return Err(FfiStatus::InvalidArgument);
+    }
+    c_str.to_str().map_err(|_| FfiStatus::InvalidUtf8)
+}
+
+/// Strips ASCII/Unicode control characters and bidirectional/zero-width format characters from
+/// assistive `SetValue` payloads before mutating UI or viewport state.
+fn sanitize_a11y_set_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| !ch.is_control() && !is_bidi_or_zero_width(ch))
+        .collect()
+}
 
 /// Serializes the current [`browser_ui::AccessibilitySnapshot`] (chrome landmarks, tab tree,
 /// URL bar, handoff switch, active safety prompt, live-region announcements, and mounted web
@@ -67,12 +93,13 @@ pub unsafe extern "C" fn browser_app_accessibility_snapshot_json(
 /// - Returns [`FfiStatus::NullPointer`] if `handle` or `out_outcome_json` is null, or if
 ///   `action == BROWSER_APP_A11Y_ACTION_SET_VALUE` and `value_utf8` is null.
 /// - Returns [`FfiStatus::InvalidArgument`] if `action` is not a known
-///   `BROWSER_APP_A11Y_ACTION_*` discriminant.
+///   `BROWSER_APP_A11Y_ACTION_*` discriminant or if `value_utf8` exceeds `64 KiB`.
 /// - Returns [`FfiStatus::InvalidUtf8`] if `value_utf8` is non-null and not valid UTF-8.
 ///
 /// For non-`SetValue` actions, `value_utf8` may be null. For `SetValue`, an empty NUL-terminated
-/// string (`""`) is accepted to clear an editable control. Active modal safety prompts continue to
-/// block background viewport and tab-tree actions fail-closed.
+/// string (`""`) is accepted to clear an editable control, and control / Unicode bidirectional /
+/// zero-width format characters are stripped fail-closed before mutating state. Active modal safety
+/// prompts continue to block background viewport and tab-tree actions fail-closed.
 ///
 /// On success, writes a heap-allocated UTF-8 JSON outcome payload containing `consumed`, `action`,
 /// `target_node_id`, `outcome`, `focus_target`, `latest_announcement`, and `snapshot_revision`
@@ -114,15 +141,16 @@ pub unsafe extern "C" fn browser_app_dispatch_accessibility_action(
                 return FfiStatus::NullPointer;
             }
             // SAFETY: `value_utf8` was verified non-null and points to a NUL-terminated C string.
-            let text = match unsafe { read_c_str_utf8(value_utf8) } {
-                Ok(text) => text.to_owned(),
+            let text = match unsafe { read_bounded_a11y_value_utf8(value_utf8) } {
+                Ok(text) => sanitize_a11y_set_value(text),
                 Err(status) => return status,
             };
             Some(text)
         } else if !value_utf8.is_null() {
-            // Fail closed on corrupt non-UTF-8 strings even for actions that ignore `value_utf8`.
+            // Fail closed on oversized or corrupt non-UTF-8 strings even for actions that ignore
+            // `value_utf8`.
             // SAFETY: `value_utf8` was verified non-null and points to a NUL-terminated C string.
-            if let Err(status) = unsafe { read_c_str_utf8(value_utf8) } {
+            if let Err(status) = unsafe { read_bounded_a11y_value_utf8(value_utf8) } {
                 return status;
             }
             None
@@ -197,7 +225,9 @@ pub unsafe extern "C" fn browser_app_dispatch_accessibility_action(
             }
         };
 
-        handle_ref.sync_ui_tabs_with_overrides();
+        if matches!(outcome, InputOutcome::Command(_)) {
+            handle_ref.sync_ui_tabs_with_overrides();
+        }
         let snapshot = handle_ref.app.ui().accessibility_snapshot();
         let next_revision = handle_ref
             .accessibility_snapshot_revision

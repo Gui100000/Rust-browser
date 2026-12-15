@@ -229,6 +229,7 @@ pub const fn map_aria_role_to_viewport_role(role: &AriaRole) -> ViewportNodeRole
         AriaRole::Tab => ViewportNodeRole::Tab,
         AriaRole::TabList => ViewportNodeRole::TabList,
         AriaRole::TabPanel => ViewportNodeRole::TabPanel,
+        AriaRole::Group => ViewportNodeRole::Group,
     }
 }
 
@@ -241,7 +242,13 @@ pub fn project_semantic_graph_to_viewport_subtree(
     layout: &ResponsiveLayout,
     lang: impl Into<String>,
 ) -> ViewportAccessibilitySubtree {
-    let lang = lang.into();
+    let fallback_lang = lang.into();
+    let subtree_lang = graph
+        .root_id
+        .and_then(|root_id| graph.nodes.get(&root_id))
+        .and_then(|root| non_empty_trimmed_attr(&root.attributes, "lang"))
+        .map_or_else(|| fallback_lang.clone(), str::to_owned);
+
     let mut nodes = BTreeMap::new();
     let mut referenced_children = HashSet::new();
 
@@ -277,12 +284,8 @@ pub fn project_semantic_graph_to_viewport_subtree(
             AriaLive::Polite => Some(LivePoliteness::Polite),
             AriaLive::Assertive => Some(LivePoliteness::Assertive),
         };
-        let node_lang = semantic_node
-            .attributes
-            .get("lang")
-            .filter(|l| !l.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| lang.clone());
+        let description = non_empty_trimmed_attr(&semantic_node.attributes, "aria-description")
+            .map(str::to_owned);
 
         nodes.insert(
             node_id.0,
@@ -290,6 +293,7 @@ pub fn project_semantic_graph_to_viewport_subtree(
                 id: node_id.0,
                 role,
                 name: semantic_node.text.clone(),
+                description,
                 value: states.value,
                 children,
                 viewport_bounds,
@@ -302,7 +306,7 @@ pub fn project_semantic_graph_to_viewport_subtree(
                 selected: states.selected,
                 level: states.level.map(usize::from),
                 live,
-                lang: node_lang,
+                lang: subtree_lang.clone(),
             },
         );
     }
@@ -318,6 +322,18 @@ pub fn project_semantic_graph_to_viewport_subtree(
     for &id in nodes.keys() {
         if !referenced_children.contains(&id) && seen_roots.insert(id) {
             root_ids.push(id);
+        }
+    }
+
+    // Inherit ancestor BCP 47 `lang` top-down while preserving inline `lang` overrides.
+    let mut lang_visited = HashSet::with_capacity(nodes.len());
+    for &root_id in &root_ids {
+        propagate_inherited_lang(root_id, &subtree_lang, graph, &mut nodes, &mut lang_visited);
+    }
+    let all_ids: Vec<u64> = nodes.keys().copied().collect();
+    for id in all_ids {
+        if !lang_visited.contains(&id) {
+            propagate_inherited_lang(id, &subtree_lang, graph, &mut nodes, &mut lang_visited);
         }
     }
 
@@ -342,10 +358,49 @@ pub fn project_semantic_graph_to_viewport_subtree(
         focused_node_id: graph.focused_id.map(|id| id.0),
         viewport_rect: Some(layout.web_viewport_rect),
         scale_factor: layout.scale_metrics.scale_factor,
-        lang,
+        lang: subtree_lang,
     };
     subtree.translate_bounds(layout);
     subtree
+}
+
+fn non_empty_trimmed_attr<'a>(attrs: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    attrs
+        .get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn propagate_inherited_lang(
+    start_id: u64,
+    initial_lang: &str,
+    graph: &SemanticGraph,
+    nodes: &mut BTreeMap<u64, ViewportAccessibilityNode>,
+    visited: &mut HashSet<u64>,
+) {
+    let mut stack = vec![(start_id, initial_lang.to_owned())];
+    while let Some((node_id, inherited_lang)) = stack.pop() {
+        if !visited.insert(node_id) {
+            continue;
+        }
+        let effective_lang = graph
+            .nodes
+            .get(&NodeId(node_id))
+            .and_then(|semantic_node| non_empty_trimmed_attr(&semantic_node.attributes, "lang"))
+            .map_or(inherited_lang, str::to_owned);
+        let children = if let Some(vp_node) = nodes.get_mut(&node_id) {
+            vp_node.lang.clone_from(&effective_lang);
+            vp_node.children.clone()
+        } else {
+            continue;
+        };
+        for child_id in children.into_iter().rev() {
+            if !visited.contains(&child_id) {
+                stack.push((child_id, effective_lang.clone()));
+            }
+        }
+    }
 }
 
 fn collect_focus_order(
@@ -368,5 +423,205 @@ fn collect_focus_order(
     }
     for &child_id in &node.children {
         collect_focus_order(child_id, nodes, visited, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_core::ViewportSize;
+    use browser_ui::{ResponsiveLayout, SafeAreaInsets, ViewportNodeRole};
+    use web_engine::{
+        AriaRole, DomDocument, LayoutBoundsMap, NodeId, SemanticGraph, SemanticNode,
+        extract_semantic_graph_from_dom,
+    };
+
+    use super::{map_aria_role_to_viewport_role, project_semantic_graph_to_viewport_subtree};
+
+    #[test]
+    fn maps_group_role_and_projects_lang_inheritance_and_descriptions_from_html() {
+        assert_eq!(
+            map_aria_role_to_viewport_role(&AriaRole::Group),
+            ViewportNodeRole::Group
+        );
+
+        let html = r#"<html lang="fr-FR"><head><title>Formulaire</title></head><body>
+            <p>Bienvenue <span lang="es-ES"><a href="https://example.org/hola">Hola</a></span></p>
+            <fieldset>
+                <legend>Préférences</legend>
+                <span id="lbl-code">Code postal</span>
+                <p id="desc-code">Cinq chiffres requis.</p>
+                <input id="postal" type="text" aria-labelledby="lbl-code" aria-describedby="desc-code" />
+            </fieldset>
+            <table>
+                <caption>Tarifs</caption>
+                <tr><th>Zone</th><td>10 EUR</td></tr>
+            </table>
+        </body></html>"#;
+
+        let doc = DomDocument::parse_html(html);
+        let graph = extract_semantic_graph_from_dom(
+            "https://a11y.example/fr",
+            &doc,
+            &LayoutBoundsMap::new(),
+        );
+        let layout = ResponsiveLayout::from_viewport(
+            ViewportSize::new(1280, 800, 1.0),
+            SafeAreaInsets::default(),
+        );
+        let subtree = project_semantic_graph_to_viewport_subtree(&graph, &layout, "en-US");
+
+        // Subtree root language comes from `<html lang="fr-FR">`, not the shell fallback `"en-US"`.
+        assert_eq!(subtree.lang, "fr-FR");
+
+        // Inline `<span lang="es-ES">` overrides and propagates top-down to its descendant link.
+        let hola_link = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Link && n.name == "Hola")
+            .expect("Hola link should be projected");
+        assert_eq!(hola_link.lang, "es-ES");
+
+        // `<fieldset><legend>` projects to `ViewportNodeRole::Group` with legend name and inherited `fr-FR`.
+        let fieldset = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Group && n.name == "Préférences")
+            .expect("fieldset should project to ViewportNodeRole::Group with legend name");
+        assert_eq!(fieldset.lang, "fr-FR");
+
+        // `<table><caption>` projects to `ViewportNodeRole::Table` with caption name.
+        let table = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Table)
+            .expect("table should be projected");
+        assert_eq!(table.name, "Tarifs");
+        assert_eq!(table.lang, "fr-FR");
+
+        // `aria-labelledby` and `aria-describedby` project into `name` and `description`.
+        let postal = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::TextBox && n.name == "Code postal")
+            .expect("postal input should use aria-labelledby name");
+        assert_eq!(postal.description.as_deref(), Some("Cinq chiffres requis."));
+        assert_eq!(postal.lang, "fr-FR");
+    }
+
+    #[test]
+    fn whitespace_only_lang_falls_back_to_ancestor_or_shell_language() {
+        let mut graph = SemanticGraph::new("https://fallback.example", "Fallback Test");
+
+        let mut root = SemanticNode::new(NodeId(1), AriaRole::Document, "Fallback Test");
+        root.attributes.insert("lang".to_owned(), "   ".to_owned());
+        root.children = vec![NodeId(2)];
+
+        let mut de_group = SemanticNode::new(NodeId(2), AriaRole::Group, "Deutsch");
+        de_group
+            .attributes
+            .insert("lang".to_owned(), " de-DE ".to_owned());
+        de_group.children = vec![NodeId(3)];
+
+        let mut ws_child = SemanticNode::new(NodeId(3), AriaRole::Paragraph, "Inner");
+        ws_child
+            .attributes
+            .insert("lang".to_owned(), "\t \n".to_owned());
+        ws_child
+            .attributes
+            .insert("aria-description".to_owned(), "   ".to_owned());
+
+        graph.root_id = Some(NodeId(1));
+        graph.upsert_node(root);
+        graph.upsert_node(de_group);
+        graph.upsert_node(ws_child);
+
+        let layout = ResponsiveLayout::from_viewport(
+            ViewportSize::new(1280, 800, 1.0),
+            SafeAreaInsets::default(),
+        );
+        let subtree = project_semantic_graph_to_viewport_subtree(&graph, &layout, "en-GB");
+
+        assert_eq!(subtree.lang, "en-GB");
+        assert_eq!(subtree.nodes[&1].lang, "en-GB");
+        assert_eq!(subtree.nodes[&2].role, ViewportNodeRole::Group);
+        assert_eq!(subtree.nodes[&2].lang, "de-DE");
+        assert_eq!(subtree.nodes[&3].lang, "de-DE");
+        assert_eq!(subtree.nodes[&3].description, None);
+    }
+
+    #[cfg(any(feature = "accesskit", feature = "gui-wgpu"))]
+    #[test]
+    fn end_to_end_html_projects_group_lang_and_description_into_accesskit_tree() {
+        use std::collections::BTreeMap;
+
+        use browser_core::BrowserConfig;
+        use browser_ui::AccessKitBridge;
+
+        use crate::{AppHostTarget, BrowserApp};
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        let html = r#"<html lang="ja-JP"><head><title>設定</title></head><body>
+            <fieldset>
+                <legend>通知</legend>
+                <span id="hint">メールで通知を受け取ります。</span>
+                <input id="notify" type="checkbox" aria-label="メール通知" aria-describedby="hint" />
+            </fieldset>
+            <p><span lang="en-US"><a href="https://example.org/help">Help</a></span></p>
+        </body></html>"#;
+        let doc = DomDocument::parse_html(html);
+        let graph = extract_semantic_graph_from_dom(
+            "https://a11y.example/ja",
+            &doc,
+            &LayoutBoundsMap::new(),
+        );
+        app.mount_semantic_graph_accessibility(&graph);
+
+        let snapshot = app.ui().accessibility_snapshot();
+        let update = AccessKitBridge::build_tree_update(&snapshot);
+        let by_id: BTreeMap<_, _> = update.nodes.iter().map(|(id, node)| (*id, node)).collect();
+
+        let viewport_host = by_id[&AccessKitBridge::WEB_VIEWPORT_NODE_ID];
+        assert_eq!(viewport_host.language(), Some("ja-JP"));
+
+        let group_node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("通知"))
+            .map(|(_, n)| n)
+            .expect("fieldset group node should be emitted to AccessKit");
+        assert_eq!(format!("{:?}", group_node.role()), "Group");
+        assert_eq!(group_node.language(), Some("ja-JP"));
+
+        let checkbox_node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("メール通知"))
+            .map(|(_, n)| n)
+            .expect("checkbox node should be emitted to AccessKit");
+        assert_eq!(
+            checkbox_node.description(),
+            Some("メールで通知を受け取ります。")
+        );
+        assert_eq!(checkbox_node.language(), Some("ja-JP"));
+
+        let help_paragraph = update
+            .nodes
+            .iter()
+            .find(|(_, n)| format!("{:?}", n.role()) == "Paragraph" && n.label() == Some("Help"))
+            .map(|(_, n)| n)
+            .expect("outer paragraph should be emitted to AccessKit");
+        assert_eq!(help_paragraph.language(), Some("ja-JP"));
+
+        let help_link = update
+            .nodes
+            .iter()
+            .find(|(_, n)| format!("{:?}", n.role()) == "Link" && n.label() == Some("Help"))
+            .map(|(_, n)| n)
+            .expect("inline en-US link should be emitted to AccessKit");
+        assert_eq!(help_link.language(), Some("en-US"));
     }
 }

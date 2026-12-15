@@ -511,6 +511,72 @@ def _check_ci_manifest_parity(repo_root: Path) -> list[str]:
     return errors
 
 
+def _check_workspace_dependency_inheritance(repo_root: Path) -> list[str]:
+    """Verify all external dependencies in workspace member manifests inherit `workspace = true`."""
+    cargo_toml_path = repo_root / "Cargo.toml"
+    root_data = tomllib.loads(cargo_toml_path.read_text(encoding="utf-8"))
+    members = root_data.get("workspace", {}).get("members", [])
+    if not isinstance(members, list):
+        return []
+
+    errors: list[str] = []
+    dep_sections = ("dependencies", "dev-dependencies", "build-dependencies")
+
+    for member in members:
+        member_path = repo_root / member / "Cargo.toml"
+        if not member_path.is_file():
+            continue
+        try:
+            pkg_data = tomllib.loads(member_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"Failed to parse member manifest `{member}/Cargo.toml`: {exc}")
+            continue
+
+        tables: list[tuple[str, object]] = [
+            (section, pkg_data.get(section)) for section in dep_sections
+        ]
+        targets = pkg_data.get("target", {})
+        if isinstance(targets, dict):
+            for target_cfg_key, target_cfg in targets.items():
+                if not isinstance(target_cfg, dict):
+                    continue
+                for section in dep_sections:
+                    tables.append(
+                        (f"target.{target_cfg_key}.{section}", target_cfg.get(section))
+                    )
+
+        for section_name, dep_table in tables:
+            if not isinstance(dep_table, dict):
+                continue
+            for dep_key, dep_spec in dep_table.items():
+                if isinstance(dep_spec, dict):
+                    if dep_spec.get("workspace") is True:
+                        continue
+                    # Allow internal workspace path dependencies that do not specify a registry/git source.
+                    if (
+                        isinstance(dep_spec.get("path"), str)
+                        and "version" not in dep_spec
+                        and "git" not in dep_spec
+                    ):
+                        continue
+                    pkg_alias = dep_spec.get("package")
+                    dep_label = (
+                        f"{dep_key} (package={pkg_alias})"
+                        if isinstance(pkg_alias, str) and pkg_alias != dep_key
+                        else dep_key
+                    )
+                else:
+                    dep_label = dep_key
+
+                errors.append(
+                    f"Workspace dependency inheritance drift in `{member}/Cargo.toml` "
+                    f"[{section_name}]: external crate `{dep_label}` must inherit from "
+                    "`[workspace.dependencies]` via `workspace = true`"
+                )
+
+    return errors
+
+
 def validate_repo_state(
     repo_root: Path,
     manifest_path: Path,
@@ -592,6 +658,7 @@ def validate_repo_state(
             errors.extend(_check_doc_crate_counts(repo_root, actual_crates))
             errors.extend(_check_human_centric_governance(repo_root))
             errors.extend(_check_ci_manifest_parity(repo_root))
+            errors.extend(_check_workspace_dependency_inheritance(repo_root))
 
     # 3. Governance files exist on disk
     gov_files = manifest.get("governance_files")
@@ -1031,6 +1098,50 @@ def run_self_test(
                 f"Removing rustls from minimal-dependency-graph banned regex did not trigger CI parity error: {banned_errors}"
             )
 
+        # 9. Workspace dependency inheritance drift detection (inline external crate in member manifest)
+        dep_repo = tmp / "dep_inheritance_repo"
+        _setup_temp_repo_copy(repo_root, dep_repo)
+        migrator_toml = dep_repo / "crates" / "browser-migrator" / "Cargo.toml"
+        original_migrator = migrator_toml.read_text(encoding="utf-8")
+        mutated_migrator = original_migrator.replace(
+            "[dependencies]\n",
+            '[dependencies]\ninline-audit-probe = { version = "0.1", default-features = false }\n',
+            1,
+        )
+        migrator_toml.write_text(mutated_migrator, encoding="utf-8")
+        dep_errors = validate_repo_state(
+            dep_repo, dep_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any(
+            "Workspace dependency inheritance drift" in err
+            and "crates/browser-migrator/Cargo.toml" in err
+            and "inline-audit-probe" in err
+            for err in dep_errors
+        ):
+            failures.append(
+                "Injecting inline external dependency into crates/browser-migrator/Cargo.toml "
+                f"did not trigger expected workspace dependency inheritance error: {dep_errors}"
+            )
+
+        mutated_migrator_target = (
+            original_migrator
+            + '\n[target.\'cfg(unix)\'.dev-dependencies]\n'
+            + 'renamed-probe = { package = "actual-probe", version = "0.2" }\n'
+        )
+        migrator_toml.write_text(mutated_migrator_target, encoding="utf-8")
+        target_dep_errors = validate_repo_state(
+            dep_repo, dep_repo / "repo-state.json", check_milestone_lag=False
+        )
+        if not any(
+            "Workspace dependency inheritance drift" in err
+            and "renamed-probe (package=actual-probe)" in err
+            for err in target_dep_errors
+        ):
+            failures.append(
+                "Injecting target-specific renamed inline dependency did not trigger expected "
+                f"workspace dependency inheritance error: {target_dep_errors}"
+            )
+
     if failures:
         print("Self-test FAILED:", file=sys.stderr)
         for item in failures:
@@ -1040,8 +1151,9 @@ def run_self_test(
     print(
         "Self-test PASSED "
         "(live repo-state.json & CI manifest parity validation, wasmtime/wasmtime-wasi ban enforcement, "
-        "manifest & doc crate-count drift detection, milestone freshness detection, "
-        "CI parity drift detection, stale-claim detection, policy-contradiction detection, and clean-spec verification)."
+        "workspace dependency inheritance enforcement, manifest & doc crate-count drift detection, "
+        "milestone freshness detection, CI parity drift detection, stale-claim detection, "
+        "policy-contradiction detection, and clean-spec verification)."
     )
     return 0
 

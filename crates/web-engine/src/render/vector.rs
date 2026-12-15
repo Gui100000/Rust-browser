@@ -5,6 +5,7 @@
 //! and deterministic single-threaded rasterization.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use parley::fontique::{Collection, CollectionOptions, SourceCache};
@@ -20,7 +21,7 @@ use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 use crate::backend::{SetOfMarkItem, SetOfMarkOverlay};
 use crate::dom::{CssTextAlign, DEFAULT_FONT_WEIGHT, NodeVisualStyle};
 use crate::layout::LayoutViewport;
-use crate::semantic::{AriaRole, BoundingBox, SemanticGraph, SemanticNode};
+use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticGraph, SemanticNode};
 
 use super::role_palette;
 
@@ -109,6 +110,7 @@ fn rasterize_rgba_vector_with_contexts(
     // Draw semantic nodes in deterministic NodeId order.
     for node in graph.nodes.values() {
         let visual = graph.visual_style(node.id).copied().unwrap_or_default();
+        let paint_text = should_paint_node_text(graph, node);
         draw_semantic_node_vector(
             &mut ctx,
             &mut resources,
@@ -116,6 +118,7 @@ fn rasterize_rgba_vector_with_contexts(
             layout_cx,
             node,
             &visual,
+            paint_text,
             sanitized,
             viewport_w,
             viewport_h,
@@ -132,7 +135,6 @@ fn rasterize_rgba_vector_with_contexts(
                 font_cx,
                 layout_cx,
                 item,
-                sanitized,
                 viewport_w,
                 viewport_h,
             ) {
@@ -255,20 +257,58 @@ const fn role_text_color(role: &AriaRole) -> [u8; 4] {
     }
 }
 
-/// Returns the corner radius for a semantic node's vector box scaled by `scale_factor`.
-fn role_corner_radius(role: &AriaRole, scale_factor: f64) -> f64 {
+/// Returns the logical CSS corner radius for a semantic node's vector box.
+const fn role_corner_radius(role: &AriaRole) -> f64 {
     match role {
         AriaRole::Button
         | AriaRole::Tab
         | AriaRole::TextBox
         | AriaRole::ComboBox
         | AriaRole::CheckBox
-        | AriaRole::Radio => 4.0 * scale_factor,
-        AriaRole::CodeBlock | AriaRole::Dialog | AriaRole::Alert | AriaRole::Status => {
-            3.0 * scale_factor
-        }
+        | AriaRole::Radio => 4.0,
+        AriaRole::CodeBlock | AriaRole::Dialog | AriaRole::Alert | AriaRole::Status => 3.0,
         _ => 0.0,
     }
+}
+
+/// Returns `true` if `root` has at least one non-hidden descendant semantic node with non-empty
+/// visible text. Uses an iterative traversal with a visited set to stay safe on cyclic graphs.
+fn has_visible_text_descendant(graph: &SemanticGraph, root: &SemanticNode) -> bool {
+    let mut visited = HashSet::new();
+    visited.insert(root.id);
+    let mut stack: Vec<NodeId> = root.children.clone();
+    while let Some(child_id) = stack.pop() {
+        if !visited.insert(child_id) {
+            continue;
+        }
+        let Some(child) = graph.nodes.get(&child_id) else {
+            continue;
+        };
+        if child.is_hidden() {
+            continue;
+        }
+        if !child.text.trim().is_empty() {
+            return true;
+        }
+        stack.extend(child.children.iter().copied());
+    }
+    false
+}
+
+/// Decides whether `node.text` should be painted onto the canvas.
+///
+/// - Never paints `AriaRole::Document` (which stores the HTML `<title>` over `(0, 0)`).
+/// - Always allows `AriaRole::CodeBlock` and leaf nodes (`node.children.is_empty()`).
+/// - Skips aggregated container text when a visible descendant semantic node already carries text,
+///   avoiding duplicate parent + child text overpainting while keeping `SemanticGraph` intact.
+fn should_paint_node_text(graph: &SemanticGraph, node: &SemanticNode) -> bool {
+    if node.role == AriaRole::Document {
+        return false;
+    }
+    if node.role == AriaRole::CodeBlock || node.children.is_empty() {
+        return true;
+    }
+    !has_visible_text_descendant(graph, node)
 }
 
 /// Truncates `text` cleanly at a UTF-8 character boundary to at most `MAX_NODE_TEXT_CHARS`.
@@ -383,6 +423,7 @@ fn draw_semantic_node_vector(
     layout_cx: &mut LayoutContext<()>,
     node: &SemanticNode,
     visual: &NodeVisualStyle,
+    paint_text: bool,
     viewport: LayoutViewport,
     viewport_w: f64,
     viewport_h: f64,
@@ -405,7 +446,6 @@ fn draw_semantic_node_vector(
         return;
     };
 
-    let scale = f64::from(viewport.scale_factor);
     let (role_fill, role_border) = role_palette(&node.role);
     let explicit_box = visual.has_explicit_box_paint();
 
@@ -418,21 +458,21 @@ fn draw_semantic_node_vector(
     };
 
     let border_paint = if visual.border_width.is_finite() && visual.border_width > 0.0 {
-        let stroke_w = (f64::from(visual.border_width) * scale).clamp(0.5, 128.0);
+        let stroke_w = f64::from(visual.border_width).clamp(0.5, 128.0);
         let color = visual.border_color.or(visual.color).unwrap_or(role_border);
         Some((apply_opacity(color, opacity), stroke_w))
     } else if let Some(bc) = visual.border_color {
-        Some((apply_opacity(bc, opacity), scale.clamp(1.0, 3.0)))
+        Some((apply_opacity(bc, opacity), 1.0))
     } else if !explicit_box {
-        Some((apply_opacity(role_border, opacity), scale.clamp(1.0, 3.0)))
+        Some((apply_opacity(role_border, opacity), 1.0))
     } else {
         None
     };
 
     let raw_radius = if visual.border_radius.is_finite() && visual.border_radius > 0.0 {
-        f64::from(visual.border_radius) * scale
+        f64::from(visual.border_radius)
     } else if !explicit_box {
-        role_corner_radius(&node.role, scale)
+        role_corner_radius(&node.role)
     } else {
         0.0
     };
@@ -469,30 +509,29 @@ fn draw_semantic_node_vector(
         }
     }
 
+    if !paint_text {
+        return;
+    }
+
     let display_text = truncate_display_text(&node.text);
     if display_text.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
         return;
     }
 
     let border_inset = border_paint.map_or(0.0, |(_, w)| w * 0.5);
-    let pad_x = (4.0 * scale + border_inset).min(rect.width() * 0.25);
-    let pad_y = (2.0 * scale + border_inset).min(rect.height() * 0.25);
+    let pad_x = (4.0 + border_inset).min(rect.width() * 0.25);
+    let pad_y = (2.0 + border_inset).min(rect.height() * 0.25);
     let inner_w = (rect.width() - pad_x * 2.0).max(1.0) as f32;
     let base_font_size = visual
         .font_size
         .filter(|fs| fs.is_finite() && *fs > 0.0)
         .unwrap_or_else(|| role_base_font_size(&node.role));
-    let font_size =
-        (base_font_size * viewport.font_scale * viewport.scale_factor).clamp(6.0, 256.0);
+    let font_size = (base_font_size * viewport.font_scale).clamp(6.0, 256.0);
     let text_color = apply_opacity(
         visual.color.unwrap_or_else(|| role_text_color(&node.role)),
         opacity,
     );
-    let synthetic_bold = if visual.font_weight >= 600 {
-        (0.55 * viewport.scale_factor).clamp(0.4, 2.0)
-    } else {
-        0.0
-    };
+    let synthetic_bold = if visual.font_weight >= 600 { 0.55 } else { 0.0 };
 
     let layout = shape_text(
         font_cx,
@@ -523,7 +562,6 @@ fn draw_som_item_vector(
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<()>,
     item: &SetOfMarkItem,
-    viewport: LayoutViewport,
     viewport_w: f64,
     viewport_h: f64,
 ) -> bool {
@@ -531,18 +569,16 @@ fn draw_som_item_vector(
         return false;
     };
 
-    let scale = f64::from(viewport.scale_factor);
-
     // Subtle translucent crimson tint + anti-aliased high-contrast Set-of-Mark bounding box.
     ctx.set_paint(rgba_to_color(SOM_TINT_RGBA));
     ctx.fill_rect(&rect);
     ctx.set_paint(rgba_to_color(SOM_ACCENT_RGBA));
-    ctx.set_stroke(Stroke::new((2.0 * scale).clamp(1.0, 6.0)));
+    ctx.set_stroke(Stroke::new(2.0));
     ctx.stroke_rect(&rect);
 
-    // Anti-aliased Set-of-Mark numeric pill badge scaled by `viewport.scale_factor`.
+    // Anti-aliased Set-of-Mark numeric pill badge in logical CSS pixels.
     let label = item.mark_id.to_string();
-    let badge_font_size = (11.0 * viewport.scale_factor).clamp(8.0, 48.0);
+    let badge_font_size = 11.0_f32;
     let layout = shape_text(
         font_cx,
         layout_cx,
@@ -555,8 +591,8 @@ fn draw_som_item_vector(
 
     let text_w = f64::from(layout.width()).max(f64::from(badge_font_size) * 0.6);
     let text_h = f64::from(layout.height()).max(f64::from(badge_font_size));
-    let pad_x = 4.0 * scale;
-    let pad_y = 2.0 * scale;
+    let pad_x = 4.0;
+    let pad_y = 2.0;
     let badge_w = (text_w + pad_x * 2.0).min(viewport_w);
     let badge_h = (text_h + pad_y * 2.0).min(viewport_h);
 
@@ -568,7 +604,7 @@ fn draw_som_item_vector(
         (bx0 + badge_w).min(viewport_w),
         (by0 + badge_h).min(viewport_h),
     );
-    let pill_radius = (3.5 * scale)
+    let pill_radius = 3.5_f64
         .min(badge_rect.width() * 0.5)
         .min(badge_rect.height() * 0.5);
 

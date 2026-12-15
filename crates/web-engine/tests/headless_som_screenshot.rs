@@ -567,7 +567,7 @@ fn vector_renderer_scales_text_and_som_badges_with_font_scale_and_hidpi() {
         "font_scale=2.0 should cover more glyph pixels than 1.0 ({ink_zoom} vs {ink_1x})"
     );
 
-    // 2. scale_factor = 2.0 produces a proportionally larger Set-of-Mark crimson pill badge.
+    // 2. scale_factor = 2.0 preserves logical-space Set-of-Mark badge/stroke geometry on a logical canvas.
     let (_, _, rgba_som_1x) = decode_rgba_from_png(
         &renderer
             .render_png(&graph, Some(&som), vp_1x)
@@ -589,9 +589,13 @@ fn vector_renderer_scales_text_and_som_badges_with_font_scale_and_hidpi() {
     };
     let crimson_1x = count_crimson(&rgba_som_1x);
     let crimson_2x = count_crimson(&rgba_som_2x);
-    assert!(
-        crimson_2x > crimson_1x,
-        "HiDPI scale_factor=2.0 should produce larger SoM badge/stroke coverage ({crimson_2x} vs {crimson_1x})"
+    assert_eq!(
+        crimson_2x, crimson_1x,
+        "logical-space canvas should keep SoM badge/stroke coverage identical at scale_factor=2.0 ({crimson_2x} vs {crimson_1x})"
+    );
+    assert_eq!(
+        rgba_som_2x, rgba_som_1x,
+        "logical-space render at scale_factor=2.0 must match scale_factor=1.0 without inflating text or badges"
     );
 }
 

@@ -51,6 +51,42 @@ fn build_envelope_aad(
     )
 }
 
+fn random_u64_bytes() -> Result<[u8; 8], MigrationError> {
+    SysRng
+        .try_next_u64()
+        .map(u64::to_le_bytes)
+        .map_err(|_| MigrationError::Decryption("OS random number generator failed".to_owned()))
+}
+
+fn random_salt() -> Result<[u8; ENCRYPTED_BUNDLE_SALT_LEN], MigrationError> {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = random_u64_bytes()?;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = random_u64_bytes()?;
+    Ok([
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+    ])
+}
+
+fn random_nonce() -> Result<[u8; ENCRYPTED_BUNDLE_NONCE_LEN], MigrationError> {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = random_u64_bytes()?;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = random_u64_bytes()?;
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = random_u64_bytes()?;
+    Ok([
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, c0, c1, c2, c3, c4, c5, c6,
+        c7,
+    ])
+}
+
+fn random_key_buffer() -> Result<DerivedKey, MigrationError> {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = random_u64_bytes()?;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = random_u64_bytes()?;
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = random_u64_bytes()?;
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = random_u64_bytes()?;
+    Ok(DerivedKey([
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, c0, c1, c2, c3, c4, c5, c6,
+        c7, d0, d1, d2, d3, d4, d5, d6, d7,
+    ]))
+}
+
 fn derive_key(
     passphrase: &str,
     salt: &[u8],
@@ -67,7 +103,7 @@ fn derive_key(
     let params = Params::new(memory_kib, iterations, parallelism, Some(DERIVED_KEY_LEN))
         .map_err(|_| MigrationError::Decryption("invalid Argon2id KDF parameters".to_owned()))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = DerivedKey([0u8; DERIVED_KEY_LEN]);
+    let mut key = random_key_buffer()?;
     argon2
         .hash_password_into(passphrase.as_bytes(), salt, &mut key.0)
         .map_err(|_| MigrationError::Decryption("Argon2id key derivation failed".to_owned()))?;
@@ -90,15 +126,8 @@ pub(super) fn encrypt_plaintext_json(
         });
     }
 
-    let mut salt = [0u8; ENCRYPTED_BUNDLE_SALT_LEN];
-    SysRng
-        .try_fill_bytes(&mut salt)
-        .map_err(|_| MigrationError::Decryption("OS random number generator failed".to_owned()))?;
-
-    let mut nonce_bytes = [0u8; ENCRYPTED_BUNDLE_NONCE_LEN];
-    SysRng
-        .try_fill_bytes(&mut nonce_bytes)
-        .map_err(|_| MigrationError::Decryption("OS random number generator failed".to_owned()))?;
+    let salt = random_salt()?;
+    let nonce_bytes = random_nonce()?;
 
     let key = derive_key(
         passphrase,

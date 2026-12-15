@@ -433,3 +433,52 @@ fn encrypted_export_applies_category_selection_filters() {
         "https://custom.example.org"
     );
 }
+
+#[test]
+fn encrypted_exports_use_unique_random_salts_and_nonces() {
+    let migrator = JsonPortableMigrator;
+    let bundle = PortableMigrationBundle::default();
+    let passphrase = "same-passphrase-for-fresh-entropy-check";
+
+    let encoded_a = migrator
+        .export_encrypted_bundle(&bundle, passphrase, ExportSelection::default())
+        .expect("first encrypted export should succeed");
+    let encoded_b = migrator
+        .export_encrypted_bundle(&bundle, passphrase, ExportSelection::default())
+        .expect("second encrypted export should succeed");
+
+    let env_a: EncryptedPortableBundle =
+        serde_json::from_str(&encoded_a).expect("first envelope should parse");
+    let env_b: EncryptedPortableBundle =
+        serde_json::from_str(&encoded_b).expect("second envelope should parse");
+
+    let salt_a = BASE64_STANDARD.decode(&env_a.salt_b64).expect("salt_a");
+    let salt_b = BASE64_STANDARD.decode(&env_b.salt_b64).expect("salt_b");
+    let nonce_a = BASE64_STANDARD.decode(&env_a.nonce_b64).expect("nonce_a");
+    let nonce_b = BASE64_STANDARD.decode(&env_b.nonce_b64).expect("nonce_b");
+
+    assert_eq!(salt_a.len(), 16);
+    assert_eq!(salt_b.len(), 16);
+    assert_eq!(nonce_a.len(), 24);
+    assert_eq!(nonce_b.len(), 24);
+    assert_ne!(salt_a, vec![0u8; 16]);
+    assert_ne!(salt_b, vec![0u8; 16]);
+    assert_ne!(nonce_a, vec![0u8; 24]);
+    assert_ne!(nonce_b, vec![0u8; 24]);
+    assert_ne!(salt_a, salt_b);
+    assert_ne!(nonce_a, nonce_b);
+    assert_ne!(env_a.ciphertext_b64, env_b.ciphertext_b64);
+
+    assert_eq!(
+        migrator
+            .import_encrypted_bundle(&encoded_a, passphrase)
+            .expect("first bundle should decrypt"),
+        bundle
+    );
+    assert_eq!(
+        migrator
+            .import_encrypted_bundle(&encoded_b, passphrase)
+            .expect("second bundle should decrypt"),
+        bundle
+    );
+}

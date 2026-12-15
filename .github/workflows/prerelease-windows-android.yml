@@ -258,6 +258,8 @@ jobs:
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
 
       - name: Build full-feature Windows browser-app release binary
         shell: bash
@@ -724,6 +726,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-linux-android
+          cache: "false"
 
       - name: Validate C99 FFI header
         run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
@@ -821,6 +824,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           validate-wrappers: true
+          cache-disabled: true
 
       - name: Ensure Android SDK 35, Build-Tools, and CMake are installed
         shell: bash

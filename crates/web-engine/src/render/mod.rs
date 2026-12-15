@@ -189,7 +189,8 @@ impl CpuSoftwareRenderer {
     /// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer.
     ///
     /// Returns `(width, height, rgba_pixels, som_marker_count)`.
-    pub(crate) fn rasterize_rgba(
+    #[must_use]
+    pub fn rasterize_rgba(
         &self,
         graph: &SemanticGraph,
         som: Option<&SetOfMarkOverlay>,

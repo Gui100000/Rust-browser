@@ -56,6 +56,7 @@ confidence-threshold = 0.8
 # Isolated license exceptions:
 # - MPL-2.0 strictly scoped to optional adblock/audio components and ammonia's cssparser/dtoa-short (do NOT add MPL-2.0 globally).
 # - CDLA-Permissive-2.0 strictly scoped to webpki-roots (Mozilla CA root certificate data).
+# - OFL-1.1 / Ubuntu-font-1.0 strictly scoped to epaint_default_fonts (embedded egui default TTF fonts).
 exceptions = [
     { allow = ["MPL-2.0"], crate = "adblock" },
     { allow = ["MPL-2.0"], crate = "cssparser" },
@@ -76,6 +77,7 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "symphonia-format-riff" },
     { allow = ["MPL-2.0"], crate = "symphonia-metadata" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
 ]
 
 [bans]

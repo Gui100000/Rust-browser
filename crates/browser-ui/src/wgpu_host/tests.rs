@@ -1456,3 +1456,34 @@ fn desktop_keyboard_router_url_typing_tab_cycle_and_escape_restores_focus() {
     assert!(shell.active_safety_prompt().is_none());
     assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
 }
+
+#[test]
+fn egui_default_fonts_load_non_empty_proportional_and_monospace_families() {
+    let fonts = egui::FontDefinitions::default();
+    assert!(
+        !fonts.font_data.is_empty(),
+        "egui default FontDefinitions must embed font data to prevent tofu boxes on Windows/Linux/macOS"
+    );
+
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let names = fonts
+            .families
+            .get(&family)
+            .unwrap_or_else(|| panic!("missing font family {family:?}"));
+        assert!(
+            !names.is_empty(),
+            "font family {family:?} must contain at least one loaded font"
+        );
+        for name in names {
+            let data = fonts
+                .font_data
+                .get(name)
+                .unwrap_or_else(|| panic!("font '{name}' in {family:?} missing from font_data"));
+            let bytes: &[u8] = data.font.as_ref().as_ref();
+            assert!(
+                !bytes.is_empty(),
+                "font '{name}' in {family:?} must have non-empty font bytes"
+            );
+        }
+    }
+}

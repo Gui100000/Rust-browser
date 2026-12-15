@@ -53,6 +53,8 @@ pub struct PureRustWebEngine {
     pub(super) viewport_height: u32,
     scale_factor: f32,
     font_scale: f32,
+    scroll_x: f32,
+    scroll_y: f32,
     media_query_context: MediaQueryContext,
     dom: DomDocument,
     dom_revision: u64,
@@ -115,6 +117,8 @@ impl PureRustWebEngine {
             viewport_height: viewport.height,
             scale_factor: viewport.scale_factor,
             font_scale: viewport.font_scale,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
             media_query_context,
             dom,
             dom_revision: 0,
@@ -465,6 +469,8 @@ impl PureRustWebEngine {
         self.dom = dom;
         self.dom_revision = self.dom_revision.wrapping_add(1);
         self.graph = graph;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
         let _ = self.mutation_journal.drain();
         self.js_runtime.reset();
         self.diagnostics = diagnostics;
@@ -705,6 +711,70 @@ impl PureRustWebEngine {
             provenance,
             source_lang_hint,
         )
+    }
+
+    /// Returns the current `(scroll_x, scroll_y)` viewport scroll offset in logical CSS pixels.
+    #[must_use]
+    pub const fn scroll_offset(&self) -> (f32, f32) {
+        (self.scroll_x, self.scroll_y)
+    }
+
+    /// Adjusts the viewport scroll offset by `(delta_x, delta_y)` in logical CSS pixels (positive
+    /// `delta_y` scrolls down the page), clamped to the document's laid-out content bounds.
+    ///
+    /// Non-finite deltas are ignored safely. Returns the updated `(scroll_x, scroll_y)` offset.
+    pub fn scroll_by(&mut self, delta_x: f32, delta_y: f32) -> (f32, f32) {
+        let mut max_right = self.viewport_width as f32;
+        let mut max_bottom = self.viewport_height as f32;
+        for node in self.graph.nodes.values() {
+            if let Some(bbox) = node.bounds {
+                let right = bbox.x + bbox.width;
+                let bottom = bbox.y + bbox.height;
+                if right.is_finite() && right > max_right {
+                    max_right = right;
+                }
+                if bottom.is_finite() && bottom > max_bottom {
+                    max_bottom = bottom;
+                }
+            }
+        }
+        let max_scroll_x = (max_right - self.viewport_width as f32).max(0.0);
+        let max_scroll_y = (max_bottom - self.viewport_height as f32).max(0.0);
+        if delta_x.is_finite() {
+            self.scroll_x = (self.scroll_x + delta_x).clamp(0.0, max_scroll_x);
+        }
+        if delta_y.is_finite() {
+            self.scroll_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll_y);
+        }
+        (self.scroll_x, self.scroll_y)
+    }
+
+    /// Rasterizes the active page's [`SemanticGraph`] into tightly packed RGBA8 pixels
+    /// `(width, height, rgba_bytes)` for direct presentation to a GUI viewport surface.
+    #[must_use]
+    pub fn render_viewport_rgba(&self, include_som: bool) -> (u32, u32, Vec<u8>) {
+        let viewport = self.viewport_metrics();
+        let renderer = CpuSoftwareRenderer::new();
+        if self.scroll_x.abs() <= f32::EPSILON && self.scroll_y.abs() <= f32::EPSILON {
+            let som =
+                include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
+            let (width, height, rgba, _) =
+                renderer.rasterize_rgba(&self.graph, som.as_ref(), viewport);
+            return (width, height, rgba);
+        }
+
+        let mut scrolled_graph = self.graph.clone();
+        for node in scrolled_graph.nodes.values_mut() {
+            if let Some(bbox) = node.bounds.as_mut() {
+                bbox.x -= self.scroll_x;
+                bbox.y -= self.scroll_y;
+            }
+        }
+        let som = include_som
+            .then(|| build_set_of_mark_overlay(&scrolled_graph, viewport.width, viewport.height));
+        let (width, height, rgba, _) =
+            renderer.rasterize_rgba(&scrolled_graph, som.as_ref(), viewport);
+        (width, height, rgba)
     }
 
     /// Extracts full-page select-all text from the active DOM preserving 100% exact indentation,

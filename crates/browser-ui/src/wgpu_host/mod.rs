@@ -58,7 +58,8 @@ pub use self::drawers::ChromeDrawerInputState;
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 pub(crate) use self::runner::should_dispatch_frame_actions;
 pub use self::runner::{
-    DesktopLoopCallbackEvent, WgpuHostProxy, translate_accesskit_action_request,
+    CpuRgbaFramePayload, DesktopLoopCallbackEvent, WgpuHostProxy,
+    translate_accesskit_action_request,
 };
 pub use self::viewport::{ViewportSurfaceBinding, ViewportTextureStore};
 
@@ -131,6 +132,8 @@ pub enum WgpuHostError {
 pub enum WgpuHostEvent {
     /// Host lifecycle command queued from thread-safe [`crate::HostBridgeState`].
     UiCommand(UiHostCommand),
+    /// Owned CPU RGBA8 viewport frame queued for upload via [`UiHost::present_frame`].
+    PresentCpuRgbaFrame(CpuRgbaFramePayload),
     /// OS assistive-technology event emitted by `accesskit_winit::Adapter`.
     AccessKit(accesskit_winit::Event),
 }

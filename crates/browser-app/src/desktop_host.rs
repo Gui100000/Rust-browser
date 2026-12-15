@@ -2,6 +2,8 @@
 //! drainer, structured redacted error surfacing, and authoritative state synchronization for
 //! [`BrowserApp`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use agent_mcp::BridgeChannelId;
 use browser_core::action_log::{
     ActionActorSegment, ActionLogFileFormat, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
@@ -11,12 +13,49 @@ use browser_core::{
     TabState, TrustLevel, ViewportSize, redact_sensitive_text,
 };
 use browser_ui::{
-    AiInspectorCommand, ChromeRenderAction, DesktopLoopCallbackEvent, HeadlessUiShell, InputEvent,
-    PreAuthDecisionCommand, SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel,
-    ShellActionCommand, UiCommand, UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostProxy,
+    AiInspectorCommand, BrowserControlCommand, ChromeRenderAction, DesktopLoopCallbackEvent,
+    FrameSurfaceUpdate, HeadlessUiShell, InputEvent, PreAuthDecisionCommand, SafeAreaInsets,
+    SafetyPromptActionKind, SafetyPromptModel, ShellActionCommand, UiCommand, UiHost, UiHostError,
+    UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostProxy,
 };
 
 use crate::{ActionLogCommandOutcome, BrowserApp};
+
+static NEXT_VIEWPORT_FRAME_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_viewport_frame_sequence() -> u64 {
+    NEXT_VIEWPORT_FRAME_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Rasterizes the active page in [`BrowserApp::web_engine`] to tightly packed RGBA8 pixels and
+/// presents it directly onto `host` via [`UiHost::present_frame`].
+///
+/// # Errors
+/// Returns [`UiHostError`] if `host` is detached or shut down.
+pub fn present_active_page_frame(
+    app: &BrowserApp,
+    host: &mut WgpuEguiUiHost,
+) -> Result<(), UiHostError> {
+    let viewport = app.ui().layout().viewport;
+    let (width, height, rgba) = app.web_engine().render_viewport_rgba(false);
+    let seq = next_viewport_frame_sequence();
+    let update =
+        FrameSurfaceUpdate::cpu_rgba(viewport, width, height, &rgba, Vec::new(), Some(seq));
+    host.present_frame(&update)
+}
+
+/// Rasterizes the active page in [`BrowserApp::web_engine`] to tightly packed RGBA8 pixels and
+/// forwards it through `proxy` so the main-thread desktop event loop uploads it via
+/// [`UiHost::present_frame`].
+///
+/// # Errors
+/// Returns [`UiHostError`] if `proxy` has shut down or payload sizing fails.
+pub fn send_active_page_frame(app: &BrowserApp, proxy: &WgpuHostProxy) -> Result<(), UiHostError> {
+    let viewport = app.ui().layout().viewport;
+    let (width, height, rgba) = app.web_engine().render_viewport_rgba(false);
+    let seq = next_viewport_frame_sequence();
+    proxy.present_cpu_rgba_frame(viewport, width, height, rgba, Some(seq))
+}
 
 /// Drains all pending [`browser_ui::UiHostCommand`] items from `app` through `host`,
 /// forwarding any emitted [`browser_ui::UiHostEvent`] back into `app`.
@@ -87,12 +126,14 @@ pub fn process_desktop_frame(
     let mut status_announcements: Vec<String> = Vec::new();
     let mut pre_auth_resolved_via_command = false;
     let mut media_edits_reset = false;
+    let mut needs_viewport_frame_refresh = false;
 
     drain_live_shell_commands(
         app,
         live_shell,
         &mut pre_auth_resolved_via_command,
         &mut media_edits_reset,
+        &mut needs_viewport_frame_refresh,
         &mut status_announcements,
         &mut errors,
     );
@@ -109,7 +150,9 @@ pub fn process_desktop_frame(
         {
             continue;
         }
-        apply_chrome_action_collecting_errors(app, action, &mut errors);
+        if apply_chrome_action_collecting_errors(app, action, &mut errors) {
+            needs_viewport_frame_refresh = true;
+        }
     }
 
     if let Some(proxy) = host_proxy {
@@ -121,6 +164,16 @@ pub fn process_desktop_frame(
                     &err.to_string(),
                 ));
             }
+        }
+        if needs_viewport_frame_refresh
+            && app.status_summary().execution_mode == ExecutionMode::Gui
+            && let Err(err) = send_active_page_frame(app, proxy)
+        {
+            errors.push(record_redacted_desktop_error(
+                app,
+                "desktop.viewport_frame",
+                &err.to_string(),
+            ));
         }
     }
 
@@ -144,21 +197,35 @@ fn drain_live_shell_commands(
     live_shell: &mut HeadlessUiShell,
     pre_auth_resolved: &mut bool,
     media_edits_reset: &mut bool,
+    needs_viewport_frame_refresh: &mut bool,
     status_announcements: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
     for command in live_shell.drain_shell_commands() {
         match command {
             ShellActionCommand::Core(ui_cmd) => {
-                dispatch_core_ui_command(app, ui_cmd, errors);
+                if dispatch_core_ui_command(app, ui_cmd, errors) {
+                    *needs_viewport_frame_refresh = true;
+                }
             }
             ShellActionCommand::BrowserControl(control_cmd) => {
+                let refreshes_page = matches!(
+                    control_cmd,
+                    BrowserControlCommand::NavigateToUrl { .. }
+                        | BrowserControlCommand::NavigateBack
+                        | BrowserControlCommand::NavigateForward
+                        | BrowserControlCommand::ReloadPage
+                        | BrowserControlCommand::NewTab
+                        | BrowserControlCommand::CloseTab(_)
+                );
                 if let Err(err) = app.handle_browser_control_command(control_cmd) {
                     errors.push(record_redacted_desktop_error(
                         app,
                         "desktop.browser_control",
                         &err.to_string(),
                     ));
+                } else if refreshes_page {
+                    *needs_viewport_frame_refresh = true;
                 }
             }
             ShellActionCommand::PreAuthDecision(decision) => {
@@ -351,10 +418,15 @@ fn drain_live_shell_commands(
     }
 }
 
-fn dispatch_core_ui_command(app: &mut BrowserApp, command: UiCommand, errors: &mut Vec<String>) {
+fn dispatch_core_ui_command(
+    app: &mut BrowserApp,
+    command: UiCommand,
+    errors: &mut Vec<String>,
+) -> bool {
     match command {
         UiCommand::EmergencyStop => {
             let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
+            false
         }
         UiCommand::SelectTab { tab_id } => {
             if let Err(err) = app.activate_tab(tab_id) {
@@ -363,6 +435,9 @@ fn dispatch_core_ui_command(app: &mut BrowserApp, command: UiCommand, errors: &m
                     "desktop.select_tab",
                     &err.to_string(),
                 ));
+                false
+            } else {
+                true
             }
         }
         UiCommand::ToggleTabExpanded { tab_id, expanded } => {
@@ -376,27 +451,29 @@ fn dispatch_core_ui_command(app: &mut BrowserApp, command: UiCommand, errors: &m
                 let tabs = app.tabs().list_tabs();
                 app.ui_mut().sync_tabs(&tabs);
             }
+            false
         }
-        UiCommand::ResolveSafetyPrompt { action } => {
-            apply_chrome_action_collecting_errors(
-                app,
-                &ChromeRenderAction::ResolveSafetyPrompt {
-                    action,
-                    pre_auth: None,
-                },
-                errors,
-            );
-        }
+        UiCommand::ResolveSafetyPrompt { action } => apply_chrome_action_collecting_errors(
+            app,
+            &ChromeRenderAction::ResolveSafetyPrompt {
+                action,
+                pre_auth: None,
+            },
+            errors,
+        ),
         UiCommand::DismissSafetyPrompt => {
             let _outcome = app.handle_input_command(InputEvent::DismissOverlay);
+            false
         }
         UiCommand::ActivateViewportNode { node_id } => {
             let _ = app.execute_viewport_node_activation(node_id);
+            true
         }
         UiCommand::PerformViewportAccessibilityAction { node_id, action } => {
             let _ = app.execute_viewport_accessibility_action(node_id, action);
+            true
         }
-        UiCommand::FocusUrlBar => {}
+        UiCommand::FocusUrlBar => false,
     }
 }
 
@@ -404,7 +481,7 @@ fn dispatch_core_ui_command(app: &mut BrowserApp, command: UiCommand, errors: &m
 /// state mutations without panicking, recording redacted errors on failure.
 pub fn apply_chrome_action(app: &mut BrowserApp, action: &ChromeRenderAction) -> Option<String> {
     let mut errors = Vec::new();
-    apply_chrome_action_collecting_errors(app, action, &mut errors);
+    let _ = apply_chrome_action_collecting_errors(app, action, &mut errors);
     errors.pop()
 }
 
@@ -412,7 +489,7 @@ fn apply_chrome_action_collecting_errors(
     app: &mut BrowserApp,
     action: &ChromeRenderAction,
     errors: &mut Vec<String>,
-) {
+) -> bool {
     match action {
         ChromeRenderAction::SelectTab(tab_id) => {
             if let Err(err) = app.activate_tab(*tab_id) {
@@ -421,6 +498,9 @@ fn apply_chrome_action_collecting_errors(
                     "desktop.select_tab",
                     &err.to_string(),
                 ));
+                false
+            } else {
+                true
             }
         }
         ChromeRenderAction::RequestControlMode(mode) => {
@@ -440,9 +520,11 @@ fn apply_chrome_action_collecting_errors(
                 let handoff_state = app.orchestrator().handoff().state();
                 app.ui_mut().sync_handoff(handoff_state);
             }
+            false
         }
         ChromeRenderAction::EmergencyStop => {
             let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
+            false
         }
         ChromeRenderAction::ResolveSafetyPrompt { action, pre_auth } => {
             if let Some(decision) = *pre_auth {
@@ -476,7 +558,7 @@ fn apply_chrome_action_collecting_errors(
                                     "desktop.take_manual_control",
                                     &err.to_string(),
                                 ));
-                                return;
+                                return false;
                             }
                         } else {
                             app.orchestrator_mut()
@@ -506,7 +588,7 @@ fn apply_chrome_action_collecting_errors(
                                 "desktop.resume_agent",
                                 &err.to_string(),
                             ));
-                            return;
+                            return false;
                         }
                         if let Some(active_tab) = app.tabs().active_tab()
                             && active_tab.state == TabState::WaitingForHuman
@@ -528,12 +610,15 @@ fn apply_chrome_action_collecting_errors(
                     }
                 }
             }
+            false
         }
         ChromeRenderAction::DismissSafetyPrompt => {
             let _outcome = app.handle_input_command(InputEvent::DismissOverlay);
+            false
         }
         ChromeRenderAction::UpdateSettings(settings) => {
             app.update_settings((**settings).clone());
+            true
         }
         ChromeRenderAction::RemoveBookmark(id) => {
             if app.remove_bookmark(BookmarkId(*id)).is_none() {
@@ -543,6 +628,7 @@ fn apply_chrome_action_collecting_errors(
                     &format!("bookmark {id} was not found"),
                 ));
             }
+            false
         }
         ChromeRenderAction::RemoveHistoryEntry(id) => {
             if !app.remove_history_entry(HistoryEntryId(*id)) {
@@ -552,9 +638,11 @@ fn apply_chrome_action_collecting_errors(
                     &format!("history entry {id} was not found"),
                 ));
             }
+            false
         }
         ChromeRenderAction::ClearHistory => {
             let _removed = app.clear_browsing_history();
+            false
         }
         ChromeRenderAction::RemoveDownload(id) => {
             if app.remove_download(DownloadId(*id)).is_none() {
@@ -564,6 +652,7 @@ fn apply_chrome_action_collecting_errors(
                     &format!("download {id} was not found"),
                 ));
             }
+            false
         }
         ChromeRenderAction::SelectRecentInspectedFile(idx) => {
             if !app.select_recent_inspected_file(*idx) {
@@ -573,6 +662,15 @@ fn apply_chrome_action_collecting_errors(
                     &format!("recent inspected file index {idx} is out of range"),
                 ));
             }
+            false
+        }
+        ChromeRenderAction::ScrollViewport { delta_x, delta_y } => {
+            let before = app.web_engine().scroll_offset();
+            let after = app
+                .orchestrator_mut()
+                .engine_mut()
+                .scroll_by(-*delta_x, -*delta_y);
+            after != before
         }
     }
 }
@@ -771,6 +869,7 @@ pub fn run_desktop_gui(
 
     let mut live_shell = app.ui().clone();
     sync_shell_from_app(app, &mut live_shell);
+    let _ = present_active_page_frame(app, &mut host);
     match host.run_desktop_event_loop_with_handler(&mut live_shell, |shell, event, proxy| {
         match event {
             DesktopLoopCallbackEvent::ProxyReady => {
@@ -779,6 +878,9 @@ pub fn run_desktop_gui(
                         eprintln!("Rust-browser initial host bridge command skipped: {err}");
                     }
                 }
+                if let Err(err) = send_active_page_frame(app, proxy) {
+                    eprintln!("Rust-browser initial viewport frame skipped: {err}");
+                }
             }
             DesktopLoopCallbackEvent::FrameActions(actions) => {
                 process_desktop_frame(app, shell, actions, Some(proxy));
@@ -786,6 +888,9 @@ pub fn run_desktop_gui(
             DesktopLoopCallbackEvent::ViewportResized(viewport) => {
                 app.handle_viewport_resize(viewport, SafeAreaInsets::default());
                 shell.update_viewport(viewport, SafeAreaInsets::default());
+                if let Err(err) = send_active_page_frame(app, proxy) {
+                    eprintln!("Rust-browser resized viewport frame skipped: {err}");
+                }
             }
         }
     }) {

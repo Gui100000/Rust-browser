@@ -45,6 +45,63 @@ fn download_state_to_ui_status(state: &DownloadState) -> UiDownloadStatus {
     }
 }
 
+/// Returns `true` when `prefix` is a well-known explicit URI scheme that must never be
+/// rewritten as a `host:port` bare domain.
+fn is_known_uri_scheme(prefix: &str) -> bool {
+    matches!(
+        prefix.to_ascii_lowercase().as_str(),
+        "http"
+            | "https"
+            | "about"
+            | "file"
+            | "javascript"
+            | "data"
+            | "ftp"
+            | "mailto"
+            | "blob"
+            | "vbscript"
+            | "tel"
+            | "ws"
+            | "wss"
+    )
+}
+
+/// Normalizes omnibox input by prepending `https://` to bare domains/hosts (such as `google.com`,
+/// `example.com/path`, or `example.com:8443/api`) while preserving explicit schemes (`https://`,
+/// `http://`, `about:`, `file:`, `javascript:`, `data:`, etc.) so [`browser_core::NavigationPolicy`]
+/// continues to enforce all scheme and SSRF security rules.
+pub(crate) fn normalize_omnibox_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return trimmed.to_owned();
+    }
+
+    let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let prefix = &trimmed[..authority_end];
+    if let Some((before_colon, after_colon)) = prefix.split_once(':') {
+        let rest_after_colon = &trimmed[before_colon.len() + 1..];
+        if rest_after_colon.starts_with("//") || is_known_uri_scheme(before_colon) {
+            return trimmed.to_owned();
+        }
+        let valid_scheme_chars = !before_colon.is_empty()
+            && before_colon
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            && before_colon
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'));
+        let is_port = !after_colon.is_empty()
+            && after_colon.bytes().all(|b| b.is_ascii_digit())
+            && after_colon.parse::<u16>().is_ok();
+        if valid_scheme_chars && !is_port {
+            return trimmed.to_owned();
+        }
+    }
+
+    format!("https://{trimmed}")
+}
+
 impl BrowserApp {
     /// Returns a shared reference to the validated, bounded [`BookmarkStore`].
     #[must_use]
@@ -184,14 +241,16 @@ impl BrowserApp {
         Ok(validated)
     }
 
-    /// Submits `raw_url` from the omnibox / address bar, validating through
-    /// [`browser_core::NavigationPolicy`] and re-synchronizing [`browser_ui::UrlBarModel`] back
-    /// to the active tab URL if navigation is rejected.
+    /// Submits `raw_url` from the omnibox / address bar, normalizing bare domains/hosts by
+    /// prepending `https://` before validating through [`browser_core::NavigationPolicy`] and
+    /// re-synchronizing [`browser_ui::UrlBarModel`] back to the active tab URL if navigation is
+    /// rejected.
     ///
     /// # Errors
     /// Returns [`CoreError::NavigationBlocked`] if `raw_url` is rejected by policy.
     pub fn submit_omnibox_url(&mut self, raw_url: impl Into<String>) -> Result<String, CoreError> {
-        match self.navigate_active_tab(raw_url) {
+        let normalized = normalize_omnibox_url(&raw_url.into());
+        match self.navigate_active_tab(normalized) {
             Ok(validated) => Ok(validated),
             Err(err) => {
                 self.ui.sync_tabs(&self.tabs.list_tabs());
@@ -657,11 +716,24 @@ mod tests {
         assert!(!app.ui().history().entries[0].url.contains("top_secret_99"));
 
         // Policy-blocked SSRF and javascript: URLs must be rejected and leave active tab unchanged.
-        for blocked in ["javascript:alert(1)", "http://127.0.0.1/admin"] {
-            assert!(matches!(
-                app.submit_omnibox_url(blocked),
-                Err(CoreError::NavigationBlocked(_))
-            ));
+        for blocked in [
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "http://127.0.0.1/admin",
+            "127.0.0.1/admin",
+            "localhost",
+            "localhost:8080",
+            "[::1]",
+            "   ",
+            "not a url with spaces",
+        ] {
+            assert!(
+                matches!(
+                    app.submit_omnibox_url(blocked),
+                    Err(CoreError::NavigationBlocked(_))
+                ),
+                "expected '{blocked}' to be blocked by NavigationPolicy"
+            );
         }
         assert_eq!(
             app.tabs().active_tab().map(|t| t.url.as_str()),
@@ -670,6 +742,32 @@ mod tests {
         assert_eq!(
             app.ui().url_bar().value,
             "https://www.rust-lang.org/learn?access_token=top_secret_99&page=2"
+        );
+
+        // Bare domains and host/path/port inputs normalize to https:// while explicit schemes stay intact.
+        assert_eq!(
+            app.submit_omnibox_url("google.com").expect("bare domain"),
+            "https://google.com"
+        );
+        assert_eq!(
+            app.submit_omnibox_url("example.com/docs?q=1")
+                .expect("bare domain with path"),
+            "https://example.com/docs?q=1"
+        );
+        assert_eq!(
+            app.submit_omnibox_url("example.com:8443/api")
+                .expect("bare domain with port"),
+            "https://example.com:8443/api"
+        );
+        assert_eq!(
+            app.submit_omnibox_url("http://example.org/plain")
+                .expect("explicit http scheme preserved"),
+            "http://example.org/plain"
+        );
+        assert_eq!(
+            app.submit_omnibox_url("about:blank")
+                .expect("about:blank preserved"),
+            "about:blank"
         );
     }
 

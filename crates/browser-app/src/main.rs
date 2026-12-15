@@ -14,6 +14,10 @@
 //! [`browser_ui::WgpuEguiUiHost`], drains initial [`browser_ui::HostBridgeState`] commands,
 //! and runs the single-use `winit` desktop event loop (unless `--dry-run` is passed).
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -42,6 +46,7 @@ Usage: browser-app [OPTIONS]
 Options:
   --gui                              Launch in desktop GUI mode (default; requires --features gui-wgpu)
   --headless                         Launch in Headless Grounding mode
+  --offline                          Disable live HTTP/HTTPS fetching and use offline fallback pages
   --dry-run                          Initialize BrowserApp without entering GUI or transport server loops
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (Headless)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
@@ -117,6 +122,7 @@ fn validate_terminal_workdir_arg(raw: &str) -> Result<PathBuf, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
     mode: ExecutionMode,
+    offline: bool,
     dry_run: bool,
     show_help: bool,
     mcp_stdio: bool,
@@ -133,6 +139,7 @@ impl CliOptions {
         S: AsRef<str>,
     {
         let mut mode = ExecutionMode::Gui;
+        let mut offline = false;
         let mut dry_run = false;
         let mut show_help = false;
         let mut mcp_stdio = false;
@@ -163,6 +170,7 @@ impl CliOptions {
             match text {
                 "--gui" => mode = ExecutionMode::Gui,
                 "--headless" => mode = ExecutionMode::Headless,
+                "--offline" => offline = true,
                 "--dry-run" => dry_run = true,
                 "--help" | "-h" => show_help = true,
                 "--mcp-stdio" => mcp_stdio = true,
@@ -224,6 +232,7 @@ impl CliOptions {
 
         Ok(Self {
             mode,
+            offline,
             dry_run,
             show_help,
             mcp_stdio,
@@ -264,6 +273,22 @@ fn apply_cli_terminal_workdir(
     }
 }
 
+fn configure_http_fetcher(app: BrowserApp, offline: bool) -> BrowserApp {
+    if offline {
+        return app;
+    }
+
+    #[cfg(feature = "net")]
+    {
+        app.with_live_http_fetcher()
+    }
+
+    #[cfg(not(feature = "net"))]
+    {
+        app
+    }
+}
+
 fn main() -> ExitCode {
     let options = match CliOptions::from_args(env::args().skip(1)) {
         Ok(opts) => opts,
@@ -286,6 +311,7 @@ fn main() -> ExitCode {
     };
 
     let app = BrowserApp::new(AppHostTarget::Desktop, config, initial_viewport);
+    let app = configure_http_fetcher(app, options.offline);
     let mut app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
         Ok(configured) => configured,
         Err(err) => {
@@ -447,6 +473,7 @@ mod tests {
             opts,
             Ok(CliOptions {
                 mode: ExecutionMode::Gui,
+                offline: false,
                 dry_run: false,
                 show_help: false,
                 mcp_stdio: false,
@@ -536,6 +563,7 @@ mod tests {
             stdio_default,
             Ok(CliOptions {
                 mode: ExecutionMode::Headless,
+                offline: false,
                 dry_run: false,
                 show_help: false,
                 mcp_stdio: true,
@@ -552,6 +580,7 @@ mod tests {
             stdio_overrides_gui,
             Ok(CliOptions {
                 mode: ExecutionMode::Headless,
+                offline: false,
                 dry_run: false,
                 show_help: false,
                 mcp_stdio: true,
@@ -568,6 +597,7 @@ mod tests {
             equals_syntax,
             Ok(CliOptions {
                 mode: ExecutionMode::Headless,
+                offline: false,
                 dry_run: true,
                 show_help: false,
                 mcp_stdio: true,
@@ -636,6 +666,7 @@ mod tests {
             parsed,
             Ok(CliOptions {
                 mode: ExecutionMode::Headless,
+                offline: false,
                 dry_run: true,
                 show_help: false,
                 mcp_stdio: false,
@@ -731,6 +762,44 @@ mod tests {
         assert!(
             res.is_err(),
             "--terminal-workdir must fail closed when desktop-profiles is disabled"
+        );
+    }
+
+    #[test]
+    fn cli_offline_flag_and_http_fetcher_wiring_respect_net_feature() {
+        let offline_opts = CliOptions::from_args(["--offline", "--dry-run"])
+            .expect("--offline should parse cleanly");
+        assert!(offline_opts.offline);
+        assert!(CLI_USAGE.contains("--offline"));
+
+        let viewport = ViewportSize::new(1440, 900, 1.0);
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+
+        let offline_app = configure_http_fetcher(
+            BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport),
+            true,
+        );
+        assert!(
+            !offline_app.has_http_fetcher(),
+            "--offline must keep HttpFetcher detached"
+        );
+
+        let default_app = configure_http_fetcher(
+            BrowserApp::new(AppHostTarget::Desktop, config, viewport),
+            false,
+        );
+        #[cfg(feature = "net")]
+        assert!(
+            default_app.has_http_fetcher(),
+            "live PureRustHttpFetcher must be wired when `net` feature is enabled"
+        );
+        #[cfg(not(feature = "net"))]
+        assert!(
+            !default_app.has_http_fetcher(),
+            "HttpFetcher remains detached when `net` feature is disabled"
         );
     }
 

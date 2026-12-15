@@ -74,6 +74,12 @@
         "symphonia-format-ogg",
         "symphonia-format-riff",
         "symphonia-metadata"
+      ],
+      "OFL-1.1": [
+        "epaint_default_fonts"
+      ],
+      "Ubuntu-font-1.0": [
+        "epaint_default_fonts"
       ]
     },
     "allowed_ban_wrappers": {

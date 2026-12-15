@@ -227,9 +227,10 @@ cargo run -p browser-app -- --remote-debugging-port 9222
 cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
 
 # - Opt-in `browser-app` Cargo features:
-#   `net` (Pure-Rust rustls-rustcrypto HTTPS/TLS), `persistence` (redb tab store),
-#   `desktop-keyring` (OS keyring API key vault), and `media` (Symphonia audio decoding):
+#   `net` (Pure-Rust rustls-rustcrypto HTTPS/TLS; pass `--offline` to force offline fallback),
+#   `persistence` (redb tab store), `desktop-keyring` (OS keyring API key vault), and `media` (Symphonia audio decoding):
 cargo run -p browser-app --features net -- --headless --dry-run
+cargo run -p browser-app --features net -- --headless --offline --dry-run
 cargo run -p browser-app --features persistence,desktop-keyring,media -- --headless --dry-run
 cargo test -p browser-app --features net,persistence,desktop-keyring,media --test live_features
 

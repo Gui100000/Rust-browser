@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 256,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #256 (5371f3e2, including PR #254-#257: Pure-Rust zero-dependency tools/repo-tool replacing Python/Shell scripts (#254), Phase (c) live Red-Team binary stress tests & CLI path/bidi validation hardening (#255), LOOPED_AGENT_HANDOFF_SKILL_MD v3.0.0 refresh (#257), and built-in Modern Web Guidance SKILL.md v3.0.0 refresh (#256)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 263,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #263 (489fd5c6, including PR #258-#263: manifest-driven Windows & Android prerelease workflow (#259-#260), desktop egui default_fonts/no-console/live HTTP/RGBA viewport (#261), Android live HTTP/RGBA Bitmap viewport/scrolling/modern Stitch UI (#262), and fallback layout viewport height test fix (#263)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

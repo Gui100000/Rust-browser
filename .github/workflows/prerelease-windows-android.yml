@@ -49,6 +49,7 @@ jobs:
       publish_android: ${{ steps.validate.outputs.publish_android }}
       android_tag: ${{ steps.validate.outputs.android_tag }}
       android_title: ${{ steps.validate.outputs.android_title }}
+      android_version_code: ${{ steps.validate.outputs.android_version_code }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -135,6 +136,16 @@ jobs:
                   "title": title.strip(),
               }
 
+          android_version_code = data["android"].get("version_code")
+          if (
+              isinstance(android_version_code, bool)
+              or not isinstance(android_version_code, int)
+              or android_version_code < 1
+          ):
+              raise SystemExit(
+                  f"ERROR: 'android.version_code' must be a positive integer (>= 1), got {android_version_code!r}"
+              )
+
           if resolved["windows"]["tag"] == resolved["android"]["tag"]:
               raise SystemExit(
                   f"ERROR: windows.tag and android.tag must be distinct (both are {resolved['windows']['tag']!r})"
@@ -220,6 +231,7 @@ jobs:
               "publish_android": "true" if publish_android else "false",
               "android_tag": resolved["android"]["tag"],
               "android_title": resolved["android"]["title"],
+              "android_version_code": str(android_version_code),
           }
 
           gh_output = os.environ.get("GITHUB_OUTPUT")
@@ -767,6 +779,9 @@ jobs:
       - validate-manifest
       - build-android-ffi
     runs-on: ubuntu-latest
+    outputs:
+      release_signed: ${{ steps.signing.outputs.release_signed }}
+      signing_cert_sha256: ${{ steps.verify-apk.outputs.signing_cert_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -835,16 +850,52 @@ jobs:
             fi
           fi
 
-      - name: Build Android APKs (debug-signed + unsigned release)
+      - name: Configure optional Android release signing keystore
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] \
+            && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] \
+            && [ -n "${ANDROID_KEY_ALIAS}" ] \
+            && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            keystore_path="${RUNNER_TEMP}/rust-browser-release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${keystore_path}"
+            chmod 600 "${keystore_path}"
+            echo "ANDROID_KEYSTORE_PATH=${keystore_path}" >> "$GITHUB_ENV"
+            echo "RELEASE_SIGNED=true" >> "$GITHUB_ENV"
+            echo "release_signed=true" >> "$GITHUB_OUTPUT"
+            echo "Configured persistent Android release signing keystore."
+          else
+            echo "RELEASE_SIGNED=false" >> "$GITHUB_ENV"
+            echo "release_signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Android release signing secrets are not configured; building debug-signed + unsigned release APK fallback."
+          fi
+
+      - name: Build Android APKs (debug + release)
         shell: bash
         working-directory: android
+        env:
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ needs.validate-manifest.outputs.android_version_code }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           max_attempts=3
           delay=15
           for attempt in $(seq 1 "${max_attempts}"); do
-            echo "Gradle APK build attempt ${attempt}/${max_attempts}..."
-            if ./gradlew --no-daemon --max-workers=2 assembleDebug assembleRelease; then
+            echo "Gradle APK build attempt ${attempt}/${max_attempts} (versionCode=${ANDROID_VERSION_CODE}, versionName=${VERSION}, signed=${RELEASE_SIGNED})..."
+            if ./gradlew --no-daemon --max-workers=2 \
+              -PrustBrowserVersionCode="${ANDROID_VERSION_CODE}" \
+              -PrustBrowserVersionName="${VERSION}" \
+              assembleDebug assembleRelease; then
               exit 0
             fi
             if [ "${attempt}" -lt "${max_attempts}" ]; then
@@ -856,8 +907,17 @@ jobs:
           echo "ERROR: Gradle APK build failed after ${max_attempts} attempts" >&2
           exit 1
 
-      - name: Verify APK archive structure and aapt2 metadata
+      - name: Remove temporary release keystore
+        if: always()
         shell: bash
+        run: rm -f "${RUNNER_TEMP}/rust-browser-release.jks"
+
+      - name: Verify APK archive structure, version metadata, and signature
+        id: verify-apk
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ needs.validate-manifest.outputs.android_version_code }}
         run: |
           set -euo pipefail
           debug_apk="android/app/build/outputs/apk/debug/app-debug.apk"
@@ -896,14 +956,48 @@ jobs:
             exit 1
           fi
 
-          echo "=== aapt2 dump badging ==="
+          echo "=== aapt2 dump badging (debug) ==="
           badging="$("${aapt2_bin}" dump badging "${debug_apk}")"
           echo "${badging}"
           echo "${badging}" | grep -q "package: name='dev.rustbrowser'"
+          echo "${badging}" | grep -q "versionCode='${ANDROID_VERSION_CODE}'"
+          echo "${badging}" | grep -q "versionName='${VERSION}'"
           echo "${badging}" | grep -Eq "(minSdkVersion|sdkVersion):'26'"
           echo "${badging}" | grep -q "targetSdkVersion:'35'"
           echo "${badging}" | grep -q "arm64-v8a"
-          echo "PASS: aapt2 badging verified"
+          echo "PASS: debug APK aapt2 badging verified"
+
+          signing_cert_sha256=""
+          if [ "${RELEASE_SIGNED:-false}" = "true" ]; then
+            signed_apk="android/app/build/outputs/apk/release/app-release.apk"
+            if [ ! -s "${signed_apk}" ]; then
+              echo "ERROR: Expected signed release APK not found at ${signed_apk}" >&2
+              exit 1
+            fi
+
+            echo "=== aapt2 dump badging (signed release) ==="
+            rel_badging="$("${aapt2_bin}" dump badging "${signed_apk}")"
+            echo "${rel_badging}" | grep -q "package: name='dev.rustbrowser'"
+            echo "${rel_badging}" | grep -q "versionCode='${ANDROID_VERSION_CODE}'"
+            echo "${rel_badging}" | grep -q "versionName='${VERSION}'"
+
+            apksigner_bin="$(ls "${ANDROID_HOME}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -z "${apksigner_bin}" ] || [ ! -x "${apksigner_bin}" ]; then
+              echo "ERROR: apksigner not found under ${ANDROID_HOME}/build-tools" >&2
+              exit 1
+            fi
+
+            echo "=== apksigner verify --print-certs ==="
+            cert_out="$("${apksigner_bin}" verify --print-certs "${signed_apk}")"
+            echo "${cert_out}"
+            signing_cert_sha256="$(echo "${cert_out}" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print $2; exit}' | tr -d '[:space:]')"
+            if [ -z "${signing_cert_sha256}" ]; then
+              echo "ERROR: Failed to extract SHA-256 certificate digest from apksigner output" >&2
+              exit 1
+            fi
+            echo "PASS: signed release APK verified (SHA-256: ${signing_cert_sha256})"
+          fi
+          echo "signing_cert_sha256=${signing_cert_sha256}" >> "$GITHUB_OUTPUT"
 
       - name: Stage Android APKs and generate SHA256SUMS.txt
         shell: bash
@@ -920,9 +1014,11 @@ jobs:
           cp android/app/build/outputs/apk/debug/app-debug.apk \
             "${stage_dir}/rust-browser-${VERSION}-android-arm64-debug.apk"
 
-          release_apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          if [ -s "${release_apk}" ]; then
-            cp "${release_apk}" \
+          if [ "${RELEASE_SIGNED:-false}" = "true" ] && [ -s "android/app/build/outputs/apk/release/app-release.apk" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk \
+              "${stage_dir}/rust-browser-${VERSION}-android-arm64-release.apk"
+          elif [ -s "android/app/build/outputs/apk/release/app-release-unsigned.apk" ]; then
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk \
               "${stage_dir}/rust-browser-${VERSION}-android-arm64-release-unsigned.apk"
           fi
 
@@ -972,6 +1068,9 @@ jobs:
           REPO: ${{ github.repository }}
           TARGET_SHA: ${{ needs.validate-manifest.outputs.target_sha }}
           VERSION: ${{ needs.validate-manifest.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ needs.validate-manifest.outputs.android_version_code }}
+          RELEASE_SIGNED: ${{ needs.build-android-apk.outputs.release_signed }}
+          SIGNING_CERT_SHA256: ${{ needs.build-android-apk.outputs.signing_cert_sha256 }}
           TAG: ${{ needs.validate-manifest.outputs.android_tag }}
           TITLE: ${{ needs.validate-manifest.outputs.android_title }}
         run: |
@@ -986,33 +1085,49 @@ jobs:
           import pathlib
 
           version = os.environ["VERSION"]
+          version_code = os.environ["ANDROID_VERSION_CODE"]
           target_sha = os.environ["TARGET_SHA"]
+          release_signed = os.environ.get("RELEASE_SIGNED", "false").lower() == "true"
+          cert_sha256 = os.environ.get("SIGNING_CERT_SHA256", "").strip()
           debug_apk = f"rust-browser-{version}-android-arm64-debug.apk"
-          release_apk = f"rust-browser-{version}-android-arm64-release-unsigned.apk"
+          signed_apk = f"rust-browser-{version}-android-arm64-release.apk"
+          unsigned_apk = f"rust-browser-{version}-android-arm64-release-unsigned.apk"
 
-          notes = f"""## Rust-browser {version} — Android ARM64 Prerelease
+          if release_signed:
+              apk_bullets = (
+                  f"- **`{signed_apk}`** — Persistently signed release APK (v2/v3) supporting verified in-place upgrades (`adb install -r {signed_apk}` or via Obtainium).\n"
+                  f"- **`{debug_apk}`** — Debug-signed APK for local diagnostics and testing."
+              )
+              cert_line = (
+                  f"- **Release Signing Certificate SHA-256:** `{cert_sha256}`\n"
+                  if cert_sha256
+                  else ""
+              )
+          else:
+              apk_bullets = (
+                  f"- **`{debug_apk}`** — Debug-signed APK ready for immediate sideloading and testing on an `arm64-v8a` Android device (`adb install {debug_apk}` or install directly on-device).\n"
+                  f"- **`{unsigned_apk}`** — Unsigned release APK for custom signing with your own keystore (`apksigner`)."
+              )
+              cert_line = ""
 
-          - **Version:** `{version}`
-          - **Commit:** `{target_sha}`
-          - **Package:** `dev.rustbrowser`
-          - **ABI:** `arm64-v8a`
-          - **Android SDK:** `minSdk 26` (Android 8.0+), `targetSdk 35`
+          notes = (
+              f"## Rust-browser {version} — Android ARM64 Prerelease\n\n"
+              f"- **Version:** `{version}` (`versionCode: {version_code}`)\n"
+              f"- **Commit:** `{target_sha}`\n"
+              f"- **Package:** `dev.rustbrowser`\n"
+              f"- **ABI:** `arm64-v8a`\n"
+              f"- **Android SDK:** `minSdk 26` (Android 8.0+), `targetSdk 35`\n"
+              f"{cert_line}\n"
+              f"### Which APK to Install\n\n"
+              f"{apk_bullets}\n\n"
+              f"### Checksum Verification\n\n"
+              f"Download `SHA256SUMS.txt` alongside your chosen `.apk` and verify integrity before installing:\n"
+              f"```bash\n"
+              f"sha256sum -c SHA256SUMS.txt\n"
+              f"```\n"
+          )
 
-          ### Which APK to Install
-
-          - **`{debug_apk}`** — Debug-signed APK ready for immediate sideloading and testing on an `arm64-v8a` Android device (`adb install {debug_apk}` or install directly on-device).
-          - **`{release_apk}`** — Unsigned release APK for custom signing with your own keystore (`apksigner`).
-
-          ### Checksum Verification
-
-          Download `SHA256SUMS.txt` alongside your chosen `.apk` and verify integrity before installing:
-          ```bash
-          sha256sum -c SHA256SUMS.txt
-          ```
-          """
-
-          lines = [line[10:] if line.startswith(" " * 10) else line for line in notes.splitlines()]
-          pathlib.Path("notes.md").write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+          pathlib.Path("notes.md").write_text(notes, encoding="utf-8")
           PY
 
           gh release create "$TAG" release-assets/* \

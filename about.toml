@@ -25,15 +25,57 @@ accepted = [
 [private]
 ignore = true
 
-# Isolated MPL-2.0 exceptions strictly scoped to optional adblock/audio components
-# (mirrors deny.toml [licenses].exceptions). Do NOT add MPL-2.0 globally.
+# Isolated license exceptions strictly scoped to specific crates
+# (mirrors deny.toml [licenses].exceptions). Do NOT widen globally.
 [adblock]
+accepted = ["MPL-2.0"]
+
+[cssparser]
+accepted = ["MPL-2.0"]
+
+[dtoa-short]
 accepted = ["MPL-2.0"]
 
 [symphonia]
 accepted = ["MPL-2.0"]
 
+[symphonia-bundle-flac]
+accepted = ["MPL-2.0"]
+
+[symphonia-bundle-mp3]
+accepted = ["MPL-2.0"]
+
+[symphonia-codec-aac]
+accepted = ["MPL-2.0"]
+
+[symphonia-codec-adpcm]
+accepted = ["MPL-2.0"]
+
+[symphonia-codec-alac]
+accepted = ["MPL-2.0"]
+
+[symphonia-codec-pcm]
+accepted = ["MPL-2.0"]
+
+[symphonia-codec-vorbis]
+accepted = ["MPL-2.0"]
+
+[symphonia-common]
+accepted = ["MPL-2.0"]
+
 [symphonia-core]
+accepted = ["MPL-2.0"]
+
+[symphonia-format-isomp4]
+accepted = ["MPL-2.0"]
+
+[symphonia-format-mkv]
+accepted = ["MPL-2.0"]
+
+[symphonia-format-ogg]
+accepted = ["MPL-2.0"]
+
+[symphonia-format-riff]
 accepted = ["MPL-2.0"]
 
 [symphonia-metadata]
@@ -41,3 +83,9 @@ accepted = ["MPL-2.0"]
 
 [symphonia-utils-xiph]
 accepted = ["MPL-2.0"]
+
+[webpki-roots]
+accepted = ["CDLA-Permissive-2.0"]
+
+[epaint_default_fonts]
+accepted = ["OFL-1.1", "Ubuntu-font-1.0"]

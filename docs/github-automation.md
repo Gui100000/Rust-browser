@@ -78,6 +78,13 @@ Triggers on `pull_request` and `push` to `main` when `.github/repo-metadata.json
   - Applies `description`, `homepage`, and `topics` from `.github/repo-metadata.json` to the repository via `gh api` (`PATCH repos/$REPO` and `PUT repos/$REPO/topics`) using the optional `REPO_ADMIN_TOKEN` secret.
   - Because the default `GITHUB_TOKEN` cannot edit repository administration settings, if `REPO_ADMIN_TOKEN` is unset or lacks permission, the job logs a `::notice::` and exits with status `0` so merges to `main` and forks never fail.
 
+### 8. `prerelease-windows-android.yml` — Manifest-Driven Windows & Android Prereleases
+Triggers on `push` to `main` when `.github/prerelease-manifest.json` or `.github/workflows/prerelease-windows-android.yml` changes, manual `workflow_dispatch` (with optional `publish_windows` and `publish_android` boolean overrides), and `pull_request` to `main` on the same paths (running only the fast `validate-manifest` job on PRs, never building or publishing).
+
+- **`validate-manifest` (`contents: read`):** Validates `.github/prerelease-manifest.json` (version, distinct `v*` tags, single-line titles, and boolean `enabled` flags) and resolves effective `publish_windows` / `publish_android` outputs.
+- **Windows x86_64 pipeline (`build-windows` -> `publish-windows`):** Builds the full-feature `browser-app.exe` (`desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media`), runs the `--help`, `--dry-run`, `--mcp-stdio`, `--mcp-http`, and `--remote-debugging-port` smoke tests, packages `rust-browser-<version>-windows-x86_64.zip` with inner and outer `SHA256SUMS.txt`, verifies checksums, and idempotently publishes the prerelease via `gh release create --prerelease` (skipping cleanly if the tag already exists).
+- **Android ARM64 pipeline (`build-android-ffi` -> `build-android-apk` -> `publish-android`):** Cross-compiles `libbrowser_app_ffi.so` for `aarch64-linux-android` with C99 header validation, builds and verifies (`unzip -l`, zipfile check, `aapt2 dump badging`) `rust-browser-<version>-android-arm64-debug.apk` (debug-signed for sideloading) and `rust-browser-<version>-android-arm64-release-unsigned.apk` with `SHA256SUMS.txt`, and idempotently publishes the Android prerelease.
+
 ---
 
 ## Repository Hygiene & Community Health Files
@@ -89,6 +96,7 @@ Triggers on `pull_request` and `push` to `main` when `.github/repo-metadata.json
 - **`.github/ISSUE_TEMPLATE/config.yml`**, **`bug_report.yml`**, & **`feature_request.yml`** — Structured GitHub Issue Forms scoped to the 9-crate workspace with blank issues disabled and direct routing to private vulnerability reporting (`SECURITY.md`) and `SUPPORT.md`.
 - **`.github/CODEOWNERS`** — Routes review ownership to `@Gui100000`.
 - **`.github/repo-metadata.json`** — Versioned single source of truth for the GitHub About description, homepage URL, and curated topics synced by `repo-metadata-sync.yml` (verified by `docs.yml` required-files checks).
+- **`.github/prerelease-manifest.json`** — Versioned manifest driving `prerelease-windows-android.yml` with the target prerelease `version`, per-platform `enabled` flags, `v*` release tags, and release titles for Windows x86_64 and Android ARM64 prereleases.
 - **`.github/social-preview.svg`** & **`.github/social-preview.png`** — MIT-licensed editable vector source and rendered `1280x640` (<1 MB) OpenGraph social preview image for GitHub link cards (verified by `docs.yml` and `repo-metadata-sync.yml`).
 - **Root community & discoverability files:** [`CODE_OF_CONDUCT.md`](../CODE_OF_CONDUCT.md) (Contributor Covenant v2.1), [`SUPPORT.md`](../SUPPORT.md), [`CHANGELOG.md`](../CHANGELOG.md), and [`llms.txt`](../llms.txt) (llmstxt.org index).
 

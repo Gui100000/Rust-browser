@@ -535,3 +535,74 @@ fn markdown_non_heading_hash_lines_terminate_and_render_as_paragraphs() {
         "got {html}"
     );
 }
+
+#[test]
+fn device_class_and_media_format_display_and_conversion_errors_omit_debug_syntax() {
+    for (class, expected) in [
+        (DeviceClass::Desktop, "desktop"),
+        (DeviceClass::Tablet, "tablet"),
+        (DeviceClass::Phone, "phone"),
+    ] {
+        assert_eq!(class.to_string(), expected);
+    }
+
+    let format_cases = [
+        (MediaFormat::PlainText, "plain text"),
+        (MediaFormat::Markdown, "markdown"),
+        (MediaFormat::Html, "html"),
+        (MediaFormat::Json, "json"),
+        (MediaFormat::Csv, "csv"),
+        (MediaFormat::FourChannelBundle, "4-channel bundle"),
+        (MediaFormat::Png, "png"),
+        (MediaFormat::Jpeg, "jpeg"),
+        (MediaFormat::Webp, "webp"),
+        (MediaFormat::Gif, "gif"),
+        (MediaFormat::Ppm, "ppm"),
+        (MediaFormat::RawRgba, "raw rgba"),
+        (MediaFormat::Wav, "wav"),
+        (MediaFormat::Mp3, "mp3"),
+        (MediaFormat::Flac, "flac"),
+        (MediaFormat::Ogg, "ogg"),
+        (MediaFormat::Aac, "aac"),
+        (MediaFormat::AviPng, "avi png"),
+        (MediaFormat::PngFrameSequence, "png frame sequence"),
+        (MediaFormat::ExternalMedia("mp4".to_owned()), "mp4"),
+        (MediaFormat::ExternalMedia("  MP4  ".to_owned()), "mp4"),
+        (MediaFormat::ExternalMedia(String::new()), "external media"),
+        (
+            MediaFormat::ExternalMedia("   \t\n ".to_owned()),
+            "external media",
+        ),
+    ];
+    for (format, expected) in format_cases {
+        assert_eq!(format.to_string(), expected);
+    }
+
+    let unsupported = ConversionError::UnsupportedConversion {
+        source_format: MediaFormat::FourChannelBundle,
+        target_format: MediaFormat::ExternalMedia(String::new()),
+        reason: "no pure-rust encoder".to_owned(),
+    }
+    .to_string();
+    assert_eq!(
+        unsupported,
+        "unsupported conversion from 4-channel bundle to external media: no pure-rust encoder"
+    );
+    assert!(!unsupported.contains("FourChannelBundle"));
+    assert!(!unsupported.contains("ExternalMedia("));
+
+    let denied = ConversionError::MobileFallbackDenied {
+        source_format: MediaFormat::ExternalMedia("  MP4 ".to_owned()),
+        target_format: MediaFormat::Png,
+        device_class: DeviceClass::Phone,
+        reason: "external runners disabled on mobile".to_owned(),
+    }
+    .to_string();
+    assert_eq!(
+        denied,
+        "external converter fallback from mp4 to png denied on phone: external runners disabled on mobile"
+    );
+    assert!(!denied.contains("ExternalMedia("));
+    assert!(!denied.contains("DeviceClass"));
+    assert!(!denied.contains("Phone"));
+}

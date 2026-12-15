@@ -3,6 +3,8 @@
 //! Attaches immutable [`TrustLevel`] provenance to values via [`TaintedValue`] and gates
 //! sensitive browser actions through [`TaintFirewall`] / [`DefaultTaintFirewall`].
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// Trust classification for data flowing through the AI hybrid browser.
@@ -17,6 +19,18 @@ pub enum TrustLevel {
     UserDirect,
     /// Internal browser system policy or verified static configuration.
     TrustedSystem,
+}
+
+impl fmt::Display for TrustLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::UntrustedWebContent => "untrusted web content",
+            Self::ExternalToolOutput => "external tool output",
+            Self::UserDirect => "user direct",
+            Self::TrustedSystem => "trusted system",
+        };
+        f.write_str(label)
+    }
 }
 
 /// Sensitivity tier of an action an agent attempts to execute.
@@ -418,5 +432,21 @@ mod tests {
         assert_eq!(tainted.trust(), TrustLevel::UntrustedWebContent);
         assert_eq!(tainted.provenance(), "dom:a#link");
         assert_eq!(tainted.into_value(), "https://evil.example/exfil");
+    }
+
+    #[test]
+    fn trust_level_display_uses_human_readable_lowercase_labels() {
+        let cases = [
+            (TrustLevel::UntrustedWebContent, "untrusted web content"),
+            (TrustLevel::ExternalToolOutput, "external tool output"),
+            (TrustLevel::UserDirect, "user direct"),
+            (TrustLevel::TrustedSystem, "trusted system"),
+        ];
+        for (level, expected) in cases {
+            let formatted = level.to_string();
+            assert_eq!(formatted, expected);
+            assert!(!formatted.contains("TrustLevel"));
+            assert_eq!(formatted, formatted.to_ascii_lowercase());
+        }
     }
 }

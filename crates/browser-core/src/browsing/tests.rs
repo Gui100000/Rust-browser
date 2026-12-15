@@ -382,3 +382,33 @@ fn sanitize_download_filename_strips_bidi_zero_width_and_neutralizes_dotfiles() 
         );
     }
 }
+
+#[test]
+fn download_id_display_and_lookup_errors_omit_debug_wrapper_syntax() {
+    assert_eq!(DownloadId(0).to_string(), "0");
+    assert_eq!(DownloadId(7).to_string(), "7");
+
+    let registry = DownloadRegistry::new();
+    for id in [DownloadId(0), DownloadId(99)] {
+        let expected = format!("configuration error: download {} not found", id.0);
+        let errors = [
+            registry
+                .update_progress(id, 10, Some(100))
+                .expect_err("missing download should fail update_progress"),
+            registry
+                .mark_completed(id, 100)
+                .expect_err("missing download should fail mark_completed"),
+            registry
+                .mark_failed(id, "network reset")
+                .expect_err("missing download should fail mark_failed"),
+            registry
+                .cancel(id)
+                .expect_err("missing download should fail cancel"),
+        ];
+        for err in errors {
+            let formatted = err.to_string();
+            assert_eq!(formatted, expected);
+            assert!(!formatted.contains("DownloadId("));
+        }
+    }
+}

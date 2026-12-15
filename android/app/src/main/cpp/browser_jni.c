@@ -149,6 +149,9 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeOpenTab(
     if (status != BROWSER_APP_FFI_OK) {
         return -(jlong)status;
     }
+    if (tab_id > (uint64_t)INT64_MAX) {
+        return -(jlong)BROWSER_APP_FFI_ERR_INTERNAL;
+    }
     return (jlong)tab_id;
 }
 
@@ -229,7 +232,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeTabCount(
     }
     uint64_t count = 0;
     int32_t status = browser_app_tab_count(ptr, &count);
-    if (status != BROWSER_APP_FFI_OK) {
+    if (status != BROWSER_APP_FFI_OK || count > (uint64_t)INT64_MAX) {
         return -1;
     }
     return (jlong)count;
@@ -329,7 +332,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeHandoffMode(
     }
     uint32_t mode = 0;
     int32_t status = browser_app_handoff_mode(ptr, &mode);
-    if (status != BROWSER_APP_FFI_OK) {
+    if (status != BROWSER_APP_FFI_OK || mode > (uint32_t)INT32_MAX) {
         return -1;
     }
     return (jint)mode;
@@ -488,21 +491,46 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderViewportRgba(
         &out_h
     );
     if (status != BROWSER_APP_FFI_OK || rgba_ptr == NULL || rgba_len == 0 ||
-        rgba_len > (size_t)INT32_MAX || out_w == 0 || out_h == 0) {
+        rgba_len > (size_t)INT32_MAX || out_w == 0 || out_h == 0 ||
+        out_w > (uint32_t)INT32_MAX || out_h > (uint32_t)INT32_MAX) {
         if (rgba_ptr != NULL) {
             (void)browser_app_bytes_free(rgba_ptr, rgba_len);
         }
         return NULL;
     }
 
+    size_t max_pixels = (size_t)INT32_MAX / 4u;
+    if ((size_t)out_w > max_pixels / (size_t)out_h) {
+        (void)browser_app_bytes_free(rgba_ptr, rgba_len);
+        return NULL;
+    }
+    size_t expected_len = (size_t)out_w * (size_t)out_h * 4u;
+    if (rgba_len < expected_len) {
+        (void)browser_app_bytes_free(rgba_ptr, rgba_len);
+        return NULL;
+    }
+
     jbyteArray result = (*env)->NewByteArray(env, (jsize)rgba_len);
-    if (result != NULL) {
-        (*env)->SetByteArrayRegion(env, result, 0, (jsize)rgba_len, (const jbyte *)rgba_ptr);
-        if (out_dimensions != NULL && (*env)->GetArrayLength(env, out_dimensions) >= 2) {
-            jint dims[2] = { (jint)out_w, (jint)out_h };
-            (*env)->SetIntArrayRegion(env, out_dimensions, 0, 2, dims);
+    if (result == NULL || (*env)->ExceptionCheck(env)) {
+        (void)browser_app_bytes_free(rgba_ptr, rgba_len);
+        return NULL;
+    }
+
+    (*env)->SetByteArrayRegion(env, result, 0, (jsize)rgba_len, (const jbyte *)rgba_ptr);
+    if ((*env)->ExceptionCheck(env)) {
+        (void)browser_app_bytes_free(rgba_ptr, rgba_len);
+        return NULL;
+    }
+
+    if (out_dimensions != NULL && (*env)->GetArrayLength(env, out_dimensions) >= 2) {
+        jint dims[2] = { (jint)out_w, (jint)out_h };
+        (*env)->SetIntArrayRegion(env, out_dimensions, 0, 2, dims);
+        if ((*env)->ExceptionCheck(env)) {
+            (void)browser_app_bytes_free(rgba_ptr, rgba_len);
+            return NULL;
         }
     }
+
     (void)browser_app_bytes_free(rgba_ptr, rgba_len);
     return result;
 }

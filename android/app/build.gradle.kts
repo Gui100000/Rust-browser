@@ -103,7 +103,8 @@ kotlin {
     }
 }
 
-// Pure Android SDK stdlib + Kotlin stdlib only:
+// Pure Android SDK stdlib + Kotlin stdlib only at runtime:
 // zero telemetry, zero proprietary Google Play Services dependencies.
 dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

@@ -7,6 +7,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 
 use crate::audit::{AuditRecord, AuditSink};
 use crate::error::CoreError;
+use crate::persistence::{MAX_PERSISTED_JSON_BYTES, validate_store_path};
 
 const AUDIT_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("audit_sink_meta");
 const AUDIT_RECORDS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("audit_sink_records");
@@ -32,7 +33,9 @@ impl std::fmt::Debug for RedbAuditSink {
 impl RedbAuditSink {
     /// Opens or creates a durable `redb` audit log database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let db = Database::create(path.as_ref()).map_err(|err| {
+        let path = path.as_ref();
+        validate_store_path(path)?;
+        let db = Database::create(path).map_err(|err| {
             CoreError::ConfigError(format!("failed to open redb audit store: {err}"))
         })?;
 
@@ -152,7 +155,14 @@ impl RedbAuditSink {
         Ok(out)
     }
 
+    /// Redacts and durably appends `record`, returning a structured error if the
+    /// serialized payload exceeds [`MAX_PERSISTED_JSON_BYTES`] or the write fails.
+    pub fn try_record(&self, record: AuditRecord) -> Result<(), CoreError> {
+        self.append_record(record)
+    }
+
     fn append_record(&self, record: AuditRecord) -> Result<(), CoreError> {
+        let mut redacted = record.redacted();
         let db = self
             .db
             .lock()
@@ -171,11 +181,15 @@ impl RedbAuditSink {
                 })?
                 .map_or(1, |v| v.value());
 
-            let mut redacted = record.redacted();
             redacted.sequence = seq;
             let encoded = serde_json::to_string(&redacted).map_err(|err| {
                 CoreError::ConfigError(format!("failed to encode audit record: {err}"))
             })?;
+            if encoded.len() > MAX_PERSISTED_JSON_BYTES {
+                return Err(CoreError::ConfigError(
+                    "persisted audit record exceeds maximum allowed size".to_owned(),
+                ));
+            }
 
             let mut records_table = write_txn.open_table(AUDIT_RECORDS_TABLE).map_err(|err| {
                 CoreError::ConfigError(format!("failed to open audit records table: {err}"))
@@ -221,6 +235,9 @@ impl AuditSink for RedbAuditSink {
             let Ok((_, value)) = entry else {
                 continue;
             };
+            if value.value().len() > MAX_PERSISTED_JSON_BYTES {
+                continue;
+            }
             if let Ok(record) = serde_json::from_str::<AuditRecord>(value.value()) {
                 records.push(record);
             }

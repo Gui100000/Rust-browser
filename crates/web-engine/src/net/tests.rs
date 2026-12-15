@@ -895,3 +895,223 @@ fn multi_member_gzip_decodes_concatenated_streams_and_enforces_cumulative_limit(
         HttpFetchError::ResponseTooLarge { limit_bytes, .. } if limit_bytes == limit
     ));
 }
+
+/// Encodes `payload` into a valid RFC 7932 Brotli stream using an uncompressed metablock
+/// followed by an empty last metablock.
+#[cfg(feature = "net")]
+fn brotli_uncompressed_frame(payload: &[u8]) -> Vec<u8> {
+    if payload.is_empty() {
+        return vec![0x06];
+    }
+    assert!(payload.len() <= 65_536);
+    let mlen_minus_1 = (payload.len() - 1) as u32;
+    // WBITS=16 (bit 0 = 0), ISLAST=0 (bit 1 = 0), MNIBBLES=00 (bits 2..3 = 0),
+    // MLEN-1 (bits 4..19), ISUNCOMPRESSED=1 (bit 20 = 1), 3 zero pad bits (bits 21..23).
+    let header = (mlen_minus_1 << 4) | (1u32 << 20);
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    out.push((header & 0xff) as u8);
+    out.push(((header >> 8) & 0xff) as u8);
+    out.push(((header >> 16) & 0xff) as u8);
+    out.extend_from_slice(payload);
+    // Final empty last metablock: ISLAST=1, ISLASTEMPTY=1 (0x03).
+    out.push(0x03);
+    out
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn brotli_content_encoding_decodes_and_enforces_decompression_bomb_limit() {
+    let payload =
+        b"<html><head><title>Brotli</title></head><body><h1>Pure-Rust br</h1></body></html>";
+    let encoded = brotli_uncompressed_frame(payload);
+
+    // Direct codec round-trip.
+    let decoded = decode_content_encoding(&encoded, "br", "http://example.org/br", 4096)
+        .expect("valid Brotli stream must decode");
+    assert_eq!(decoded, payload);
+
+    // Valid empty Brotli stream (`0x06`) decodes cleanly even with limit 0.
+    let empty_decoded = decode_content_encoding(&[0x06], "br", "http://example.org/empty", 0)
+        .expect("empty Brotli stream must decode");
+    assert!(empty_decoded.is_empty());
+
+    // Decompression-bomb enforcement: output exceeding max_body_bytes fails closed with ResponseTooLarge.
+    let large_payload = vec![b'A'; 4096];
+    let large_br = brotli_uncompressed_frame(&large_payload);
+    let limit = 128usize;
+    let bomb_err = decode_content_encoding(&large_br, "br", "http://example.org/bomb", limit)
+        .expect_err("Brotli stream exceeding max_body_bytes must be rejected");
+    assert!(matches!(
+        bomb_err,
+        HttpFetchError::ResponseTooLarge { limit_bytes, .. } if limit_bytes == limit
+    ));
+
+    // Empty or corrupt Brotli input fails closed with DecompressionError.
+    let empty_err = decode_content_encoding(&[], "br", "http://example.org/bad", 1024)
+        .expect_err("zero-byte input must fail Brotli decompression");
+    assert!(matches!(
+        empty_err,
+        HttpFetchError::DecompressionError { .. }
+    ));
+
+    let corrupt_err = decode_content_encoding(
+        &[0xff, 0x00, 0xde, 0xad, 0xbe, 0xef],
+        "br",
+        "http://example.org/corrupt",
+        1024,
+    )
+    .expect_err("corrupt Brotli bytes must fail");
+    assert!(matches!(
+        corrupt_err,
+        HttpFetchError::DecompressionError { .. }
+    ));
+
+    // Loopback HTTP server verifying `Accept-Encoding` advertises `br` and decodes `Content-Encoding: br`.
+    let wire_br = encoded.clone();
+    let (base_url, handle) = spawn_mock_server(1, move |req| {
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("accept-encoding: gzip, deflate, br"),
+            "Accept-Encoding must advertise br when net feature is enabled; got:\n{req}"
+        );
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+            wire_br.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&wire_br);
+        resp
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let resp = fetcher
+        .get(&format!("{base_url}/br-page"))
+        .expect("loopback Brotli fetch should succeed");
+    assert_eq!(resp.body, payload);
+    assert_eq!(resp.decode_body_text(), String::from_utf8_lossy(payload));
+
+    handle.join().expect("server thread finished");
+}
+
+#[cfg(not(feature = "net"))]
+#[test]
+fn brotli_content_encoding_is_rejected_and_not_advertised_without_net_feature() {
+    let err = decode_content_encoding(&[0x06], "br", "http://example.org/br", 1024)
+        .expect_err("Brotli must fail closed when net feature is disabled");
+    assert!(matches!(err, HttpFetchError::DecompressionError { .. }));
+
+    let (base_url, handle) = spawn_mock_server(1, |req| {
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            lower.contains("accept-encoding: gzip, deflate\r\n"),
+            "Accept-Encoding must omit br when net feature is disabled; got:\n{req}"
+        );
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let resp = fetcher
+        .get(&format!("{base_url}/plain"))
+        .expect("loopback plain fetch should succeed");
+    assert_eq!(resp.decode_body_text(), "ok");
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn charset_aware_decode_body_text_handles_content_type_and_boms() {
+    use super::{HttpResponse, HttpResponseMetadata};
+
+    let make_resp = |content_type: Option<&str>, body: Vec<u8>| {
+        let mut headers = BTreeMap::new();
+        if let Some(ct) = content_type {
+            headers.insert("content-type".to_owned(), ct.to_owned());
+        }
+        HttpResponse {
+            metadata: HttpResponseMetadata::from_headers(
+                "http://example.org/doc".to_owned(),
+                200,
+                headers,
+            ),
+            body,
+        }
+    };
+
+    // UTF-8 BOM is stripped in all feature configurations.
+    let utf8_bom = make_resp(
+        Some("text/html; charset=utf-8"),
+        b"\xEF\xBB\xBF<p>Hello</p>".to_vec(),
+    );
+    assert_eq!(utf8_bom.decode_body_text(), "<p>Hello</p>");
+
+    #[cfg(feature = "net")]
+    {
+        // windows-1252: 0x80 = '€', 0xE9 = 'é', 0x93/0x94 = curly quotes.
+        let win1252 = make_resp(
+            Some("text/html; charset=windows-1252"),
+            b"<p>Caf\xE9: 10\x80 \x93ok\x94</p>".to_vec(),
+        );
+        assert_eq!(win1252.decode_body_text(), "<p>Café: 10€ “ok”</p>");
+
+        // Quoted iso-8859-1 parameter (WHATWG maps iso-8859-1 to windows-1252).
+        let latin1 = make_resp(
+            Some("text/html; version=1; CHARSET=\"iso-8859-1\""),
+            b"<p>R\xE9sum\xE9</p>".to_vec(),
+        );
+        assert_eq!(latin1.decode_body_text(), "<p>Résumé</p>");
+
+        // UTF-16LE BOM takes precedence over Content-Type charset.
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in "<p>Hi €</p>".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let bom_le = make_resp(Some("text/html; charset=windows-1252"), utf16_le);
+        assert_eq!(bom_le.decode_body_text(), "<p>Hi €</p>");
+
+        // UTF-16BE BOM takes precedence over Content-Type charset.
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in "<p>Café</p>".encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let bom_be = make_resp(Some("text/html; charset=utf-8"), utf16_be);
+        assert_eq!(bom_be.decode_body_text(), "<p>Café</p>");
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn pure_rust_web_engine_fetch_and_load_url_decodes_non_utf8_html() {
+    use super::{HttpResponse, HttpResponseMetadata};
+    use crate::{InMemoryHttpFetcher, PureRustWebEngine, WebEngineBackend};
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "content-type".to_owned(),
+        "text/html; charset=windows-1252".to_owned(),
+    );
+    let url = "https://example.org/cafe";
+    let resp = HttpResponse {
+        metadata: HttpResponseMetadata::from_headers(url.to_owned(), 200, headers),
+        body:
+            b"<html><head><title>Caf\xE9</title></head><body><h1>Caf\xE9 5\x80</h1></body></html>"
+                .to_vec(),
+    };
+
+    let fetcher = InMemoryHttpFetcher::new().with_response(url, resp);
+    let mut engine = PureRustWebEngine::new().with_http_fetcher(Box::new(fetcher));
+    let meta = engine
+        .fetch_and_load_url(url)
+        .expect("fetch_and_load_url should decode windows-1252 HTML");
+    assert_eq!(meta.response.status_code, 200);
+
+    let graph = engine.extract_semantic_graph();
+    assert_eq!(graph.title, "Café");
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|node| node.text.contains("Café 5€")),
+        "SemanticGraph must contain decoded windows-1252 heading; nodes = {:?}",
+        graph.nodes
+    );
+}

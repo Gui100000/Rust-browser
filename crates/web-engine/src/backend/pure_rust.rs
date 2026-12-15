@@ -246,11 +246,12 @@ impl PureRustWebEngine {
         let robots_txt =
             origin_robots_txt_url(&response.metadata.final_url).and_then(|robots_url| {
                 fetcher.get(&robots_url).ok().and_then(|robots_resp| {
-                    (robots_resp.metadata.status_code == 200).then(|| robots_resp.body_text_lossy())
+                    (robots_resp.metadata.status_code == 200)
+                        .then(|| robots_resp.decode_body_text())
                 })
             });
 
-        let html = response.body_text_lossy();
+        let html = response.decode_body_text();
         let page_metadata = FetchedPageMetadata {
             response: response.metadata,
             robots_txt,

@@ -53,6 +53,8 @@ candle-core = { version = "0.11", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
 webpki-roots = { version = "1.0", default-features = false }
+brotli-decompressor = { version = "6.4", default-features = false, features = ["std"] }
+encoding_rs = { version = "0.8", default-features = false }
 
 # Optional Pure-Rust desktop accessibility tree (feature-gated in browser-ui)
 accesskit = { version = "0.25", default-features = false }

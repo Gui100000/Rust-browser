@@ -6679,6 +6679,8 @@ version = "0.1.0"
 dependencies = [
  "adblock",
  "boa_engine",
+ "brotli-decompressor",
+ "encoding_rs",
  "html5ever",
  "miniz_oxide 0.9.1",
  "muskitty-css-parser",

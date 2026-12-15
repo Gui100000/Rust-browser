@@ -83,7 +83,7 @@ pub enum CaptureError {
     },
 
     /// Crop rectangle is structurally invalid (e.g., zero width or height).
-    #[error("invalid crop rectangle {rect:?}: {reason}")]
+    #[error("invalid crop rectangle {rect}: {reason}")]
     InvalidCropRect {
         /// Invalid rectangle.
         rect: PixelCropRect,
@@ -92,7 +92,7 @@ pub enum CaptureError {
     },
 
     /// Crop rectangle extends outside the resolved viewport bounds.
-    #[error("crop rectangle {rect:?} exceeds viewport bounds {viewport_width}x{viewport_height}")]
+    #[error("crop rectangle {rect} exceeds viewport bounds {viewport_width}x{viewport_height}")]
     CropOutOfBounds {
         /// Out-of-bounds rectangle.
         rect: PixelCropRect,

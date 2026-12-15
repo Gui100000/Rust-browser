@@ -1,0 +1,679 @@
+//! Zero-dependency, Pure-Rust loopback CDP HTTP discovery and RFC 6455 WebSocket server.
+//!
+//! Exposes Chrome DevTools Protocol (CDP) compatibility endpoints over `std::net::TcpListener`:
+//! - Strict loopback-only binding (`127.0.0.1` / `[::1]`; non-loopback binds fail closed).
+//! - Fail-closed `Origin` and `Host` DNS-rebinding validation (HTTP `403 Forbidden`).
+//! - `GET /json/version` returning real browser metadata and WebSocket debugger URL.
+//! - `GET /json/list` (and `GET /json`) returning live tab targets with
+//!   `ws://<bound_addr>/devtools/page/{tab_id}`.
+//! - `GET /devtools/page/{tab_id}` (and `GET /devtools/browser`) performing an RFC 6455
+//!   WebSocket upgrade and routing masked client frames through
+//!   [`SharedStateOrchestrator::dispatch_cdp`] under full `TaintFirewall`, rights/TDM,
+//!   anti-loop circuit-breaker, Zero-Token Sleep, and secret-redaction enforcement.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod sha1;
+pub mod ws_frame;
+
+use std::io::{self, ErrorKind, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use browser_core::{TabId, TrustLevel, redact_sensitive_text};
+use serde_json::{Value, json};
+use thiserror::Error;
+use web_engine::WebEngineBackend;
+
+use crate::governance_core::CDP_PROTOCOL_VERSION;
+use crate::http_transport::{
+    HttpReadError, HttpRequest, read_http_request, validate_loopback_host_header,
+    validate_loopback_origin, write_http_response,
+};
+use crate::orchestrator::SharedStateOrchestrator;
+use crate::protocol::{
+    CdpBridge, CdpCommand, DEFAULT_MAX_JSONRPC_FRAME_BYTES, JSONRPC_INVALID_PARAMS,
+    JSONRPC_PARSE_ERROR, JsonRpcError, redact_json_value,
+};
+
+pub use sha1::{WEBSOCKET_GUID, compute_websocket_accept, sha1_digest};
+pub use ws_frame::{
+    WsFrame, WsOpcode, WsReadError, read_client_frame, read_client_message, write_server_close,
+    write_server_frame, write_server_pong, write_server_text,
+};
+
+/// Hard upper bound for inbound CDP WebSocket frame size (4 MiB).
+pub const HARD_MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default maximum concurrent CDP client connections.
+pub const DEFAULT_MAX_CDP_CONCURRENT_CONNECTIONS: usize = 16;
+
+/// Errors returned when starting or configuring [`CdpServer`].
+#[derive(Debug, Error)]
+pub enum CdpServerError {
+    /// Refused to bind to a non-loopback address (fail-closed loopback-only policy).
+    #[error("refusing to bind CDP server to non-loopback address {0}")]
+    NonLoopbackBindDenied(SocketAddr),
+    /// Underlying socket or thread I/O error.
+    #[error("CDP server I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+const fn clamp_wire_trust_ceiling(level: TrustLevel) -> TrustLevel {
+    match level {
+        TrustLevel::TrustedSystem => TrustLevel::UserDirect,
+        other => other,
+    }
+}
+
+/// Configuration for [`CdpServer`].
+#[derive(Debug, Clone)]
+pub struct CdpServerConfig {
+    /// Loopback bind address (defaults to `127.0.0.1:0` for ephemeral OS-assigned port).
+    pub bind_addr: SocketAddr,
+    /// Maximum accepted inbound WebSocket frame size in bytes (defaults to
+    /// [`DEFAULT_MAX_JSONRPC_FRAME_BYTES`], clamped to `1..=HARD_MAX_CDP_FRAME_BYTES`).
+    pub max_frame_bytes: usize,
+    /// Maximum [`TrustLevel`] accepted from wire CDP commands (defaults fail-closed to
+    /// [`TrustLevel::UntrustedWebContent`]; `TrustedSystem` is clamped to `UserDirect`).
+    pub max_trust_level: TrustLevel,
+    /// Maximum concurrent client connections (defaults to 16, clamped to `1..=64`).
+    pub max_concurrent_connections: usize,
+    /// Socket read timeout for HTTP discovery and WebSocket frames.
+    pub read_timeout: Duration,
+    /// Socket write timeout.
+    pub write_timeout: Duration,
+}
+
+impl Default for CdpServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            max_frame_bytes: DEFAULT_MAX_JSONRPC_FRAME_BYTES,
+            max_trust_level: TrustLevel::UntrustedWebContent,
+            max_concurrent_connections: DEFAULT_MAX_CDP_CONCURRENT_CONNECTIONS,
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl CdpServerConfig {
+    /// Sets the loopback bind address.
+    #[must_use]
+    pub const fn with_bind_addr(mut self, addr: SocketAddr) -> Self {
+        self.bind_addr = addr;
+        self
+    }
+
+    /// Sets the maximum inbound WebSocket frame size in bytes.
+    #[must_use]
+    pub const fn with_max_frame_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_frame_bytes = max_bytes;
+        self
+    }
+
+    /// Sets the maximum wire [`TrustLevel`], clamping `TrustedSystem` down to `UserDirect`.
+    #[must_use]
+    pub const fn with_max_trust_level(mut self, level: TrustLevel) -> Self {
+        self.max_trust_level = clamp_wire_trust_ceiling(level);
+        self
+    }
+
+    /// Returns the effective bounded maximum frame size.
+    #[must_use]
+    pub const fn effective_max_frame_bytes(&self) -> usize {
+        if self.max_frame_bytes == 0 {
+            1
+        } else if self.max_frame_bytes > HARD_MAX_CDP_FRAME_BYTES {
+            HARD_MAX_CDP_FRAME_BYTES
+        } else {
+            self.max_frame_bytes
+        }
+    }
+
+    /// Returns the effective clamped maximum wire [`TrustLevel`].
+    #[must_use]
+    pub const fn effective_max_trust_level(&self) -> TrustLevel {
+        clamp_wire_trust_ceiling(self.max_trust_level)
+    }
+
+    /// Returns the effective bounded concurrent connection cap.
+    #[must_use]
+    pub const fn effective_max_concurrent_connections(&self) -> usize {
+        if self.max_concurrent_connections == 0 {
+            1
+        } else if self.max_concurrent_connections > 64 {
+            64
+        } else {
+            self.max_concurrent_connections
+        }
+    }
+}
+
+/// Handle to a running [`CdpServer`] background listener.
+///
+/// Dropping this handle signals a clean shutdown and joins the accept loop thread.
+pub struct CdpServerHandle {
+    local_addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl CdpServerHandle {
+    /// Returns the actual bound loopback [`SocketAddr`].
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the HTTP discovery URL for `/json/version`.
+    #[must_use]
+    pub fn version_url(&self) -> String {
+        format!("http://{}/json/version", self.local_addr)
+    }
+
+    /// Returns the HTTP discovery URL for `/json/list`.
+    #[must_use]
+    pub fn list_url(&self) -> String {
+        format!("http://{}/json/list", self.local_addr)
+    }
+
+    /// Returns the WebSocket debugger URL for a specific tab target.
+    #[must_use]
+    pub fn page_ws_url(&self, tab_id: TabId) -> String {
+        format!("ws://{}/devtools/page/{}", self.local_addr, tab_id.0)
+    }
+
+    /// Signals the accept loop and active WebSocket sessions to shut down cleanly.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CdpServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Zero-dependency loopback CDP HTTP discovery and RFC 6455 WebSocket server.
+pub struct CdpServer;
+
+impl CdpServer {
+    /// Binds and starts the loopback CDP server on a background thread.
+    ///
+    /// # Errors
+    /// - Returns [`CdpServerError::NonLoopbackBindDenied`] if `config.bind_addr` is not
+    ///   loopback (`127.0.0.1` or `[::1]`).
+    /// - Returns [`CdpServerError::Io`] if binding or spawning the accept thread fails.
+    pub fn bind<E: WebEngineBackend + Send + 'static>(
+        orchestrator: Arc<Mutex<SharedStateOrchestrator<E>>>,
+        config: CdpServerConfig,
+    ) -> Result<CdpServerHandle, CdpServerError> {
+        if !config.bind_addr.ip().is_loopback() {
+            return Err(CdpServerError::NonLoopbackBindDenied(config.bind_addr));
+        }
+
+        let listener = TcpListener::bind(config.bind_addr)?;
+        let local_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let max_conns = config.effective_max_concurrent_connections();
+
+        let accept_shutdown = Arc::clone(&shutdown);
+        let accept_thread = thread::Builder::new()
+            .name("agent-mcp-cdp-accept".to_owned())
+            .spawn(move || {
+                while !accept_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _peer)) => {
+                            let prev = active_connections.fetch_add(1, Ordering::SeqCst);
+                            if prev >= max_conns {
+                                active_connections.fetch_sub(1, Ordering::SeqCst);
+                                let _ = write_http_response(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    &[],
+                                    "application/json",
+                                    br#"{"error":"too many concurrent CDP connections"}"#,
+                                );
+                                continue;
+                            }
+                            let orch = Arc::clone(&orchestrator);
+                            let stop = Arc::clone(&accept_shutdown);
+                            let conns = Arc::clone(&active_connections);
+                            let cfg = config.clone();
+                            let spawn_result = thread::Builder::new()
+                                .name("agent-mcp-cdp-conn".to_owned())
+                                .spawn(move || {
+                                    let _guard = ConnectionGuard(conns);
+                                    handle_cdp_connection(stream, local_addr, orch, stop, cfg);
+                                });
+                            if spawn_result.is_err() {
+                                active_connections.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            })?;
+
+        Ok(CdpServerHandle {
+            local_addr,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+}
+
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
+    mut stream: TcpStream,
+    local_addr: SocketAddr,
+    orchestrator: Arc<Mutex<SharedStateOrchestrator<E>>>,
+    shutdown: Arc<AtomicBool>,
+    config: CdpServerConfig,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(config.read_timeout));
+    let _ = stream.set_write_timeout(Some(config.write_timeout));
+
+    let req = match read_http_request(&mut stream, 64 * 1024) {
+        Ok(req) => req,
+        Err(HttpReadError::Eof | HttpReadError::Io(_)) => return,
+        Err(HttpReadError::HeadersTooLarge) => {
+            let _ = write_http_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &[],
+                "application/json",
+                br#"{"error":"HTTP headers too large"}"#,
+            );
+            return;
+        }
+        Err(_) => {
+            let _ = write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &[],
+                "application/json",
+                br#"{"error":"malformed HTTP request"}"#,
+            );
+            return;
+        }
+    };
+
+    // Fail-closed DNS-rebinding defense: validate Origin and Host headers.
+    if !validate_loopback_origin(req.header("origin"))
+        || !validate_loopback_host_header(req.header("host"))
+    {
+        let _ = write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &[],
+            "application/json",
+            br#"{"error":"origin or host header rejected by loopback DNS-rebinding policy"}"#,
+        );
+        return;
+    }
+
+    if req.method != "GET" {
+        let _ = write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[("Allow", "GET")],
+            "application/json",
+            br#"{"error":"only GET is supported on CDP discovery and WebSocket endpoints"}"#,
+        );
+        return;
+    }
+
+    match req.path.as_str() {
+        "/json/version" => handle_json_version(&mut stream, local_addr),
+        "/json/list" | "/json" => handle_json_list(&mut stream, local_addr, &orchestrator),
+        "/devtools/browser" => {
+            handle_ws_upgrade(&mut stream, &req, None, &orchestrator, &shutdown, &config);
+        }
+        other => {
+            if let Some(raw_tab_id) = other.strip_prefix("/devtools/page/") {
+                match raw_tab_id.parse::<u64>() {
+                    Ok(id) => handle_ws_upgrade(
+                        &mut stream,
+                        &req,
+                        Some(TabId(id)),
+                        &orchestrator,
+                        &shutdown,
+                        &config,
+                    ),
+                    Err(_) => {
+                        let _ = write_http_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &[],
+                            "application/json",
+                            br#"{"error":"invalid tab_id in /devtools/page/{tab_id}"}"#,
+                        );
+                    }
+                }
+            } else {
+                let _ = write_http_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &[],
+                    "application/json",
+                    br#"{"error":"unknown CDP endpoint"}"#,
+                );
+            }
+        }
+    }
+}
+
+fn handle_json_version(stream: &mut TcpStream, local_addr: SocketAddr) {
+    let version = env!("CARGO_PKG_VERSION");
+    let payload = json!({
+        "Browser": format!("Rust-browser/{version}"),
+        "Protocol-Version": CDP_PROTOCOL_VERSION,
+        "User-Agent": format!("Rust-browser/{version}"),
+        "V8-Version": "boa-pure-rust",
+        "webSocketDebuggerUrl": format!("ws://{local_addr}/devtools/browser"),
+    });
+    let body = payload.to_string();
+    let _ = write_http_response(
+        stream,
+        200,
+        "OK",
+        &[],
+        "application/json; charset=UTF-8",
+        body.as_bytes(),
+    );
+}
+
+fn handle_json_list<E: WebEngineBackend>(
+    stream: &mut TcpStream,
+    local_addr: SocketAddr,
+    orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
+) {
+    let targets = match orchestrator.lock() {
+        Ok(orch) => orch.tab_targets_snapshot(),
+        Err(_) => {
+            let _ = write_http_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &[],
+                "application/json",
+                br#"{"error":"orchestrator state unavailable"}"#,
+            );
+            return;
+        }
+    };
+
+    let list: Vec<Value> = targets
+        .into_iter()
+        .map(|tab| {
+            let ws_url = format!("ws://{local_addr}/devtools/page/{}", tab.tab_id.0);
+            json!({
+                "id": tab.tab_id.0.to_string(),
+                "type": "page",
+                "title": redact_sensitive_text(&tab.title),
+                "url": redact_sensitive_text(&tab.url),
+                "active": tab.active,
+                "webSocketDebuggerUrl": ws_url,
+            })
+        })
+        .collect();
+    let body = Value::Array(list).to_string();
+    let _ = write_http_response(
+        stream,
+        200,
+        "OK",
+        &[],
+        "application/json; charset=UTF-8",
+        body.as_bytes(),
+    );
+}
+
+fn handle_ws_upgrade<E: WebEngineBackend>(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    target_tab: Option<TabId>,
+    orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
+    shutdown: &Arc<AtomicBool>,
+    config: &CdpServerConfig,
+) {
+    let upgrade_ok = req
+        .header("upgrade")
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let connection_ok = req
+        .header("connection")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+    let version_ok = req
+        .header("sec-websocket-version")
+        .is_some_and(|v| v.trim() == "13");
+    let Some(ws_key) = req
+        .header("sec-websocket-key")
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    else {
+        let _ = write_http_response(
+            stream,
+            400,
+            "Bad Request",
+            &[],
+            "application/json",
+            br#"{"error":"missing Sec-WebSocket-Key header"}"#,
+        );
+        return;
+    };
+
+    if !upgrade_ok || !connection_ok || !version_ok {
+        let _ = write_http_response(
+            stream,
+            400,
+            "Bad Request",
+            &[],
+            "application/json",
+            br#"{"error":"invalid RFC 6455 WebSocket upgrade headers"}"#,
+        );
+        return;
+    }
+
+    let accept = compute_websocket_accept(ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let max_frame_bytes = config.effective_max_frame_bytes();
+    let max_trust = config.effective_max_trust_level();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+
+    while !shutdown.load(Ordering::SeqCst) {
+        match read_client_message(stream, max_frame_bytes) {
+            Ok(frame) => match frame.opcode {
+                WsOpcode::Ping => {
+                    if write_server_pong(stream, &frame.payload).is_err() {
+                        break;
+                    }
+                }
+                WsOpcode::Pong => {}
+                WsOpcode::Close => {
+                    let _ = write_server_close(stream, 1000);
+                    break;
+                }
+                WsOpcode::Binary | WsOpcode::Continuation => {
+                    let _ = write_server_close(stream, 1003);
+                    break;
+                }
+                WsOpcode::Text => {
+                    let reply = dispatch_cdp_text_frame(
+                        &frame.payload,
+                        target_tab,
+                        max_trust,
+                        orchestrator,
+                    );
+                    if write_server_text(stream, &reply).is_err() {
+                        break;
+                    }
+                }
+            },
+            Err(WsReadError::Io(ref err))
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                continue;
+            }
+            Err(WsReadError::FrameTooLarge { .. }) => {
+                let _ = write_server_close(stream, 1009);
+                break;
+            }
+            Err(WsReadError::UnmaskedClientFrame | WsReadError::ProtocolError(_)) => {
+                let _ = write_server_close(stream, 1002);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn dispatch_cdp_text_frame<E: WebEngineBackend>(
+    payload: &[u8],
+    target_tab: Option<TabId>,
+    max_trust: TrustLevel,
+    orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
+) -> String {
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return encode_cdp_error(
+            0,
+            JSONRPC_PARSE_ERROR,
+            "CDP frame must be valid UTF-8",
+            None,
+        );
+    };
+    let parsed: Value = match serde_json::from_str(text) {
+        Ok(val) => val,
+        Err(_) => {
+            return encode_cdp_error(0, JSONRPC_PARSE_ERROR, "CDP frame is not valid JSON", None);
+        }
+    };
+    let Some(obj) = parsed.as_object() else {
+        return encode_cdp_error(
+            0,
+            JSONRPC_INVALID_PARAMS,
+            "CDP command must be a JSON object",
+            None,
+        );
+    };
+
+    let cmd_id = obj.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+    else {
+        return encode_cdp_error(
+            cmd_id,
+            JSONRPC_INVALID_PARAMS,
+            "CDP command requires non-empty string `method`",
+            None,
+        );
+    };
+
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    let requested_trust = match obj.get("trust").or_else(|| obj.get("trust_level")) {
+        None | Some(Value::Null) => TrustLevel::UntrustedWebContent,
+        Some(val) => match serde_json::from_value::<TrustLevel>(val.clone()) {
+            Ok(level) => level,
+            Err(_) => {
+                return encode_cdp_error(
+                    cmd_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "CDP command `trust` must be a valid TrustLevel",
+                    None,
+                );
+            }
+        },
+    };
+    let effective_trust = requested_trust.min(max_trust);
+
+    let command = CdpCommand {
+        id: cmd_id,
+        method: method.to_owned(),
+        params,
+        trust: effective_trust,
+        tab_id: target_tab,
+        actor: None,
+        correlation_id: None,
+    };
+
+    let result = match orchestrator.lock() {
+        Ok(mut orch) => orch.dispatch_cdp(command),
+        Err(_) => {
+            return encode_cdp_error(cmd_id, -32603, "orchestrator state unavailable", None);
+        }
+    };
+
+    match result {
+        Ok(resp) => {
+            let mut res_val = resp.result;
+            redact_json_value(&mut res_val);
+            json!({
+                "id": resp.id,
+                "result": res_val,
+            })
+            .to_string()
+        }
+        Err(err) => {
+            let rpc_err = JsonRpcError::from_agent_error(&err);
+            encode_cdp_error(cmd_id, rpc_err.code, &rpc_err.message, rpc_err.data)
+        }
+    }
+}
+
+fn encode_cdp_error(id: u64, code: i32, message: &str, data: Option<Value>) -> String {
+    let mut err_obj = json!({
+        "code": code,
+        "message": redact_sensitive_text(message),
+    });
+    if let Some(mut extra) = data {
+        redact_json_value(&mut extra);
+        if let Some(map) = err_obj.as_object_mut() {
+            map.insert("data".to_owned(), extra);
+        }
+    }
+    json!({
+        "id": id,
+        "error": err_obj,
+    })
+    .to_string()
+}

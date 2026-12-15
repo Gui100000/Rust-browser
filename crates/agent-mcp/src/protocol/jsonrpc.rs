@@ -6,7 +6,7 @@
 //! Zero-Token Sleep, non-blocking `HandoffTicket` elicitation, bounded frame limits, and
 //! secret redaction.
 
-use browser_core::{CoreError, TabId, TrustLevel, redact_sensitive_text};
+use browser_core::{CoreError, TrustLevel, redact_sensitive_text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use web_engine::{WebEngineBackend, WebEngineFactory};
@@ -16,10 +16,13 @@ use crate::handoff_gate::BoxFuture;
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::session_handoff::SessionHandoffError;
 
-use super::{
-    AgentError, AsyncMcpServerInterface, ClientCapabilities, McpServerInterface, McpToolCall,
-    McpToolOutcome,
+use super::jsonrpc_resources::{
+    build_tools_list_result, default_resource_templates, encode_subscription,
+    encode_subscription_listen_result, encode_tool_outcome, parse_read_resource_uri,
+    parse_subscribe_uri, parse_subscription_filter, parse_tools_call_params, parse_unsubscribe_id,
+    redact_json_value,
 };
+use super::{AgentError, AsyncMcpServerInterface, ClientCapabilities, McpServerInterface};
 
 /// Canonical MCP protocol version negotiated by [`McpJsonRpcDispatcher`].
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -481,6 +484,19 @@ impl McpJsonRpcDispatcher {
         orchestrator: &mut SharedStateOrchestrator<E>,
         raw: &str,
     ) -> Option<JsonRpcResponse> {
+        self.handle_raw_json_server(orchestrator, raw)
+    }
+
+    /// Dispatches a single raw JSON-RPC 2.0 frame synchronously against any [`McpServerInterface`].
+    ///
+    /// Shared canonical dispatch path used by both Streamable-HTTP and stdio transports.
+    /// Returns `None` for valid JSON-RPC notifications and `Some(JsonRpcResponse)` for requests,
+    /// parse errors, or invalid frames.
+    pub fn handle_raw_json_server<S: McpServerInterface>(
+        &self,
+        server: &mut S,
+        raw: &str,
+    ) -> Option<JsonRpcResponse> {
         let req = match self.parse_and_validate_frame(raw) {
             Ok(req) => req,
             Err(resp) => return Some(*resp),
@@ -495,7 +511,7 @@ impl McpJsonRpcDispatcher {
         let response = match req.method.as_str() {
             "initialize" => match parse_initialize_params(req.params.as_ref()) {
                 Ok(client_caps) => {
-                    orchestrator.set_client_capabilities(client_caps);
+                    server.set_client_capabilities(client_caps);
                     JsonRpcResponse::ok(id, self.build_initialize_result())
                 }
                 Err(err) => JsonRpcResponse::err(id, err),
@@ -504,22 +520,36 @@ impl McpJsonRpcDispatcher {
             "tools/list" => JsonRpcResponse::ok(id, build_tools_list_result()),
             "tools/call" => {
                 match parse_tools_call_params(req.params.as_ref(), self.max_trust_level) {
-                    Ok(call) => match orchestrator.call_tool_v2(call) {
+                    Ok(call) => match server.call_tool_v2(call) {
                         Ok(outcome) => JsonRpcResponse::ok(id, encode_tool_outcome(&outcome)),
                         Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
                     },
                     Err(err) => JsonRpcResponse::err(id, err),
                 }
             }
+            "resources/list" => {
+                JsonRpcResponse::ok(id, json!({ "resources": server.list_resources() }))
+            }
+            "resources/templates/list" => JsonRpcResponse::ok(
+                id,
+                json!({ "resourceTemplates": server.list_resource_templates() }),
+            ),
+            "resources/read" => match parse_read_resource_uri(req.params.as_ref()) {
+                Ok(uri) => match server.read_resource(&uri) {
+                    Ok(content) => JsonRpcResponse::ok(id, content),
+                    Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
+                },
+                Err(err) => JsonRpcResponse::err(id, err),
+            },
             "resources/subscribe" => match parse_subscribe_uri(req.params.as_ref()) {
-                Ok(uri) => match orchestrator.subscribe_resource(&uri) {
+                Ok(uri) => match server.subscribe_resource(&uri) {
                     Ok(sub) => JsonRpcResponse::ok(id, encode_subscription(&sub)),
                     Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
                 },
                 Err(err) => JsonRpcResponse::err(id, err),
             },
             "resources/unsubscribe" => match parse_unsubscribe_id(req.params.as_ref()) {
-                Ok(sub_id) => match orchestrator.unsubscribe_resource(&sub_id) {
+                Ok(sub_id) => match server.unsubscribe_resource(&sub_id) {
                     Ok(removed) => JsonRpcResponse::ok(
                         id,
                         json!({
@@ -527,6 +557,24 @@ impl McpJsonRpcDispatcher {
                             "subscription_id": sub_id,
                         }),
                     ),
+                    Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
+                },
+                Err(err) => JsonRpcResponse::err(id, err),
+            },
+            "subscriptions/listen" => match parse_subscription_filter(req.params.as_ref()) {
+                Ok(filter) => match server.accepted_subscription_filter(&filter) {
+                    Ok(()) => {
+                        let can_emit = server.can_emit_agent_updates();
+                        match server.drain_subscription_events(&filter) {
+                            Ok(events) => JsonRpcResponse::ok(
+                                id,
+                                encode_subscription_listen_result(&events, !can_emit),
+                            ),
+                            Err(err) => {
+                                JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err))
+                            }
+                        }
+                    }
                     Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
                 },
                 Err(err) => JsonRpcResponse::err(id, err),
@@ -579,6 +627,21 @@ impl McpJsonRpcDispatcher {
                         Err(err) => JsonRpcResponse::err(id, err),
                     }
                 }
+                "resources/list" => JsonRpcResponse::ok(
+                    id,
+                    json!({ "resources": orchestrator.list_mcp_resources() }),
+                ),
+                "resources/templates/list" => JsonRpcResponse::ok(
+                    id,
+                    json!({ "resourceTemplates": default_resource_templates() }),
+                ),
+                "resources/read" => match parse_read_resource_uri(req.params.as_ref()) {
+                    Ok(uri) => match orchestrator.read_mcp_resource(&uri).await {
+                        Ok(content) => JsonRpcResponse::ok(id, content),
+                        Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
+                    },
+                    Err(err) => JsonRpcResponse::err(id, err),
+                },
                 "resources/subscribe" => match parse_subscribe_uri(req.params.as_ref()) {
                     Ok(uri) => match orchestrator.subscribe_resource(&uri).await {
                         Ok(sub) => JsonRpcResponse::ok(id, encode_subscription(&sub)),
@@ -595,6 +658,20 @@ impl McpJsonRpcDispatcher {
                                 "subscription_id": sub_id,
                             }),
                         ),
+                        Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
+                    },
+                    Err(err) => JsonRpcResponse::err(id, err),
+                },
+                "subscriptions/listen" => match parse_subscription_filter(req.params.as_ref()) {
+                    Ok(filter) => match orchestrator.accepted_subscription_filter(&filter) {
+                        Ok(()) => {
+                            let paused = !orchestrator.can_emit_any_agent_updates();
+                            let events = orchestrator.drain_subscription_events(&filter);
+                            JsonRpcResponse::ok(
+                                id,
+                                encode_subscription_listen_result(&events, paused),
+                            )
+                        }
                         Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
                     },
                     Err(err) => JsonRpcResponse::err(id, err),
@@ -773,227 +850,5 @@ fn parse_initialize_params(params: Option<&Value>) -> Result<ClientCapabilities,
     Ok(ClientCapabilities {
         supports_input_required,
         supports_subscriptions_listen,
-    })
-}
-
-fn parse_tools_call_params(
-    params: Option<&Value>,
-    max_trust_level: TrustLevel,
-) -> Result<McpToolCall, JsonRpcError> {
-    let Some(obj) = params.and_then(Value::as_object) else {
-        return Err(JsonRpcError::invalid_params(
-            "`tools/call` requires a JSON object `params`",
-        ));
-    };
-
-    let Some(name) = obj.get("name").and_then(Value::as_str) else {
-        return Err(JsonRpcError::invalid_params(
-            "`tools/call` requires string parameter `name`",
-        ));
-    };
-    if name.trim().is_empty() {
-        return Err(JsonRpcError::invalid_params(
-            "`tools/call` parameter `name` must not be empty",
-        ));
-    }
-
-    let arguments = match obj.get("arguments") {
-        None | Some(Value::Null) => json!({}),
-        Some(v @ Value::Object(_)) => v.clone(),
-        Some(_) => {
-            return Err(JsonRpcError::invalid_params(
-                "`tools/call` parameter `arguments` must be a JSON object",
-            ));
-        }
-    };
-
-    let tab_id = match obj.get("tab_id") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => match n.as_u64() {
-            Some(id) => Some(TabId(id)),
-            None => {
-                return Err(JsonRpcError::invalid_params(
-                    "`tools/call` parameter `tab_id` must be a non-negative integer",
-                ));
-            }
-        },
-        Some(_) => {
-            return Err(JsonRpcError::invalid_params(
-                "`tools/call` parameter `tab_id` must be a non-negative integer",
-            ));
-        }
-    };
-
-    // Fail-closed: default to UntrustedWebContent and clamp strictly to <= max_trust_level.
-    let requested_trust = match obj.get("trust_level") {
-        None | Some(Value::Null) => TrustLevel::UntrustedWebContent,
-        Some(val) => serde_json::from_value::<TrustLevel>(val.clone()).map_err(|_| {
-            JsonRpcError::invalid_params(
-                "`tools/call` parameter `trust_level` must be a valid TrustLevel",
-            )
-        })?,
-    };
-    let effective_trust = requested_trust.min(max_trust_level);
-
-    let correlation_id = match obj.get("correlation_id") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(JsonRpcError::invalid_params(
-                "`tools/call` parameter `correlation_id` must be a string",
-            ));
-        }
-    };
-
-    Ok(McpToolCall {
-        tool_name: name.to_owned(),
-        arguments,
-        trust: effective_trust,
-        tab_id,
-        actor: None,
-        correlation_id,
-    })
-}
-
-fn parse_subscribe_uri(params: Option<&Value>) -> Result<String, JsonRpcError> {
-    let Some(obj) = params.and_then(Value::as_object) else {
-        return Err(JsonRpcError::invalid_params(
-            "`resources/subscribe` requires a JSON object `params`",
-        ));
-    };
-    let Some(uri) = obj.get("uri").and_then(Value::as_str) else {
-        return Err(JsonRpcError::invalid_params(
-            "`resources/subscribe` requires string parameter `uri`",
-        ));
-    };
-    Ok(uri.to_owned())
-}
-
-fn parse_unsubscribe_id(params: Option<&Value>) -> Result<String, JsonRpcError> {
-    let Some(obj) = params.and_then(Value::as_object) else {
-        return Err(JsonRpcError::invalid_params(
-            "`resources/unsubscribe` requires a JSON object `params`",
-        ));
-    };
-    let id = obj
-        .get("subscription_id")
-        .or_else(|| obj.get("uri"))
-        .and_then(Value::as_str);
-    match id {
-        Some(val) if !val.trim().is_empty() => Ok(val.to_owned()),
-        _ => Err(JsonRpcError::invalid_params(
-            "`resources/unsubscribe` requires non-empty string parameter `subscription_id` or `uri`",
-        )),
-    }
-}
-
-fn encode_subscription(sub: &super::McpResourceSubscription) -> Value {
-    json!({
-        "subscription_id": sub.subscription_id,
-        "resource_uri": sub.resource_uri,
-        "paused_for_human": sub.paused_for_human,
-    })
-}
-
-fn encode_tool_outcome(outcome: &McpToolOutcome) -> Value {
-    match outcome {
-        McpToolOutcome::Complete(resp) => {
-            let mut payload = resp.payload.clone();
-            redact_json_value(&mut payload);
-            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-            json!({
-                "outcome": "complete",
-                "isError": !resp.success,
-                "content": [{ "type": "text", "text": text }],
-                "structuredContent": payload,
-            })
-        }
-        McpToolOutcome::InputRequired {
-            ticket,
-            input_requests,
-        } => {
-            let mut ticket_val = serde_json::to_value(ticket).unwrap_or_else(|_| json!({}));
-            redact_json_value(&mut ticket_val);
-            let mut requests_val =
-                serde_json::to_value(input_requests).unwrap_or_else(|_| json!([]));
-            redact_json_value(&mut requests_val);
-            let notice = redact_sensitive_text(&ticket.local_ui_notice);
-            json!({
-                "outcome": "input_required",
-                "waitingForHuman": true,
-                "isError": false,
-                "ticket": ticket_val,
-                "inputRequests": requests_val,
-                "content": [{ "type": "text", "text": notice }],
-            })
-        }
-        McpToolOutcome::WaitingForHumanFallback { ticket } => {
-            let mut ticket_val = serde_json::to_value(ticket).unwrap_or_else(|_| json!({}));
-            redact_json_value(&mut ticket_val);
-            let notice = redact_sensitive_text(&ticket.local_ui_notice);
-            json!({
-                "outcome": "waiting_for_human_fallback",
-                "waitingForHuman": true,
-                "isError": false,
-                "ticket": ticket_val,
-                "content": [{ "type": "text", "text": notice }],
-            })
-        }
-    }
-}
-
-/// Recursively redacts credentials, bearer tokens, URL userinfo, and sensitive JSON fields.
-pub(crate) fn redact_json_value(value: &mut Value) {
-    match value {
-        Value::String(s) => {
-            *s = redact_sensitive_text(s);
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_json_value(item);
-            }
-        }
-        Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                if is_sensitive_json_key(key) && val.is_string() {
-                    *val = Value::String("[REDACTED]".to_owned());
-                } else {
-                    redact_json_value(val);
-                }
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn is_sensitive_json_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "password"
-            | "passwd"
-            | "pwd"
-            | "secret"
-            | "client_secret"
-            | "api_key"
-            | "apikey"
-            | "access_token"
-            | "refresh_token"
-            | "auth_token"
-            | "id_token"
-            | "session_token"
-            | "authorization"
-            | "cookie"
-            | "set-cookie"
-            | "private_key"
-            | "token"
-    )
-}
-
-use super::tool_catalog::mcp_tool_catalog;
-
-fn build_tools_list_result() -> Value {
-    json!({
-        "tools": mcp_tool_catalog(),
     })
 }

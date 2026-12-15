@@ -50,10 +50,14 @@
 
 /// Runtime-agnostic asynchronous per-tab orchestrator for MCP, CDP, and headless grounding.
 pub mod async_orchestrator;
+/// Zero-dependency Pure-Rust loopback CDP HTTP discovery and RFC 6455 WebSocket server.
+pub mod cdp_server;
 /// Runtime-agnostic sans-I/O governance core shared by synchronous and asynchronous orchestrators.
 pub(crate) mod governance_core;
 /// Runtime-agnostic, cancellation-safe, zero-polling handoff wait gate and `BoxFuture` alias.
 pub mod handoff_gate;
+/// Zero-dependency Pure-Rust loopback Streamable-HTTP MCP `2026-07-28` server (`POST`/`GET` SSE/`DELETE`).
+pub mod http_transport;
 /// Safe multi-agent and agent-to-non-agentic-LLM collaboration bridge with real-time human inspection.
 pub mod multi_agent_bridge;
 /// Shared-state orchestrator coordinating MCP, CDP, grounding, per-tab isolation, and safety gates.
@@ -72,8 +76,18 @@ pub mod stdio_transport;
 pub mod wasi_runtime;
 
 pub use async_orchestrator::{AsyncSharedStateOrchestrator, AsyncTabSession};
-pub use governance_core::TabContextInspection;
+pub use cdp_server::{
+    CdpServer, CdpServerConfig, CdpServerError, CdpServerHandle,
+    DEFAULT_MAX_CDP_CONCURRENT_CONNECTIONS, HARD_MAX_CDP_FRAME_BYTES,
+};
+pub use governance_core::{CDP_PROTOCOL_VERSION, TabContextInspection, TabTargetSnapshot};
 pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
+pub use http_transport::{
+    DEFAULT_MAX_HTTP_CONCURRENT_CONNECTIONS, DEFAULT_MAX_HTTP_SESSIONS, HARD_MAX_HTTP_FRAME_BYTES,
+    HARD_MAX_HTTP_SESSIONS, HttpTransportError, McpHttpSession, McpSessionStore,
+    StreamableHttpConfig, StreamableHttpHandle, StreamableHttpServer,
+    validate_loopback_host_header, validate_loopback_origin,
+};
 pub use multi_agent_bridge::{
     BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest,
     DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS, DEFAULT_MAX_HISTORY_MESSAGES, DEFAULT_MAX_PAYLOAD_BYTES,

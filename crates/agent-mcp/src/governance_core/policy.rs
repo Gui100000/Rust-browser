@@ -209,7 +209,9 @@ pub(crate) fn classify_cdp_method(method: &str) -> ActionSensitivity {
         "DOM.getDocument"
         | "DOM.querySelector"
         | "Page.captureScreenshot"
-        | "Runtime.getProperties" => ActionSensitivity::ReadOnly,
+        | "Runtime.getProperties"
+        | "Target.getTargets"
+        | "Browser.getVersion" => ActionSensitivity::ReadOnly,
         "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry" => {
             ActionSensitivity::Navigation
         }

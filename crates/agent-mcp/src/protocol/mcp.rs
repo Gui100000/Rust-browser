@@ -872,6 +872,43 @@ pub trait McpServerInterface: Send + Sync {
     fn unsubscribe_resource(&mut self, subscription_id: &str) -> Result<bool, AgentError>;
     /// Returns the currently pending [`McpElicitationRequest`] while paused for human review, if any.
     fn pending_elicitation(&self) -> Option<&McpElicitationRequest>;
+
+    /// Returns whether outbound agent updates (DOM diffs, resource reads, subscription events)
+    /// are currently permitted (false during Zero-Token Sleep or `HumanGui` mode).
+    fn can_emit_agent_updates(&self) -> bool {
+        true
+    }
+
+    /// Validates a [`SubscriptionFilter`] for MCP `2026-07-28` `subscriptions/listen`.
+    fn accepted_subscription_filter(&self, _filter: &SubscriptionFilter) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    /// Drains queued [`SubscriptionEvent`] values matching `filter`, suppressing all events
+    /// while Zero-Token Sleep is active.
+    fn drain_subscription_events(
+        &mut self,
+        _filter: &SubscriptionFilter,
+    ) -> Result<Vec<SubscriptionEvent>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    /// Lists available `browser://` resource descriptors for `resources/list`.
+    fn list_resources(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
+    /// Lists canonical `browser://` resource URI templates for `resources/templates/list`.
+    fn list_resource_templates(&self) -> Vec<serde_json::Value> {
+        super::jsonrpc_resources::default_resource_templates()
+    }
+
+    /// Reads a `browser://` resource URI for `resources/read`, enforcing Zero-Token Sleep.
+    fn read_resource(&mut self, resource_uri: &str) -> Result<serde_json::Value, AgentError> {
+        Err(AgentError::Protocol(format!(
+            "resource not found: {resource_uri}"
+        )))
+    }
 }
 
 /// Runtime-agnostic async trait boundary for `rmcp` v2.2+ MCP server integration.

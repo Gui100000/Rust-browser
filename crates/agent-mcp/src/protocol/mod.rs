@@ -3,6 +3,7 @@
 mod cdp;
 mod grounding;
 mod jsonrpc;
+pub(crate) mod jsonrpc_resources;
 mod mcp;
 mod mcp_builders;
 mod sync_adapter;
@@ -41,7 +42,7 @@ pub use mcp::{
 pub use sync_adapter::SyncOrchestratorAsyncAdapter;
 pub use tool_catalog::mcp_tool_catalog;
 
-pub(crate) use jsonrpc::redact_json_value;
+pub(crate) use jsonrpc_resources::redact_json_value;
 
 pub(super) const fn default_untrusted_trust_level() -> TrustLevel {
     TrustLevel::UntrustedWebContent

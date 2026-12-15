@@ -4,35 +4,38 @@
 use std::fmt;
 use std::str::FromStr;
 
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 use std::fs::{self, File};
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 use std::io::Write;
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
+use browser_core::{UpdateChannel, VerifiedUpdate, verify_reader_sha256};
+
+#[cfg(all(feature = "updater", feature = "net"))]
 use browser_core::{
-    UpdateChannel, UpdateCheckOutcome, UpdateKeyRing, VerifiedUpdate, current_utc_timestamp_ms,
-    parse_and_verify_manifest, validate_https_update_url, verify_reader_sha256,
+    UpdateCheckOutcome, UpdateKeyRing, current_utc_timestamp_ms, parse_and_verify_manifest,
+    validate_https_update_url,
 };
 
 /// Crate semantic version compiled into this `browser-app` binary.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default GitHub Releases base URL for signed `update-manifest.json` payloads.
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", feature = "net"))]
 pub const DEFAULT_UPDATE_BASE_URL: &str =
     "https://github.com/Gui100000/Rust-browser/releases/latest/download";
 
 /// Default GitHub Pre-releases base URL for signed prerelease `update-manifest.json` payloads.
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", feature = "net"))]
 pub const DEFAULT_PRERELEASE_UPDATE_BASE_URL: &str =
     "https://github.com/Gui100000/Rust-browser/releases/download/prerelease";
 
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Update release channel parsed from `--update-channel <stable|prerelease>`.
@@ -55,8 +58,8 @@ impl CliUpdateChannel {
         }
     }
 
-    /// Converts to [`browser_core::UpdateChannel`] when the `updater` feature is active.
-    #[cfg(feature = "updater")]
+    /// Converts to [`browser_core::UpdateChannel`] when the `updater` and `net` features are active.
+    #[cfg(all(feature = "updater", feature = "net"))]
     #[must_use]
     pub const fn to_core_channel(self) -> UpdateChannel {
         match self {
@@ -133,7 +136,7 @@ pub fn format_version_banner() -> String {
 }
 
 /// Returns the default signed manifest and signature URLs for `channel`.
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", feature = "net"))]
 #[must_use]
 pub fn default_manifest_urls(channel: CliUpdateChannel) -> (String, String) {
     let base = match channel {
@@ -241,7 +244,7 @@ pub fn apply_remote_update(channel: CliUpdateChannel) -> Result<String, String> 
 }
 
 /// Result of a staged desktop binary atomic replacement.
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinarySwapReport {
     /// Path to the newly installed executable.
@@ -254,7 +257,7 @@ pub struct BinarySwapReport {
 
 /// Computes the sibling `.old` rollback path for `target_exe` (compatible with Windows
 /// running-executable rename semantics).
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 #[must_use]
 pub fn rollback_backup_path(target_exe: &Path) -> PathBuf {
     let mut os = target_exe.as_os_str().to_os_string();
@@ -262,7 +265,7 @@ pub fn rollback_backup_path(target_exe: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 fn validate_swap_path(path: &Path, label: &str) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err(format!("{label} path must not be empty"));
@@ -293,7 +296,7 @@ fn validate_swap_path(path: &Path, label: &str) -> Result<(), String> {
 /// writes it to a sibling staging file, moves `target_exe` to `<target_exe>.old` (supporting
 /// Windows running-executable replacement), and atomically moves the staged binary into
 /// `target_exe`. Automatically rolls back `<target_exe>.old` -> `target_exe` on any rename error.
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 pub fn stage_and_swap_binary(
     target_exe: &Path,
     payload_bytes: &[u8],
@@ -419,7 +422,7 @@ pub fn stage_and_swap_binary(
 }
 
 /// Restores `<target_exe>.old` back to `target_exe` after a failed or unwanted upgrade.
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
 pub fn rollback_binary_swap(target_exe: &Path) -> Result<(), String> {
     validate_swap_path(target_exe, "target executable")?;
     let backup_exe = rollback_backup_path(target_exe);

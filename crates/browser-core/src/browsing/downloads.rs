@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::{PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -159,6 +160,12 @@ pub fn sanitize_download_filename(raw: &str) -> Result<String, CoreError> {
 /// Unique identifier for a tracked download item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DownloadId(pub u64);
+
+impl fmt::Display for DownloadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// Lifecycle state of a tracked download item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,7 +374,7 @@ impl DownloadRegistry {
             .items
             .iter_mut()
             .find(|item| item.id == id)
-            .ok_or_else(|| CoreError::ConfigError(format!("download {id:?} not found")))?;
+            .ok_or_else(|| CoreError::ConfigError(format!("download {id} not found")))?;
 
         if item.state.is_terminal() {
             return Err(CoreError::InvalidTransition(
@@ -399,7 +406,7 @@ impl DownloadRegistry {
             .items
             .iter_mut()
             .find(|item| item.id == id)
-            .ok_or_else(|| CoreError::ConfigError(format!("download {id:?} not found")))?;
+            .ok_or_else(|| CoreError::ConfigError(format!("download {id} not found")))?;
 
         if item.state.is_terminal() {
             return Err(CoreError::InvalidTransition(
@@ -429,7 +436,7 @@ impl DownloadRegistry {
             .items
             .iter_mut()
             .find(|item| item.id == id)
-            .ok_or_else(|| CoreError::ConfigError(format!("download {id:?} not found")))?;
+            .ok_or_else(|| CoreError::ConfigError(format!("download {id} not found")))?;
 
         if item.state.is_terminal() {
             return Err(CoreError::InvalidTransition(
@@ -456,7 +463,7 @@ impl DownloadRegistry {
             .items
             .iter_mut()
             .find(|item| item.id == id)
-            .ok_or_else(|| CoreError::ConfigError(format!("download {id:?} not found")))?;
+            .ok_or_else(|| CoreError::ConfigError(format!("download {id} not found")))?;
 
         if item.state.is_terminal() {
             return Err(CoreError::InvalidTransition(

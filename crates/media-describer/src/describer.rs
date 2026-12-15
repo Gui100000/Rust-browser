@@ -23,7 +23,7 @@ pub enum MediaError {
     InvalidUri(String),
 
     /// The requested media modality is not supported by this describer backend.
-    #[error("unsupported media modality: {0:?}")]
+    #[error("unsupported media modality: {0}")]
     UnsupportedKind(MediaKind),
 
     /// The supplied media payload exceeded the configured byte-size cap.
@@ -604,5 +604,23 @@ mod tests {
         assert_eq!(tainted.trust(), TrustLevel::UntrustedWebContent);
         assert_eq!(tainted.provenance(), "https://cdn.example.org/asset.png");
         assert_eq!(tainted.value(), &desc);
+    }
+
+    #[test]
+    fn media_kind_display_and_unsupported_kind_error_omit_debug_syntax() {
+        let cases = [
+            (MediaKind::Image, "image"),
+            (MediaKind::Video, "video"),
+            (MediaKind::Audio, "audio"),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(kind.to_string(), expected);
+            let err_msg = MediaError::UnsupportedKind(kind).to_string();
+            assert_eq!(err_msg, format!("unsupported media modality: {expected}"));
+            assert!(!err_msg.contains("MediaKind"));
+            assert!(!err_msg.contains("Image"));
+            assert!(!err_msg.contains("Video"));
+            assert!(!err_msg.contains("Audio"));
+        }
     }
 }

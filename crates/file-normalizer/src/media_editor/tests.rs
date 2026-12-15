@@ -322,3 +322,21 @@ fn enforces_anti_oom_and_parameter_validation_bounds() {
         Err(MediaEditError::InvalidFps { requested: 61, .. })
     ));
 }
+
+#[test]
+fn unsupported_source_format_error_omits_debug_syntax() {
+    let cases = [
+        (MediaFormat::PlainText, "plain text"),
+        (MediaFormat::ExternalMedia("  MP4  ".to_owned()), "mp4"),
+        (MediaFormat::ExternalMedia(String::new()), "external media"),
+    ];
+    for (format, expected) in cases {
+        let formatted = MediaEditError::UnsupportedSourceFormat(format).to_string();
+        assert_eq!(
+            formatted,
+            format!("unsupported post-capture edit source format: {expected}")
+        );
+        assert!(!formatted.contains("PlainText"));
+        assert!(!formatted.contains("ExternalMedia("));
+    }
+}

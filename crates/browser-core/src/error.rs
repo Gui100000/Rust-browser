@@ -8,7 +8,7 @@ use crate::tab::TabId;
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CoreError {
     /// Requested tab does not exist in the active session.
-    #[error("tab {0:?} not found")]
+    #[error("tab {0} not found")]
     TabNotFound(TabId),
 
     /// Failed to parse or serialize TOML configuration.
@@ -38,4 +38,24 @@ pub enum CoreError {
     /// Action was blocked by a registered lifecycle hook.
     #[error("lifecycle hook blocked action: {0}")]
     HookBlocked(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_id_display_writes_inner_u64() {
+        assert_eq!(TabId(0).to_string(), "0");
+        assert_eq!(TabId(42).to_string(), "42");
+    }
+
+    #[test]
+    fn tab_not_found_error_omits_debug_wrapper_syntax() {
+        for id in [TabId(0), TabId(42)] {
+            let formatted = CoreError::TabNotFound(id).to_string();
+            assert_eq!(formatted, format!("tab {} not found", id.0));
+            assert!(!formatted.contains("TabId("));
+        }
+    }
 }

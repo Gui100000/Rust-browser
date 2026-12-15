@@ -472,7 +472,7 @@ pub enum MediaEditError {
     Conversion(#[from] ConversionError),
 
     /// Source format is not a supported captured screenshot or video format.
-    #[error("unsupported post-capture edit source format: {0:?}")]
+    #[error("unsupported post-capture edit source format: {0}")]
     UnsupportedSourceFormat(MediaFormat),
 
     /// Requested zoom factor was non-finite or outside `0.25..=8.0`.

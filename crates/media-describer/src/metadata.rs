@@ -1,3 +1,5 @@
+use std::fmt;
+
 use browser_core::{TaintedValue, TrustLevel};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,17 @@ pub enum MediaKind {
     Video,
     /// Audio-only media asset.
     Audio,
+}
+
+impl fmt::Display for MediaKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+        };
+        f.write_str(label)
+    }
 }
 
 /// Extracted metadata for a media asset.

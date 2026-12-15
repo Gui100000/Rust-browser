@@ -77,6 +77,17 @@ impl DeviceClass {
     }
 }
 
+impl fmt::Display for DeviceClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Desktop => "desktop",
+            Self::Tablet => "tablet",
+            Self::Phone => "phone",
+        };
+        f.write_str(label)
+    }
+}
+
 impl From<DeviceFormFactor> for DeviceClass {
     fn from(value: DeviceFormFactor) -> Self {
         match value {
@@ -355,6 +366,40 @@ impl MediaFormat {
     #[must_use]
     pub const fn is_external(&self) -> bool {
         matches!(self, Self::ExternalMedia(_))
+    }
+}
+
+impl fmt::Display for MediaFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PlainText => f.write_str("plain text"),
+            Self::Markdown => f.write_str("markdown"),
+            Self::Html => f.write_str("html"),
+            Self::Json => f.write_str("json"),
+            Self::Csv => f.write_str("csv"),
+            Self::FourChannelBundle => f.write_str("4-channel bundle"),
+            Self::Png => f.write_str("png"),
+            Self::Jpeg => f.write_str("jpeg"),
+            Self::Webp => f.write_str("webp"),
+            Self::Gif => f.write_str("gif"),
+            Self::Ppm => f.write_str("ppm"),
+            Self::RawRgba => f.write_str("raw rgba"),
+            Self::Wav => f.write_str("wav"),
+            Self::Mp3 => f.write_str("mp3"),
+            Self::Flac => f.write_str("flac"),
+            Self::Ogg => f.write_str("ogg"),
+            Self::Aac => f.write_str("aac"),
+            Self::AviPng => f.write_str("avi png"),
+            Self::PngFrameSequence => f.write_str("png frame sequence"),
+            Self::ExternalMedia(ext) => {
+                let trimmed = ext.trim();
+                if trimmed.is_empty() {
+                    f.write_str("external media")
+                } else {
+                    f.write_str(&trimmed.to_ascii_lowercase())
+                }
+            }
+        }
     }
 }
 
@@ -661,7 +706,7 @@ pub enum ConversionError {
     InvalidUtf8(String),
 
     /// Requested conversion pair is not supported in-process.
-    #[error("unsupported conversion from {source_format:?} to {target_format:?}: {reason}")]
+    #[error("unsupported conversion from {source_format} to {target_format}: {reason}")]
     UnsupportedConversion {
         /// Effective source format.
         source_format: MediaFormat,
@@ -673,7 +718,7 @@ pub enum ConversionError {
 
     /// External codec fallback is unconditionally denied on mobile and tablet targets.
     #[error(
-        "external converter fallback from {source_format:?} to {target_format:?} denied on {device_class:?}: {reason}"
+        "external converter fallback from {source_format} to {target_format} denied on {device_class}: {reason}"
     )]
     MobileFallbackDenied {
         /// Effective source format.

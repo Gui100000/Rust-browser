@@ -15,10 +15,12 @@ keywords = ["browser", "web-engine", "dom", "html", "wasm"]
 categories = ["web-programming", "parser-implementations", "gui"]
 
 [features]
-default = ["js", "layout", "wasmi"]
+default = ["js", "layout", "wasmi", "vector-render"]
 js = ["dep:boa_engine", "dep:serde_json"]
 layout = ["dep:taffy"]
 wasmi = ["dep:wasmi"]
+# Opt-in Pure-Rust anti-aliased vector & shaped text rasterizer (excluded from --no-default-features).
+vector-render = ["dep:vello_cpu", "dep:parley"]
 # Opt-in 100% Pure-Rust HTTPS/TLS transport (ADR 0005: rustls without ring/aws-lc-rs).
 net = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots"]
 # MPL-2.0 adblock-rust is strictly isolated behind this optional feature flag.
@@ -35,6 +37,8 @@ serde_json = { workspace = true, optional = true }
 boa_engine = { workspace = true, optional = true }
 taffy = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
+vello_cpu = { workspace = true, optional = true }
+parley = { workspace = true, optional = true }
 adblock = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-rustcrypto = { workspace = true, optional = true }

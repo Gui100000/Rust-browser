@@ -354,3 +354,271 @@ fn mock_web_engine_inherits_default_render_viewport_png() {
     assert_eq!(parsed.width, 1280);
     assert_eq!(parsed.height, 720);
 }
+
+#[cfg(feature = "vector-render")]
+fn decode_rgba_from_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let parsed = parse_and_verify_png(bytes);
+    let row_bytes = (parsed.width as usize) * 4;
+    let expected_scanline_bytes = (parsed.height as usize) * (1 + row_bytes);
+    let inflated = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+        &parsed.idat_payload,
+        expected_scanline_bytes,
+    )
+    .expect("IDAT zlib stream must inflate");
+
+    let mut rgba = vec![0u8; (parsed.width as usize) * (parsed.height as usize) * 4];
+    for y in 0..(parsed.height as usize) {
+        let src_start = y * (1 + row_bytes);
+        let filter = inflated[src_start];
+        let src_row = &inflated[src_start + 1..src_start + 1 + row_bytes];
+        let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+        match filter {
+            0 => dst_row.copy_from_slice(src_row),
+            1 => {
+                for i in 0..row_bytes {
+                    let left = if i >= 4 { dst_row[i - 4] } else { 0 };
+                    dst_row[i] = src_row[i].wrapping_add(left);
+                }
+            }
+            other => panic!("unexpected PNG filter type {other}"),
+        }
+    }
+    (parsed.width, parsed.height, rgba)
+}
+
+#[cfg(feature = "vector-render")]
+fn count_differing_pixels_in_rect(
+    width: u32,
+    rgba_a: &[u8],
+    rgba_b: &[u8],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> usize {
+    let mut diffs = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            if rgba_a[idx..idx + 4] != rgba_b[idx..idx + 4] {
+                diffs += 1;
+            }
+        }
+    }
+    diffs
+}
+
+#[cfg(feature = "vector-render")]
+#[test]
+fn vector_renderer_draws_visible_text_glyphs_clipped_to_node_bounds() {
+    let mut graph_with_text = SemanticGraph::new("https://example.org/text", "Text Render");
+    let mut graph_without_text = SemanticGraph::new("https://example.org/text", "Text Render");
+
+    let nodes = [
+        (
+            NodeId(1),
+            AriaRole::Heading,
+            "Workspace Overview",
+            BoundingBox {
+                x: 20.0,
+                y: 16.0,
+                width: 280.0,
+                height: 44.0,
+            },
+        ),
+        (
+            NodeId(2),
+            AriaRole::Paragraph,
+            "Pure-Rust vector text rendering inside clipped bounds.",
+            BoundingBox {
+                x: 20.0,
+                y: 72.0,
+                width: 340.0,
+                height: 48.0,
+            },
+        ),
+        (
+            NodeId(3),
+            AriaRole::Button,
+            "Submit Order",
+            BoundingBox {
+                x: 20.0,
+                y: 136.0,
+                width: 140.0,
+                height: 36.0,
+            },
+        ),
+        (
+            NodeId(4),
+            AriaRole::Link,
+            "Read Documentation With Very Long Overflowing Label That Must Clip Cleanly",
+            BoundingBox {
+                x: 20.0,
+                y: 188.0,
+                width: 120.0,
+                height: 28.0,
+            },
+        ),
+    ];
+
+    for (id, role, text, bounds) in &nodes {
+        graph_with_text
+            .upsert_node(SemanticNode::new(*id, role.clone(), *text).with_bounds(*bounds));
+        graph_without_text
+            .upsert_node(SemanticNode::new(*id, role.clone(), "").with_bounds(*bounds));
+    }
+
+    let renderer = CpuSoftwareRenderer::new();
+    let viewport = LayoutViewport::from_dimensions(480, 260);
+    let with_text = renderer
+        .render_png(&graph_with_text, None, viewport)
+        .expect("render with text");
+    let without_text = renderer
+        .render_png(&graph_without_text, None, viewport)
+        .expect("render without text");
+
+    let (w, _h, rgba_text) = decode_rgba_from_png(&with_text.png_bytes);
+    let (_, _, rgba_blank) = decode_rgba_from_png(&without_text.png_bytes);
+
+    // Every text-bearing node must have non-background glyph pixels inside its bounding box.
+    for (_id, role, _text, bounds) in nodes {
+        let diff_count = count_differing_pixels_in_rect(
+            w,
+            &rgba_text,
+            &rgba_blank,
+            bounds.x as u32,
+            bounds.y as u32,
+            (bounds.x + bounds.width) as u32,
+            (bounds.y + bounds.height) as u32,
+        );
+        assert!(
+            diff_count > 20,
+            "expected visible glyph pixels inside {role:?} bounds, found only {diff_count}"
+        );
+    }
+
+    // Long overflowing text in the narrow Link box (x=20..140, y=188..216) must be clipped
+    // and never bleed into the area to its right (x=150..460, y=188..216).
+    let leaked_right =
+        count_differing_pixels_in_rect(w, &rgba_text, &rgba_blank, 150, 188, 460, 216);
+    assert_eq!(
+        leaked_right, 0,
+        "clipped text must not bleed outside node.bounds"
+    );
+}
+
+#[cfg(feature = "vector-render")]
+#[test]
+fn vector_renderer_scales_text_and_som_badges_with_font_scale_and_hidpi() {
+    let mut graph = SemanticGraph::new("https://example.org/scale", "Scale Test");
+    let button_bounds = BoundingBox {
+        x: 24.0,
+        y: 24.0,
+        width: 360.0,
+        height: 120.0,
+    };
+    graph.upsert_node(
+        SemanticNode::new(NodeId(1), AriaRole::Button, "Launch").with_bounds(button_bounds),
+    );
+    let mut blank_graph = SemanticGraph::new("https://example.org/scale", "Scale Test");
+    blank_graph
+        .upsert_node(SemanticNode::new(NodeId(1), AriaRole::Button, "").with_bounds(button_bounds));
+
+    let som = SetOfMarkOverlay {
+        viewport_width: 420,
+        viewport_height: 200,
+        items: vec![SetOfMarkItem {
+            mark_id: 42,
+            node_id: NodeId(1),
+            bounds: button_bounds,
+            role: AriaRole::Button,
+            label: "Launch".to_owned(),
+        }],
+    };
+
+    let renderer = CpuSoftwareRenderer::new();
+    let vp_1x = LayoutViewport::new(420, 200, 1.0, 1.0);
+    let vp_zoom_2x = LayoutViewport::new(420, 200, 1.0, 2.0);
+    let vp_hidpi_2x = LayoutViewport::new(420, 200, 2.0, 1.0);
+
+    // 1. font_scale = 2.0 produces substantially more glyph ink pixels than font_scale = 1.0.
+    let (w, _, rgba_1x) = decode_rgba_from_png(
+        &renderer
+            .render_png(&graph, None, vp_1x)
+            .expect("1x text")
+            .png_bytes,
+    );
+    let (_, _, rgba_blank_1x) = decode_rgba_from_png(
+        &renderer
+            .render_png(&blank_graph, None, vp_1x)
+            .expect("1x blank")
+            .png_bytes,
+    );
+    let (_, _, rgba_zoom) = decode_rgba_from_png(
+        &renderer
+            .render_png(&graph, None, vp_zoom_2x)
+            .expect("2x font_scale text")
+            .png_bytes,
+    );
+    let ink_1x = count_differing_pixels_in_rect(w, &rgba_1x, &rgba_blank_1x, 24, 24, 384, 144);
+    let ink_zoom = count_differing_pixels_in_rect(w, &rgba_zoom, &rgba_blank_1x, 24, 24, 384, 144);
+    assert!(
+        ink_zoom > ink_1x,
+        "font_scale=2.0 should cover more glyph pixels than 1.0 ({ink_zoom} vs {ink_1x})"
+    );
+
+    // 2. scale_factor = 2.0 produces a proportionally larger Set-of-Mark crimson pill badge.
+    let (_, _, rgba_som_1x) = decode_rgba_from_png(
+        &renderer
+            .render_png(&graph, Some(&som), vp_1x)
+            .expect("1x som")
+            .png_bytes,
+    );
+    let (_, _, rgba_som_2x) = decode_rgba_from_png(
+        &renderer
+            .render_png(&graph, Some(&som), vp_hidpi_2x)
+            .expect("2x som")
+            .png_bytes,
+    );
+    let count_crimson = |rgba: &[u8]| -> usize {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] >= 200 && px[1] <= 60 && px[2] <= 60)
+            .count()
+    };
+    let crimson_1x = count_crimson(&rgba_som_1x);
+    let crimson_2x = count_crimson(&rgba_som_2x);
+    assert!(
+        crimson_2x > crimson_1x,
+        "HiDPI scale_factor=2.0 should produce larger SoM badge/stroke coverage ({crimson_2x} vs {crimson_1x})"
+    );
+}
+
+#[cfg(feature = "vector-render")]
+#[test]
+fn auto_fallback_gpu_vello_renders_deterministic_vector_text_without_gpu() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://example.org/vello",
+        r#"<html><body><h1>Hello Vello CPU</h1><button style="width: 140px; height: 36px;">Run</button></body></html>"#,
+    );
+    let graph = engine.extract_semantic_graph();
+    let som = engine.capture_set_of_mark(400, 200);
+    let viewport = LayoutViewport::from_dimensions(400, 200);
+
+    let renderer = AutoFallbackRenderer::new(RenderMode::GpuVello);
+    let frame_a = renderer
+        .render_png(&graph, Some(&som), viewport)
+        .expect("GpuVello mode renders on CPU via vello_cpu");
+    let frame_b = renderer
+        .render_png(&graph, Some(&som), viewport)
+        .expect("second render succeeds");
+
+    assert_eq!(
+        frame_a.png_bytes, frame_b.png_bytes,
+        "vector rasterizer must produce byte-for-byte deterministic PNG output"
+    );
+    assert_eq!(frame_a.mode_used, RenderMode::CpuSoftware);
+    assert!(frame_a.som_marker_count > 0);
+}

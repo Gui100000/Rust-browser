@@ -1,0 +1,228 @@
+//! Zero-dependency wireframe RGBA8 software rasterizer fallback for `--no-default-features`
+//! minimal and mobile builds.
+
+use crate::backend::{SetOfMarkItem, SetOfMarkOverlay};
+use crate::layout::LayoutViewport;
+use crate::semantic::{BoundingBox, SemanticGraph, SemanticNode};
+
+use super::role_palette;
+
+/// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer using
+/// the zero-dependency wireframe canvas.
+pub(super) fn rasterize_rgba_wireframe(
+    max_dimension: u32,
+    graph: &SemanticGraph,
+    som: Option<&SetOfMarkOverlay>,
+    viewport: LayoutViewport,
+) -> (u32, u32, Vec<u8>, usize) {
+    let sanitized = viewport.sanitized();
+    let width = sanitized.width.clamp(1, max_dimension);
+    let height = sanitized.height.clamp(1, max_dimension);
+
+    let mut canvas = RgbaCanvas::new(width, height, [248, 250, 252, 255]);
+
+    // Draw semantic nodes in deterministic NodeId order.
+    for node in graph.nodes.values() {
+        draw_semantic_node(&mut canvas, node);
+    }
+
+    // Draw optional Set-of-Mark overlays on top of semantic boxes.
+    let mut som_marker_count = 0usize;
+    if let Some(overlay) = som {
+        for item in &overlay.items {
+            if draw_som_item(&mut canvas, item) {
+                som_marker_count += 1;
+            }
+        }
+    }
+
+    (width, height, canvas.pixels, som_marker_count)
+}
+
+/// Bounded RGBA8 pixel framebuffer for Pure-Rust 2D rasterization.
+struct RgbaCanvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl RgbaCanvas {
+    fn new(width: u32, height: u32, clear: [u8; 4]) -> Self {
+        let pixel_count = (width as usize).saturating_mul(height as usize);
+        let mut pixels = Vec::with_capacity(pixel_count.saturating_mul(4));
+        for _ in 0..pixel_count {
+            pixels.extend_from_slice(&clear);
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// Clips a [`BoundingBox`] to canvas pixel bounds `(x0, y0, x1, y1)` where `x0 < x1` and `y0 < y1`.
+    fn clip_bounds(&self, bounds: BoundingBox) -> Option<(u32, u32, u32, u32)> {
+        if !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width <= 0.0
+            || bounds.height <= 0.0
+        {
+            return None;
+        }
+        let max_w = self.width as f32;
+        let max_h = self.height as f32;
+        let x0_f = bounds.x.clamp(0.0, max_w);
+        let y0_f = bounds.y.clamp(0.0, max_h);
+        let x1_f = (bounds.x + bounds.width).clamp(0.0, max_w);
+        let y1_f = (bounds.y + bounds.height).clamp(0.0, max_h);
+
+        let x0 = (x0_f.floor() as u32).min(self.width);
+        let y0 = (y0_f.floor() as u32).min(self.height);
+        let x1 = (x1_f.ceil() as u32).min(self.width);
+        let y1 = (y1_f.ceil() as u32).min(self.height);
+
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some((x0, y0, x1, y1))
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let alpha = u16::from(rgba[3]);
+        if alpha == 0 {
+            return;
+        }
+        if alpha == 255 {
+            self.pixels[idx..idx + 4].copy_from_slice(&rgba);
+            return;
+        }
+        let inv = 255 - alpha;
+        for channel in 0..3 {
+            let src = u16::from(rgba[channel]);
+            let dst = u16::from(self.pixels[idx + channel]);
+            self.pixels[idx + channel] = ((src * alpha + dst * inv + 127) / 255) as u8;
+        }
+        self.pixels[idx + 3] = 255;
+    }
+
+    fn fill_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, rgba: [u8; 4]) {
+        let x0 = x0.min(self.width);
+        let y0 = y0.min(self.height);
+        let x1 = x1.min(self.width);
+        let y1 = y1.min(self.height);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_pixel(x, y, rgba);
+            }
+        }
+    }
+
+    fn stroke_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, thickness: u32, rgba: [u8; 4]) {
+        if x1 <= x0 || y1 <= y0 || thickness == 0 {
+            return;
+        }
+        let t = thickness;
+        let top_end = y0.saturating_add(t).min(y1);
+        let bot_start = y1.saturating_sub(t).max(y0);
+        let left_end = x0.saturating_add(t).min(x1);
+        let right_start = x1.saturating_sub(t).max(x0);
+
+        self.fill_rect(x0, y0, x1, top_end, rgba);
+        self.fill_rect(x0, bot_start, x1, y1, rgba);
+        self.fill_rect(x0, top_end, left_end, bot_start, rgba);
+        self.fill_rect(right_start, top_end, x1, bot_start, rgba);
+    }
+
+    /// Draws a deterministic numeric badge (e.g. `1`, `12`) at `(origin_x, origin_y)` using a
+    /// built-in 3x5 pixel bitmap font.
+    fn draw_marker_badge(&mut self, origin_x: u32, origin_y: u32, mark_id: u32) {
+        let label = mark_id.to_string();
+        let digit_count = label.len() as u32;
+        let glyph_w = 3u32;
+        let glyph_h = 5u32;
+        let spacing = 1u32;
+        let pad_x = 3u32;
+        let pad_y = 2u32;
+
+        let text_w = digit_count
+            .saturating_mul(glyph_w)
+            .saturating_add(digit_count.saturating_sub(1).saturating_mul(spacing));
+        let badge_w = text_w.saturating_add(pad_x.saturating_mul(2));
+        let badge_h = glyph_h.saturating_add(pad_y.saturating_mul(2));
+
+        let bx0 = origin_x.min(self.width.saturating_sub(badge_w.min(self.width)));
+        let by0 = origin_y.min(self.height.saturating_sub(badge_h.min(self.height)));
+        let bx1 = bx0.saturating_add(badge_w).min(self.width);
+        let by1 = by0.saturating_add(badge_h).min(self.height);
+
+        // High-contrast crimson badge background with white crisp bitmap digits.
+        self.fill_rect(bx0, by0, bx1, by1, [220, 38, 38, 255]);
+
+        let mut cursor_x = bx0.saturating_add(pad_x);
+        let cursor_y = by0.saturating_add(pad_y);
+        for byte in label.bytes() {
+            if byte.is_ascii_digit() {
+                let glyph = DIGIT_FONT_3X5[(byte - b'0') as usize];
+                for (row_idx, &row_bits) in glyph.iter().enumerate() {
+                    for col_idx in 0..3u32 {
+                        if (row_bits & (1 << (2 - col_idx))) != 0 {
+                            self.blend_pixel(
+                                cursor_x.saturating_add(col_idx),
+                                cursor_y.saturating_add(row_idx as u32),
+                                [255, 255, 255, 255],
+                            );
+                        }
+                    }
+                }
+            }
+            cursor_x = cursor_x.saturating_add(glyph_w + spacing);
+        }
+    }
+}
+
+/// Crisp 3x5 bitmap glyphs for ASCII digits `'0'..='9'`.
+const DIGIT_FONT_3X5: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111], // 0
+    [0b010, 0b110, 0b010, 0b010, 0b111], // 1
+    [0b111, 0b001, 0b111, 0b100, 0b111], // 2
+    [0b111, 0b001, 0b111, 0b001, 0b111], // 3
+    [0b101, 0b101, 0b111, 0b001, 0b001], // 4
+    [0b111, 0b100, 0b111, 0b001, 0b111], // 5
+    [0b111, 0b100, 0b111, 0b101, 0b111], // 6
+    [0b111, 0b001, 0b001, 0b010, 0b010], // 7
+    [0b111, 0b101, 0b111, 0b101, 0b111], // 8
+    [0b111, 0b101, 0b111, 0b001, 0b111], // 9
+];
+
+fn draw_semantic_node(canvas: &mut RgbaCanvas, node: &SemanticNode) {
+    if node.is_hidden() {
+        return;
+    }
+    let Some(bounds) = node.bounds else {
+        return;
+    };
+    let Some((x0, y0, x1, y1)) = canvas.clip_bounds(bounds) else {
+        return;
+    };
+    let (fill, border) = role_palette(&node.role);
+    canvas.fill_rect(x0, y0, x1, y1, fill);
+    canvas.stroke_rect(x0, y0, x1, y1, 1, border);
+}
+
+fn draw_som_item(canvas: &mut RgbaCanvas, item: &SetOfMarkItem) -> bool {
+    let Some((x0, y0, x1, y1)) = canvas.clip_bounds(item.bounds) else {
+        return false;
+    };
+    // Subtle translucent crimson tint + 2px high-contrast Set-of-Mark bounding box.
+    canvas.fill_rect(x0, y0, x1, y1, [239, 68, 68, 36]);
+    canvas.stroke_rect(x0, y0, x1, y1, 2, [220, 38, 38, 255]);
+    canvas.draw_marker_badge(x0, y0, item.mark_id);
+    true
+}

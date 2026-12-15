@@ -212,7 +212,7 @@ impl CookieJar {
             })
             .cloned()
             .collect();
-        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        matched.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
         matched
     }
 
@@ -275,7 +275,7 @@ impl CookieJar {
         }
 
         // RFC 6265 §5.4: longer paths are listed first.
-        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        matched.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
 
         let mut header = String::new();
         for (idx, cookie) in matched.iter().enumerate() {

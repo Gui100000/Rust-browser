@@ -20,7 +20,7 @@
 use std::env;
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -73,6 +73,46 @@ const fn format_layout_mode(mode: LayoutMode) -> &'static str {
     }
 }
 
+const fn is_bidi_or_control_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn sanitize_cli_diagnostic_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| !is_bidi_or_control_char(ch))
+        .take(128)
+        .collect()
+}
+
+fn validate_terminal_workdir_arg(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err(
+            "missing value for --terminal-workdir; expected an existing directory path".to_owned(),
+        );
+    }
+    if raw.chars().any(is_bidi_or_control_char) {
+        return Err(
+            "invalid --terminal-workdir; control and bidirectional override characters are not permitted"
+                .to_owned(),
+        );
+    }
+    let path = PathBuf::from(raw);
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(
+            "invalid --terminal-workdir; parent directory traversal ('..') is not permitted"
+                .to_owned(),
+        );
+    }
+    Ok(path)
+}
+
 /// Parsed CLI options for the desktop `browser-app` binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
@@ -117,13 +157,7 @@ impl CliOptions {
                 continue;
             }
             if let Some(value) = text.strip_prefix("--terminal-workdir=") {
-                if value.trim().is_empty() {
-                    return Err(
-                        "missing value for --terminal-workdir; expected an existing directory path"
-                            .to_owned(),
-                    );
-                }
-                terminal_workdir = Some(PathBuf::from(value));
+                terminal_workdir = Some(validate_terminal_workdir_arg(value)?);
                 continue;
             }
             match text {
@@ -166,18 +200,12 @@ impl CliOptions {
                                 .to_owned(),
                         );
                     };
-                    let raw = next.as_ref();
-                    if raw.trim().is_empty() {
-                        return Err(
-                            "missing value for --terminal-workdir; expected an existing directory path"
-                                .to_owned(),
-                        );
-                    }
-                    terminal_workdir = Some(PathBuf::from(raw));
+                    terminal_workdir = Some(validate_terminal_workdir_arg(next.as_ref())?);
                 }
                 unexpected => {
+                    let safe_arg = sanitize_cli_diagnostic_token(unexpected);
                     return Err(format!(
-                        "unexpected argument '{unexpected}'; run with --help to see supported options"
+                        "unexpected argument '{safe_arg}'; run with --help to see supported options"
                     ));
                 }
             }

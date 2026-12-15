@@ -165,6 +165,7 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "pre_auth_check"
         | "tab_context_inspect"
         | "get_agent_translation_override"
+        | "translate_page"
         // Inline exact_copy_text reads remain ReadOnly; disk exports
         // (`char_count > max_inline_chars`) for `caller_trust < TrustLevel::UserDirect`
         // are escalated to `ActionSensitivity::LocalFileUpload` via

@@ -29,6 +29,7 @@ pub(crate) fn audit_outcome_for_error(err: &AgentError) -> AuditOutcome {
             | BridgeError::ChannelPaused { .. }
             | BridgeError::ParticipantTerminated(_)
             | BridgeError::ParticipantPermanentlyBanned { .. }
+            | BridgeError::ParticipantSilenced(_)
             | BridgeError::NonTextPayload(_) => AuditOutcome::Denied {
                 reason: err.to_string(),
             },
@@ -159,6 +160,7 @@ pub(crate) fn action_log_classification_for_error(
             | BridgeError::ChannelPaused { .. }
             | BridgeError::ParticipantTerminated(_)
             | BridgeError::ParticipantPermanentlyBanned { .. }
+            | BridgeError::ParticipantSilenced(_)
             | BridgeError::NonTextPayload(_) => (
                 ActionSeverity::Blocked,
                 ActionOutcome::DeniedByPolicy,

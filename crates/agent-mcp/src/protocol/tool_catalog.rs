@@ -62,9 +62,12 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
         ),
         tool_def(
             "translate_page",
-            "Translate extracted page text or semantic nodes into a target BCP-47 language tag.",
-            json!({ "target_language": { "type": "string" }, "source_language": { "type": "string" } }),
-            &["target_language"],
+            "Translate the active tab's semantic graph for AI agents (defaults fail-closed to exact English `en`, honors per-tab UserDirect AuthorizedAgentTranslationOverride, preserves code/URLs verbatim, and tags output as UntrustedWebContent).",
+            json!({
+                "target_language": { "type": "string" },
+                "source_language": { "type": "string" }
+            }),
+            &[],
         ),
         tool_def(
             "handoff_status",

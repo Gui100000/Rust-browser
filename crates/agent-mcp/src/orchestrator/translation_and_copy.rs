@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use browser_core::{ActorIdentity, CoreError, TabId, TrustLevel};
 use file_normalizer::exact_copy::{
     AgentCopyPayload, ExactCopyExportConfig, ExactCopyScope, build_exact_copy,
 };
-use web_engine::{AgentTranslationOverride, AuthorizedAgentTranslationOverride, WebEngineBackend};
+use web_engine::{
+    AgentTranslationOverride, AuthorizedAgentTranslationOverride, WebEngineBackend,
+    WebPageTranslationEngine,
+};
 
 use crate::governance_core::{
     agent_translation_override_inner, clear_agent_translation_override_inner,
@@ -16,6 +19,26 @@ use crate::protocol::AgentError;
 use super::SharedStateOrchestrator;
 
 impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
+    /// Returns a shared handle to the configured [`WebPageTranslationEngine`] used by the MCP
+    /// `translate_page` tool.
+    #[must_use]
+    pub fn translation_engine(&self) -> Arc<WebPageTranslationEngine> {
+        self.services.translation_engine()
+    }
+
+    /// Replaces the shared [`WebPageTranslationEngine`] at runtime (for example, to inject a live
+    /// `ByokLlmPageTranslator` or `HttpTranslationApiProvider`).
+    pub fn set_translation_engine(&self, engine: Arc<WebPageTranslationEngine>) {
+        self.services.set_translation_engine(engine);
+    }
+
+    /// Configures the shared [`WebPageTranslationEngine`] during orchestrator construction.
+    #[must_use]
+    pub fn with_translation_engine(self, engine: Arc<WebPageTranslationEngine>) -> Self {
+        self.set_translation_engine(engine);
+        self
+    }
+
     /// Returns the active [`AuthorizedAgentTranslationOverride`] for `tab_id` (defaults
     /// fail-closed to [`AgentTranslationOverride::DefaultEnglish`] / exact English `"en"`).
     ///

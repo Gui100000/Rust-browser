@@ -33,6 +33,7 @@ pub(super) struct BridgeState {
     pub(super) participants: BTreeMap<String, ParticipantDescriptor>,
     pub(super) terminated_participants: BTreeSet<String>,
     pub(super) banned_participants: BTreeMap<String, String>,
+    pub(super) silenced_participants: BTreeSet<String>,
     pub(super) last_message_timestamp_ms: BTreeMap<String, u64>,
     pub(super) channels: BTreeMap<BridgeChannelId, ChannelState>,
     pub(super) history: VecDeque<BridgeMessage>,
@@ -55,6 +56,7 @@ impl fmt::Debug for MultiAgentBridge {
             .field("participant_count", &state.participants.len())
             .field("terminated_count", &state.terminated_participants.len())
             .field("banned_count", &state.banned_participants.len())
+            .field("silenced_count", &state.silenced_participants.len())
             .field("channel_count", &state.channels.len())
             .field("retained_messages", &state.history.len())
             .field("next_sequence_id", &state.next_sequence_id)
@@ -85,6 +87,7 @@ impl MultiAgentBridge {
                 participants: BTreeMap::new(),
                 terminated_participants: BTreeSet::new(),
                 banned_participants: BTreeMap::new(),
+                silenced_participants: BTreeSet::new(),
                 last_message_timestamp_ms: BTreeMap::new(),
                 channels: BTreeMap::new(),
                 history: VecDeque::new(),
@@ -136,24 +139,6 @@ impl MultiAgentBridge {
         self.lock_state()
             .terminated_participants
             .contains(participant_id)
-    }
-
-    /// Returns `true` if `participant_id` has been permanently banned from chat for spamming.
-    #[must_use]
-    pub fn is_participant_banned(&self, participant_id: &str) -> bool {
-        self.lock_state()
-            .banned_participants
-            .contains_key(participant_id)
-    }
-
-    /// Returns a sorted snapshot of all permanently banned participant IDs.
-    #[must_use]
-    pub fn banned_participants(&self) -> Vec<String> {
-        self.lock_state()
-            .banned_participants
-            .keys()
-            .cloned()
-            .collect()
     }
 
     /// Returns the registered [`ParticipantRole`] for `participant_id`, if active.
@@ -598,8 +583,25 @@ impl MultiAgentBridge {
             }
         }
 
-        // Check pause state and anti-loop ping-pong circuit breaker for non-human senders.
+        // Check pause state, human silencing, and anti-loop ping-pong circuit breaker for non-human senders.
         if sender.role != ParticipantRole::Human {
+            if state.silenced_participants.contains(&sender.participant_id) {
+                let err = BridgeError::ParticipantSilenced(sender.participant_id.clone());
+                drop(state);
+                let summary = format!(
+                    "bridge rejected message from silenced participant `{}` on channel `{}`",
+                    redact_sensitive_text(&sender.participant_id),
+                    request.channel_id
+                );
+                self.record_denied(
+                    sender.role.to_actor_identity(&sender.participant_id),
+                    request.trust_level,
+                    AuditEventKind::SensitiveAction,
+                    &err,
+                    summary,
+                );
+                return Err(err);
+            }
             let channel_state = state
                 .channels
                 .entry(request.channel_id.clone())
@@ -936,6 +938,7 @@ impl MultiAgentBridge {
             paused_channels,
             tripped_channels,
             banned_participants: state.banned_participants.keys().cloned().collect(),
+            silenced_participants: state.silenced_participants.iter().cloned().collect(),
         }
     }
 
@@ -952,7 +955,7 @@ impl MultiAgentBridge {
         )
     }
 
-    fn record_denied(
+    pub(super) fn record_denied(
         &self,
         actor: ActorIdentity,
         trust: TrustLevel,

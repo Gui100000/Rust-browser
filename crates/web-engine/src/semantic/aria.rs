@@ -78,6 +78,8 @@ pub enum AriaRole {
     TabList,
     /// Content panel associated with an active tab (`role="tabpanel"`).
     TabPanel,
+    /// Grouping container for related UI controls (`<fieldset>`, `role="group"`).
+    Group,
 }
 
 impl AriaRole {
@@ -116,6 +118,7 @@ impl AriaRole {
             Self::Tab => "Tab",
             Self::TabList => "TabList",
             Self::TabPanel => "TabPanel",
+            Self::Group => "Group",
         }
     }
 
@@ -195,6 +198,7 @@ impl AriaRole {
             "tab" => Some(Self::Tab),
             "tablist" => Some(Self::TabList),
             "tabpanel" => Some(Self::TabPanel),
+            "group" => Some(Self::Group),
             "generic" | "presentation" | "none" => Some(Self::Generic),
             _ => None,
         }
@@ -242,6 +246,7 @@ impl AriaRole {
             "article" => Self::Article,
             "dialog" => Self::Dialog,
             "output" => Self::Status,
+            "fieldset" => Self::Group,
             _ => Self::Generic,
         }
     }

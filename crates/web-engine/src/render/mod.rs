@@ -300,9 +300,11 @@ impl ScreenshotRenderer for AutoFallbackRenderer {
 pub(super) const fn role_palette(role: &AriaRole) -> ([u8; 4], [u8; 4]) {
     match role {
         AriaRole::Document => ([255, 255, 255, 255], [226, 232, 240, 255]),
-        AriaRole::Main | AriaRole::Article | AriaRole::Region | AriaRole::Form => {
-            ([241, 245, 249, 180], [203, 213, 225, 255])
-        }
+        AriaRole::Main
+        | AriaRole::Article
+        | AriaRole::Region
+        | AriaRole::Form
+        | AriaRole::Group => ([241, 245, 249, 180], [203, 213, 225, 255]),
         AriaRole::Navigation | AriaRole::Banner | AriaRole::ContentInfo | AriaRole::Search => {
             ([226, 232, 240, 200], [148, 163, 184, 255])
         }

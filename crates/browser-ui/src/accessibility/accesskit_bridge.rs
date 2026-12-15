@@ -469,6 +469,14 @@ impl AccessKitBridge {
                 if !vp_node.name.is_empty() {
                     ak_node.set_label(vp_node.name.clone());
                 }
+                if let Some(description) = vp_node
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ak_node.set_description(description.to_owned());
+                }
                 if let Some(value) = &vp_node.value {
                     ak_node.set_value(value.clone());
                 }

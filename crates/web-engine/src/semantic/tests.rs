@@ -1195,9 +1195,27 @@ fn resolves_label_for_wrapping_label_fieldset_legend_table_caption_and_title_fal
     let fieldset = graph
         .nodes
         .values()
-        .find(|n| n.text == "Shipping Preferences" && !n.children.is_empty())
-        .expect("fieldset should be preserved with legend accessible name");
+        .find(|n| n.role == AriaRole::Group && n.text == "Shipping Preferences")
+        .expect("fieldset should be preserved as AriaRole::Group with legend accessible name");
+    assert_eq!(fieldset.role, AriaRole::Group);
     assert_eq!(fieldset.text, "Shipping Preferences");
+    assert_eq!(AriaRole::Group.as_str(), "Group");
+    assert_eq!(AriaRole::from_aria_attr("group"), Some(AriaRole::Group));
+
+    let explicit_group_doc = DomDocument::parse_html(
+        r#"<html><body><div role="group" aria-label="Filters"><button>Reset</button></div></body></html>"#,
+    );
+    let explicit_group_graph = extract_semantic_graph_from_dom(
+        "https://forms.example/group",
+        &explicit_group_doc,
+        &LayoutBoundsMap::new(),
+    );
+    let explicit_group = explicit_group_graph
+        .nodes
+        .values()
+        .find(|n| n.role == AriaRole::Group && n.text == "Filters")
+        .expect("role=\"group\" should map to AriaRole::Group");
+    assert_eq!(explicit_group.role, AriaRole::Group);
 
     let table = graph
         .nodes

@@ -161,6 +161,8 @@ pub enum ViewportNodeRole {
     TabList,
     /// Content panel associated with an active tab.
     TabPanel,
+    /// Grouping container for related UI controls (`<fieldset>`, `role="group"`).
+    Group,
 }
 
 impl ViewportNodeRole {
@@ -215,6 +217,7 @@ impl ViewportNodeRole {
             Self::Tab => accesskit::Role::Tab,
             Self::TabList => accesskit::Role::TabList,
             Self::TabPanel => accesskit::Role::TabPanel,
+            Self::Group => accesskit::Role::Group,
         }
     }
 }
@@ -228,6 +231,9 @@ pub struct ViewportAccessibilityNode {
     pub role: ViewportNodeRole,
     /// Programmatically determinable accessible name / label (WCAG 2.2 SC 4.1.2).
     pub name: String,
+    /// Optional programmatically determinable accessible description (e.g. `aria-describedby` / `aria-description`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Optional current control value (e.g., text input value or `aria-valuenow`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
@@ -277,6 +283,7 @@ impl ViewportAccessibilityNode {
             id,
             role,
             name: name.into(),
+            description: None,
             value: None,
             children: Vec::new(),
             viewport_bounds: None,

@@ -729,3 +729,69 @@ fn accesskit_bridge_resolves_auxiliary_panel_focus_targets_with_root_fallback() 
         assert_eq!(absent_update.focus, AccessKitBridge::ROOT_NODE_ID);
     }
 }
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_emits_viewport_group_role_and_non_empty_description() {
+    use crate::shell::HeadlessUiShell;
+    use browser_core::ViewportSize;
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+
+    let mut group = ViewportAccessibilityNode::new(10, ViewportNodeRole::Group, "Shipping");
+    group.children = vec![11, 12];
+    group.lang = "fr-FR".to_owned();
+
+    let mut described =
+        ViewportAccessibilityNode::new(11, ViewportNodeRole::TextBox, "Postal Code");
+    described.description = Some("  Five-digit numeric code  ".to_owned());
+    described.lang = "fr-FR".to_owned();
+
+    let mut blank_desc = ViewportAccessibilityNode::new(12, ViewportNodeRole::Button, "Continue");
+    blank_desc.description = Some("   ".to_owned());
+    blank_desc.lang = "en-US".to_owned();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(10, group);
+    nodes.insert(11, described);
+    nodes.insert(12, blank_desc);
+
+    let subtree = ViewportAccessibilitySubtree {
+        url: "https://checkout.example".to_owned(),
+        title: "Checkout".to_owned(),
+        root_ids: vec![10],
+        nodes,
+        focus_order: vec![11, 12],
+        focused_node_id: None,
+        viewport_rect: None,
+        scale_factor: 1.0,
+        lang: "fr-FR".to_owned(),
+    };
+    shell.mount_viewport_accessibility(subtree);
+
+    let snapshot = shell.accessibility_snapshot();
+    let update = AccessKitBridge::build_tree_update(&snapshot);
+    let by_id: BTreeMap<accesskit::NodeId, &accesskit::Node> =
+        update.nodes.iter().map(|(id, node)| (*id, node)).collect();
+
+    let viewport_host = by_id[&AccessKitBridge::WEB_VIEWPORT_NODE_ID];
+    assert_eq!(viewport_host.language(), Some("fr-FR"));
+
+    let ak_group = by_id[&AccessKitBridge::viewport_node_id(10)];
+    assert_eq!(ak_group.role(), accesskit::Role::Group);
+    assert_eq!(ak_group.label(), Some("Shipping"));
+    assert_eq!(ak_group.language(), Some("fr-FR"));
+
+    let ak_described = by_id[&AccessKitBridge::viewport_node_id(11)];
+    assert_eq!(ak_described.description(), Some("Five-digit numeric code"));
+    assert_eq!(ak_described.language(), Some("fr-FR"));
+
+    let ak_blank = by_id[&AccessKitBridge::viewport_node_id(12)];
+    assert_eq!(ak_blank.description(), None);
+    assert_eq!(ak_blank.language(), Some("en-US"));
+}

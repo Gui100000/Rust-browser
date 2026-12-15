@@ -706,7 +706,21 @@ jobs:
         working-directory: android
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon assembleDebug assembleRelease
+          max_attempts=3
+          delay=15
+          for attempt in $(seq 1 "${max_attempts}"); do
+            echo "Gradle APK build attempt ${attempt}/${max_attempts}..."
+            if ./gradlew --no-daemon --max-workers=2 assembleDebug assembleRelease; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Gradle build attempt ${attempt} failed; retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "ERROR: Gradle APK build failed after ${max_attempts} attempts" >&2
+          exit 1
 
       - name: Verify APK archive structure and aapt2 metadata
         shell: bash

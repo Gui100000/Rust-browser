@@ -10,16 +10,75 @@
 use std::sync::Arc;
 
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, CoreError, DefaultTaintFirewall,
-    SecretApiKey, TaintGuardedVault, TrustLevel, VaultAccessOutcome, VaultKeyHandle,
-    ZeroizingMemoryVault,
+    ActorIdentity, ApiKeyVault, AuditEventKind, AuditOutcome, AuditRecord, CoreError,
+    DefaultTaintFirewall, SecretApiKey, TaintGuardedVault, TrustLevel, VaultAccessOutcome,
+    VaultKeyHandle, ZeroizingMemoryVault,
 };
 use web_engine::{
     CallbackCredentialProvider, EngineError, TranslationCredentialProvider, WebEngineError,
     ZeroizingSecret,
 };
 
+#[cfg(feature = "desktop-keyring")]
+use crate::AppHostTarget;
 use crate::BrowserApp;
+
+/// Concrete [`ApiKeyVault`] backing [`BrowserApp`]'s fail-closed BYOK vault.
+#[derive(Debug)]
+pub enum ByokVaultBackend {
+    /// Default in-memory zeroizing vault (available on all targets including `--no-default-features`).
+    InMemory(ZeroizingMemoryVault),
+    /// Desktop OS keyring vault backed by `keyring` / Linux `oo7` Secret Portal (requires
+    /// opt-in `desktop-keyring` feature).
+    #[cfg(feature = "desktop-keyring")]
+    OsKeyring(browser_core::OsKeyringVault),
+}
+
+impl ByokVaultBackend {
+    /// Returns `true` when backed by a desktop OS keyring (`browser_core::OsKeyringVault`).
+    #[must_use]
+    pub const fn is_os_keyring(&self) -> bool {
+        match self {
+            Self::InMemory(_) => false,
+            #[cfg(feature = "desktop-keyring")]
+            Self::OsKeyring(_) => true,
+        }
+    }
+}
+
+impl ApiKeyVault for ByokVaultBackend {
+    fn store_key(&self, handle: &VaultKeyHandle, secret: SecretApiKey) -> Result<(), CoreError> {
+        match self {
+            Self::InMemory(vault) => vault.store_key(handle, secret),
+            #[cfg(feature = "desktop-keyring")]
+            Self::OsKeyring(vault) => vault.store_key(handle, secret),
+        }
+    }
+
+    fn get_key(&self, handle: &VaultKeyHandle) -> Result<Option<SecretApiKey>, CoreError> {
+        match self {
+            Self::InMemory(vault) => vault.get_key(handle),
+            #[cfg(feature = "desktop-keyring")]
+            Self::OsKeyring(vault) => vault.get_key(handle),
+        }
+    }
+
+    fn delete_key(&self, handle: &VaultKeyHandle) -> Result<bool, CoreError> {
+        match self {
+            Self::InMemory(vault) => vault.delete_key(handle),
+            #[cfg(feature = "desktop-keyring")]
+            Self::OsKeyring(vault) => vault.delete_key(handle),
+        }
+    }
+
+    fn contains_key(&self, handle: &VaultKeyHandle) -> Result<bool, CoreError> {
+        match self {
+            Self::InMemory(vault) => vault.contains_key(handle),
+            #[cfg(feature = "desktop-keyring")]
+            Self::OsKeyring(vault) => vault.contains_key(handle),
+        }
+    }
+}
 
 fn actor_for_trust(trust: TrustLevel) -> ActorIdentity {
     match trust {
@@ -34,8 +93,62 @@ fn actor_for_trust(trust: TrustLevel) -> ActorIdentity {
 impl BrowserApp {
     /// Returns a shared reference to the wired fail-closed BYOK [`TaintGuardedVault`].
     #[must_use]
-    pub fn byok_vault(&self) -> &TaintGuardedVault<ZeroizingMemoryVault, DefaultTaintFirewall> {
+    pub fn byok_vault(&self) -> &TaintGuardedVault<ByokVaultBackend, DefaultTaintFirewall> {
         self.byok_vault.as_ref()
+    }
+
+    /// Returns `true` when the BYOK vault is backed by a desktop `browser_core::OsKeyringVault`.
+    #[must_use]
+    pub const fn is_os_keyring_vault_active(&self) -> bool {
+        self.os_keyring_vault_active
+    }
+
+    /// Replaces the in-memory BYOK vault with a desktop [`browser_core::OsKeyringVault`] scoped
+    /// to `service_name`, wrapped in [`TaintGuardedVault`], and records a redacted
+    /// [`AuditRecord`].
+    ///
+    /// Non-desktop host targets ([`AppHostTarget::Android`] and [`AppHostTarget::Ios`]) fail
+    /// closed with [`CoreError::TaintBlocked`].
+    ///
+    /// # Errors
+    /// - Returns [`CoreError::TaintBlocked`] if `self.host_target != AppHostTarget::Desktop`.
+    /// - Returns [`CoreError::ConfigError`] if `service_name` is empty or contains control
+    ///   characters.
+    #[cfg(feature = "desktop-keyring")]
+    pub fn with_os_keyring_vault(
+        mut self,
+        service_name: impl Into<String>,
+    ) -> Result<Self, CoreError> {
+        if self.host_target != AppHostTarget::Desktop {
+            return Err(CoreError::TaintBlocked(
+                "OsKeyringVault is only available on AppHostTarget::Desktop".to_owned(),
+            ));
+        }
+        let vault = browser_core::OsKeyringVault::new(service_name)?;
+        let service_label = vault.service_name().to_owned();
+        self.byok_vault = Arc::new(TaintGuardedVault::new(
+            ByokVaultBackend::OsKeyring(vault),
+            DefaultTaintFirewall::new(self.config.privacy.strict_taint_firewall),
+        ));
+        self.os_keyring_vault_active = true;
+        self.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::TrustedSystem,
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Allowed,
+            format!("attached desktop OsKeyringVault service={service_label}"),
+        ));
+        Ok(self)
+    }
+
+    /// Replaces the in-memory BYOK vault with a desktop [`browser_core::OsKeyringVault`] using
+    /// [`browser_core::DEFAULT_KEYRING_SERVICE`], wrapped in [`TaintGuardedVault`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::TaintBlocked`] if `self.host_target != AppHostTarget::Desktop`.
+    #[cfg(feature = "desktop-keyring")]
+    pub fn with_default_os_keyring_vault(self) -> Result<Self, CoreError> {
+        self.with_os_keyring_vault(browser_core::DEFAULT_KEYRING_SERVICE)
     }
 
     fn record_vault_audit(

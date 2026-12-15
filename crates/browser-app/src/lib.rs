@@ -57,6 +57,7 @@ mod browsing;
 pub mod desktop_host;
 mod handoff_ui;
 mod handoff_workspace;
+mod live_transports;
 mod mcp_stdio;
 mod media_and_metadata;
 mod media_editor;
@@ -67,6 +68,7 @@ mod privacy_migration;
 mod sandbox_terminal;
 mod subsystems;
 mod tab_context;
+mod tab_manager;
 #[cfg(feature = "desktop-profiles")]
 mod terminal_runner;
 #[cfg(test)]
@@ -84,7 +86,7 @@ use agent_mcp::SharedStateOrchestrator;
 use browser_core::authorization::ZeroizingOAuthCookieVault;
 use browser_core::{
     BookmarkStore, BrowserConfig, BrowsingHistoryStore, DefaultTaintFirewall, DownloadRegistry,
-    ExecutionMode, InMemoryTabManager, TaintGuardedVault, WasiResourceLimits, ZeroizingMemoryVault,
+    ExecutionMode, TaintGuardedVault, WasiResourceLimits,
 };
 use browser_migrator::JsonPortableMigrator;
 use browser_ui::{HeadlessUiShell, HostBridgeState, LayoutMode};
@@ -111,6 +113,10 @@ pub use file_normalizer::{
     MediaProperties, MetadataInspectionConfig, ResampleFilter, ResizeMode, ResizeSpec,
     ZoomAdjustment,
 };
+pub use live_transports::{
+    LiveTransportError, LiveTransportHandles, default_cdp_server_config, default_mcp_http_config,
+    parse_loopback_socket_addr, parse_remote_debugging_port,
+};
 pub use mcp_stdio::{default_mcp_stdio_config, parse_mcp_framing};
 pub use media_and_metadata::{
     CapturedMediaRecord, MAX_CACHED_CAPTURE_TOTAL_BYTES, MAX_CACHED_CAPTURES,
@@ -120,10 +126,12 @@ pub use media_editor::{MAX_STORED_MEDIA_CAPTURES, MediaEditorCommandOutcome};
 pub use metadata_inspector::{MAX_INSPECTABLE_FILES, MetadataInspectorCommandOutcome};
 pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome, PreAuthWithMessageResolutionOutcome};
 pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_capture};
+pub use tab_manager::BrowserTabManager;
 #[cfg(feature = "desktop-profiles")]
 pub use terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
 pub use tls_policy::TlsProviderProfile;
 pub use ui_controls::{ChatModerationOutcome, TranslationOverrideOutcome};
+pub use vault::ByokVaultBackend;
 pub use web_engine::{
     MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
 };
@@ -166,7 +174,7 @@ pub struct AppStatusSummary {
 pub struct BrowserApp {
     host_target: AppHostTarget,
     config: BrowserConfig,
-    tabs: InMemoryTabManager,
+    tabs: BrowserTabManager,
     bookmarks: BookmarkStore,
     browsing_history: BrowsingHistoryStore,
     downloads: DownloadRegistry,
@@ -178,7 +186,8 @@ pub struct BrowserApp {
     migrator: JsonPortableMigrator,
     media_describer: MetadataFallbackDescriber,
     oauth_cookie_vault: ZeroizingOAuthCookieVault,
-    byok_vault: Arc<TaintGuardedVault<ZeroizingMemoryVault, DefaultTaintFirewall>>,
+    byok_vault: Arc<TaintGuardedVault<ByokVaultBackend, DefaultTaintFirewall>>,
+    os_keyring_vault_active: bool,
     http_fetcher: Option<Arc<dyn HttpFetcher>>,
     pending_pre_auth: Option<PendingPreAuthRequest>,
     pending_terminal_approval: Option<PendingTerminalApproval>,

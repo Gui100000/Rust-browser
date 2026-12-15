@@ -132,6 +132,14 @@ jobs:
             feature: accesskit
           - crate: browser-app
             feature: gui-wgpu
+          - crate: browser-app
+            feature: net
+          - crate: browser-app
+            feature: persistence
+          - crate: browser-app
+            feature: desktop-keyring
+          - crate: browser-app
+            feature: media
           - crate: browser-app-ffi
             feature: desktop-profiles
     steps:

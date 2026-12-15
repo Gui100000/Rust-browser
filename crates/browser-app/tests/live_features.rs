@@ -1,0 +1,376 @@
+//! Integration tests for live loopback transports (`--mcp-http`, `--remote-debugging-port`),
+//! `net` TLS/HTTP fetcher wiring, `persistence` (`RedbTabManager`/`RedbAuditSink`), and
+//! `desktop-keyring` (`OsKeyringVault`) host builders in `browser-app`.
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::time::Duration;
+
+use agent_mcp::{CdpServerConfig, CdpServerError, HttpTransportError, StreamableHttpConfig};
+#[cfg(feature = "net")]
+use browser_app::TlsProviderProfile;
+use browser_app::{
+    AppHostTarget, BrowserApp, default_cdp_server_config, default_mcp_http_config,
+    parse_loopback_socket_addr, parse_remote_debugging_port,
+};
+use browser_core::{BrowserConfig, ExecutionMode, TabManager, TrustLevel, ViewportSize};
+
+fn headless_app() -> BrowserApp {
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        ..BrowserConfig::default()
+    };
+    BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1280, 720, 1.0),
+    )
+}
+
+fn send_raw_http(addr: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect to loopback server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("set write timeout");
+    stream
+        .write_all(request.as_bytes())
+        .expect("write HTTP request");
+    stream.flush().expect("flush HTTP request");
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn encode_masked_client_text_frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 10);
+    out.push(0x81); // FIN + Text
+    let len = payload.len();
+    if len <= 125 {
+        out.push(0x80 | (len as u8));
+    } else if len <= 65535 {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    for (idx, b) in payload.iter().enumerate() {
+        out.push(b ^ mask[idx % 4]);
+    }
+    out
+}
+
+fn read_unmasked_server_text_frame(stream: &mut TcpStream) -> String {
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).expect("read ws header");
+    assert_eq!(hdr[0] & 0x0f, 0x01, "expected text frame");
+    assert_eq!(hdr[1] & 0x80, 0, "server frames must be unmasked");
+    let len_code = hdr[1] & 0x7f;
+    let payload_len = match len_code {
+        0..=125 => usize::from(len_code),
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).expect("read 16-bit len");
+            usize::from(u16::from_be_bytes(ext))
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).expect("read 64-bit len");
+            usize::try_from(u64::from_be_bytes(ext)).expect("length fits usize")
+        }
+        _ => unreachable!(),
+    };
+    let mut payload = vec![0u8; payload_len];
+    stream.read_exact(&mut payload).expect("read ws payload");
+    String::from_utf8(payload).expect("valid utf8 ws frame")
+}
+
+#[test]
+fn loopback_parsers_and_servers_reject_non_loopback_fail_closed() {
+    assert!(parse_loopback_socket_addr("127.0.0.1:8787").is_ok());
+    assert!(parse_loopback_socket_addr("[::1]:8787").is_ok());
+    assert!(parse_loopback_socket_addr("0.0.0.0:8787").is_err());
+    assert!(parse_loopback_socket_addr("10.0.0.1:8787").is_err());
+    assert!(parse_loopback_socket_addr("[::]:8787").is_err());
+
+    assert_eq!(parse_remote_debugging_port("9222"), Ok(9222));
+    assert!(parse_remote_debugging_port("0").is_err());
+    assert!(parse_remote_debugging_port("not-a-port").is_err());
+    assert!(default_cdp_server_config(0).is_err());
+
+    let non_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8787);
+    let err = headless_app()
+        .serve_mcp_http(default_mcp_http_config(non_loopback))
+        .err()
+        .expect("non-loopback MCP HTTP bind must fail closed");
+    assert!(matches!(err, HttpTransportError::NonLoopbackBindDenied(_)));
+
+    let cdp_err = headless_app()
+        .serve_cdp(CdpServerConfig::default().with_bind_addr(non_loopback))
+        .err()
+        .expect("non-loopback CDP bind must fail closed");
+    assert!(matches!(cdp_err, CdpServerError::NonLoopbackBindDenied(_)));
+}
+
+#[test]
+fn live_loopback_mcp_http_initialize_tools_and_taint_clamping() {
+    let app = headless_app();
+    let cfg = StreamableHttpConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        // Even if caller tries to pass TrustedSystem, it must clamp to UserDirect.
+        .with_max_trust_level(TrustLevel::TrustedSystem);
+    assert_eq!(cfg.effective_max_trust_level(), TrustLevel::UserDirect);
+
+    // Default config fails closed to UntrustedWebContent.
+    let default_cfg = default_mcp_http_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    assert_eq!(
+        default_cfg.effective_max_trust_level(),
+        TrustLevel::UntrustedWebContent
+    );
+
+    let handle = app
+        .serve_mcp_http(default_cfg)
+        .expect("bind loopback MCP HTTP server");
+    let addr = handle.local_addr();
+    assert!(addr.ip().is_loopback());
+
+    // 1. POST /mcp initialize
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"smoke","version":"0.1"}}}"#;
+    let init_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+        init_body.len()
+    );
+    let init_resp = send_raw_http(addr, &init_req);
+    assert!(
+        init_resp.starts_with("HTTP/1.1 200 OK"),
+        "unexpected init response: {init_resp}"
+    );
+    assert!(init_resp.contains("MCP-Protocol-Version: 2026-07-28"));
+
+    let session_id = init_resp
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("Mcp-Session-Id") {
+                Some(v.trim().to_owned())
+            } else {
+                None
+            }
+        })
+        .expect("Mcp-Session-Id header returned on initialize");
+
+    // 2. POST /mcp tools/call navigate with omitted trust -> fail-closed UntrustedWebContent
+    //    must trigger TaintFirewall / HumanApprovalRequired (never bypass HITL).
+    let nav_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"navigate","arguments":{"url":"https://www.rust-lang.org"}}}"#;
+    let nav_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nMcp-Session-Id: {session_id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{nav_body}",
+        nav_body.len()
+    );
+    let nav_resp = send_raw_http(addr, &nav_req);
+    assert!(nav_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        nav_resp.contains("\"waitingForHuman\":true")
+            && nav_resp.contains("strict taint firewall requires human approval"),
+        "untrusted navigate must be gated by TaintFirewall/HITL: {nav_resp}"
+    );
+
+    // 3. DELETE /mcp tears down session cleanly.
+    let del_req = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nMcp-Session-Id: {session_id}\r\nConnection: close\r\n\r\n"
+    );
+    let del_resp = send_raw_http(addr, &del_req);
+    assert!(
+        del_resp.starts_with("HTTP/1.1 204 No Content"),
+        "expected 204 on session teardown: {del_resp}"
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn live_loopback_cdp_discovery_and_websocket_roundtrip() {
+    let app = headless_app();
+    let tab_id = app.tabs().active_tab().expect("initial tab exists").id;
+
+    let cdp_cfg = CdpServerConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let handle = app.serve_cdp(cdp_cfg).expect("bind loopback CDP server");
+    let addr = handle.local_addr();
+    assert!(addr.ip().is_loopback());
+
+    // 1. GET /json/version
+    let ver_req =
+        format!("GET /json/version HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let ver_resp = send_raw_http(addr, &ver_req);
+    assert!(ver_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(ver_resp.contains("Rust-browser/"));
+    assert!(ver_resp.contains("/devtools/browser"));
+
+    // 2. GET /json/list
+    let list_req = format!("GET /json/list HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let list_resp = send_raw_http(addr, &list_req);
+    assert!(list_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(list_resp.contains(&format!("/devtools/page/{}", tab_id.0)));
+
+    // 3. RFC 6455 WebSocket upgrade on /devtools/page/{tab_id} + command dispatch
+    let mut ws = TcpStream::connect(addr).expect("connect to CDP WS");
+    ws.set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set read timeout");
+    let upgrade_req = format!(
+        "GET /devtools/page/{} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        tab_id.0
+    );
+    ws.write_all(upgrade_req.as_bytes())
+        .expect("write upgrade request");
+    ws.flush().expect("flush upgrade request");
+
+    let mut resp_bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    while !resp_bytes.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut byte).expect("read upgrade header");
+        resp_bytes.push(byte[0]);
+    }
+    let upgrade_resp = String::from_utf8_lossy(&resp_bytes);
+    assert!(
+        upgrade_resp.starts_with("HTTP/1.1 101 Switching Protocols"),
+        "expected 101 Switching Protocols, got: {upgrade_resp}"
+    );
+
+    // Send a masked CDP text frame for Page.navigate without trust -> fail-closed gated.
+    let cmd = r#"{"id":7,"method":"Page.navigate","params":{"url":"https://www.rust-lang.org"}}"#;
+    let frame = encode_masked_client_text_frame(cmd.as_bytes(), [0x12, 0x34, 0x56, 0x78]);
+    ws.write_all(&frame).expect("write masked WS text frame");
+    ws.flush().expect("flush WS frame");
+
+    let reply = read_unmasked_server_text_frame(&mut ws);
+    assert!(
+        reply.contains("\"id\":7"),
+        "expected reply matching id 7: {reply}"
+    );
+    assert!(
+        reply.contains("\"error\""),
+        "untrusted Page.navigate must fail closed under TaintFirewall/HITL: {reply}"
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn dual_live_transports_share_orchestrator_cleanly() {
+    let app = headless_app();
+    let mcp_cfg = default_mcp_http_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let cdp_cfg = CdpServerConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+    let handles = app
+        .start_live_transports(Some(mcp_cfg), Some(cdp_cfg))
+        .expect("start both loopback transports");
+    let mcp_addr = handles.mcp_http().expect("mcp handle").local_addr();
+    let cdp_addr = handles.cdp().expect("cdp handle").local_addr();
+
+    let ping = r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
+    let ping_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+        ping.len()
+    );
+    let ping_resp = send_raw_http(mcp_addr, &ping_req);
+    assert!(ping_resp.starts_with("HTTP/1.1 200 OK"));
+
+    let ver_req =
+        format!("GET /json/version HTTP/1.1\r\nHost: {cdp_addr}\r\nConnection: close\r\n\r\n");
+    let ver_resp = send_raw_http(cdp_addr, &ver_req);
+    assert!(ver_resp.starts_with("HTTP/1.1 200 OK"));
+
+    handles.shutdown();
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn net_feature_attaches_live_http_fetcher_and_updates_tls_profile() {
+    assert!(TlsProviderProfile::is_live_tls_compiled());
+    assert!(TlsProviderProfile::verify_compiled_tls_provider().is_ok());
+
+    let mut app = headless_app();
+    assert!(!app.has_http_fetcher());
+    assert_eq!(
+        app.tls_provider_profile(),
+        TlsProviderProfile::PureRustOfflineDefault
+    );
+    assert!(!app.tls_provider_profile().live_tls_active());
+
+    app = app.with_live_http_fetcher();
+    assert!(app.has_http_fetcher());
+    assert_eq!(
+        app.tls_provider_profile(),
+        TlsProviderProfile::PureRustRustCryptoExperimental
+    );
+    assert!(app.tls_provider_profile().live_tls_active());
+
+    app.clear_http_fetcher();
+    assert!(!app.has_http_fetcher());
+    assert_eq!(
+        app.tls_provider_profile(),
+        TlsProviderProfile::PureRustOfflineDefault
+    );
+    assert!(!app.tls_provider_profile().live_tls_active());
+}
+
+#[cfg(feature = "persistence")]
+#[test]
+fn persistence_feature_attaches_redb_tab_manager_and_audit_sink() {
+    let dir = std::env::temp_dir().join(format!(
+        "rust-browser-app-persistence-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let tabs_db = dir.join("tabs.redb");
+    let audit_db = dir.join("audit.redb");
+
+    {
+        let mut app = headless_app()
+            .with_redb_audit_sink(&audit_db)
+            .expect("open redb audit sink")
+            .with_redb_tab_manager(&tabs_db, "persist-session")
+            .expect("open redb tab manager");
+        assert!(app.tabs().is_persistent());
+        app.open_tab("https://www.rust-lang.org")
+            .expect("open persisted tab");
+        assert_eq!(app.tabs().list_tabs().len(), 1);
+    }
+
+    // Reopen in a fresh BrowserApp and confirm persisted tab restoration.
+    let restored = headless_app()
+        .with_redb_tab_manager(&tabs_db, "persist-session")
+        .expect("reopen redb tab manager");
+    assert!(restored.tabs().is_persistent());
+    let tabs = restored.tabs().list_tabs();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].url, "https://www.rust-lang.org");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "desktop-keyring")]
+#[test]
+fn desktop_keyring_feature_attaches_os_keyring_and_rejects_mobile_and_invalid_service() {
+    let desktop = headless_app()
+        .with_default_os_keyring_vault()
+        .expect("desktop host should attach OsKeyringVault");
+    assert!(desktop.is_os_keyring_vault_active());
+
+    // Empty service name must fail closed.
+    assert!(headless_app().with_os_keyring_vault("   ").is_err());
+
+    // Non-desktop targets must fail closed.
+    let mobile = BrowserApp::new(
+        AppHostTarget::Android,
+        BrowserConfig::default(),
+        ViewportSize::new(390, 844, 3.0),
+    );
+    assert!(mobile.with_default_os_keyring_vault().is_err());
+}

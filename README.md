@@ -30,6 +30,8 @@ cargo run -p browser-app -- --mcp-stdio
 cargo run -p browser-app -- --mcp-stdio --mcp-framing auto
 cargo run -p browser-app -- --mcp-stdio --mcp-framing ndjson
 cargo run -p browser-app -- --mcp-stdio --mcp-framing content-length
+cargo run -p browser-app -- --mcp-http 127.0.0.1:8787 --dry-run
+cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
 # 3. Verify mobile/portable builds (--no-default-features) and governance sync
@@ -213,6 +215,10 @@ cargo run -p browser-app -- --mcp-stdio
 cargo run -p browser-app -- --mcp-stdio --mcp-framing auto --dry-run
 cargo run -p browser-app -- --mcp-stdio --mcp-framing ndjson
 cargo run -p browser-app -- --mcp-stdio --mcp-framing content-length
+
+# - Pure-Rust loopback Streamable-HTTP MCP 2026-07-28 (--mcp-http <ADDR>) and CDP WebSocket (--remote-debugging-port <PORT>):
+cargo run -p browser-app -- --mcp-http 127.0.0.1:8787 --dry-run
+cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
 
 # - Opt-in desktop HITL terminal allowlisted working directory (--terminal-workdir <PATH>, requires desktop-profiles):
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run

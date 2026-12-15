@@ -1,11 +1,13 @@
 //! Application construction, configuration builders, and read-only subsystem accessors for
 //! [`BrowserApp`].
 
-#[cfg(feature = "desktop-profiles")]
+#[cfg(any(feature = "desktop-profiles", feature = "persistence"))]
 use std::path::Path;
 use std::sync::Arc;
 
 use agent_mcp::SharedStateOrchestrator;
+#[cfg(any(feature = "desktop-profiles", feature = "persistence"))]
+use browser_core::CoreError;
 use browser_core::authorization::ZeroizingOAuthCookieVault;
 use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink, BookmarkStore,
@@ -17,7 +19,7 @@ use browser_core::{
 };
 #[cfg(feature = "desktop-profiles")]
 use browser_core::{
-    CoreError, DeviceFormFactor, PolicyCheckingTerminalBackend, TabId, TerminalApprovalToken,
+    DeviceFormFactor, PolicyCheckingTerminalBackend, TabId, TerminalApprovalToken,
     TerminalCommandRequest, TerminalCommandResult,
 };
 use browser_migrator::JsonPortableMigrator;
@@ -41,9 +43,11 @@ impl HttpFetcher for ArcHttpFetcher {
 
 #[cfg(feature = "desktop-profiles")]
 use crate::privacy_migration::load_skills_from_dir_into;
+use crate::tab_manager::BrowserTabManager;
 #[cfg(feature = "desktop-profiles")]
 use crate::terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
 use crate::tls_policy::TlsProviderProfile;
+use crate::vault::ByokVaultBackend;
 use crate::{AppHostTarget, AppStatusSummary, BrowserApp};
 
 /// Deterministic zero-I/O desktop reference [`TerminalBackend`] used by default on
@@ -220,7 +224,7 @@ impl BrowserApp {
         }
 
         let byok_vault = Arc::new(TaintGuardedVault::new(
-            ZeroizingMemoryVault::new(),
+            ByokVaultBackend::InMemory(ZeroizingMemoryVault::new()),
             DefaultTaintFirewall::new(config.privacy.strict_taint_firewall),
         ));
         let translation_engine = orchestrator.translation_engine();
@@ -228,7 +232,7 @@ impl BrowserApp {
         let mut app = Self {
             host_target,
             config,
-            tabs,
+            tabs: BrowserTabManager::InMemory(tabs),
             bookmarks,
             browsing_history,
             downloads,
@@ -241,6 +245,7 @@ impl BrowserApp {
             media_describer: MetadataFallbackDescriber,
             oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
             byok_vault,
+            os_keyring_vault_active: false,
             http_fetcher: None,
             pending_pre_auth: None,
             pending_terminal_approval: None,
@@ -276,11 +281,25 @@ impl BrowserApp {
         self
     }
 
+    /// Attaches a live Pure-Rust [`web_engine::PureRustHttpFetcher`] configured with the
+    /// compiled-in `rustls-rustcrypto` TLS provider, updates [`TlsProviderProfile`] to reflect
+    /// active Pure-Rust TLS, and emits a compliance [`AuditRecord`].
+    #[cfg(feature = "net")]
+    #[must_use]
+    pub fn with_live_http_fetcher(mut self) -> Self {
+        let fetcher: Arc<dyn HttpFetcher> = Arc::new(web_engine::PureRustHttpFetcher::new());
+        self.with_http_fetcher(fetcher);
+        self.tls_provider_profile = TlsProviderProfile::compiled_net_profile();
+        self
+    }
+
     /// Detaches any configured [`HttpFetcher`] from [`PureRustWebEngine`], restoring offline
-    /// fallback behavior, and emits a compliance [`AuditRecord`].
+    /// fallback behavior and [`TlsProviderProfile::PureRustOfflineDefault`], and emits a
+    /// compliance [`AuditRecord`].
     pub fn clear_http_fetcher(&mut self) {
         self.orchestrator.engine_mut().set_http_fetcher(None);
         self.http_fetcher = None;
+        self.tls_provider_profile = TlsProviderProfile::PureRustOfflineDefault;
         self.orchestrator.audit_sink().record(AuditRecord::new(
             ActorIdentity::Human,
             TrustLevel::TrustedSystem,
@@ -303,11 +322,63 @@ impl BrowserApp {
     }
 
     /// Configures a custom compliance [`AuditSink`] (for example, [`browser_core::InMemoryAuditSink`]
-    /// with a custom capacity or `FileAuditSink` when the `desktop-profiles` feature is enabled).
+    /// with a custom capacity, `FileAuditSink` when `desktop-profiles` is enabled, or
+    /// `RedbAuditSink` when `persistence` is enabled).
     #[must_use]
     pub fn with_audit_sink(mut self, audit_sink: Box<dyn AuditSink>) -> Self {
         self.orchestrator.set_audit_sink_boxed(audit_sink);
         self
+    }
+
+    /// Opens or creates a durable ACID [`browser_core::RedbTabManager`] at `path`, attaches it
+    /// to this application with the active [`browser_core::NavigationPolicy`], registers any
+    /// restored tabs in [`SharedStateOrchestrator`], and synchronizes the UI shell.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if opening or validating the `redb` database path fails.
+    #[cfg(feature = "persistence")]
+    pub fn with_redb_tab_manager(
+        mut self,
+        path: impl AsRef<Path>,
+        session_id: impl Into<String>,
+    ) -> Result<Self, CoreError> {
+        let manager = browser_core::RedbTabManager::open(path, session_id)?
+            .with_navigation_policy(self.config.navigation.clone());
+        let restored_tabs = manager.list_tabs();
+        let active_id = manager.active_tab().map(|tab| tab.id);
+        self.tabs = BrowserTabManager::Redb(manager);
+        for tab in &restored_tabs {
+            self.orchestrator.register_tab(tab.id);
+        }
+        if let Some(id) = active_id {
+            let _ = self.orchestrator.set_active_tab(id);
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
+        self.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::TrustedSystem,
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            format!(
+                "attached durable RedbTabManager (restored_tabs={})",
+                restored_tabs.len()
+            ),
+        ));
+        Ok(self)
+    }
+
+    /// Opens or creates a durable ACID [`browser_core::RedbAuditSink`] at `path` and attaches it
+    /// as the non-pausable compliance [`AuditSink`] on [`SharedStateOrchestrator`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if opening or validating the `redb` audit store path fails.
+    #[cfg(feature = "persistence")]
+    pub fn with_redb_audit_sink(mut self, path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let sink = browser_core::RedbAuditSink::open(path)?;
+        self.orchestrator.set_audit_sink_boxed(Box::new(sink));
+        Ok(self)
     }
 
     /// Configures a custom Pure-Rust [`WasiSandbox`] backend (defaulting to
@@ -484,9 +555,10 @@ impl BrowserApp {
         &mut self.orchestrator
     }
 
-    /// Returns a shared reference to the [`InMemoryTabManager`].
+    /// Returns a shared reference to the [`BrowserTabManager`] (`InMemoryTabManager` by default,
+    /// or `browser_core::RedbTabManager` when attached under `persistence`).
     #[must_use]
-    pub const fn tabs(&self) -> &InMemoryTabManager {
+    pub const fn tabs(&self) -> &BrowserTabManager {
         &self.tabs
     }
 

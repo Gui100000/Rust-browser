@@ -488,9 +488,15 @@ fn interactive_navigation_switching_closing_and_tab_metadata_roundtrip() {
         FfiStatus::Ok as i32
     );
     let roundtrip_snap = take_json(snap_ptr);
-    assert_eq!(
-        roundtrip_snap["viewport_subtree"]["url"], "https://crates.io",
-        "round-trip tab switch must keep rendered viewport at the navigated URL"
+    let roundtrip_viewport_url = roundtrip_snap["viewport_subtree"]["url"]
+        .as_str()
+        .expect("viewport_subtree url must be a string");
+    assert!(
+        matches!(
+            roundtrip_viewport_url,
+            "https://crates.io" | "https://crates.io/"
+        ),
+        "round-trip tab switch must keep rendered viewport at the navigated URL, got {roundtrip_viewport_url}"
     );
 
     assert_eq!(

@@ -779,11 +779,11 @@ mod tests {
             "AriaRole::Document <title> text must never be painted onto the canvas"
         );
 
-        // 3. Parent container with text-bearing semantic child must not double-paint its aggregated text.
+        // 3. Parent container whose aggregated text duplicates its single child must not double-paint.
         let mut graph_with_parent_text =
             SemanticGraph::new("https://example.org/nested", "Nested Title");
-        let mut parent = SemanticNode::new(NodeId(1), AriaRole::Paragraph, "Hello World")
-            .with_bounds(BoundingBox {
+        let mut parent =
+            SemanticNode::new(NodeId(1), AriaRole::Heading, "World").with_bounds(BoundingBox {
                 x: 10.0,
                 y: 10.0,
                 width: 300.0,
@@ -803,7 +803,7 @@ mod tests {
         let mut graph_without_parent_text =
             SemanticGraph::new("https://example.org/nested", "Nested Title");
         let mut empty_parent =
-            SemanticNode::new(NodeId(1), AriaRole::Paragraph, "").with_bounds(BoundingBox {
+            SemanticNode::new(NodeId(1), AriaRole::Heading, "").with_bounds(BoundingBox {
                 x: 10.0,
                 y: 10.0,
                 width: 300.0,
@@ -871,6 +871,253 @@ mod tests {
         assert_eq!(
             rgba_1x, rgba_3x,
             "rendering at scale_factor=3.0 inside a 390x700 logical canvas must match scale_factor=1.0"
+        );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_omits_debug_boxes_on_unstyled_prose_and_underlines_links() {
+        use crate::dom::NodeVisualStyle;
+        use crate::semantic::{BoundingBox, NodeId, SemanticNode};
+
+        let mut graph = SemanticGraph::new("https://example.org/clean", "Clean");
+        // Dark header banner containing an unstyled <nav> and light-colored <a>
+        graph.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Banner, "").with_bounds(BoundingBox {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 60.0,
+            }),
+        );
+        graph.set_visual_style(
+            NodeId(1),
+            NodeVisualStyle {
+                background_color: Some([15, 23, 42, 255]),
+                ..NodeVisualStyle::default()
+            },
+        );
+        graph.upsert_node(
+            SemanticNode::new(NodeId(2), AriaRole::Navigation, "").with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 380.0,
+                height: 40.0,
+            }),
+        );
+        graph.upsert_node(
+            SemanticNode::new(NodeId(3), AriaRole::Link, "Docs").with_bounds(BoundingBox {
+                x: 20.0,
+                y: 15.0,
+                width: 120.0,
+                height: 30.0,
+            }),
+        );
+        graph.set_visual_style(
+            NodeId(3),
+            NodeVisualStyle {
+                color: Some([248, 250, 252, 255]),
+                ..NodeVisualStyle::default()
+            },
+        );
+        // Unstyled heading & paragraph on light canvas
+        graph.upsert_node(
+            SemanticNode::new(NodeId(4), AriaRole::Heading, "Title").with_bounds(BoundingBox {
+                x: 20.0,
+                y: 80.0,
+                width: 360.0,
+                height: 40.0,
+            }),
+        );
+        graph.upsert_node(
+            SemanticNode::new(NodeId(5), AriaRole::Paragraph, "Body copy").with_bounds(
+                BoundingBox {
+                    x: 20.0,
+                    y: 130.0,
+                    width: 360.0,
+                    height: 36.0,
+                },
+            ),
+        );
+        // Unstyled button must retain subtle default fill/border
+        graph.upsert_node(
+            SemanticNode::new(NodeId(6), AriaRole::Button, "Go").with_bounds(BoundingBox {
+                x: 20.0,
+                y: 180.0,
+                width: 100.0,
+                height: 36.0,
+            }),
+        );
+
+        let renderer = CpuSoftwareRenderer::new();
+        let (w, _h, rgba, _) =
+            renderer.rasterize_rgba(&graph, None, LayoutViewport::from_dimensions(400, 240));
+
+        // Unstyled <nav> inside dark <header> must stay transparent (dark #0F172A, not grey box).
+        let nav_bg = pixel_at(&rgba, w, 300, 30);
+        assert_eq!(
+            nav_bg,
+            [15, 23, 42, 255],
+            "unstyled <nav> must not paint an opaque grey box over dark <header>"
+        );
+        // Unstyled <a> inside dark <header> must NOT paint a light-blue wireframe box.
+        let link_right_bg = pixel_at(&rgba, w, 120, 30);
+        assert_eq!(
+            link_right_bg,
+            [15, 23, 42, 255],
+            "unstyled <a> must not paint a light-blue box over dark <header>"
+        );
+        // Unstyled <h1> and <p> must NOT paint grey fill or 1px wireframe border on canvas #F8FAFC.
+        assert_eq!(pixel_at(&rgba, w, 370, 80), [248, 250, 252, 255]);
+        assert_eq!(pixel_at(&rgba, w, 370, 130), [248, 250, 252, 255]);
+        // Unstyled <button> MUST still paint its subtle default fill (distinct from #F8FAFC).
+        let btn_bg = pixel_at(&rgba, w, 100, 198);
+        assert_ne!(
+            btn_bg,
+            [248, 250, 252, 255],
+            "unstyled <button> should keep its subtle default fill"
+        );
+
+        // Verify <a> paints a clean underline beneath the shaped text (compare Link vs Paragraph).
+        let mut graph_link = SemanticGraph::new("https://example.org/u", "U");
+        graph_link.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Link, "Docs").with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 120.0,
+                height: 36.0,
+            }),
+        );
+        graph_link.set_visual_style(
+            NodeId(1),
+            NodeVisualStyle {
+                color: Some([3, 105, 161, 255]),
+                font_size: Some(14.0),
+                ..NodeVisualStyle::default()
+            },
+        );
+        let mut graph_para = SemanticGraph::new("https://example.org/u", "U");
+        graph_para.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Paragraph, "Docs").with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 120.0,
+                height: 36.0,
+            }),
+        );
+        graph_para.set_visual_style(
+            NodeId(1),
+            NodeVisualStyle {
+                color: Some([3, 105, 161, 255]),
+                font_size: Some(14.0),
+                ..NodeVisualStyle::default()
+            },
+        );
+        let (_, _, rgba_link, _) =
+            renderer.rasterize_rgba(&graph_link, None, LayoutViewport::from_dimensions(140, 56));
+        let (_, _, rgba_para, _) =
+            renderer.rasterize_rgba(&graph_para, None, LayoutViewport::from_dimensions(140, 56));
+        let count_non_bg = |buf: &[u8]| -> usize {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| **px != [248, 250, 252, 255])
+                .count()
+        };
+        assert!(
+            count_non_bg(&rgba_link) > count_non_bg(&rgba_para) + 15,
+            "Link should render an underline adding ink pixels beneath the shaped text"
+        );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_renders_mixed_inline_prose_without_dropping_words() {
+        use crate::backend::{PureRustWebEngine, WebEngineBackend};
+
+        let mixed_html = r#"<html><body>
+            <p>A <span>memory-safe</span>, <strong>cross-platform</strong> browser engineered in <em>Rust 2024</em> with desktop and Android shells.</p>
+            <ul><li><strong>Fast</strong>: 100% Pure Rust</li></ul>
+        </body></html>"#;
+        let plain_html = r#"<html><body>
+            <p>A memory-safe, cross-platform browser engineered in Rust 2024 with desktop and Android shells.</p>
+            <ul><li>Fast: 100% Pure Rust</li></ul>
+        </body></html>"#;
+
+        let mut eng_mixed = PureRustWebEngine::new();
+        eng_mixed.set_viewport(640, 200);
+        eng_mixed.load_html("https://example.org/mixed", mixed_html);
+
+        let mut eng_plain = PureRustWebEngine::new();
+        eng_plain.set_viewport(640, 200);
+        eng_plain.load_html("https://example.org/plain", plain_html);
+
+        let vp = LayoutViewport::from_dimensions(640, 200);
+        let renderer = CpuSoftwareRenderer::new();
+        let (_, _, rgba_mixed, _) =
+            renderer.rasterize_rgba(&eng_mixed.extract_semantic_graph(), None, vp);
+        let (_, _, rgba_plain, _) =
+            renderer.rasterize_rgba(&eng_plain.extract_semantic_graph(), None, vp);
+
+        assert_eq!(
+            rgba_mixed, rgba_plain,
+            "mixed inline <p> and <li> must paint the full composed text identically without dropping words or stacking spans vertically"
+        );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_honors_css_padding_and_role_inner_padding() {
+        use crate::dom::NodeVisualStyle;
+        use crate::semantic::{BoundingBox, NodeId, SemanticNode};
+
+        let render_padded = |padding: f32| {
+            let mut graph = SemanticGraph::new("https://example.org/pad", "Pad");
+            graph.upsert_node(
+                SemanticNode::new(NodeId(1), AriaRole::Paragraph, "Hi").with_bounds(BoundingBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 200.0,
+                    height: 80.0,
+                }),
+            );
+            graph.set_visual_style(
+                NodeId(1),
+                NodeVisualStyle {
+                    color: Some([0, 255, 0, 255]),
+                    background_color: Some([0, 0, 0, 255]),
+                    font_size: Some(16.0),
+                    padding,
+                    ..NodeVisualStyle::default()
+                },
+            );
+            let renderer = CpuSoftwareRenderer::new();
+            renderer.rasterize_rgba(&graph, None, LayoutViewport::from_dimensions(200, 80))
+        };
+
+        let (w, h, rgba_zero, _) = render_padded(0.0);
+        let (_, _, rgba_pad20, _) = render_padded(20.0);
+
+        let min_green_xy = |rgba: &[u8]| -> (u32, u32) {
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            for y in 0..h {
+                for x in 0..w {
+                    let px = pixel_at(rgba, w, x, y);
+                    if px[1] > 40 && px[0] < 30 && px[2] < 30 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                    }
+                }
+            }
+            (min_x, min_y)
+        };
+
+        let (x0, y0) = min_green_xy(&rgba_zero);
+        let (x20, y20) = min_green_xy(&rgba_pad20);
+        assert!(
+            x20 >= x0 + 15 && y20 >= y0 + 15,
+            "CSS padding: 20px should shift text right and down: zero=({x0},{y0}) pad20=({x20},{y20})"
         );
     }
 }

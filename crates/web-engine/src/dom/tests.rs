@@ -638,3 +638,55 @@ fn parse_css_declarations_and_rules_truncate_multibyte_utf8_at_limits_without_pa
         "rules past MAX_MEDIA_CSS_BYTES must be truncated"
     );
 }
+
+#[test]
+fn clamp_css_delimiter_nesting_bounds_deep_delimiters_and_preserves_strings_comments_and_utf8() {
+    use std::borrow::Cow;
+
+    // Normal CSS below the limit takes the zero-allocation Cow::Borrowed fast path.
+    let normal = ".card { width: calc(100% - (12px + 4px)); content: \"((((hello))))\"; }";
+    assert!(matches!(
+        css::clamp_css_delimiter_nesting(normal),
+        Cow::Borrowed(_)
+    ));
+
+    // Deep delimiters inside quoted strings and comments must not trigger clamping.
+    let deep_in_string = format!(
+        ".a {{ content: \"{}\"; /* {} */ color: #112233; }}",
+        "(".repeat(300),
+        "{".repeat(300)
+    );
+    assert!(matches!(
+        css::clamp_css_delimiter_nesting(&deep_in_string),
+        Cow::Borrowed(_)
+    ));
+
+    // Deeply nested real delimiters (512 levels) + multi-byte UTF-8 must clamp cleanly while
+    // preserving following declarations and rules.
+    let deep_nested = format!(
+        "width: {}🚀1px{}; color: #336699;",
+        "(".repeat(512),
+        ")".repeat(512)
+    );
+    let clamped = css::clamp_css_delimiter_nesting(&deep_nested);
+    assert!(matches!(clamped, Cow::Owned(_)));
+    let decls = parse_css_declarations(&deep_nested);
+    assert!(decls.iter().any(|(k, v)| k == "color" && v == "#336699"));
+
+    // Mismatched interleaved delimiters (`(` x 64 + `}` x 64 repeated) must not bypass the cap.
+    let mismatched = format!(
+        ".bad {{ width: {}; opacity: 0.5; }}",
+        format!("{}{}", "(".repeat(64), "}".repeat(64)).repeat(8)
+    );
+    let rules = parse_css_rules(&mismatched);
+    assert!(rules.len() <= 1);
+
+    // Backslash followed by multi-byte UTF-8 next to deep delimiters must remain UTF-8 safe.
+    let escaped_utf8 = format!(
+        "content: \\🚀; width: {}1px{}; color: #abcdef;",
+        "[".repeat(256),
+        "]".repeat(256)
+    );
+    let decls = parse_css_declarations(&escaped_utf8);
+    assert!(decls.iter().any(|(k, v)| k == "color" && v == "#abcdef"));
+}

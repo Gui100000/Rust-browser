@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -25,6 +26,14 @@ pub const MAX_CSS_SERIALIZED_VALUE_BYTES: usize = 64 * 1024;
 /// Maximum inline `style="..."` attribute byte length processed by CSS declaration parsing
 /// (512 KiB).
 pub const MAX_INLINE_STYLE_BYTES: usize = 512 * 1024;
+
+/// Maximum delimiter (`(...)`, `[...]`, `{...}`) nesting depth passed into `muskitty-css-parser`.
+///
+/// `muskitty-css-parser` recurses natively on nested blocks and functions up to its internal
+/// limit (200 levels), which can overflow the smaller default thread stack on Windows MSVC debug
+/// builds during recursive parsing or `Drop`. Clamping nesting to 64 levels before parsing keeps
+/// stack usage bounded across all platforms while preserving normal CSS stylesheets.
+pub(super) const MAX_CSS_PARSER_NESTING_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Combinator {
@@ -861,12 +870,115 @@ pub(super) fn serialize_selector_prelude(prelude: &[ComponentValue]) -> String {
     serialize_component_values(&prelude[start..])
 }
 
+/// Clamps nested CSS delimiter depth (`(...)`, `[...]`, `{...}`) to
+/// [`MAX_CSS_PARSER_NESTING_DEPTH`] before invoking `muskitty-css-parser`.
+///
+/// Returns [`Cow::Borrowed`] with zero allocations when the input never exceeds
+/// [`MAX_CSS_PARSER_NESTING_DEPTH`]. When excessive nesting is encountered outside CSS strings,
+/// comments, and backslash escapes, deeper opening/closing delimiters are replaced with ASCII
+/// spaces so `muskitty-css-parser` cannot recurse deeply on the native stack while remaining
+/// declarations and rules continue parsing cleanly.
+pub(super) fn clamp_css_delimiter_nesting(css: &str) -> Cow<'_, str> {
+    let bytes = css.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut out: Option<String> = None;
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            // CSS comment: `/* ... */`
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+            }
+            // CSS quoted string: `"..."` or `'...'`
+            b'"' | b'\'' => {
+                let quote = b;
+                i += 1;
+                while i < bytes.len() {
+                    let sb = bytes[i];
+                    if sb == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                                i += 2;
+                            } else if bytes[i] < 0x80 {
+                                i += 1;
+                            }
+                        }
+                    } else if sb == quote || matches!(sb, b'\n' | b'\r' | 0x0C) {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            // CSS backslash escape outside strings/comments (e.g. `\(` or `\{`).
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() && bytes[i] < 0x80 {
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                let expected_close = match b {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                };
+                if stack.len() >= MAX_CSS_PARSER_NESTING_DEPTH {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(css.len()));
+                    buf.push_str(&css[chunk_start..i]);
+                    buf.push(' ');
+                    chunk_start = i + 1;
+                }
+                stack.push(expected_close);
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if stack.last() == Some(&b) {
+                    let was_clamped = stack.len() > MAX_CSS_PARSER_NESTING_DEPTH;
+                    stack.pop();
+                    if was_clamped {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(css.len()));
+                        buf.push_str(&css[chunk_start..i]);
+                        buf.push(' ');
+                        chunk_start = i + 1;
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&css[chunk_start..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(css),
+    }
+}
+
 /// Parses CSS stylesheet text into [`CssRule`] entries using `muskitty-css-parser`
 /// (ignoring `/* ... */` comments and `@` rules).
 #[must_use]
 pub fn parse_css_rules(css: &str) -> Vec<CssRule> {
-    let css = truncate_utf8(css, MAX_MEDIA_CSS_BYTES);
-    let stylesheet = parse_stylesheet(css);
+    let css = clamp_css_delimiter_nesting(truncate_utf8(css, MAX_MEDIA_CSS_BYTES));
+    let stylesheet = parse_stylesheet(&css);
     let mut rules = Vec::new();
     for rule in &stylesheet.rules {
         if let Rule::QualifiedRule(qr) = rule {
@@ -900,8 +1012,8 @@ pub fn parse_stylesheet_for_media(css: &str, media: &MediaQueryContext) -> Vec<C
 /// `muskitty-css-parser`, preserving quoted strings, `data:` URLs, escapes, and `!important`.
 #[must_use]
 pub fn parse_css_declarations(decls: &str) -> Vec<(String, String)> {
-    let decls = truncate_utf8(decls, MAX_INLINE_STYLE_BYTES);
-    let block = parse_a_blocks_contents(decls);
+    let decls = clamp_css_delimiter_nesting(truncate_utf8(decls, MAX_INLINE_STYLE_BYTES));
+    let block = parse_a_blocks_contents(&decls);
     let mut out = Vec::new();
     for item in &block.rules {
         if let Rule::Declarations(list) = item {

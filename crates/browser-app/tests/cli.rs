@@ -1,4 +1,8 @@
+mod common;
+
 use std::process::Command;
+
+use common::TempProfileDir;
 
 fn browser_app_bin() -> &'static str {
     env!("CARGO_BIN_EXE_browser-app")
@@ -6,7 +10,10 @@ fn browser_app_bin() -> &'static str {
 
 #[test]
 fn cli_dry_run_initializes_in_gui_mode_and_prints_clean_status_summary() {
+    let profile_dir = TempProfileDir::new("cli-dry-run");
     let output = Command::new(browser_app_bin())
+        .arg("--profile-dir")
+        .arg(profile_dir.path())
         .arg("--dry-run")
         .output()
         .expect("browser-app --dry-run should execute");
@@ -33,7 +40,10 @@ fn cli_dry_run_initializes_in_gui_mode_and_prints_clean_status_summary() {
 
 #[test]
 fn cli_gui_without_feature_or_display_server_exits_with_failure_and_guidance() {
+    let profile_dir = TempProfileDir::new("cli-gui-no-display");
     let output = Command::new(browser_app_bin())
+        .arg("--profile-dir")
+        .arg(profile_dir.path())
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .output()
@@ -53,7 +63,10 @@ fn cli_gui_without_feature_or_display_server_exits_with_failure_and_guidance() {
 
 #[test]
 fn cli_headless_flag_starts_in_headless_grounding_mode() {
+    let profile_dir = TempProfileDir::new("cli-headless");
     let output = Command::new(browser_app_bin())
+        .arg("--profile-dir")
+        .arg(profile_dir.path())
         .arg("--headless")
         .output()
         .expect("browser-app --headless should execute");
@@ -93,7 +106,10 @@ fn cli_unknown_arguments_fail_with_actionable_stderr_hint() {
 
 #[test]
 fn cli_mcp_http_and_remote_debugging_port_dry_run_and_fail_closed() {
+    let profile_dir = TempProfileDir::new("cli-transports-dry-run");
     let ok_output = Command::new(browser_app_bin())
+        .arg("--profile-dir")
+        .arg(profile_dir.path())
         .args([
             "--mcp-http",
             "127.0.0.1:8787",

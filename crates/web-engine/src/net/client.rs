@@ -38,6 +38,8 @@ pub struct PureRustHttpFetcher {
     limits: HttpFetchLimits,
     user_agent: String,
     cookie_jar: Option<Arc<CookieJar>>,
+    allow_https_downgrade_redirects: bool,
+    allow_cross_origin_body_redirects: bool,
     #[cfg(feature = "net")]
     tls_provider: Arc<CryptoProvider>,
     #[cfg(feature = "net")]
@@ -53,6 +55,14 @@ impl std::fmt::Debug for PureRustHttpFetcher {
             .field("limits", &self.limits)
             .field("user_agent", &self.user_agent)
             .field("has_cookie_jar", &self.cookie_jar.is_some())
+            .field(
+                "allow_https_downgrade_redirects",
+                &self.allow_https_downgrade_redirects,
+            )
+            .field(
+                "allow_cross_origin_body_redirects",
+                &self.allow_cross_origin_body_redirects,
+            )
             .finish()
     }
 }
@@ -80,6 +90,8 @@ impl PureRustHttpFetcher {
             limits: HttpFetchLimits::default(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
             cookie_jar: None,
+            allow_https_downgrade_redirects: false,
+            allow_cross_origin_body_redirects: false,
             #[cfg(feature = "net")]
             tls_provider: default_pure_rust_crypto_provider(),
             #[cfg(feature = "net")]
@@ -87,6 +99,27 @@ impl PureRustHttpFetcher {
             #[cfg(test)]
             allow_loopback_for_tests: false,
         }
+    }
+
+    /// Explicitly opts into allowing HTTPS-to-HTTP downgrade redirects.
+    ///
+    /// Fail-closed by default (`false`): redirects from `https://` to `http://` are rejected
+    /// before DNS lookup or TCP connection to protect transport confidentiality, headers,
+    /// request bodies, and cookies.
+    #[must_use]
+    pub const fn with_allow_https_downgrade_redirects(mut self, allow: bool) -> Self {
+        self.allow_https_downgrade_redirects = allow;
+        self
+    }
+
+    /// Explicitly opts into replaying request bodies on cross-origin HTTP `307`/`308` redirects.
+    ///
+    /// Fail-closed by default (`false`): cross-origin `307` and `308` redirects carrying a
+    /// request body are rejected before connecting to the second origin.
+    #[must_use]
+    pub const fn with_allow_cross_origin_body_redirects(mut self, allow: bool) -> Self {
+        self.allow_cross_origin_body_redirects = allow;
+        self
     }
 
     /// Attaches a Pure-Rust RFC 6265 [`CookieJar`] for automatic `Set-Cookie` capture and scoped
@@ -195,6 +228,45 @@ impl PureRustHttpFetcher {
                 reason: err.to_string(),
             }),
         }
+    }
+
+    pub(crate) fn validate_redirect_hop(
+        &self,
+        current: &ParsedHttpUrl,
+        next: &ParsedHttpUrl,
+        status_code: u16,
+        has_body: bool,
+    ) -> Result<(), HttpFetchError> {
+        self.validate_url_policy(next)?;
+
+        // Fail closed on HTTPS-to-HTTP downgrade redirects before any DNS lookup or TCP connect.
+        if current.scheme == HttpScheme::Https
+            && next.scheme == HttpScheme::Http
+            && !self.allow_https_downgrade_redirects
+        {
+            return Err(HttpFetchError::InvalidRedirect {
+                redacted_url: next.redacted(),
+                reason: format!(
+                    "HTTP {status_code} redirect from HTTPS to plaintext HTTP is blocked by default"
+                ),
+            });
+        }
+
+        // Fail closed on cross-origin 307/308 redirects carrying a request body.
+        if !current.same_origin(next)
+            && matches!(status_code, 307 | 308)
+            && has_body
+            && !self.allow_cross_origin_body_redirects
+        {
+            return Err(HttpFetchError::InvalidRedirect {
+                redacted_url: next.redacted(),
+                reason: format!(
+                    "cross-origin HTTP {status_code} redirect with request body is blocked by default"
+                ),
+            });
+        }
+
+        Ok(())
     }
 
     fn validate_ip_policy(&self, ip: IpAddr, redacted_url: &str) -> Result<(), HttpFetchError> {
@@ -444,7 +516,7 @@ impl HttpFetcher for PureRustHttpFetcher {
                 }
 
                 let next = current.resolve_redirect(location)?;
-                self.validate_url_policy(&next)?;
+                self.validate_redirect_hop(&current, &next, status_code, body.is_some())?;
 
                 if visited.iter().any(|u| u == &next.canonical_url) {
                     return Err(HttpFetchError::RedirectLoop {
@@ -452,7 +524,7 @@ impl HttpFetcher for PureRustHttpFetcher {
                     });
                 }
 
-                // Strip sensitive credential headers on cross-origin redirects.
+                // Strip non-allowlisted headers on cross-origin redirects.
                 if !current.same_origin(&next) {
                     strip_sensitive_headers(&mut headers);
                     is_cross_site = true;
@@ -499,12 +571,29 @@ const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// Safe request headers permitted to survive a cross-origin redirect.
+///
+/// All other headers (including `Authorization`, `Cookie`, `Proxy-Authorization`, and custom
+/// application headers such as `X-API-Key` or `X-CSRF-Token`) are stripped fail-closed.
+const SAFE_CROSS_ORIGIN_REDIRECT_HEADERS: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "content-encoding",
+    "content-language",
+    "content-type",
+    "pragma",
+    "upgrade-insecure-requests",
+    "user-agent",
+];
+
 fn strip_sensitive_headers(headers: &mut BTreeMap<String, String>) {
     headers.retain(|k, _| {
-        !matches!(
-            k.to_ascii_lowercase().as_str(),
-            "authorization" | "cookie" | "proxy-authorization"
-        )
+        let lower = k.to_ascii_lowercase();
+        SAFE_CROSS_ORIGIN_REDIRECT_HEADERS
+            .binary_search(&lower.as_str())
+            .is_ok()
     });
 }
 

@@ -873,6 +873,282 @@ fn cross_origin_redirect_strips_authorization_and_strict_cookies() {
 }
 
 #[test]
+fn https_to_http_downgrade_redirects_fail_closed_by_default_with_redaction() {
+    use super::url_util::ParsedHttpUrl;
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let current = ParsedHttpUrl::parse("https://example.org/checkout?session=SRC_SECRET")
+        .expect("parse source https url");
+    let next = ParsedHttpUrl::parse("http://example.org/plain?token=LEAK_SECRET")
+        .expect("parse target http url");
+
+    for status in [301u16, 302, 303, 307, 308] {
+        let err = fetcher
+            .validate_redirect_hop(&current, &next, status, false)
+            .expect_err("HTTPS-to-HTTP downgrade must fail closed by default");
+        assert!(
+            matches!(
+                err,
+                HttpFetchError::InvalidRedirect {
+                    ref redacted_url,
+                    ..
+                } if redacted_url == "http://example.org/plain"
+            ),
+            "status {status}: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("LEAK_SECRET"), "secret leaked: {msg}");
+        assert!(!msg.contains("SRC_SECRET"), "source secret leaked: {msg}");
+    }
+
+    // Explicit opt-in permits the downgrade hop.
+    let opted_in = PureRustHttpFetcher::new()
+        .with_allow_loopback_for_tests(true)
+        .with_allow_https_downgrade_redirects(true);
+    for status in [301u16, 302, 303, 307, 308] {
+        assert!(
+            opted_in
+                .validate_redirect_hop(&current, &next, status, false)
+                .is_ok(),
+            "opted-in fetcher should allow status {status} downgrade without body"
+        );
+    }
+
+    // HTTP-to-HTTPS upgrades remain allowed by default.
+    let http_src = ParsedHttpUrl::parse("http://example.org/start").expect("parse http");
+    let https_dst = ParsedHttpUrl::parse("https://example.org/secure").expect("parse https");
+    assert!(
+        fetcher
+            .validate_redirect_hop(&http_src, &https_dst, 301, false)
+            .is_ok()
+    );
+}
+
+#[test]
+fn cross_origin_redirect_allowlists_safe_headers_and_blocks_307_308_body_replay() {
+    // Origin B records whether it ever receives a connection, headers, or body.
+    let (origin_b, handle_b) = spawn_mock_server(2, |req| {
+        let out = req.to_owned();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
+            out.len()
+        )
+        .into_bytes()
+    });
+
+    let origin_b_for_a = origin_b.clone();
+    let (origin_a, handle_a) = spawn_mock_server(4, move |req| {
+        let first_line = req.lines().next().unwrap_or("");
+        let (status, target) = if first_line.starts_with("POST /r307 ") {
+            ("307 Temporary Redirect", "/target?token=BODY_SECRET")
+        } else if first_line.starts_with("PUT /r308 ") {
+            ("308 Permanent Redirect", "/target?token=BODY_SECRET")
+        } else if first_line.starts_with("GET /r302 ") {
+            ("302 Found", "/headers")
+        } else {
+            ("307 Temporary Redirect", "/opt-in-body")
+        };
+        format!(
+            "HTTP/1.1 {status}\r\nLocation: {origin_b_for_a}{target}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+
+    // Cross-origin 307 POST with body fails closed by default.
+    let err_307 = fetcher
+        .fetch(
+            &HttpRequest::post(
+                format!("{origin_a}/r307"),
+                "application/json",
+                b"{\"secret\":\"payload\"}".to_vec(),
+            )
+            .with_header("X-API-Key", "SUPER_SECRET_KEY"),
+        )
+        .expect_err("cross-origin 307 with body must fail closed by default");
+    assert!(matches!(err_307, HttpFetchError::InvalidRedirect { .. }));
+    assert!(!err_307.to_string().contains("BODY_SECRET"));
+
+    // Cross-origin 308 PUT with body fails closed by default.
+    let err_308 = fetcher
+        .fetch(&HttpRequest::put(
+            format!("{origin_a}/r308"),
+            "application/json",
+            b"{\"secret\":\"payload\"}".to_vec(),
+        ))
+        .expect_err("cross-origin 308 with body must fail closed by default");
+    assert!(matches!(err_308, HttpFetchError::InvalidRedirect { .. }));
+    assert!(!err_308.to_string().contains("BODY_SECRET"));
+
+    // Cross-origin 302 GET strips custom/sensitive headers via allowlist but preserves safe ones.
+    let resp_302 = fetcher
+        .fetch(
+            &HttpRequest::get(format!("{origin_a}/r302"))
+                .with_header("Authorization", "Bearer SECRET_BEARER")
+                .with_header("X-API-Key", "SECRET_API_KEY")
+                .with_header("X-CSRF-Token", "SECRET_CSRF")
+                .with_header("Accept-Language", "en-US"),
+        )
+        .expect("cross-origin 302 GET should succeed");
+    let forwarded = resp_302.body_text_lossy();
+    assert!(!forwarded.contains("SECRET_BEARER"));
+    assert!(!forwarded.contains("SECRET_API_KEY"));
+    assert!(!forwarded.contains("SECRET_CSRF"));
+    assert!(forwarded.contains("Accept-Language: en-US"));
+
+    // Explicit opt-in permits cross-origin 307 body replay while still stripping custom headers.
+    let opted_in = PureRustHttpFetcher::new()
+        .with_allow_loopback_for_tests(true)
+        .with_allow_cross_origin_body_redirects(true);
+    let resp_opt_in = opted_in
+        .fetch(
+            &HttpRequest::post(
+                format!("{origin_a}/optin"),
+                "text/plain",
+                b"allowed-body".to_vec(),
+            )
+            .with_header("X-API-Key", "SHOULD_NOT_FORWARD"),
+        )
+        .expect("opted-in cross-origin 307 body redirect should succeed");
+    let opt_in_wire = resp_opt_in.body_text_lossy();
+    assert!(opt_in_wire.contains("allowed-body"));
+    assert!(!opt_in_wire.contains("SHOULD_NOT_FORWARD"));
+
+    handle_a.join().expect("server A finished");
+    handle_b.join().expect("server B finished");
+}
+
+#[test]
+fn cookie_jar_enforces_secure_isolation_prefixes_and_public_suffixes() {
+    use super::cookies::COMMON_MULTI_LABEL_PUBLIC_SUFFIXES;
+    use super::{CookieJar, HttpMethod};
+
+    // Built-in public suffix table must stay strictly sorted for binary_search correctness.
+    assert!(
+        COMMON_MULTI_LABEL_PUBLIC_SUFFIXES
+            .windows(2)
+            .all(|w| w[0] < w[1]),
+        "COMMON_MULTI_LABEL_PUBLIC_SUFFIXES must be strictly sorted and deduplicated"
+    );
+
+    let jar = CookieJar::new();
+
+    // 1. Non-HTTPS responses cannot set `Secure` cookies.
+    jar.store_from_response(
+        "http://app.example.org/login",
+        &["sec_http=spoof; Path=/; Secure"],
+    );
+    assert!(jar.is_empty(), "HTTP response must not set a Secure cookie");
+
+    // 2. HTTPS sets a `Secure` cookie; HTTP cannot overwrite or expire it.
+    jar.store_from_response(
+        "https://app.example.org/login",
+        &["sid=real_https_token; Path=/; Secure; HttpOnly"],
+    );
+    assert_eq!(jar.len(), 1);
+
+    jar.store_from_response(
+        "http://app.example.org/login",
+        &[
+            "sid=evil_http_overwrite; Path=/",
+            "sid=deleted; Path=/; Max-Age=0",
+            "sid=expired; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        ],
+    );
+    assert_eq!(
+        jar.cookie_header_for_request("https://app.example.org/", HttpMethod::Get, false),
+        Some("sid=real_https_token".to_owned()),
+        "HTTP must not overwrite or expire existing HTTPS Secure cookie"
+    );
+
+    // 3. HTTP cookie flood cannot evict an existing HTTPS `Secure` cookie when jar is full.
+    let bounded_jar = CookieJar::new().with_max_cookies(2);
+    bounded_jar.store_from_response(
+        "https://bank.example.org/",
+        &["sec1=alpha; Path=/; Secure", "sec2=beta; Path=/; Secure"],
+    );
+    bounded_jar.store_from_response(
+        "http://bank.example.org/",
+        &["flood1=1; Path=/", "flood2=2; Path=/", "flood3=3; Path=/"],
+    );
+    let surviving = bounded_jar
+        .cookie_header_for_request("https://bank.example.org/", HttpMethod::Get, false)
+        .expect("HTTPS Secure cookies must survive HTTP eviction flood");
+    assert!(surviving.contains("sec1=alpha"));
+    assert!(surviving.contains("sec2=beta"));
+    assert!(!surviving.contains("flood"));
+
+    // 4. RFC 6265bis `__Secure-` and `__Host-` prefix rules (case-insensitive).
+    let prefix_jar = CookieJar::new();
+    prefix_jar.store_from_response(
+        "http://example.org/",
+        &[
+            "__Secure-a=1; Path=/",
+            "__Secure-b=1; Path=/; Secure",
+            "__Host-a=1; Path=/; Secure",
+        ],
+    );
+    prefix_jar.store_from_response(
+        "https://sub.example.org/app/page",
+        &[
+            "__Secure-noflag=1; Path=/",                            // missing Secure
+            "__secure-lower-noflag=1; Path=/",                      // case-insensitive prefix
+            "__Host-noflag=1; Path=/",                              // missing Secure
+            "__Host-withdom=1; Secure; Path=/; Domain=example.org", // Domain forbidden
+            "__Host-badpath=1; Secure; Path=/app",                  // Path must be /
+            "__Host-defaultpath=1; Secure",                         // default path is /app, not /
+            "__host-lower-badpath=1; Secure; Path=/sub",            // case-insensitive prefix
+            "__Secure-ok=good; Secure; Domain=example.org; Path=/app",
+            "__Host-ok=best; Secure; Path=/",
+        ],
+    );
+    assert_eq!(prefix_jar.len(), 2);
+    let got_prefix = prefix_jar
+        .cookie_header_for_request("https://sub.example.org/app/page", HttpMethod::Get, false)
+        .expect("valid prefixed cookies should be stored");
+    assert!(got_prefix.contains("__Secure-ok=good"));
+    assert!(got_prefix.contains("__Host-ok=best"));
+
+    // 5. Multi-label public suffix `Domain` rejection vs valid registrable domains.
+    let psl_jar = CookieJar::new();
+    for (url, cookie) in [
+        ("https://shop.co.uk/", "a=1; Domain=co.uk; Path=/"),
+        ("https://shop.co.uk/", "a=1; Domain=.co.uk; Path=/"),
+        ("https://shop.co.uk/", "a=1; Domain=CO.UK.; Path=/"),
+        ("https://news.com.au/", "b=1; Domain=com.au; Path=/"),
+        ("https://site.co.jp/", "c=1; Domain=co.jp; Path=/"),
+        ("https://portal.gov.uk/", "d=1; Domain=gov.uk; Path=/"),
+        ("https://alice.github.io/", "e=1; Domain=github.io; Path=/"),
+    ] {
+        psl_jar.store_from_response(url, &[cookie]);
+    }
+    assert!(
+        psl_jar.is_empty(),
+        "multi-label public suffix Domain attributes must be rejected"
+    );
+
+    // Valid registrable subdomains under those public suffixes are accepted.
+    psl_jar.store_from_response(
+        "https://www.shop.co.uk/",
+        &["ok_uk=1; Domain=shop.co.uk; Path=/; Secure"],
+    );
+    psl_jar.store_from_response(
+        "https://alice.github.io/",
+        &["ok_gh=2; Domain=alice.github.io; Path=/; Secure"],
+    );
+    assert_eq!(psl_jar.len(), 2);
+    assert_eq!(
+        psl_jar.cookie_header_for_request("https://api.shop.co.uk/", HttpMethod::Get, false),
+        Some("ok_uk=1".to_owned())
+    );
+    assert_eq!(
+        psl_jar.cookie_header_for_request("https://bob.github.io/", HttpMethod::Get, false),
+        None
+    );
+}
+
+#[test]
 fn multi_member_gzip_decodes_concatenated_streams_and_enforces_cumulative_limit() {
     let part1 = b"First gzip member payload. ";
     let part2 = b"Second gzip member payload! ";

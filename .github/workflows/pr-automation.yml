@@ -134,9 +134,11 @@ jobs:
               check_runs_json="$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" --jq '.check_runs' | jq -s 'add // []')"
               ci_ready="$(printf '%s' "$check_runs_json" | jq -r '
                 def required_checks: [
-                  "Workspace Check & Test",
-                  "Clippy Lint",
-                  "Cross-Device Portable Checks",
+                  "Workspace Check & Test (ubuntu-latest)",
+                  "Workspace Check & Test (macos-latest)",
+                  "Workspace Check & Test (windows-latest)",
+                  "Workspace All-Features Test & Clippy",
+                  "Mobile & ARM64 Cross-Check (aarch64-apple-ios)",
                   "Cargo Deny (Licenses & Pure-Rust Bans)",
                   "Cargo Audit (Security Advisories)"
                 ];

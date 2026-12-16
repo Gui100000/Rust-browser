@@ -18,7 +18,7 @@ use browser_core::{UpdateChannel, VerifiedUpdate, verify_reader_sha256};
 
 #[cfg(all(feature = "updater", feature = "net"))]
 use browser_core::{
-    UpdateCheckOutcome, UpdateKeyRing, current_utc_timestamp_ms, parse_and_verify_manifest,
+    UpdateCheckOutcome, UpdateKeyRing, checked_current_utc_timestamp_ms, parse_and_verify_manifest,
     validate_https_update_url,
 };
 
@@ -180,6 +180,7 @@ pub fn check_remote_update(channel: CliUpdateChannel) -> Result<UpdateCheckOutco
     }
 
     let key_ring = UpdateKeyRing::default_pinned().map_err(|err| err.to_string())?;
+    let now_utc_ms = checked_current_utc_timestamp_ms().map_err(|err| err.to_string())?;
     parse_and_verify_manifest(
         &manifest_resp.body,
         &sig_resp.body,
@@ -187,7 +188,7 @@ pub fn check_remote_update(channel: CliUpdateChannel) -> Result<UpdateCheckOutco
         channel.to_core_channel(),
         APP_VERSION,
         current_target_triple(),
-        current_utc_timestamp_ms(),
+        now_utc_ms,
     )
     .map_err(|err| err.to_string())
 }

@@ -877,8 +877,9 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
     setup_temp_repo_copy(repo_root, &ci_repo);
     let ci_file = ci_repo.join(".github/workflows/ci.yml");
     if let Ok(original_ci) = fs::read_to_string(&ci_file) {
+        let normalized_ci = original_ci.replace("\r\n", "\n");
         // 8a. Missing opt-in feature
-        let ci_missing_feat = original_ci.replacen(
+        let ci_missing_feat = normalized_ci.replacen(
             "          - crate: web-engine\n            feature: net\n",
             "",
             1,
@@ -947,7 +948,8 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
     setup_temp_repo_copy(repo_root, &dep_repo);
     let migrator_toml = dep_repo.join("crates/browser-migrator/Cargo.toml");
     if let Ok(original_migrator) = fs::read_to_string(&migrator_toml) {
-        let mutated = original_migrator.replacen(
+        let normalized_migrator = original_migrator.replace("\r\n", "\n");
+        let mutated = normalized_migrator.replacen(
             "[dependencies]\n",
             "[dependencies]\ninline-audit-probe = { version = \"0.1\", default-features = false }\n",
             1,
@@ -1152,7 +1154,8 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
         }
 
         // 11c. Non-optional runtime/transport crate in crates/agent-mcp/Cargo.toml
-        let mutated_dep = original_agent_mcp.replacen(
+        let normalized_agent_mcp = original_agent_mcp.replace("\r\n", "\n");
+        let mutated_dep = normalized_agent_mcp.replacen(
             "[dependencies]\n",
             "[dependencies]\ntokio.workspace = true\n",
             1,

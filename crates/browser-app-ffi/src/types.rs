@@ -8,7 +8,6 @@ use browser_app::{
 };
 use browser_core::{
     ActionRiskLevel, ControlMode, CoreError, ExecutionMode, HandoffState, TabContextMode, TabId,
-    TabManager, TabSummary,
 };
 use browser_ui::safety_prompt::PreAuthDecisionCommand;
 use browser_ui::{PointerButton, SwipeDirection};
@@ -193,34 +192,9 @@ pub(crate) enum FfiAgentTranslationOverride {
 /// [`browser_app_destroy`](crate::browser_app_destroy).
 pub struct BrowserAppHandle {
     pub(crate) app: BrowserApp,
-    pub(crate) tab_url_overrides: BTreeMap<TabId, String>,
     pub(crate) tab_translation_overrides: BTreeMap<TabId, FfiAgentTranslationOverride>,
     pub(crate) orientation: u32,
     pub(crate) accessibility_snapshot_revision: u64,
-}
-
-impl BrowserAppHandle {
-    pub(crate) fn effective_tabs(&self) -> Vec<TabSummary> {
-        self.app
-            .tabs()
-            .list_tabs()
-            .into_iter()
-            .map(|mut tab| {
-                if let Some(override_url) = self.tab_url_overrides.get(&tab.id) {
-                    if tab.title == tab.url {
-                        tab.title = override_url.clone();
-                    }
-                    tab.url = override_url.clone();
-                }
-                tab
-            })
-            .collect()
-    }
-
-    pub(crate) fn sync_ui_tabs_with_overrides(&mut self) {
-        let tabs = self.effective_tabs();
-        self.app.ui_mut().sync_tabs(&tabs);
-    }
 }
 
 pub(crate) fn decode_host_target(raw: u32) -> Result<AppHostTarget, FfiStatus> {

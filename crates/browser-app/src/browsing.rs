@@ -234,7 +234,7 @@ impl BrowserApp {
             .browsing_history
             .record_visit(&validated, title, Some(target_tab_id));
 
-        self.sync_engine_to_url(&validated);
+        let _ = self.sync_engine_to_url(&validated);
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_history_drawer();
@@ -271,7 +271,7 @@ impl BrowserApp {
         };
         let url = self.tabs.go_back(active_id)?;
         if let Some(ref target_url) = url {
-            self.sync_engine_to_url(target_url);
+            let _ = self.sync_engine_to_url(target_url);
             self.ui.sync_tabs(&self.tabs.list_tabs());
             self.sync_active_tab_navigation_state();
         }
@@ -289,7 +289,7 @@ impl BrowserApp {
         };
         let url = self.tabs.go_forward(active_id)?;
         if let Some(ref target_url) = url {
-            self.sync_engine_to_url(target_url);
+            let _ = self.sync_engine_to_url(target_url);
             self.ui.sync_tabs(&self.tabs.list_tabs());
             self.sync_active_tab_navigation_state();
         }
@@ -307,7 +307,7 @@ impl BrowserApp {
             return Ok(None);
         };
         self.tabs.set_tab_loading(active_id, true)?;
-        self.sync_engine_to_url(&url);
+        let _ = self.sync_engine_to_url(&url);
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         Ok(Some(url))

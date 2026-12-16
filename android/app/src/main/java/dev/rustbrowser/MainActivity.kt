@@ -762,6 +762,11 @@ class MainActivity : Activity() {
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
         runOnFfiThread {
             val status = bridge.switchTab(tabId)
+            val activeJson = if (status == BrowserFfiBridge.FFI_OK) {
+                bridge.activeTabJson()
+            } else {
+                null
+            }
             val frame = if (status == BrowserFfiBridge.FFI_OK) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
@@ -771,7 +776,7 @@ class MainActivity : Activity() {
             postToUi {
                 if (status == BrowserFfiBridge.FFI_OK) {
                     activeTabId = tabId
-                    tabHistories[tabId]?.current()?.let { urlInput.setText(it) }
+                    syncActiveTabFromJson(activeJson)
                     viewportSurface.setOverlayState(loading = false, errorMessage = null)
                     viewportSurface.updateBitmapFrame(frame)
                 }
@@ -810,9 +815,16 @@ class MainActivity : Activity() {
         }
         val active = root.optJSONObject("active_tab")
         if (active != null) {
-            activeTabId = active.optLong("id", -1L)
+            val resolvedTabId = active.optLong("id", -1L)
+            activeTabId = resolvedTabId
             val url = active.optString("url", "")
             if (url.isNotEmpty()) {
+                if (resolvedTabId > 0L) {
+                    val history = tabHistories.getOrPut(resolvedTabId) { TabHistory() }
+                    if (history.current() != url) {
+                        history.push(url)
+                    }
+                }
                 urlInput.setText(url)
             }
         } else {

@@ -202,38 +202,58 @@ impl BrowserApp {
         Ok(())
     }
 
-    /// Activates an existing tab by ID and returns the engine navigation result so callers
-    /// (such as FFI shells) can render a network-error fallback page when offline without
-    /// triggering a duplicate network fetch.
+    /// Navigates [`web_engine::PureRustWebEngine`] before activating `id` and returns the engine
+    /// navigation result so callers (such as FFI shells) can render a network-error fallback page
+    /// when offline without triggering a duplicate network fetch.
+    ///
+    /// If engine navigation fails with a policy block (`err.is_policy_block()`), the active tab
+    /// in [`browser_core::InMemoryTabManager`], [`agent_mcp::SharedStateOrchestrator`], and the
+    /// UI URL bar remains on the previously active tab.
     pub fn activate_tab_with_engine_result(
         &mut self,
         id: TabId,
     ) -> Result<Result<(), EngineError>, CoreError> {
+        let url = self
+            .tabs
+            .get_tab(id)
+            .map(|tab| tab.url.clone())
+            .ok_or(CoreError::TabNotFound(id))?;
+        let engine_result = if url.trim().is_empty() {
+            Ok(())
+        } else {
+            self.orchestrator.engine_mut().navigate(&url)
+        };
+        if let Err(err) = engine_result {
+            if err.is_policy_block() {
+                self.ui.sync_tabs(&self.tabs.list_tabs());
+                self.sync_active_tab_navigation_state();
+                return Ok(Err(err));
+            }
+            self.tabs.activate_tab(id)?;
+            let _ = self.orchestrator.set_active_tab(id);
+            if self.ui.viewport_accessibility().is_some() {
+                self.sync_viewport_accessibility();
+            }
+            self.ui.sync_tabs(&self.tabs.list_tabs());
+            self.sync_active_tab_navigation_state();
+            self.sync_active_tab_context_panel();
+            return Ok(Err(err));
+        }
         self.tabs.activate_tab(id)?;
         let _ = self.orchestrator.set_active_tab(id);
-        let engine_result = if let Some(url) = self.tabs.get_tab(id).map(|tab| tab.url.clone()) {
-            if url.trim().is_empty() {
-                Ok(())
-            } else {
-                let result = self.orchestrator.engine_mut().navigate(&url);
-                if result.is_ok() {
-                    let final_url = self.orchestrator.engine().current_url().to_owned();
-                    if !final_url.is_empty() && final_url != url {
-                        let _ = self.tabs.update_tab_url(id, &final_url);
-                    }
-                }
-                if self.ui.viewport_accessibility().is_some() {
-                    self.sync_viewport_accessibility();
-                }
-                result
+        if !url.trim().is_empty() {
+            let final_url = self.orchestrator.engine().current_url().to_owned();
+            if !final_url.is_empty() && final_url != url {
+                let _ = self.tabs.update_tab_url(id, &final_url);
             }
-        } else {
-            Ok(())
-        };
+            if self.ui.viewport_accessibility().is_some() {
+                self.sync_viewport_accessibility();
+            }
+        }
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
-        Ok(engine_result)
+        Ok(Ok(()))
     }
 
     /// Sets whether child tabs under `id` are expanded in the hierarchical tab tree
@@ -272,5 +292,202 @@ impl BrowserApp {
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use browser_core::{BrowserConfig, CoreError, TabId, TabManager, ViewportSize};
+    use web_engine::{
+        HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
+        WebEngineBackend,
+    };
+
+    use crate::{AppHostTarget, BrowserApp};
+
+    #[derive(Clone)]
+    enum RouteOutcome {
+        Html { final_url: String, body: String },
+        Err(HttpFetchError),
+    }
+
+    struct MockNavFetcher {
+        routes: Mutex<BTreeMap<String, RouteOutcome>>,
+    }
+
+    impl MockNavFetcher {
+        fn new() -> Self {
+            Self {
+                routes: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn set_html(&self, url: &str, final_url: &str, body: &str) {
+            self.routes.lock().expect("routes").insert(
+                url.to_owned(),
+                RouteOutcome::Html {
+                    final_url: final_url.to_owned(),
+                    body: body.to_owned(),
+                },
+            );
+        }
+
+        fn set_error(&self, url: &str, err: HttpFetchError) {
+            self.routes
+                .lock()
+                .expect("routes")
+                .insert(url.to_owned(), RouteOutcome::Err(err));
+        }
+    }
+
+    impl HttpFetcher for MockNavFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            let outcome = self
+                .routes
+                .lock()
+                .expect("routes")
+                .get(&request.url)
+                .cloned()
+                .unwrap_or_else(|| {
+                    RouteOutcome::Err(HttpFetchError::DnsResolutionFailed {
+                        redacted_url: request.url.clone(),
+                        reason: "unmapped route".to_owned(),
+                    })
+                });
+            match outcome {
+                RouteOutcome::Html { final_url, body } => Ok(HttpResponse {
+                    metadata: HttpResponseMetadata {
+                        final_url,
+                        status_code: 200,
+                        content_type: Some("text/html; charset=utf-8".to_owned()),
+                        content_language: None,
+                        x_robots_tag: None,
+                        tdm_reservation: None,
+                        tdm_policy: None,
+                        headers: BTreeMap::new(),
+                        raw_headers: Vec::new(),
+                    },
+                    body: body.into_bytes(),
+                }),
+                RouteOutcome::Err(err) => Err(err),
+            }
+        }
+    }
+
+    #[test]
+    fn activate_tab_with_engine_result_keeps_previous_tab_on_policy_block() {
+        let fetcher = Arc::new(MockNavFetcher::new());
+        fetcher.set_html(
+            "https://example.com/account",
+            "https://example.com/account",
+            "<html><head><title>Account</title></head><body><h1>Account</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://attacker.example/login",
+            "https://attacker.example/login",
+            "<html><head><title>Login</title></head><body><h1>Login</h1></body></html>",
+        );
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+        let tab1_id = app
+            .open_tab("https://example.com/account")
+            .expect("open tab1");
+        let tab2_id = app
+            .open_tab("https://attacker.example/login")
+            .expect("open tab2");
+
+        // Switch tab1's route to an HTTPS-to-HTTP downgrade redirect.
+        fetcher.set_html(
+            "https://example.com/account",
+            "http://example.com/insecure",
+            "<html><head><title>Insecure</title></head><body><h1>Insecure</h1></body></html>",
+        );
+
+        let engine_res = app
+            .activate_tab_with_engine_result(tab1_id)
+            .expect("tab lookup succeeds");
+        let err = engine_res.expect_err("policy block must be returned");
+        assert!(err.is_policy_block());
+
+        // Active tab, URL bar, and rendered engine URL must all stay on tab2.
+        assert_eq!(
+            app.tabs().active_tab().map(|t| (t.id, t.url.as_str())),
+            Some((tab2_id, "https://attacker.example/login"))
+        );
+        assert_eq!(app.ui().url_bar().value, "https://attacker.example/login");
+        assert_eq!(
+            app.web_engine().current_url(),
+            "https://attacker.example/login"
+        );
+    }
+
+    #[test]
+    fn activate_tab_with_engine_result_activates_tab_on_transport_error() {
+        let fetcher = Arc::new(MockNavFetcher::new());
+        fetcher.set_html(
+            "https://offline.example/page",
+            "https://offline.example/page",
+            "<html><head><title>Offline</title></head><body><h1>Offline</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://healthy.example/home",
+            "https://healthy.example/home",
+            "<html><head><title>Healthy</title></head><body><h1>Healthy</h1></body></html>",
+        );
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+        let tab1_id = app
+            .open_tab("https://offline.example/page")
+            .expect("open tab1");
+        let _tab2_id = app
+            .open_tab("https://healthy.example/home")
+            .expect("open tab2");
+
+        fetcher.set_error(
+            "https://offline.example/page",
+            HttpFetchError::DnsResolutionFailed {
+                redacted_url: "https://offline.example/page".to_owned(),
+                reason: "offline".to_owned(),
+            },
+        );
+
+        let engine_res = app
+            .activate_tab_with_engine_result(tab1_id)
+            .expect("tab lookup succeeds");
+        let err = engine_res.expect_err("transport error must be returned");
+        assert!(!err.is_policy_block());
+
+        // Non-policy transport failure activates tab1 so callers can render about:error.
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab1_id));
+        assert_eq!(app.ui().url_bar().value, "https://offline.example/page");
+    }
+
+    #[test]
+    fn activate_tab_with_engine_result_returns_tab_not_found() {
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        let missing = TabId(999_999);
+        assert_eq!(
+            app.activate_tab_with_engine_result(missing).unwrap_err(),
+            CoreError::TabNotFound(missing)
+        );
     }
 }

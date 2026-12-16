@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 282,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #282 (0834c1f8, including PR #278-#282: PR #277 repo-state/changelog sync (#278), browser-ui desktop chrome contrast, tofu icons & tab truncation fixes (#279), prerelease manifest bump to 0.1.0-pre.3 (#280), prerelease workflow_run trigger, PR auto-merge checks & cargo-audit permissions fixes (#281), and browser-app shared CookieJar wiring & engine state preservation across clear_browsing_data (#282)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 283,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #283 (8978a1b4, including PR #278-#283: PR #277 repo-state/changelog sync (#278), browser-ui desktop chrome contrast, tofu icons & tab truncation fixes (#279), prerelease manifest bump to 0.1.0-pre.3 (#280), prerelease workflow_run trigger, PR auto-merge checks & cargo-audit permissions fixes (#281), browser-app shared CookieJar wiring & engine state preservation across clear_browsing_data (#282), and Android JNI standard UTF-8 byte array transport (#283)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

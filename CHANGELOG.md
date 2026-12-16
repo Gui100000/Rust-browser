@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #282 (`0834c1f8`); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #283 (`8978a1b4`); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -96,6 +96,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed desktop chrome contrast, tofu icons, and tab truncation in `browser-ui` (`crates/browser-ui/src/wgpu_host/{chrome.rs,drawers.rs,media_and_metadata.rs}`; PR #279).
 - Fixed prerelease `workflow_run` trigger, `apksigner` SHA-256 digest parsing, PR auto-merge required checks, and `cargo-audit` permissions in CI workflows (`.github/workflows/{prerelease-windows-android.yml,pr-automation.yml,security-watch.yml}`; PR #281).
 - Wired a shared `CookieJar` and preserved web-engine state across `clear_browsing_data` in `browser-app` (`crates/browser-app/src/{bootstrap.rs,lib.rs,privacy_migration.rs}`; PR #282).
+- Passed standard UTF-8 byte arrays across the Android JNI boundary to fix 4-byte UTF-8/emoji crashes and reject embedded NUL bytes (`android/app/src/main/cpp/browser_jni.c`, `android/app/src/main/java/dev/rustbrowser/BrowserFfiBridge.kt`, `crates/browser-app-ffi/tests/utf8_supplementary_ffi.rs`; PR #283).
 
 ### Security
 

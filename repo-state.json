@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 271,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #271 (5f903a99, including PR #264-#269 & #271: full desktop features, v0.1.0-pre.2, Android signing & web-compat docs (#264), CodeQL Advanced Setup & crypto hardening (#265), fallback layout explicit container height fix (#266), versioned profile persistence, desktop wiring & Ed25519 self-updater (#267), declarative labels/milestones, issue triage, wiki sync & Pure-Rust DevContainer (#268), updater CI feature-matrix & minimal-dep-graph parity (#269), and Docs CI CLI sync (#271)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 276,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #276 (2514dff7, including PR #270 & #272-#276: PR #264-#269 docs/state sync, release updater wiring & prerelease publish retry (#270), CodeQL main workflow_run trigger after auto-merge (#272), web-engine Android & HiDPI overlapping-text fix (#273), Android viewport RGBA byte sizing & JNI bounds/exception hardening (#274), parallel browser-app CLI test --profile-dir isolation (#275), and validation-only pull_request prerelease workflow with workflow_run publishing (#276)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

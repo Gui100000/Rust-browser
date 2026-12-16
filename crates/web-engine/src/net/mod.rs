@@ -523,7 +523,8 @@ pub enum HttpFetchError {
         redacted_url: String,
     },
 
-    /// A redirect response had a missing or invalid `Location` header.
+    /// A redirect response had a missing, invalid, or policy-blocked redirect target
+    /// (such as an HTTPS-to-HTTP downgrade or a cross-origin 307/308 body replay).
     #[error("invalid redirect ({redacted_url}): {reason}")]
     InvalidRedirect {
         /// Credential- and query-redacted URL.

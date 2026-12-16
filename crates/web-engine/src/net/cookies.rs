@@ -236,6 +236,19 @@ impl CookieJar {
         // Remove expired entries first.
         guard.cookies.retain(|c| !c.is_expired(now_epoch_secs));
 
+        // RFC 6265bis: non-HTTPS responses must not overwrite or expire an existing `Secure`
+        // cookie with matching `(name, domain, path)`.
+        if url.scheme != HttpScheme::Https
+            && guard.cookies.iter().any(|c| {
+                c.secure
+                    && c.name == cookie.name
+                    && c.domain == cookie.domain
+                    && c.path == cookie.path
+            })
+        {
+            return;
+        }
+
         // Replace existing cookie with identical (name, domain, path) per RFC 6265 §5.3.
         guard.cookies.retain(|c| {
             !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
@@ -247,7 +260,17 @@ impl CookieJar {
         }
 
         if guard.cookies.len() >= self.max_cookies {
-            guard.cookies.remove(0);
+            if url.scheme != HttpScheme::Https {
+                let Some(evict_idx) = guard.cookies.iter().position(|c| !c.secure) else {
+                    // Never allow a non-HTTPS response to evict an existing `Secure` cookie.
+                    return;
+                };
+                guard.cookies.remove(evict_idx);
+            } else if let Some(evict_idx) = guard.cookies.iter().position(|c| !c.secure) {
+                guard.cookies.remove(evict_idx);
+            } else {
+                guard.cookies.remove(0);
+            }
         }
         guard.cookies.push(cookie);
     }
@@ -345,8 +368,12 @@ fn parse_set_cookie(
                     if normalized.is_empty() {
                         continue;
                     }
-                    // Reject single-label domains (e.g. `com`) and IP literals as Domain attributes.
-                    if !normalized.contains('.') || normalized.parse::<IpAddr>().is_ok() {
+                    // Reject single-label domains (e.g. `com`), IP literals, and common
+                    // multi-label public suffixes (e.g. `co.uk`, `github.io`) as Domain attributes.
+                    if !normalized.contains('.')
+                        || normalized.parse::<IpAddr>().is_ok()
+                        || is_common_public_suffix(&normalized)
+                    {
                         return None;
                     }
                     // Request host must domain-match the specified Domain attribute.
@@ -402,6 +429,23 @@ fn parse_set_cookie(
         }
     }
 
+    // RFC 6265bis: non-HTTPS origins cannot set `Secure` cookies.
+    if secure && url.scheme != HttpScheme::Https {
+        return None;
+    }
+
+    // RFC 6265bis: enforce `__Secure-` and `__Host-` cookie name prefix rules.
+    if starts_with_ignore_ascii_case(name, "__secure-")
+        && (!secure || url.scheme != HttpScheme::Https)
+    {
+        return None;
+    }
+    if starts_with_ignore_ascii_case(name, "__host-")
+        && (!secure || url.scheme != HttpScheme::Https || !host_only || path != "/")
+    {
+        return None;
+    }
+
     // RFC 6265bis: `SameSite=None` cookies MUST also specify `Secure`.
     if same_site == SameSite::None && !secure {
         return None;
@@ -421,6 +465,132 @@ fn parse_set_cookie(
         same_site,
         expires_epoch_secs,
     })
+}
+
+/// Strictly sorted, zero-dependency table of common multi-label public suffixes
+/// (ccTLD second-level registries and shared hosting suffixes) that must never be accepted
+/// as cookie `Domain` attributes.
+pub(crate) const COMMON_MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "ac.in",
+    "ac.jp",
+    "ac.nz",
+    "ac.uk",
+    "ac.za",
+    "ad.jp",
+    "amazonaws.com",
+    "appspot.com",
+    "asn.au",
+    "azurewebsites.net",
+    "blogspot.com",
+    "cloudfront.net",
+    "co.il",
+    "co.in",
+    "co.jp",
+    "co.kr",
+    "co.nz",
+    "co.uk",
+    "co.za",
+    "com.ar",
+    "com.au",
+    "com.br",
+    "com.cn",
+    "com.es",
+    "com.hk",
+    "com.mx",
+    "com.pl",
+    "com.sg",
+    "com.tr",
+    "com.tw",
+    "com.ua",
+    "ed.jp",
+    "edu.au",
+    "edu.br",
+    "edu.cn",
+    "edu.hk",
+    "edu.in",
+    "edu.sg",
+    "edu.tw",
+    "firebaseapp.com",
+    "fly.dev",
+    "github.io",
+    "gitlab.io",
+    "go.jp",
+    "go.kr",
+    "gob.ar",
+    "gob.es",
+    "gob.mx",
+    "gov.au",
+    "gov.br",
+    "gov.cn",
+    "gov.hk",
+    "gov.il",
+    "gov.in",
+    "gov.sg",
+    "gov.tr",
+    "gov.tw",
+    "gov.ua",
+    "gov.uk",
+    "gov.za",
+    "govt.nz",
+    "gr.jp",
+    "herokuapp.com",
+    "id.au",
+    "lg.jp",
+    "ltd.uk",
+    "me.uk",
+    "ne.jp",
+    "ne.kr",
+    "net.au",
+    "net.br",
+    "net.cn",
+    "net.hk",
+    "net.in",
+    "net.nz",
+    "net.pl",
+    "net.sg",
+    "net.tw",
+    "net.uk",
+    "nhs.uk",
+    "or.jp",
+    "or.kr",
+    "org.ar",
+    "org.au",
+    "org.br",
+    "org.cn",
+    "org.es",
+    "org.hk",
+    "org.il",
+    "org.in",
+    "org.mx",
+    "org.nz",
+    "org.pl",
+    "org.sg",
+    "org.tr",
+    "org.tw",
+    "org.ua",
+    "org.uk",
+    "org.za",
+    "pages.dev",
+    "plc.uk",
+    "render.com",
+    "s3.amazonaws.com",
+    "sch.uk",
+    "vercel.app",
+    "web.app",
+    "workers.dev",
+];
+
+fn is_common_public_suffix(normalized_domain: &str) -> bool {
+    let trimmed = normalized_domain.trim_end_matches('.');
+    COMMON_MULTI_LABEL_PUBLIC_SUFFIXES
+        .binary_search(&trimmed)
+        .is_ok()
+}
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn is_valid_cookie_name(name: &str) -> bool {

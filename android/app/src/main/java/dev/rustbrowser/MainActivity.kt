@@ -35,33 +35,14 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity() {
 
-    private data class TabHistory(
-        val entries: MutableList<String> = mutableListOf(),
-        var index: Int = -1
-    ) {
-        fun push(url: String) {
-            if (index >= 0 && index < entries.lastIndex) {
-                entries.subList(index + 1, entries.size).clear()
-            }
-            if (entries.isEmpty() || entries.last() != url) {
-                entries.add(url)
-                index = entries.lastIndex
-            }
-        }
-
-        fun canGoBack(): Boolean = index > 0
-        fun canGoForward(): Boolean = index in 0 until entries.lastIndex
-        fun current(): String? = entries.getOrNull(index)
-        fun back(): String? = if (canGoBack()) entries[--index] else null
-        fun forward(): String? = if (canGoForward()) entries[++index] else null
-    }
-
     private val bridge = BrowserFfiBridge()
     private val ffiExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val tabHistories = mutableMapOf<Long, TabHistory>()
 
     @Volatile
     private var activeTabId: Long = -1L
+
+    @Volatile
+    private var activeTabUrl: String = ""
 
     @Volatile
     private var currentExecutionMode: Int = BrowserFfiBridge.MODE_GUI
@@ -131,7 +112,7 @@ class MainActivity : Activity() {
 
         syncSystemMediaPreferences()
         reportViewportGeometry()
-        openNewTab(DEFAULT_HOME_URL)
+        loadInitialStartupTab(DEFAULT_HOME_URL)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -214,12 +195,10 @@ class MainActivity : Activity() {
             stateListAnimator = null
             setOnClickListener {
                 val entered = urlInput.text.toString().trim()
-                val current = tabHistories[activeTabId]?.current()
-                if (entered.isNotEmpty() && entered != current) {
+                if (entered.isNotEmpty() && entered != activeTabUrl) {
                     navigateToOmniboxUrl()
                 } else {
-                    val reloadUrl = current ?: entered.ifEmpty { DEFAULT_HOME_URL }
-                    performNavigate(reloadUrl, recordHistory = false)
+                    performReloadActiveTab()
                 }
             }
         }
@@ -324,18 +303,10 @@ class MainActivity : Activity() {
         }
 
         backButton = makeNavButton("<", "Navigate back", touchMinPx) {
-            val history = tabHistories[activeTabId]
-            val target = history?.back()
-            if (target != null) {
-                performNavigate(target, recordHistory = false)
-            }
+            performHistoryNavigation(forward = false)
         }
         forwardButton = makeNavButton(">", "Navigate forward", touchMinPx) {
-            val history = tabHistories[activeTabId]
-            val target = history?.forward()
-            if (target != null) {
-                performNavigate(target, recordHistory = false)
-            }
+            performHistoryNavigation(forward = true)
         }
         tabSwitcherButton = makeNavButton("Tabs (1)", "Open tab switcher", touchMinPx) {
             showTabSwitcherDialog()
@@ -575,26 +546,23 @@ class MainActivity : Activity() {
         urlInput.clearFocus()
     }
 
+    private fun loadInitialStartupTab(url: String) {
+        submitOmniboxInput(url)
+    }
+
     private fun navigateToOmniboxUrl() {
         val raw = urlInput.text.toString().trim()
         if (raw.isEmpty()) return
         hideSoftKeyboard()
-        val normalized = if (raw.contains("://")) raw else "https://$raw"
-        performNavigate(normalized, recordHistory = true)
+        submitOmniboxInput(raw)
     }
 
-    private fun performNavigate(url: String, recordHistory: Boolean) {
-        val tabId = activeTabId
-        if (tabId <= 0L) {
-            openNewTab(url)
-            return
-        }
+    private fun submitOmniboxInput(rawUrl: String) {
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
         hideStatusBanner()
-        urlInput.setText(url)
 
         runOnFfiThread {
-            val status = bridge.navigateTab(tabId, url)
+            val status = bridge.submitOmniboxUrl(rawUrl)
             val frame = if (status == BrowserFfiBridge.FFI_OK) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
@@ -604,17 +572,103 @@ class MainActivity : Activity() {
 
             postToUi {
                 if (status == BrowserFfiBridge.FFI_OK) {
-                    if (recordHistory) {
-                        tabHistories.getOrPut(tabId) { TabHistory() }.push(url)
-                    }
-                    urlInput.setText(url)
                     viewportSurface.setOverlayState(loading = false, errorMessage = null)
                     viewportSurface.updateBitmapFrame(frame)
-                    applyUiSnapshot(uiSnapshot, eventMessage = null, showBanner = false, isError = false)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = null,
+                        showBanner = false,
+                        isError = false,
+                        syncUrlBar = true
+                    )
                 } else {
                     val errText = "Navigation blocked: ${BrowserFfiBridge.statusName(status)}"
                     viewportSurface.setOverlayState(loading = false, errorMessage = errText)
-                    applyUiSnapshot(uiSnapshot, eventMessage = errText, showBanner = true, isError = true)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = errText,
+                        showBanner = true,
+                        isError = true,
+                        syncUrlBar = true
+                    )
+                }
+            }
+        }
+    }
+
+    private fun performHistoryNavigation(forward: Boolean) {
+        viewportSurface.setOverlayState(loading = true, errorMessage = null)
+        hideStatusBanner()
+
+        runOnFfiThread {
+            val status = if (forward) bridge.goForward() else bridge.goBack()
+            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+                bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+            } else {
+                null
+            }
+            val uiSnapshot = captureUiSnapshot()
+
+            postToUi {
+                if (status == BrowserFfiBridge.FFI_OK) {
+                    viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                    viewportSurface.updateBitmapFrame(frame)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = null,
+                        showBanner = false,
+                        isError = false,
+                        syncUrlBar = true
+                    )
+                } else {
+                    val errText = "Navigation failed: ${BrowserFfiBridge.statusName(status)}"
+                    viewportSurface.setOverlayState(loading = false, errorMessage = errText)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = errText,
+                        showBanner = true,
+                        isError = true,
+                        syncUrlBar = true
+                    )
+                }
+            }
+        }
+    }
+
+    private fun performReloadActiveTab() {
+        viewportSurface.setOverlayState(loading = true, errorMessage = null)
+        hideStatusBanner()
+
+        runOnFfiThread {
+            val status = bridge.reloadActiveTab()
+            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+                bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+            } else {
+                null
+            }
+            val uiSnapshot = captureUiSnapshot()
+
+            postToUi {
+                if (status == BrowserFfiBridge.FFI_OK) {
+                    viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                    viewportSurface.updateBitmapFrame(frame)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = null,
+                        showBanner = false,
+                        isError = false,
+                        syncUrlBar = true
+                    )
+                } else {
+                    val errText = "Reload failed: ${BrowserFfiBridge.statusName(status)}"
+                    viewportSurface.setOverlayState(loading = false, errorMessage = errText)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = errText,
+                        showBanner = true,
+                        isError = true,
+                        syncUrlBar = true
+                    )
                 }
             }
         }
@@ -637,16 +691,26 @@ class MainActivity : Activity() {
             postToUi {
                 if (tabId > 0L) {
                     activeTabId = tabId
-                    tabHistories.getOrPut(tabId) { TabHistory() }.push(url)
-                    urlInput.setText(url)
                     viewportSurface.setOverlayState(loading = false, errorMessage = null)
                     viewportSurface.updateBitmapFrame(frame)
-                    applyUiSnapshot(uiSnapshot, eventMessage = null, showBanner = false, isError = false)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = null,
+                        showBanner = false,
+                        isError = false,
+                        syncUrlBar = true
+                    )
                 } else {
                     val errCode = (-tabId).toInt()
                     val errText = "Open tab failed: ${BrowserFfiBridge.statusName(errCode)}"
                     viewportSurface.setOverlayState(loading = false, errorMessage = errText)
-                    applyUiSnapshot(uiSnapshot, eventMessage = errText, showBanner = true, isError = true)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = errText,
+                        showBanner = true,
+                        isError = true,
+                        syncUrlBar = true
+                    )
                 }
             }
         }
@@ -762,11 +826,6 @@ class MainActivity : Activity() {
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
         runOnFfiThread {
             val status = bridge.switchTab(tabId)
-            val activeJson = if (status == BrowserFfiBridge.FFI_OK) {
-                bridge.activeTabJson()
-            } else {
-                null
-            }
             val frame = if (status == BrowserFfiBridge.FFI_OK) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
@@ -776,11 +835,16 @@ class MainActivity : Activity() {
             postToUi {
                 if (status == BrowserFfiBridge.FFI_OK) {
                     activeTabId = tabId
-                    syncActiveTabFromJson(activeJson)
                     viewportSurface.setOverlayState(loading = false, errorMessage = null)
                     viewportSurface.updateBitmapFrame(frame)
                 }
-                applyUiSnapshot(uiSnapshot, eventMessage = null, showBanner = false, isError = false)
+                applyUiSnapshot(
+                    uiSnapshot,
+                    eventMessage = null,
+                    showBanner = false,
+                    isError = false,
+                    syncUrlBar = status == BrowserFfiBridge.FFI_OK
+                )
             }
         }
     }
@@ -788,7 +852,6 @@ class MainActivity : Activity() {
     private fun closeActiveTab(tabId: Long) {
         runOnFfiThread {
             val status = bridge.closeTab(tabId)
-            val activeJson = bridge.activeTabJson()
             val frame = if (status == BrowserFfiBridge.FFI_OK) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
@@ -797,50 +860,59 @@ class MainActivity : Activity() {
             val uiSnapshot = captureUiSnapshot()
             postToUi {
                 if (status == BrowserFfiBridge.FFI_OK) {
-                    tabHistories.remove(tabId)
-                    syncActiveTabFromJson(activeJson)
                     viewportSurface.updateBitmapFrame(frame)
                 }
-                applyUiSnapshot(uiSnapshot, eventMessage = null, showBanner = false, isError = false)
+                applyUiSnapshot(
+                    uiSnapshot,
+                    eventMessage = null,
+                    showBanner = false,
+                    isError = false,
+                    syncUrlBar = status == BrowserFfiBridge.FFI_OK
+                )
             }
-        }
-    }
-
-    private fun syncActiveTabFromJson(raw: String?) {
-        if (raw.isNullOrBlank()) return
-        val root = try {
-            JSONObject(raw)
-        } catch (_: Throwable) {
-            return
-        }
-        val active = root.optJSONObject("active_tab")
-        if (active != null) {
-            val resolvedTabId = active.optLong("id", -1L)
-            activeTabId = resolvedTabId
-            val url = active.optString("url", "")
-            if (url.isNotEmpty()) {
-                if (resolvedTabId > 0L) {
-                    val history = tabHistories.getOrPut(resolvedTabId) { TabHistory() }
-                    if (history.current() != url) {
-                        history.push(url)
-                    }
-                }
-                urlInput.setText(url)
-            }
-        } else {
-            activeTabId = -1L
         }
     }
 
     private data class UiSnapshot(
         val tabCount: Long,
+        val activeTabId: Long,
+        val activeTabUrl: String,
+        val canGoBack: Boolean,
+        val canGoForward: Boolean,
+        val isLoading: Boolean,
         val handoffMode: Int,
         val handoffSummary: String,
         val a11ySnapshotJson: String?
     )
 
     private fun captureUiSnapshot(): UiSnapshot {
-        val count = bridge.tabCount().coerceAtLeast(0L)
+        var count = bridge.tabCount().coerceAtLeast(0L)
+        var resolvedActiveTabId = -1L
+        var resolvedActiveUrl = ""
+        var canGoBack = false
+        var canGoForward = false
+        var isLoading = false
+
+        val activeJson = bridge.activeTabJson()
+        if (!activeJson.isNullOrBlank()) {
+            try {
+                val root = JSONObject(activeJson)
+                if (root.has("tab_count")) {
+                    count = root.optLong("tab_count", count).coerceAtLeast(0L)
+                }
+                canGoBack = root.optBoolean("can_go_back", false)
+                canGoForward = root.optBoolean("can_go_forward", false)
+                isLoading = root.optBoolean("is_loading", false)
+                val active = root.optJSONObject("active_tab")
+                if (active != null) {
+                    resolvedActiveTabId = active.optLong("id", -1L)
+                    resolvedActiveUrl = active.optString("url", "")
+                }
+            } catch (_: Throwable) {
+                // Keep fail-closed defaults when snapshot JSON is malformed.
+            }
+        }
+
         val handoffMode = bridge.handoffMode()
         val handoffJson = bridge.handoffStateJson()
         val handoffSummary = if (handoffJson != null) {
@@ -857,25 +929,46 @@ class MainActivity : Activity() {
             "HUMAN"
         }
         val a11y = bridge.accessibilitySnapshotJson()
-        return UiSnapshot(count, handoffMode, handoffSummary, a11y)
+        return UiSnapshot(
+            tabCount = count,
+            activeTabId = resolvedActiveTabId,
+            activeTabUrl = resolvedActiveUrl,
+            canGoBack = canGoBack,
+            canGoForward = canGoForward,
+            isLoading = isLoading,
+            handoffMode = handoffMode,
+            handoffSummary = handoffSummary,
+            a11ySnapshotJson = a11y
+        )
     }
 
     private fun applyUiSnapshot(
         snapshot: UiSnapshot,
         eventMessage: String?,
         showBanner: Boolean,
-        isError: Boolean
+        isError: Boolean,
+        syncUrlBar: Boolean = false
     ) {
+        activeTabId = snapshot.activeTabId
+        activeTabUrl = snapshot.activeTabUrl
+        if (snapshot.activeTabUrl.isNotEmpty() && (syncUrlBar || !urlInput.hasFocus())) {
+            urlInput.setText(snapshot.activeTabUrl)
+        }
+
         tabSwitcherButton.text = "Tabs (${snapshot.tabCount})"
         val isAiMode = snapshot.handoffMode == BrowserFfiBridge.HANDOFF_AI_AGENT ||
             currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS
         applyModeChromeStyling(isAiMode = isAiMode)
 
-        val history = tabHistories[activeTabId]
-        backButton.isEnabled = history?.canGoBack() == true
-        forwardButton.isEnabled = history?.canGoForward() == true
+        backButton.isEnabled = snapshot.canGoBack
+        forwardButton.isEnabled = snapshot.canGoForward
         backButton.alpha = if (backButton.isEnabled) 1f else 0.4f
         forwardButton.alpha = if (forwardButton.isEnabled) 1f else 0.4f
+        goReloadButton.contentDescription = if (snapshot.isLoading) {
+            "Reloading active tab"
+        } else {
+            "Navigate to URL or reload active tab"
+        }
 
         if (showBanner && !eventMessage.isNullOrBlank()) {
             showStatusBanner(eventMessage, isError = isError)
@@ -883,8 +976,7 @@ class MainActivity : Activity() {
             hideStatusBanner()
         }
 
-        val activeUrl = tabHistories[activeTabId]?.current()
-            ?: urlInput.text.toString().trim()
+        val activeUrl = snapshot.activeTabUrl.ifEmpty { urlInput.text.toString().trim() }
         viewportSurface.updateFromSnapshot(
             snapshotJson = snapshot.a11ySnapshotJson,
             activeUrl = activeUrl,

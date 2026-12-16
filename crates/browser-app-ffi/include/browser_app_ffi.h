@@ -220,7 +220,33 @@ int32_t browser_app_tab_count(
 );
 
 /**
- * Serializes the active tab metadata, total tab count, and open tab list as a
+ * Submits raw omnibox/address-bar UTF-8 input on the active tab, normalizing
+ * bare domains/hosts to HTTPS while preserving explicit schemes (e.g.,
+ * about:blank) and enforcing NavigationPolicy SSRF/scheme validation.
+ */
+int32_t browser_app_submit_omnibox_url(
+    BrowserAppHandle *handle,
+    const char *raw_url_utf8
+);
+
+/**
+ * Navigates the active tab one step backward in its per-tab history stack.
+ */
+int32_t browser_app_go_back(BrowserAppHandle *handle);
+
+/**
+ * Navigates the active tab one step forward in its per-tab history stack.
+ */
+int32_t browser_app_go_forward(BrowserAppHandle *handle);
+
+/**
+ * Reloads the currently active tab.
+ */
+int32_t browser_app_reload_active_tab(BrowserAppHandle *handle);
+
+/**
+ * Serializes the active tab metadata, navigation flags (can_go_back,
+ * can_go_forward, is_loading), total tab count, and open tab list as a
  * NUL-terminated UTF-8 JSON string into *out_json.
  *
  * The caller must free *out_json with browser_app_string_free().

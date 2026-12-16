@@ -320,6 +320,73 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeActiveTabJson(
     return consume_ffi_json(env, status, out_json);
 }
 
+JNIEXPORT jint JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeSubmitOmniboxUrl(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jbyteArray raw_url
+) {
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL || raw_url == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    char *raw_url_utf8 = NULL;
+    int32_t copy_status = copy_jbyte_array_to_cstr(env, raw_url, &raw_url_utf8);
+    if (copy_status != BROWSER_APP_FFI_OK) {
+        return (jint)copy_status;
+    }
+    int32_t status = browser_app_submit_omnibox_url(ptr, raw_url_utf8);
+    free(raw_url_utf8);
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeGoBack(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle
+) {
+    (void)env;
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    return (jint)browser_app_go_back(ptr);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeGoForward(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle
+) {
+    (void)env;
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    return (jint)browser_app_go_forward(ptr);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeReloadActiveTab(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle
+) {
+    (void)env;
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    return (jint)browser_app_reload_active_tab(ptr);
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchTouchTap(
     JNIEnv *env,

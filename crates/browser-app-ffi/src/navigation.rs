@@ -273,8 +273,133 @@ pub unsafe extern "C" fn browser_app_tab_count(
     })
 }
 
-/// Serializes the active tab metadata, total tab count, and full open tab list as a UTF-8 JSON
-/// C string.
+/// Submits raw omnibox / address-bar input on the active tab, normalizing bare domains/hosts to
+/// HTTPS while preserving explicit schemes (such as `about:blank`) and enforcing
+/// [`browser_core::NavigationPolicy`] SSRF and scheme rules.
+///
+/// Returns [`FfiStatus::NullPointer`] if `handle` or `raw_url_utf8` is null,
+/// [`FfiStatus::InvalidUtf8`] if `raw_url_utf8` is not valid UTF-8, or
+/// [`FfiStatus::NavigationBlocked`] if the resolved URL is rejected by policy.
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid, exclusively borrowed pointer from
+///   [`browser_app_create`](crate::browser_app_create).
+/// - `raw_url_utf8` must be null or a valid pointer to a NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_submit_omnibox_url(
+    handle: *mut BrowserAppHandle,
+    raw_url_utf8: *const c_char,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() || raw_url_utf8.is_null() {
+            return FfiStatus::NullPointer;
+        }
+
+        // SAFETY: `raw_url_utf8` is non-null and points to a NUL-terminated C string per the safety contract.
+        let raw_url = match unsafe { read_c_str_utf8(raw_url_utf8) } {
+            Ok(url) => url,
+            Err(status) => return status,
+        };
+
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        match handle_ref.app.submit_omnibox_url(raw_url) {
+            Ok(_validated) => {
+                handle_ref.app.sync_viewport_accessibility();
+                FfiStatus::Ok
+            }
+            Err(ref err) => map_core_error(err),
+        }
+    })
+}
+
+/// Navigates the active tab one step backward in its per-tab history stack.
+///
+/// Returns [`FfiStatus::NullPointer`] if `handle` is null, or [`FfiStatus::Ok`] on success
+/// (including when the active tab is already at the start of its history stack).
+///
+/// # Safety
+///
+/// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+/// exclusively borrowed pointer returned by [`browser_app_create`](crate::browser_app_create).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_go_back(handle: *mut BrowserAppHandle) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        match handle_ref.app.go_back() {
+            Ok(Some(_url)) => {
+                handle_ref.app.sync_viewport_accessibility();
+                FfiStatus::Ok
+            }
+            Ok(None) => FfiStatus::Ok,
+            Err(ref err) => map_core_error(err),
+        }
+    })
+}
+
+/// Navigates the active tab one step forward in its per-tab history stack.
+///
+/// Returns [`FfiStatus::NullPointer`] if `handle` is null, or [`FfiStatus::Ok`] on success
+/// (including when the active tab is already at the end of its history stack).
+///
+/// # Safety
+///
+/// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+/// exclusively borrowed pointer returned by [`browser_app_create`](crate::browser_app_create).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_go_forward(handle: *mut BrowserAppHandle) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        match handle_ref.app.go_forward() {
+            Ok(Some(_url)) => {
+                handle_ref.app.sync_viewport_accessibility();
+                FfiStatus::Ok
+            }
+            Ok(None) => FfiStatus::Ok,
+            Err(ref err) => map_core_error(err),
+        }
+    })
+}
+
+/// Reloads the currently active tab, transitioning it to loading state and re-synchronizing the
+/// web engine and UI shell.
+///
+/// Returns [`FfiStatus::NullPointer`] if `handle` is null, or [`FfiStatus::Ok`] on success.
+///
+/// # Safety
+///
+/// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+/// exclusively borrowed pointer returned by [`browser_app_create`](crate::browser_app_create).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_reload_active_tab(handle: *mut BrowserAppHandle) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        match handle_ref.app.reload_active_tab() {
+            Ok(Some(_url)) => {
+                handle_ref.app.sync_viewport_accessibility();
+                FfiStatus::Ok
+            }
+            Ok(None) => FfiStatus::Ok,
+            Err(ref err) => map_core_error(err),
+        }
+    })
+}
+
+/// Serializes the active tab metadata, navigation state (`can_go_back`, `can_go_forward`,
+/// `is_loading`), total tab count, and full open tab list as a UTF-8 JSON C string.
 ///
 /// On success, writes a heap-allocated C string pointer into `out_json` that the caller must free
 /// with [`browser_app_string_free`](crate::browser_app_string_free).
@@ -305,9 +430,20 @@ pub unsafe extern "C" fn browser_app_active_tab_json(
         let handle_ref = unsafe { &*handle };
         let tabs = handle_ref.app.tabs().list_tabs();
         let active_tab = tabs.iter().find(|tab| tab.active).cloned();
+        let (can_go_back, can_go_forward, is_loading) =
+            active_tab.as_ref().map_or((false, false, false), |tab| {
+                (
+                    handle_ref.app.tabs().can_go_back(tab.id),
+                    handle_ref.app.tabs().can_go_forward(tab.id),
+                    handle_ref.app.tabs().is_tab_loading(tab.id),
+                )
+            });
         let payload = json!({
             "tab_count": tabs.len(),
             "active_tab": active_tab,
+            "can_go_back": can_go_back,
+            "can_go_forward": can_go_forward,
+            "is_loading": is_loading,
             "tabs": tabs,
         });
 

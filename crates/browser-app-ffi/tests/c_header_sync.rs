@@ -33,14 +33,15 @@ use browser_app_ffi::{
     browser_app_dispatch_pointer_click, browser_app_dispatch_touch_swipe,
     browser_app_dispatch_touch_tap, browser_app_edit_captured_media_json,
     browser_app_emergency_stop, browser_app_get_agent_translation_override_json,
-    browser_app_handle_viewport_resize, browser_app_handoff_mode, browser_app_handoff_state_json,
-    browser_app_hot_swap_mode, browser_app_inspect_file_metadata_json, browser_app_navigate_tab,
-    browser_app_open_tab, browser_app_render_viewport_rgba, browser_app_scroll_viewport,
+    browser_app_go_back, browser_app_go_forward, browser_app_handle_viewport_resize,
+    browser_app_handoff_mode, browser_app_handoff_state_json, browser_app_hot_swap_mode,
+    browser_app_inspect_file_metadata_json, browser_app_navigate_tab, browser_app_open_tab,
+    browser_app_reload_active_tab, browser_app_render_viewport_rgba, browser_app_scroll_viewport,
     browser_app_selective_copy_to_agent, browser_app_set_agent_translation_override,
     browser_app_set_media_preferences, browser_app_set_tab_context_mode,
-    browser_app_status_summary_json, browser_app_string_free, browser_app_submit_preauth_decision,
-    browser_app_submit_preauth_decision_with_message, browser_app_switch_tab,
-    browser_app_tab_context_summary_json, browser_app_tab_count,
+    browser_app_status_summary_json, browser_app_string_free, browser_app_submit_omnibox_url,
+    browser_app_submit_preauth_decision, browser_app_submit_preauth_decision_with_message,
+    browser_app_switch_tab, browser_app_tab_context_summary_json, browser_app_tab_count,
     browser_app_update_viewport_geometry_json,
 };
 
@@ -92,6 +93,12 @@ fn c_header_declares_all_exported_symbols_and_constants() {
     let _close_tab: unsafe extern "C" fn(*mut BrowserAppHandle, u64) -> i32 = browser_app_close_tab;
     let _tab_count: unsafe extern "C" fn(*const BrowserAppHandle, *mut u64) -> i32 =
         browser_app_tab_count;
+    let _submit_omnibox: unsafe extern "C" fn(*mut BrowserAppHandle, *const c_char) -> i32 =
+        browser_app_submit_omnibox_url;
+    let _go_back: unsafe extern "C" fn(*mut BrowserAppHandle) -> i32 = browser_app_go_back;
+    let _go_forward: unsafe extern "C" fn(*mut BrowserAppHandle) -> i32 = browser_app_go_forward;
+    let _reload_active: unsafe extern "C" fn(*mut BrowserAppHandle) -> i32 =
+        browser_app_reload_active_tab;
     let _active_tab: unsafe extern "C" fn(*const BrowserAppHandle, *mut *mut c_char) -> i32 =
         browser_app_active_tab_json;
     let _touch_tap: unsafe extern "C" fn(
@@ -232,6 +239,10 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         "int32_t browser_app_switch_tab(",
         "int32_t browser_app_close_tab(",
         "int32_t browser_app_tab_count(",
+        "int32_t browser_app_submit_omnibox_url(",
+        "int32_t browser_app_go_back(BrowserAppHandle *handle);",
+        "int32_t browser_app_go_forward(BrowserAppHandle *handle);",
+        "int32_t browser_app_reload_active_tab(BrowserAppHandle *handle);",
         "int32_t browser_app_active_tab_json(",
         "int32_t browser_app_dispatch_touch_tap(",
         "int32_t browser_app_dispatch_touch_swipe(",

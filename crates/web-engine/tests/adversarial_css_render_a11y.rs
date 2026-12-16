@@ -535,6 +535,7 @@ fn visual_styles_add_zero_token_and_hash_overhead_and_zero_serialized_json_overh
             font_weight: 700,
             text_align: CssTextAlign::Center,
             opacity: 0.85,
+            padding: 8.0,
         },
     );
     styled.rebuild_hash_cache();
@@ -665,6 +666,7 @@ fn rasterizer_handles_extreme_viewports_overlapping_rounded_borders_opacity_and_
                 font_weight: 700,
                 text_align: CssTextAlign::Center,
                 opacity: 1.0,
+                padding: 4.0,
             },
         ),
         (
@@ -687,6 +689,7 @@ fn rasterizer_handles_extreme_viewports_overlapping_rounded_borders_opacity_and_
                 font_weight: 600,
                 text_align: CssTextAlign::Right,
                 opacity: 0.5,
+                padding: 6.0,
             },
         ),
         (
@@ -725,6 +728,7 @@ fn rasterizer_handles_extreme_viewports_overlapping_rounded_borders_opacity_and_
                 font_weight: u16::MAX,
                 text_align: CssTextAlign::Left,
                 opacity: f32::NAN,
+                padding: f32::NAN,
             },
         ),
         (

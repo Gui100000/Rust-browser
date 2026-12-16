@@ -107,10 +107,25 @@ fn rasterize_rgba_vector_with_contexts(
     ctx.set_paint(rgba_to_color(CANVAS_BG_RGBA));
     ctx.fill_rect(&Rect::new(0.0, 0.0, viewport_w, viewport_h));
 
+    // Identify mixed inline text blocks so their composed text is painted once without
+    // dropping direct text nodes or stacking/overpainting inline phrasing children.
+    let mut composed_inline_blocks = HashSet::new();
+    let mut suppressed_inline_nodes = HashSet::new();
+    for node in graph.nodes.values() {
+        if paints_composed_inline_block(graph, node) {
+            composed_inline_blocks.insert(node.id);
+            collect_descendant_ids(graph, node, &mut suppressed_inline_nodes);
+        }
+    }
+
     // Draw semantic nodes in deterministic NodeId order.
     for node in graph.nodes.values() {
+        if suppressed_inline_nodes.contains(&node.id) {
+            continue;
+        }
         let visual = graph.visual_style(node.id).copied().unwrap_or_default();
-        let paint_text = should_paint_node_text(graph, node);
+        let paint_text =
+            composed_inline_blocks.contains(&node.id) || should_paint_node_text(graph, node);
         draw_semantic_node_vector(
             &mut ctx,
             &mut resources,
@@ -257,6 +272,126 @@ const fn role_text_color(role: &AriaRole) -> [u8; 4] {
     }
 }
 
+/// Returns `true` only for interactive form controls and callout/code containers that should
+/// receive a subtle default fill and border when CSS does not specify an explicit background or
+/// border. Prose, structural landmarks, headings, lists, and links remain clean/transparent.
+const fn role_has_default_box_paint(role: &AriaRole) -> bool {
+    matches!(
+        role,
+        AriaRole::Button
+            | AriaRole::TextBox
+            | AriaRole::ComboBox
+            | AriaRole::CheckBox
+            | AriaRole::Radio
+            | AriaRole::Tab
+            | AriaRole::CodeBlock
+            | AriaRole::Dialog
+            | AriaRole::Alert
+    )
+}
+
+/// Returns modest default `(pad_x, pad_y)` inner padding in logical CSS pixels for a role so
+/// button labels, inputs, and code blocks have breathing room even when CSS omits `padding`.
+const fn role_inner_padding(role: &AriaRole) -> (f64, f64) {
+    match role {
+        AriaRole::Button | AriaRole::Tab => (10.0, 6.0),
+        AriaRole::TextBox | AriaRole::ComboBox => (8.0, 6.0),
+        AriaRole::CodeBlock => (12.0, 8.0),
+        AriaRole::Dialog | AriaRole::Alert => (10.0, 8.0),
+        _ => (2.0, 2.0),
+    }
+}
+
+/// Returns `true` for text-bearing block roles that may contain mixed direct text + phrasing spans.
+const fn is_text_bearing_block_role(role: &AriaRole) -> bool {
+    matches!(
+        role,
+        AriaRole::Paragraph | AriaRole::ListItem | AriaRole::Heading | AriaRole::Cell
+    )
+}
+
+/// Returns `true` for inline phrasing roles that flow inside a text-bearing block element.
+const fn is_phrasing_child_role(role: &AriaRole) -> bool {
+    matches!(
+        role,
+        AriaRole::Generic | AriaRole::Link | AriaRole::CodeBlock
+    )
+}
+
+/// Collects all descendant [`NodeId`]s of `root` into `out`, guarded against cycles.
+fn collect_descendant_ids(graph: &SemanticGraph, root: &SemanticNode, out: &mut HashSet<NodeId>) {
+    let mut visited = HashSet::new();
+    visited.insert(root.id);
+    let mut stack: Vec<NodeId> = root.children.clone();
+    while let Some(child_id) = stack.pop() {
+        if !visited.insert(child_id) {
+            continue;
+        }
+        out.insert(child_id);
+        if let Some(child) = graph.nodes.get(&child_id) {
+            stack.extend(child.children.iter().copied());
+        }
+    }
+}
+
+/// Returns `true` when `node` is a text-bearing block containing mixed direct text + phrasing
+/// inline children (or multiple phrasing inline children), so we should paint `node.text` cleanly
+/// as a single flowing run and suppress redundant inline child nodes.
+///
+/// A block wrapping a single `Link` whose text equals `node.text` (e.g., `<h2><a>Title</a></h2>`)
+/// returns `false` so the `Link` paints with link styling and underline.
+fn paints_composed_inline_block(graph: &SemanticGraph, node: &SemanticNode) -> bool {
+    if node.is_hidden() || !is_text_bearing_block_role(&node.role) || node.children.is_empty() {
+        return false;
+    }
+    let parent_text = node.text.trim();
+    if parent_text.is_empty() {
+        return false;
+    }
+
+    let mut visited = HashSet::new();
+    visited.insert(node.id);
+    let mut stack: Vec<NodeId> = node.children.clone();
+    let mut visible_text_children = 0usize;
+    let mut single_text_child: Option<&SemanticNode> = None;
+
+    while let Some(child_id) = stack.pop() {
+        if !visited.insert(child_id) {
+            continue;
+        }
+        let Some(child) = graph.nodes.get(&child_id) else {
+            continue;
+        };
+        if child.is_hidden() {
+            continue;
+        }
+        if !is_phrasing_child_role(&child.role) {
+            return false;
+        }
+        if !child.text.trim().is_empty() {
+            visible_text_children += 1;
+            if visible_text_children == 1 {
+                single_text_child = Some(child);
+            } else {
+                single_text_child = None;
+            }
+        }
+        stack.extend(child.children.iter().copied());
+    }
+
+    if visible_text_children == 0 {
+        return false;
+    }
+    if visible_text_children == 1
+        && let Some(only_child) = single_text_child
+        && only_child.text.trim() == parent_text
+    {
+        return false;
+    }
+
+    true
+}
+
 /// Returns the logical CSS corner radius for a semantic node's vector box.
 const fn role_corner_radius(role: &AriaRole) -> f64 {
     match role {
@@ -339,7 +474,7 @@ fn shape_text(
     builder.push_default(StyleProperty::FontFamily(FontFamily::Single(
         FontFamilyName::Generic(GenericFamily::SansSerif),
     )));
-    builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(1.2)));
+    builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(1.4)));
     let mut layout = builder.build(text);
     layout.set_alignment(map_text_align(text_align), AlignmentOptions::default());
     layout.break_all_lines(max_advance);
@@ -350,6 +485,9 @@ fn shape_text(
 ///
 /// When `synthetic_bold_offset_px > 0.0`, renders a slight horizontal emboldening pass so
 /// `font-weight: bold` (`>= 600`) remains visually distinct with the single embedded regular TTF.
+/// When `underline` is `true`, draws a clean underline beneath each shaped glyph run (used for
+/// `AriaRole::Link` instead of a wireframe box).
+#[allow(clippy::too_many_arguments)]
 fn draw_shaped_layout(
     ctx: &mut RenderContext,
     resources: &mut Resources,
@@ -358,6 +496,7 @@ fn draw_shaped_layout(
     origin_y: f32,
     color: [u8; 4],
     synthetic_bold_offset_px: f32,
+    underline: bool,
 ) {
     if color[3] == 0 {
         return;
@@ -367,7 +506,8 @@ fn draw_shaped_layout(
         for item in line.items() {
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                 let run = glyph_run.run();
-                let mut pen_x = origin_x + glyph_run.offset();
+                let run_start_x = origin_x + glyph_run.offset();
+                let mut pen_x = run_start_x;
                 let baseline_y = origin_y + glyph_run.baseline();
                 let glyphs: Vec<Glyph> = glyph_run
                     .glyphs()
@@ -409,6 +549,17 @@ fn draw_shaped_layout(
                             .hint(true)
                             .fill_glyphs(glyphs.into_iter());
                     }
+                    if underline && pen_x > run_start_x {
+                        let fs = f64::from(run.font_size());
+                        let thickness = (fs * 0.075).clamp(1.0, 2.0);
+                        let underline_y = f64::from(baseline_y) + (fs * 0.14).max(1.5);
+                        ctx.fill_rect(&Rect::new(
+                            f64::from(run_start_x),
+                            underline_y,
+                            f64::from(pen_x),
+                            underline_y + thickness,
+                        ));
+                    }
                 }
             }
         }
@@ -448,10 +599,11 @@ fn draw_semantic_node_vector(
 
     let (role_fill, role_border) = role_palette(&node.role);
     let explicit_box = visual.has_explicit_box_paint();
+    let use_default_box = !explicit_box && role_has_default_box_paint(&node.role);
 
     let fill_rgba = if let Some(bg) = visual.background_color {
         Some(apply_opacity(bg, opacity))
-    } else if !explicit_box {
+    } else if use_default_box {
         Some(apply_opacity(role_fill, opacity))
     } else {
         None
@@ -463,7 +615,7 @@ fn draw_semantic_node_vector(
         Some((apply_opacity(color, opacity), stroke_w))
     } else if let Some(bc) = visual.border_color {
         Some((apply_opacity(bc, opacity), 1.0))
-    } else if !explicit_box {
+    } else if use_default_box {
         Some((apply_opacity(role_border, opacity), 1.0))
     } else {
         None
@@ -471,7 +623,7 @@ fn draw_semantic_node_vector(
 
     let raw_radius = if visual.border_radius.is_finite() && visual.border_radius > 0.0 {
         f64::from(visual.border_radius)
-    } else if !explicit_box {
+    } else if use_default_box {
         role_corner_radius(&node.role)
     } else {
         0.0
@@ -519,8 +671,14 @@ fn draw_semantic_node_vector(
     }
 
     let border_inset = border_paint.map_or(0.0, |(_, w)| w * 0.5);
-    let pad_x = (4.0 + border_inset).min(rect.width() * 0.25);
-    let pad_y = (2.0 + border_inset).min(rect.height() * 0.25);
+    let css_pad = if visual.padding.is_finite() && visual.padding > 0.0 {
+        f64::from(visual.padding)
+    } else {
+        0.0
+    };
+    let (role_pad_x, role_pad_y) = role_inner_padding(&node.role);
+    let pad_x = (css_pad.max(role_pad_x) + border_inset).min(rect.width() * 0.35);
+    let pad_y = (css_pad.max(role_pad_y) + border_inset).min(rect.height() * 0.35);
     let inner_w = (rect.width() - pad_x * 2.0).max(1.0) as f32;
     let base_font_size = visual
         .font_size
@@ -532,6 +690,7 @@ fn draw_semantic_node_vector(
         opacity,
     );
     let synthetic_bold = if visual.font_weight >= 600 { 0.55 } else { 0.0 };
+    let underline = node.role == AriaRole::Link;
 
     let layout = shape_text(
         font_cx,
@@ -551,6 +710,7 @@ fn draw_semantic_node_vector(
         (rect.y0 + pad_y) as f32,
         text_color,
         synthetic_bold,
+        underline,
     );
     ctx.pop_clip();
 }
@@ -625,6 +785,7 @@ fn draw_som_item_vector(
         (badge_rect.y0 + pad_y) as f32,
         WHITE_RGBA,
         0.0,
+        false,
     );
     ctx.pop_clip();
 

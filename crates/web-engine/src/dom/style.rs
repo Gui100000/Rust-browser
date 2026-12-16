@@ -146,6 +146,9 @@ pub struct NodeVisualStyle {
     /// Computed element opacity multiplier (`0.0..=1.0`).
     #[serde(default = "default_opacity")]
     pub opacity: f32,
+    /// Computed uniform inner padding in logical CSS pixels (`0.0..=512.0`).
+    #[serde(default)]
+    pub padding: f32,
 }
 
 impl Default for NodeVisualStyle {
@@ -160,6 +163,7 @@ impl Default for NodeVisualStyle {
             font_weight: DEFAULT_FONT_WEIGHT,
             text_align: CssTextAlign::Left,
             opacity: DEFAULT_OPACITY,
+            padding: 0.0,
         }
     }
 }
@@ -267,6 +271,7 @@ impl ComputedStyle {
             font_weight: self.font_weight,
             text_align: self.text_align,
             opacity: self.opacity,
+            padding: self.padding_px,
         }
     }
     /// Returns `true` when `font-family` indicates a monospace/code font.

@@ -26,7 +26,8 @@
     "docs/adr/0002-four-channel-bundle-contract.md",
     "docs/adr/0003-pure-rust-policy-and-exception-registry.md",
     "docs/adr/0004-gui-gpu-stack-alignment.md",
-    "docs/adr/0005-tls-crypto-provider-policy.md"
+    "docs/adr/0005-tls-crypto-provider-policy.md",
+    "docs/adr/0006-live-transport-and-orchestrator-contract.md"
   ],
   "pure_rust_policy": {
     "zero_sys_crates_default": true,

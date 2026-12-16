@@ -779,8 +779,9 @@ mod gui_wgpu_tests {
         );
 
         // 2. Omnibox draft + submit via shell and rendered reflection.
+        let committed_secure = shell.url_bar().is_secure;
         shell.set_url_bar_draft("https://docs.rs/egui");
-        assert!(shell.url_bar().is_secure);
+        assert_eq!(shell.url_bar().is_secure, committed_secure);
         assert_eq!(
             shell.submit_url_bar(),
             Some(BrowserControlCommand::NavigateToUrl {

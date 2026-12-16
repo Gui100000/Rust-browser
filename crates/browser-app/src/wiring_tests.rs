@@ -349,14 +349,14 @@ fn engine_navigation_syncs_across_navigate_back_forward_reload_and_activate_tab(
         "https://beta.example.org"
     );
 
-    // reload_active_tab drives engine navigation and keeps loading flag true.
+    // reload_active_tab drives engine navigation and clears loading flag when synchronous load completes.
     let reloaded = app.reload_active_tab().expect("reload succeeds");
     assert_eq!(reloaded.as_deref(), Some("https://beta.example.org"));
     assert_eq!(
         app.orchestrator().engine().current_url(),
         "https://beta.example.org"
     );
-    assert!(app.tabs().is_tab_loading(first_tab));
+    assert!(!app.tabs().is_tab_loading(first_tab));
 
     // Opening a second tab and activating tabs syncs PureRustWebEngine to the activated tab URL.
     let second_tab = app

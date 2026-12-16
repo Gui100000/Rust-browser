@@ -1031,7 +1031,7 @@ fn omnibox_submission_history_back_forward_reload_and_active_tab_flags() {
     assert_eq!(after_forward["can_go_back"], true);
     assert_eq!(after_forward["can_go_forward"], false);
 
-    // Reload active tab -> transitions is_loading to true while keeping URL intact.
+    // Reload active tab -> completes synchronously and clears is_loading while keeping URL intact.
     assert_eq!(
         unsafe { browser_app_reload_active_tab(handle) },
         FfiStatus::Ok as i32
@@ -1042,7 +1042,7 @@ fn omnibox_submission_history_back_forward_reload_and_active_tab_flags() {
     );
     let after_reload = take_json(json_ptr);
     assert_eq!(after_reload["active_tab"]["url"], "about:blank");
-    assert_eq!(after_reload["is_loading"], true);
+    assert_eq!(after_reload["is_loading"], false);
     assert_eq!(after_reload["can_go_back"], true);
     assert_eq!(after_reload["can_go_forward"], false);
 

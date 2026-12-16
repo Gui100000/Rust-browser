@@ -67,6 +67,90 @@ pub enum EngineError {
     TranslationError(String),
 }
 
+impl EngineError {
+    /// Returns `true` when this error represents a security policy, SSRF, HTTPS-downgrade,
+    /// scheme, or content-blocker denial rather than a transport or rendering failure.
+    #[must_use]
+    pub fn is_policy_block(&self) -> bool {
+        match self {
+            Self::RequestBlocked { .. } => true,
+            Self::NavigationFailed { url, reason } => {
+                let lower = reason.to_ascii_lowercase();
+                if url == "<redacted>" && !lower.starts_with("failed to read local file") {
+                    return true;
+                }
+                lower.contains("navigation policy")
+                    || lower.contains("content blocker")
+                    || lower.contains("blocked by policy")
+                    || lower.contains("disabled by policy")
+                    || lower.contains("forbidden")
+                    || lower.contains("disallowed scheme")
+                    || lower.contains("ssrf")
+                    || lower.contains("downgrade redirect")
+                    || lower.contains("must remain an allowed http:// or https://")
+            }
+            Self::ScriptError(_) | Self::WasmError(_) | Self::TranslationError(_) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod error_classification_tests {
+    use super::EngineError;
+
+    #[test]
+    fn classifies_policy_blocks_distinct_from_transport_failures() {
+        assert!(
+            EngineError::RequestBlocked {
+                url: "https://ads.example".to_owned(),
+                rule: "||ads.example^".to_owned(),
+            }
+            .is_policy_block()
+        );
+        assert!(
+            EngineError::NavigationFailed {
+                url: "<redacted>".to_owned(),
+                reason: "URL targets a forbidden private, loopback, or link-local IP address"
+                    .to_owned(),
+            }
+            .is_policy_block()
+        );
+        assert!(
+            EngineError::NavigationFailed {
+                url: "http://downgraded.example".to_owned(),
+                reason: "HTTPS-to-HTTP downgrade redirect is blocked by navigation policy"
+                    .to_owned(),
+            }
+            .is_policy_block()
+        );
+        assert!(
+            EngineError::NavigationFailed {
+                url: "https://tracker.example".to_owned(),
+                reason: "blocked by content blocker (||tracker.example^)".to_owned(),
+            }
+            .is_policy_block()
+        );
+
+        assert!(
+            !EngineError::NavigationFailed {
+                url: "https://unreachable.example".to_owned(),
+                reason: "connection timed out".to_owned(),
+            }
+            .is_policy_block()
+        );
+        assert!(
+            !EngineError::NavigationFailed {
+                url: "<redacted>".to_owned(),
+                reason: "failed to read local file: permission denied".to_owned(),
+            }
+            .is_policy_block()
+        );
+        assert!(!EngineError::ScriptError("syntax error".to_owned()).is_policy_block());
+        assert!(!EngineError::WasmError("invalid magic".to_owned()).is_policy_block());
+        assert!(!EngineError::TranslationError("timeout".to_owned()).is_policy_block());
+    }
+}
+
 /// Canonical error type alias for the `web-engine` crate.
 pub type WebEngineError = EngineError;
 

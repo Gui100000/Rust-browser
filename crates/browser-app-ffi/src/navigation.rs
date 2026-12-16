@@ -3,7 +3,8 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use browser_core::{TabId, TabManager};
+use browser_app::AgentError;
+use browser_core::{CoreError, TabId, TabManager, redact_sensitive_text};
 use serde_json::json;
 
 use crate::string_ffi::{read_c_str_utf8, write_json_string};
@@ -25,8 +26,8 @@ fn escape_html_text(input: &str) -> String {
 }
 
 fn build_network_error_html(url: &str, reason: &str) -> String {
-    let safe_url = escape_html_text(url);
-    let safe_reason = escape_html_text(reason);
+    let safe_url = escape_html_text(&redact_sensitive_text(url));
+    let safe_reason = escape_html_text(&redact_sensitive_text(reason));
     format!(
         "<html><head><title>Unable to load page</title></head><body>\
          <main><h1>Unable to load page</h1>\
@@ -35,9 +36,16 @@ fn build_network_error_html(url: &str, reason: &str) -> String {
     )
 }
 
-fn is_policy_block_error(err_message: &str) -> bool {
-    let lower = err_message.to_ascii_lowercase();
-    lower.contains("blocked") || lower.contains("navigationblocked") || lower.contains("ssrf")
+fn is_policy_block_agent_error(err: &AgentError) -> bool {
+    match err {
+        AgentError::NavigationBlocked(_)
+        | AgentError::TaintDenied(_)
+        | AgentError::HookBlocked(_)
+        | AgentError::RightsOptOutBlocked { .. }
+        | AgentError::Core(CoreError::NavigationBlocked(_)) => true,
+        AgentError::Engine(engine_err) => engine_err.is_policy_block(),
+        _ => false,
+    }
 }
 
 /// Opens a new tab after validating `url_utf8` against the active navigation/SSRF policy.
@@ -77,20 +85,36 @@ pub unsafe extern "C" fn browser_app_open_tab(
 
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        match handle_ref.app.open_tab(url) {
+        match handle_ref.app.open_tab_without_engine_sync(url) {
             Ok(tab_id @ TabId(id)) => {
-                if let Err(err) = handle_ref
+                match handle_ref
                     .app
                     .orchestrator_mut()
                     .navigate_human(url, Some(tab_id))
                 {
-                    let err_msg = err.to_string();
-                    if !is_policy_block_error(&err_msg) {
+                    Ok(final_url) => {
+                        if !final_url.is_empty()
+                            && final_url != url
+                            && let Err(ref err) =
+                                handle_ref.app.update_tab_url_and_sync(tab_id, &final_url)
+                        {
+                            let _ = handle_ref.app.close_tab(tab_id);
+                            handle_ref.app.sync_viewport_accessibility();
+                            return map_core_error(err);
+                        }
+                    }
+                    Err(err) => {
+                        if is_policy_block_agent_error(&err) {
+                            let _ = handle_ref.app.close_tab(tab_id);
+                            handle_ref.app.sync_viewport_accessibility();
+                            return FfiStatus::NavigationBlocked;
+                        }
+                        let err_msg = err.to_string();
                         let fallback_html = build_network_error_html(url, &err_msg);
                         handle_ref
                             .app
                             .web_engine_mut()
-                            .load_html(url, &fallback_html);
+                            .load_html("about:error", &fallback_html);
                     }
                 }
                 handle_ref.app.sync_viewport_accessibility();
@@ -146,23 +170,33 @@ pub unsafe extern "C" fn browser_app_navigate_tab(
             Err(ref err) => return map_core_error(err),
         };
 
-        if let Err(err) = handle_ref
+        let committed_url = match handle_ref
             .app
             .orchestrator_mut()
             .navigate_human(validated.as_str(), Some(target_id))
         {
-            let err_msg = err.to_string();
-            if is_policy_block_error(&err_msg) {
-                return FfiStatus::NavigationBlocked;
+            Ok(final_url) => {
+                if final_url.is_empty() {
+                    validated.into_inner()
+                } else {
+                    final_url
+                }
             }
-            let error_html = build_network_error_html(validated.as_str(), &err_msg);
-            handle_ref
-                .app
-                .web_engine_mut()
-                .load_html(validated.as_str(), &error_html);
-        }
+            Err(err) => {
+                if is_policy_block_agent_error(&err) {
+                    return FfiStatus::NavigationBlocked;
+                }
+                let err_msg = err.to_string();
+                let error_html = build_network_error_html(validated.as_str(), &err_msg);
+                handle_ref
+                    .app
+                    .web_engine_mut()
+                    .load_html("about:error", &error_html);
+                validated.into_inner()
+            }
+        };
 
-        if let Err(ref err) = handle_ref.app.navigate_tab(target_id, validated.as_str()) {
+        if let Err(ref err) = handle_ref.app.navigate_tab(target_id, committed_url) {
             return map_core_error(err);
         }
         handle_ref.app.sync_viewport_accessibility();
@@ -189,18 +223,20 @@ pub unsafe extern "C" fn browser_app_switch_tab(handle: *mut BrowserAppHandle, t
         let target_id = TabId(tab_id);
         match handle_ref.app.activate_tab_with_engine_result(target_id) {
             Ok(engine_result) => {
-                if let Err(err) = engine_result {
+                if let Err(err) = engine_result
+                    && !err.is_policy_block()
+                    && let Some(url) = handle_ref
+                        .app
+                        .tabs()
+                        .get_tab(target_id)
+                        .map(|tab| tab.url.clone())
+                {
                     let err_msg = err.to_string();
-                    if !is_policy_block_error(&err_msg)
-                        && let Some(url) = handle_ref
-                            .app
-                            .tabs()
-                            .get_tab(target_id)
-                            .map(|tab| tab.url.clone())
-                    {
-                        let error_html = build_network_error_html(&url, &err_msg);
-                        handle_ref.app.web_engine_mut().load_html(&url, &error_html);
-                    }
+                    let error_html = build_network_error_html(&url, &err_msg);
+                    handle_ref
+                        .app
+                        .web_engine_mut()
+                        .load_html("about:error", &error_html);
                 }
                 handle_ref.app.sync_viewport_accessibility();
                 FfiStatus::Ok
@@ -450,4 +486,272 @@ pub unsafe extern "C" fn browser_app_active_tab_json(
         // SAFETY: `out_json` was verified non-null and writable.
         unsafe { write_json_string(serde_json::to_string(&payload), out_json) }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::ffi::{CStr, CString};
+    use std::ptr;
+    use std::sync::{Arc, Mutex};
+
+    use browser_app::{
+        HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
+        WebEngineBackend,
+    };
+    use browser_core::{BrowserConfig, TabManager, ViewportSize};
+
+    use super::*;
+    use crate::types::BrowserAppHandle;
+    use crate::{BROWSER_APP_ORIENTATION_PORTRAIT, browser_app_destroy, browser_app_string_free};
+
+    #[derive(Clone)]
+    enum RouteOutcome {
+        Html { final_url: String, body: String },
+        Err(HttpFetchError),
+    }
+
+    struct MockFfiFetcher {
+        routes: Mutex<BTreeMap<String, RouteOutcome>>,
+    }
+
+    impl MockFfiFetcher {
+        fn new() -> Self {
+            Self {
+                routes: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn set_html(&self, url: &str, final_url: &str, body: &str) {
+            self.routes.lock().expect("routes").insert(
+                url.to_owned(),
+                RouteOutcome::Html {
+                    final_url: final_url.to_owned(),
+                    body: body.to_owned(),
+                },
+            );
+        }
+
+        fn set_error(&self, url: &str, err: HttpFetchError) {
+            self.routes
+                .lock()
+                .expect("routes")
+                .insert(url.to_owned(), RouteOutcome::Err(err));
+        }
+    }
+
+    impl HttpFetcher for MockFfiFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            let outcome = self
+                .routes
+                .lock()
+                .expect("routes")
+                .get(&request.url)
+                .cloned()
+                .unwrap_or_else(|| {
+                    RouteOutcome::Err(HttpFetchError::DnsResolutionFailed {
+                        redacted_url: request.url.clone(),
+                        reason: "unmapped route".to_owned(),
+                    })
+                });
+            match outcome {
+                RouteOutcome::Html { final_url, body } => Ok(HttpResponse {
+                    metadata: HttpResponseMetadata {
+                        final_url,
+                        status_code: 200,
+                        content_type: Some("text/html; charset=utf-8".to_owned()),
+                        content_language: None,
+                        x_robots_tag: None,
+                        tdm_reservation: None,
+                        tdm_policy: None,
+                        headers: BTreeMap::new(),
+                        raw_headers: Vec::new(),
+                    },
+                    body: body.into_bytes(),
+                }),
+                RouteOutcome::Err(err) => Err(err),
+            }
+        }
+    }
+
+    fn make_handle_with_fetcher(
+        config: BrowserConfig,
+        fetcher: Arc<dyn HttpFetcher>,
+    ) -> *mut BrowserAppHandle {
+        let mut app = browser_app::BrowserApp::new(
+            browser_app::AppHostTarget::Android,
+            config,
+            ViewportSize::new(412, 915, 2.5),
+        );
+        app.with_http_fetcher(fetcher);
+        Box::into_raw(Box::new(BrowserAppHandle {
+            app,
+            tab_translation_overrides: BTreeMap::new(),
+            orientation: BROWSER_APP_ORIENTATION_PORTRAIT,
+            accessibility_snapshot_revision: 0,
+        }))
+    }
+
+    fn read_active_tab_json(handle: *const BrowserAppHandle) -> serde_json::Value {
+        let mut out_json: *mut c_char = ptr::null_mut();
+        let status = unsafe { browser_app_active_tab_json(handle, &mut out_json) };
+        assert_eq!(status, FfiStatus::Ok as i32);
+        assert!(!out_json.is_null());
+        let text = unsafe { CStr::from_ptr(out_json) }
+            .to_str()
+            .expect("utf-8 json")
+            .to_owned();
+        assert_eq!(
+            unsafe { browser_app_string_free(out_json) },
+            FfiStatus::Ok as i32
+        );
+        serde_json::from_str(&text).expect("valid json")
+    }
+
+    #[test]
+    fn open_tab_rolls_back_and_returns_navigation_blocked_on_runtime_policy_block() {
+        let fetcher = Arc::new(MockFfiFetcher::new());
+        // Runtime HTTPS-to-HTTP downgrade redirect is blocked by EngineNavigationPolicy.
+        fetcher.set_html(
+            "https://downgrade.example/start",
+            "http://downgrade.example/insecure",
+            "<html><head><title>Insecure</title></head><body><h1>Insecure</h1></body></html>",
+        );
+
+        let handle = make_handle_with_fetcher(
+            BrowserConfig::default(),
+            Arc::clone(&fetcher) as Arc<dyn HttpFetcher>,
+        );
+        let initial_count = unsafe { (&*handle).app.tabs().list_tabs().len() };
+
+        let url = CString::new("https://downgrade.example/start").expect("cstr");
+        let mut out_tab_id: u64 = 999;
+        let status = unsafe { browser_app_open_tab(handle, url.as_ptr(), &mut out_tab_id) };
+        assert_eq!(status, FfiStatus::NavigationBlocked as i32);
+        assert_eq!(out_tab_id, 0);
+        assert_eq!(
+            unsafe { (&*handle).app.tabs().list_tabs().len() },
+            initial_count,
+            "policy-blocked open_tab must roll back the newly created tab"
+        );
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn open_tab_and_navigate_tab_commit_post_redirect_final_url_and_sync_ui() {
+        let fetcher = Arc::new(MockFfiFetcher::new());
+        fetcher.set_html(
+            "https://open-src.example/start",
+            "http://open-dest.example/final",
+            "<html><head><title>Open Dest</title></head><body><h1>Open Dest</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://nav-src.example/start",
+            "http://nav-dest.example/final",
+            "<html><head><title>Nav Dest</title></head><body><h1>Nav Dest</h1></body></html>",
+        );
+
+        let mut config = BrowserConfig::default();
+        config.navigation.block_https_downgrades = false;
+        let handle = make_handle_with_fetcher(config, Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+        let open_url = CString::new("https://open-src.example/start").expect("cstr");
+        let mut tab_id: u64 = 0;
+        assert_eq!(
+            unsafe { browser_app_open_tab(handle, open_url.as_ptr(), &mut tab_id) },
+            FfiStatus::Ok as i32
+        );
+        assert_ne!(tab_id, 0);
+
+        let after_open = read_active_tab_json(handle);
+        assert_eq!(
+            after_open["active_tab"]["url"],
+            "http://open-dest.example/final"
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.ui().url_bar().value.as_str() },
+            "http://open-dest.example/final"
+        );
+        assert!(unsafe { !(&*handle).app.ui().url_bar().is_secure });
+
+        let nav_url = CString::new("https://nav-src.example/start").expect("cstr");
+        assert_eq!(
+            unsafe { browser_app_navigate_tab(handle, tab_id, nav_url.as_ptr()) },
+            FfiStatus::Ok as i32
+        );
+        let after_nav = read_active_tab_json(handle);
+        assert_eq!(
+            after_nav["active_tab"]["url"],
+            "http://nav-dest.example/final"
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.ui().url_bar().value.as_str() },
+            "http://nav-dest.example/final"
+        );
+        assert!(unsafe { !(&*handle).app.ui().url_bar().is_secure });
+
+        // Close all tabs -> engine resets cleanly to about:blank.
+        let tab_ids: Vec<u64> = unsafe {
+            (&*handle)
+                .app
+                .tabs()
+                .list_tabs()
+                .into_iter()
+                .map(|t| t.id.0)
+                .collect()
+        };
+        for id in tab_ids {
+            assert_eq!(
+                unsafe { browser_app_close_tab(handle, id) },
+                FfiStatus::Ok as i32
+            );
+        }
+        assert_eq!(
+            unsafe { (&*handle).app.web_engine().current_url() },
+            "about:blank"
+        );
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn transport_failure_renders_escaped_redacted_error_page_at_about_error() {
+        let fetcher = Arc::new(MockFfiFetcher::new());
+        fetcher.set_error(
+            "https://offline.example/page?access_token=top_secret_xyz",
+            HttpFetchError::DnsResolutionFailed {
+                redacted_url: "https://offline.example/page".to_owned(),
+                reason: "connection reset <script>alert(1)</script>".to_owned(),
+            },
+        );
+
+        let handle = make_handle_with_fetcher(
+            BrowserConfig::default(),
+            Arc::clone(&fetcher) as Arc<dyn HttpFetcher>,
+        );
+        let url =
+            CString::new("https://offline.example/page?access_token=top_secret_xyz").expect("cstr");
+        let mut tab_id: u64 = 0;
+        assert_eq!(
+            unsafe { browser_app_open_tab(handle, url.as_ptr(), &mut tab_id) },
+            FfiStatus::Ok as i32
+        );
+        assert_ne!(tab_id, 0);
+        assert_eq!(
+            unsafe { (&*handle).app.web_engine().current_url() },
+            "about:error"
+        );
+        let graph = unsafe { (&*handle).app.web_engine().extract_semantic_graph() };
+        assert_eq!(graph.title, "Unable to load page");
+        let text: String = graph
+            .nodes
+            .values()
+            .map(|n| n.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!text.contains("top_secret_xyz"));
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
 }

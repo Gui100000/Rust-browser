@@ -31,6 +31,10 @@ pub enum CoreError {
     #[error("navigation blocked by policy: {0}")]
     NavigationBlocked(String),
 
+    /// Navigation failed due to a transport, content-loading, or rendering error.
+    #[error("navigation failed: {0}")]
+    NavigationFailed(String),
+
     /// Failed to parse a `SKILL.md` manifest or frontmatter block.
     #[error("skill parse error: {0}")]
     SkillParseError(String),
@@ -57,5 +61,20 @@ mod tests {
             assert_eq!(formatted, format!("tab {} not found", id.0));
             assert!(!formatted.contains("TabId("));
         }
+    }
+
+    #[test]
+    fn navigation_failed_is_distinct_from_navigation_blocked() {
+        let blocked = CoreError::NavigationBlocked("loopback target".to_owned());
+        let failed = CoreError::NavigationFailed("connection timed out".to_owned());
+        assert_ne!(blocked, failed);
+        assert_eq!(
+            blocked.to_string(),
+            "navigation blocked by policy: loopback target"
+        );
+        assert_eq!(
+            failed.to_string(),
+            "navigation failed: connection timed out"
+        );
     }
 }

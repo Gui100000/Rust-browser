@@ -65,11 +65,10 @@ impl HeadlessUiShell {
         self.publish_accessibility_snapshot();
     }
 
-    /// Updates the omnibox draft text before submission.
+    /// Updates the omnibox draft text before submission without modifying the committed
+    /// `url_bar.is_secure` indicator.
     pub fn set_url_bar_draft(&mut self, value: impl Into<String>) {
-        let text = value.into();
-        self.url_bar.is_secure = text.starts_with("https://");
-        self.url_bar.value = text;
+        self.url_bar.value = value.into();
         self.publish_accessibility_snapshot();
     }
 
@@ -85,10 +84,10 @@ impl HeadlessUiShell {
         Some(cmd)
     }
 
-    /// Sets the omnibox text to `url` and queues [`BrowserControlCommand::NavigateToUrl`].
+    /// Sets the omnibox text to `url` and queues [`BrowserControlCommand::NavigateToUrl`]
+    /// without prematurely flipping the committed `url_bar.is_secure` indicator.
     pub fn navigate_to_url(&mut self, url: impl Into<String>) -> BrowserControlCommand {
         let url = url.into();
-        self.url_bar.is_secure = url.starts_with("https://");
         self.url_bar.value.clone_from(&url);
         let cmd = BrowserControlCommand::NavigateToUrl { url };
         self.pending_shell_commands

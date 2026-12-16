@@ -165,6 +165,7 @@ fn cli_update_channel_validation_and_help_text() {
     assert!(help_stdout.contains("--version"));
     assert!(help_stdout.contains("--check-update"));
     assert!(help_stdout.contains("--apply-update"));
+    assert!(help_stdout.contains("--rollback-update"));
     assert!(help_stdout.contains("--update-channel"));
 
     let bad_channel = Command::new(browser_app_bin())
@@ -173,4 +174,126 @@ fn cli_update_channel_validation_and_help_text() {
         .expect("invalid channel should execute");
     assert!(!bad_channel.status.success());
     assert!(String::from_utf8_lossy(&bad_channel.stderr).contains("stable"));
+}
+
+#[cfg(feature = "updater")]
+#[test]
+fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
+    let dir = temp_profile_dir("updater-boot-e2e");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let exe_name = if cfg!(windows) {
+        "browser-app.exe"
+    } else {
+        "browser-app"
+    };
+    let copied_exe = dir.join(exe_name);
+    let backup_exe = dir.join(format!("{exe_name}.old"));
+    let marker_path = dir.join(".browser-app.upgrade-pending.json");
+    let profile_dir = dir.join("profile");
+    fs::create_dir_all(&profile_dir).expect("create profile dir");
+
+    fs::copy(browser_app_bin(), &copied_exe).expect("copy browser-app binary");
+
+    // 1. `--rollback-update` with no `.old` backup returns an explicit error.
+    let no_backup = Command::new(&copied_exe)
+        .arg("--rollback-update")
+        .output()
+        .expect("run --rollback-update without backup");
+    assert!(!no_backup.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_backup.stderr).contains("no rollback backup found"),
+        "expected missing-backup error, got: {}",
+        String::from_utf8_lossy(&no_backup.stderr)
+    );
+
+    // 2. Healthy startup clears pending-upgrade marker (boot_attempts = 0) and removes `.old`.
+    fs::write(&backup_exe, b"previous-version-backup").expect("write .old backup");
+    fs::write(
+        &marker_path,
+        r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":0}"#,
+    )
+    .expect("write pending marker");
+    let healthy_run = Command::new(&copied_exe)
+        .args([
+            "--headless",
+            "--dry-run",
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("healthy boot should execute");
+    assert!(
+        healthy_run.status.success(),
+        "healthy boot failed: {}",
+        String::from_utf8_lossy(&healthy_run.stderr)
+    );
+    assert!(
+        !marker_path.exists(),
+        "healthy boot must clear pending-upgrade marker"
+    );
+    assert!(
+        !backup_exe.exists(),
+        "healthy boot must remove stale .old backup"
+    );
+
+    // 3. Simulated prior boot crash (boot_attempts = 1) triggers automatic rollback on launch.
+    let backup_sentinel = b"restored-previous-binary-sentinel";
+    fs::write(&backup_exe, backup_sentinel).expect("write .old backup for crash recovery");
+    fs::write(
+        &marker_path,
+        r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":1}"#,
+    )
+    .expect("write crashed marker");
+    let crash_recovery = Command::new(&copied_exe)
+        .args([
+            "--headless",
+            "--dry-run",
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("crash recovery boot should execute");
+    assert!(!crash_recovery.status.success());
+    let recovery_stderr = String::from_utf8_lossy(&crash_recovery.stderr);
+    assert!(
+        recovery_stderr.contains("automatically restored"),
+        "expected automatic rollback message on stderr, got: {recovery_stderr}"
+    );
+    assert_eq!(
+        fs::read(&copied_exe).expect("read restored binary"),
+        backup_sentinel
+    );
+    assert!(!marker_path.exists());
+    assert!(!backup_exe.exists());
+
+    // 4. Manual `--rollback-update` restores `.old` and clears marker cleanly.
+    fs::copy(browser_app_bin(), &copied_exe).expect("re-copy binary");
+    fs::write(&backup_exe, backup_sentinel).expect("write .old backup for manual rollback");
+    fs::write(
+        &marker_path,
+        r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":0}"#,
+    )
+    .expect("write pending marker");
+    let manual_rb = Command::new(&copied_exe)
+        .arg("--rollback-update")
+        .output()
+        .expect("manual rollback should execute");
+    assert!(
+        manual_rb.status.success(),
+        "manual rollback failed: {}",
+        String::from_utf8_lossy(&manual_rb.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&manual_rb.stdout).contains("restored previous browser-app binary")
+    );
+    assert_eq!(
+        fs::read(&copied_exe).expect("read manually restored binary"),
+        backup_sentinel
+    );
+    assert!(!marker_path.exists());
+    assert!(!backup_exe.exists());
+
+    let _ = fs::remove_dir_all(&dir);
 }

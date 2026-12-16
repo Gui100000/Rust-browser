@@ -61,6 +61,7 @@ Options:
   --terminal-workdir <PATH>          Opt-in desktop HITL terminal allowlisted working directory (requires desktop-profiles)
   --check-update                     Check for a signed update manifest on the selected channel (requires updater,net)
   --apply-update                     Download, verify, stage, and atomically apply a signed desktop update (requires updater,net)
+  --rollback-update                  Restore the previous desktop binary backup (<exe>.old) and clear any pending-upgrade marker
   --update-channel <CHANNEL>         Release channel for updates: stable (default) or prerelease
   -V, --version                      Print version and target triple and exit
   -h, --help                         Print this help message and exit";
@@ -241,6 +242,7 @@ struct CliOptions {
     show_version: bool,
     check_update: bool,
     apply_update: bool,
+    rollback_update: bool,
     update_channel: CliUpdateChannel,
     profile_dir: Option<PathBuf>,
     mcp_stdio: bool,
@@ -264,6 +266,7 @@ impl CliOptions {
         let mut show_version = false;
         let mut check_update = false;
         let mut apply_update = false;
+        let mut rollback_update = false;
         let mut update_channel = CliUpdateChannel::Stable;
         let mut profile_dir: Option<PathBuf> = None;
         let mut mcp_stdio = false;
@@ -314,6 +317,7 @@ impl CliOptions {
                 "--version" | "-V" => show_version = true,
                 "--check-update" => check_update = true,
                 "--apply-update" => apply_update = true,
+                "--rollback-update" => rollback_update = true,
                 "--mcp-stdio" => mcp_stdio = true,
                 "--profile-dir" => {
                     let Some(next) = iter.next() else {
@@ -398,6 +402,7 @@ impl CliOptions {
             show_version,
             check_update,
             apply_update,
+            rollback_update,
             update_channel,
             profile_dir,
             mcp_stdio,
@@ -601,6 +606,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if options.rollback_update {
+        return match updater::handle_cli_rollback_command() {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Rust-browser rollback error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if options.check_update || options.apply_update {
         return match updater::handle_cli_update_command(
             options.apply_update,
@@ -617,10 +635,46 @@ fn main() -> ExitCode {
         };
     }
 
+    #[cfg(feature = "updater")]
+    let pending_upgrade_exe: Option<PathBuf> = match env::current_exe() {
+        Ok(exe_path) => match updater::begin_upgrade_boot_check(&exe_path) {
+            Ok(updater::UpgradeBootStatus::None) => None,
+            Ok(updater::UpgradeBootStatus::PendingVerification(_)) => Some(exe_path),
+            Ok(updater::UpgradeBootStatus::RolledBack {
+                failed_version,
+                previous_version,
+            }) => {
+                eprintln!(
+                    "Rust-browser detected a failed startup after upgrading to {failed_version} and automatically restored the previous version ({previous_version}). Please relaunch browser-app."
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("Rust-browser upgrade recovery error: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Err(_) => None,
+    };
+
+    #[cfg(feature = "updater")]
+    let rollback_if_upgrade_pending = |exe: &Option<PathBuf>| {
+        if let Some(exe_path) = exe {
+            match updater::rollback_update_at(exe_path) {
+                Ok(msg) => eprintln!("Rust-browser automatic upgrade rollback: {msg}"),
+                Err(rb_err) => {
+                    eprintln!("Rust-browser automatic upgrade rollback failed: {rb_err}");
+                }
+            }
+        }
+    };
+
     let explicit_profile = options.profile_dir.is_some();
     let profile_dir = match resolve_profile_dir(options.profile_dir.as_deref()) {
         Ok(dir) => Some(dir),
         Err(err) if explicit_profile => {
+            #[cfg(feature = "updater")]
+            rollback_if_upgrade_pending(&pending_upgrade_exe);
             eprintln!("Rust-browser CLI error: {err}");
             return ExitCode::FAILURE;
         }
@@ -644,6 +698,8 @@ fn main() -> ExitCode {
                 report.config
             }
             Err(err) => {
+                #[cfg(feature = "updater")]
+                rollback_if_upgrade_pending(&pending_upgrade_exe);
                 eprintln!(
                     "Rust-browser config error for '{}': {err}",
                     config_path.display()
@@ -670,6 +726,8 @@ fn main() -> ExitCode {
     ) {
         Ok(configured) => configured,
         Err(err) => {
+            #[cfg(feature = "updater")]
+            rollback_if_upgrade_pending(&pending_upgrade_exe);
             eprintln!("Rust-browser profile error: {err}");
             return ExitCode::FAILURE;
         }
@@ -677,11 +735,20 @@ fn main() -> ExitCode {
     let mut app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
         Ok(configured) => configured,
         Err(err) => {
+            #[cfg(feature = "updater")]
+            rollback_if_upgrade_pending(&pending_upgrade_exe);
             eprintln!("Rust-browser CLI error: {err}");
             return ExitCode::FAILURE;
         }
     };
     let summary = app.status_summary();
+
+    #[cfg(feature = "updater")]
+    if let Some(ref exe_path) = pending_upgrade_exe
+        && let Err(err) = updater::complete_upgrade_boot_check(exe_path)
+    {
+        eprintln!("Rust-browser notice: failed to clear pending-upgrade state: {err}");
+    }
 
     if options.mcp_stdio {
         eprintln!(
@@ -842,6 +909,7 @@ mod tests {
                 show_version: false,
                 check_update: false,
                 apply_update: false,
+                rollback_update: false,
                 update_channel: CliUpdateChannel::Stable,
                 profile_dir: None,
                 mcp_stdio: false,
@@ -851,6 +919,16 @@ mod tests {
                 terminal_workdir: None,
             })
         );
+    }
+
+    #[test]
+    fn cli_options_parse_rollback_update_flag_and_usage_docs() {
+        let parsed =
+            CliOptions::from_args(["--rollback-update"]).expect("--rollback-update should parse");
+        assert!(parsed.rollback_update);
+        assert!(!parsed.apply_update);
+        assert!(!parsed.check_update);
+        assert!(CLI_USAGE.contains("--rollback-update"));
     }
 
     #[test]
@@ -938,6 +1016,7 @@ mod tests {
                 show_version: false,
                 check_update: false,
                 apply_update: false,
+                rollback_update: false,
                 update_channel: CliUpdateChannel::Stable,
                 profile_dir: None,
                 mcp_stdio: true,
@@ -961,6 +1040,7 @@ mod tests {
                 show_version: false,
                 check_update: false,
                 apply_update: false,
+                rollback_update: false,
                 update_channel: CliUpdateChannel::Stable,
                 profile_dir: None,
                 mcp_stdio: true,
@@ -984,6 +1064,7 @@ mod tests {
                 show_version: false,
                 check_update: false,
                 apply_update: false,
+                rollback_update: false,
                 update_channel: CliUpdateChannel::Stable,
                 profile_dir: None,
                 mcp_stdio: true,
@@ -1059,6 +1140,7 @@ mod tests {
                 show_version: false,
                 check_update: false,
                 apply_update: false,
+                rollback_update: false,
                 update_channel: CliUpdateChannel::Stable,
                 profile_dir: None,
                 mcp_stdio: false,

@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 
 use super::EngineError;
 
+fn default_allowed_schemes() -> Vec<String> {
+    vec!["https".to_owned(), "http".to_owned()]
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Self-contained Pure-Rust engine-level URL and SSRF navigation policy.
 ///
 /// Enforces scheme allowlists (`http://`, `https://`, and exact `about:blank` by default),
@@ -28,19 +36,30 @@ use super::EngineError;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineNavigationPolicy {
+    /// Allowed external URL schemes (defaults to `["https", "http"]`).
+    #[serde(default = "default_allowed_schemes")]
+    pub allowed_schemes: Vec<String>,
     /// Whether exact `about:blank` navigation is permitted.
+    #[serde(default = "default_true")]
     pub allow_about_blank: bool,
     /// Blocks loopback, RFC1918, link-local/metadata, CGNAT, ULA, and IPv4-mapped IPv6 targets.
+    #[serde(default = "default_true")]
     pub block_private_networks: bool,
+    /// Blocks `https://` to `http://` downgrade redirects fail-closed (default: `true`).
+    #[serde(default = "default_true")]
+    pub block_https_downgrades: bool,
     /// Optional explicit allowlisted local directories for `file://` navigation (empty by default).
+    #[serde(default)]
     pub allowed_file_roots: Vec<PathBuf>,
 }
 
 impl Default for EngineNavigationPolicy {
     fn default() -> Self {
         Self {
+            allowed_schemes: default_allowed_schemes(),
             allow_about_blank: true,
             block_private_networks: true,
+            block_https_downgrades: true,
             allowed_file_roots: Vec::new(),
         }
     }
@@ -61,6 +80,18 @@ impl EngineNavigationPolicy {
     pub fn with_allowed_file_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.allowed_file_roots = roots;
         self
+    }
+
+    /// Returns `true` if `scheme` is an external network scheme (`http` or `https`) permitted by
+    /// [`Self::allowed_schemes`].
+    #[must_use]
+    pub fn is_scheme_allowed(&self, scheme: &str) -> bool {
+        let lower = scheme.to_ascii_lowercase();
+        (lower == "http" || lower == "https")
+            && self
+                .allowed_schemes
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&lower))
     }
 
     /// Validates a resolved socket [`IpAddr`] against private/loopback/link-local/metadata ranges.
@@ -118,7 +149,7 @@ impl EngineNavigationPolicy {
             return self.validate_file_url(after_scheme);
         }
 
-        if scheme != "http" && scheme != "https" {
+        if !self.is_scheme_allowed(&scheme) {
             return Err(Self::blocked("URL uses a disallowed scheme"));
         }
 

@@ -482,8 +482,8 @@ pub enum HttpFetchError {
         reason: String,
     },
 
-    /// The URL used a scheme other than `http://` or `https://`.
-    #[error("disallowed URL scheme ({redacted_url}): only http:// and https:// are permitted")]
+    /// The URL used a scheme disallowed by the active navigation policy.
+    #[error("disallowed URL scheme ({redacted_url}): scheme is not permitted by navigation policy")]
     DisallowedScheme {
         /// Credential- and query-redacted URL.
         redacted_url: String,

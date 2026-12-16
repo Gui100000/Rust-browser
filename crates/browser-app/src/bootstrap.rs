@@ -29,9 +29,25 @@ use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor, UniversalNo
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use std::collections::BTreeMap;
 use web_engine::{
-    CookieJar, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, PreferredColorScheme,
-    PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
+    CookieJar, EngineNavigationPolicy, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse,
+    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
 };
+
+/// Translates a [`browser_core::NavigationPolicy`] into the decoupled
+/// [`EngineNavigationPolicy`] enforced by [`PureRustWebEngine`] and
+/// [`web_engine::PureRustHttpFetcher`].
+#[must_use]
+pub(crate) fn to_engine_navigation_policy(
+    policy: &browser_core::NavigationPolicy,
+) -> EngineNavigationPolicy {
+    EngineNavigationPolicy {
+        allowed_schemes: policy.allowed_schemes.clone(),
+        allow_about_blank: policy.allow_about_blank,
+        block_private_networks: policy.block_private_networks,
+        block_https_downgrades: policy.block_https_downgrades,
+        allowed_file_roots: policy.allowed_file_roots.clone(),
+    }
+}
 
 struct ArcHttpFetcher(Arc<dyn HttpFetcher>);
 
@@ -125,8 +141,11 @@ impl BrowserApp {
 
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
         let hook_bus = InMemoryHookBus::with_enabled(config.agent.hooks_enabled);
+        let engine_navigation_policy = to_engine_navigation_policy(&config.navigation);
         let mut orchestrator = SharedStateOrchestrator::with_policies_and_config(
-            PureRustWebEngine::new().with_adblock(config.privacy.adblock_enabled),
+            PureRustWebEngine::new()
+                .with_adblock(config.privacy.adblock_enabled)
+                .with_navigation_policy(engine_navigation_policy),
             initial_control_mode,
             taint_firewall,
             config.navigation.clone(),
@@ -290,16 +309,24 @@ impl BrowserApp {
         self
     }
 
+    /// Builds the live Pure-Rust [`web_engine::PureRustHttpFetcher`] configured with the
+    /// active [`BrowserConfig::navigation`] policy and the shared [`CookieJar`].
+    #[cfg(feature = "net")]
+    #[must_use]
+    pub(crate) fn build_live_http_fetcher(&self) -> web_engine::PureRustHttpFetcher {
+        web_engine::PureRustHttpFetcher::new()
+            .with_navigation_policy(to_engine_navigation_policy(&self.config.navigation))
+            .with_cookie_jar(Arc::clone(&self.cookie_jar))
+    }
+
     /// Attaches a live Pure-Rust [`web_engine::PureRustHttpFetcher`] configured with the
-    /// compiled-in `rustls-rustcrypto` TLS provider and the shared [`CookieJar`], updates
-    /// [`TlsProviderProfile`] to reflect active Pure-Rust TLS, and emits a compliance
-    /// [`AuditRecord`].
+    /// compiled-in `rustls-rustcrypto` TLS provider, the active [`BrowserConfig::navigation`]
+    /// policy, and the shared [`CookieJar`], updates [`TlsProviderProfile`] to reflect active
+    /// Pure-Rust TLS, and emits a compliance [`AuditRecord`].
     #[cfg(feature = "net")]
     #[must_use]
     pub fn with_live_http_fetcher(mut self) -> Self {
-        let fetcher: Arc<dyn HttpFetcher> = Arc::new(
-            web_engine::PureRustHttpFetcher::new().with_cookie_jar(Arc::clone(&self.cookie_jar)),
-        );
+        let fetcher: Arc<dyn HttpFetcher> = Arc::new(self.build_live_http_fetcher());
         self.with_http_fetcher(fetcher);
         self.tls_provider_profile = TlsProviderProfile::compiled_net_profile();
         self

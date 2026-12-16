@@ -1391,3 +1391,61 @@ fn pure_rust_web_engine_fetch_and_load_url_decodes_non_utf8_html() {
         graph.nodes
     );
 }
+
+#[test]
+fn policy_block_https_downgrades_and_allowed_schemes_control_fetcher_redirects() {
+    use super::url_util::ParsedHttpUrl;
+
+    let https_src = ParsedHttpUrl::parse("https://example.org/form?secret=SRC").expect("parse");
+    let http_dst = ParsedHttpUrl::parse("http://example.org/plain?secret=DST").expect("parse");
+    let https_dst = ParsedHttpUrl::parse("https://example.org/next").expect("parse");
+
+    // Policy with block_https_downgrades = false allows downgrade hops.
+    let permissive = PureRustHttpFetcher::new()
+        .with_allow_loopback_for_tests(true)
+        .with_navigation_policy(EngineNavigationPolicy {
+            block_https_downgrades: false,
+            ..EngineNavigationPolicy::default()
+        });
+    for status in [301u16, 302, 303, 307, 308] {
+        assert!(
+            permissive
+                .validate_redirect_hop(&https_src, &http_dst, status, false)
+                .is_ok(),
+            "policy with block_https_downgrades=false should allow status {status}"
+        );
+    }
+
+    // HTTPS-to-HTTPS redirects always succeed under default policy.
+    let default_fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    for status in [301u16, 302, 303, 307, 308] {
+        assert!(
+            default_fetcher
+                .validate_redirect_hop(&https_src, &https_dst, status, true)
+                .is_ok(),
+            "same-origin HTTPS-to-HTTPS redirect should succeed for status {status}"
+        );
+    }
+
+    // HTTPS-only policy rejects initial plaintext http:// requests with DisallowedScheme,
+    // even when allow_loopback_for_tests is enabled.
+    let https_only_fetcher = PureRustHttpFetcher::new()
+        .with_allow_loopback_for_tests(true)
+        .with_navigation_policy(EngineNavigationPolicy {
+            allowed_schemes: vec!["https".to_owned()],
+            ..EngineNavigationPolicy::default()
+        });
+    for url in [
+        "http://example.org/plain?token=SECRET",
+        "http://127.0.0.1:8080/local?token=SECRET",
+    ] {
+        let err = https_only_fetcher
+            .get(url)
+            .expect_err("HTTPS-only policy must reject plaintext http://");
+        assert!(
+            matches!(err, HttpFetchError::DisallowedScheme { .. }),
+            "expected DisallowedScheme for {url}, got {err:?}"
+        );
+        assert!(!err.to_string().contains("SECRET"));
+    }
+}

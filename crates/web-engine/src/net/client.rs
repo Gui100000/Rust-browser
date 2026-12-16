@@ -38,7 +38,6 @@ pub struct PureRustHttpFetcher {
     limits: HttpFetchLimits,
     user_agent: String,
     cookie_jar: Option<Arc<CookieJar>>,
-    allow_https_downgrade_redirects: bool,
     allow_cross_origin_body_redirects: bool,
     #[cfg(feature = "net")]
     tls_provider: Arc<CryptoProvider>,
@@ -57,7 +56,7 @@ impl std::fmt::Debug for PureRustHttpFetcher {
             .field("has_cookie_jar", &self.cookie_jar.is_some())
             .field(
                 "allow_https_downgrade_redirects",
-                &self.allow_https_downgrade_redirects,
+                &!self.policy.block_https_downgrades,
             )
             .field(
                 "allow_cross_origin_body_redirects",
@@ -90,7 +89,6 @@ impl PureRustHttpFetcher {
             limits: HttpFetchLimits::default(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
             cookie_jar: None,
-            allow_https_downgrade_redirects: false,
             allow_cross_origin_body_redirects: false,
             #[cfg(feature = "net")]
             tls_provider: default_pure_rust_crypto_provider(),
@@ -108,7 +106,7 @@ impl PureRustHttpFetcher {
     /// request bodies, and cookies.
     #[must_use]
     pub const fn with_allow_https_downgrade_redirects(mut self, allow: bool) -> Self {
-        self.allow_https_downgrade_redirects = allow;
+        self.policy.block_https_downgrades = !allow;
         self
     }
 
@@ -208,6 +206,12 @@ impl PureRustHttpFetcher {
     }
 
     fn validate_url_policy(&self, parsed: &ParsedHttpUrl) -> Result<(), HttpFetchError> {
+        if !self.policy.is_scheme_allowed(parsed.scheme.as_str()) {
+            return Err(HttpFetchError::DisallowedScheme {
+                redacted_url: parsed.redacted(),
+            });
+        }
+
         #[cfg(test)]
         if self.allow_loopback_for_tests
             && let Ok(ip) = parsed.host.parse::<IpAddr>()
@@ -242,12 +246,12 @@ impl PureRustHttpFetcher {
         // Fail closed on HTTPS-to-HTTP downgrade redirects before any DNS lookup or TCP connect.
         if current.scheme == HttpScheme::Https
             && next.scheme == HttpScheme::Http
-            && !self.allow_https_downgrade_redirects
+            && self.policy.block_https_downgrades
         {
             return Err(HttpFetchError::InvalidRedirect {
                 redacted_url: next.redacted(),
                 reason: format!(
-                    "HTTP {status_code} redirect from HTTPS to plaintext HTTP is blocked by default"
+                    "HTTP {status_code} redirect from HTTPS to plaintext HTTP is blocked by policy"
                 ),
             });
         }

@@ -1000,3 +1000,68 @@ fn clear_browsing_data_preserves_offline_mode_when_no_http_fetcher_is_attached()
         "cleared HttpFetcher must not be resurrected by clear_browsing_data"
     );
 }
+
+#[test]
+fn browser_app_propagates_navigation_policy_to_engine_and_live_fetcher() {
+    use browser_core::NavigationPolicy;
+
+    let custom_roots = vec![std::env::temp_dir().join("rust-browser-policy-test-root")];
+    let nav_policy = NavigationPolicy {
+        allowed_schemes: vec!["https".to_owned()],
+        allow_about_blank: false,
+        block_private_networks: true,
+        block_https_downgrades: false,
+        allowed_file_roots: custom_roots.clone(),
+    };
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        navigation: nav_policy.clone(),
+        ..BrowserConfig::default()
+    };
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1440, 900, 1.0),
+    );
+
+    let engine_policy = app.orchestrator().engine().navigation_policy();
+    assert_eq!(engine_policy.allowed_schemes, vec!["https".to_owned()]);
+    assert!(!engine_policy.allow_about_blank);
+    assert!(engine_policy.block_private_networks);
+    assert!(!engine_policy.block_https_downgrades);
+    assert_eq!(engine_policy.allowed_file_roots, custom_roots);
+
+    // Propagated HTTPS-only policy rejects plaintext HTTP navigation directly on the engine.
+    assert!(
+        app.orchestrator_mut()
+            .engine_mut()
+            .navigate("http://example.org/plain")
+            .is_err()
+    );
+    assert!(
+        app.orchestrator_mut()
+            .engine_mut()
+            .navigate("https://example.org/secure")
+            .is_ok()
+    );
+
+    #[cfg(feature = "net")]
+    {
+        let built_fetcher = app.build_live_http_fetcher();
+        let fetcher_policy = built_fetcher.navigation_policy();
+        assert_eq!(fetcher_policy.allowed_schemes, vec!["https".to_owned()]);
+        assert!(!fetcher_policy.allow_about_blank);
+        assert!(fetcher_policy.block_private_networks);
+        assert!(!fetcher_policy.block_https_downgrades);
+        assert_eq!(fetcher_policy.allowed_file_roots, custom_roots);
+
+        let app = app.with_live_http_fetcher();
+        let live_fetcher = app.http_fetcher().expect("live fetcher attached");
+        let err = live_fetcher
+            .get("http://example.org/plain?token=SECRET")
+            .expect_err("live fetcher must enforce propagated HTTPS-only allowed_schemes");
+        assert!(matches!(err, HttpFetchError::DisallowedScheme { .. }));
+        assert!(!err.to_string().contains("SECRET"));
+    }
+}

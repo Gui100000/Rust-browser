@@ -29,7 +29,7 @@ use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor, UniversalNo
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use std::collections::BTreeMap;
 use web_engine::{
-    HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, PreferredColorScheme,
+    CookieJar, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, PreferredColorScheme,
     PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
 };
 
@@ -126,7 +126,7 @@ impl BrowserApp {
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
         let hook_bus = InMemoryHookBus::with_enabled(config.agent.hooks_enabled);
         let mut orchestrator = SharedStateOrchestrator::with_policies_and_config(
-            PureRustWebEngine::new(),
+            PureRustWebEngine::new().with_adblock(config.privacy.adblock_enabled),
             initial_control_mode,
             taint_firewall,
             config.navigation.clone(),
@@ -244,6 +244,7 @@ impl BrowserApp {
             migrator: JsonPortableMigrator,
             media_describer: MetadataFallbackDescriber,
             oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
+            cookie_jar: Arc::new(CookieJar::new()),
             byok_vault,
             os_keyring_vault_active: false,
             http_fetcher: None,
@@ -264,13 +265,21 @@ impl BrowserApp {
         app
     }
 
+    /// Re-attaches the stored [`HttpFetcher`] (if any) to the active [`PureRustWebEngine`]
+    /// without recording a duplicate compliance [`AuditRecord`].
+    pub(crate) fn reattach_http_fetcher(&mut self) {
+        if let Some(fetcher) = self.http_fetcher.as_ref() {
+            let boxed: Box<dyn HttpFetcher> = Box::new(ArcHttpFetcher(Arc::clone(fetcher)));
+            self.orchestrator.engine_mut().set_http_fetcher(Some(boxed));
+        }
+    }
+
     /// Attaches a custom or [`web_engine::PureRustHttpFetcher`] to the live
     /// [`PureRustWebEngine`] so network navigations fetch real HTTP/HTTPS documents instead of
     /// synthetic fallback shells, and emits a compliance [`AuditRecord`].
     pub fn with_http_fetcher(&mut self, fetcher: Arc<dyn HttpFetcher>) -> &mut Self {
-        let boxed: Box<dyn HttpFetcher> = Box::new(ArcHttpFetcher(Arc::clone(&fetcher)));
-        self.orchestrator.engine_mut().set_http_fetcher(Some(boxed));
         self.http_fetcher = Some(fetcher);
+        self.reattach_http_fetcher();
         self.orchestrator.audit_sink().record(AuditRecord::new(
             ActorIdentity::Human,
             TrustLevel::TrustedSystem,
@@ -282,12 +291,15 @@ impl BrowserApp {
     }
 
     /// Attaches a live Pure-Rust [`web_engine::PureRustHttpFetcher`] configured with the
-    /// compiled-in `rustls-rustcrypto` TLS provider, updates [`TlsProviderProfile`] to reflect
-    /// active Pure-Rust TLS, and emits a compliance [`AuditRecord`].
+    /// compiled-in `rustls-rustcrypto` TLS provider and the shared [`CookieJar`], updates
+    /// [`TlsProviderProfile`] to reflect active Pure-Rust TLS, and emits a compliance
+    /// [`AuditRecord`].
     #[cfg(feature = "net")]
     #[must_use]
     pub fn with_live_http_fetcher(mut self) -> Self {
-        let fetcher: Arc<dyn HttpFetcher> = Arc::new(web_engine::PureRustHttpFetcher::new());
+        let fetcher: Arc<dyn HttpFetcher> = Arc::new(
+            web_engine::PureRustHttpFetcher::new().with_cookie_jar(Arc::clone(&self.cookie_jar)),
+        );
         self.with_http_fetcher(fetcher);
         self.tls_provider_profile = TlsProviderProfile::compiled_net_profile();
         self
@@ -319,6 +331,12 @@ impl BrowserApp {
     #[must_use]
     pub fn http_fetcher(&self) -> Option<Arc<dyn HttpFetcher>> {
         self.http_fetcher.as_ref().map(Arc::clone)
+    }
+
+    /// Returns a shared handle to the application's RFC 6265 [`CookieJar`].
+    #[must_use]
+    pub fn cookie_jar(&self) -> Arc<CookieJar> {
+        Arc::clone(&self.cookie_jar)
     }
 
     /// Configures a custom compliance [`AuditSink`] (for example, [`browser_core::InMemoryAuditSink`]

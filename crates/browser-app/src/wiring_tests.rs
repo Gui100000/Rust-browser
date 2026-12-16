@@ -10,15 +10,15 @@ use agent_mcp::{
     SessionHandoffId,
 };
 use browser_core::{
-    AuditOutcome, BrowserConfig, CoreError, ExecutionMode, SecretApiKey, TabManager, TrustLevel,
-    VaultAccessOutcome, VaultKeyHandle, ViewportSize,
+    AuditOutcome, BrowserConfig, ClearBrowsingDataScope, CoreError, ExecutionMode, PrivacyConfig,
+    SecretApiKey, TabManager, TrustLevel, VaultAccessOutcome, VaultKeyHandle, ViewportSize,
 };
 use browser_ui::{
     AgentTranslationOverrideMode, ChatModerationAction, ChatModerationCommand,
     TranslationOverrideCommand,
 };
 use web_engine::{
-    ByokLlmTranslatorConfig, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse,
+    ByokLlmTranslatorConfig, CookieJar, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse,
     HttpResponseMetadata, HttpTranslationApiConfig, InMemoryHttpFetcher, PageTranslator,
     TranslatedSegment, TranslationAudience, TranslationSegment, TranslationTargetLanguage,
     WebEngineBackend, WebEngineError,
@@ -772,5 +772,231 @@ fn mcp_stdio_translate_page_obeys_browser_app_override_and_live_translator() {
     assert!(
         !reset_resp.contains("[custom:"),
         "resetting to default dictionary must replace custom translator in MCP orchestrator: {reset_resp}"
+    );
+}
+
+struct CookieAwareMockFetcher {
+    jar: Arc<CookieJar>,
+}
+
+impl HttpFetcher for CookieAwareMockFetcher {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "content-type".to_owned(),
+            "text/html; charset=utf-8".to_owned(),
+        );
+
+        let body = if request.url == "https://session.example.org/login" {
+            self.jar.store_from_response(
+                &request.url,
+                &["session_id=persisted-token-42; Path=/; Secure; HttpOnly"],
+            );
+            "<html><head><title>Login</title></head><body><main><h1>Logged In</h1></main></body></html>"
+                .to_owned()
+        } else {
+            let cookie = self
+                .jar
+                .cookie_header_for_request(&request.url, request.method, false)
+                .unwrap_or_else(|| "none".to_owned());
+            format!(
+                "<html><head><title>Profile</title></head><body><main><p>cookie={cookie}</p></main></body></html>"
+            )
+        };
+
+        Ok(HttpResponse {
+            metadata: HttpResponseMetadata::from_headers(request.url.clone(), 200, headers),
+            body: body.into_bytes(),
+        })
+    }
+}
+
+#[test]
+fn clear_browsing_data_preserves_http_fetcher_adblock_policy_and_scopes_cookie_erasure() {
+    for adblock_enabled in [false, true] {
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            privacy: PrivacyConfig {
+                adblock_enabled,
+                ..PrivacyConfig::default()
+            },
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            config,
+            ViewportSize::new(1440, 900, 1.0),
+        );
+
+        assert_eq!(
+            app.orchestrator().engine().adblock_enabled(),
+            adblock_enabled,
+            "initial engine must reflect config.privacy.adblock_enabled"
+        );
+
+        let jar = app.cookie_jar();
+        app.with_http_fetcher(Arc::new(CookieAwareMockFetcher {
+            jar: Arc::clone(&jar),
+        }));
+        assert!(app.has_http_fetcher());
+
+        // First request sets a cookie in the shared CookieJar; second request sees it persisted.
+        app.navigate_active_tab("https://session.example.org/login")
+            .expect("login navigation succeeds");
+        assert_eq!(jar.len(), 1);
+
+        app.navigate_active_tab("https://session.example.org/profile")
+            .expect("profile navigation succeeds");
+        let graph_before = app.orchestrator().engine().extract_semantic_graph();
+        assert!(
+            graph_before
+                .nodes
+                .values()
+                .any(|node| node.text.contains("cookie=session_id=persisted-token-42")),
+            "expected persisted cookie to be sent across requests"
+        );
+
+        let attach_audits_before = app
+            .orchestrator()
+            .audit_records()
+            .iter()
+            .filter(|r| r.summary.contains("attached HttpFetcher transport"))
+            .count();
+        assert_eq!(attach_audits_before, 1);
+
+        // History-only erasure (scope.cookies = false) must retain cookies, HttpFetcher, and adblock policy.
+        let history_only = ClearBrowsingDataScope {
+            history: true,
+            cookies: false,
+            storage: false,
+            cache: false,
+            open_tabs: false,
+        };
+        app.clear_browsing_data(history_only);
+
+        assert!(
+            app.has_http_fetcher(),
+            "HttpFetcher must remain attached after history-only clear_browsing_data"
+        );
+        assert_eq!(
+            app.orchestrator().engine().adblock_enabled(),
+            adblock_enabled,
+            "adblock_enabled must be preserved across clear_browsing_data"
+        );
+        assert_eq!(
+            jar.len(),
+            1,
+            "CookieJar must retain cookies when scope.cookies is false"
+        );
+        let attach_audits_after_history = app
+            .orchestrator()
+            .audit_records()
+            .iter()
+            .filter(|r| r.summary.contains("attached HttpFetcher transport"))
+            .count();
+        assert_eq!(
+            attach_audits_after_history, 1,
+            "re-attaching HttpFetcher must not emit a duplicate audit record"
+        );
+
+        // Navigation after history-only erasure still uses the live fetcher and persisted cookie.
+        app.navigate_active_tab("https://session.example.org/profile")
+            .expect("profile navigation after history erasure succeeds");
+        let graph_after_history = app.orchestrator().engine().extract_semantic_graph();
+        assert_eq!(graph_after_history.title, "Profile");
+        assert!(
+            graph_after_history
+                .nodes
+                .values()
+                .any(|node| node.text.contains("cookie=session_id=persisted-token-42")),
+            "expected persisted cookie and live fetcher to remain active after history-only erasure"
+        );
+
+        // Cookie erasure (scope.cookies = true) must clear CookieJar while keeping HttpFetcher and adblock policy.
+        let cookies_scope = ClearBrowsingDataScope {
+            history: false,
+            cookies: true,
+            storage: false,
+            cache: false,
+            open_tabs: false,
+        };
+        app.clear_browsing_data(cookies_scope);
+
+        assert!(
+            jar.is_empty(),
+            "CookieJar must be cleared when scope.cookies is true"
+        );
+        assert!(
+            app.has_http_fetcher(),
+            "HttpFetcher must remain attached after cookie erasure"
+        );
+        assert_eq!(
+            app.orchestrator().engine().adblock_enabled(),
+            adblock_enabled,
+            "adblock_enabled must be preserved after cookie erasure"
+        );
+
+        app.navigate_active_tab("https://session.example.org/profile")
+            .expect("profile navigation after cookie erasure succeeds");
+        let graph_after_cookies = app.orchestrator().engine().extract_semantic_graph();
+        assert_eq!(graph_after_cookies.title, "Profile");
+        assert!(
+            graph_after_cookies
+                .nodes
+                .values()
+                .any(|node| node.text.contains("cookie=none")),
+            "expected live fetcher to observe cleared CookieJar after cookie erasure"
+        );
+    }
+}
+
+#[test]
+fn clear_browsing_data_preserves_offline_mode_when_no_http_fetcher_is_attached() {
+    let mut app = make_test_app();
+    assert!(!app.has_http_fetcher());
+    assert!(app.http_fetcher().is_none());
+
+    app.clear_browsing_data(ClearBrowsingDataScope {
+        history: true,
+        cookies: true,
+        storage: true,
+        cache: true,
+        open_tabs: false,
+    });
+    assert!(
+        !app.has_http_fetcher(),
+        "offline mode must remain without an HttpFetcher after clear_browsing_data"
+    );
+    assert!(app.http_fetcher().is_none());
+
+    // Offline navigation continues to render the synthetic offline shell cleanly.
+    app.navigate_active_tab("https://offline.example.org/page")
+        .expect("offline fallback navigation succeeds");
+    assert_eq!(
+        app.orchestrator().engine().current_url(),
+        "https://offline.example.org/page"
+    );
+
+    // Explicitly detaching a fetcher via clear_http_fetcher also stays offline across erasure.
+    let fetcher = InMemoryHttpFetcher::new().with_html(
+        "https://offline.example.org/page",
+        "<html><head><title>Live</title></head><body><p>Live</p></body></html>",
+        BTreeMap::new(),
+    );
+    app.with_http_fetcher(Arc::new(fetcher));
+    assert!(app.has_http_fetcher());
+    app.clear_http_fetcher();
+    assert!(!app.has_http_fetcher());
+
+    app.clear_browsing_data(ClearBrowsingDataScope {
+        history: true,
+        cookies: true,
+        storage: false,
+        cache: false,
+        open_tabs: false,
+    });
+    assert!(
+        !app.has_http_fetcher(),
+        "cleared HttpFetcher must not be resurrected by clear_browsing_data"
     );
 }

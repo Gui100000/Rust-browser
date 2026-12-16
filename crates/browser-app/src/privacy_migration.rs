@@ -44,6 +44,7 @@ impl BrowserApp {
         }
         if scope.cookies {
             let _ = self.oauth_cookie_vault.clear();
+            self.cookie_jar.clear();
         }
 
         let history_entries_cleared = if scope.history {
@@ -63,7 +64,10 @@ impl BrowserApp {
         }
 
         if !scope.is_empty() {
-            let _ = self.orchestrator.replace_engine(PureRustWebEngine::new());
+            let _ = self.orchestrator.replace_engine(
+                PureRustWebEngine::new().with_adblock(self.config.privacy.adblock_enabled),
+            );
+            self.reattach_http_fetcher();
             self.sync_web_engine_viewport_metrics();
             self.ui.sync_compatibility_notices(Vec::new());
         }

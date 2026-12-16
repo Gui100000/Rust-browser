@@ -97,7 +97,7 @@ use pre_auth::PendingPreAuthRequest;
 use sandbox_terminal::PendingTerminalApproval;
 use serde::{Deserialize, Serialize};
 use web_engine::translation::WebPageTranslationEngine;
-use web_engine::{HttpFetcher, PureRustWebEngine};
+use web_engine::{CookieJar, HttpFetcher, PureRustWebEngine};
 
 pub use accessibility_bridge::{
     map_aria_role_to_viewport_role, project_semantic_graph_to_viewport_subtree,
@@ -186,6 +186,7 @@ pub struct BrowserApp {
     migrator: JsonPortableMigrator,
     media_describer: MetadataFallbackDescriber,
     oauth_cookie_vault: ZeroizingOAuthCookieVault,
+    cookie_jar: Arc<CookieJar>,
     byok_vault: Arc<TaintGuardedVault<ByokVaultBackend, DefaultTaintFirewall>>,
     os_keyring_vault_active: bool,
     http_fetcher: Option<Arc<dyn HttpFetcher>>,

@@ -271,6 +271,28 @@ pub fn current_utc_timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns the current UTC wall-clock timestamp in milliseconds since the Unix epoch,
+/// failing closed if the system clock precedes `UNIX_EPOCH` or overflows `u64`.
+///
+/// # Errors
+/// Returns [`CoreError::ConfigError`] when the system clock is earlier than
+/// `1970-01-01T00:00:00Z` or exceeds the `u64` millisecond range.
+pub fn checked_current_utc_timestamp_ms() -> Result<u64, CoreError> {
+    checked_utc_timestamp_ms_from_system_time(SystemTime::now())
+}
+
+fn checked_utc_timestamp_ms_from_system_time(now: SystemTime) -> Result<u64, CoreError> {
+    let duration = now.duration_since(UNIX_EPOCH).map_err(|err| {
+        CoreError::ConfigError(format!(
+            "system clock precedes Unix epoch by {} ms; refusing to verify time-bounded security metadata",
+            err.duration().as_millis()
+        ))
+    })?;
+    u64::try_from(duration.as_millis()).map_err(|_| {
+        CoreError::ConfigError("system clock timestamp overflowed u64 milliseconds".to_owned())
+    })
+}
+
 /// Redacts sensitive credential values (tokens, passwords, cookies, authorization headers,
 /// and URL userinfo credentials) from free-form audit text.
 ///
@@ -1062,5 +1084,27 @@ mod tests {
         assert!(lines[1].contains("\"sequence\":2"));
         assert!(lines[1].contains("\"event\":\"handoff_resolved\""));
         assert!(lines[1].contains("\"status\":\"approved\""));
+    }
+
+    #[test]
+    fn checked_utc_timestamp_ms_succeeds_for_valid_clock_and_rejects_pre_epoch() {
+        use std::time::Duration;
+
+        let now_ms = checked_current_utc_timestamp_ms().expect("host clock should be after epoch");
+        assert!(now_ms > 0);
+
+        if let Some(pre_epoch) = UNIX_EPOCH.checked_sub(Duration::from_secs(60)) {
+            let err = checked_utc_timestamp_ms_from_system_time(pre_epoch)
+                .expect_err("pre-epoch system clock must fail closed");
+            assert!(err.to_string().contains("precedes Unix epoch"));
+        }
+
+        // Verify u64 millisecond overflow fails closed when representable by SystemTime.
+        let overflow_secs = (u64::MAX / 1000).saturating_add(10);
+        if let Some(far_future) = UNIX_EPOCH.checked_add(Duration::from_secs(overflow_secs)) {
+            let err = checked_utc_timestamp_ms_from_system_time(far_future)
+                .expect_err("u64 millisecond overflow must fail closed");
+            assert!(err.to_string().contains("overflowed"));
+        }
     }
 }

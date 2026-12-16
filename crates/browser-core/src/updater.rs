@@ -3,7 +3,7 @@
 //! Enabled only when the opt-in `updater` Cargo feature is active so minimal and
 //! `--no-default-features` builds remain lightweight. Enforces fail-closed cryptographic
 //! verification against a pinned Ed25519 public key ring (with `key_id` rotation),
-//! monotonic `semver` anti-downgrade checks, optional manifest expiration, strict HTTPS-only
+//! monotonic `semver` anti-downgrade checks, mandatory manifest expiration, strict HTTPS-only
 //! artifact URLs via [`NavigationPolicy`], and streaming SHA-256 verification.
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use std::fmt;
 use std::io::Read;
 use std::str::FromStr;
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 pub use semver::Version as UpdateVersion;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -38,15 +38,20 @@ pub struct PinnedUpdateKey {
     pub public_key_hex: &'static str,
 }
 
+/// Compressed Ed25519 basepoint `B` (`586666...6666`), which has a known secret scalar of `1`
+/// and must never be trusted as a release signing key.
+const ED25519_BASEPOINT_COMPRESSED: [u8; 32] = [
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+];
+
 /// Default pinned Ed25519 release signing key ring embedded in `browser-core`.
 ///
-/// Maintainers rotate signing keys by appending a new `key_id` entry before retiring an older
-/// key so active clients verify both generations seamlessly.
-pub const PINNED_UPDATE_KEYS: &[PinnedUpdateKey] = &[PinnedUpdateKey {
-    key_id: "rust-browser-release-2026-v1",
-    // Standard Ed25519 compressed basepoint (placeholder until release secret rotation replaces it).
-    public_key_hex: "5866666666666666666666666666666666666666666666666666666666666666",
-}];
+/// Intentionally empty by default so unprovisioned builds fail closed until maintainers embed an
+/// offline-generated Ed25519 release verifying key. Maintainers rotate signing keys by appending
+/// a new `key_id` entry before retiring an older key so active clients verify both generations
+/// seamlessly.
+pub const PINNED_UPDATE_KEYS: &[PinnedUpdateKey] = &[];
 
 /// Release channel tracked by the updater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -117,7 +122,8 @@ pub struct UpdateManifest {
     pub version: String,
     /// RFC 3339 publication timestamp string.
     pub published_at_utc: String,
-    /// Optional UTC epoch-millisecond expiration deadline; expired manifests fail closed.
+    /// Required non-zero UTC epoch-millisecond expiration deadline; missing, zero, or expired
+    /// manifests fail closed.
     #[serde(default)]
     pub expires_at_utc_ms: Option<u64>,
     /// Optional minimum installed version required to upgrade directly to this release.
@@ -144,13 +150,20 @@ pub struct UpdateKeyRing {
 
 impl UpdateKeyRing {
     /// Constructs the default pinned key ring from [`PINNED_UPDATE_KEYS`].
+    ///
+    /// Fails closed with [`CoreError::ConfigError`] when no release keys are provisioned.
     pub fn default_pinned() -> Result<Self, CoreError> {
-        let mut keys = BTreeMap::new();
-        for entry in PINNED_UPDATE_KEYS {
-            let key = parse_verifying_key_hex(entry.public_key_hex)?;
-            keys.insert(entry.key_id.to_owned(), key);
+        if PINNED_UPDATE_KEYS.is_empty() {
+            return Err(CoreError::ConfigError(
+                "no pinned update signing keys are configured; release updates are disabled until maintainers embed a valid Ed25519 release key"
+                    .to_owned(),
+            ));
         }
-        Ok(Self { keys })
+        Self::from_hex_keys(
+            PINNED_UPDATE_KEYS
+                .iter()
+                .map(|entry| (entry.key_id, entry.public_key_hex)),
+        )
     }
 
     /// Constructs a custom key ring from `(key_id, public_key_hex)` pairs (useful for testing
@@ -298,7 +311,7 @@ pub fn verify_manifest_signature(
         .map_err(|err| CoreError::ConfigError(format!("malformed Ed25519 signature hex: {err}")))?;
     let signature = Signature::from_bytes(&sig_bytes);
     verifying_key
-        .verify(manifest_bytes, &signature)
+        .verify_strict(manifest_bytes, &signature)
         .map_err(|_| {
             CoreError::ConfigError(format!(
                 "Ed25519 signature verification failed for key_id '{}'",
@@ -357,9 +370,23 @@ pub fn parse_and_verify_manifest(
         )));
     }
 
-    if let Some(expires_at) = manifest.expires_at_utc_ms
-        && now_utc_ms > expires_at
-    {
+    if now_utc_ms == 0 {
+        return Err(CoreError::ConfigError(
+            "current UTC timestamp must be non-zero to verify update manifest expiration"
+                .to_owned(),
+        ));
+    }
+
+    let expires_at = match manifest.expires_at_utc_ms {
+        Some(ts) if ts > 0 => ts,
+        _ => {
+            return Err(CoreError::ConfigError(
+                "update manifest must include a non-zero expires_at_utc_ms deadline".to_owned(),
+            ));
+        }
+    };
+
+    if now_utc_ms > expires_at {
         return Err(CoreError::ConfigError(format!(
             "update manifest expired at {expires_at} ms UTC (current time {now_utc_ms} ms UTC)"
         )));
@@ -453,8 +480,19 @@ pub fn validate_https_update_url(raw_url: &str) -> Result<String, CoreError> {
 
 fn parse_verifying_key_hex(hex: &str) -> Result<VerifyingKey, CoreError> {
     let bytes = decode_hex_fixed::<32>(hex)?;
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|err| CoreError::ConfigError(format!("invalid Ed25519 verifying key: {err}")))
+    if bytes == ED25519_BASEPOINT_COMPRESSED {
+        return Err(CoreError::ConfigError(
+            "Ed25519 basepoint placeholder key is forbidden as an update verifying key".to_owned(),
+        ));
+    }
+    let verifying_key = VerifyingKey::from_bytes(&bytes)
+        .map_err(|err| CoreError::ConfigError(format!("invalid Ed25519 verifying key: {err}")))?;
+    if verifying_key.is_weak() {
+        return Err(CoreError::ConfigError(
+            "weak small-order Ed25519 verifying key is forbidden".to_owned(),
+        ));
+    }
+    Ok(verifying_key)
 }
 
 fn decode_hex_fixed<const N: usize>(hex: &str) -> Result<[u8; N], CoreError> {
@@ -554,9 +592,14 @@ mod tests {
     }
 
     #[test]
-    fn default_pinned_key_ring_parses_cleanly() {
-        let ring = UpdateKeyRing::default_pinned().expect("default pinned key ring must be valid");
-        assert!(ring.get("rust-browser-release-2026-v1").is_some());
+    fn default_pinned_key_ring_fails_closed_when_unprovisioned() {
+        assert!(PINNED_UPDATE_KEYS.is_empty());
+        let err = UpdateKeyRing::default_pinned()
+            .expect_err("unprovisioned default pinned key ring must fail closed");
+        assert!(
+            err.to_string()
+                .contains("no pinned update signing keys are configured")
+        );
     }
 
     #[test]
@@ -730,5 +773,164 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_basepoint_and_weak_ed25519_verifying_keys() {
+        // Compressed Ed25519 basepoint (known secret scalar = 1) must be rejected in any hex case.
+        let basepoint_lower = "5866666666666666666666666666666666666666666666666666666666666666";
+        let basepoint_upper =
+            "5866666666666666666666666666666666666666666666666666666666666666".to_ascii_uppercase();
+        for hex in [basepoint_lower, basepoint_upper.as_str()] {
+            let err = UpdateKeyRing::from_hex_keys([("basepoint", hex)])
+                .expect_err("Ed25519 basepoint must be rejected");
+            assert!(err.to_string().contains("basepoint"));
+        }
+
+        // All 8 Ed25519 small-order torsion points (weak keys) must be rejected.
+        const WEAK_KEYS: &[&str] = &[
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        ];
+        for weak_hex in WEAK_KEYS {
+            let err = UpdateKeyRing::from_hex_keys([("weak-key", *weak_hex)])
+                .expect_err("small-order Ed25519 key must be rejected");
+            assert!(err.to_string().contains("weak"));
+        }
+    }
+
+    #[test]
+    fn rejects_malleable_and_non_canonical_ed25519_signatures() {
+        let (k1, k1_hex) = test_keypair(23);
+        let ring = UpdateKeyRing::from_hex_keys([("key-v1", k1_hex)]).expect("ring");
+
+        let payload = b"strict-sig-payload";
+        let manifest_bytes = sample_manifest(
+            "0.2.0",
+            "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/browser-app",
+            payload,
+        );
+        let valid_sig = k1.sign(&manifest_bytes).to_bytes();
+
+        // 1. Classic malleable signature: S' = S + L (little-endian), where L is the Ed25519
+        // group order 2^252 + 27742317777372353535851937790883648493.
+        const ED25519_L_LE: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let mut malleable_sig = valid_sig;
+        let mut carry: u16 = 0;
+        for i in 0..32 {
+            let sum = u16::from(malleable_sig[32 + i]) + u16::from(ED25519_L_LE[i]) + carry;
+            malleable_sig[32 + i] = (sum & 0xff) as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(carry, 0, "S + L must fit in 32 bytes for canonical S < L");
+
+        let malleable_envelope = UpdateSignatureEnvelope {
+            key_id: "key-v1".to_owned(),
+            signature_hex: encode_hex_lower(&malleable_sig),
+        };
+        assert!(
+            verify_manifest_signature(&manifest_bytes, &malleable_envelope, &ring).is_err(),
+            "malleable S + L signature must fail verify_strict"
+        );
+
+        // 2. Non-canonical / small-order R component (identity point) must fail verify_strict.
+        let mut small_order_r_sig = valid_sig;
+        small_order_r_sig[..32].fill(0);
+        small_order_r_sig[0] = 0x01;
+        let small_order_envelope = UpdateSignatureEnvelope {
+            key_id: "key-v1".to_owned(),
+            signature_hex: encode_hex_lower(&small_order_r_sig),
+        };
+        assert!(
+            verify_manifest_signature(&manifest_bytes, &small_order_envelope, &ring).is_err(),
+            "small-order R signature must fail verify_strict"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_zero_expiry_and_zero_current_timestamp() {
+        let (k1, k1_hex) = test_keypair(31);
+        let ring = UpdateKeyRing::from_hex_keys([("key-v1", k1_hex)]).expect("ring");
+        let payload = b"expiry-check-payload";
+        let url = "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/browser-app";
+
+        let build_manifest_with_expiry = |expires_at_utc_ms: Option<u64>| -> Vec<u8> {
+            let mut artifacts = BTreeMap::new();
+            artifacts.insert(
+                "x86_64-unknown-linux-gnu".to_owned(),
+                UpdateTargetArtifact {
+                    target: "x86_64-unknown-linux-gnu".to_owned(),
+                    url: url.to_owned(),
+                    sha256: sha256_hex(payload),
+                    size_bytes: payload.len() as u64,
+                    archive_format: "bin".to_owned(),
+                },
+            );
+            serde_json::to_vec(&UpdateManifest {
+                schema_version: UPDATE_MANIFEST_SCHEMA_VERSION,
+                channel: UpdateChannel::Stable,
+                version: "0.2.0".to_owned(),
+                published_at_utc: "2026-12-15T00:00:00Z".to_owned(),
+                expires_at_utc_ms,
+                min_supported_version: Some("0.1.0".to_owned()),
+                artifacts,
+            })
+            .expect("serialize manifest")
+        };
+
+        // 1. Missing expires_at_utc_ms (None) must fail closed.
+        let none_expiry = build_manifest_with_expiry(None);
+        let none_sig = sign_manifest(&none_expiry, "key-v1", &k1);
+        let err = parse_and_verify_manifest(
+            &none_expiry,
+            &none_sig,
+            &ring,
+            UpdateChannel::Stable,
+            "0.1.0",
+            "x86_64-unknown-linux-gnu",
+            1_800_000_000_000,
+        )
+        .expect_err("manifest without expires_at_utc_ms must fail closed");
+        assert!(err.to_string().contains("expires_at_utc_ms"));
+
+        // 2. Zero expires_at_utc_ms (Some(0)) must fail closed.
+        let zero_expiry = build_manifest_with_expiry(Some(0));
+        let zero_sig = sign_manifest(&zero_expiry, "key-v1", &k1);
+        let err = parse_and_verify_manifest(
+            &zero_expiry,
+            &zero_sig,
+            &ring,
+            UpdateChannel::Stable,
+            "0.1.0",
+            "x86_64-unknown-linux-gnu",
+            1_800_000_000_000,
+        )
+        .expect_err("manifest with zero expires_at_utc_ms must fail closed");
+        assert!(err.to_string().contains("expires_at_utc_ms"));
+
+        // 3. Zero current timestamp (now_utc_ms == 0) must fail closed even for a valid future manifest.
+        let valid_manifest = build_manifest_with_expiry(Some(2_000_000_000_000));
+        let valid_sig = sign_manifest(&valid_manifest, "key-v1", &k1);
+        let err = parse_and_verify_manifest(
+            &valid_manifest,
+            &valid_sig,
+            &ring,
+            UpdateChannel::Stable,
+            "0.1.0",
+            "x86_64-unknown-linux-gnu",
+            0,
+        )
+        .expect_err("now_utc_ms == 0 must fail closed");
+        assert!(err.to_string().contains("non-zero"));
     }
 }

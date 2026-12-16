@@ -46,7 +46,8 @@ pub use action_log::{
 pub use audit::{
     AUDIT_RECORD_SCHEMA_VERSION, ActorIdentity, AgentDisclosure, AuditEventKind, AuditOutcome,
     AuditRecord, AuditSink, DEFAULT_AUDIT_SINK_CAPACITY, InMemoryAuditSink,
-    MAX_DEBUG_SUMMARY_CHARS, current_utc_timestamp_ms, redact_sensitive_text,
+    MAX_DEBUG_SUMMARY_CHARS, checked_current_utc_timestamp_ms, current_utc_timestamp_ms,
+    redact_sensitive_text,
 };
 pub use authorization::{
     ActionRiskLevel, AgentOAuthCookieVault, AuthorizationRequest, AuthorizationRiskAssessment,

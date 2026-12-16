@@ -711,4 +711,166 @@ mod tests {
                 && d.feature == "box-shadow"
         }));
     }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_skips_document_title_and_duplicate_parent_container_text() {
+        use crate::backend::{PureRustWebEngine, WebEngineBackend};
+        use crate::semantic::{BoundingBox, NodeId, SemanticNode};
+
+        // 1. End-to-end check: SemanticGraph retains <title> and full parent accessible text
+        //    for AI agents and accessibility.
+        let mut engine_with_title = PureRustWebEngine::new();
+        engine_with_title.set_viewport(390, 200);
+        engine_with_title.load_html(
+            "https://example.org/title-check",
+            r#"<html><head><title>SHOULD NOT PAINT OVER PAGE</title></head>
+               <body><p>Hello <a href="/world">World</a></p></body></html>"#,
+        );
+        let graph_with_title = engine_with_title.extract_semantic_graph();
+        assert_eq!(graph_with_title.title, "SHOULD NOT PAINT OVER PAGE");
+
+        let para_node = graph_with_title
+            .nodes
+            .values()
+            .find(|n| n.role == AriaRole::Paragraph)
+            .expect("Paragraph node should exist");
+        assert!(
+            para_node.text.contains("Hello") && para_node.text.contains("World"),
+            "SemanticGraph must retain full accessible text for AI/a11y, got {:?}",
+            para_node.text
+        );
+        assert!(
+            !para_node.children.is_empty(),
+            "Paragraph should have semantic Link child"
+        );
+
+        let renderer = CpuSoftwareRenderer::new();
+        let vp = LayoutViewport::new(390, 200, 1.0, 1.0);
+
+        // 2. AriaRole::Document node carrying <title> text must never paint text over (0, 0).
+        let mut graph_doc_with_title = SemanticGraph::new(
+            "https://example.org/doc-title",
+            "SHOULD NOT PAINT OVER PAGE",
+        );
+        graph_doc_with_title.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Document, "SHOULD NOT PAINT OVER PAGE")
+                .with_bounds(BoundingBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 390.0,
+                    height: 200.0,
+                }),
+        );
+        let mut graph_doc_without_title = SemanticGraph::new("https://example.org/doc-title", "");
+        graph_doc_without_title.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Document, "").with_bounds(BoundingBox {
+                x: 0.0,
+                y: 0.0,
+                width: 390.0,
+                height: 200.0,
+            }),
+        );
+        let (_, _, rgba_with_title, _) = renderer.rasterize_rgba(&graph_doc_with_title, None, vp);
+        let (_, _, rgba_without_title, _) =
+            renderer.rasterize_rgba(&graph_doc_without_title, None, vp);
+        assert_eq!(
+            rgba_with_title, rgba_without_title,
+            "AriaRole::Document <title> text must never be painted onto the canvas"
+        );
+
+        // 3. Parent container with text-bearing semantic child must not double-paint its aggregated text.
+        let mut graph_with_parent_text =
+            SemanticGraph::new("https://example.org/nested", "Nested Title");
+        let mut parent = SemanticNode::new(NodeId(1), AriaRole::Paragraph, "Hello World")
+            .with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 300.0,
+                height: 40.0,
+            });
+        parent.children.push(NodeId(2));
+        let child =
+            SemanticNode::new(NodeId(2), AriaRole::Link, "World").with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 120.0,
+                height: 28.0,
+            });
+        graph_with_parent_text.upsert_node(parent);
+        graph_with_parent_text.upsert_node(child.clone());
+
+        let mut graph_without_parent_text =
+            SemanticGraph::new("https://example.org/nested", "Nested Title");
+        let mut empty_parent =
+            SemanticNode::new(NodeId(1), AriaRole::Paragraph, "").with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 300.0,
+                height: 40.0,
+            });
+        empty_parent.children.push(NodeId(2));
+        graph_without_parent_text.upsert_node(empty_parent);
+        graph_without_parent_text.upsert_node(child);
+
+        let (_, _, rgba_parent_agg, _) = renderer.rasterize_rgba(&graph_with_parent_text, None, vp);
+        let (_, _, rgba_child_only, _) =
+            renderer.rasterize_rgba(&graph_without_parent_text, None, vp);
+        assert_eq!(
+            rgba_parent_agg, rgba_child_only,
+            "parent container aggregated text must not be double-painted over text-bearing child"
+        );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_keeps_logical_text_sizing_identical_at_3x_scale_factor() {
+        use crate::semantic::{BoundingBox, NodeId, SemanticNode};
+
+        let mut graph = SemanticGraph::new("https://example.org/mobile", "Mobile Page");
+        graph.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Heading, "Welcome to Rust Browser").with_bounds(
+                BoundingBox {
+                    x: 12.0,
+                    y: 12.0,
+                    width: 366.0,
+                    height: 40.0,
+                },
+            ),
+        );
+        graph.upsert_node(
+            SemanticNode::new(
+                NodeId(2),
+                AriaRole::Paragraph,
+                "Logical CSS coordinates must render identically regardless of display DPI.",
+            )
+            .with_bounds(BoundingBox {
+                x: 12.0,
+                y: 64.0,
+                width: 366.0,
+                height: 60.0,
+            }),
+        );
+        graph.upsert_node(
+            SemanticNode::new(NodeId(3), AriaRole::Button, "Continue").with_bounds(BoundingBox {
+                x: 12.0,
+                y: 136.0,
+                width: 140.0,
+                height: 36.0,
+            }),
+        );
+
+        let renderer = CpuSoftwareRenderer::new();
+        let (w1, h1, rgba_1x, _) =
+            renderer.rasterize_rgba(&graph, None, LayoutViewport::new(390, 700, 1.0, 1.0));
+        let (w3, h3, rgba_3x, _) =
+            renderer.rasterize_rgba(&graph, None, LayoutViewport::new(390, 700, 3.0, 1.0));
+
+        assert_eq!((w1, h1), (390, 700));
+        assert_eq!((w3, h3), (390, 700));
+        assert_eq!(
+            rgba_1x, rgba_3x,
+            "rendering at scale_factor=3.0 inside a 390x700 logical canvas must match scale_factor=1.0"
+        );
+    }
 }

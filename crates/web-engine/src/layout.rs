@@ -174,12 +174,53 @@ fn intrinsic_size(
 
     let default_h = style.height_px.unwrap_or_else(|| match &node.data {
         DomNodeData::Element(el) => match el.tag_name.as_str() {
-            "h1" => 40.0 * font_scale,
-            "h2" => 34.0 * font_scale,
-            "h3" | "h4" | "h5" | "h6" => 28.0 * font_scale,
-            "button" | "input" | "select" => (36.0 * font_scale).max(WCAG_MIN_CONTROL_HEIGHT_PX),
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let min_h = match el.tag_name.as_str() {
+                    "h1" => 40.0 * font_scale,
+                    "h2" => 34.0 * font_scale,
+                    _ => 28.0 * font_scale,
+                };
+                let text = doc.collect_visible_text(node_id);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    min_h
+                } else {
+                    let char_width = 11.5 * font_scale;
+                    let line_height = 26.0 * font_scale;
+                    let inner_w = (default_w - 10.0).max(char_width);
+                    let chars_per_line = (inner_w / char_width).max(1.0);
+                    let lines = (trimmed.chars().count() as f32 / chars_per_line)
+                        .ceil()
+                        .max(1.0);
+                    (lines * line_height + (8.0 * font_scale)).max(min_h)
+                }
+            }
+            "button" => {
+                let text = doc.collect_visible_text(node_id);
+                let chars = text.trim().chars().count().max(1) as f32;
+                let char_width = 8.5 * font_scale;
+                let inner_w = (default_w - (24.0 * font_scale)).max(char_width);
+                let chars_per_line = (inner_w / char_width).max(1.0);
+                let lines = (chars / chars_per_line).ceil().max(1.0);
+                let wrapped_h = lines * (20.0 * font_scale) + (16.0 * font_scale);
+                wrapped_h
+                    .max(36.0 * font_scale)
+                    .max(WCAG_MIN_CONTROL_HEIGHT_PX)
+            }
+            "input" | "select" => (36.0 * font_scale).max(WCAG_MIN_CONTROL_HEIGHT_PX),
             "textarea" => (96.0 * font_scale).max(WCAG_MIN_CONTROL_HEIGHT_PX),
-            "a" => (24.0 * font_scale).max(WCAG_MIN_CONTROL_HEIGHT_PX),
+            "a" => {
+                let text = doc.collect_visible_text(node_id);
+                let chars = text.trim().chars().count().max(1) as f32;
+                let char_width = 8.5 * font_scale;
+                let inner_w = (default_w - (24.0 * font_scale)).max(char_width);
+                let chars_per_line = (inner_w / char_width).max(1.0);
+                let lines = (chars / chars_per_line).ceil().max(1.0);
+                let wrapped_h = lines * (20.0 * font_scale) + (4.0 * font_scale);
+                wrapped_h
+                    .max(24.0 * font_scale)
+                    .max(WCAG_MIN_CONTROL_HEIGHT_PX)
+            }
             "img" => el
                 .attr("height")
                 .and_then(|v| v.parse::<f32>().ok())
@@ -196,11 +237,12 @@ fn intrinsic_size(
                 } else {
                     let char_width = 8.0 * font_scale;
                     let line_height = 22.0 * font_scale;
-                    let chars_per_line = (default_w / char_width).max(1.0);
+                    let inner_w = (default_w - 10.0).max(char_width);
+                    let chars_per_line = (inner_w / char_width).max(1.0);
                     let lines = (trimmed.chars().count() as f32 / chars_per_line)
                         .ceil()
                         .max(1.0);
-                    lines * line_height
+                    lines * line_height + (6.0 * font_scale)
                 }
             }
         },
@@ -218,7 +260,6 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
     use taffy::prelude::*;
 
     let viewport_width = viewport.width as f32;
-    let viewport_height = viewport.height as f32;
 
     let mut taffy: TaffyTree<DomNodeId> = TaffyTree::new();
     taffy.disable_rounding();
@@ -272,21 +313,32 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
         }
 
         let cs = &node.computed_style;
+        let flex_direction = match cs.display {
+            CssDisplay::Flex if cs.flex_direction_row => FlexDirection::Row,
+            CssDisplay::Inline | CssDisplay::InlineBlock => FlexDirection::Row,
+            _ => FlexDirection::Column,
+        };
+        let flex_wrap = if flex_direction == FlexDirection::Row {
+            FlexWrap::Wrap
+        } else {
+            FlexWrap::NoWrap
+        };
         let mut style = Style {
             display: match cs.display {
                 CssDisplay::None => Display::None,
                 CssDisplay::Flex => Display::Flex,
                 _ => Display::Flex,
             },
-            flex_direction: match cs.display {
-                CssDisplay::Flex if cs.flex_direction_row => FlexDirection::Row,
-                CssDisplay::Inline | CssDisplay::InlineBlock => FlexDirection::Row,
-                _ => FlexDirection::Column,
-            },
+            flex_direction,
+            flex_wrap,
+            flex_shrink: 0.0,
             padding: Rect::length(cs.padding_px),
             margin: Rect::length(cs.margin_px),
             ..Default::default()
         };
+        if flex_direction == FlexDirection::Row && cs.width_px.is_none() {
+            style.max_size.width = LengthPercentageAuto::length(viewport_width);
+        }
 
         if child_taffy_ids.is_empty() {
             let (w, h) = intrinsic_size(doc, dom_id, viewport_width, viewport.font_scale);
@@ -317,7 +369,7 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
 
     let available = Size {
         width: AvailableSpace::Definite(viewport_width),
-        height: AvailableSpace::Definite(viewport_height),
+        height: AvailableSpace::MaxContent,
     };
     let _ = taffy.compute_layout(root_tid, available);
 
@@ -681,6 +733,151 @@ mod tests {
             (body.height - 1940.0).abs() < 0.01,
             "body height should span all containers, got {}",
             body.height
+        );
+    }
+
+    #[test]
+    fn tall_mobile_page_expands_beyond_viewport_without_vertical_overlap() {
+        let mut html = String::from("<html><body>");
+        for i in 1..=12 {
+            html.push_str(&format!(
+                "<section><h2>Section {i}: Mobile Layout Verification</h2>\
+                 <p>This paragraph contains enough text to wrap across multiple lines on a 390px \
+                 logical mobile viewport so the document naturally exceeds 700px in total height.</p>\
+                 <button>Action {i}</button></section>"
+            ));
+        }
+        html.push_str("</body></html>");
+
+        let doc = DomDocument::parse_html(&html);
+        let vp = LayoutViewport::new(390, 700, 3.0, 1.0);
+        let bounds = compute_layout_with_scale(&doc, vp);
+
+        let body = bounds
+            .get(&doc.body_or_root())
+            .expect("body should have layout bounds");
+        assert!(
+            body.height > 700.0,
+            "tall mobile page must expand beyond 700px viewport height instead of crushing, got {}",
+            body.height
+        );
+
+        let mut leaf_boxes: Vec<(&str, BoundingBox)> = doc
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let DomNodeData::Element(el) = &n.data else {
+                    return None;
+                };
+                if !matches!(el.tag_name.as_str(), "h2" | "p" | "button") {
+                    return None;
+                }
+                let bbox = bounds.get(&n.id).copied()?;
+                Some((el.tag_name.as_str(), bbox))
+            })
+            .collect();
+        assert_eq!(leaf_boxes.len(), 36);
+        leaf_boxes.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+
+        for window in leaf_boxes.windows(2) {
+            let (tag_a, a) = window[0];
+            let (tag_b, b) = window[1];
+            assert!(
+                a.height >= 24.0,
+                "<{tag_a}> height was crushed: {}",
+                a.height
+            );
+            assert!(
+                a.y + a.height <= b.y + 0.01,
+                "overlapping vertical intervals: <{tag_a}> ({:?}) overlaps <{tag_b}> ({:?})",
+                a,
+                b
+            );
+        }
+    }
+
+    #[cfg(feature = "layout")]
+    #[test]
+    fn row_and_inline_links_wrap_cleanly_on_narrow_mobile_viewport_without_overlap() {
+        let html = r#"<html><body>
+            <nav style="display: flex; flex-direction: row;">
+                <a href="/home">Home Page</a>
+                <a href="/news">Latest News</a>
+                <a href="/docs">Documentation</a>
+                <a href="/guides">Developer Guides</a>
+                <a href="/community">Community Forum</a>
+                <a href="/settings">Account Settings</a>
+            </nav>
+        </body></html>"#;
+        let doc = DomDocument::parse_html(html);
+        let vp = LayoutViewport::new(390, 700, 3.0, 1.0);
+        let bounds = compute_layout_with_scale(&doc, vp);
+
+        let link_boxes: Vec<BoundingBox> = doc
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.data {
+                DomNodeData::Element(el) if el.tag_name == "a" => bounds.get(&n.id).copied(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(link_boxes.len(), 6);
+
+        let min_y = link_boxes.iter().map(|b| b.y).fold(f32::INFINITY, f32::min);
+        let max_y = link_boxes
+            .iter()
+            .map(|b| b.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_y > min_y,
+            "row links should wrap onto multiple lines on a 390px viewport, got boxes: {link_boxes:?}"
+        );
+
+        let snap_eps = (1.0 / vp.scale_factor) + 0.01;
+        for (i, a) in link_boxes.iter().enumerate() {
+            assert!(
+                a.x + a.width <= 390.0 + snap_eps,
+                "link {i} overflowed 390px viewport: {a:?}"
+            );
+            for (j, b) in link_boxes.iter().enumerate().skip(i + 1) {
+                let overlaps_x = a.x < b.x + b.width - snap_eps && a.x + a.width > b.x + snap_eps;
+                let overlaps_y = a.y < b.y + b.height - snap_eps && a.y + a.height > b.y + snap_eps;
+                assert!(
+                    !(overlaps_x && overlaps_y),
+                    "links {i} ({a:?}) and {j} ({b:?}) must not overlap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_link_and_button_labels_compute_multiline_heights_on_narrow_viewport() {
+        let html = r#"<html><body>
+            <a href="/long">This is a very long hyperlink label that definitely exceeds three hundred ninety pixels on a mobile viewport</a>
+            <button>This is a very long button call to action label that must wrap onto multiple lines cleanly</button>
+        </body></html>"#;
+        let doc = DomDocument::parse_html(html);
+        let bounds = compute_layout_with_scale(&doc, LayoutViewport::new(390, 700, 3.0, 1.0));
+
+        let find_tag = |tag: &str| {
+            doc.nodes
+                .iter()
+                .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.tag_name == tag))
+                .expect("tag should exist")
+                .id
+        };
+
+        let link = bounds[&find_tag("a")];
+        let button = bounds[&find_tag("button")];
+        assert!(
+            link.height > 24.0,
+            "wrapped link height should exceed single-line 24px, got {}",
+            link.height
+        );
+        assert!(
+            button.height > 36.0,
+            "wrapped button height should exceed single-line 36px, got {}",
+            button.height
         );
     }
 }

@@ -124,6 +124,30 @@ class BrowserFfiBridge : Closeable {
         decodeUtf8(nativeActiveTabJson(handle))
     }
 
+    fun submitOmniboxUrl(rawUrl: String): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return FFI_ERR_NULL_POINTER
+        nativeSubmitOmniboxUrl(handle, rawUrl.toByteArray(Charsets.UTF_8))
+    }
+
+    fun goBack(): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return FFI_ERR_NULL_POINTER
+        nativeGoBack(handle)
+    }
+
+    fun goForward(): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return FFI_ERR_NULL_POINTER
+        nativeGoForward(handle)
+    }
+
+    fun reloadActiveTab(): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return FFI_ERR_NULL_POINTER
+        nativeReloadActiveTab(handle)
+    }
+
     fun dispatchTouchTap(x: Float, y: Float, fingerId: Int = 0): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
@@ -247,6 +271,10 @@ class BrowserFfiBridge : Closeable {
     private external fun nativeCloseTab(handle: Long, tabId: Long): Int
     private external fun nativeTabCount(handle: Long): Long
     private external fun nativeActiveTabJson(handle: Long): ByteArray?
+    private external fun nativeSubmitOmniboxUrl(handle: Long, rawUrl: ByteArray): Int
+    private external fun nativeGoBack(handle: Long): Int
+    private external fun nativeGoForward(handle: Long): Int
+    private external fun nativeReloadActiveTab(handle: Long): Int
     private external fun nativeDispatchTouchTap(handle: Long, x: Float, y: Float, fingerId: Int): ByteArray?
     private external fun nativeDispatchTouchSwipe(handle: Long, direction: Int, distancePx: Float): ByteArray?
     private external fun nativeDismissOverlay(handle: Long): ByteArray?

@@ -35,7 +35,11 @@ All functions are declared in [`include/browser_app_ffi.h`](./include/browser_ap
 | `browser_app_switch_tab` | Switches the active tab across the tab manager, orchestrator, and UI shell. |
 | `browser_app_close_tab` | Closes an open tab by numeric tab ID. |
 | `browser_app_tab_count` | Queries the current open tab count. |
-| `browser_app_active_tab_json` | Serializes active tab metadata, tab count, and open tab list as UTF-8 JSON. |
+| `browser_app_submit_omnibox_url` | Normalizes bare domains, enforces `NavigationPolicy`, and navigates the active tab via `BrowserApp::submit_omnibox_url`. |
+| `browser_app_go_back` | Navigates the active tab one step backward in its per-tab history stack. |
+| `browser_app_go_forward` | Navigates the active tab one step forward in its per-tab history stack. |
+| `browser_app_reload_active_tab` | Reloads the active tab and synchronizes engine/UI loading state. |
+| `browser_app_active_tab_json` | Serializes active tab metadata, navigation flags (`can_go_back`, `can_go_forward`, `is_loading`), tab count, and open tab list as UTF-8 JSON. |
 | `browser_app_dispatch_touch_tap` | Dispatches a bounds/finiteness-validated touch tap event and returns outcome JSON. |
 | `browser_app_dispatch_touch_swipe` | Dispatches a directional touch swipe/scroll gesture and returns outcome JSON. |
 | `browser_app_dispatch_pointer_click` | Dispatches a bounds/finiteness-validated pointer click event and returns outcome JSON. |

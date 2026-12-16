@@ -104,8 +104,10 @@ pub use media_and_metadata::{
     browser_app_edit_captured_media_json, browser_app_inspect_file_metadata_json,
 };
 pub use navigation::{
-    browser_app_active_tab_json, browser_app_close_tab, browser_app_navigate_tab,
-    browser_app_open_tab, browser_app_switch_tab, browser_app_tab_count,
+    browser_app_active_tab_json, browser_app_close_tab, browser_app_go_back,
+    browser_app_go_forward, browser_app_navigate_tab, browser_app_open_tab,
+    browser_app_reload_active_tab, browser_app_submit_omnibox_url, browser_app_switch_tab,
+    browser_app_tab_count,
 };
 pub use string_ffi::browser_app_string_free;
 pub use tab_context::{

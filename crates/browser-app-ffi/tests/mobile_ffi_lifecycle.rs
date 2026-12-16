@@ -25,10 +25,11 @@ use browser_app_ffi::{
     browser_app_active_tab_json, browser_app_close_tab, browser_app_create, browser_app_destroy,
     browser_app_dismiss_overlay, browser_app_dispatch_pointer_click,
     browser_app_dispatch_touch_swipe, browser_app_dispatch_touch_tap, browser_app_emergency_stop,
-    browser_app_handoff_mode, browser_app_handoff_state_json, browser_app_hot_swap_mode,
-    browser_app_navigate_tab, browser_app_open_tab, browser_app_set_media_preferences,
-    browser_app_string_free, browser_app_submit_preauth_decision, browser_app_switch_tab,
-    browser_app_tab_count, browser_app_update_viewport_geometry_json,
+    browser_app_go_back, browser_app_go_forward, browser_app_handoff_mode,
+    browser_app_handoff_state_json, browser_app_hot_swap_mode, browser_app_navigate_tab,
+    browser_app_open_tab, browser_app_reload_active_tab, browser_app_set_media_preferences,
+    browser_app_string_free, browser_app_submit_omnibox_url, browser_app_submit_preauth_decision,
+    browser_app_switch_tab, browser_app_tab_count, browser_app_update_viewport_geometry_json,
 };
 use browser_ui::AccessibilitySnapshot;
 use serde_json::Value;
@@ -893,4 +894,157 @@ fn media_preferences_ffi_round_trips_null_guards_and_invalid_discriminants() {
 
         assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }
+}
+
+#[test]
+fn omnibox_submission_history_back_forward_reload_and_active_tab_flags() {
+    // Null pointer guards on all four new navigation entrypoints.
+    let valid_url = CString::new("example.com").expect("valid C string");
+    assert_eq!(
+        unsafe { browser_app_submit_omnibox_url(ptr::null_mut(), valid_url.as_ptr()) },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_go_back(ptr::null_mut()) },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_go_forward(ptr::null_mut()) },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_reload_active_tab(ptr::null_mut()) },
+        FfiStatus::NullPointer as i32
+    );
+
+    let handle = create_mobile_handle(
+        BROWSER_APP_HOST_ANDROID,
+        BROWSER_APP_MODE_GUI,
+        412,
+        915,
+        2.6,
+    );
+
+    // Null URL and invalid UTF-8 fail closed on a live handle.
+    assert_eq!(
+        unsafe { browser_app_submit_omnibox_url(handle, ptr::null()) },
+        FfiStatus::NullPointer as i32
+    );
+    let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+    assert_eq!(
+        unsafe { browser_app_submit_omnibox_url(handle, bad_utf8.as_ptr().cast::<c_char>()) },
+        FfiStatus::InvalidUtf8 as i32
+    );
+
+    // Initial startup tab: count == 1, cannot go back/forward, not loading.
+    let mut json_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(handle, &mut json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let initial_meta = take_json(json_ptr);
+    assert_eq!(initial_meta["tab_count"], 1);
+    let initial_tab_id = initial_meta["active_tab"]["id"]
+        .as_u64()
+        .expect("initial active tab id");
+    assert_eq!(initial_meta["can_go_back"], false);
+    assert_eq!(initial_meta["can_go_forward"], false);
+    assert_eq!(initial_meta["is_loading"], false);
+
+    // Reusing the initial startup tab via omnibox keeps tab_count == 1 and normalizes bare domains.
+    let bare_domain = CString::new("google.com").expect("valid C string");
+    assert_eq!(
+        unsafe { browser_app_submit_omnibox_url(handle, bare_domain.as_ptr()) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(handle, &mut json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let after_google = take_json(json_ptr);
+    assert_eq!(after_google["tab_count"], 1);
+    assert_eq!(after_google["active_tab"]["id"], initial_tab_id);
+    assert_eq!(after_google["active_tab"]["url"], "https://google.com");
+    assert_eq!(after_google["can_go_back"], true);
+    assert_eq!(after_google["can_go_forward"], false);
+    assert_eq!(after_google["is_loading"], false);
+
+    // Explicit about:blank is preserved without rewriting to https://about:blank.
+    let about_blank = CString::new("about:blank").expect("valid C string");
+    assert_eq!(
+        unsafe { browser_app_submit_omnibox_url(handle, about_blank.as_ptr()) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(handle, &mut json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let after_blank = take_json(json_ptr);
+    assert_eq!(after_blank["tab_count"], 1);
+    assert_eq!(after_blank["active_tab"]["url"], "about:blank");
+    assert_eq!(after_blank["can_go_back"], true);
+    assert_eq!(after_blank["can_go_forward"], false);
+
+    // Blocked SSRF and javascript: schemes fail closed and leave active tab unchanged.
+    for blocked in [
+        "javascript:alert(1)",
+        "http://169.254.169.254/latest/meta-data/",
+        "127.0.0.1/admin",
+        "localhost",
+    ] {
+        let blocked_c = CString::new(blocked).expect("valid C string");
+        assert_eq!(
+            unsafe { browser_app_submit_omnibox_url(handle, blocked_c.as_ptr()) },
+            FfiStatus::NavigationBlocked as i32,
+            "expected '{blocked}' to be rejected with NavigationBlocked"
+        );
+    }
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(handle, &mut json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let after_blocked = take_json(json_ptr);
+    assert_eq!(after_blocked["active_tab"]["url"], "about:blank");
+
+    // Step backward -> returns to https://google.com with can_go_forward == true.
+    assert_eq!(unsafe { browser_app_go_back(handle) }, FfiStatus::Ok as i32);
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(handle, &mut json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let after_back = take_json(json_ptr);
+    assert_eq!(after_back["active_tab"]["url"], "https://google.com");
+    assert_eq!(after_back["can_go_back"], true);
+    assert_eq!(after_back["can_go_forward"], true);
+
+    // Step forward -> returns to about:blank with can_go_forward == false.
+    assert_eq!(
+        unsafe { browser_app_go_forward(handle) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(handle, &mut json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let after_forward = take_json(json_ptr);
+    assert_eq!(after_forward["active_tab"]["url"], "about:blank");
+    assert_eq!(after_forward["can_go_back"], true);
+    assert_eq!(after_forward["can_go_forward"], false);
+
+    // Reload active tab -> transitions is_loading to true while keeping URL intact.
+    assert_eq!(
+        unsafe { browser_app_reload_active_tab(handle) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(handle, &mut json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let after_reload = take_json(json_ptr);
+    assert_eq!(after_reload["active_tab"]["url"], "about:blank");
+    assert_eq!(after_reload["is_loading"], true);
+    assert_eq!(after_reload["can_go_back"], true);
+    assert_eq!(after_reload["can_go_forward"], false);
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }

@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #294 (`a5f048ec`); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #293 (`c0e88c92`, covering PRs #284–#294); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -99,6 +99,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Wired a shared `CookieJar` and preserved web-engine state across `clear_browsing_data` in `browser-app` (`crates/browser-app/src/{bootstrap.rs,lib.rs,privacy_migration.rs}`; PR #282).
 - Passed standard UTF-8 byte arrays across the Android JNI boundary to fix 4-byte UTF-8/emoji crashes and reject embedded NUL bytes (`android/app/src/main/cpp/browser_jni.c`, `android/app/src/main/java/dev/rustbrowser/BrowserFfiBridge.kt`, `crates/browser-app-ffi/tests/utf8_supplementary_ffi.rs`; PR #283).
 - Persisted navigated tab URLs in `BrowserApp::tabs()` across tab switches and Android FFI navigation (`crates/browser-core/src/{tab.rs,persistence/tab_store.rs}`, `crates/browser-app/src/{bootstrap.rs,browsing.rs,navigation.rs}`, `crates/browser-app-ffi/src/{accessibility.rs,handoff.rs,lifecycle.rs,navigation.rs,types.rs,viewport.rs}`, `android/app/src/main/java/dev/rustbrowser/MainActivity.kt`; PR #289).
+- Aligned Linux X11 display detection (`DISPLAY` / `WAYLAND_DISPLAY` handling) and added Wayland-only guidance in `browser-app` (`crates/browser-app/src/{desktop_host.rs,desktop_host_tests.rs}`, `crates/browser-app/tests/gui_wgpu_host.rs`; PR #293).
 
 ### Security
 

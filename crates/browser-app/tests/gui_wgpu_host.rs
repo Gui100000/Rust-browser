@@ -291,6 +291,7 @@ fn cli_dry_run_initializes_gui_host_without_requiring_display_server() {
     assert!(stdout.contains("mode=GUI"));
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn cli_gui_without_display_server_exits_with_failure_and_guidance() {
     let profile_dir = TempProfileDir::new("gui-wgpu-no-display");

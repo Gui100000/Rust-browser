@@ -14,6 +14,8 @@ use browser_app::{
     parse_loopback_socket_addr, parse_remote_debugging_port,
 };
 use browser_core::{BrowserConfig, ExecutionMode, TabManager, TrustLevel, ViewportSize};
+#[cfg(feature = "net")]
+use browser_core::{ClearBrowsingDataScope, PrivacyConfig};
 
 fn headless_app() -> BrowserApp {
     let config = BrowserConfig {
@@ -317,6 +319,71 @@ fn net_feature_attaches_live_http_fetcher_and_updates_tls_profile() {
         TlsProviderProfile::PureRustOfflineDefault
     );
     assert!(!app.tls_provider_profile().live_tls_active());
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn net_feature_attaches_shared_cookie_jar_and_preserves_wiring_across_erasure() {
+    use std::sync::Arc;
+    use web_engine::WebEngineBackend;
+
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        privacy: PrivacyConfig {
+            adblock_enabled: false,
+            ..PrivacyConfig::default()
+        },
+        ..BrowserConfig::default()
+    };
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1280, 720, 1.0),
+    );
+    let jar = app.cookie_jar();
+    let count_before_live = Arc::strong_count(&jar);
+
+    app = app.with_live_http_fetcher();
+    assert!(app.has_http_fetcher());
+    assert!(
+        Arc::strong_count(&jar) > count_before_live,
+        "with_live_http_fetcher must attach BrowserApp's shared CookieJar to PureRustHttpFetcher"
+    );
+
+    jar.store_from_response(
+        "https://app.example.org/login",
+        &["sid=live-cookie-1; Path=/; Secure; HttpOnly"],
+    );
+    assert_eq!(jar.len(), 1);
+
+    // History-only erasure preserves the live HttpFetcher, adblock_enabled=false, and CookieJar.
+    app.clear_browsing_data(ClearBrowsingDataScope {
+        history: true,
+        cookies: false,
+        storage: false,
+        cache: false,
+        open_tabs: false,
+    });
+    assert!(app.has_http_fetcher());
+    assert!(!app.orchestrator().engine().adblock_enabled());
+    assert_eq!(jar.len(), 1);
+
+    // Cookie erasure clears the shared CookieJar while preserving the live HttpFetcher and policy.
+    app.clear_browsing_data(ClearBrowsingDataScope {
+        history: false,
+        cookies: true,
+        storage: false,
+        cache: false,
+        open_tabs: false,
+    });
+    assert!(app.has_http_fetcher());
+    assert!(!app.orchestrator().engine().adblock_enabled());
+    assert!(jar.is_empty());
+
+    // Detaching the live fetcher releases its reference to the shared CookieJar.
+    app.clear_http_fetcher();
+    assert!(!app.has_http_fetcher());
+    assert_eq!(Arc::strong_count(&jar), count_before_live);
 }
 
 #[cfg(feature = "persistence")]

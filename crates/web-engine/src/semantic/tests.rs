@@ -918,6 +918,220 @@ fn diff_with_stats_inline_pruning_preserves_stats_moves_and_removals() {
 }
 
 #[test]
+fn diff_with_stats_detects_mutations_inside_single_and_nested_wrappers() {
+    // Tree: root(1) -> [branch(2) -> [4, 5, 6], branch(3) -> [7, 8, 9]].
+    let prev = build_wide_tree(2, 3);
+
+    // 1. Single wrapper around branch(2) with an edit, an addition, a removal, and an unchanged leaf.
+    let mut single_wrapped = prev.clone();
+    single_wrapped.remove_node(NodeId(6));
+    single_wrapped.upsert_node(sample_node(5, AriaRole::Paragraph, "Edited Inside Wrapper"));
+    single_wrapped.upsert_node(sample_node(101, AriaRole::Button, "Added Inside Wrapper"));
+    let mut b2 = single_wrapped.nodes[&NodeId(2)].clone();
+    b2.children = vec![NodeId(4), NodeId(5), NodeId(101)];
+    single_wrapped.upsert_node(b2);
+    let mut wrapper = sample_node(100, AriaRole::Region, "Single Wrapper");
+    wrapper.children = vec![NodeId(2)];
+    single_wrapped.upsert_node(wrapper);
+    let mut root = single_wrapped.nodes[&NodeId(1)].clone();
+    root.children = vec![NodeId(100), NodeId(3)];
+    single_wrapped.upsert_node(root);
+    single_wrapped.recompute_dirty_hashes();
+
+    let (fast_diff, stats) = prev.diff_with_stats(&single_wrapped);
+    let fallback = uncached_clone(&prev).diff(&uncached_clone(&single_wrapped));
+    assert_eq!(fast_diff, fallback);
+    assert_eq!(node_ids(&fast_diff.added), vec![NodeId(100), NodeId(101)]);
+    assert_eq!(fast_diff.removed, vec![NodeId(6)]);
+    assert_eq!(
+        node_ids(&fast_diff.modified),
+        vec![NodeId(1), NodeId(2), NodeId(5)]
+    );
+    // Visited: root(1), branch(2), leaf(5); Pruned: branch(3), leaf(4).
+    assert_eq!(stats_pair(stats), (3, 2));
+
+    // 2. Nested wrappers: root(1) -> outer(200) -> inner(201) -> branch(2).
+    let mut nested_wrapped = prev.clone();
+    nested_wrapped.remove_node(NodeId(6));
+    nested_wrapped.upsert_node(sample_node(5, AriaRole::Paragraph, "Edited Deeply"));
+    nested_wrapped.upsert_node(sample_node(102, AriaRole::Button, "Added Deeply"));
+    let mut b2_nested = nested_wrapped.nodes[&NodeId(2)].clone();
+    b2_nested.children = vec![NodeId(4), NodeId(5), NodeId(102)];
+    nested_wrapped.upsert_node(b2_nested);
+    let mut inner_wrapper = sample_node(201, AriaRole::Article, "Inner Wrapper");
+    inner_wrapper.children = vec![NodeId(2)];
+    nested_wrapped.upsert_node(inner_wrapper);
+    let mut outer_wrapper = sample_node(200, AriaRole::Region, "Outer Wrapper");
+    outer_wrapper.children = vec![NodeId(201)];
+    nested_wrapped.upsert_node(outer_wrapper);
+    let mut root_nested = nested_wrapped.nodes[&NodeId(1)].clone();
+    root_nested.children = vec![NodeId(200), NodeId(3)];
+    nested_wrapped.upsert_node(root_nested);
+    nested_wrapped.recompute_dirty_hashes();
+
+    let (nested_diff, nested_stats) = prev.diff_with_stats(&nested_wrapped);
+    let nested_fallback = uncached_clone(&prev).diff(&uncached_clone(&nested_wrapped));
+    assert_eq!(nested_diff, nested_fallback);
+    assert_eq!(
+        node_ids(&nested_diff.added),
+        vec![NodeId(102), NodeId(200), NodeId(201)]
+    );
+    assert_eq!(nested_diff.removed, vec![NodeId(6)]);
+    assert_eq!(
+        node_ids(&nested_diff.modified),
+        vec![NodeId(1), NodeId(2), NodeId(5)]
+    );
+    assert_eq!(stats_pair(nested_stats), (3, 2));
+}
+
+#[test]
+fn diff_with_stats_prunes_unchanged_wrapped_subtree_in_o1() {
+    let prev = build_wide_tree(3, 5);
+    let mut next = prev.clone();
+    let mut wrapper = sample_node(100, AriaRole::Region, "Pure Wrapper");
+    wrapper.children = vec![NodeId(2)];
+    next.upsert_node(wrapper);
+    let mut root = next.nodes[&NodeId(1)].clone();
+    root.children = vec![NodeId(100), NodeId(3), NodeId(4)];
+    next.upsert_node(root);
+    next.recompute_dirty_hashes();
+
+    let (fast_diff, stats) = prev.diff_with_stats(&next);
+    let fallback = uncached_clone(&prev).diff(&uncached_clone(&next));
+    assert_eq!(fast_diff, fallback);
+    assert_eq!(node_ids(&fast_diff.added), vec![NodeId(100)]);
+    assert!(fast_diff.removed.is_empty());
+    assert_eq!(node_ids(&fast_diff.modified), vec![NodeId(1)]);
+    // Visited: root(1) only; Pruned: branch(3), branch(4), and wrapped branch(2) in O(1).
+    assert_eq!(stats_pair(stats), (1, 3));
+}
+
+#[test]
+fn diff_with_stats_handles_unwrapping_into_new_wrapper() {
+    let mut prev = SemanticGraph::new("https://unwrap.example", "Unwrap");
+    prev.upsert_node(sample_node(4, AriaRole::Paragraph, "Unchanged Leaf"));
+    prev.upsert_node(sample_node(5, AriaRole::Paragraph, "Leaf Before"));
+    prev.upsert_node(sample_node(6, AriaRole::Paragraph, "Other Branch Leaf"));
+    let mut b2 = sample_node(2, AriaRole::Region, "Branch 2");
+    b2.children = vec![NodeId(4), NodeId(5)];
+    prev.upsert_node(b2);
+    let mut b3 = sample_node(3, AriaRole::Region, "Branch 3");
+    b3.children = vec![NodeId(6)];
+    prev.upsert_node(b3);
+    let mut old_wrapper = sample_node(200, AriaRole::Article, "Old Wrapper");
+    old_wrapper.children = vec![NodeId(2)];
+    prev.upsert_node(old_wrapper);
+    let mut root = sample_node(1, AriaRole::Document, "Unwrap");
+    root.children = vec![NodeId(200), NodeId(3)];
+    prev.upsert_node(root);
+    prev.root_id = Some(NodeId(1));
+    prev.rebuild_hash_cache();
+
+    let mut next = prev.clone();
+    next.remove_node(NodeId(200));
+    next.upsert_node(sample_node(5, AriaRole::Paragraph, "Leaf After"));
+    next.upsert_node(sample_node(202, AriaRole::Button, "New Child"));
+    let mut b2_next = next.nodes[&NodeId(2)].clone();
+    b2_next.children = vec![NodeId(4), NodeId(5), NodeId(202)];
+    next.upsert_node(b2_next);
+    let mut new_wrapper = sample_node(201, AriaRole::Region, "New Wrapper");
+    new_wrapper.children = vec![NodeId(2)];
+    next.upsert_node(new_wrapper);
+    let mut root_next = next.nodes[&NodeId(1)].clone();
+    root_next.children = vec![NodeId(201), NodeId(3)];
+    next.upsert_node(root_next);
+    next.recompute_dirty_hashes();
+
+    let (fast_diff, stats) = prev.diff_with_stats(&next);
+    let fallback = uncached_clone(&prev).diff(&uncached_clone(&next));
+    assert_eq!(fast_diff, fallback);
+    assert_eq!(node_ids(&fast_diff.added), vec![NodeId(201), NodeId(202)]);
+    assert_eq!(fast_diff.removed, vec![NodeId(200)]);
+    assert_eq!(
+        node_ids(&fast_diff.modified),
+        vec![NodeId(1), NodeId(2), NodeId(5)]
+    );
+    // Visited: root(1), branch(2), leaf(5); Pruned: branch(3), leaf(4).
+    assert_eq!(stats_pair(stats), (3, 2));
+}
+
+#[test]
+fn diff_reconciled_wrapped_subtree_matches_uncached_fallback() {
+    let html_v1 = r#"<html><head><title>Dashboard</title></head><body>
+        <main id="main-area">
+            <section id="card" data-testid="user-card">
+                <h2 id="card-title">Profile</h2>
+                <p data-testid="card-status">Active</p>
+                <button id="delete-btn">Delete</button>
+            </section>
+            <aside id="sidebar"><p>Unchanged sidebar</p></aside>
+        </main>
+    </body></html>"#;
+
+    let html_v2 = r#"<html><head><title>Dashboard</title></head><body>
+        <main id="main-area">
+            <article aria-label="Highlighted Wrapper">
+                <section id="card" data-testid="user-card">
+                    <h2 id="card-title">Profile</h2>
+                    <p data-testid="card-status">Suspended</p>
+                    <a id="restore-link" href="/restore">Restore</a>
+                </section>
+            </article>
+            <aside id="sidebar"><p>Unchanged sidebar</p></aside>
+        </main>
+    </body></html>"#;
+
+    let mut registry = NodeIdRegistry::new();
+
+    let doc1 = DomDocument::parse_html(html_v1);
+    let extracted1 =
+        extract_semantic_graph_from_dom("https://dash.example", &doc1, &LayoutBoundsMap::new());
+    let g1 = registry.reconcile_graph(&extracted1);
+
+    let doc2 = DomDocument::parse_html(html_v2);
+    let extracted2 =
+        extract_semantic_graph_from_dom("https://dash.example", &doc2, &LayoutBoundsMap::new());
+    let g2 = registry.reconcile_graph(&extracted2);
+
+    let find_by_attr = |g: &SemanticGraph, key: &str, val: &str| {
+        g.nodes
+            .values()
+            .find(|n| n.attributes.get(key).map(String::as_str) == Some(val))
+            .map(|n| n.id)
+    };
+
+    let card_v1 = find_by_attr(&g1, "id", "card").expect("card in v1");
+    let card_v2 = find_by_attr(&g2, "id", "card").expect("card in v2");
+    let status_v1 = find_by_attr(&g1, "data-testid", "card-status").expect("status in v1");
+    let status_v2 = find_by_attr(&g2, "data-testid", "card-status").expect("status in v2");
+    let delete_v1 = find_by_attr(&g1, "id", "delete-btn").expect("delete-btn in v1");
+    let restore_v2 = find_by_attr(&g2, "id", "restore-link").expect("restore-link in v2");
+
+    assert_eq!(card_v1, card_v2, "wrapped card must preserve NodeId");
+    assert_eq!(status_v1, status_v2, "wrapped status must preserve NodeId");
+
+    let (fast_diff, stats) = g1.diff_with_stats(&g2);
+    let fallback = uncached_clone(&g1).diff(&uncached_clone(&g2));
+    assert_eq!(fast_diff, fallback);
+    assert!(
+        fast_diff.modified.iter().any(|n| n.id == status_v1),
+        "modified status inside wrapped subtree must be reported"
+    );
+    assert!(
+        fast_diff.removed.contains(&delete_v1),
+        "removed button inside wrapped subtree must be reported"
+    );
+    assert!(
+        fast_diff.added.iter().any(|n| n.id == restore_v2),
+        "added link inside wrapped subtree must be reported"
+    );
+    assert!(
+        stats.pruned_subtrees >= 2,
+        "unchanged sidebar and card title should be pruned in O(1)"
+    );
+}
+
+#[test]
 fn diff_with_stats_handles_cycles_and_max_dom_depth_safely() {
     // Cyclic graph satisfying single-rooted parent_links count: 1 -> 2 -> 3 -> 2.
     let mut prev_cycle = SemanticGraph::new("https://cycle.example", "Cycle");

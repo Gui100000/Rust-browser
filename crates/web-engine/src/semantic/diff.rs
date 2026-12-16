@@ -577,7 +577,13 @@ impl SemanticGraph {
                         }
                         (Some(_), None) => {}
                         (None, _) => {
-                            self.collect_subtree_ids_not_in(next, cid, &mut added_ids, child_depth);
+                            self.collect_subtree_ids_not_in(
+                                next,
+                                cid,
+                                &mut added_ids,
+                                child_depth,
+                                Some(&mut stack),
+                            );
                         }
                     }
                 }
@@ -590,6 +596,7 @@ impl SemanticGraph {
                                 cid,
                                 &mut removed_ids,
                                 child_depth,
+                                None,
                             );
                         }
                     }
@@ -685,10 +692,20 @@ impl SemanticGraph {
         root_id: NodeId,
         out: &mut BTreeSet<NodeId>,
         start_depth: usize,
+        mut reparented: Option<&mut Vec<(NodeId, usize)>>,
     ) {
         let mut stack = vec![(root_id, start_depth)];
         while let Some((id, depth)) = stack.pop() {
-            if depth > MAX_DOM_DEPTH || self.nodes.contains_key(&id) || !out.insert(id) {
+            if depth > MAX_DOM_DEPTH {
+                continue;
+            }
+            if self.nodes.contains_key(&id) {
+                if let Some(queue) = reparented.as_deref_mut() {
+                    queue.push((id, depth));
+                }
+                continue;
+            }
+            if !out.insert(id) {
                 continue;
             }
             if let Some(node) = source.nodes.get(&id) {

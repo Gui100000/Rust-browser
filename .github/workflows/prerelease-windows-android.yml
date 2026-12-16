@@ -317,7 +317,7 @@ jobs:
           print(checksums_path.read_text(encoding="utf-8"))
           PY
 
-      - name: Package Windows zip archive and outer SHA256SUMS.txt
+      - name: Package Windows zip archive, standalone .bin.gz, and outer SHA256SUMS.txt
         shell: pwsh
         env:
           VERSION: ${{ needs.validate-manifest.outputs.version }}
@@ -328,9 +328,28 @@ jobs:
           $archiveName = "$bundleName.zip"
           $archivePath = "dist\$archiveName"
           Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
-          $hash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $binGzName = "rust-browser-$env:VERSION-x86_64-pc-windows-msvc.bin.gz"
+          $binGzPath = "dist\$binGzName"
+          $binSrc = [System.IO.File]::OpenRead("target\release\browser-app.exe")
+          $gzDest = [System.IO.File]::Create($binGzPath)
+          try {
+            $gzStream = [System.IO.Compression.GZipStream]::new($gzDest, [System.IO.Compression.CompressionLevel]::Optimal)
+            try {
+              $binSrc.CopyTo($gzStream)
+            } finally {
+              $gzStream.Dispose()
+            }
+          } finally {
+            $gzDest.Dispose()
+            $binSrc.Dispose()
+          }
+
+          $zipHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $binGzHash = (Get-FileHash -Path $binGzPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $checksumsPath = Join-Path (Get-Location) "dist\SHA256SUMS.txt"
-          [System.IO.File]::WriteAllText($checksumsPath, "$hash  $archiveName`n", [System.Text.UTF8Encoding]::new($false))
+          $checksumsContent = "$zipHash  $archiveName`n$binGzHash  $binGzName`n"
+          [System.IO.File]::WriteAllText($checksumsPath, $checksumsContent, [System.Text.UTF8Encoding]::new($false))
           Get-Content $checksumsPath
 
       - name: Upload Windows prerelease artifact
@@ -339,6 +358,7 @@ jobs:
           name: prerelease-windows-x86_64
           path: |
             dist/rust-browser-${{ needs.validate-manifest.outputs.version }}-windows-x86_64.zip
+            dist/rust-browser-${{ needs.validate-manifest.outputs.version }}-x86_64-pc-windows-msvc.bin.gz
             dist/SHA256SUMS.txt
           retention-days: 7
 
@@ -357,12 +377,59 @@ jobs:
           name: prerelease-windows-x86_64
           path: release-assets
 
-      - name: Verify SHA256SUMS.txt
+      - name: Verify SHA256SUMS.txt and generate prerelease update-manifest.json
         shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
         run: |
           set -euo pipefail
           (
             cd release-assets
+            sha256sum -c SHA256SUMS.txt
+
+            python3 - <<'PY'
+            import datetime
+            import hashlib
+            import json
+            import os
+            import pathlib
+
+            repo = os.environ["REPO"]
+            version = os.environ["VERSION"]
+            tag = os.environ["TAG"]
+            target = "x86_64-pc-windows-msvc"
+            bin_gz_name = f"rust-browser-{version}-{target}.bin.gz"
+            bin_gz_path = pathlib.Path(bin_gz_name)
+            if not bin_gz_path.is_file():
+                raise SystemExit(f"ERROR: Missing expected prerelease updater asset {bin_gz_name}")
+
+            data = bin_gz_path.read_bytes()
+            now = datetime.datetime.now(datetime.timezone.utc)
+            manifest = {
+                "schema_version": 1,
+                "channel": "prerelease",
+                "version": version,
+                "published_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "expires_at_utc_ms": int((now + datetime.timedelta(days=90)).timestamp() * 1000),
+                "artifacts": {
+                    target: {
+                        "target": target,
+                        "url": f"https://github.com/{repo}/releases/download/{tag}/{bin_gz_name}",
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "size_bytes": len(data),
+                        "archive_format": "bin.gz",
+                    }
+                },
+            }
+            pathlib.Path("update-manifest.json").write_text(
+                json.dumps(manifest, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            PY
+
+            sha256sum update-manifest.json >> SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             ls -lh
           )

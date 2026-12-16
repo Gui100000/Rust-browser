@@ -297,6 +297,7 @@ jobs:
           cp "target/${TARGET}/release/${FFI_DYNAMIC_LIB}" "$stage_dir/ffi/lib/"
           cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
           tar -C dist -czf "dist/rust-browser-${TAG}-${TARGET}.tar.gz" "rust-browser-${TAG}-${TARGET}"
+          gzip -9 -n -c "target/${TARGET}/release/${BIN_NAME}" > "dist/rust-browser-${TAG}-${TARGET}.bin.gz"
 
       - name: Package release archive (Windows)
         if: runner.os == 'Windows'
@@ -318,6 +319,19 @@ jobs:
           Copy-Item "target\$env:TARGET\release\$env:FFI_DYNAMIC_LIB" "$stageDir\ffi\lib\"
           Copy-Item "LICENSE", "README.md", "dist\THIRD_PARTY_LICENSES.txt", "dist\NOTICE" "$stageDir\"
           Compress-Archive -Path $stageDir -DestinationPath "dist\rust-browser-$env:TAG-$env:TARGET.zip" -Force
+          $binSrc = [System.IO.File]::OpenRead("target\$env:TARGET\release\$env:BIN_NAME")
+          $gzDest = [System.IO.File]::Create("dist\rust-browser-$env:TAG-$env:TARGET.bin.gz")
+          try {
+            $gzStream = [System.IO.Compression.GZipStream]::new($gzDest, [System.IO.Compression.CompressionLevel]::Optimal)
+            try {
+              $binSrc.CopyTo($gzStream)
+            } finally {
+              $gzStream.Dispose()
+            }
+          } finally {
+            $gzDest.Dispose()
+            $binSrc.Dispose()
+          }
 
       - name: Upload release artifact and SBOM
         uses: actions/upload-artifact@v7
@@ -325,6 +339,7 @@ jobs:
           name: release-${{ matrix.target }}
           path: |
             dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive_ext }}
+            dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.bin.gz
             dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
 
   mobile-ffi-android:
@@ -933,16 +948,24 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
+      - name: Generate update-manifest.json and SHA256 checksums
         shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cd release-assets
           shopt -s nullglob
           archives=(*.tar.gz *.zip)
+          bin_gzs=(*.bin.gz)
           sboms=(*.cdx.json)
           if [ "${#archives[@]}" -eq 0 ]; then
             echo "ERROR: No platform release archives found in release-assets/" >&2
+            exit 1
+          fi
+          if [ "${#bin_gzs[@]}" -eq 0 ]; then
+            echo "ERROR: No standalone desktop .bin.gz updater assets found in release-assets/" >&2
             exit 1
           fi
           if [ "${#sboms[@]}" -eq 0 ]; then
@@ -953,7 +976,56 @@ jobs:
             echo "ERROR: Archive count (${#archives[@]}) does not match SBOM count (${#sboms[@]})" >&2
             exit 1
           fi
-          sha256sum "${archives[@]}" "${sboms[@]}" > SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+          now = datetime.datetime.now(datetime.timezone.utc)
+          published_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+          expires_at_ms = int((now + datetime.timedelta(days=90)).timestamp() * 1000)
+          prefix = f"rust-browser-{tag}-"
+          suffix = ".bin.gz"
+
+          artifacts = {}
+          for path in sorted(pathlib.Path(".").glob("*.bin.gz")):
+              name = path.name
+              if not (name.startswith(prefix) and name.endswith(suffix)):
+                  raise SystemExit(f"ERROR: Unexpected .bin.gz asset filename: {name}")
+              target = name[len(prefix):-len(suffix)]
+              data = path.read_bytes()
+              artifacts[target] = {
+                  "target": target,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size_bytes": len(data),
+                  "archive_format": "bin.gz",
+              }
+
+          if not artifacts:
+              raise SystemExit("ERROR: No desktop .bin.gz artifacts discovered for update-manifest.json")
+
+          manifest = {
+              "schema_version": 1,
+              "channel": "stable",
+              "version": version,
+              "published_at_utc": published_at,
+              "expires_at_utc_ms": expires_at_ms,
+              "artifacts": artifacts,
+          }
+          pathlib.Path("update-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          sha256sum "${archives[@]}" "${bin_gzs[@]}" "${sboms[@]}" update-manifest.json > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 

@@ -876,7 +876,9 @@ dependencies = [
  "browser-ui",
  "file-normalizer",
  "media-describer",
+ "miniz_oxide 0.9.1",
  "serde",
+ "serde_json",
  "web-engine",
 ]
 

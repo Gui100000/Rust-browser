@@ -37,6 +37,7 @@ cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
 cargo run -p browser-app --features updater,net -- --apply-update --update-channel prerelease
+cargo run -p browser-app --features updater -- --rollback-update
 
 # 3. Enable opt-in Pure-Rust runtime features (`net`, `persistence`, `desktop-keyring`, `media`, `updater`)
 cargo run -p browser-app --features net,persistence,desktop-keyring,media,updater -- --headless --dry-run

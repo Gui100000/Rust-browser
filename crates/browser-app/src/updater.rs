@@ -4,22 +4,24 @@
 use std::fmt;
 use std::str::FromStr;
 
-#[cfg(all(feature = "updater", any(feature = "net", test)))]
+#[cfg(feature = "updater")]
 use std::fs::{self, File};
-#[cfg(all(feature = "updater", any(feature = "net", test)))]
+#[cfg(feature = "updater")]
 use std::io::Write;
-#[cfg(all(feature = "updater", any(feature = "net", test)))]
+#[cfg(feature = "updater")]
 use std::path::{Component, Path, PathBuf};
 #[cfg(all(feature = "updater", any(feature = "net", test)))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(feature = "updater", feature = "net"))]
+use std::time::Duration;
 
 #[cfg(all(feature = "updater", any(feature = "net", test)))]
-use browser_core::{UpdateChannel, VerifiedUpdate, verify_reader_sha256};
+use browser_core::{VerifiedUpdate, verify_reader_sha256};
 
 #[cfg(all(feature = "updater", feature = "net"))]
 use browser_core::{
-    UpdateCheckOutcome, UpdateKeyRing, checked_current_utc_timestamp_ms, parse_and_verify_manifest,
-    validate_https_update_url,
+    UpdateChannel, UpdateCheckOutcome, UpdateKeyRing, checked_current_utc_timestamp_ms,
+    parse_and_verify_manifest, validate_https_update_url,
 };
 
 /// Crate semantic version compiled into this `browser-app` binary.
@@ -34,6 +36,22 @@ pub const DEFAULT_UPDATE_BASE_URL: &str =
 #[cfg(all(feature = "updater", feature = "net"))]
 pub const DEFAULT_PRERELEASE_UPDATE_BASE_URL: &str =
     "https://github.com/Gui100000/Rust-browser/releases/download/prerelease";
+
+/// Maximum HTTP response body size allowed for updater artifact downloads (256 MiB).
+#[cfg(all(feature = "updater", feature = "net"))]
+pub const UPDATER_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Socket read timeout configured for updater artifact downloads (120 seconds).
+#[cfg(all(feature = "updater", feature = "net"))]
+pub const UPDATER_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum decompressed executable size allowed for `.bin.gz` update payloads (512 MiB).
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
+pub const MAX_DECOMPRESSED_UPDATE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Sibling marker filename written before swapping binaries so failed boots roll back automatically.
+#[cfg(feature = "updater")]
+pub const PENDING_UPGRADE_MARKER_FILENAME: &str = ".browser-app.upgrade-pending.json";
 
 #[cfg(all(feature = "updater", any(feature = "net", test)))]
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -162,12 +180,27 @@ pub(crate) fn updater_https_navigation_policy() -> web_engine::EngineNavigationP
     }
 }
 
+/// Returns the dedicated [`web_engine::HttpFetchLimits`] for remote update downloads
+/// (256 MiB response body cap and 120 second read timeout), preserving the 10 MiB default for
+/// normal web browsing.
+#[cfg(all(feature = "updater", feature = "net"))]
+#[must_use]
+pub(crate) fn updater_http_limits() -> web_engine::HttpFetchLimits {
+    web_engine::HttpFetchLimits {
+        max_body_bytes: UPDATER_MAX_BODY_BYTES,
+        read_timeout: UPDATER_READ_TIMEOUT,
+        ..web_engine::HttpFetchLimits::default()
+    }
+}
+
 /// Constructs the HTTPS-only [`web_engine::PureRustHttpFetcher`] used by remote update checks
 /// and verified artifact downloads.
 #[cfg(all(feature = "updater", feature = "net"))]
 #[must_use]
 pub(crate) fn build_updater_http_fetcher() -> web_engine::PureRustHttpFetcher {
-    web_engine::PureRustHttpFetcher::new().with_navigation_policy(updater_https_navigation_policy())
+    web_engine::PureRustHttpFetcher::new()
+        .with_navigation_policy(updater_https_navigation_policy())
+        .with_limits(updater_http_limits())
 }
 
 #[cfg(all(feature = "updater", feature = "net"))]
@@ -296,13 +329,44 @@ pub struct BinarySwapReport {
     pub target_exe: PathBuf,
     /// Path to the previous executable moved to `<exe>.old` for rollback.
     pub backup_exe: PathBuf,
-    /// Verified byte count written and swapped.
+    /// Verified artifact byte count checked against the manifest SHA-256 digest.
     pub verified_bytes: u64,
+    /// Final executable byte count written to disk (after `.bin.gz` decompression if applicable).
+    pub installed_bytes: u64,
+}
+
+/// Sibling marker persisted during an upgrade so startup can verify healthy boot or roll back.
+#[cfg(feature = "updater")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingUpgradeMarker {
+    /// Semantic version of the newly installed binary.
+    pub new_version: String,
+    /// Semantic version of the previous binary preserved at `<exe>.old`.
+    pub previous_version: String,
+    /// Number of startup attempts observed since the upgrade was installed.
+    pub boot_attempts: u32,
+}
+
+/// Outcome of inspecting the sibling pending-upgrade marker during startup.
+#[cfg(feature = "updater")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeBootStatus {
+    /// No pending upgrade marker was found; normal startup proceeds.
+    None,
+    /// First boot after an upgrade; marker `boot_attempts` was incremented and awaits healthy boot.
+    PendingVerification(PendingUpgradeMarker),
+    /// A prior boot failed before clearing the marker and `<exe>.old` was restored automatically.
+    RolledBack {
+        /// Version that failed to complete healthy startup (if readable from the marker).
+        failed_version: String,
+        /// Previous version restored from `<exe>.old` (if readable from the marker).
+        previous_version: String,
+    },
 }
 
 /// Computes the sibling `.old` rollback path for `target_exe` (compatible with Windows
 /// running-executable rename semantics).
-#[cfg(all(feature = "updater", any(feature = "net", test)))]
+#[cfg(feature = "updater")]
 #[must_use]
 pub fn rollback_backup_path(target_exe: &Path) -> PathBuf {
     let mut os = target_exe.as_os_str().to_os_string();
@@ -310,7 +374,254 @@ pub fn rollback_backup_path(target_exe: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Computes the sibling `.browser-app.upgrade-pending.json` marker path for `target_exe`.
+#[cfg(feature = "updater")]
+#[must_use]
+pub fn pending_upgrade_marker_path(target_exe: &Path) -> PathBuf {
+    match target_exe.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(PENDING_UPGRADE_MARKER_FILENAME)
+        }
+        _ => PathBuf::from(PENDING_UPGRADE_MARKER_FILENAME),
+    }
+}
+
+#[cfg(feature = "updater")]
+fn write_pending_upgrade_marker(
+    marker_path: &Path,
+    marker: &PendingUpgradeMarker,
+) -> Result<(), String> {
+    validate_swap_path(marker_path, "pending-upgrade marker")?;
+    let json = serde_json::to_vec_pretty(marker)
+        .map_err(|err| format!("failed to serialize pending-upgrade marker: {err}"))?;
+    let mut file = File::create(marker_path).map_err(|err| {
+        format!(
+            "failed to create pending-upgrade marker '{}': {err}",
+            marker_path.display()
+        )
+    })?;
+    file.write_all(&json).map_err(|err| {
+        format!(
+            "failed to write pending-upgrade marker '{}': {err}",
+            marker_path.display()
+        )
+    })?;
+    file.sync_all().map_err(|err| {
+        format!(
+            "failed to sync pending-upgrade marker '{}': {err}",
+            marker_path.display()
+        )
+    })
+}
+
+#[cfg(feature = "updater")]
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to remove '{}': {err}", path.display())),
+    }
+}
+
+/// Pure-Rust RFC 1952 single- and multi-member gzip decompression using `miniz_oxide` with
+/// strict cumulative output cap (blocking decompression bombs) and per-member CRC-32 / ISIZE
+/// verification.
 #[cfg(all(feature = "updater", any(feature = "net", test)))]
+pub fn decompress_gzip_bounded(data: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, String> {
+    if data.len() < 18 {
+        return Err("invalid gzip update payload: file is shorter than a gzip header".to_owned());
+    }
+    let mut output = Vec::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let remaining_data = &data[offset..];
+        let header_len = parse_gzip_member_header(remaining_data)?;
+        let deflate_input = &remaining_data[header_len..];
+        let remaining_budget = max_output_bytes.saturating_sub(output.len());
+        let (member_out, in_consumed) =
+            inflate_raw_deflate_member(deflate_input, remaining_budget, max_output_bytes)?;
+        let trailer_start = header_len + in_consumed;
+        if trailer_start + 8 > remaining_data.len() {
+            return Err("invalid gzip update payload: truncated gzip trailer".to_owned());
+        }
+        let expected_crc = u32::from_le_bytes([
+            remaining_data[trailer_start],
+            remaining_data[trailer_start + 1],
+            remaining_data[trailer_start + 2],
+            remaining_data[trailer_start + 3],
+        ]);
+        let expected_isize = u32::from_le_bytes([
+            remaining_data[trailer_start + 4],
+            remaining_data[trailer_start + 5],
+            remaining_data[trailer_start + 6],
+            remaining_data[trailer_start + 7],
+        ]);
+        let actual_crc = crc32_ieee(&member_out);
+        let actual_isize = (member_out.len() as u64 & 0xffff_ffff) as u32;
+        if actual_crc != expected_crc || actual_isize != expected_isize {
+            return Err(
+                "invalid gzip update payload: CRC-32 or uncompressed size trailer mismatch"
+                    .to_owned(),
+            );
+        }
+        output.extend_from_slice(&member_out);
+        offset += trailer_start + 8;
+    }
+    if output.is_empty() {
+        return Err("invalid gzip update payload: decompressed executable is empty".to_owned());
+    }
+    Ok(output)
+}
+
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
+fn parse_gzip_member_header(data: &[u8]) -> Result<usize, String> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
+        return Err(
+            "invalid gzip update payload: bad magic bytes or compression method".to_owned(),
+        );
+    }
+    let flags = data[3];
+    if (flags & 0xe0) != 0 {
+        return Err("invalid gzip update payload: reserved header flags are set".to_owned());
+    }
+    let mut pos = 10usize;
+    let max_header_end = data.len() - 8;
+    if (flags & 0x04) != 0 {
+        if pos + 2 > max_header_end {
+            return Err("invalid gzip update payload: truncated FEXTRA length".to_owned());
+        }
+        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if pos + xlen > max_header_end {
+            return Err("invalid gzip update payload: truncated FEXTRA field".to_owned());
+        }
+        pos += xlen;
+    }
+    if (flags & 0x08) != 0 {
+        let Some(nul) = data[pos..max_header_end].iter().position(|&b| b == 0) else {
+            return Err("invalid gzip update payload: unterminated FNAME field".to_owned());
+        };
+        pos += nul + 1;
+    }
+    if (flags & 0x10) != 0 {
+        let Some(nul) = data[pos..max_header_end].iter().position(|&b| b == 0) else {
+            return Err("invalid gzip update payload: unterminated FCOMMENT field".to_owned());
+        };
+        pos += nul + 1;
+    }
+    if (flags & 0x02) != 0 {
+        if pos + 2 > max_header_end {
+            return Err("invalid gzip update payload: truncated FHCRC field".to_owned());
+        }
+        pos += 2;
+    }
+    Ok(pos)
+}
+
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
+fn inflate_raw_deflate_member(
+    deflate_input: &[u8],
+    remaining_budget: usize,
+    total_limit_bytes: usize,
+) -> Result<(Vec<u8>, usize), String> {
+    use miniz_oxide::inflate::TINFLStatus;
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+
+    let mut decompressor = DecompressorOxide::new();
+    let mut out_buf = vec![0u8; remaining_budget.min(64 * 1024)];
+    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    loop {
+        let (status, in_consumed, out_written) = decompress(
+            &mut decompressor,
+            &deflate_input[in_pos..],
+            &mut out_buf,
+            out_pos,
+            inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        );
+        in_pos += in_consumed;
+        out_pos += out_written;
+        match status {
+            TINFLStatus::Done => {
+                out_buf.truncate(out_pos);
+                return Ok((out_buf, in_pos));
+            }
+            TINFLStatus::HasMoreOutput => {
+                if out_buf.len() >= remaining_budget {
+                    return Err(format!(
+                        "decompressed update binary exceeded maximum allowed size of {total_limit_bytes} bytes"
+                    ));
+                }
+                let next_len = out_buf
+                    .len()
+                    .saturating_mul(2)
+                    .max(64 * 1024)
+                    .min(remaining_budget);
+                out_buf.resize(next_len, 0);
+            }
+            other => {
+                let reason = match other {
+                    TINFLStatus::FailedCannotMakeProgress => "stream cannot make progress",
+                    TINFLStatus::BadParam => "invalid decompression parameters",
+                    TINFLStatus::Adler32Mismatch => "checksum mismatch",
+                    TINFLStatus::Failed => "corrupted compressed stream",
+                    TINFLStatus::NeedsMoreInput => "truncated compressed stream",
+                    _ => "decompression error",
+                };
+                return Err(format!("gzip update decompression failed: {reason}"));
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
+fn decode_verified_update_payload(
+    payload_bytes: &[u8],
+    verified: &VerifiedUpdate,
+    max_decompressed_bytes: usize,
+) -> Result<(Vec<u8>, u64), String> {
+    let verified_bytes = verify_reader_sha256(
+        payload_bytes,
+        &verified.artifact.sha256,
+        verified.artifact.size_bytes,
+    )
+    .map_err(|err| err.to_string())?;
+    let format = verified.artifact.archive_format.trim().to_ascii_lowercase();
+    let executable_bytes = match format.as_str() {
+        "bin" => {
+            if payload_bytes.is_empty() {
+                return Err("update executable payload must not be empty".to_owned());
+            }
+            payload_bytes.to_vec()
+        }
+        "bin.gz" => decompress_gzip_bounded(payload_bytes, max_decompressed_bytes)?,
+        "tar.gz" | "zip" => {
+            return Err(format!(
+                "unsupported update archive format '{format}'; --apply-update requires a standalone 'bin.gz' or 'bin' executable asset"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "unsupported update archive format '{other}'; expected 'bin.gz' or 'bin'"
+            ));
+        }
+    };
+    Ok((executable_bytes, verified_bytes))
+}
+
+#[cfg(feature = "updater")]
 fn validate_swap_path(path: &Path, label: &str) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err(format!("{label} path must not be empty"));
@@ -338,14 +649,30 @@ fn validate_swap_path(path: &Path, label: &str) -> Result<(), String> {
 }
 
 /// Verifies `payload_bytes` against `verified.artifact` (streaming SHA-256 + exact byte length),
-/// writes it to a sibling staging file, moves `target_exe` to `<target_exe>.old` (supporting
-/// Windows running-executable replacement), and atomically moves the staged binary into
+/// dispatches on `archive_format` (`bin.gz` via Pure-Rust `miniz_oxide` with a 512 MiB cap, or raw
+/// `bin`), writes a sibling pending-upgrade marker, writes the executable to a sibling staging
+/// file, moves `target_exe` to `<target_exe>.old`, and atomically moves the staged binary into
 /// `target_exe`. Automatically rolls back `<target_exe>.old` -> `target_exe` on any rename error.
 #[cfg(all(feature = "updater", any(feature = "net", test)))]
 pub fn stage_and_swap_binary(
     target_exe: &Path,
     payload_bytes: &[u8],
     verified: &VerifiedUpdate,
+) -> Result<BinarySwapReport, String> {
+    stage_and_swap_binary_with_limit(
+        target_exe,
+        payload_bytes,
+        verified,
+        MAX_DECOMPRESSED_UPDATE_BYTES,
+    )
+}
+
+#[cfg(all(feature = "updater", any(feature = "net", test)))]
+fn stage_and_swap_binary_with_limit(
+    target_exe: &Path,
+    payload_bytes: &[u8],
+    verified: &VerifiedUpdate,
+    max_decompressed_bytes: usize,
 ) -> Result<BinarySwapReport, String> {
     if cfg!(any(target_os = "android", target_os = "ios")) {
         return Err("in-place binary replacement is forbidden on mobile targets".to_owned());
@@ -359,16 +686,15 @@ pub fn stage_and_swap_binary(
         ));
     }
 
-    // 1. Verify exact byte length and SHA-256 digest before touching disk.
-    let verified_bytes = verify_reader_sha256(
-        payload_bytes,
-        &verified.artifact.sha256,
-        verified.artifact.size_bytes,
-    )
-    .map_err(|err| err.to_string())?;
+    // 1. Verify exact byte length + SHA-256 digest before decompression or touching disk.
+    let (executable_bytes, verified_bytes) =
+        decode_verified_update_payload(payload_bytes, verified, max_decompressed_bytes)?;
+    let installed_bytes = executable_bytes.len() as u64;
 
     let backup_exe = rollback_backup_path(target_exe);
     validate_swap_path(&backup_exe, "rollback backup")?;
+    let marker_path = pending_upgrade_marker_path(target_exe);
+    validate_swap_path(&marker_path, "pending-upgrade marker")?;
 
     let file_name = target_exe
         .file_name()
@@ -382,7 +708,7 @@ pub fn stage_and_swap_binary(
     };
     validate_swap_path(&staged_path, "staged executable")?;
 
-    // 2. Write and fsync the verified payload to the sibling staging file.
+    // 2. Write and fsync the verified (and decompressed) executable to the sibling staging file.
     let write_stage = (|| -> Result<(), String> {
         let mut file = File::create(&staged_path).map_err(|err| {
             format!(
@@ -390,7 +716,7 @@ pub fn stage_and_swap_binary(
                 staged_path.display()
             )
         })?;
-        file.write_all(payload_bytes).map_err(|err| {
+        file.write_all(&executable_bytes).map_err(|err| {
             format!(
                 "failed to write staged binary '{}': {err}",
                 staged_path.display()
@@ -421,10 +747,22 @@ pub fn stage_and_swap_binary(
         return Err(err);
     }
 
-    // 3. Remove any stale `.old` backup before moving the active binary aside.
+    // 3. Persist the pending-upgrade marker before swapping binaries so a crash triggers rollback.
+    let marker = PendingUpgradeMarker {
+        new_version: verified.version.to_string(),
+        previous_version: APP_VERSION.to_owned(),
+        boot_attempts: 0,
+    };
+    if let Err(err) = write_pending_upgrade_marker(&marker_path, &marker) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(err);
+    }
+
+    // 4. Remove any stale `.old` backup before moving the active binary aside.
     if backup_exe.exists() {
         fs::remove_file(&backup_exe).map_err(|err| {
             let _ = fs::remove_file(&staged_path);
+            let _ = fs::remove_file(&marker_path);
             format!(
                 "failed to clear previous rollback backup '{}': {err}",
                 backup_exe.display()
@@ -432,9 +770,10 @@ pub fn stage_and_swap_binary(
         })?;
     }
 
-    // 4. Rename active executable -> `.old` (works even for a running `.exe` on Windows).
+    // 5. Rename active executable -> `.old` (works even for a running `.exe` on Windows).
     if let Err(err) = fs::rename(target_exe, &backup_exe) {
         let _ = fs::remove_file(&staged_path);
+        let _ = fs::remove_file(&marker_path);
         return Err(format!(
             "failed to move current executable '{}' to '{}': {err}",
             target_exe.display(),
@@ -442,10 +781,11 @@ pub fn stage_and_swap_binary(
         ));
     }
 
-    // 5. Atomically move staged verified binary into `target_exe`, rolling back on failure.
+    // 6. Atomically move staged verified binary into `target_exe`, rolling back on failure.
     if let Err(err) = fs::rename(&staged_path, target_exe) {
         let rollback_res = rollback_binary_swap(target_exe);
         let _ = fs::remove_file(&staged_path);
+        let _ = fs::remove_file(&marker_path);
         return match rollback_res {
             Ok(()) => Err(format!(
                 "failed to activate staged binary into '{}': {err}; rolled back cleanly to previous binary",
@@ -463,11 +803,12 @@ pub fn stage_and_swap_binary(
         target_exe: target_exe.to_path_buf(),
         backup_exe,
         verified_bytes,
+        installed_bytes,
     })
 }
 
 /// Restores `<target_exe>.old` back to `target_exe` after a failed or unwanted upgrade.
-#[cfg(all(feature = "updater", any(feature = "net", test)))]
+#[cfg(feature = "updater")]
 pub fn rollback_binary_swap(target_exe: &Path) -> Result<(), String> {
     validate_swap_path(target_exe, "target executable")?;
     let backup_exe = rollback_backup_path(target_exe);
@@ -495,6 +836,101 @@ pub fn rollback_binary_swap(target_exe: &Path) -> Result<(), String> {
             target_exe.display()
         )
     })
+}
+
+/// Checks the sibling pending-upgrade marker during startup.
+///
+/// - If no marker exists, returns [`UpgradeBootStatus::None`].
+/// - If a marker exists with `boot_attempts == 0`, increments `boot_attempts` to `1` on disk and
+///   returns [`UpgradeBootStatus::PendingVerification`].
+/// - If a marker exists with `boot_attempts >= 1` (or cannot be parsed), assumes a prior launch
+///   crashed before completing healthy initialization, automatically restores `<exe>.old`, removes
+///   the marker, and returns [`UpgradeBootStatus::RolledBack`].
+#[cfg(feature = "updater")]
+pub fn begin_upgrade_boot_check(target_exe: &Path) -> Result<UpgradeBootStatus, String> {
+    let marker_path = pending_upgrade_marker_path(target_exe);
+    if !marker_path.exists() {
+        return Ok(UpgradeBootStatus::None);
+    }
+
+    validate_swap_path(&marker_path, "pending-upgrade marker")?;
+    let raw = fs::read(&marker_path).map_err(|err| {
+        format!(
+            "failed to read pending-upgrade marker '{}': {err}",
+            marker_path.display()
+        )
+    })?;
+
+    match serde_json::from_slice::<PendingUpgradeMarker>(&raw) {
+        Ok(mut marker) if marker.boot_attempts == 0 => {
+            marker.boot_attempts = 1;
+            write_pending_upgrade_marker(&marker_path, &marker)?;
+            Ok(UpgradeBootStatus::PendingVerification(marker))
+        }
+        Ok(marker) => {
+            rollback_binary_swap(target_exe)?;
+            let _ = remove_file_if_exists(&marker_path);
+            Ok(UpgradeBootStatus::RolledBack {
+                failed_version: marker.new_version,
+                previous_version: marker.previous_version,
+            })
+        }
+        Err(_) => {
+            rollback_binary_swap(target_exe)?;
+            let _ = remove_file_if_exists(&marker_path);
+            Ok(UpgradeBootStatus::RolledBack {
+                failed_version: "unknown".to_owned(),
+                previous_version: "previous".to_owned(),
+            })
+        }
+    }
+}
+
+/// Clears the pending-upgrade marker and removes `<target_exe>.old` after healthy initialization.
+#[cfg(feature = "updater")]
+pub fn complete_upgrade_boot_check(target_exe: &Path) -> Result<(), String> {
+    let marker_path = pending_upgrade_marker_path(target_exe);
+    remove_file_if_exists(&marker_path)?;
+    let backup_exe = rollback_backup_path(target_exe);
+    remove_file_if_exists(&backup_exe)?;
+    Ok(())
+}
+
+/// Restores `<target_exe>.old` and removes the sibling pending-upgrade marker.
+#[cfg(feature = "updater")]
+pub fn rollback_update_at(target_exe: &Path) -> Result<String, String> {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return Err(
+            "in-place binary rollback is disabled on mobile targets; use the platform app store"
+                .to_owned(),
+        );
+    }
+    let backup_exe = rollback_backup_path(target_exe);
+    rollback_binary_swap(target_exe)?;
+    let marker_path = pending_upgrade_marker_path(target_exe);
+    remove_file_if_exists(&marker_path)?;
+    Ok(format!(
+        "restored previous browser-app binary from '{}' and cleared any pending-upgrade marker",
+        backup_exe.display()
+    ))
+}
+
+/// Entrypoint for `--rollback-update` CLI command.
+pub fn handle_cli_rollback_command() -> Result<String, String> {
+    #[cfg(feature = "updater")]
+    {
+        let current_exe = std::env::current_exe()
+            .map_err(|err| format!("failed to resolve current executable path: {err}"))?;
+        rollback_update_at(&current_exe)
+    }
+
+    #[cfg(not(feature = "updater"))]
+    {
+        Err(
+            "--rollback-update requires the `updater` Cargo feature; rebuild with: cargo build -p browser-app --features \"updater,net\""
+                .to_owned(),
+        )
+    }
 }
 
 /// Entrypoint for `--check-update` and `--apply-update` CLI commands.
@@ -561,9 +997,21 @@ mod tests {
     }
 
     #[cfg(feature = "updater")]
+    fn gzip_compress_for_test(raw: &[u8]) -> Vec<u8> {
+        let deflate = miniz_oxide::deflate::compress_to_vec(raw, 6);
+        let mut out = Vec::with_capacity(10 + deflate.len() + 8);
+        // RFC 1952 minimal 10-byte gzip header (ID1, ID2, CM=8, FLG=0, MTIME=0, XFL=0, OS=255)
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+        out.extend_from_slice(&deflate);
+        out.extend_from_slice(&crc32_ieee(raw).to_le_bytes());
+        out.extend_from_slice(&((raw.len() as u64 & 0xffff_ffff) as u32).to_le_bytes());
+        out
+    }
+
+    #[cfg(feature = "updater")]
     #[test]
     fn staged_binary_swap_verifies_hash_creates_old_backup_and_rolls_back() {
-        use browser_core::{UpdateTargetArtifact, sha256_hex};
+        use browser_core::{UpdateChannel, UpdateTargetArtifact, sha256_hex};
 
         let dir = std::env::temp_dir().join(format!(
             "rust-browser-updater-swap-test-{}",
@@ -600,21 +1048,208 @@ mod tests {
         assert!(tampered_err.contains("SHA-256") || tampered_err.contains("mismatch"));
         assert_eq!(fs::read(&exe_path).expect("read original"), old_bytes);
         assert!(!rollback_backup_path(&exe_path).exists());
+        assert!(!pending_upgrade_marker_path(&exe_path).exists());
 
-        // Verified payload swaps atomically and leaves `.old` backup intact.
+        // Verified payload swaps atomically, writes pending-upgrade marker, and leaves `.old` intact.
         let report =
             stage_and_swap_binary(&exe_path, new_bytes, &verified).expect("swap should succeed");
         assert_eq!(report.verified_bytes, new_bytes.len() as u64);
+        assert_eq!(report.installed_bytes, new_bytes.len() as u64);
         assert_eq!(fs::read(&exe_path).expect("read swapped"), new_bytes);
         assert_eq!(
             fs::read(&report.backup_exe).expect("read .old backup"),
             old_bytes
         );
+        assert!(pending_upgrade_marker_path(&exe_path).exists());
 
         // Explicit rollback restores the previous binary cleanly.
         rollback_binary_swap(&exe_path).expect("rollback should restore previous binary");
         assert_eq!(fs::read(&exe_path).expect("read restored"), old_bytes);
         assert!(!report.backup_exe.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn bin_gz_decompresses_verifies_crc_rejects_bombs_and_unsupported_formats() {
+        use browser_core::{UpdateChannel, UpdateTargetArtifact, sha256_hex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-bingz-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let exe_path = dir.join("browser-app");
+        let old_bytes = b"old-binary-v0.1.0";
+        let raw_new_binary = vec![0x7f, b'E', b'L', b'F']
+            .into_iter()
+            .chain(std::iter::repeat_n(0x42u8, 128 * 1024))
+            .collect::<Vec<u8>>();
+        let gz_payload = gzip_compress_for_test(&raw_new_binary);
+        fs::write(&exe_path, old_bytes).expect("write original exe");
+
+        // 1. Decompression bomb exceeding cap must fail closed before touching live binary.
+        let bomb_verified = VerifiedUpdate {
+            version: browser_core::UpdateVersion::new(0, 2, 0),
+            channel: UpdateChannel::Stable,
+            artifact: UpdateTargetArtifact {
+                target: current_target_triple().to_owned(),
+                url: "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/rust-browser-v0.2.0.bin.gz".to_owned(),
+                sha256: sha256_hex(&gz_payload),
+                size_bytes: gz_payload.len() as u64,
+                archive_format: "bin.gz".to_owned(),
+            },
+            key_id: "test-key-v1".to_owned(),
+            published_at_utc: "2026-12-16T00:00:00Z".to_owned(),
+        };
+        let bomb_err =
+            stage_and_swap_binary_with_limit(&exe_path, &gz_payload, &bomb_verified, 32 * 1024)
+                .expect_err("oversized decompressed payload must be rejected");
+        assert!(
+            bomb_err.contains("exceeded maximum allowed size"),
+            "unexpected bomb error: {bomb_err}"
+        );
+        assert_eq!(fs::read(&exe_path).expect("original intact"), old_bytes);
+        assert!(!pending_upgrade_marker_path(&exe_path).exists());
+
+        // 2. Corrupted gzip CRC-32 trailer must fail closed.
+        let mut bad_crc_gz = gz_payload.clone();
+        let trailer_idx = bad_crc_gz.len() - 6;
+        bad_crc_gz[trailer_idx] ^= 0xff;
+        let bad_crc_verified = VerifiedUpdate {
+            artifact: UpdateTargetArtifact {
+                sha256: sha256_hex(&bad_crc_gz),
+                size_bytes: bad_crc_gz.len() as u64,
+                ..bomb_verified.artifact.clone()
+            },
+            ..bomb_verified.clone()
+        };
+        let crc_err = stage_and_swap_binary(&exe_path, &bad_crc_gz, &bad_crc_verified)
+            .expect_err("bad CRC-32 trailer must fail closed");
+        assert!(
+            crc_err.contains("CRC-32"),
+            "unexpected CRC error: {crc_err}"
+        );
+
+        // 3. Unsupported archive formats (`tar.gz`, `zip`, unknown) must fail closed.
+        for bad_fmt in ["tar.gz", "zip", "rar", ""] {
+            let fmt_verified = VerifiedUpdate {
+                artifact: UpdateTargetArtifact {
+                    archive_format: bad_fmt.to_owned(),
+                    ..bomb_verified.artifact.clone()
+                },
+                ..bomb_verified.clone()
+            };
+            let fmt_err = stage_and_swap_binary(&exe_path, &gz_payload, &fmt_verified)
+                .expect_err("unsupported archive format must fail closed");
+            assert!(
+                fmt_err.contains("unsupported update archive format"),
+                "unexpected format error for '{bad_fmt}': {fmt_err}"
+            );
+        }
+
+        // 4. Valid `.bin.gz` payload decompresses cleanly and swaps atomically.
+        let report = stage_and_swap_binary(&exe_path, &gz_payload, &bomb_verified)
+            .expect("valid .bin.gz swap should succeed");
+        assert_eq!(report.verified_bytes, gz_payload.len() as u64);
+        assert_eq!(report.installed_bytes, raw_new_binary.len() as u64);
+        assert_eq!(
+            fs::read(&exe_path).expect("read decompressed exe"),
+            raw_new_binary
+        );
+        assert_eq!(fs::read(&report.backup_exe).expect("read .old"), old_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn boot_check_clears_marker_on_healthy_startup_and_auto_rolls_back_on_crash() {
+        use browser_core::{UpdateChannel, UpdateTargetArtifact, sha256_hex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-boot-rollback-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let exe_path = dir.join("browser-app");
+        let old_bytes = b"stable-v0.1.0";
+        let new_bytes = b"upgraded-v0.2.0";
+        fs::write(&exe_path, old_bytes).expect("write v0.1.0");
+
+        let verified = VerifiedUpdate {
+            version: browser_core::UpdateVersion::new(0, 2, 0),
+            channel: UpdateChannel::Stable,
+            artifact: UpdateTargetArtifact {
+                target: current_target_triple().to_owned(),
+                url:
+                    "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/browser-app"
+                        .to_owned(),
+                sha256: sha256_hex(new_bytes),
+                size_bytes: new_bytes.len() as u64,
+                archive_format: "bin".to_owned(),
+            },
+            key_id: "test-key-v1".to_owned(),
+            published_at_utc: "2026-12-16T00:00:00Z".to_owned(),
+        };
+
+        // Scenario A: Healthy startup clears marker and removes `<exe>.old`.
+        stage_and_swap_binary(&exe_path, new_bytes, &verified).expect("swap v0.2.0");
+        let first_boot = begin_upgrade_boot_check(&exe_path).expect("first boot check");
+        assert!(matches!(
+            first_boot,
+            UpgradeBootStatus::PendingVerification(ref m)
+                if m.new_version == "0.2.0" && m.boot_attempts == 1
+        ));
+        complete_upgrade_boot_check(&exe_path).expect("complete healthy boot");
+        assert!(!pending_upgrade_marker_path(&exe_path).exists());
+        assert!(!rollback_backup_path(&exe_path).exists());
+        assert_eq!(fs::read(&exe_path).expect("v0.2.0 active"), new_bytes);
+        assert_eq!(
+            begin_upgrade_boot_check(&exe_path).expect("normal boot"),
+            UpgradeBootStatus::None
+        );
+
+        // Scenario B: Simulated crash during first boot triggers automatic rollback on next launch.
+        fs::write(&exe_path, old_bytes).expect("reset to v0.1.0");
+        stage_and_swap_binary(&exe_path, new_bytes, &verified).expect("swap v0.2.0 again");
+        let crashed_boot = begin_upgrade_boot_check(&exe_path).expect("first boot starts");
+        assert!(matches!(
+            crashed_boot,
+            UpgradeBootStatus::PendingVerification(_)
+        ));
+        // Crash simulated by NOT calling `complete_upgrade_boot_check`.
+        let recovery_boot = begin_upgrade_boot_check(&exe_path).expect("second boot rolls back");
+        assert_eq!(
+            recovery_boot,
+            UpgradeBootStatus::RolledBack {
+                failed_version: "0.2.0".to_owned(),
+                previous_version: APP_VERSION.to_owned(),
+            }
+        );
+        assert_eq!(fs::read(&exe_path).expect("v0.1.0 restored"), old_bytes);
+        assert!(!pending_upgrade_marker_path(&exe_path).exists());
+        assert!(!rollback_backup_path(&exe_path).exists());
+
+        // Scenario C: Manual `--rollback-update` restores backup and errors when no backup exists.
+        stage_and_swap_binary(&exe_path, new_bytes, &verified).expect("swap for manual rollback");
+        let msg = rollback_update_at(&exe_path).expect("manual rollback should succeed");
+        assert!(msg.contains("restored previous browser-app binary"));
+        assert_eq!(
+            fs::read(&exe_path).expect("v0.1.0 restored manually"),
+            old_bytes
+        );
+        assert!(!pending_upgrade_marker_path(&exe_path).exists());
+        assert!(!rollback_backup_path(&exe_path).exists());
+
+        let missing_err = rollback_update_at(&exe_path)
+            .expect_err("manual rollback without .old backup must return an explicit error");
+        assert!(missing_err.contains("no rollback backup found"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -635,6 +1270,12 @@ mod tests {
         assert!(!policy.allow_about_blank);
         assert!(policy.block_private_networks);
         assert!(policy.block_https_downgrades);
+        assert_eq!(fetcher.limits().max_body_bytes, UPDATER_MAX_BODY_BYTES);
+        assert_eq!(fetcher.limits().read_timeout, UPDATER_READ_TIMEOUT);
+        assert_eq!(
+            web_engine::DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            10 * 1024 * 1024
+        );
 
         let http_err = fetcher
             .get("http://example.org/update-manifest.json")
@@ -732,5 +1373,81 @@ mod tests {
             artifact_err.contains("artifact redirect target rejected"),
             "unexpected artifact error: {artifact_err}"
         );
+    }
+
+    #[cfg(all(feature = "updater", feature = "net"))]
+    #[test]
+    fn download_and_swap_handles_over_10_mib_bin_gz_payload() {
+        use std::collections::BTreeMap;
+
+        use browser_core::{UpdateTargetArtifact, sha256_hex};
+        use web_engine::{HttpResponse, HttpResponseMetadata, InMemoryHttpFetcher};
+
+        // Construct an >10 MiB compressed `.bin.gz` payload (11 MiB of pseudo-random incompressible bytes).
+        let mut raw_binary = vec![0u8; 11 * 1024 * 1024];
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        for byte in &mut raw_binary {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state & 0xff) as u8;
+        }
+        let gz_payload = gzip_compress_for_test(&raw_binary);
+        assert!(
+            gz_payload.len() > web_engine::DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            "compressed payload ({} bytes) must exceed the 10 MiB default web cap",
+            gz_payload.len()
+        );
+
+        let artifact_url = "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/rust-browser-v0.2.0.bin.gz";
+        let verified = VerifiedUpdate {
+            version: browser_core::UpdateVersion::new(0, 2, 0),
+            channel: UpdateChannel::Stable,
+            artifact: UpdateTargetArtifact {
+                target: current_target_triple().to_owned(),
+                url: artifact_url.to_owned(),
+                sha256: sha256_hex(&gz_payload),
+                size_bytes: gz_payload.len() as u64,
+                archive_format: "bin.gz".to_owned(),
+            },
+            key_id: "test-key-v1".to_owned(),
+            published_at_utc: "2026-12-16T00:00:00Z".to_owned(),
+        };
+
+        let fetcher = InMemoryHttpFetcher::new().with_response(
+            artifact_url,
+            HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    artifact_url.to_owned(),
+                    200,
+                    BTreeMap::new(),
+                ),
+                body: gz_payload.clone(),
+            },
+        );
+
+        let downloaded = download_verified_artifact_with_fetcher(&verified, &fetcher)
+            .expect("over-10-MiB artifact download should succeed");
+        assert_eq!(downloaded.len(), gz_payload.len());
+
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-large-bingz-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let exe_path = dir.join("browser-app");
+        fs::write(&exe_path, b"old-small-binary").expect("write old exe");
+
+        let report = stage_and_swap_binary(&exe_path, &downloaded, &verified)
+            .expect("large .bin.gz swap should succeed");
+        assert_eq!(report.verified_bytes, gz_payload.len() as u64);
+        assert_eq!(report.installed_bytes, raw_binary.len() as u64);
+        assert_eq!(
+            fs::read(&exe_path).expect("read swapped large exe"),
+            raw_binary
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

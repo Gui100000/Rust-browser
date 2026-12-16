@@ -70,16 +70,18 @@ class BrowserFfiBridge : Closeable {
     ): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        nativeUpdateViewportGeometryJson(
-            handle,
-            width.coerceAtLeast(1),
-            height.coerceAtLeast(1),
-            if (devicePixelRatio.isFinite() && devicePixelRatio > 0f) devicePixelRatio else 1.0f,
-            safeTop.coerceAtLeast(0),
-            safeRight.coerceAtLeast(0),
-            safeBottom.coerceAtLeast(0),
-            safeLeft.coerceAtLeast(0),
-            orientation
+        decodeUtf8(
+            nativeUpdateViewportGeometryJson(
+                handle,
+                width.coerceAtLeast(1),
+                height.coerceAtLeast(1),
+                if (devicePixelRatio.isFinite() && devicePixelRatio > 0f) devicePixelRatio else 1.0f,
+                safeTop.coerceAtLeast(0),
+                safeRight.coerceAtLeast(0),
+                safeBottom.coerceAtLeast(0),
+                safeLeft.coerceAtLeast(0),
+                orientation
+            )
         )
     }
 
@@ -89,13 +91,13 @@ class BrowserFfiBridge : Closeable {
     fun openTab(url: String): Long = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return -FFI_ERR_NULL_POINTER.toLong()
-        nativeOpenTab(handle, url)
+        nativeOpenTab(handle, url.toByteArray(Charsets.UTF_8))
     }
 
     fun navigateTab(tabId: Long, url: String): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
-        nativeNavigateTab(handle, tabId, url)
+        nativeNavigateTab(handle, tabId, url.toByteArray(Charsets.UTF_8))
     }
 
     fun switchTab(tabId: Long): Int = synchronized(ffiLock) {
@@ -119,25 +121,25 @@ class BrowserFfiBridge : Closeable {
     fun activeTabJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        nativeActiveTabJson(handle)
+        decodeUtf8(nativeActiveTabJson(handle))
     }
 
     fun dispatchTouchTap(x: Float, y: Float, fingerId: Int = 0): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        nativeDispatchTouchTap(handle, x, y, fingerId)
+        decodeUtf8(nativeDispatchTouchTap(handle, x, y, fingerId))
     }
 
     fun dispatchTouchSwipe(direction: Int, distancePx: Float): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        nativeDispatchTouchSwipe(handle, direction, distancePx)
+        decodeUtf8(nativeDispatchTouchSwipe(handle, direction, distancePx))
     }
 
     fun dismissOverlay(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        nativeDismissOverlay(handle)
+        decodeUtf8(nativeDismissOverlay(handle))
     }
 
     fun handoffMode(): Int = synchronized(ffiLock) {
@@ -149,7 +151,7 @@ class BrowserFfiBridge : Closeable {
     fun handoffStateJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        nativeHandoffStateJson(handle)
+        decodeUtf8(nativeHandoffStateJson(handle))
     }
 
     fun emergencyStop(): Int = synchronized(ffiLock) {
@@ -161,7 +163,7 @@ class BrowserFfiBridge : Closeable {
     fun accessibilitySnapshotJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        nativeAccessibilitySnapshotJson(handle)
+        decodeUtf8(nativeAccessibilitySnapshotJson(handle))
     }
 
     fun dispatchAccessibilityAction(
@@ -171,7 +173,14 @@ class BrowserFfiBridge : Closeable {
     ): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L || targetNodeId < 0L) return null
-        nativeDispatchAccessibilityAction(handle, targetNodeId, action, value)
+        decodeUtf8(
+            nativeDispatchAccessibilityAction(
+                handle,
+                targetNodeId,
+                action,
+                value?.toByteArray(Charsets.UTF_8)
+            )
+        )
     }
 
     fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int =
@@ -184,7 +193,7 @@ class BrowserFfiBridge : Closeable {
     fun statusSummaryJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
-        nativeStatusSummaryJson(handle)
+        decodeUtf8(nativeStatusSummaryJson(handle))
     }
 
     fun renderViewportRgba(width: Int, height: Int): ViewportRgbaFrame? = synchronized(ffiLock) {
@@ -207,6 +216,9 @@ class BrowserFfiBridge : Closeable {
         nativeScrollViewport(handle, deltaX, deltaY)
     }
 
+    private fun decodeUtf8(bytes: ByteArray?): String? =
+        bytes?.let { String(it, Charsets.UTF_8) }
+
     private external fun nativeCreate(
         hostTarget: Int,
         executionMode: Int,
@@ -227,27 +239,27 @@ class BrowserFfiBridge : Closeable {
         safeBottom: Int,
         safeLeft: Int,
         orientation: Int
-    ): String?
+    ): ByteArray?
 
-    private external fun nativeOpenTab(handle: Long, url: String): Long
-    private external fun nativeNavigateTab(handle: Long, tabId: Long, url: String): Int
+    private external fun nativeOpenTab(handle: Long, url: ByteArray): Long
+    private external fun nativeNavigateTab(handle: Long, tabId: Long, url: ByteArray): Int
     private external fun nativeSwitchTab(handle: Long, tabId: Long): Int
     private external fun nativeCloseTab(handle: Long, tabId: Long): Int
     private external fun nativeTabCount(handle: Long): Long
-    private external fun nativeActiveTabJson(handle: Long): String?
-    private external fun nativeDispatchTouchTap(handle: Long, x: Float, y: Float, fingerId: Int): String?
-    private external fun nativeDispatchTouchSwipe(handle: Long, direction: Int, distancePx: Float): String?
-    private external fun nativeDismissOverlay(handle: Long): String?
+    private external fun nativeActiveTabJson(handle: Long): ByteArray?
+    private external fun nativeDispatchTouchTap(handle: Long, x: Float, y: Float, fingerId: Int): ByteArray?
+    private external fun nativeDispatchTouchSwipe(handle: Long, direction: Int, distancePx: Float): ByteArray?
+    private external fun nativeDismissOverlay(handle: Long): ByteArray?
     private external fun nativeHandoffMode(handle: Long): Int
-    private external fun nativeHandoffStateJson(handle: Long): String?
+    private external fun nativeHandoffStateJson(handle: Long): ByteArray?
     private external fun nativeEmergencyStop(handle: Long): Int
-    private external fun nativeAccessibilitySnapshotJson(handle: Long): String?
+    private external fun nativeAccessibilitySnapshotJson(handle: Long): ByteArray?
     private external fun nativeDispatchAccessibilityAction(
         handle: Long,
         targetNodeId: Long,
         action: Int,
-        value: String?
-    ): String?
+        value: ByteArray?
+    ): ByteArray?
     private external fun nativeSetMediaPreferences(
         handle: Long,
         colorScheme: Int,
@@ -255,7 +267,7 @@ class BrowserFfiBridge : Closeable {
         reducedMotion: Int
     ): Int
 
-    private external fun nativeStatusSummaryJson(handle: Long): String?
+    private external fun nativeStatusSummaryJson(handle: Long): ByteArray?
     private external fun nativeRenderViewportRgba(
         handle: Long,
         width: Int,

@@ -14,6 +14,20 @@ use crate::toml_parser::{TomlValue, parse_toml};
 pub const DEFAULT_MAX_COMMIT_LAG: usize = 3;
 pub const ADR_0001_REL_PATH: &str = "docs/adr/0001-pure-rust-workspace-boundaries.md";
 pub const ADR_0003_REL_PATH: &str = "docs/adr/0003-pure-rust-policy-and-exception-registry.md";
+pub const ADR_0006_REL_PATH: &str = "docs/adr/0006-live-transport-and-orchestrator-contract.md";
+
+const DISALLOWED_DEFAULT_TRANSPORT_CRATES: &[&str] = &[
+    "tokio",
+    "async-std",
+    "smol",
+    "rmcp",
+    "tungstenite",
+    "tokio-tungstenite",
+    "hyper",
+    "axum",
+    "reqwest",
+    "tower",
+];
 
 pub const REQUIRED_BANNED_CRATES: &[&str] = &[
     "openssl-sys",
@@ -853,6 +867,118 @@ fn check_workspace_dependency_inheritance(repo_root: &Path) -> Vec<String> {
     errors
 }
 
+fn check_agent_mcp_transport_contract(repo_root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+
+    // 1. crates/agent-mcp/Cargo.toml must keep `default = []` and zero non-optional runtime/transport deps
+    let agent_mcp_rel = "crates/agent-mcp/Cargo.toml";
+    let agent_mcp_path = repo_root.join(agent_mcp_rel);
+    if !agent_mcp_path.is_file() {
+        errors.push(format!(
+            "ADR 0006 drift: required manifest `{agent_mcp_rel}` not found"
+        ));
+    } else {
+        match fs::read_to_string(&agent_mcp_path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| parse_toml(&s).map_err(|e| e.to_string()))
+        {
+            Err(exc) => errors.push(format!("Failed to parse `{agent_mcp_rel}`: {exc}")),
+            Ok(pkg_data) => {
+                match pkg_data
+                    .get("features")
+                    .and_then(|f| f.get("default"))
+                    .and_then(TomlValue::as_array)
+                {
+                    Some([]) => {}
+                    Some(defaults) => {
+                        let feat_names: Vec<&str> =
+                            defaults.iter().filter_map(TomlValue::as_str).collect();
+                        errors.push(format!(
+                            "ADR 0006 drift: `{agent_mcp_rel}` must keep `default = []` free of async runtimes and live transport features (found `default = {feat_names:?}`)"
+                        ));
+                    }
+                    None => {
+                        errors.push(format!(
+                            "ADR 0006 drift: `{agent_mcp_rel}` must explicitly declare `[features] default = []`"
+                        ));
+                    }
+                }
+
+                let mut dep_tables: Vec<(String, &BTreeMap<String, TomlValue>)> = Vec::new();
+                if let Some(deps) = pkg_data.get("dependencies").and_then(TomlValue::as_table) {
+                    dep_tables.push(("dependencies".to_string(), deps));
+                }
+                if let Some(targets) = pkg_data.get("target").and_then(TomlValue::as_table) {
+                    for (target_cfg_key, target_cfg) in targets {
+                        if let Some(t_deps) =
+                            target_cfg.get("dependencies").and_then(TomlValue::as_table)
+                        {
+                            dep_tables
+                                .push((format!("target.{target_cfg_key}.dependencies"), t_deps));
+                        }
+                    }
+                }
+
+                for (section_name, dep_table) in dep_tables {
+                    for (dep_key, dep_spec) in dep_table {
+                        let is_optional =
+                            dep_spec.get("optional").and_then(TomlValue::as_bool) == Some(true);
+                        if is_optional {
+                            continue;
+                        }
+                        let pkg_name = dep_spec
+                            .get("package")
+                            .and_then(TomlValue::as_str)
+                            .unwrap_or(dep_key.as_str());
+                        if DISALLOWED_DEFAULT_TRANSPORT_CRATES.contains(&pkg_name)
+                            || DISALLOWED_DEFAULT_TRANSPORT_CRATES.contains(&dep_key.as_str())
+                        {
+                            errors.push(format!(
+                                "ADR 0006 drift: `{agent_mcp_rel}` [{section_name}] must not declare non-optional async runtime or transport crate `{pkg_name}`; gate it behind an opt-in feature (e.g. `rmcp-transport` or `cdp-tungstenite`) with `optional = true`"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. crates/browser-app-ffi/Cargo.toml must keep `default = []` runtime-free for mobile builds
+    let ffi_rel = "crates/browser-app-ffi/Cargo.toml";
+    let ffi_path = repo_root.join(ffi_rel);
+    if ffi_path.is_file() {
+        match fs::read_to_string(&ffi_path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| parse_toml(&s).map_err(|e| e.to_string()))
+        {
+            Err(exc) => errors.push(format!("Failed to parse `{ffi_rel}`: {exc}")),
+            Ok(pkg_data) => {
+                match pkg_data
+                    .get("features")
+                    .and_then(|f| f.get("default"))
+                    .and_then(TomlValue::as_array)
+                {
+                    Some([]) => {}
+                    Some(defaults) => {
+                        let feat_names: Vec<&str> =
+                            defaults.iter().filter_map(TomlValue::as_str).collect();
+                        errors.push(format!(
+                            "ADR 0006 drift: `{ffi_rel}` must keep `default = []` runtime-free for mobile builds (found `default = {feat_names:?}`)"
+                        ));
+                    }
+                    None => {
+                        errors.push(format!(
+                            "ADR 0006 drift: `{ffi_rel}` must explicitly declare `[features] default = []`"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    errors
+}
+
 struct Adr0003Exceptions {
     license_pairs: BTreeSet<(String, String)>,
     wrapper_pairs: BTreeSet<(String, String)>,
@@ -1117,6 +1243,7 @@ pub fn validate_repo_state(
             errors.extend(check_human_centric_governance(repo_root));
             errors.extend(check_ci_manifest_parity(repo_root));
             errors.extend(check_workspace_dependency_inheritance(repo_root));
+            errors.extend(check_agent_mcp_transport_contract(repo_root));
         }
     }
 
@@ -1140,6 +1267,11 @@ pub fn validate_repo_state(
             errors.push("manifest.governance_files must be a non-empty list of file paths".into())
         }
         Some(files) => {
+            if !files.iter().any(|p| p == ADR_0006_REL_PATH) {
+                errors.push(format!(
+                    "ADR 0006 drift: {manifest_name} governance_files must include `{ADR_0006_REL_PATH}`"
+                ));
+            }
             let canonical_root =
                 fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
             for rel_path in files {

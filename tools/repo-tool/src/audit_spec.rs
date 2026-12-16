@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::audit::{ADR_0001_REL_PATH, ADR_0003_REL_PATH, ValidateOptions, validate_repo_state};
+use crate::audit::{
+    ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0006_REL_PATH, ValidateOptions, validate_repo_state,
+};
 use crate::json::{JsonValue, parse_json};
 use crate::toml_parser::{TomlValue, parse_toml};
 
@@ -57,6 +59,20 @@ const SPEC_RULES: &[SpecRule] = &[
         category: "policy-contradiction",
         description: "Proposes adding banned C/C++ FFI or wasmtime crates without ADR opt-in gating",
         matcher: matches_policy_uncoordinated_c_ffi,
+        respect_negation: true,
+    },
+    SpecRule {
+        rule_id: "policy-agent-mcp-default-runtime",
+        category: "policy-contradiction",
+        description: "Proposes default-enabled async runtimes or transport crates in crates/agent-mcp (violates ADR 0006)",
+        matcher: matches_policy_agent_mcp_default_runtime,
+        respect_negation: true,
+    },
+    SpecRule {
+        rule_id: "policy-conflicting-rmcp-version",
+        category: "policy-contradiction",
+        description: "Proposes conflicting, duplicate, or inline rmcp versions in crates/agent-mcp (violates ADR 0006)",
+        matcher: matches_policy_conflicting_rmcp_version,
         respect_negation: true,
     },
 ];
@@ -284,6 +300,90 @@ fn matches_policy_uncoordinated_c_ffi(line: &str) -> bool {
         }
     }
     false
+}
+
+fn matches_policy_agent_mcp_default_runtime(line: &str) -> bool {
+    let norm = strip_backticks(&normalize_ws_lower(line));
+
+    if norm.contains("risked introducing") || norm.contains("risk of introducing") {
+        return false;
+    }
+
+    // Direct TOML-style default feature declarations enabling runtimes or transport crates
+    const DEFAULT_FEATURE_PATTERNS: &[&str] = &[
+        "default = [\"tokio",
+        "default = [\"async-std",
+        "default = [\"smol",
+        "default = [\"rmcp",
+        "default = [\"tungstenite",
+        "default = [\"cdp-tungstenite",
+        "default-enabled async runtime",
+        "enable rmcp-transport by default",
+        "enable cdp-tungstenite by default",
+    ];
+    if DEFAULT_FEATURE_PATTERNS.iter().any(|p| norm.contains(p)) {
+        return true;
+    }
+
+    // Prose proposing default-enabled async runtimes or transport crates in agent-mcp
+    let mentions_agent_mcp = norm.contains("agent-mcp") || norm.contains("agent_mcp");
+    if !mentions_agent_mcp {
+        return false;
+    }
+
+    const RUNTIMES_AND_TRANSPORTS: &[&str] = &[
+        "tokio",
+        "async-std",
+        "smol",
+        "rmcp",
+        "tungstenite",
+        "async runtime",
+        "rmcp-transport",
+        "cdp-tungstenite",
+    ];
+    const DEFAULT_CONTEXT: &[&str] = &[
+        "by default",
+        "as default",
+        "as a default",
+        "in default features",
+        "to default features",
+        "in default builds",
+        "default-enabled",
+        "default = [",
+    ];
+    let mentions_runtime = RUNTIMES_AND_TRANSPORTS
+        .iter()
+        .any(|r| contains_word_ci(&norm, r));
+    let mentions_default = DEFAULT_CONTEXT.iter().any(|d| norm.contains(d));
+    mentions_runtime && mentions_default && !norm.contains("default = []")
+}
+
+fn matches_policy_conflicting_rmcp_version(line: &str) -> bool {
+    let norm = strip_backticks(&normalize_ws_lower(line));
+
+    const CONFLICT_PHRASES: &[&str] = &[
+        "conflicting rmcp version",
+        "duplicate rmcp version",
+        "dual rmcp version",
+        "two rmcp versions",
+        "multiple rmcp versions",
+        "separate rmcp version in agent-mcp",
+        "separate rmcp version in crates/agent-mcp",
+        "override rmcp version in agent-mcp",
+        "override rmcp version in crates/agent-mcp",
+        "pin rmcp version in crates/agent-mcp",
+        "pin rmcp in crates/agent-mcp",
+    ];
+    if CONFLICT_PHRASES.iter().any(|p| norm.contains(p)) {
+        return true;
+    }
+
+    // Inline version pin for rmcp (e.g. `rmcp = "0.8"` or `rmcp = { version = "0.8" }`) in agent-mcp context
+    let has_inline_rmcp_pin = norm.contains("rmcp = \"")
+        || (norm.contains("rmcp = {")
+            && norm.contains("version =")
+            && !norm.contains("workspace = true"));
+    has_inline_rmcp_pin && (norm.contains("agent-mcp") || norm.contains("crates/agent-mcp"))
 }
 
 fn iter_spec_lines(spec_path: &Path) -> Vec<(usize, String)> {
@@ -716,7 +816,7 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
         }
     }
 
-    // 6. Policy contradiction detection (JSON, including wasmtime)
+    // 6. Policy contradiction detection (JSON, including wasmtime and ADR 0006 transport rules)
     let contradiction_json = tmp_root.join("contradiction.json");
     let _ = fs::write(
         &contradiction_json,
@@ -726,7 +826,9 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
                 "Add MPL-2.0 to [licenses].allow for global MPL-2.0 approval.",
                 "Adopt an external C++ browser engine fallback via Chromium IPC.",
                 "Use rusqlite as a default dependency for profile migration.",
-                "Adopt wasmtime for Wasm execution."
+                "Adopt wasmtime for Wasm execution.",
+                "Enable tokio by default in crates/agent-mcp for MCP transport.",
+                "Pin rmcp = \"0.8\" directly in crates/agent-mcp/Cargo.toml with a conflicting rmcp version."
             ]
         }"#,
     );
@@ -736,6 +838,8 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
         "policy-contradiction/policy-global-mpl2",
         "policy-contradiction/policy-external-cpp-engine",
         "policy-contradiction/policy-uncoordinated-c-ffi",
+        "policy-contradiction/policy-agent-mcp-default-runtime",
+        "policy-contradiction/policy-conflicting-rmcp-version",
     ] {
         if !policy_hits.contains(expected) {
             failures.push(format!(
@@ -753,12 +857,18 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
     let clean_md = tmp_root.join("compliant-spec.md");
     let _ = fs::write(
         &clean_md,
-        "# Compliant Architecture Spec\nTargets the 9-crate Pure-Rust workspace in Cargo.toml.\nDo not add MPL-2.0 to [licenses].allow and reject external C++ browser engine fallback proposals.\nProhibit rusqlite in default builds and ban wasmtime for Wasm.\n",
+        "# Compliant Architecture Spec\nTargets the 9-crate Pure-Rust workspace in Cargo.toml.\nDo not add MPL-2.0 to [licenses].allow and reject external C++ browser engine fallback proposals.\nProhibit rusqlite in default builds and ban wasmtime for Wasm.\nDo not enable tokio by default in crates/agent-mcp and forbid conflicting rmcp versions.\n",
     );
     let clean_findings = scan_spec_file(&clean_md);
     if !clean_findings.is_empty() {
         failures.push(format!(
             "Compliant spec triggered unexpected false positives: {clean_findings:?}"
+        ));
+    }
+    let adr_0006_findings = scan_spec_file(&repo_root.join(ADR_0006_REL_PATH));
+    if !adr_0006_findings.is_empty() {
+        failures.push(format!(
+            "Live {ADR_0006_REL_PATH} triggered unexpected spec-scanner false positives: {adr_0006_findings:?}"
         ));
     }
 
@@ -767,8 +877,9 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
     setup_temp_repo_copy(repo_root, &ci_repo);
     let ci_file = ci_repo.join(".github/workflows/ci.yml");
     if let Ok(original_ci) = fs::read_to_string(&ci_file) {
+        let normalized_ci = original_ci.replace("\r\n", "\n");
         // 8a. Missing opt-in feature
-        let ci_missing_feat = original_ci.replacen(
+        let ci_missing_feat = normalized_ci.replacen(
             "          - crate: web-engine\n            feature: net\n",
             "",
             1,
@@ -837,7 +948,8 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
     setup_temp_repo_copy(repo_root, &dep_repo);
     let migrator_toml = dep_repo.join("crates/browser-migrator/Cargo.toml");
     if let Ok(original_migrator) = fs::read_to_string(&migrator_toml) {
-        let mutated = original_migrator.replacen(
+        let normalized_migrator = original_migrator.replace("\r\n", "\n");
+        let mutated = normalized_migrator.replacen(
             "[dependencies]\n",
             "[dependencies]\ninline-audit-probe = { version = \"0.1\", default-features = false }\n",
             1,
@@ -981,6 +1093,120 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
         }
     }
 
+    // 11. ADR 0006 governance registration & agent-mcp / browser-app-ffi default-feature guard checks
+    let adr6_repo = tmp_root.join("adr_0006_drift_repo");
+    setup_temp_repo_copy(repo_root, &adr6_repo);
+
+    // 11a. Removing ADR 0006 from repo-state.json governance_files
+    let adr6_manifest_path = adr6_repo.join("repo-state.json");
+    if let Ok(raw) = fs::read_to_string(&adr6_manifest_path)
+        && let Ok(mut manifest) = parse_json(&raw)
+    {
+        if let Some(arr) = manifest
+            .get_mut("governance_files")
+            .and_then(JsonValue::as_array_mut)
+        {
+            arr.retain(|v| v.as_str() != Some(ADR_0006_REL_PATH));
+        }
+        let _ = fs::write(&adr6_manifest_path, manifest.to_json_string());
+        let adr6_gov_errors = validate_repo_state(
+            &adr6_repo,
+            &adr6_manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        if !adr6_gov_errors
+            .iter()
+            .any(|e| e.contains("ADR 0006 drift") && e.contains(ADR_0006_REL_PATH))
+        {
+            failures.push(format!(
+                "Removing ADR 0006 from governance_files did not trigger expected ADR 0006 drift error: {adr6_gov_errors:?}"
+            ));
+        }
+        // Restore manifest
+        let _ = fs::write(&adr6_manifest_path, raw);
+    }
+
+    // 11b. Non-empty default features in crates/agent-mcp/Cargo.toml
+    let agent_mcp_toml = adr6_repo.join("crates/agent-mcp/Cargo.toml");
+    if let Ok(original_agent_mcp) = fs::read_to_string(&agent_mcp_toml) {
+        let mutated_default =
+            original_agent_mcp.replacen("default = []", "default = [\"wasmi\"]", 1);
+        let _ = fs::write(&agent_mcp_toml, mutated_default);
+        let default_errors = validate_repo_state(
+            &adr6_repo,
+            &adr6_manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        if !default_errors.iter().any(|e| {
+            e.contains("ADR 0006 drift")
+                && e.contains("crates/agent-mcp/Cargo.toml")
+                && e.contains("default = []")
+        }) {
+            failures.push(format!(
+                "Setting non-empty default features in crates/agent-mcp/Cargo.toml did not trigger expected ADR 0006 drift error: {default_errors:?}"
+            ));
+        }
+
+        // 11c. Non-optional runtime/transport crate in crates/agent-mcp/Cargo.toml
+        let normalized_agent_mcp = original_agent_mcp.replace("\r\n", "\n");
+        let mutated_dep = normalized_agent_mcp.replacen(
+            "[dependencies]\n",
+            "[dependencies]\ntokio.workspace = true\n",
+            1,
+        );
+        let _ = fs::write(&agent_mcp_toml, mutated_dep);
+        let dep_errors = validate_repo_state(
+            &adr6_repo,
+            &adr6_manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        if !dep_errors.iter().any(|e| {
+            e.contains("ADR 0006 drift")
+                && e.contains("crates/agent-mcp/Cargo.toml")
+                && e.contains("tokio")
+        }) {
+            failures.push(format!(
+                "Adding non-optional tokio to crates/agent-mcp/Cargo.toml did not trigger expected ADR 0006 drift error: {dep_errors:?}"
+            ));
+        }
+
+        // Restore agent-mcp Cargo.toml
+        let _ = fs::write(&agent_mcp_toml, original_agent_mcp);
+    }
+
+    // 11d. Non-empty default features in crates/browser-app-ffi/Cargo.toml
+    let ffi_toml = adr6_repo.join("crates/browser-app-ffi/Cargo.toml");
+    if let Ok(original_ffi) = fs::read_to_string(&ffi_toml) {
+        let mutated_ffi = original_ffi.replacen("default = []", "default = [\"net\"]", 1);
+        let _ = fs::write(&ffi_toml, mutated_ffi);
+        let ffi_errors = validate_repo_state(
+            &adr6_repo,
+            &adr6_manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        if !ffi_errors.iter().any(|e| {
+            e.contains("ADR 0006 drift")
+                && e.contains("crates/browser-app-ffi/Cargo.toml")
+                && e.contains("default = []")
+        }) {
+            failures.push(format!(
+                "Setting non-empty default features in crates/browser-app-ffi/Cargo.toml did not trigger expected ADR 0006 drift error: {ffi_errors:?}"
+            ));
+        }
+    }
+
     if !failures.is_empty() {
         eprintln!("Self-test FAILED:");
         for item in &failures {
@@ -990,7 +1216,7 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
     }
 
     println!(
-        "Self-test PASSED (live repo-state.json & CI manifest parity validation, wasmtime/wasmtime-wasi ban enforcement, deny.toml/ADR 0003 exception & ban-wrapper parity enforcement, workspace dependency inheritance enforcement, manifest & doc crate-count drift detection, milestone freshness detection, CI parity drift detection, stale-claim detection, policy-contradiction detection, and clean-spec verification)."
+        "Self-test PASSED (live repo-state.json & CI manifest parity validation, wasmtime/wasmtime-wasi ban enforcement, deny.toml/ADR 0003 exception & ban-wrapper parity enforcement, ADR 0006 transport & default-feature enforcement, workspace dependency inheritance enforcement, manifest & doc crate-count drift detection, milestone freshness detection, CI parity drift detection, stale-claim detection, policy-contradiction detection, and clean-spec verification)."
     );
     0
 }
@@ -1008,5 +1234,27 @@ mod tests {
             .to_path_buf();
         let manifest_path = repo_root.join("repo-state.json");
         assert_eq!(run_self_test(&repo_root, &manifest_path, false), 0);
+    }
+
+    #[test]
+    fn spec_rules_flag_adr_0006_violations_and_allow_negations() {
+        assert!(matches_policy_agent_mcp_default_runtime(
+            "Enable tokio by default in crates/agent-mcp for Streamable-HTTP."
+        ));
+        assert!(matches_policy_agent_mcp_default_runtime(
+            "Set `default = [\"rmcp-transport\"]` in crates/agent-mcp/Cargo.toml."
+        ));
+        assert!(!matches_policy_agent_mcp_default_runtime(
+            "Keep `default = []` in crates/agent-mcp/Cargo.toml with opt-in `rmcp-transport`."
+        ));
+        assert!(matches_policy_conflicting_rmcp_version(
+            "Use a conflicting rmcp version in crates/agent-mcp."
+        ));
+        assert!(matches_policy_conflicting_rmcp_version(
+            "Pin `rmcp = \"0.8\"` in `crates/agent-mcp/Cargo.toml`."
+        ));
+        assert!(!matches_policy_conflicting_rmcp_version(
+            "Inherit `rmcp = { workspace = true, optional = true }` in `crates/agent-mcp/Cargo.toml`."
+        ));
     }
 }

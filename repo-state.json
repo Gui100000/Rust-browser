@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 283,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #283 (8978a1b4, including PR #278-#283: PR #277 repo-state/changelog sync (#278), browser-ui desktop chrome contrast, tofu icons & tab truncation fixes (#279), prerelease manifest bump to 0.1.0-pre.3 (#280), prerelease workflow_run trigger, PR auto-merge checks & cargo-audit permissions fixes (#281), browser-app shared CookieJar wiring & engine state preservation across clear_browsing_data (#282), and Android JNI standard UTF-8 byte array transport (#283)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 294,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #293 (c0e88c92, including PR #284-#294: PR #283 repo-state/changelog sync (#284), updater Ed25519 basepoint removal & strict manifest verification (#292), FFI/Android navigated tab URL persistence across tab switches (#289), web-engine fail-closed redirect hardening & RFC 6265bis cookie isolation (#291), browser-app-ffi feature forwarding & packaging workflow alignment (#294), and Linux X11 display detection alignment & Wayland-only guidance (#293)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",
@@ -26,7 +26,8 @@
     "docs/adr/0002-four-channel-bundle-contract.md",
     "docs/adr/0003-pure-rust-policy-and-exception-registry.md",
     "docs/adr/0004-gui-gpu-stack-alignment.md",
-    "docs/adr/0005-tls-crypto-provider-policy.md"
+    "docs/adr/0005-tls-crypto-provider-policy.md",
+    "docs/adr/0006-live-transport-and-orchestrator-contract.md"
   ],
   "pure_rust_policy": {
     "zero_sys_crates_default": true,

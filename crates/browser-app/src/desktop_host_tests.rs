@@ -899,3 +899,64 @@ fn desktop_omnibox_bare_domain_rasterizes_and_presents_non_empty_rgba_frame_to_w
     assert_eq!(resized_frames[0].width, 1024);
     assert_eq!(resized_frames[0].height, 640);
 }
+
+#[test]
+fn classify_unix_display_status_handles_x11_xwayland_wayland_only_empty_and_unset() {
+    use std::ffi::OsStr;
+
+    use crate::desktop_host::{DesktopDisplayStatus, classify_unix_display_status};
+
+    // Native X11: DISPLAY set, WAYLAND_DISPLAY unset -> Available
+    assert_eq!(
+        classify_unix_display_status(Some(OsStr::new(":0")), None),
+        DesktopDisplayStatus::Available
+    );
+
+    // XWayland: both DISPLAY and WAYLAND_DISPLAY set -> Available
+    assert_eq!(
+        classify_unix_display_status(Some(OsStr::new(":0")), Some(OsStr::new("wayland-0"))),
+        DesktopDisplayStatus::Available
+    );
+
+    // Wayland-only: DISPLAY unset, WAYLAND_DISPLAY set -> WaylandOnlyUnsupported
+    assert_eq!(
+        classify_unix_display_status(None, Some(OsStr::new("wayland-0"))),
+        DesktopDisplayStatus::WaylandOnlyUnsupported
+    );
+
+    // Wayland-only with empty DISPLAY="": -> WaylandOnlyUnsupported
+    assert_eq!(
+        classify_unix_display_status(Some(OsStr::new("")), Some(OsStr::new("wayland-0"))),
+        DesktopDisplayStatus::WaylandOnlyUnsupported
+    );
+
+    // Wayland-only with whitespace-only DISPLAY="   ": -> WaylandOnlyUnsupported
+    assert_eq!(
+        classify_unix_display_status(Some(OsStr::new("   ")), Some(OsStr::new("wayland-0"))),
+        DesktopDisplayStatus::WaylandOnlyUnsupported
+    );
+
+    // Empty DISPLAY="" and unset WAYLAND_DISPLAY -> Unavailable
+    assert_eq!(
+        classify_unix_display_status(Some(OsStr::new("")), None),
+        DesktopDisplayStatus::Unavailable
+    );
+
+    // Unset DISPLAY and empty WAYLAND_DISPLAY="" -> Unavailable
+    assert_eq!(
+        classify_unix_display_status(None, Some(OsStr::new(""))),
+        DesktopDisplayStatus::Unavailable
+    );
+
+    // Both empty -> Unavailable
+    assert_eq!(
+        classify_unix_display_status(Some(OsStr::new("")), Some(OsStr::new(""))),
+        DesktopDisplayStatus::Unavailable
+    );
+
+    // Both unset -> Unavailable
+    assert_eq!(
+        classify_unix_display_status(None, None),
+        DesktopDisplayStatus::Unavailable
+    );
+}

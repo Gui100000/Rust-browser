@@ -825,19 +825,55 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
     }
 }
 
-/// Returns `true` when the current desktop environment appears to provide a display server.
+/// Classification of the desktop display environment for the compiled `gui-wgpu` backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) enum DesktopDisplayStatus {
+    /// A supported desktop display server is available (X11/XWayland on Linux/BSD, or native
+    /// windowing on macOS/Windows).
+    Available,
+    /// Only `WAYLAND_DISPLAY` is set while `DISPLAY` is unset or empty; this build compiles
+    /// `winit` with X11 only to preserve the zero-`cc` Pure-Rust policy.
+    WaylandOnlyUnsupported,
+    /// Neither `DISPLAY` nor `WAYLAND_DISPLAY` is set to a non-empty value.
+    Unavailable,
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn is_non_empty_display_var(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v.to_str().map_or(!v.is_empty(), |s| !s.trim().is_empty()))
+}
+
+/// Classifies Linux/BSD display-server availability from `DISPLAY` and `WAYLAND_DISPLAY`.
 ///
-/// On headless Linux/BSD CI runners where neither `DISPLAY` nor `WAYLAND_DISPLAY` is set,
-/// returns `false` so CLI startup can exit cleanly without blocking on X11/Wayland connection
-/// errors.
-fn has_desktop_display_server() -> bool {
+/// Non-empty `DISPLAY` is checked first so both native X11 and XWayland sessions (where both
+/// `DISPLAY` and `WAYLAND_DISPLAY` are set) resolve to [`DesktopDisplayStatus::Available`].
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) fn classify_unix_display_status(
+    display: Option<&std::ffi::OsStr>,
+    wayland_display: Option<&std::ffi::OsStr>,
+) -> DesktopDisplayStatus {
+    if is_non_empty_display_var(display) {
+        DesktopDisplayStatus::Available
+    } else if is_non_empty_display_var(wayland_display) {
+        DesktopDisplayStatus::WaylandOnlyUnsupported
+    } else {
+        DesktopDisplayStatus::Unavailable
+    }
+}
+
+/// Inspects the current desktop environment to determine whether a supported display server is
+/// available for the compiled `gui-wgpu` backend.
+fn desktop_display_status() -> DesktopDisplayStatus {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        let display = std::env::var_os("DISPLAY");
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+        classify_unix_display_status(display.as_deref(), wayland_display.as_deref())
     }
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
-        true
+        DesktopDisplayStatus::Available
     }
 }
 
@@ -859,12 +895,22 @@ pub fn run_desktop_gui(
         return std::process::ExitCode::SUCCESS;
     }
 
-    if !has_desktop_display_server() {
-        eprintln!(
-            "Rust-browser desktop GUI could not open a window: no desktop display server was detected (DISPLAY and WAYLAND_DISPLAY are unset).\n\
-             Start inside a graphical session, pass --headless for Headless Grounding mode, or pass --dry-run to validate startup."
-        );
-        return std::process::ExitCode::FAILURE;
+    match desktop_display_status() {
+        DesktopDisplayStatus::Available => {}
+        DesktopDisplayStatus::WaylandOnlyUnsupported => {
+            eprintln!(
+                "Rust-browser desktop GUI could not open a window: only a Wayland display was detected (WAYLAND_DISPLAY is set, but DISPLAY is unset or empty).\n\
+                 This build requires an X11 or XWayland display server. Enable XWayland (so DISPLAY is set), pass --headless for Headless Grounding mode, or pass --dry-run to validate startup."
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+        DesktopDisplayStatus::Unavailable => {
+            eprintln!(
+                "Rust-browser desktop GUI could not open a window: no X11 desktop display server was detected (DISPLAY is unset or empty).\n\
+                 Start inside an X11 or XWayland graphical session, pass --headless for Headless Grounding mode, or pass --dry-run to validate startup."
+            );
+            return std::process::ExitCode::FAILURE;
+        }
     }
 
     let mut live_shell = app.ui().clone();

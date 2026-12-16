@@ -1,5 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use super::types::{ConversionError, ConversionLimits};
 
@@ -28,7 +30,9 @@ impl Write for BoundedWriter {
         let new_len = self.buf.len().saturating_add(data.len());
         if new_len > self.max_bytes {
             self.exceeded = Some(new_len);
-            return Err(io::Error::other("CSV output exceeds max_output_bytes"));
+            return Err(io::Error::other(
+                "converted output exceeds max_output_bytes",
+            ));
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())
@@ -37,6 +41,103 @@ impl Write for BoundedWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+struct CsvRowObject<'a> {
+    headers: &'a [(&'a str, usize)],
+    record: &'a csv::StringRecord,
+}
+
+impl Serialize for CsvRowObject<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.headers.len()))?;
+        for &(key, col_idx) in self.headers {
+            let value = self.record.get(col_idx).unwrap_or("");
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+fn write_csv_record<I, T>(
+    writer: &mut csv::Writer<BoundedWriter>,
+    record: I,
+    max_output_bytes: usize,
+) -> Result<(), ConversionError>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<[u8]>,
+{
+    if let Err(err) = writer.write_record(record) {
+        if let Some(actual) = writer.get_ref().exceeded {
+            return Err(ConversionError::OutputTooLarge {
+                actual,
+                max: max_output_bytes,
+            });
+        }
+        return Err(ConversionError::MalformedInput(format!(
+            "CSV write error: {err}"
+        )));
+    }
+    Ok(())
+}
+
+fn finish_csv_writer(
+    mut writer: csv::Writer<BoundedWriter>,
+    max_output_bytes: usize,
+) -> Result<String, ConversionError> {
+    if let Err(err) = writer.flush() {
+        if let Some(actual) = writer.get_ref().exceeded {
+            return Err(ConversionError::OutputTooLarge {
+                actual,
+                max: max_output_bytes,
+            });
+        }
+        return Err(ConversionError::MalformedInput(format!(
+            "CSV flush error: {err}"
+        )));
+    }
+
+    let inner = match writer.into_inner() {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(actual) = e.into_inner().get_ref().exceeded {
+                return Err(ConversionError::OutputTooLarge {
+                    actual,
+                    max: max_output_bytes,
+                });
+            }
+            return Err(ConversionError::MalformedInput(
+                "CSV finalize error: failed to flush writer".to_owned(),
+            ));
+        }
+    };
+    if let Some(actual) = inner.exceeded {
+        return Err(ConversionError::OutputTooLarge {
+            actual,
+            max: max_output_bytes,
+        });
+    }
+    let mut s =
+        String::from_utf8(inner.buf).map_err(|e| ConversionError::InvalidUtf8(e.to_string()))?;
+    if s.ends_with("\r\n") {
+        s.truncate(s.len() - 2);
+    }
+    Ok(s)
+}
+
+fn map_json_ser_error(
+    err: serde_json::Error,
+    inner: BoundedWriter,
+    max_output_bytes: usize,
+) -> ConversionError {
+    if let Some(actual) = inner.exceeded {
+        return ConversionError::OutputTooLarge {
+            actual,
+            max: max_output_bytes,
+        };
+    }
+    ConversionError::MalformedInput(err.to_string())
 }
 
 pub(super) fn json_to_csv(
@@ -61,7 +162,7 @@ pub(super) fn json_to_csv(
         return Ok(String::new());
     }
 
-    let mut headers_set = BTreeSet::new();
+    let mut headers_set: BTreeSet<&str> = BTreeSet::new();
     let mut objects = Vec::with_capacity(array.len());
     for (idx, item) in array.iter().enumerate() {
         let obj = item.as_object().ok_or_else(|| {
@@ -70,7 +171,7 @@ pub(super) fn json_to_csv(
             ))
         })?;
         for key in obj.keys() {
-            headers_set.insert(key.clone());
+            headers_set.insert(key.as_str());
             if headers_set.len() > limits.max_csv_columns {
                 return Err(ConversionError::MalformedInput(format!(
                     "JSON column count exceeds CSV column limit {}",
@@ -81,13 +182,32 @@ pub(super) fn json_to_csv(
         objects.push(obj);
     }
 
-    let headers: Vec<String> = headers_set.into_iter().collect();
-    let mut rows = Vec::with_capacity(array.len().saturating_add(1));
-    rows.push(headers.clone());
+    let headers: Vec<&str> = headers_set.into_iter().collect();
+    if headers.is_empty() {
+        return Ok(String::new());
+    }
 
+    // Strict O(1) lower bound: each row emits at least (headers.len() - 1) commas + "\r\n",
+    // and the header row offsets stripping the final trailing "\r\n".
+    let min_output_bytes = objects
+        .len()
+        .saturating_mul(headers.len().saturating_add(1));
+    if min_output_bytes > limits.max_output_bytes {
+        return Err(ConversionError::OutputTooLarge {
+            actual: min_output_bytes,
+            max: limits.max_output_bytes,
+        });
+    }
+
+    let mut writer = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(BoundedWriter::new(limits.max_output_bytes));
+    write_csv_record(&mut writer, &headers, limits.max_output_bytes)?;
+
+    let mut row_buf: Vec<String> = Vec::with_capacity(headers.len());
     for obj in objects {
-        let mut row = Vec::with_capacity(headers.len());
-        for col in &headers {
+        row_buf.clear();
+        for &col in &headers {
             let cell = match obj.get(col) {
                 None | Some(serde_json::Value::Null) => String::new(),
                 Some(serde_json::Value::String(s)) => s.clone(),
@@ -95,45 +215,152 @@ pub(super) fn json_to_csv(
                 Some(serde_json::Value::Number(n)) => n.to_string(),
                 Some(nested) => serde_json::to_string(nested).unwrap_or_default(),
             };
-            row.push(cell);
+            row_buf.push(cell);
         }
-        rows.push(row);
+        write_csv_record(&mut writer, &row_buf, limits.max_output_bytes)?;
     }
 
-    format_rfc4180_csv(&rows, limits)
+    finish_csv_writer(writer, limits.max_output_bytes)
 }
 
 pub(super) fn csv_to_json(csv: &str, limits: ConversionLimits) -> Result<Vec<u8>, ConversionError> {
-    let rows = parse_rfc4180_csv(csv, limits)?;
-    if rows.is_empty() {
+    if csv.is_empty() {
         return Ok(b"[]".to_vec());
     }
-    let headers = &rows[0];
-    if headers.is_empty() {
-        return Err(ConversionError::MalformedInput(
-            "CSV header row is empty".to_owned(),
+
+    // Reject malformed RFC 4180 quoting before streaming records through `csv::Reader`.
+    validate_rfc4180_quotes(csv)?;
+
+    // Pass 1: O(single-row) streaming structural validation so MalformedInput (row/column limits
+    // and ragged wide rows) always takes precedence over OutputTooLarge without allocating a
+    // dense row matrix.
+    {
+        let mut validator = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(csv.as_bytes());
+        let mut record = csv::ByteRecord::new();
+        let has_header = validator
+            .read_byte_record(&mut record)
+            .map_err(|e| ConversionError::MalformedInput(format!("CSV parse error: {e}")))?;
+        if !has_header {
+            return Ok(b"[]".to_vec());
+        }
+        if record.len() > limits.max_csv_columns {
+            return Err(ConversionError::MalformedInput(format!(
+                "CSV column count {} exceeds limit {}",
+                record.len(),
+                limits.max_csv_columns
+            )));
+        }
+        if limits.max_csv_rows == 0 {
+            return Err(ConversionError::MalformedInput(format!(
+                "CSV row count exceeds limit {}",
+                limits.max_csv_rows
+            )));
+        }
+        if record.is_empty() {
+            return Err(ConversionError::MalformedInput(
+                "CSV header row is empty".to_owned(),
+            ));
+        }
+        let header_count = record.len();
+        let mut row_count: usize = 1;
+        while validator
+            .read_byte_record(&mut record)
+            .map_err(|e| ConversionError::MalformedInput(format!("CSV parse error: {e}")))?
+        {
+            if record.len() > limits.max_csv_columns {
+                return Err(ConversionError::MalformedInput(format!(
+                    "CSV column count {} exceeds limit {}",
+                    record.len(),
+                    limits.max_csv_columns
+                )));
+            }
+            if row_count >= limits.max_csv_rows {
+                return Err(ConversionError::MalformedInput(format!(
+                    "CSV row count exceeds limit {}",
+                    limits.max_csv_rows
+                )));
+            }
+            if record.len() > header_count {
+                return Err(ConversionError::MalformedInput(format!(
+                    "CSV row {} has {} fields, exceeding header count {}",
+                    row_count + 1,
+                    record.len(),
+                    header_count
+                )));
+            }
+            row_count += 1;
+        }
+    }
+
+    // Pass 2: Stream validated CSV records directly into BoundedWriter via serde_json::Serializer.
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(csv.as_bytes());
+
+    let mut header_record = csv::StringRecord::new();
+    let has_header = reader
+        .read_record(&mut header_record)
+        .map_err(|e| ConversionError::MalformedInput(format!("CSV parse error: {e}")))?;
+    if !has_header {
+        return Ok(b"[]".to_vec());
+    }
+
+    let mut header_indices: BTreeMap<&str, usize> = BTreeMap::new();
+    for (col_idx, key) in header_record.iter().enumerate() {
+        header_indices.insert(key, col_idx);
+    }
+    let ordered_headers: Vec<(&str, usize)> = header_indices.into_iter().collect();
+
+    let mut serializer = serde_json::Serializer::new(BoundedWriter::new(limits.max_output_bytes));
+    let mut seq = match serializer.serialize_seq(None) {
+        Ok(seq) => seq,
+        Err(err) => {
+            return Err(map_json_ser_error(
+                err,
+                serializer.into_inner(),
+                limits.max_output_bytes,
+            ));
+        }
+    };
+
+    let mut record = csv::StringRecord::new();
+    while reader
+        .read_record(&mut record)
+        .map_err(|e| ConversionError::MalformedInput(format!("CSV parse error: {e}")))?
+    {
+        let row_obj = CsvRowObject {
+            headers: &ordered_headers,
+            record: &record,
+        };
+        if let Err(err) = seq.serialize_element(&row_obj) {
+            return Err(map_json_ser_error(
+                err,
+                serializer.into_inner(),
+                limits.max_output_bytes,
+            ));
+        }
+    }
+
+    if let Err(err) = SerializeSeq::end(seq) {
+        return Err(map_json_ser_error(
+            err,
+            serializer.into_inner(),
+            limits.max_output_bytes,
         ));
     }
 
-    let mut objects = Vec::with_capacity(rows.len().saturating_sub(1));
-    for (row_idx, row) in rows.iter().enumerate().skip(1) {
-        if row.len() > headers.len() {
-            return Err(ConversionError::MalformedInput(format!(
-                "CSV row {} has {} fields, exceeding header count {}",
-                row_idx + 1,
-                row.len(),
-                headers.len()
-            )));
-        }
-        let mut map = serde_json::Map::with_capacity(headers.len());
-        for (col_idx, key) in headers.iter().enumerate() {
-            let val = row.get(col_idx).cloned().unwrap_or_default();
-            map.insert(key.clone(), serde_json::Value::String(val));
-        }
-        objects.push(serde_json::Value::Object(map));
+    let inner = serializer.into_inner();
+    if let Some(actual) = inner.exceeded {
+        return Err(ConversionError::OutputTooLarge {
+            actual,
+            max: limits.max_output_bytes,
+        });
     }
-
-    serde_json::to_vec(&objects).map_err(|e| ConversionError::MalformedInput(e.to_string()))
+    Ok(inner.buf)
 }
 
 pub(super) fn format_rfc4180_csv(
@@ -145,57 +372,10 @@ pub(super) fn format_rfc4180_csv(
         .from_writer(BoundedWriter::new(limits.max_output_bytes));
 
     for row in rows {
-        if let Err(err) = writer.write_record(row) {
-            if let Some(actual) = writer.get_ref().exceeded {
-                return Err(ConversionError::OutputTooLarge {
-                    actual,
-                    max: limits.max_output_bytes,
-                });
-            }
-            return Err(ConversionError::MalformedInput(format!(
-                "CSV write error: {err}"
-            )));
-        }
+        write_csv_record(&mut writer, row, limits.max_output_bytes)?;
     }
 
-    if let Err(err) = writer.flush() {
-        if let Some(actual) = writer.get_ref().exceeded {
-            return Err(ConversionError::OutputTooLarge {
-                actual,
-                max: limits.max_output_bytes,
-            });
-        }
-        return Err(ConversionError::MalformedInput(format!(
-            "CSV flush error: {err}"
-        )));
-    }
-
-    let inner = match writer.into_inner() {
-        Ok(w) => w,
-        Err(e) => {
-            if let Some(actual) = e.into_inner().get_ref().exceeded {
-                return Err(ConversionError::OutputTooLarge {
-                    actual,
-                    max: limits.max_output_bytes,
-                });
-            }
-            return Err(ConversionError::MalformedInput(
-                "CSV finalize error: failed to flush writer".to_owned(),
-            ));
-        }
-    };
-    if let Some(actual) = inner.exceeded {
-        return Err(ConversionError::OutputTooLarge {
-            actual,
-            max: limits.max_output_bytes,
-        });
-    }
-    let mut s =
-        String::from_utf8(inner.buf).map_err(|e| ConversionError::InvalidUtf8(e.to_string()))?;
-    if s.ends_with("\r\n") {
-        s.truncate(s.len() - 2);
-    }
-    Ok(s)
+    finish_csv_writer(writer, limits.max_output_bytes)
 }
 
 pub(super) fn parse_rfc4180_csv(

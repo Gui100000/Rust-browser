@@ -7,7 +7,7 @@ use crate::accessibility::{AccessKitBridge, ChromeFocusTarget};
 use crate::browsing::{BrowserDrawerKind, DownloadStatus};
 use crate::shell::{HeadlessUiShell, UiShell};
 use crate::translation_ui::AgentTranslationOverrideMode;
-use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
+use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
 use crate::wgpu_host::keyboard::{record_chrome_bounds, translation_language_egui_id};
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
@@ -181,13 +181,18 @@ pub(crate) fn render_translation_override_section(
             shell.translation_override().active_mode_badge()
         ));
 
+        let high_contrast = shell.settings().high_contrast_mode;
         ui.horizontal_wrapped(|ui| {
             let is_default = matches!(active_mode, AgentTranslationOverrideMode::DefaultEnglish);
             if ui
                 .add(
-                    egui::Button::new("Default English (en)")
-                        .selected(is_default)
-                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                    egui::Button::new(selectable_button_text(
+                        "Default English (en)",
+                        is_default,
+                        high_contrast,
+                    ))
+                    .selected(is_default)
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
                 )
                 .clicked()
             {
@@ -197,9 +202,13 @@ pub(crate) fn render_translation_override_section(
             let is_original = matches!(active_mode, AgentTranslationOverrideMode::OriginalLanguage);
             if ui
                 .add(
-                    egui::Button::new("Original Language")
-                        .selected(is_original)
-                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                    egui::Button::new(selectable_button_text(
+                        "Original Language",
+                        is_original,
+                        high_contrast,
+                    ))
+                    .selected(is_original)
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
                 )
                 .clicked()
             {
@@ -654,7 +663,7 @@ fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut Headl
         for record in &banned {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&record.participant_id);
-                ui.weak(format!("— {}", record.reason));
+                ui.weak(format!("- {}", record.reason));
                 if ui
                     .add(
                         egui::Button::new("Unban")

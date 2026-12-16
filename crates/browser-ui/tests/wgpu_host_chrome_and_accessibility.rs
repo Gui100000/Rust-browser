@@ -734,7 +734,7 @@ mod gui_wgpu_tests {
         assert!(vp[2] > 400.0 && vp[3] > 400.0);
 
         // 1. Back / Forward / Reload / Stop buttons emit corresponding BrowserControlCommands.
-        let _ = click_widget_by_label(&mut host, &mut shell, 1440.0, 900.0, "←");
+        let _ = click_widget_by_label(&mut host, &mut shell, 1440.0, 900.0, "<");
         assert!(
             shell
                 .drain_shell_commands()
@@ -743,7 +743,7 @@ mod gui_wgpu_tests {
                 ))
         );
 
-        let _ = click_widget_by_label(&mut host, &mut shell, 1440.0, 900.0, "→");
+        let _ = click_widget_by_label(&mut host, &mut shell, 1440.0, 900.0, ">");
         assert!(
             shell
                 .drain_shell_commands()
@@ -752,7 +752,7 @@ mod gui_wgpu_tests {
                 ))
         );
 
-        let _ = click_widget_by_label(&mut host, &mut shell, 1440.0, 900.0, "↻");
+        let _ = click_widget_by_label(&mut host, &mut shell, 1440.0, 900.0, "Reload");
         assert!(
             shell
                 .drain_shell_commands()
@@ -761,14 +761,14 @@ mod gui_wgpu_tests {
                 ))
         );
 
-        // Switch to loading state so the Reload button becomes Stop ("×") and emits StopLoading.
+        // Switch to loading state so the Reload button becomes Stop and emits StopLoading.
         shell.set_navigation_state(TabNavigationState {
             can_go_back: true,
             can_go_forward: true,
             is_loading: true,
         });
-        let _ = click_widget_where(&mut host, &mut shell, 1440.0, 900.0, "×", |pos| {
-            pos.y < 48.0
+        let _ = click_widget_where(&mut host, &mut shell, 1440.0, 900.0, "Stop", |pos| {
+            pos.y < 48.0 && pos.x < 400.0
         });
         assert!(
             shell

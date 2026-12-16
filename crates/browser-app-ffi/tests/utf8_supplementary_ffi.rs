@@ -99,7 +99,10 @@ fn four_byte_utf8_emojis_round_trip_through_urls_and_accessibility_snapshots() {
     );
     let active_raw = take_raw_utf8(active_ptr);
     assert!(
-        active_raw.as_bytes().windows(4).any(|w| w == "🦀".as_bytes()),
+        active_raw
+            .as_bytes()
+            .windows(4)
+            .any(|w| w == "🦀".as_bytes()),
         "active tab JSON must contain standard 4-byte UTF-8 bytes for 🦀"
     );
     let active_json: Value = serde_json::from_str(&active_raw).expect("valid active tab JSON");
@@ -177,7 +180,10 @@ fn four_byte_utf8_emojis_and_empty_clear_in_accessibility_set_value() {
     let outcome_raw = take_raw_utf8(outcome_ptr);
     let outcome_json: Value = serde_json::from_str(&outcome_raw).expect("valid outcome JSON");
     assert_eq!(outcome_json["action"].as_str(), Some("set_value"));
-    assert_eq!(outcome_json["target_node_id"].as_u64(), Some(URL_BAR_NODE_ID));
+    assert_eq!(
+        outcome_json["target_node_id"].as_u64(),
+        Some(URL_BAR_NODE_ID)
+    );
 
     // Verify AccessibilitySnapshot contains the standard 4-byte UTF-8 emoji bytes.
     let mut snap_ptr: *mut c_char = ptr::null_mut();

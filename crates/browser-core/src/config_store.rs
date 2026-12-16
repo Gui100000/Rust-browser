@@ -389,6 +389,8 @@ impl BrowserConfig {
                 path.display()
             ))
         })?;
+        // Close the read handle before creating backups or atomically replacing `path` (required on Windows).
+        drop(limited);
         if raw.len() > MAX_CONFIG_FILE_BYTES {
             return Err(CoreError::ConfigError(format!(
                 "config file '{}' exceeds maximum allowed size of {} bytes",

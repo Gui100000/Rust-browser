@@ -11,7 +11,8 @@ use crate::audit::{
 };
 use crate::error::CoreError;
 use crate::persistence::{
-    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, migrate_redb_store, validate_store_path,
+    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, backup_store_file, migrate_redb_store,
+    validate_store_path,
 };
 use crate::taint::TrustLevel;
 
@@ -120,15 +121,38 @@ impl RedbAuditSink {
             )));
         }
 
-        let db = Database::create(path).map_err(|err| {
+        let mut pre_upgrade_backup = if let Some(current_version) = detected_version
+            && current_version < AUDIT_STORE_SCHEMA_VERSION
+        {
+            Some(backup_store_file(path)?)
+        } else {
+            None
+        };
+
+        let mut db = Database::create(path).map_err(|err| {
             CoreError::ConfigError(format!("failed to open redb audit store: {err}"))
         })?;
 
         if needs_post_open_check {
-            let read_txn = db.begin_read().map_err(|err| {
-                CoreError::ConfigError(format!("failed to begin audit read after repair: {err}"))
-            })?;
-            detected_version = read_audit_schema_version(&read_txn)?;
+            detected_version = {
+                let read_txn = db.begin_read().map_err(|err| {
+                    CoreError::ConfigError(format!(
+                        "failed to begin audit read after repair: {err}"
+                    ))
+                })?;
+                read_audit_schema_version(&read_txn)?
+            };
+            if let Some(current_version) = detected_version
+                && current_version < AUDIT_STORE_SCHEMA_VERSION
+            {
+                drop(db);
+                pre_upgrade_backup = Some(backup_store_file(path)?);
+                db = Database::create(path).map_err(|err| {
+                    CoreError::ConfigError(format!(
+                        "failed to reopen redb audit store after backup: {err}"
+                    ))
+                })?;
+            }
         }
 
         if let Some(current_version) = detected_version {
@@ -138,6 +162,7 @@ impl RedbAuditSink {
                 "redb audit store",
                 current_version,
                 AUDIT_STORE_SCHEMA_VERSION,
+                pre_upgrade_backup,
                 |write_txn, from_version| match from_version {
                     0 => {
                         let mut records_table =
@@ -609,6 +634,7 @@ mod tests {
             (total_before_reopen as u64) + 2
         );
 
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -650,6 +676,7 @@ mod tests {
         assert_eq!(rows[0].schema_version, AUDIT_RECORD_SCHEMA_VERSION);
         assert_eq!(rows[0].summary, "legacy entry");
 
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&backup);
     }
@@ -723,6 +750,7 @@ mod tests {
             AuditOutcome::Denied { ref reason } if reason.contains("audit_record_decode_error")
         ));
 
+        drop(reopened);
         let _ = std::fs::remove_file(&corrupt_path);
     }
 }

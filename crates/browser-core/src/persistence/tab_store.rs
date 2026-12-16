@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::audit::current_utc_timestamp_ms;
 use crate::error::CoreError;
 use crate::persistence::{
-    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, migrate_redb_store, validate_store_path,
+    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, backup_store_file, migrate_redb_store,
+    validate_store_path,
 };
 use crate::tab::{
     ClearBrowsingDataScope, DEFAULT_MAX_TAB_HISTORY_ENTRIES, ErasureReceipt, SessionId,
@@ -252,15 +253,36 @@ impl RedbTabManager {
             )));
         }
 
-        let db = Database::create(path).map_err(|err| {
+        let mut pre_upgrade_backup = if let Some(current_version) = detected_version
+            && current_version < TAB_STORE_SCHEMA_VERSION
+        {
+            Some(backup_store_file(path)?)
+        } else {
+            None
+        };
+
+        let mut db = Database::create(path).map_err(|err| {
             CoreError::ConfigError(format!("failed to open redb tab store: {err}"))
         })?;
 
         if needs_post_open_check {
-            let read_txn = db.begin_read().map_err(|err| {
-                CoreError::ConfigError(format!("failed to begin redb read after repair: {err}"))
-            })?;
-            detected_version = read_tab_schema_version(&read_txn)?;
+            detected_version = {
+                let read_txn = db.begin_read().map_err(|err| {
+                    CoreError::ConfigError(format!("failed to begin redb read after repair: {err}"))
+                })?;
+                read_tab_schema_version(&read_txn)?
+            };
+            if let Some(current_version) = detected_version
+                && current_version < TAB_STORE_SCHEMA_VERSION
+            {
+                drop(db);
+                pre_upgrade_backup = Some(backup_store_file(path)?);
+                db = Database::create(path).map_err(|err| {
+                    CoreError::ConfigError(format!(
+                        "failed to reopen redb tab store after backup: {err}"
+                    ))
+                })?;
+            }
         }
 
         if let Some(current_version) = detected_version {
@@ -270,6 +292,7 @@ impl RedbTabManager {
                 "redb tab store",
                 current_version,
                 TAB_STORE_SCHEMA_VERSION,
+                pre_upgrade_backup,
                 |write_txn, from_version| match from_version {
                     0 => {
                         // v0 -> v1: upgrade PersistedSessionMeta and PersistedHistoryStack rows
@@ -1179,6 +1202,7 @@ mod tests {
         assert_eq!(child_after.parent_id, None);
         assert!(child_after.active);
 
+        drop(reopened2);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1217,6 +1241,7 @@ mod tests {
         assert_eq!(snap.entries.len(), 1);
         assert!(!snap.can_go_back);
 
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1264,6 +1289,7 @@ mod tests {
             Some("https://example.org")
         );
 
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&backup);
     }

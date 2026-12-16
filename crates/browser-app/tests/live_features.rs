@@ -419,6 +419,7 @@ fn persistence_feature_attaches_redb_tab_manager_and_audit_sink() {
     assert_eq!(tabs.len(), 1);
     assert_eq!(tabs[0].url, "https://www.rust-lang.org");
 
+    drop(restored);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

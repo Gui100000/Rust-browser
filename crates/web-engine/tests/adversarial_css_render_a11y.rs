@@ -9,8 +9,8 @@
 //!   `AriaRole::Group` (`<fieldset><legend>`), and hidden DOM exclusion (PR #233 & PR #243)
 
 use web_engine::dom::{
-    parse_css_color, parse_css_declarations, parse_css_length_px, parse_css_rules,
-    parse_font_weight, parse_opacity,
+    MAX_CSS_SERIALIZED_VALUE_BYTES, MAX_INLINE_STYLE_BYTES, MAX_MEDIA_CSS_BYTES, parse_css_color,
+    parse_css_declarations, parse_css_length_px, parse_css_rules, parse_font_weight, parse_opacity,
 };
 use web_engine::{
     AriaRole, AutoFallbackRenderer, BoundingBox, CompatibilityAnalyzer, CompatibilitySeverity,
@@ -397,6 +397,68 @@ fn css_deeply_nested_calc_and_selector_chains_and_256kib_payloads_are_bounded_an
     assert_eq!(target_style.border_radius, 12.0);
     let after_style = doc.computed_style(find_element_by_id(&doc, "after-giant"));
     assert_eq!(after_style.color, Some([0, 0, 255, 255]));
+}
+
+#[test]
+fn css_oversized_inline_style_and_deep_delimiters_are_utf8_safe_and_bounded() {
+    // 1. Deeply nested inline and stylesheet delimiters (`calc(...)`, `(...)`, `[...]`).
+    let depth = 256usize;
+    let mut nested_parens = String::with_capacity(depth * 2 + 8);
+    for _ in 0..depth {
+        nested_parens.push('(');
+    }
+    nested_parens.push_str("1px");
+    for _ in 0..depth {
+        nested_parens.push(')');
+    }
+    let nested_decls = parse_css_declarations(&format!("width: {nested_parens}; color: #224466;"));
+    assert!(
+        nested_decls
+            .iter()
+            .any(|(k, v)| k == "color" && v == "#224466")
+    );
+    for (_, val) in &nested_decls {
+        assert!(val.len() <= MAX_CSS_SERIALIZED_VALUE_BYTES);
+    }
+
+    let nested_rules = parse_css_rules(&format!(
+        ".deep {{ margin: {nested_parens}; opacity: 0.5; }}"
+    ));
+    assert_eq!(nested_rules.len(), 1);
+    for (_, val) in &nested_rules[0].declarations {
+        assert!(val.len() <= MAX_CSS_SERIALIZED_VALUE_BYTES);
+    }
+
+    // 2. Oversized (> 512 KiB) inline `style` attribute with multi-byte UTF-8 straddling
+    //    `MAX_INLINE_STYLE_BYTES` in `DomDocument::parse_html`.
+    let mut oversized_inline = String::with_capacity(MAX_INLINE_STYLE_BYTES + 128);
+    oversized_inline.push_str("color: #112233; /* ");
+    while oversized_inline.len() < MAX_INLINE_STYLE_BYTES + 16 {
+        oversized_inline.push('🚀');
+    }
+    oversized_inline.push_str(" */ border-radius: 44px;");
+
+    let html = format!(
+        "<!doctype html><html><body><div id=\"capped\" style=\"{oversized_inline}\">Capped</div></body></html>"
+    );
+    let doc = DomDocument::parse_html(&html);
+    let capped = doc.computed_style(find_element_by_id(&doc, "capped"));
+    assert_eq!(capped.color, Some([0x11, 0x22, 0x33, 255]));
+    assert_eq!(
+        capped.border_radius, 0.0,
+        "declarations beyond MAX_INLINE_STYLE_BYTES must not be applied"
+    );
+
+    // 3. Oversized (> 1 MiB) stylesheet with multi-byte UTF-8 straddling `MAX_MEDIA_CSS_BYTES`.
+    let mut oversized_css = String::with_capacity(MAX_MEDIA_CSS_BYTES + 128);
+    oversized_css.push_str("#kept { opacity: 0.25; } /* ");
+    while oversized_css.len() < MAX_MEDIA_CSS_BYTES + 16 {
+        oversized_css.push('é');
+    }
+    oversized_css.push_str(" */ #dropped { opacity: 0.75; }");
+    let rules = parse_css_rules(&oversized_css);
+    assert!(rules.iter().any(|r| r.selector == "#kept"));
+    assert!(!rules.iter().any(|r| r.selector == "#dropped"));
 }
 
 #[test]

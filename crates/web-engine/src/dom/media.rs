@@ -18,7 +18,10 @@ use muskitty_css_parser::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::css::{declarations_to_pairs, serialize_component_values, serialize_selector_prelude};
+use super::css::{
+    clamp_css_delimiter_nesting, declarations_to_pairs, serialize_component_values,
+    serialize_selector_prelude,
+};
 use super::style::CssRule;
 
 /// Maximum CSS stylesheet byte length processed by the `@media` extractor (1 MiB).
@@ -284,7 +287,8 @@ pub fn evaluate_media_query_list(query_list: &str, ctx: &MediaQueryContext) -> b
         return true;
     }
 
-    let clauses = parse_comma_separated_list_of_component_values(query_list);
+    let bounded_query = clamp_css_delimiter_nesting(query_list);
+    let clauses = parse_comma_separated_list_of_component_values(&bounded_query);
     for clause in clauses.iter().take(MAX_MEDIA_QUERY_CLAUSES) {
         if evaluate_single_media_query_cvs(clause, ctx) {
             return true;
@@ -779,13 +783,13 @@ pub(super) fn parse_stylesheet_rules_with_media(
     css: &str,
     media: &MediaQueryContext,
 ) -> Vec<CssRule> {
-    let bounded = truncate_utf8(css, MAX_MEDIA_CSS_BYTES);
+    let bounded = clamp_css_delimiter_nesting(truncate_utf8(css, MAX_MEDIA_CSS_BYTES));
 
     // Pre-check whether `@media` blocks in truncated/malformed input are properly closed by
     // tracking brace balance on the token stream; unclosed `@media` blocks at EOF are dropped
     // fail-closed.
-    let stylesheet = parse_stylesheet(bounded);
-    let unclosed_tail = has_unclosed_brace(bounded);
+    let stylesheet = parse_stylesheet(&bounded);
+    let unclosed_tail = has_unclosed_brace(&bounded);
 
     let mut rules = Vec::new();
     let mut work_stack: Vec<(&[Rule], usize, usize)> = vec![(&stylesheet.rules, 0, 0)];
@@ -857,7 +861,7 @@ fn has_unclosed_brace(css: &str) -> bool {
 
 /// Truncates `input` to at most `max_bytes` along a valid UTF-8 character boundary.
 #[must_use]
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+pub(super) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
     }

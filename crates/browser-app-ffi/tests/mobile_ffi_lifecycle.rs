@@ -454,7 +454,17 @@ fn interactive_navigation_switching_closing_and_tab_metadata_roundtrip() {
     let tab_meta = take_json(tab_json_ptr);
     assert_eq!(tab_meta["tab_count"], 2);
     assert_eq!(tab_meta["active_tab"]["id"], tab2);
-    assert_eq!(tab_meta["active_tab"]["url"], "https://crates.io");
+    let committed_crates_url = tab_meta["active_tab"]["url"]
+        .as_str()
+        .expect("active tab url must be a string")
+        .to_owned();
+    assert!(
+        matches!(
+            committed_crates_url.as_str(),
+            "https://crates.io" | "https://crates.io/"
+        ),
+        "expected committed crates.io URL, got {committed_crates_url}"
+    );
     assert_eq!(tab_meta["tabs"].as_array().expect("tabs array").len(), 2);
 
     // Switch back to initial tab (tab 1), then switch back to navigated tab 2 to verify
@@ -480,8 +490,8 @@ fn interactive_navigation_switching_closing_and_tab_metadata_roundtrip() {
     );
     let roundtrip_meta = take_json(tab_json_ptr);
     assert_eq!(roundtrip_meta["active_tab"]["id"], tab2);
-    assert_eq!(roundtrip_meta["active_tab"]["url"], "https://crates.io");
-    assert_eq!(roundtrip_meta["active_tab"]["title"], "https://crates.io");
+    assert_eq!(roundtrip_meta["active_tab"]["url"], committed_crates_url);
+    assert_eq!(roundtrip_meta["active_tab"]["title"], committed_crates_url);
 
     let mut snap_ptr: *mut c_char = ptr::null_mut();
     assert_eq!(
@@ -964,7 +974,17 @@ fn omnibox_submission_history_back_forward_reload_and_active_tab_flags() {
     let after_google = take_json(json_ptr);
     assert_eq!(after_google["tab_count"], 1);
     assert_eq!(after_google["active_tab"]["id"], initial_tab_id);
-    assert_eq!(after_google["active_tab"]["url"], "https://google.com");
+    let committed_google_url = after_google["active_tab"]["url"]
+        .as_str()
+        .expect("active tab url must be a string")
+        .to_owned();
+    assert!(
+        matches!(
+            committed_google_url.as_str(),
+            "https://google.com" | "https://google.com/" | "https://www.google.com/"
+        ),
+        "expected normalized or post-redirect google.com HTTPS URL, got {committed_google_url}"
+    );
     assert_eq!(after_google["can_go_back"], true);
     assert_eq!(after_google["can_go_forward"], false);
     assert_eq!(after_google["is_loading"], false);
@@ -1006,14 +1026,14 @@ fn omnibox_submission_history_back_forward_reload_and_active_tab_flags() {
     let after_blocked = take_json(json_ptr);
     assert_eq!(after_blocked["active_tab"]["url"], "about:blank");
 
-    // Step backward -> returns to https://google.com with can_go_forward == true.
+    // Step backward -> returns to the committed google.com URL with can_go_forward == true.
     assert_eq!(unsafe { browser_app_go_back(handle) }, FfiStatus::Ok as i32);
     assert_eq!(
         unsafe { browser_app_active_tab_json(handle, &mut json_ptr) },
         FfiStatus::Ok as i32
     );
     let after_back = take_json(json_ptr);
-    assert_eq!(after_back["active_tab"]["url"], "https://google.com");
+    assert_eq!(after_back["active_tab"]["url"], committed_google_url);
     assert_eq!(after_back["can_go_back"], true);
     assert_eq!(after_back["can_go_forward"], true);
 

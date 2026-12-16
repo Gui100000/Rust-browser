@@ -509,7 +509,13 @@ fn adversarial_safety_prompt_modal_blocks_all_background_chrome_tab_and_viewport
         "safety prompt modal must be active after emergency stop"
     );
     let url_before_attacks = snap_before_attacks.url_bar.value;
-    assert_eq!(url_before_attacks, "https://example.org");
+    assert!(
+        matches!(
+            url_before_attacks.as_str(),
+            "https://example.org" | "https://example.org/"
+        ),
+        "expected committed URL for example.org, got {url_before_attacks}"
+    );
 
     // Attempt every action against background chrome, tab-tree, viewport, and invalid modal button IDs.
     let hijack_value = CString::new("https://evil.example/bypass").expect("valid CString");

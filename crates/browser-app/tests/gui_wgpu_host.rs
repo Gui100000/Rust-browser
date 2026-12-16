@@ -272,9 +272,9 @@ fn desktop_accesskit_adapter_forwards_live_updates_when_attached_and_stops_when_
 #[test]
 fn cli_dry_run_initializes_gui_host_without_requiring_display_server() {
     let profile_dir = TempProfileDir::new("gui-wgpu-dry-run");
-    let output = Command::new(env!("CARGO_BIN_EXE_browser-app"))
-        .arg("--profile-dir")
-        .arg(profile_dir.path())
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_browser-app"));
+    profile_dir.apply_to_command(&mut cmd);
+    let output = cmd
         .arg("--dry-run")
         .output()
         .expect("browser-app --dry-run should execute");
@@ -295,9 +295,9 @@ fn cli_dry_run_initializes_gui_host_without_requiring_display_server() {
 #[test]
 fn cli_gui_without_display_server_exits_with_failure_and_guidance() {
     let profile_dir = TempProfileDir::new("gui-wgpu-no-display");
-    let output = Command::new(env!("CARGO_BIN_EXE_browser-app"))
-        .arg("--profile-dir")
-        .arg(profile_dir.path())
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_browser-app"));
+    profile_dir.apply_to_command(&mut cmd);
+    let output = cmd
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .arg("--gui")
@@ -318,11 +318,8 @@ fn cli_gui_wayland_only_exits_with_failure_and_xwayland_guidance() {
     for display_env in [None, Some("")] {
         let profile_dir = TempProfileDir::new("gui-wgpu-wayland-only");
         let mut command = Command::new(env!("CARGO_BIN_EXE_browser-app"));
-        command
-            .arg("--profile-dir")
-            .arg(profile_dir.path())
-            .env("WAYLAND_DISPLAY", "wayland-0")
-            .arg("--gui");
+        profile_dir.apply_to_command(&mut command);
+        command.env("WAYLAND_DISPLAY", "wayland-0").arg("--gui");
         match display_env {
             Some(value) => {
                 command.env("DISPLAY", value);

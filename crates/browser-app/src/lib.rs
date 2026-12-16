@@ -80,6 +80,7 @@ mod vault;
 mod wiring_tests;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_mcp::SharedStateOrchestrator;
@@ -176,6 +177,7 @@ pub struct AppStatusSummary {
 pub struct BrowserApp {
     host_target: AppHostTarget,
     config: BrowserConfig,
+    config_path: Option<PathBuf>,
     tabs: BrowserTabManager,
     bookmarks: BookmarkStore,
     browsing_history: BrowsingHistoryStore,

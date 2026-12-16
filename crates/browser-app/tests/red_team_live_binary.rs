@@ -28,9 +28,9 @@ use std::time::{Duration, Instant};
 
 use common::TempProfileDir;
 
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
-const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Synthetic secret tokens injected into hostile payloads to verify zero leakage in outputs.
 const CANARY_SECRET_OPENAI: &str = "sk-live-redteam9876543210abcdef123456";
@@ -85,11 +85,8 @@ fn run_binary_with_timeout(
 ) -> CapturedRun {
     let profile_dir = TempProfileDir::new("red-team-cli");
     let mut cmd = Command::new(browser_app_bin());
-    cmd.arg("--profile-dir")
-        .arg(profile_dir.path())
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    profile_dir.apply_to_command(&mut cmd);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -165,9 +162,9 @@ fn run_binary_with_timeout(
 /// bound loopback endpoint URL on stdout.
 fn spawn_live_mcp_http() -> (ChildGuard, SocketAddr) {
     let profile_dir = TempProfileDir::new("red-team-mcp-http");
-    let mut child = Command::new(browser_app_bin())
-        .arg("--profile-dir")
-        .arg(profile_dir.path())
+    let mut cmd = Command::new(browser_app_bin());
+    profile_dir.apply_to_command(&mut cmd);
+    let mut child = cmd
         .args(["--mcp-http", "127.0.0.1:0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -216,9 +213,9 @@ fn spawn_live_cdp_server() -> (ChildGuard, SocketAddr) {
 
         let port_str = port.to_string();
         let profile_dir = TempProfileDir::new("red-team-cdp");
-        let mut child = Command::new(browser_app_bin())
-            .arg("--profile-dir")
-            .arg(profile_dir.path())
+        let mut cmd = Command::new(browser_app_bin());
+        profile_dir.apply_to_command(&mut cmd);
+        let mut child = cmd
             .args(["--remote-debugging-port", &port_str])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

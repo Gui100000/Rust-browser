@@ -2710,3 +2710,60 @@ fn process_host_event_synchronizes_surface_attachment_across_attach_detach_and_s
         }]
     );
 }
+
+#[test]
+fn with_config_path_persists_all_granular_settings_fields_across_restart() {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use browser_core::{AgentAutonomyLevel, CONFIG_SCHEMA_VERSION};
+    use browser_ui::{GranularSettingsModel, ShortcutAction, ShortcutBinding};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "rust-browser-app-cfg-persist-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let config_path = root.join("nested-profile").join("config.toml");
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig::default(),
+        ViewportSize::new(1440, 900, 1.0),
+    )
+    .with_config_path(&config_path);
+    assert_eq!(app.config_path(), Some(config_path.as_path()));
+
+    let mut updated = GranularSettingsModel {
+        adblock_enabled: false,
+        strict_taint_firewall: true,
+        zero_token_sleep_enabled: true,
+        autonomy_level: AgentAutonomyLevel::ReadOnly,
+        high_contrast_mode: true,
+        font_scale: 2.0,
+        prefers_reduced_motion: true,
+        ui_language: "de-DE".to_owned(),
+        ..GranularSettingsModel::default()
+    };
+    updated.remap_shortcut(
+        ShortcutAction::FocusUrlBar,
+        ShortcutBinding::new("K", true, false, false, false),
+    );
+    app.update_settings(updated.clone());
+
+    let loaded = BrowserConfig::load_or_migrate_file(&config_path)
+        .expect("saved config.toml should reload cleanly");
+    assert_eq!(loaded.source_schema_version, Some(CONFIG_SCHEMA_VERSION));
+    assert!(!loaded.migrated);
+
+    let restarted = BrowserApp::new(
+        AppHostTarget::Desktop,
+        loaded.config,
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    assert_eq!(restarted.settings(), &updated);
+
+    let _ = fs::remove_dir_all(&root);
+}

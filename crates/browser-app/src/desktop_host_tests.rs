@@ -960,3 +960,128 @@ fn classify_unix_display_status_handles_x11_xwayland_wayland_only_empty_and_unse
         DesktopDisplayStatus::Unavailable
     );
 }
+
+#[test]
+fn desktop_update_settings_persists_all_fields_to_config_toml_and_reloads() {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use browser_core::CONFIG_SCHEMA_VERSION;
+    use browser_ui::{ShortcutAction, ShortcutBinding};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "rust-browser-desktop-cfg-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let config_path = root.join("profile").join("config.toml");
+
+    let (app, mut live_shell) = make_desktop_app_and_shell();
+    let mut app = app.with_config_path(&config_path);
+    assert_eq!(app.config_path(), Some(config_path.as_path()));
+
+    let mut updated = GranularSettingsModel {
+        adblock_enabled: false,
+        strict_taint_firewall: true,
+        zero_token_sleep_enabled: true,
+        autonomy_level: AgentAutonomyLevel::Autonomous,
+        high_contrast_mode: true,
+        font_scale: 1.8,
+        prefers_reduced_motion: true,
+        ui_language: "fr-CA".to_owned(),
+        ..GranularSettingsModel::default()
+    };
+    updated.remap_shortcut(
+        ShortcutAction::ToggleTabSidebar,
+        ShortcutBinding::new("Y", true, false, false, false),
+    );
+
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::UpdateSettings(Box::new(
+            updated.clone(),
+        ))],
+        None,
+    );
+
+    assert!(
+        config_path.is_file(),
+        "UpdateSettings must create missing parent directory and write config.toml"
+    );
+    let raw_toml = fs::read_to_string(&config_path).expect("read persisted config.toml");
+    assert!(raw_toml.contains("schema_version = 1"));
+
+    let reloaded = BrowserConfig::load_or_migrate_file(&config_path)
+        .expect("persisted config.toml must reload cleanly");
+    assert_eq!(reloaded.source_schema_version, Some(CONFIG_SCHEMA_VERSION));
+    assert!(!reloaded.migrated);
+    let reloaded_settings = GranularSettingsModel::from_config(&reloaded.config);
+    assert_eq!(reloaded_settings, updated);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn desktop_update_settings_write_failure_records_redacted_error_and_announces_status() {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir_as_config = std::env::temp_dir().join(format!(
+        "rust-browser-desktop-cfg-fail-Bearer-secret123-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir_as_config);
+    fs::create_dir_all(&dir_as_config).expect("create directory occupying config path");
+
+    let (app, mut live_shell) = make_desktop_app_and_shell();
+    // Point config_path directly at an existing directory so save_to_file fails closed.
+    let mut app = app.with_config_path(&dir_as_config);
+
+    let updated = GranularSettingsModel {
+        high_contrast_mode: true,
+        font_scale: 1.5,
+        ..GranularSettingsModel::default()
+    };
+
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::UpdateSettings(Box::new(
+            updated.clone(),
+        ))],
+        None,
+    );
+
+    // Settings still apply in-memory for the active session.
+    assert_eq!(app.settings(), &updated);
+    assert_eq!(live_shell.settings(), &updated);
+
+    // A redacted desktop error entry must be recorded in action_log_store.
+    let entries = app.action_log_store().snapshot();
+    let error_entry = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.action_kind == "desktop.update_settings")
+        .expect("expected desktop.update_settings failure entry in action log");
+    assert_eq!(error_entry.severity, ActionSeverity::Error);
+    assert_eq!(error_entry.outcome, ActionOutcome::Failed);
+    assert!(
+        error_entry.summary.contains("Could not save settings"),
+        "expected plain-language failure summary, got: {}",
+        error_entry.summary
+    );
+
+    // Live-region status announcement must surface the failure instead of failing silently.
+    let announcement = &live_shell.latest_announcement().message;
+    assert!(
+        announcement.contains("Could not save settings"),
+        "expected failure status announcement, got: {announcement}"
+    );
+
+    let _ = fs::remove_dir_all(&dir_as_config);
+}

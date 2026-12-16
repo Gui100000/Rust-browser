@@ -26,8 +26,32 @@ impl TempProfileDir {
         Self { path }
     }
 
+    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Configures `cmd` to use this isolated profile directory:
+    /// - When `persistence` is enabled, passes `--profile-dir <path>`.
+    /// - When `persistence` is disabled (`--no-default-features`), isolates default profile
+    ///   resolution via `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `APPDATA` / `LOCALAPPDATA` / `HOME`
+    ///   so tests remain hermetic without triggering the fail-closed `--profile-dir` guard.
+    pub fn apply_to_command<'a>(
+        &self,
+        cmd: &'a mut std::process::Command,
+    ) -> &'a mut std::process::Command {
+        #[cfg(feature = "persistence")]
+        {
+            cmd.arg("--profile-dir").arg(&self.path)
+        }
+        #[cfg(not(feature = "persistence"))]
+        {
+            cmd.env("XDG_CONFIG_HOME", &self.path)
+                .env("XDG_DATA_HOME", &self.path)
+                .env("APPDATA", &self.path)
+                .env("LOCALAPPDATA", &self.path)
+                .env("HOME", &self.path)
+        }
     }
 }
 

@@ -1,8 +1,7 @@
 //! Application construction, configuration builders, and read-only subsystem accessors for
 //! [`BrowserApp`].
 
-#[cfg(any(feature = "desktop-profiles", feature = "persistence"))]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_mcp::SharedStateOrchestrator;
@@ -251,6 +250,7 @@ impl BrowserApp {
         let mut app = Self {
             host_target,
             config,
+            config_path: None,
             tabs: BrowserTabManager::InMemory(tabs),
             bookmarks,
             browsing_history,
@@ -282,6 +282,20 @@ impl BrowserApp {
         app.sync_active_tab_navigation_state();
         app.sync_active_tab_context_panel();
         app
+    }
+
+    /// Attaches the resolved `config.toml` filesystem path so runtime settings updates can be
+    /// persisted atomically to disk via [`BrowserConfig::save_to_file`].
+    #[must_use]
+    pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_path = Some(path.into());
+        self
+    }
+
+    /// Returns the configured `config.toml` persistence path, if any.
+    #[must_use]
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
     }
 
     /// Re-attaches the stored [`HttpFetcher`] (if any) to the active [`PureRustWebEngine`]

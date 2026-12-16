@@ -85,6 +85,108 @@ pub(crate) fn validate_config_file_path(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Safely validates and creates any missing parent directories for `path` without following
+/// symbolic links.
+///
+/// Fails closed if the target parent directory or its deepest existing non-root ancestor is a
+/// symbolic link or a non-directory file.
+fn ensure_config_parent_dir(path: &Path) -> Result<(), CoreError> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+
+    if parent
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(CoreError::ConfigError(
+            "config parent directory must not contain '..' traversal components".to_owned(),
+        ));
+    }
+
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::ConfigError(
+                    "config parent directory must not be a symbolic link".to_owned(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::ConfigError(format!(
+                    "config parent path '{}' exists and is not a directory",
+                    parent.display()
+                )));
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CoreError::ConfigError(format!(
+                "failed to inspect config parent directory '{}': {err}",
+                parent.display()
+            )));
+        }
+    }
+
+    let mut missing_dirs: Vec<PathBuf> = Vec::new();
+    for ancestor in parent.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if ancestor.file_name().is_some() && meta.file_type().is_symlink() {
+                    return Err(CoreError::ConfigError(
+                        "config parent directory ancestor must not be a symbolic link".to_owned(),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(CoreError::ConfigError(format!(
+                        "config parent ancestor '{}' exists and is not a directory",
+                        ancestor.display()
+                    )));
+                }
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                missing_dirs.push(ancestor.to_path_buf());
+            }
+            Err(err) => {
+                return Err(CoreError::ConfigError(format!(
+                    "failed to inspect config parent ancestor '{}': {err}",
+                    ancestor.display()
+                )));
+            }
+        }
+    }
+
+    for dir in missing_dirs.into_iter().rev() {
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(CoreError::ConfigError(format!(
+                    "failed to create config directory '{}': {err}",
+                    dir.display()
+                )));
+            }
+        }
+        let meta = fs::symlink_metadata(&dir).map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to verify created config directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CoreError::ConfigError(
+                "config parent directory must be a real directory, not a symbolic link".to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Computes the sibling `.bak` backup path for `path` (e.g. `config.toml` -> `config.toml.bak`).
 #[must_use]
 pub fn backup_path_for(path: &Path) -> PathBuf {
@@ -140,29 +242,44 @@ pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CoreE
 }
 
 fn rename_replace(from: &Path, to: &Path) -> Result<(), CoreError> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(target_os = "windows")]
-        Err(_) if to.exists() => {
-            fs::remove_file(to).map_err(|err| {
-                CoreError::ConfigError(format!(
-                    "failed to replace existing file '{}': {err}",
-                    to.display()
-                ))
-            })?;
-            fs::rename(from, to).map_err(|err| {
-                CoreError::ConfigError(format!(
-                    "failed to move '{}' into '{}': {err}",
-                    from.display(),
-                    to.display()
-                ))
-            })
+    #[cfg(target_os = "windows")]
+    {
+        const MAX_ATTEMPTS: usize = 5;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if to.exists() && fs::remove_file(to).is_ok() {
+                        match fs::rename(from, to) {
+                            Ok(()) => return Ok(()),
+                            Err(retry_err) => last_err = Some(retry_err),
+                        }
+                    } else {
+                        last_err = Some(err);
+                    }
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
         }
-        Err(err) => Err(CoreError::ConfigError(format!(
+        let err = last_err.unwrap_or_else(|| std::io::Error::other("unknown Windows rename error"));
+        Err(CoreError::ConfigError(format!(
             "failed to atomically rename '{}' to '{}': {err}",
             from.display(),
             to.display()
-        ))),
+        )))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to).map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to atomically rename '{}' to '{}': {err}",
+                from.display(),
+                to.display()
+            ))
+        })
     }
 }
 
@@ -208,6 +325,7 @@ pub fn create_atomic_backup(source: &Path) -> Result<PathBuf, CoreError> {
                 source.display()
             ))
         })?;
+        drop(src);
         if copied != expected_len {
             return Err(CoreError::ConfigError(format!(
                 "pre-upgrade backup size mismatch for '{}' (expected {expected_len} bytes, copied {copied})",
@@ -287,6 +405,8 @@ impl BrowserConfig {
                 path.display()
             ))
         })?;
+        // Close the read handle before creating backups or atomically replacing `path` (required on Windows).
+        drop(limited);
         if raw.len() > MAX_CONFIG_FILE_BYTES {
             return Err(CoreError::ConfigError(format!(
                 "config file '{}' exceeds maximum allowed size of {} bytes",
@@ -322,10 +442,13 @@ impl BrowserConfig {
         }
     }
 
-    /// Validates and atomically persists this [`BrowserConfig`] to `path` via temp-file rename.
+    /// Validates, safely creates any missing parent directory without following symlinks, and
+    /// atomically persists this [`BrowserConfig`] to `path` via temp-file rename.
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         let path = path.as_ref();
         self.validate()?;
+        validate_config_file_path(path)?;
+        ensure_config_parent_dir(path)?;
         let encoded = self.to_toml()?;
         write_file_atomic(path, encoded.as_bytes())
     }
@@ -440,5 +563,86 @@ adblock_enabled = true
         assert!(!report.migrated);
         assert_eq!(report.source_schema_version, None);
         assert_eq!(report.config, BrowserConfig::default());
+    }
+
+    #[test]
+    fn save_to_file_creates_missing_parent_directories_and_reloads_identically() {
+        let seq = CFG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rust-browser-cfg-nested-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let config_path = root.join("nested").join("profile").join("config.toml");
+
+        let mut cfg = BrowserConfig::default();
+        cfg.accessibility.font_scale = 1.75;
+        cfg.accessibility.high_contrast_mode = true;
+        cfg.privacy.adblock_enabled = false;
+
+        cfg.save_to_file(&config_path)
+            .expect("save_to_file should create missing parent directories");
+        assert!(config_path.is_file());
+
+        let loaded = BrowserConfig::load_or_migrate_file(&config_path)
+            .expect("saved config should reload cleanly");
+        assert!(!loaded.migrated);
+        assert_eq!(loaded.source_schema_version, Some(CONFIG_SCHEMA_VERSION));
+        assert_eq!(loaded.config, cfg);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_to_file_rejects_regular_file_as_parent_directory() {
+        let seq = CFG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let blocker = std::env::temp_dir().join(format!(
+            "rust-browser-cfg-file-parent-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&blocker);
+        fs::write(&blocker, b"not a dir").expect("write blocker file");
+
+        let nested = blocker.join("sub").join("config.toml");
+        let err = BrowserConfig::default()
+            .save_to_file(&nested)
+            .expect_err("regular file in parent chain must fail closed");
+        assert!(matches!(err, CoreError::ConfigError(_)));
+
+        let _ = fs::remove_file(&blocker);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_file_rejects_symlinked_parent_and_symlinked_ancestor_directories() {
+        use std::os::unix::fs::symlink;
+
+        let seq = CFG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rust-browser-cfg-symlink-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let real_target = root.join("real");
+        fs::create_dir_all(&real_target).expect("create real target");
+
+        let link_dir = root.join("link");
+        symlink(&real_target, &link_dir).expect("create symlinked dir");
+
+        let direct_parent_cfg = link_dir.join("config.toml");
+        let err_direct = BrowserConfig::default()
+            .save_to_file(&direct_parent_cfg)
+            .expect_err("symlinked parent dir must be rejected");
+        assert!(matches!(err_direct, CoreError::ConfigError(_)));
+        assert!(!real_target.join("config.toml").exists());
+
+        let nested_under_link = link_dir.join("child").join("config.toml");
+        let err_ancestor = BrowserConfig::default()
+            .save_to_file(&nested_under_link)
+            .expect_err("symlinked ancestor dir must be rejected");
+        assert!(matches!(err_ancestor, CoreError::ConfigError(_)));
+        assert!(!real_target.join("child").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

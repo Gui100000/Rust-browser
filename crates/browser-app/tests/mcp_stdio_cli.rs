@@ -23,9 +23,9 @@ fn browser_app_bin() -> &'static str {
 
 fn run_mcp_stdio_session(args: &[&str], stdin_payload: &[u8]) -> std::process::Output {
     let profile_dir = TempProfileDir::new("mcp-stdio");
-    let mut child = Command::new(browser_app_bin())
-        .arg("--profile-dir")
-        .arg(profile_dir.path())
+    let mut cmd = Command::new(browser_app_bin());
+    profile_dir.apply_to_command(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -240,9 +240,9 @@ fn mcp_stdio_cli_help_dry_run_and_invalid_framing_flags() {
     assert!(help_stdout.contains("--gui"));
 
     let profile_dir = TempProfileDir::new("mcp-stdio-dry-run");
-    let dry_run_out = Command::new(browser_app_bin())
-        .arg("--profile-dir")
-        .arg(profile_dir.path())
+    let mut dry_run_cmd = Command::new(browser_app_bin());
+    profile_dir.apply_to_command(&mut dry_run_cmd);
+    let dry_run_out = dry_run_cmd
         .args(["--mcp-stdio", "--dry-run"])
         .output()
         .expect("browser-app --mcp-stdio --dry-run should execute");

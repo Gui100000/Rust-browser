@@ -32,19 +32,26 @@ pub(crate) fn backup_store_file(path: &Path) -> Result<PathBuf, CoreError> {
 /// Runs sequential `vN -> vN+1` migrations on an open `redb` [`Database`] inside a single atomic
 /// write transaction after writing a verified `.bak` snapshot of `path`.
 ///
+/// Callers should create `pre_upgrade_backup` via [`backup_store_file`] while no [`Database`]
+/// handle holds an exclusive lock on `path` (required on Windows, where mandatory byte-range
+/// locks block reading the file from a second handle).
+///
 /// - If `current_version > target_version`, fails closed with [`CoreError::ConfigError`] without
 ///   modifying disk state and points the operator to the `.bak` backup file.
 /// - If `current_version == target_version`, performs no work and returns `Ok(None)`.
-/// - If `current_version < target_version`, writes a verified `<path>.bak` copy first, runs each
-///   `v -> v + 1` step inside a single `redb` write transaction, updates the stored schema version,
-///   and commits atomically. On any step failure, the transaction is aborted, the `.bak` snapshot
-///   remains intact, and an actionable [`CoreError::ConfigError`] is returned.
+/// - If `current_version < target_version`, uses `pre_upgrade_backup` (or creates a verified
+///   `<path>.bak` copy if `None`), runs each `v -> v + 1` step inside a single `redb` write
+///   transaction, updates the stored schema version, and commits atomically. On any step failure,
+///   the transaction is aborted, the `.bak` snapshot remains intact, and an actionable
+///   [`CoreError::ConfigError`] is returned.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn migrate_redb_store<F, W>(
     path: &Path,
     db: &Database,
     store_label: &str,
     current_version: u32,
     target_version: u32,
+    pre_upgrade_backup: Option<PathBuf>,
     mut migrate_step: F,
     mut write_version: W,
 ) -> Result<Option<PathBuf>, CoreError>
@@ -64,7 +71,10 @@ where
         return Ok(None);
     }
 
-    let backup = backup_store_file(path)?;
+    let backup = match pre_upgrade_backup {
+        Some(existing) => existing,
+        None => backup_store_file(path)?,
+    };
     let write_txn = db.begin_write().map_err(|err| {
         CoreError::ConfigError(format!(
             "failed to begin {store_label} migration transaction: {err}; pre-upgrade backup preserved at '{}'",

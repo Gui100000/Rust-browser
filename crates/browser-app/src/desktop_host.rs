@@ -617,7 +617,15 @@ fn apply_chrome_action_collecting_errors(
             false
         }
         ChromeRenderAction::UpdateSettings(settings) => {
-            app.update_settings((**settings).clone());
+            if let Err(err) = app.update_settings_persisted((**settings).clone()) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.update_settings",
+                    &format!(
+                        "Could not save settings to config.toml; changes apply to this session only ({err})"
+                    ),
+                ));
+            }
             true
         }
         ChromeRenderAction::RemoveBookmark(id) => {

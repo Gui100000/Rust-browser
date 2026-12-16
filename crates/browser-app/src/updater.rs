@@ -149,19 +149,43 @@ pub fn default_manifest_urls(channel: CliUpdateChannel) -> (String, String) {
     )
 }
 
-/// Checks for an update against the remote signed manifest over Pure-Rust HTTPS.
+/// Returns the strict HTTPS-only [`web_engine::EngineNavigationPolicy`] used by the self-updater.
 #[cfg(all(feature = "updater", feature = "net"))]
-pub fn check_remote_update(channel: CliUpdateChannel) -> Result<UpdateCheckOutcome, String> {
-    use web_engine::{HttpFetcher, HttpRequest, PureRustHttpFetcher};
+#[must_use]
+pub(crate) fn updater_https_navigation_policy() -> web_engine::EngineNavigationPolicy {
+    web_engine::EngineNavigationPolicy {
+        allowed_schemes: vec!["https".to_owned()],
+        allow_about_blank: false,
+        block_private_networks: true,
+        block_https_downgrades: true,
+        allowed_file_roots: Vec::new(),
+    }
+}
+
+/// Constructs the HTTPS-only [`web_engine::PureRustHttpFetcher`] used by remote update checks
+/// and verified artifact downloads.
+#[cfg(all(feature = "updater", feature = "net"))]
+#[must_use]
+pub(crate) fn build_updater_http_fetcher() -> web_engine::PureRustHttpFetcher {
+    web_engine::PureRustHttpFetcher::new().with_navigation_policy(updater_https_navigation_policy())
+}
+
+#[cfg(all(feature = "updater", feature = "net"))]
+pub(crate) fn check_remote_update_with_fetcher(
+    channel: CliUpdateChannel,
+    fetcher: &dyn web_engine::HttpFetcher,
+) -> Result<UpdateCheckOutcome, String> {
+    use web_engine::HttpRequest;
 
     let (manifest_url, sig_url) = default_manifest_urls(channel);
     validate_https_update_url(&manifest_url).map_err(|err| err.to_string())?;
     validate_https_update_url(&sig_url).map_err(|err| err.to_string())?;
 
-    let fetcher = PureRustHttpFetcher::new();
     let manifest_resp = fetcher
         .fetch(&HttpRequest::get(&manifest_url))
         .map_err(|err| format!("failed to fetch update manifest from '{manifest_url}': {err}"))?;
+    validate_https_update_url(&manifest_resp.metadata.final_url)
+        .map_err(|err| format!("update manifest redirect target rejected: {err}"))?;
     if manifest_resp.metadata.status_code != 200 {
         return Err(format!(
             "update manifest request failed with HTTP status {}",
@@ -172,6 +196,8 @@ pub fn check_remote_update(channel: CliUpdateChannel) -> Result<UpdateCheckOutco
     let sig_resp = fetcher
         .fetch(&HttpRequest::get(&sig_url))
         .map_err(|err| format!("failed to fetch update signature from '{sig_url}': {err}"))?;
+    validate_https_update_url(&sig_resp.metadata.final_url)
+        .map_err(|err| format!("update signature redirect target rejected: {err}"))?;
     if sig_resp.metadata.status_code != 200 {
         return Err(format!(
             "update signature request failed with HTTP status {}",
@@ -193,6 +219,40 @@ pub fn check_remote_update(channel: CliUpdateChannel) -> Result<UpdateCheckOutco
     .map_err(|err| err.to_string())
 }
 
+#[cfg(all(feature = "updater", feature = "net"))]
+pub(crate) fn download_verified_artifact_with_fetcher(
+    verified: &VerifiedUpdate,
+    fetcher: &dyn web_engine::HttpFetcher,
+) -> Result<Vec<u8>, String> {
+    use web_engine::HttpRequest;
+
+    validate_https_update_url(&verified.artifact.url).map_err(|err| err.to_string())?;
+    let artifact_resp = fetcher
+        .fetch(&HttpRequest::get(&verified.artifact.url))
+        .map_err(|err| {
+            format!(
+                "failed to download verified update artifact from '{}': {err}",
+                verified.artifact.url
+            )
+        })?;
+    validate_https_update_url(&artifact_resp.metadata.final_url)
+        .map_err(|err| format!("update artifact redirect target rejected: {err}"))?;
+    if artifact_resp.metadata.status_code != 200 {
+        return Err(format!(
+            "update artifact download failed with HTTP status {}",
+            artifact_resp.metadata.status_code
+        ));
+    }
+    Ok(artifact_resp.body)
+}
+
+/// Checks for an update against the remote signed manifest over Pure-Rust HTTPS.
+#[cfg(all(feature = "updater", feature = "net"))]
+pub fn check_remote_update(channel: CliUpdateChannel) -> Result<UpdateCheckOutcome, String> {
+    let fetcher = build_updater_http_fetcher();
+    check_remote_update_with_fetcher(channel, &fetcher)
+}
+
 /// Downloads, cryptographically verifies, stages, and atomically swaps the current desktop
 /// binary using a verified update descriptor.
 #[cfg(all(feature = "updater", feature = "net"))]
@@ -204,7 +264,8 @@ pub fn apply_remote_update(channel: CliUpdateChannel) -> Result<String, String> 
         );
     }
 
-    let outcome = check_remote_update(channel)?;
+    let fetcher = build_updater_http_fetcher();
+    let outcome = check_remote_update_with_fetcher(channel, &fetcher)?;
     let verified = match outcome {
         UpdateCheckOutcome::UpToDate {
             current_version, ..
@@ -216,27 +277,10 @@ pub fn apply_remote_update(channel: CliUpdateChannel) -> Result<String, String> 
         UpdateCheckOutcome::UpdateAvailable(update) => update,
     };
 
-    use web_engine::{HttpFetcher, HttpRequest, PureRustHttpFetcher};
-    validate_https_update_url(&verified.artifact.url).map_err(|err| err.to_string())?;
-    let fetcher = PureRustHttpFetcher::new();
-    let artifact_resp = fetcher
-        .fetch(&HttpRequest::get(&verified.artifact.url))
-        .map_err(|err| {
-            format!(
-                "failed to download verified update artifact from '{}': {err}",
-                verified.artifact.url
-            )
-        })?;
-    if artifact_resp.metadata.status_code != 200 {
-        return Err(format!(
-            "update artifact download failed with HTTP status {}",
-            artifact_resp.metadata.status_code
-        ));
-    }
-
+    let artifact_bytes = download_verified_artifact_with_fetcher(&verified, &fetcher)?;
     let current_exe = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable path: {err}"))?;
-    let report = stage_and_swap_binary(&current_exe, &artifact_resp.body, &verified)?;
+    let report = stage_and_swap_binary(&current_exe, &artifact_bytes, &verified)?;
     Ok(format!(
         "updated browser-app to {} (backup preserved at '{}')",
         verified.version,
@@ -573,5 +617,120 @@ mod tests {
         assert!(!report.backup_exe.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "updater", feature = "net"))]
+    #[test]
+    fn updater_enforces_https_only_policy_and_rejects_downgraded_final_url() {
+        use std::collections::BTreeMap;
+
+        use browser_core::{UpdateTargetArtifact, sha256_hex};
+        use web_engine::{
+            HttpFetchError, HttpFetcher, HttpResponse, HttpResponseMetadata, InMemoryHttpFetcher,
+        };
+
+        let fetcher = build_updater_http_fetcher();
+        let policy = fetcher.navigation_policy();
+        assert_eq!(policy.allowed_schemes, vec!["https".to_owned()]);
+        assert!(!policy.allow_about_blank);
+        assert!(policy.block_private_networks);
+        assert!(policy.block_https_downgrades);
+
+        let http_err = fetcher
+            .get("http://example.org/update-manifest.json")
+            .expect_err("updater fetcher must reject plaintext HTTP");
+        assert!(matches!(http_err, HttpFetchError::DisallowedScheme { .. }));
+
+        let (manifest_url, sig_url) = default_manifest_urls(CliUpdateChannel::Stable);
+
+        // 1. Manifest response whose final_url downgraded to HTTP must be rejected.
+        let downgraded_manifest_fetcher = InMemoryHttpFetcher::new().with_response(
+            &manifest_url,
+            HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    "http://evil.example/update-manifest.json".to_owned(),
+                    200,
+                    BTreeMap::new(),
+                ),
+                body: b"{}".to_vec(),
+            },
+        );
+        let manifest_err = check_remote_update_with_fetcher(
+            CliUpdateChannel::Stable,
+            &downgraded_manifest_fetcher,
+        )
+        .expect_err("HTTP final_url on manifest must fail closed");
+        assert!(
+            manifest_err.contains("manifest redirect target rejected"),
+            "unexpected manifest error: {manifest_err}"
+        );
+
+        // 2. Signature response whose final_url downgraded to HTTP must be rejected.
+        let downgraded_sig_fetcher = InMemoryHttpFetcher::new()
+            .with_response(
+                &manifest_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        manifest_url.clone(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: b"{}".to_vec(),
+                },
+            )
+            .with_response(
+                &sig_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        "http://evil.example/update-manifest.json.sig".to_owned(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: b"00".to_vec(),
+                },
+            );
+        let sig_err =
+            check_remote_update_with_fetcher(CliUpdateChannel::Stable, &downgraded_sig_fetcher)
+                .expect_err("HTTP final_url on signature must fail closed");
+        assert!(
+            sig_err.contains("signature redirect target rejected"),
+            "unexpected signature error: {sig_err}"
+        );
+
+        // 3. Artifact response whose final_url downgraded to HTTP must be rejected.
+        let artifact_url =
+            "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/browser-app";
+        let payload = b"fake-binary";
+        let verified = VerifiedUpdate {
+            version: browser_core::UpdateVersion::new(0, 2, 0),
+            channel: UpdateChannel::Stable,
+            artifact: UpdateTargetArtifact {
+                target: current_target_triple().to_owned(),
+                url: artifact_url.to_owned(),
+                sha256: sha256_hex(payload),
+                size_bytes: payload.len() as u64,
+                archive_format: "bin".to_owned(),
+            },
+            key_id: "test-key-v1".to_owned(),
+            published_at_utc: "2026-12-16T00:00:00Z".to_owned(),
+        };
+        let downgraded_artifact_fetcher = InMemoryHttpFetcher::new().with_response(
+            artifact_url,
+            HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    "http://evil.example/browser-app".to_owned(),
+                    200,
+                    BTreeMap::new(),
+                ),
+                body: payload.to_vec(),
+            },
+        );
+        let artifact_err =
+            download_verified_artifact_with_fetcher(&verified, &downgraded_artifact_fetcher)
+                .expect_err("HTTP final_url on artifact must fail closed");
+        assert!(
+            artifact_err.contains("artifact redirect target rejected"),
+            "unexpected artifact error: {artifact_err}"
+        );
     }
 }

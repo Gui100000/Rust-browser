@@ -1315,3 +1315,120 @@ fn concurrent_16_tab_isolation_across_async_mock_and_pure_rust_factories() {
         );
     }
 }
+
+#[test]
+fn engine_navigation_policy_enforces_allowed_schemes_and_revalidates_final_url() {
+    use std::collections::BTreeMap;
+
+    use crate::net::{HttpResponse, HttpResponseMetadata, InMemoryHttpFetcher};
+
+    let default_policy = EngineNavigationPolicy::default();
+    assert_eq!(
+        default_policy.allowed_schemes,
+        vec!["https".to_owned(), "http".to_owned()]
+    );
+    assert!(default_policy.block_https_downgrades);
+
+    let https_only = EngineNavigationPolicy {
+        allowed_schemes: vec!["https".to_owned()],
+        ..EngineNavigationPolicy::default()
+    };
+    assert!(https_only.validate_url("https://example.org/ok").is_ok());
+    assert!(https_only.validate_url("http://example.org/plain").is_err());
+
+    // Even if a non-HTTP scheme is injected into allowed_schemes, validate_url fails closed.
+    let bad_scheme_policy = EngineNavigationPolicy {
+        allowed_schemes: vec!["https".to_owned(), "javascript".to_owned()],
+        ..EngineNavigationPolicy::default()
+    };
+    assert!(
+        bad_scheme_policy
+            .validate_url("javascript:alert(1)")
+            .is_err()
+    );
+
+    // Custom fetcher returning a private SSRF final_url must be rejected by fetch_and_load_url.
+    let ssrf_resp = HttpResponse {
+        metadata: HttpResponseMetadata::from_headers(
+            "http://127.0.0.1/admin".to_owned(),
+            200,
+            BTreeMap::new(),
+        ),
+        body: b"<html><body>secret</body></html>".to_vec(),
+    };
+    // Custom fetcher returning an HTTPS -> HTTP downgraded final_url must be rejected fail-closed.
+    let downgrade_resp = HttpResponse {
+        metadata: HttpResponseMetadata::from_headers(
+            "http://example.org/plain?token=TOP_SECRET".to_owned(),
+            200,
+            BTreeMap::new(),
+        ),
+        body: b"<html><body>downgraded</body></html>".to_vec(),
+    };
+    // Custom fetcher returning an HTTP -> HTTPS upgrade must remain allowed under default policy.
+    let upgrade_resp = HttpResponse {
+        metadata: HttpResponseMetadata::from_headers(
+            "https://example.org/secure".to_owned(),
+            200,
+            BTreeMap::new(),
+        ),
+        body: b"<html><head><title>Upgraded</title></head><body>ok</body></html>".to_vec(),
+    };
+    // Custom fetcher returning a non-network final_url (about:blank) must be rejected.
+    let blank_resp = HttpResponse {
+        metadata: HttpResponseMetadata::from_headers(
+            "about:blank".to_owned(),
+            200,
+            BTreeMap::new(),
+        ),
+        body: b"<html><body>blank</body></html>".to_vec(),
+    };
+
+    let fetcher = InMemoryHttpFetcher::new()
+        .with_response("https://example.org/ssrf", ssrf_resp)
+        .with_response("https://example.org/downgrade", downgrade_resp.clone())
+        .with_response("http://example.org/start", upgrade_resp)
+        .with_response("https://example.org/blank", blank_resp);
+
+    let mut engine = PureRustWebEngine::new().with_http_fetcher(Box::new(fetcher));
+    assert!(
+        engine
+            .fetch_and_load_url("https://example.org/ssrf")
+            .is_err()
+    );
+
+    let downgrade_err = engine
+        .fetch_and_load_url("https://example.org/downgrade")
+        .expect_err("HTTPS-to-HTTP final_url downgrade must be rejected by default");
+    assert!(
+        !downgrade_err.to_string().contains("TOP_SECRET"),
+        "error must redact query string: {downgrade_err}"
+    );
+
+    assert!(
+        engine
+            .fetch_and_load_url("https://example.org/blank")
+            .is_err()
+    );
+
+    let upgraded = engine
+        .fetch_and_load_url("http://example.org/start")
+        .expect("HTTP-to-HTTPS upgrade must remain allowed");
+    assert_eq!(upgraded.response.final_url, "https://example.org/secure");
+
+    // Opting out of block_https_downgrades permits the HTTPS -> HTTP final_url.
+    let mut permissive_engine = PureRustWebEngine::new()
+        .with_navigation_policy(EngineNavigationPolicy {
+            block_https_downgrades: false,
+            ..EngineNavigationPolicy::default()
+        })
+        .with_http_fetcher(Box::new(
+            InMemoryHttpFetcher::new()
+                .with_response("https://example.org/downgrade", downgrade_resp),
+        ));
+    assert!(
+        permissive_engine
+            .fetch_and_load_url("https://example.org/downgrade")
+            .is_ok()
+    );
+}

@@ -155,6 +155,12 @@ impl PureRustWebEngine {
         self
     }
 
+    /// Returns a reference to the active engine-level [`EngineNavigationPolicy`].
+    #[must_use]
+    pub const fn navigation_policy(&self) -> &EngineNavigationPolicy {
+        &self.navigation_policy
+    }
+
     /// Configures a pluggable [`HttpFetcher`] (for example [`crate::PureRustHttpFetcher`] or
     /// [`crate::InMemoryHttpFetcher`]) used by [`Self::fetch_and_load_url`] and network
     /// [`WebEngineBackend::navigate`] calls.
@@ -229,15 +235,40 @@ impl PureRustWebEngine {
                     reason: err.to_string(),
                 })?;
 
-        if self.adblock_enabled && response.metadata.final_url != validated_url {
-            let decision = self.content_blocker.check_request(
-                &response.metadata.final_url,
-                &self.url,
-                "document",
-            );
-            if decision.blocked {
+        let validated_final_url = match self
+            .navigation_policy
+            .validate_url(&response.metadata.final_url)?
+        {
+            ValidatedTarget::Network(net_url) => net_url,
+            ValidatedTarget::AboutBlank | ValidatedTarget::LocalFile { .. } => {
                 return Err(EngineError::NavigationFailed {
                     url: redact_url_for_error(&response.metadata.final_url),
+                    reason: "redirect final_url must remain an allowed http:// or https:// URL"
+                        .to_owned(),
+                });
+            }
+        };
+
+        if self.navigation_policy.block_https_downgrades
+            && validated_url.len() >= 8
+            && validated_url[..8].eq_ignore_ascii_case("https://")
+            && validated_final_url.len() >= 7
+            && validated_final_url[..7].eq_ignore_ascii_case("http://")
+        {
+            return Err(EngineError::NavigationFailed {
+                url: redact_url_for_error(&validated_final_url),
+                reason: "HTTPS-to-HTTP downgrade redirect is blocked by navigation policy"
+                    .to_owned(),
+            });
+        }
+
+        if self.adblock_enabled && validated_final_url != validated_url {
+            let decision =
+                self.content_blocker
+                    .check_request(&validated_final_url, &self.url, "document");
+            if decision.blocked {
+                return Err(EngineError::NavigationFailed {
+                    url: redact_url_for_error(&validated_final_url),
                     reason: format!(
                         "redirect target blocked by content blocker ({})",
                         decision.matched_filter.unwrap_or_else(|| "rule".to_owned())

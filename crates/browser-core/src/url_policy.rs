@@ -82,6 +82,9 @@ pub struct NavigationPolicy {
     /// Blocks loopback, RFC1918 private, link-local/metadata, CGNAT, ULA, and IPv4-mapped IPv6 targets.
     #[serde(default = "default_true")]
     pub block_private_networks: bool,
+    /// Blocks `https://` to `http://` downgrade redirects fail-closed (default: `true`).
+    #[serde(default = "default_true")]
+    pub block_https_downgrades: bool,
     /// Optional explicit allowlisted canonical local directories permitted for `file://` navigation.
     ///
     /// Empty by default, disabling all `file://` navigation.
@@ -95,6 +98,7 @@ impl Default for NavigationPolicy {
             allowed_schemes: default_allowed_schemes(),
             allow_about_blank: true,
             block_private_networks: true,
+            block_https_downgrades: true,
             allowed_file_roots: Vec::new(),
         }
     }
@@ -972,5 +976,29 @@ mod tests {
                 "expected Windows canonical path '{rejected}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn navigation_policy_block_https_downgrades_defaults_true_and_is_toml_backwards_compatible() {
+        let default_policy = NavigationPolicy::default();
+        assert!(default_policy.block_https_downgrades);
+
+        // Legacy TOML omitting `block_https_downgrades` must deserialize with fail-closed `true`.
+        let legacy_toml = r#"
+allowed_schemes = ["https"]
+allow_about_blank = false
+block_private_networks = true
+"#;
+        let parsed: NavigationPolicy =
+            toml::from_str(legacy_toml).expect("legacy NavigationPolicy TOML must deserialize");
+        assert_eq!(parsed.allowed_schemes, vec!["https".to_owned()]);
+        assert!(!parsed.allow_about_blank);
+        assert!(parsed.block_private_networks);
+        assert!(parsed.block_https_downgrades);
+
+        let opt_out_toml = "block_https_downgrades = false\n";
+        let opt_out: NavigationPolicy =
+            toml::from_str(opt_out_toml).expect("explicit opt-out TOML must deserialize");
+        assert!(!opt_out.block_https_downgrades);
     }
 }

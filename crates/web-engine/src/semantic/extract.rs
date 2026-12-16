@@ -390,7 +390,9 @@ fn accessible_name(
             | AriaRole::Status
             | AriaRole::Tab
             | AriaRole::Cell
-    ) {
+    ) || ((*role == AriaRole::ListItem || el.tag_name == "blockquote")
+        && has_only_phrasing_element_children(doc, dom_id))
+    {
         let full = collapse_whitespace(&doc.collect_visible_text(dom_id));
         if !full.is_empty() {
             return full;
@@ -665,6 +667,62 @@ fn extract_essential_attributes(
         attrs.insert("aria-level".to_owned(), level.to_owned());
     }
     attrs
+}
+
+fn has_only_phrasing_element_children(doc: &DomDocument, dom_id: DomNodeId) -> bool {
+    let Some(root) = doc.node(dom_id) else {
+        return false;
+    };
+    let mut stack: Vec<(DomNodeId, usize)> = root.children.iter().map(|&c| (c, 1)).collect();
+    while let Some((curr_id, depth)) = stack.pop() {
+        if depth > MAX_DOM_DEPTH {
+            return false;
+        }
+        let Some(node) = doc.node(curr_id) else {
+            continue;
+        };
+        if node.is_hidden_for_agent() {
+            continue;
+        }
+        if let DomNodeData::Element(el) = &node.data {
+            if !matches!(
+                el.tag_name.as_str(),
+                "span"
+                    | "strong"
+                    | "em"
+                    | "b"
+                    | "i"
+                    | "u"
+                    | "s"
+                    | "code"
+                    | "small"
+                    | "mark"
+                    | "abbr"
+                    | "cite"
+                    | "kbd"
+                    | "samp"
+                    | "sub"
+                    | "sup"
+                    | "time"
+                    | "var"
+                    | "q"
+                    | "a"
+                    | "del"
+                    | "ins"
+                    | "bdi"
+                    | "bdo"
+                    | "wbr"
+                    | "data"
+                    | "dfn"
+            ) {
+                return false;
+            }
+            for &c in &node.children {
+                stack.push((c, depth + 1));
+            }
+        }
+    }
+    true
 }
 
 fn collapse_whitespace(input: &str) -> String {

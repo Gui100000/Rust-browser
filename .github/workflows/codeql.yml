@@ -10,6 +10,12 @@ on:
   schedule:
     # Weekly on Mondays at 04:30 UTC
     - cron: "30 4 * * 1"
+  workflow_run:
+    workflows:
+      - "CI"
+      - "PR Automation"
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -24,6 +30,10 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

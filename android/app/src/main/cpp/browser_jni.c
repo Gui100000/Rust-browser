@@ -1,6 +1,8 @@
 #include <jni.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "browser_app_ffi.h"
 
@@ -11,16 +13,78 @@ static BrowserAppHandle *handle_from_jlong(jlong raw) {
     return (BrowserAppHandle *)(intptr_t)raw;
 }
 
-static jstring consume_ffi_json(JNIEnv *env, int32_t status, char *json_ptr) {
+static jbyteArray consume_ffi_json(JNIEnv *env, int32_t status, char *json_ptr) {
     if (json_ptr == NULL) {
         return NULL;
     }
-    jstring result = NULL;
+    jbyteArray result = NULL;
     if (status == BROWSER_APP_FFI_OK) {
-        result = (*env)->NewStringUTF(env, json_ptr);
+        size_t len = strlen(json_ptr);
+        if (len <= (size_t)INT32_MAX) {
+            jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+            if (arr != NULL && !(*env)->ExceptionCheck(env)) {
+                if (len > 0) {
+                    (*env)->SetByteArrayRegion(
+                        env,
+                        arr,
+                        0,
+                        (jsize)len,
+                        (const jbyte *)json_ptr
+                    );
+                }
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->DeleteLocalRef(env, arr);
+                } else {
+                    result = arr;
+                }
+            }
+        }
     }
     (void)browser_app_string_free(json_ptr);
     return result;
+}
+
+static int32_t copy_jbyte_array_to_cstr(
+    JNIEnv *env,
+    jbyteArray bytes,
+    char **out_cstr
+) {
+    if (out_cstr == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    *out_cstr = NULL;
+    if (bytes == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    jsize len = (*env)->GetArrayLength(env, bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        return BROWSER_APP_FFI_ERR_INTERNAL;
+    }
+    if (len < 0) {
+        return BROWSER_APP_FFI_ERR_INVALID_ARGUMENT;
+    }
+    size_t ulen = (size_t)len;
+    if (ulen >= SIZE_MAX) {
+        return BROWSER_APP_FFI_ERR_INTERNAL;
+    }
+    char *buf = (char *)malloc(ulen + 1u);
+    if (buf == NULL) {
+        return BROWSER_APP_FFI_ERR_INTERNAL;
+    }
+    if (len > 0) {
+        (*env)->GetByteArrayRegion(env, bytes, 0, len, (jbyte *)buf);
+        if ((*env)->ExceptionCheck(env)) {
+            free(buf);
+            return BROWSER_APP_FFI_ERR_INTERNAL;
+        }
+        if (memchr(buf, '\0', ulen) != NULL) {
+            free(buf);
+            return BROWSER_APP_FFI_ERR_INVALID_UTF8;
+        }
+    }
+    buf[ulen] = '\0';
+    *out_cstr = buf;
+    return BROWSER_APP_FFI_OK;
 }
 
 JNIEXPORT jlong JNICALL
@@ -87,7 +151,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeHotSwapMode(
     return (jint)browser_app_hot_swap_mode(ptr, (uint32_t)execution_mode);
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeUpdateViewportGeometryJson(
     JNIEnv *env,
     jobject thiz,
@@ -132,20 +196,21 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeOpenTab(
     JNIEnv *env,
     jobject thiz,
     jlong handle,
-    jstring url
+    jbyteArray url
 ) {
     (void)thiz;
     BrowserAppHandle *ptr = handle_from_jlong(handle);
     if (ptr == NULL || url == NULL) {
         return -(jlong)BROWSER_APP_FFI_ERR_NULL_POINTER;
     }
-    const char *url_utf8 = (*env)->GetStringUTFChars(env, url, NULL);
-    if (url_utf8 == NULL) {
-        return -(jlong)BROWSER_APP_FFI_ERR_INTERNAL;
+    char *url_utf8 = NULL;
+    int32_t copy_status = copy_jbyte_array_to_cstr(env, url, &url_utf8);
+    if (copy_status != BROWSER_APP_FFI_OK) {
+        return -(jlong)copy_status;
     }
     uint64_t tab_id = 0;
     int32_t status = browser_app_open_tab(ptr, url_utf8, &tab_id);
-    (*env)->ReleaseStringUTFChars(env, url, url_utf8);
+    free(url_utf8);
     if (status != BROWSER_APP_FFI_OK) {
         return -(jlong)status;
     }
@@ -161,7 +226,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeNavigateTab(
     jobject thiz,
     jlong handle,
     jlong tab_id,
-    jstring url
+    jbyteArray url
 ) {
     (void)thiz;
     BrowserAppHandle *ptr = handle_from_jlong(handle);
@@ -171,12 +236,13 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeNavigateTab(
     if (tab_id < 0) {
         return BROWSER_APP_FFI_ERR_INVALID_ARGUMENT;
     }
-    const char *url_utf8 = (*env)->GetStringUTFChars(env, url, NULL);
-    if (url_utf8 == NULL) {
-        return BROWSER_APP_FFI_ERR_INTERNAL;
+    char *url_utf8 = NULL;
+    int32_t copy_status = copy_jbyte_array_to_cstr(env, url, &url_utf8);
+    if (copy_status != BROWSER_APP_FFI_OK) {
+        return (jint)copy_status;
     }
     int32_t status = browser_app_navigate_tab(ptr, (uint64_t)tab_id, url_utf8);
-    (*env)->ReleaseStringUTFChars(env, url, url_utf8);
+    free(url_utf8);
     return (jint)status;
 }
 
@@ -238,7 +304,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeTabCount(
     return (jlong)count;
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeActiveTabJson(
     JNIEnv *env,
     jobject thiz,
@@ -254,7 +320,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeActiveTabJson(
     return consume_ffi_json(env, status, out_json);
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchTouchTap(
     JNIEnv *env,
     jobject thiz,
@@ -279,7 +345,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchTouchTap(
     return consume_ffi_json(env, status, out_json);
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchTouchSwipe(
     JNIEnv *env,
     jobject thiz,
@@ -302,7 +368,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchTouchSwipe(
     return consume_ffi_json(env, status, out_json);
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeDismissOverlay(
     JNIEnv *env,
     jobject thiz,
@@ -338,7 +404,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeHandoffMode(
     return (jint)mode;
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeHandoffStateJson(
     JNIEnv *env,
     jobject thiz,
@@ -369,7 +435,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeEmergencyStop(
     return (jint)browser_app_emergency_stop(ptr);
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeAccessibilitySnapshotJson(
     JNIEnv *env,
     jobject thiz,
@@ -385,24 +451,24 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeAccessibilitySnapshotJson(
     return consume_ffi_json(env, status, out_json);
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchAccessibilityAction(
     JNIEnv *env,
     jobject thiz,
     jlong handle,
     jlong target_node_id,
     jint action,
-    jstring value
+    jbyteArray value
 ) {
     (void)thiz;
     BrowserAppHandle *ptr = handle_from_jlong(handle);
     if (ptr == NULL || target_node_id < 0 || action < 0) {
         return NULL;
     }
-    const char *value_utf8 = NULL;
+    char *value_utf8 = NULL;
     if (value != NULL) {
-        value_utf8 = (*env)->GetStringUTFChars(env, value, NULL);
-        if (value_utf8 == NULL) {
+        int32_t copy_status = copy_jbyte_array_to_cstr(env, value, &value_utf8);
+        if (copy_status != BROWSER_APP_FFI_OK) {
             return NULL;
         }
     }
@@ -414,9 +480,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchAccessibilityAction(
         value_utf8,
         &out_json
     );
-    if (value != NULL && value_utf8 != NULL) {
-        (*env)->ReleaseStringUTFChars(env, value, value_utf8);
-    }
+    free(value_utf8);
     return consume_ffi_json(env, status, out_json);
 }
 
@@ -446,7 +510,7 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeSetMediaPreferences(
     );
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeStatusSummaryJson(
     JNIEnv *env,
     jobject thiz,

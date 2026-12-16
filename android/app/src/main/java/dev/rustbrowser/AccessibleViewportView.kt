@@ -608,10 +608,8 @@ class AccessibleViewportView(
             invalidate()
             return
         }
-        val expectedBytes = frame.width * frame.height * 4
-        if (frame.rgbaBytes.size < expectedBytes) {
-            return
-        }
+        val expectedBytes = validatedRgbaByteCount(frame.width, frame.height, frame.rgbaBytes.size)
+            ?: return
         val existing = renderedBitmap
         val target = if (existing != null && !existing.isRecycled &&
             existing.width == frame.width && existing.height == frame.height
@@ -1031,6 +1029,20 @@ class AccessibleViewportView(
         private const val SAFETY_PROMPT_ACTION_BASE = 1_000L
         private const val TAB_NODE_BASE = 1_000_000L
         private const val VIEWPORT_NODE_ID_BASE = 1L shl 32
+
+        internal fun validatedRgbaByteCount(width: Int, height: Int, availableBytes: Int): Int? {
+            if (width <= 0 || height <= 0 || availableBytes < 0) {
+                return null
+            }
+            val expectedBytes = width.toLong() * height.toLong() * 4L
+            if (expectedBytes <= 0L ||
+                expectedBytes > Int.MAX_VALUE.toLong() ||
+                availableBytes.toLong() < expectedBytes
+            ) {
+                return null
+            }
+            return expectedBytes.toInt()
+        }
 
         private fun isInteractiveRole(role: String): Boolean = when (role) {
             "button", "link", "text_box", "text_input", "check_box", "radio", "combo_box", "tab", "tree_item" -> true

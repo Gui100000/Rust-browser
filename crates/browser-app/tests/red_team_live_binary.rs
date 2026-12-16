@@ -17,12 +17,16 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use common::TempProfileDir;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,14 +41,18 @@ fn browser_app_bin() -> &'static str {
 }
 
 /// RAII guard that deterministically terminates and reaps a spawned `browser-app` child process
-/// on drop (including on panic or assertion failure).
+/// on drop (including on panic or assertion failure), then removes its isolated profile directory.
 struct ChildGuard {
     child: Option<Child>,
+    profile_dir: Option<TempProfileDir>,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+    fn new(child: Child, profile_dir: TempProfileDir) -> Self {
+        Self {
+            child: Some(child),
+            profile_dir: Some(profile_dir),
+        }
     }
 
     fn take(&mut self) -> Option<Child> {
@@ -58,6 +66,7 @@ impl Drop for ChildGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
+        drop(self.profile_dir.take());
     }
 }
 
@@ -74,8 +83,13 @@ fn run_binary_with_timeout(
     stdin_payload: Option<&[u8]>,
     timeout: Duration,
 ) -> CapturedRun {
+    let profile_dir = TempProfileDir::new("red-team-cli");
     let mut cmd = Command::new(browser_app_bin());
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg("--profile-dir")
+        .arg(profile_dir.path())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -87,7 +101,7 @@ fn run_binary_with_timeout(
     let stderr_pipe = child.stderr.take().expect("stderr should be piped");
     let stdin_pipe = child.stdin.take();
 
-    let mut guard = ChildGuard::new(child);
+    let mut guard = ChildGuard::new(child, profile_dir);
 
     let stdout_handle = thread::spawn(move || {
         let mut buf = Vec::new();
@@ -150,7 +164,10 @@ fn run_binary_with_timeout(
 /// Spawns a live `browser-app --mcp-http 127.0.0.1:0` process and waits until it prints its
 /// bound loopback endpoint URL on stdout.
 fn spawn_live_mcp_http() -> (ChildGuard, SocketAddr) {
+    let profile_dir = TempProfileDir::new("red-team-mcp-http");
     let mut child = Command::new(browser_app_bin())
+        .arg("--profile-dir")
+        .arg(profile_dir.path())
         .args(["--mcp-http", "127.0.0.1:0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -160,7 +177,7 @@ fn spawn_live_mcp_http() -> (ChildGuard, SocketAddr) {
 
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
-    let guard = ChildGuard::new(child);
+    let guard = ChildGuard::new(child, profile_dir);
 
     // Drain stderr asynchronously so the child never blocks on a full stderr pipe.
     let _stderr_drain = thread::spawn(move || {
@@ -198,7 +215,10 @@ fn spawn_live_cdp_server() -> (ChildGuard, SocketAddr) {
         drop(probe);
 
         let port_str = port.to_string();
+        let profile_dir = TempProfileDir::new("red-team-cdp");
         let mut child = Command::new(browser_app_bin())
+            .arg("--profile-dir")
+            .arg(profile_dir.path())
             .args(["--remote-debugging-port", &port_str])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -208,7 +228,7 @@ fn spawn_live_cdp_server() -> (ChildGuard, SocketAddr) {
 
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
-        let guard = ChildGuard::new(child);
+        let guard = ChildGuard::new(child, profile_dir);
 
         let _stderr_drain = thread::spawn(move || {
             let mut sink = Vec::new();

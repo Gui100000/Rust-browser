@@ -7,19 +7,25 @@
 //! in-band, keep `stdout` strictly free of non-JSON-RPC diagnostics, and shut down
 //! cleanly on EOF.
 
+mod common;
+
 use std::io::{Cursor, Write};
 use std::process::{Command, Stdio};
 
 use agent_mcp::JsonRpcFraming;
 use browser_app::{AppHostTarget, BrowserApp, default_mcp_stdio_config};
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
+use common::TempProfileDir;
 
 fn browser_app_bin() -> &'static str {
     env!("CARGO_BIN_EXE_browser-app")
 }
 
 fn run_mcp_stdio_session(args: &[&str], stdin_payload: &[u8]) -> std::process::Output {
+    let profile_dir = TempProfileDir::new("mcp-stdio");
     let mut child = Command::new(browser_app_bin())
+        .arg("--profile-dir")
+        .arg(profile_dir.path())
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -233,7 +239,10 @@ fn mcp_stdio_cli_help_dry_run_and_invalid_framing_flags() {
     assert!(help_stdout.contains("--headless"));
     assert!(help_stdout.contains("--gui"));
 
+    let profile_dir = TempProfileDir::new("mcp-stdio-dry-run");
     let dry_run_out = Command::new(browser_app_bin())
+        .arg("--profile-dir")
+        .arg(profile_dir.path())
         .args(["--mcp-stdio", "--dry-run"])
         .output()
         .expect("browser-app --mcp-stdio --dry-run should execute");

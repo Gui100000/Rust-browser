@@ -23,9 +23,11 @@ cargo test --workspace
 
 # 2. Run the unified CLI entrypoint (add `--features gui-wgpu` for the persistent desktop event loop)
 cargo run -p browser-app -- --help
+cargo run -p browser-app -- --version
 cargo run -p browser-app --features gui-wgpu -- --gui
 cargo run -p browser-app --features gui-wgpu -- --dry-run
 cargo run -p browser-app -- --headless
+cargo run -p browser-app -- --profile-dir <PATH> --dry-run
 cargo run -p browser-app -- --mcp-stdio
 cargo run -p browser-app -- --mcp-stdio --mcp-framing auto
 cargo run -p browser-app -- --mcp-stdio --mcp-framing ndjson
@@ -33,9 +35,11 @@ cargo run -p browser-app -- --mcp-stdio --mcp-framing content-length
 cargo run -p browser-app -- --mcp-http 127.0.0.1:8787 --dry-run
 cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
+cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
+cargo run -p browser-app --features updater,net -- --apply-update --update-channel prerelease
 
-# 3. Enable opt-in Pure-Rust runtime features (`net`, `persistence`, `desktop-keyring`, `media`)
-cargo run -p browser-app --features net,persistence,desktop-keyring,media -- --headless --dry-run
+# 3. Enable opt-in Pure-Rust runtime features (`net`, `persistence`, `desktop-keyring`, `media`, `updater`)
+cargo run -p browser-app --features net,persistence,desktop-keyring,media,updater -- --headless --dry-run
 
 # 4. Verify mobile/portable builds (--no-default-features) and governance sync
 cargo test -p browser-app-ffi --no-default-features
@@ -194,8 +198,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Run the unified application binary:
-# - Help (-h / --help): prints CLI usage and exits cleanly
+# - Help (-h / --help) and Version (-V / --version): print CLI usage or version + target triple and exit cleanly
 cargo run -p browser-app -- --help
+cargo run -p browser-app -- --version
 
 # - Default (no flags) or explicit GUI mode (--gui): selects ExecutionMode::Gui and prints a clean status line
 #   (when built with `--features gui-wgpu` on desktop with a display server, launches WgpuEguiUiHost):
@@ -235,8 +240,22 @@ cargo run -p browser-app --features net -- --headless --offline --dry-run
 cargo run -p browser-app --features persistence,desktop-keyring,media -- --headless --dry-run
 cargo test -p browser-app --features net,persistence,desktop-keyring,media --test live_features
 
+# - Custom profile directory (--profile-dir <PATH>) for versioned config.toml, tabs.redb, and audit.redb:
+cargo run -p browser-app --features persistence -- --profile-dir <PATH> --headless --dry-run
+
+# - Opt-in Ed25519 signed desktop self-updater (`--features updater,net`):
+#   Selects `stable` (default) or `prerelease` channel via `--update-channel <CHANNEL>`:
+cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
+cargo run -p browser-app --features updater,net -- --apply-update --update-channel prerelease
+
 # - Opt-in desktop HITL terminal allowlisted working directory (--terminal-workdir <PATH>, requires desktop-profiles):
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
+
+# - Version banner (-V / --version), custom profile directory (--profile-dir <PATH>), and Pure-Rust Ed25519 updater (--features updater):
+cargo run -p browser-app -- --version
+cargo run -p browser-app -- --profile-dir <PATH> --headless --dry-run
+cargo run -p browser-app --features net,updater -- --check-update --update-channel stable
+cargo run -p browser-app --features net,updater -- --apply-update --update-channel prerelease
 
 # Verify README documentation, AGENTS.md/repo-state.json counts, compliance docs, and PrivacyConfig defaults stay synced
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync

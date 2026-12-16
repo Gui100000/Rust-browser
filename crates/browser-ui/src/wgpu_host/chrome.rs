@@ -117,6 +117,8 @@ pub fn apply_desktop_theme(ctx: &egui::Context, shell: &HeadlessUiShell) {
         hc.panel_fill = egui::Color32::WHITE;
         hc.window_fill = egui::Color32::WHITE;
         hc.override_text_color = Some(egui::Color32::BLACK);
+        hc.selection.bg_fill = egui::Color32::BLACK;
+        hc.selection.stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
         hc.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.5, egui::Color32::BLACK);
         hc.widgets.inactive.bg_stroke = egui::Stroke::new(1.5, egui::Color32::BLACK);
         hc
@@ -127,12 +129,43 @@ pub fn apply_desktop_theme(ctx: &egui::Context, shell: &HeadlessUiShell) {
         light.extreme_bg_color = COLOR_SURFACE_CONTAINER;
         light.override_text_color = Some(COLOR_ON_SURFACE);
         light.selection.bg_fill = COLOR_PRIMARY;
+        light.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
         light.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, COLOR_OUTLINE_VARIANT);
         light
     };
     visuals.window_corner_radius = egui::CornerRadius::same(8);
     ctx.set_visuals(visuals);
     ctx.set_zoom_factor(settings.sanitized_font_scale());
+}
+
+/// Returns high-contrast button text whose color never collides with `selection.bg_fill`.
+pub(crate) fn selectable_button_text(
+    label: impl Into<String>,
+    selected: bool,
+    high_contrast: bool,
+) -> egui::RichText {
+    let color = if selected {
+        egui::Color32::WHITE
+    } else if high_contrast {
+        egui::Color32::BLACK
+    } else {
+        COLOR_ON_SURFACE
+    };
+    egui::RichText::new(label).color(color)
+}
+
+fn muted_selectable_text(label: &str, selected: bool, high_contrast: bool) -> egui::RichText {
+    if selected {
+        egui::RichText::new(label)
+            .color(egui::Color32::WHITE)
+            .strong()
+    } else {
+        egui::RichText::new(label).color(if high_contrast {
+            egui::Color32::BLACK
+        } else {
+            COLOR_ON_SURFACE_VARIANT
+        })
+    }
 }
 
 /// Renders the complete multi-pane desktop browser chrome directly from [`HeadlessUiShell`] state.
@@ -333,11 +366,12 @@ fn render_top_nav_bar(
         ui.strong("Rust-browser");
         ui.add_space(4.0);
 
+        let high_contrast = shell.settings().high_contrast_mode;
         let nav = shell.navigation_state();
         let back_resp = ui
             .add_enabled(
                 nav.can_go_back,
-                egui::Button::new("←").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                egui::Button::new("<").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
             )
             .on_hover_text("Back");
         record_chrome_bounds(
@@ -353,7 +387,7 @@ fn render_top_nav_bar(
         let fwd_resp = ui
             .add_enabled(
                 nav.can_go_forward,
-                egui::Button::new("→").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                egui::Button::new(">").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
             )
             .on_hover_text("Forward");
         record_chrome_bounds(
@@ -366,7 +400,7 @@ fn render_top_nav_bar(
         if fwd_resp.clicked() {
             let _ = shell.navigate_forward();
         }
-        let reload_label = if nav.is_loading { "×" } else { "↻" };
+        let reload_label = if nav.is_loading { "Stop" } else { "Reload" };
         let reload_tip = if nav.is_loading {
             "Stop loading"
         } else {
@@ -402,7 +436,7 @@ fn render_top_nav_bar(
         );
 
         let mut url_draft = shell.url_bar().value.clone();
-        let address_width = (ui.available_width() - 420.0).max(160.0);
+        let address_width = (ui.available_width() - 820.0).max(160.0);
         let url_resp = ui.add_sized(
             [address_width, 28.0],
             egui::TextEdit::singleline(&mut url_draft)
@@ -428,67 +462,53 @@ fn render_top_nav_bar(
 
         // Right-aligned Handoff Switch, Crimson Emergency Stop, Drawers, and Settings
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Settings toggle button
-            let settings_btn = egui::Button::new("⚙")
-                .selected(drawer_state.settings_open)
-                .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX));
-            if ui.add(settings_btn).on_hover_text("Settings").clicked() {
-                drawer_state.settings_open = !drawer_state.settings_open;
-                if drawer_state.settings_open {
-                    if drawer_state.previous_focus.is_none() {
-                        drawer_state.previous_focus = Some(shell.focus_state().active_target);
+            // Host-owned right-hand drawer toggle buttons (Settings, Meta, Media)
+            for (idx, label, tip, focus_target) in [
+                (
+                    0u8,
+                    "Settings",
+                    "Settings",
+                    ChromeFocusTarget::SettingsPanel,
+                ),
+                (
+                    1,
+                    "Meta",
+                    "Universal File Metadata & Properties Inspector",
+                    ChromeFocusTarget::MetadataInspectorPanel,
+                ),
+                (
+                    2,
+                    "Media",
+                    "Post-Capture Screenshot & Video Editor",
+                    ChromeFocusTarget::MediaEditorPanel,
+                ),
+            ] {
+                let is_open = match idx {
+                    0 => drawer_state.settings_open,
+                    1 => drawer_state.metadata_inspector_open,
+                    _ => drawer_state.media_editor_open,
+                };
+                if ui
+                    .add(
+                        egui::Button::new(selectable_button_text(label, is_open, high_contrast))
+                            .selected(is_open)
+                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    let now_open = !is_open;
+                    drawer_state.settings_open = idx == 0 && now_open;
+                    drawer_state.metadata_inspector_open = idx == 1 && now_open;
+                    drawer_state.media_editor_open = idx == 2 && now_open;
+                    if now_open {
+                        if drawer_state.previous_focus.is_none() {
+                            drawer_state.previous_focus = Some(shell.focus_state().active_target);
+                        }
+                        shell.set_focus(focus_target);
+                    } else if let Some(prev) = drawer_state.previous_focus.take() {
+                        shell.set_focus(prev);
                     }
-                    drawer_state.media_editor_open = false;
-                    drawer_state.metadata_inspector_open = false;
-                    shell.set_focus(ChromeFocusTarget::SettingsPanel);
-                } else if let Some(prev) = drawer_state.previous_focus.take() {
-                    shell.set_focus(prev);
-                }
-            }
-
-            // File Metadata Inspector toggle button
-            if ui
-                .add(
-                    egui::Button::new("Meta")
-                        .selected(drawer_state.metadata_inspector_open)
-                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                )
-                .on_hover_text("Universal File Metadata & Properties Inspector")
-                .clicked()
-            {
-                drawer_state.metadata_inspector_open = !drawer_state.metadata_inspector_open;
-                if drawer_state.metadata_inspector_open {
-                    if drawer_state.previous_focus.is_none() {
-                        drawer_state.previous_focus = Some(shell.focus_state().active_target);
-                    }
-                    drawer_state.settings_open = false;
-                    drawer_state.media_editor_open = false;
-                    shell.set_focus(ChromeFocusTarget::MetadataInspectorPanel);
-                } else if let Some(prev) = drawer_state.previous_focus.take() {
-                    shell.set_focus(prev);
-                }
-            }
-
-            // Post-Capture Media Editor toggle button
-            if ui
-                .add(
-                    egui::Button::new("Media")
-                        .selected(drawer_state.media_editor_open)
-                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                )
-                .on_hover_text("Post-Capture Screenshot & Video Editor")
-                .clicked()
-            {
-                drawer_state.media_editor_open = !drawer_state.media_editor_open;
-                if drawer_state.media_editor_open {
-                    if drawer_state.previous_focus.is_none() {
-                        drawer_state.previous_focus = Some(shell.focus_state().active_target);
-                    }
-                    drawer_state.settings_open = false;
-                    drawer_state.metadata_inspector_open = false;
-                    shell.set_focus(ChromeFocusTarget::MediaEditorPanel);
-                } else if let Some(prev) = drawer_state.previous_focus.take() {
-                    shell.set_focus(prev);
                 }
             }
 
@@ -504,7 +524,7 @@ fn render_top_nav_bar(
             );
             if ui
                 .add(
-                    egui::Button::new("Ctx")
+                    egui::Button::new(selectable_button_text("Ctx", ctx_open, high_contrast))
                         .selected(ctx_open)
                         .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
                 )
@@ -536,9 +556,13 @@ fn render_top_nav_bar(
                     && shell.active_drawer() == Some(drawer);
                 if ui
                     .add(
-                        egui::Button::new(short_label)
-                            .selected(is_open)
-                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                        egui::Button::new(selectable_button_text(
+                            short_label,
+                            is_open,
+                            high_contrast,
+                        ))
+                        .selected(is_open)
+                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
                     )
                     .on_hover_text(drawer.accessible_name())
                     .clicked()
@@ -584,58 +608,32 @@ fn render_top_nav_bar(
             let handoff_switch = shell.handoff_switch();
             let is_waiting = handoff_switch.waiting_for_human;
             let active_mode = handoff_switch.active_mode;
-            let is_headless = !is_waiting && active_mode == ControlMode::HeadlessGrounding;
-            let is_ai = !is_waiting && active_mode == ControlMode::AutonomousAgent;
-            let is_human = !is_waiting && active_mode == ControlMode::HumanGui;
-
-            let headless_btn =
-                egui::Button::new(egui::RichText::new("Headless").color(if is_headless {
-                    COLOR_PRIMARY
-                } else {
-                    COLOR_ON_SURFACE_VARIANT
-                }))
-                .selected(is_headless)
-                .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
-            let headless_resp = ui
-                .add(headless_btn)
-                .on_hover_text("Detach desktop window and continue in Headless Grounding mode");
-            if headless_resp.clicked() && !is_headless {
-                result.actions.push(ChromeRenderAction::RequestControlMode(
+            let mut handoff_union = egui::Rect::NOTHING;
+            for (mode, label, hover_tip) in [
+                (
                     ControlMode::HeadlessGrounding,
-                ));
+                    "Headless",
+                    Some("Detach desktop window and continue in Headless Grounding mode"),
+                ),
+                (ControlMode::AutonomousAgent, "AI Agent Mode", None),
+                (ControlMode::HumanGui, "Human", None),
+            ] {
+                let is_active = !is_waiting && active_mode == mode;
+                let mut resp = ui.add(
+                    egui::Button::new(muted_selectable_text(label, is_active, high_contrast))
+                        .selected(is_active)
+                        .min_size(egui::vec2(MIN_TARGET_PX, 26.0)),
+                );
+                if let Some(tip) = hover_tip {
+                    resp = resp.on_hover_text(tip);
+                }
+                if resp.clicked() && !is_active {
+                    result
+                        .actions
+                        .push(ChromeRenderAction::RequestControlMode(mode));
+                }
+                handoff_union = handoff_union.union(resp.rect);
             }
-
-            let ai_btn = egui::Button::new(egui::RichText::new("AI Agent Mode").color(if is_ai {
-                COLOR_PRIMARY
-            } else {
-                COLOR_ON_SURFACE_VARIANT
-            }))
-            .selected(is_ai)
-            .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
-            let ai_resp = ui.add(ai_btn);
-            if ai_resp.clicked() && !is_ai {
-                result.actions.push(ChromeRenderAction::RequestControlMode(
-                    ControlMode::AutonomousAgent,
-                ));
-            }
-
-            let human_btn = egui::Button::new(egui::RichText::new("Human").color(if is_human {
-                COLOR_PRIMARY
-            } else {
-                COLOR_ON_SURFACE_VARIANT
-            }))
-            .selected(is_human)
-            .min_size(egui::vec2(MIN_TARGET_PX, 26.0));
-            let human_resp = ui.add(human_btn);
-            if human_resp.clicked() && !is_human {
-                result.actions.push(ChromeRenderAction::RequestControlMode(
-                    ControlMode::HumanGui,
-                ));
-            }
-            let handoff_union = headless_resp
-                .rect
-                .union(ai_resp.rect)
-                .union(human_resp.rect);
             record_chrome_bounds(
                 ui,
                 shell,
@@ -669,6 +667,7 @@ fn render_tab_tree_sidebar(
         .map(|n| (n.tab_id, n.title.clone(), n.depth, n.active))
         .collect();
 
+    let high_contrast = shell.settings().high_contrast_mode;
     let mut close_tab_id: Option<TabId> = None;
     let scroll_height = (ui.available_height() - 40.0).max(40.0);
     egui::ScrollArea::vertical()
@@ -683,17 +682,14 @@ fn render_tab_tree_sidebar(
                     } else {
                         title
                     };
-                    let label = if active {
-                        egui::RichText::new(display_title)
-                            .color(COLOR_PRIMARY)
-                            .strong()
-                    } else {
-                        egui::RichText::new(display_title).color(COLOR_ON_SURFACE_VARIANT)
-                    };
-                    let tab_resp = ui.add(
-                        egui::Button::selectable(active, label)
-                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                    );
+                    let tab_width = (ui.available_width() - MIN_TARGET_PX - 8.0).max(40.0);
+                    let label = muted_selectable_text(&display_title, active, high_contrast);
+                    let tab_resp = ui
+                        .add_sized(
+                            [tab_width, MIN_TARGET_PX],
+                            egui::Button::selectable(active, label).truncate(),
+                        )
+                        .on_hover_text(&display_title);
                     record_chrome_bounds(
                         ui,
                         shell,
@@ -833,7 +829,7 @@ fn render_safety_prompt_modal(
                         );
                     }
                     for reason in &details.risk_reasons {
-                        ui.weak(format!("• {reason}"));
+                        ui.weak(format!("- {reason}"));
                     }
                 });
             }
@@ -966,7 +962,9 @@ fn render_status_bar(
                 (COLOR_ON_SURFACE_VARIANT, "Surface Detached (Headless)")
             }
         };
-        ui.colored_label(dot_color, "●");
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 4.0, dot_color);
         ui.weak(surface_label);
         ui.separator();
         ui.weak(format!(

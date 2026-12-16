@@ -1487,3 +1487,260 @@ fn egui_default_fonts_load_non_empty_proportional_and_monospace_families() {
         }
     }
 }
+
+fn collect_text_shapes<'a>(
+    shapes: &'a [egui::epaint::ClippedShape],
+    out: &mut Vec<&'a egui::epaint::TextShape>,
+) {
+    fn walk<'a>(shape: &'a egui::epaint::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+        match shape {
+            egui::epaint::Shape::Text(text) => out.push(text),
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for clipped in shapes {
+        walk(&clipped.shape, out);
+    }
+}
+
+fn effective_text_color(text: &egui::epaint::TextShape) -> egui::Color32 {
+    if let Some(section) = text.galley.job.sections.first()
+        && section.format.color != egui::Color32::PLACEHOLDER
+    {
+        return section.format.color;
+    }
+    text.override_text_color.unwrap_or(text.fallback_color)
+}
+
+fn has_filled_circle_in_shapes(shapes: &[egui::epaint::ClippedShape], min_y: f32) -> bool {
+    fn walk(shape: &egui::epaint::Shape, min_y: f32) -> bool {
+        match shape {
+            egui::epaint::Shape::Circle(circle) => {
+                circle.center.y >= min_y && circle.radius > 0.0 && circle.fill.a() > 0
+            }
+            egui::epaint::Shape::Vec(children) => children.iter().any(|c| walk(c, min_y)),
+            _ => false,
+        }
+    }
+    shapes.iter().any(|c| walk(&c.shape, min_y))
+}
+
+#[test]
+fn desktop_chrome_selected_buttons_and_active_tab_have_high_contrast_text() {
+    for high_contrast in [false, true] {
+        for (mode, expected_selected_label) in [
+            (ControlMode::HumanGui, "Human"),
+            (ControlMode::AutonomousAgent, "AI Agent Mode"),
+            (ControlMode::HeadlessGrounding, "Headless"),
+        ] {
+            let mut host = WgpuEguiUiHost::default();
+            let mut shell = sample_desktop_shell();
+            let mut settings = shell.settings().clone();
+            settings.high_contrast_mode = high_contrast;
+            shell.update_settings(settings);
+            shell.sync_handoff(HandoffState::Active { mode });
+            host.drawer_state_mut().settings_open = true;
+
+            let (mut output, _) =
+                host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+            output.textures_delta.clear();
+            let visuals = host.egui_ctx().global_style().visuals.clone();
+            assert_eq!(
+                visuals.selection.stroke.color,
+                egui::Color32::WHITE,
+                "selection.stroke must be white (high_contrast={high_contrast})"
+            );
+            assert_ne!(
+                visuals.selection.bg_fill,
+                egui::Color32::WHITE,
+                "selection.bg_fill must contrast with white text"
+            );
+
+            let mut texts = Vec::new();
+            collect_text_shapes(&output.shapes, &mut texts);
+
+            // Selected handoff switch button must render white text (never selection.bg_fill).
+            let handoff_shape = texts
+                .iter()
+                .find(|t| t.galley.text() == expected_selected_label)
+                .unwrap_or_else(|| {
+                    panic!("missing handoff button '{expected_selected_label}' in rendered shapes")
+                });
+            let handoff_color = effective_text_color(handoff_shape);
+            assert_eq!(handoff_color, egui::Color32::WHITE);
+            assert_ne!(handoff_color, visuals.selection.bg_fill);
+
+            // Selected Settings button must render white text.
+            let settings_btn_shape = texts
+                .iter()
+                .find(|t| t.galley.text() == "Settings" && t.pos.y < 48.0)
+                .expect("expected top-bar Settings button");
+            assert_eq!(
+                effective_text_color(settings_btn_shape),
+                egui::Color32::WHITE
+            );
+
+            // Active tab in the left Tab Tree sidebar must render white text.
+            let active_tab_title = shell
+                .tab_tree()
+                .visible_nodes()
+                .into_iter()
+                .find(|n| n.active)
+                .map(|n| n.title.clone())
+                .expect("sample shell should have an active tab");
+            let active_tab_shape = texts
+                .iter()
+                .find(|t| {
+                    t.pos.x < 240.0
+                        && t.pos.y > 40.0
+                        && (t.galley.text() == active_tab_title
+                            || active_tab_title.starts_with(t.galley.text().trim_end_matches('…')))
+                })
+                .expect("expected active tab label in Tab Tree sidebar");
+            let tab_color = effective_text_color(active_tab_shape);
+            assert_eq!(tab_color, egui::Color32::WHITE);
+            assert_ne!(tab_color, visuals.selection.bg_fill);
+
+            output.textures_delta.clear();
+        }
+    }
+}
+
+#[test]
+fn desktop_chrome_has_no_tofu_prone_unicode_symbols_and_draws_status_dot() {
+    const FORBIDDEN_TOFU_GLYPHS: [char; 6] = ['←', '→', '↻', '⚙', '●', '⚠'];
+
+    let mut host = WgpuEguiUiHost::default();
+    let _ = host
+        .attach_surface(ViewportSize::new(1280, 800, 1.0))
+        .expect("attach should succeed");
+    let mut shell = sample_desktop_shell();
+
+    // Check normal state (Reload) + status bar vector circle dot.
+    let (mut output, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    output.textures_delta.clear();
+    let mut texts = Vec::new();
+    collect_text_shapes(&output.shapes, &mut texts);
+    for text in &texts {
+        let s = text.galley.text();
+        for ch in FORBIDDEN_TOFU_GLYPHS {
+            assert!(
+                !s.contains(ch),
+                "desktop chrome text {s:?} must not contain tofu-prone symbol {ch:?}"
+            );
+        }
+    }
+    for expected in ["<", ">", "Reload", "Settings"] {
+        assert!(
+            texts.iter().any(|t| t.galley.text() == expected),
+            "expected readable ASCII chrome button '{expected}'"
+        );
+    }
+    assert!(
+        has_filled_circle_in_shapes(&output.shapes, 750.0),
+        "status bar should draw a native filled circle indicator via Painter::circle_filled"
+    );
+    output.textures_delta.clear();
+
+    // Check loading state (Stop).
+    shell.set_navigation_state(TabNavigationState {
+        can_go_back: true,
+        can_go_forward: true,
+        is_loading: true,
+    });
+    let (mut loading_out, _) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    loading_out.textures_delta.clear();
+    let mut loading_texts = Vec::new();
+    collect_text_shapes(&loading_out.shapes, &mut loading_texts);
+    assert!(
+        loading_texts.iter().any(|t| t.galley.text() == "Stop"),
+        "expected readable ASCII 'Stop' button while loading"
+    );
+    for text in &loading_texts {
+        let s = text.galley.text();
+        for ch in FORBIDDEN_TOFU_GLYPHS {
+            assert!(
+                !s.contains(ch),
+                "loading chrome text {s:?} must not contain tofu-prone symbol {ch:?}"
+            );
+        }
+    }
+    loading_out.textures_delta.clear();
+}
+
+#[test]
+fn desktop_chrome_tab_tree_truncates_long_urls_without_colliding_with_close_button() {
+    use crate::wgpu_host::accessibility::RecordingAccessKitSink;
+
+    let mut tabs = InMemoryTabManager::new("truncation-session");
+    let root = tabs
+        .create_tab("https://www.rust-lang.org")
+        .expect("root tab");
+    let long_child = tabs
+        .create_child_tab(
+            root,
+            "https://doc.rust-lang.org/book/ch01-01-installation.html?very_long_query=1234567890",
+        )
+        .expect("child tab");
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.sync_tabs(&tabs.list_tabs());
+
+    let mut host = WgpuEguiUiHost::default();
+    let _ = host
+        .accesskit_adapter_mut()
+        .attach_accessibility_adapter(&mut shell, Box::new(RecordingAccessKitSink::new()));
+
+    let (mut output, result) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    output.textures_delta.clear();
+
+    let tab_bounds = result
+        .chrome_bounds
+        .get(&AccessKitBridge::tab_node_id(long_child))
+        .expect("expected live bounds for long child tab");
+
+    let mut texts = Vec::new();
+    collect_text_shapes(&output.shapes, &mut texts);
+
+    // Find the "×" close button on the same row as the long child tab.
+    let tab_mid_y = tab_bounds.y + tab_bounds.height * 0.5;
+    let close_x_shape = texts
+        .iter()
+        .find(|t| {
+            t.galley.text() == "×"
+                && t.pos.x < 245.0
+                && (t.pos.y + t.galley.rect.height() * 0.5 - tab_mid_y).abs() < 16.0
+        })
+        .expect("expected '×' close button on the same row as the long child tab");
+
+    let tab_right_x = tab_bounds.x + tab_bounds.width;
+    assert!(
+        tab_right_x <= close_x_shape.pos.x,
+        "tab selectable right edge ({tab_right_x}) must not collide with '×' close button ({})",
+        close_x_shape.pos.x
+    );
+
+    // Also verify the top-bar URL box does not collide with the right-aligned handoff switch at 1280px.
+    let url_bounds = result.chrome_bounds[&AccessKitBridge::URL_BAR_NODE_ID];
+    let handoff_bounds = result.chrome_bounds[&AccessKitBridge::HANDOFF_SWITCH_NODE_ID];
+    assert!(
+        url_bounds.x + url_bounds.width <= handoff_bounds.x,
+        "URL bar right edge ({}) must not overlap Handoff switch left edge ({}) at 1280px",
+        url_bounds.x + url_bounds.width,
+        handoff_bounds.x
+    );
+
+    output.textures_delta.clear();
+}

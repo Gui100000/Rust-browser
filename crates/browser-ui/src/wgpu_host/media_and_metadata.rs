@@ -9,8 +9,8 @@ use crate::media_editor_ui::{
     MediaResizeModeOption, MediaZoomPreset,
 };
 use crate::metadata_inspector_ui::EXTENSION_MISMATCH_WARNING_BADGE;
-use crate::shell::HeadlessUiShell;
-use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
+use crate::shell::{HeadlessUiShell, UiShell};
+use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
 use crate::wgpu_host::drawers::ChromeDrawerInputState;
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
@@ -48,10 +48,11 @@ pub(crate) fn render_media_editor_drawer(
         return;
     };
 
+    let high_contrast = shell.settings().high_contrast_mode;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong(format!("{}: {}", capture.kind.label(), capture.capture_id));
         ui.weak(format!(
-            "Source: {} • {}×{} px",
+            "Source: {} | {}x{} px",
             capture.source_format, capture.source_width, capture.source_height
         ));
         if capture.kind == MediaCaptureKind::Video {
@@ -61,14 +62,14 @@ pub(crate) fn render_media_editor_drawer(
             let frames_txt = capture
                 .frame_count
                 .map_or_else(|| "n/a".to_owned(), |n| format!("{n} frames"));
-            ui.weak(format!("Video stream: {fps_txt} • {frames_txt}"));
+            ui.weak(format!("Video stream: {fps_txt} | {frames_txt}"));
         }
     });
 
     ui.add_space(6.0);
     egui::ScrollArea::vertical().show(ui, |ui| {
         // 1. Zoom factor slider + quick presets (0.25x..=8.0x)
-        ui.strong("Zoom Factor (0.25x – 8.0x)");
+        ui.strong("Zoom Factor (0.25x - 8.0x)");
         let mut zoom = shell.media_editor().zoom_factor;
         if ui
             .add(
@@ -87,9 +88,13 @@ pub(crate) fn render_media_editor_drawer(
                 let is_selected = (current_zoom - preset.factor).abs() < 0.01;
                 if ui
                     .add(
-                        egui::Button::new(preset.label())
-                            .selected(is_selected)
-                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                        egui::Button::new(selectable_button_text(
+                            preset.label(),
+                            is_selected,
+                            high_contrast,
+                        ))
+                        .selected(is_selected)
+                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
                     )
                     .clicked()
                 {
@@ -107,11 +112,16 @@ pub(crate) fn render_media_editor_drawer(
         ui.horizontal_wrapped(|ui| {
             let active_anchor = shell.media_editor().focal_anchor;
             for anchor in MediaFocalAnchorPreset::NAMED_PRESETS {
+                let is_selected = active_anchor == anchor;
                 if ui
                     .add(
-                        egui::Button::new(anchor.label())
-                            .selected(active_anchor == anchor)
-                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                        egui::Button::new(selectable_button_text(
+                            anchor.label(),
+                            is_selected,
+                            high_contrast,
+                        ))
+                        .selected(is_selected)
+                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
                     )
                     .clicked()
                 {
@@ -152,11 +162,16 @@ pub(crate) fn render_media_editor_drawer(
         ui.horizontal_wrapped(|ui| {
             let active_mode = shell.media_editor().resize_mode;
             for mode in MediaResizeModeOption::ALL {
+                let is_selected = active_mode == mode;
                 if ui
                     .add(
-                        egui::Button::new(mode.label())
-                            .selected(active_mode == mode)
-                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                        egui::Button::new(selectable_button_text(
+                            mode.label(),
+                            is_selected,
+                            high_contrast,
+                        ))
+                        .selected(is_selected)
+                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
                     )
                     .clicked()
                 {
@@ -168,7 +183,7 @@ pub(crate) fn render_media_editor_drawer(
         // 4. Target FPS (for video captures)
         if capture.kind == MediaCaptureKind::Video {
             ui.add_space(6.0);
-            ui.strong("Target Frame Rate (1 – 60 FPS)");
+            ui.strong("Target Frame Rate (1 - 60 FPS)");
             let mut fps = shell
                 .media_editor()
                 .target_fps
@@ -295,7 +310,7 @@ pub(crate) fn render_metadata_inspector_drawer(
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong(&active.file_name);
                 ui.label(format!(
-                    "Format: {} (.{}) • {}",
+                    "Format: {} (.{}) | {}",
                     active.detected_format, active.canonical_extension, active.mime_type
                 ));
                 ui.label(format!("Size: {} bytes", active.byte_size));
@@ -353,7 +368,7 @@ pub(crate) fn render_metadata_inspector_drawer(
             let mut select_idx: Option<usize> = None;
             for (idx, name, fmt, mismatch) in recent {
                 let label = if mismatch {
-                    format!("⚠ {name} ({fmt})")
+                    format!("[!] {name} ({fmt})")
                 } else {
                     format!("{name} ({fmt})")
                 };

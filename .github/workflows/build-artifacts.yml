@@ -21,6 +21,7 @@ on:
       - main
     paths:
       - '.github/workflows/build-artifacts.yml'
+      - '.github/actions/smoke-test-desktop/**'
 
 permissions:
   contents: read
@@ -31,6 +32,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"
+  DESKTOP_HEADLESS_FEATURES: "desktop-profiles,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"
   MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
@@ -69,9 +72,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${INCLUDE_GUI_WGPU}" = "false" ]; then
-            features="desktop-profiles,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"
+            features="$DESKTOP_HEADLESS_FEATURES"
           else
-            features="desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"
+            features="$DESKTOP_FEATURES"
           fi
 
           if [ "${BUILD_PROFILE}" = "debug" ]; then
@@ -91,286 +94,9 @@ jobs:
           ls -lh "${bin_path}"
 
       - name: Smoke test binary (--help, --dry-run, --mcp-stdio, --mcp-http, --remote-debugging-port)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
-            PYTHON=python3
-          else
-            PYTHON=python
-          fi
-
-          "$PYTHON" - "$BIN_PATH" <<'PY'
-          import http.client
-          import json
-          import socket
-          import subprocess
-          import sys
-          import time
-
-          bin_path = sys.argv[1]
-
-          def pick_free_port():
-              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                  sock.bind(("127.0.0.1", 0))
-                  return sock.getsockname()[1]
-
-          def wait_for_port(port, proc, label, timeout_s=10.0):
-              deadline = time.monotonic() + timeout_s
-              while time.monotonic() < deadline:
-                  if proc.poll() is not None:
-                      stdout, stderr = proc.communicate(timeout=5)
-                      raise SystemExit(
-                          f"{label} exited prematurely (rc={proc.returncode})\n"
-                          f"stdout:\n{stdout}\nstderr:\n{stderr}"
-                      )
-                  try:
-                      with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                          return
-                  except OSError:
-                      time.sleep(0.1)
-              raise SystemExit(f"{label} did not listen on 127.0.0.1:{port} within {timeout_s}s")
-
-          def stop_process(proc):
-              if proc.poll() is None:
-                  proc.terminate()
-                  try:
-                      proc.wait(timeout=5)
-                  except subprocess.TimeoutExpired:
-                      proc.kill()
-                      proc.wait(timeout=5)
-              if proc.stdout is not None:
-                  proc.stdout.close()
-              if proc.stderr is not None:
-                  proc.stderr.close()
-
-          # 1. Verify --help
-          help_res = subprocess.run(
-              [bin_path, "--help"],
-              capture_output=True,
-              text=True,
-              timeout=30,
-              check=False,
-          )
-          required_help_tokens = [
-              "Usage: browser-app",
-              "--mcp-http",
-              "--remote-debugging-port",
-              "--terminal-workdir",
-          ]
-          missing_help = [tok for tok in required_help_tokens if tok not in help_res.stdout]
-          if help_res.returncode != 0 or missing_help:
-              raise SystemExit(
-                  f"--help smoke test failed (rc={help_res.returncode}, missing={missing_help})\n"
-                  f"stdout:\n{help_res.stdout}\nstderr:\n{help_res.stderr}"
-              )
-          print("PASS: --help")
-
-          # 2. Verify --dry-run
-          dry_res = subprocess.run(
-              [bin_path, "--dry-run"],
-              capture_output=True,
-              text=True,
-              timeout=30,
-              check=False,
-          )
-          if dry_res.returncode != 0 or "Rust-browser initialized" not in dry_res.stdout:
-              raise SystemExit(
-                  f"--dry-run smoke test failed (rc={dry_res.returncode})\n"
-                  f"stdout:\n{dry_res.stdout}\nstderr:\n{dry_res.stderr}"
-              )
-          print("PASS: --dry-run")
-
-          # 3. Verify live --mcp-stdio JSON-RPC 2.0 initialize handshake + tools/list
-          init_payload = {
-              "jsonrpc": "2.0",
-              "id": 1,
-              "method": "initialize",
-              "params": {
-                  "protocolVersion": "2026-07-28",
-                  "capabilities": {},
-                  "clientInfo": {"name": "ci-smoke-test", "version": "1.0.0"},
-              },
-          }
-          tools_list_payload = {
-              "jsonrpc": "2.0",
-              "id": 2,
-              "method": "tools/list",
-              "params": {},
-          }
-          stdio_input = json.dumps(init_payload) + "\n" + json.dumps(tools_list_payload) + "\n"
-
-          mcp_res = subprocess.run(
-              [bin_path, "--mcp-stdio"],
-              input=stdio_input,
-              capture_output=True,
-              text=True,
-              timeout=30,
-              check=False,
-          )
-          if mcp_res.returncode != 0:
-              raise SystemExit(
-                  f"--mcp-stdio exited with rc={mcp_res.returncode}\n"
-                  f"stdout:\n{mcp_res.stdout}\nstderr:\n{mcp_res.stderr}"
-              )
-
-          lines = [line.strip() for line in mcp_res.stdout.splitlines() if line.strip()]
-          if len(lines) < 2:
-              raise SystemExit(
-                  f"--mcp-stdio expected at least 2 responses, got {len(lines)}\n"
-                  f"stdout:\n{mcp_res.stdout}\nstderr:\n{mcp_res.stderr}"
-              )
-
-          resp = json.loads(lines[0])
-          if resp.get("jsonrpc") != "2.0" or resp.get("id") != 1:
-              raise SystemExit(f"Unexpected JSON-RPC envelope: {resp}")
-          result = resp.get("result")
-          if not isinstance(result, dict):
-              raise SystemExit(f"Missing result in initialize response: {resp}")
-          if result.get("protocolVersion") != "2026-07-28":
-              raise SystemExit(
-                  f"Unexpected MCP protocolVersion: {result.get('protocolVersion')!r}"
-              )
-          server_info = result.get("serverInfo") or {}
-          server_name = server_info.get("name", "")
-          if not isinstance(server_name, str) or not server_name.startswith("rust-browser"):
-              raise SystemExit(f"Unexpected MCP serverInfo: {server_info!r}")
-
-          tools_resp = json.loads(lines[1])
-          if tools_resp.get("jsonrpc") != "2.0" or tools_resp.get("id") != 2:
-              raise SystemExit(f"Unexpected tools/list JSON-RPC envelope: {tools_resp}")
-          tools_result = tools_resp.get("result")
-          if not isinstance(tools_result, dict):
-              raise SystemExit(f"Missing result in tools/list response: {tools_resp}")
-          tools = tools_result.get("tools")
-          if not isinstance(tools, list) or len(tools) == 0:
-              raise SystemExit(f"Expected non-empty tools list, got: {tools!r}")
-          print(
-              f"PASS: --mcp-stdio initialize + tools/list "
-              f"(protocolVersion={result['protocolVersion']}, server={server_name}, tools={len(tools)})"
-          )
-
-          # 4. Verify live loopback --mcp-http (POST /mcp initialize + DELETE /mcp)
-          mcp_port = pick_free_port()
-          mcp_proc = subprocess.Popen(
-              [bin_path, "--mcp-http", f"127.0.0.1:{mcp_port}"],
-              stdout=subprocess.PIPE,
-              stderr=subprocess.PIPE,
-              text=True,
-          )
-          try:
-              wait_for_port(mcp_port, mcp_proc, "--mcp-http", timeout_s=10.0)
-              origin = f"http://127.0.0.1:{mcp_port}"
-
-              conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=5)
-              try:
-                  conn.request(
-                      "POST",
-                      "/mcp",
-                      body=json.dumps(init_payload).encode("utf-8"),
-                      headers={
-                          "Content-Type": "application/json",
-                          "Origin": origin,
-                      },
-                  )
-                  http_resp = conn.getresponse()
-                  http_body = http_resp.read().decode("utf-8")
-                  session_id = http_resp.getheader("MCP-Session-Id")
-                  if http_resp.status != 200:
-                      raise SystemExit(
-                          f"POST /mcp expected HTTP 200, got {http_resp.status}: {http_body}"
-                      )
-                  if not session_id:
-                      raise SystemExit(
-                          f"POST /mcp missing MCP-Session-Id header (headers={http_resp.getheaders()})"
-                      )
-                  rpc_body = json.loads(http_body)
-                  rpc_result = rpc_body.get("result")
-                  if (
-                      rpc_body.get("jsonrpc") != "2.0"
-                      or rpc_body.get("id") != 1
-                      or not isinstance(rpc_result, dict)
-                      or rpc_result.get("protocolVersion") != "2026-07-28"
-                  ):
-                      raise SystemExit(f"Unexpected POST /mcp JSON-RPC response: {rpc_body}")
-              finally:
-                  conn.close()
-
-              del_conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=5)
-              try:
-                  del_conn.request(
-                      "DELETE",
-                      "/mcp",
-                      headers={
-                          "Origin": origin,
-                          "MCP-Session-Id": session_id,
-                      },
-                  )
-                  del_resp = del_conn.getresponse()
-                  del_body = del_resp.read().decode("utf-8")
-                  if del_resp.status not in (200, 204):
-                      raise SystemExit(
-                          f"DELETE /mcp expected HTTP 200/204, got {del_resp.status}: {del_body}"
-                      )
-              finally:
-                  del_conn.close()
-
-              print(f"PASS: --mcp-http initialize + DELETE (port={mcp_port}, status={del_resp.status})")
-          finally:
-              stop_process(mcp_proc)
-
-          # 5. Verify live loopback --remote-debugging-port (/json/version + /json/list)
-          cdp_port = pick_free_port()
-          cdp_proc = subprocess.Popen(
-              [bin_path, "--remote-debugging-port", str(cdp_port)],
-              stdout=subprocess.PIPE,
-              stderr=subprocess.PIPE,
-              text=True,
-          )
-          try:
-              wait_for_port(cdp_port, cdp_proc, "--remote-debugging-port", timeout_s=10.0)
-
-              ver_conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=5)
-              try:
-                  ver_conn.request("GET", "/json/version")
-                  ver_resp = ver_conn.getresponse()
-                  ver_body = ver_resp.read().decode("utf-8")
-                  if ver_resp.status != 200:
-                      raise SystemExit(
-                          f"GET /json/version expected HTTP 200, got {ver_resp.status}: {ver_body}"
-                      )
-                  ver_json = json.loads(ver_body)
-                  if (
-                      not isinstance(ver_json, dict)
-                      or not ver_json.get("Browser")
-                      or not ver_json.get("webSocketDebuggerUrl")
-                  ):
-                      raise SystemExit(f"Unexpected /json/version payload: {ver_json}")
-              finally:
-                  ver_conn.close()
-
-              list_conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=5)
-              try:
-                  list_conn.request("GET", "/json/list")
-                  list_resp = list_conn.getresponse()
-                  list_body = list_resp.read().decode("utf-8")
-                  if list_resp.status != 200:
-                      raise SystemExit(
-                          f"GET /json/list expected HTTP 200, got {list_resp.status}: {list_body}"
-                      )
-                  list_json = json.loads(list_body)
-                  if not isinstance(list_json, list):
-                      raise SystemExit(f"Unexpected /json/list payload (expected list): {list_json}")
-              finally:
-                  list_conn.close()
-
-              print(
-                  f"PASS: --remote-debugging-port /json/version + /json/list "
-                  f"(port={cdp_port}, browser={ver_json['Browser']}, targets={len(list_json)})"
-              )
-          finally:
-              stop_process(cdp_proc)
-          PY
+        uses: ./.github/actions/smoke-test-desktop
+        with:
+          binary-path: ${{ env.BIN_PATH }}
 
       - name: Stage desktop bundle and generate SHA-256 checksums
         shell: bash

@@ -147,6 +147,8 @@ jobs:
             feature: media
           - crate: browser-app
             feature: updater
+          - crate: browser-app
+            feature: updater,net
           - crate: browser-app-ffi
             feature: desktop-profiles
           - crate: browser-app-ffi
@@ -155,6 +157,8 @@ jobs:
             feature: vector-render
           - crate: browser-app-ffi
             feature: layout
+          - crate: browser-app-ffi
+            feature: net,vector-render,layout
           - crate: browser-app-ffi
             feature: js
           - crate: browser-app-ffi
@@ -258,6 +262,12 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: cargo check -p browser-app -p browser-app-ffi --no-default-features --target "$TARGET"
+
+      - name: Check Android ARM64 browser-app-ffi (net,vector-render,layout)
+        if: matrix.target == 'aarch64-linux-android'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo check -p browser-app-ffi --no-default-features --features net,vector-render,layout --target "$TARGET"
 
       - name: Check browser-app-ffi with live mobile features
         if: matrix.target == 'aarch64-linux-android' || matrix.target == 'aarch64-apple-ios'

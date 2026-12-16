@@ -14,6 +14,7 @@ on:
       - "ACCESSIBILITY.md"
       - "SUPPORT.md"
       - ".github/workflows/wiki-sync.yml"
+      - ".github/actions/stage-wiki/**"
   push:
     branches:
       - main
@@ -27,6 +28,7 @@ on:
       - "ACCESSIBILITY.md"
       - "SUPPORT.md"
       - ".github/workflows/wiki-sync.yml"
+      - ".github/actions/stage-wiki/**"
   workflow_dispatch:
 
 permissions:
@@ -47,112 +49,9 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Verify mapped core docs and build Wiki staging directory
-        env:
-          STAGE_DIR: ${{ runner.temp }}/wiki-stage
-        run: |
-          python3 - <<'PY'
-          import os
-          import shutil
-          import sys
-          from pathlib import Path
-
-          stage_dir = Path(os.environ["STAGE_DIR"])
-          if stage_dir.exists():
-              shutil.rmtree(stage_dir)
-          stage_dir.mkdir(parents=True, exist_ok=True)
-
-          core_mappings = [
-              ("README.md", "Home.md", "Home"),
-              ("docs/architecture.md", "Architecture.md", "Architecture"),
-              ("docs/roadmap.md", "Roadmap.md", "Roadmap"),
-              ("docs/security.md", "Security-Architecture.md", "Security Architecture"),
-              ("docs/cross-device.md", "Cross-Device.md", "Cross-Device Portability"),
-              ("docs/pure-rust-web-compatibility.md", "Pure-Rust-Web-Compatibility.md", "Pure-Rust Web Compatibility"),
-              ("docs/github-automation.md", "GitHub-Automation.md", "GitHub Automation"),
-              ("CONTRIBUTING.md", "Contributing.md", "Contributing"),
-              ("CHANGELOG.md", "Changelog.md", "Changelog"),
-              ("SECURITY.md", "Security-Policy.md", "Security Policy"),
-              ("PRIVACY.md", "Privacy-Policy.md", "Privacy Policy"),
-              ("ACCESSIBILITY.md", "Accessibility.md", "Accessibility"),
-              ("SUPPORT.md", "Support.md", "Support"),
-          ]
-
-          mapped_sources = {src for src, _, _ in core_mappings}
-          errors = []
-
-          # Verify all explicitly mapped core docs exist and are non-empty.
-          for src, _, _ in core_mappings:
-              p = Path(src)
-              if not p.is_file():
-                  errors.append(f"Missing required core doc: {src}")
-              elif not p.read_text(encoding="utf-8").strip():
-                  errors.append(f"Empty core doc: {src}")
-
-          # Discover any additional top-level docs/*.md files so new guides are automatically staged.
-          extra_mappings = []
-          docs_dir = Path("docs")
-          if not docs_dir.is_dir():
-              errors.append("Missing required docs/ directory.")
-          else:
-              for doc_file in sorted(docs_dir.glob("*.md")):
-                  rel = doc_file.as_posix()
-                  if rel in mapped_sources:
-                      continue
-                  stem_title = "-".join(part.capitalize() for part in doc_file.stem.split("-"))
-                  label = " ".join(part.capitalize() for part in doc_file.stem.split("-"))
-                  extra_mappings.append((rel, f"{stem_title}.md", label))
-
-          if errors:
-              print("ERROR: Wiki staging validation failed:", file=sys.stderr)
-              for err in errors:
-                  print(f"  - {err}", file=sys.stderr)
-              sys.exit(1)
-
-          all_mappings = core_mappings + extra_mappings
-          for src, dst_name, _ in all_mappings:
-              content = Path(src).read_text(encoding="utf-8")
-              (stage_dir / dst_name).write_text(content, encoding="utf-8")
-
-          sidebar_lines = [
-              "### Rust-browser Wiki",
-              "",
-              "- [[Home]]",
-              "",
-              "#### Architecture & Guides",
-              "- [[Architecture]]",
-              "- [[Roadmap]]",
-              "- [[Security Architecture|Security-Architecture]]",
-              "- [[Cross-Device Portability|Cross-Device]]",
-              "- [[Pure-Rust Web Compatibility|Pure-Rust-Web-Compatibility]]",
-              "- [[GitHub Automation|GitHub-Automation]]",
-          ]
-          for _, dst_name, label in extra_mappings:
-              page_slug = Path(dst_name).stem
-              sidebar_lines.append(f"- [[{label}|{page_slug}]]")
-
-          sidebar_lines.extend(
-              [
-                  "",
-                  "#### Community & Compliance",
-                  "- [[Contributing]]",
-                  "- [[Changelog]]",
-                  "- [[Security Policy|Security-Policy]]",
-                  "- [[Privacy Policy|Privacy-Policy]]",
-                  "- [[Accessibility]]",
-                  "- [[Support]]",
-                  "",
-              ]
-          )
-          (stage_dir / "_Sidebar.md").write_text("\n".join(sidebar_lines), encoding="utf-8")
-
-          staged_files = sorted(p.name for p in stage_dir.glob("*.md"))
-          for required in ("Home.md", "_Sidebar.md"):
-              if required not in staged_files:
-                  print(f"ERROR: Staged Wiki is missing {required}", file=sys.stderr)
-                  sys.exit(1)
-
-          print(f"Wiki staging validation PASSED: staged {len(staged_files)} pages ({', '.join(staged_files)}).")
-          PY
+        uses: ./.github/actions/stage-wiki
+        with:
+          stage-dir: ${{ runner.temp }}/wiki-stage
 
   sync:
     name: Sync Staged Docs to GitHub Wiki
@@ -166,80 +65,9 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Build Wiki staging directory
-        env:
-          STAGE_DIR: ${{ runner.temp }}/wiki-stage
-        run: |
-          python3 - <<'PY'
-          import os
-          import shutil
-          from pathlib import Path
-
-          stage_dir = Path(os.environ["STAGE_DIR"])
-          if stage_dir.exists():
-              shutil.rmtree(stage_dir)
-          stage_dir.mkdir(parents=True, exist_ok=True)
-
-          core_mappings = [
-              ("README.md", "Home.md", "Home"),
-              ("docs/architecture.md", "Architecture.md", "Architecture"),
-              ("docs/roadmap.md", "Roadmap.md", "Roadmap"),
-              ("docs/security.md", "Security-Architecture.md", "Security Architecture"),
-              ("docs/cross-device.md", "Cross-Device.md", "Cross-Device Portability"),
-              ("docs/pure-rust-web-compatibility.md", "Pure-Rust-Web-Compatibility.md", "Pure-Rust Web Compatibility"),
-              ("docs/github-automation.md", "GitHub-Automation.md", "GitHub Automation"),
-              ("CONTRIBUTING.md", "Contributing.md", "Contributing"),
-              ("CHANGELOG.md", "Changelog.md", "Changelog"),
-              ("SECURITY.md", "Security-Policy.md", "Security Policy"),
-              ("PRIVACY.md", "Privacy-Policy.md", "Privacy Policy"),
-              ("ACCESSIBILITY.md", "Accessibility.md", "Accessibility"),
-              ("SUPPORT.md", "Support.md", "Support"),
-          ]
-
-          mapped_sources = {src for src, _, _ in core_mappings}
-          extra_mappings = []
-          for doc_file in sorted(Path("docs").glob("*.md")):
-              rel = doc_file.as_posix()
-              if rel in mapped_sources:
-                  continue
-              stem_title = "-".join(part.capitalize() for part in doc_file.stem.split("-"))
-              label = " ".join(part.capitalize() for part in doc_file.stem.split("-"))
-              extra_mappings.append((rel, f"{stem_title}.md", label))
-
-          for src, dst_name, _ in core_mappings + extra_mappings:
-              (stage_dir / dst_name).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
-
-          sidebar_lines = [
-              "### Rust-browser Wiki",
-              "",
-              "- [[Home]]",
-              "",
-              "#### Architecture & Guides",
-              "- [[Architecture]]",
-              "- [[Roadmap]]",
-              "- [[Security Architecture|Security-Architecture]]",
-              "- [[Cross-Device Portability|Cross-Device]]",
-              "- [[Pure-Rust Web Compatibility|Pure-Rust-Web-Compatibility]]",
-              "- [[GitHub Automation|GitHub-Automation]]",
-          ]
-          for _, dst_name, label in extra_mappings:
-              page_slug = Path(dst_name).stem
-              sidebar_lines.append(f"- [[{label}|{page_slug}]]")
-
-          sidebar_lines.extend(
-              [
-                  "",
-                  "#### Community & Compliance",
-                  "- [[Contributing]]",
-                  "- [[Changelog]]",
-                  "- [[Security Policy|Security-Policy]]",
-                  "- [[Privacy Policy|Privacy-Policy]]",
-                  "- [[Accessibility]]",
-                  "- [[Support]]",
-                  "",
-              ]
-          )
-          (stage_dir / "_Sidebar.md").write_text("\n".join(sidebar_lines), encoding="utf-8")
-          PY
+        uses: ./.github/actions/stage-wiki
+        with:
+          stage-dir: ${{ runner.temp }}/wiki-stage
 
       - name: Clone, update, and push GitHub Wiki
         env:

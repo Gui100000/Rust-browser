@@ -1003,11 +1003,9 @@ fn clear_browsing_data_preserves_offline_mode_when_no_http_fetcher_is_attached()
 
 #[test]
 fn browser_app_propagates_navigation_policy_to_engine_and_live_fetcher() {
-    use std::path::PathBuf;
-
     use browser_core::NavigationPolicy;
 
-    let custom_roots = vec![PathBuf::from("/tmp/rust-browser-policy-test-root")];
+    let custom_roots = vec![std::env::temp_dir().join("rust-browser-policy-test-root")];
     let nav_policy = NavigationPolicy {
         allowed_schemes: vec!["https".to_owned()],
         allow_about_blank: false,

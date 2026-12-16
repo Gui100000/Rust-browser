@@ -4,7 +4,7 @@
 use std::ffi::{CStr, c_char};
 use std::ptr;
 
-use browser_core::{TabId, is_bidi_or_zero_width};
+use browser_core::{TabId, TabManager, is_bidi_or_zero_width};
 use browser_ui::{
     AccessibilityActionKind, InputEvent, InputOutcome, UiCommand, VIEWPORT_NODE_ID_BASE,
 };
@@ -226,7 +226,8 @@ pub unsafe extern "C" fn browser_app_dispatch_accessibility_action(
         };
 
         if matches!(outcome, InputOutcome::Command(_)) {
-            handle_ref.sync_ui_tabs_with_overrides();
+            let tabs = handle_ref.app.tabs().list_tabs();
+            handle_ref.app.ui_mut().sync_tabs(&tabs);
         }
         let snapshot = handle_ref.app.ui().accessibility_snapshot();
         let next_revision = handle_ref

@@ -93,7 +93,6 @@ pub unsafe extern "C" fn browser_app_open_tab(
                             .load_html(url, &fallback_html);
                     }
                 }
-                handle_ref.sync_ui_tabs_with_overrides();
                 handle_ref.app.sync_viewport_accessibility();
                 // SAFETY: `out_tab_id` was verified non-null and writable.
                 unsafe {
@@ -163,10 +162,9 @@ pub unsafe extern "C" fn browser_app_navigate_tab(
                 .load_html(validated.as_str(), &error_html);
         }
 
-        handle_ref
-            .tab_url_overrides
-            .insert(target_id, validated.into_inner());
-        handle_ref.sync_ui_tabs_with_overrides();
+        if let Err(ref err) = handle_ref.app.navigate_tab(target_id, validated.as_str()) {
+            return map_core_error(err);
+        }
         handle_ref.app.sync_viewport_accessibility();
         FfiStatus::Ok
     })
@@ -188,9 +186,22 @@ pub unsafe extern "C" fn browser_app_switch_tab(handle: *mut BrowserAppHandle, t
         }
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        match handle_ref.app.activate_tab(TabId(tab_id)) {
-            Ok(()) => {
-                handle_ref.sync_ui_tabs_with_overrides();
+        let target_id = TabId(tab_id);
+        match handle_ref.app.activate_tab_with_engine_result(target_id) {
+            Ok(engine_result) => {
+                if let Err(err) = engine_result {
+                    let err_msg = err.to_string();
+                    if !is_policy_block_error(&err_msg)
+                        && let Some(url) = handle_ref
+                            .app
+                            .tabs()
+                            .get_tab(target_id)
+                            .map(|tab| tab.url.clone())
+                    {
+                        let error_html = build_network_error_html(&url, &err_msg);
+                        handle_ref.app.web_engine_mut().load_html(&url, &error_html);
+                    }
+                }
                 handle_ref.app.sync_viewport_accessibility();
                 FfiStatus::Ok
             }
@@ -217,9 +228,7 @@ pub unsafe extern "C" fn browser_app_close_tab(handle: *mut BrowserAppHandle, ta
         let handle_ref = unsafe { &mut *handle };
         match handle_ref.app.close_tab(TabId(tab_id)) {
             Ok(()) => {
-                handle_ref.tab_url_overrides.remove(&TabId(tab_id));
                 handle_ref.tab_translation_overrides.remove(&TabId(tab_id));
-                handle_ref.sync_ui_tabs_with_overrides();
                 handle_ref.app.sync_viewport_accessibility();
                 FfiStatus::Ok
             }
@@ -294,7 +303,7 @@ pub unsafe extern "C" fn browser_app_active_tab_json(
 
         // SAFETY: `handle` is non-null and valid for shared reads per the safety contract.
         let handle_ref = unsafe { &*handle };
-        let tabs = handle_ref.effective_tabs();
+        let tabs = handle_ref.app.tabs().list_tabs();
         let active_tab = tabs.iter().find(|tab| tab.active).cloned();
         let payload = json!({
             "tab_count": tabs.len(),

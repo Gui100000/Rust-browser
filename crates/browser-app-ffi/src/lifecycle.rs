@@ -69,7 +69,6 @@ pub unsafe extern "C" fn browser_app_create(
         app.sync_viewport_accessibility();
         let boxed = Box::new(BrowserAppHandle {
             app,
-            tab_url_overrides: BTreeMap::new(),
             tab_translation_overrides: BTreeMap::new(),
             orientation,
             accessibility_snapshot_revision: 0,

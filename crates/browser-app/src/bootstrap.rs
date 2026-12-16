@@ -580,6 +580,12 @@ impl BrowserApp {
         &self.tabs
     }
 
+    /// Returns a mutable reference to the [`BrowserTabManager`] (`InMemoryTabManager` by default,
+    /// or `browser_core::RedbTabManager` when attached under `persistence`).
+    pub fn tabs_mut(&mut self) -> &mut BrowserTabManager {
+        &mut self.tabs
+    }
+
     /// Exposes the taint firewall for policy evaluation.
     #[must_use]
     pub fn taint_firewall(&self) -> &dyn TaintFirewall {

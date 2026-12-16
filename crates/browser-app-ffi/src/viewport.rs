@@ -3,7 +3,7 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use browser_core::ViewportSize;
+use browser_core::{TabManager, ViewportSize};
 use browser_ui::{InputEvent, InputOutcome, SafeAreaInsets, UiCommand};
 use serde_json::json;
 
@@ -195,7 +195,8 @@ pub unsafe extern "C" fn browser_app_dispatch_touch_tap(
         let outcome = handle_ref
             .app
             .handle_input_command(InputEvent::TouchTap { x, y, finger_id });
-        handle_ref.sync_ui_tabs_with_overrides();
+        let tabs = handle_ref.app.tabs().list_tabs();
+        handle_ref.app.ui_mut().sync_tabs(&tabs);
 
         let payload = json!({
             "consumed": !matches!(outcome, InputOutcome::Unhandled),
@@ -315,7 +316,8 @@ pub unsafe extern "C" fn browser_app_dispatch_pointer_click(
                 y,
                 button: pointer_button,
             });
-        handle_ref.sync_ui_tabs_with_overrides();
+        let tabs = handle_ref.app.tabs().list_tabs();
+        handle_ref.app.ui_mut().sync_tabs(&tabs);
 
         let payload = json!({
             "consumed": !matches!(outcome, InputOutcome::Unhandled),

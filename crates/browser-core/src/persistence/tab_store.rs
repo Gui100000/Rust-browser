@@ -858,6 +858,9 @@ impl TabManager for RedbTabManager {
 
         let mut next_tabs = self.tabs.clone();
         if let Some(tab) = next_tabs.get_mut(&id) {
+            if tab.title == tab.url {
+                tab.title = url.clone();
+            }
             tab.url = url.clone();
         }
         let mut next_history = self.history.clone();
@@ -884,6 +887,9 @@ impl TabManager for RedbTabManager {
 
         let mut next_tabs = self.tabs.clone();
         if let Some(tab) = next_tabs.get_mut(&id) {
+            if tab.title == tab.url {
+                tab.title = url.clone();
+            }
             tab.url = url.clone();
         }
         let max_entries = self.max_history_per_tab;

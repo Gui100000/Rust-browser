@@ -244,6 +244,8 @@ pub struct SemanticGraph {
     #[serde(skip)]
     visual_styles: BTreeMap<NodeId, NodeVisualStyle>,
     #[serde(skip)]
+    direct_texts: BTreeMap<NodeId, String>,
+    #[serde(skip)]
     node_hashes: BTreeMap<NodeId, u64>,
     #[serde(skip)]
     subtree_hash_cache: BTreeMap<NodeId, u64>,
@@ -274,6 +276,7 @@ impl SemanticGraph {
             focused_id: None,
             nodes: BTreeMap::new(),
             visual_styles: BTreeMap::new(),
+            direct_texts: BTreeMap::new(),
             node_hashes: BTreeMap::new(),
             subtree_hash_cache: BTreeMap::new(),
             parent_links: BTreeMap::new(),
@@ -312,11 +315,24 @@ impl SemanticGraph {
         self.visual_styles.insert(id, style);
     }
 
+    /// Returns the direct text owned by element `id` (excluding descendant element text), if recorded.
+    #[must_use]
+    pub fn direct_text(&self, id: NodeId) -> Option<&str> {
+        self.direct_texts.get(&id).map(String::as_str)
+    }
+
+    /// Records the direct text owned by element `id` without altering [`SemanticNode::text`],
+    /// JSON serialization, equality, or Merkle hashing.
+    pub fn set_direct_text(&mut self, id: NodeId, text: impl Into<String>) {
+        self.direct_texts.insert(id, text.into());
+    }
+
     /// Removes a semantic node from the graph, clears its parent links, invalidates its cached
     /// content hash, and marks its former parent chain dirty.
     pub fn remove_node(&mut self, id: NodeId) -> Option<SemanticNode> {
         let parent = self.parent_links.remove(&id);
         self.visual_styles.remove(&id);
+        self.direct_texts.remove(&id);
         self.node_hashes.remove(&id);
         self.subtree_hash_cache.remove(&id);
         self.dirty_nodes.remove(&id);

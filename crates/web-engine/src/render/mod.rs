@@ -820,6 +820,145 @@ mod tests {
             rgba_parent_agg, rgba_child_only,
             "parent container aggregated text must not be double-painted over text-bearing child"
         );
+
+        // 4. Extracted direct_text metadata is populated without affecting equality or Merkle hash,
+        //    and mixed-content non-inline containers paint their direct prose without dropping it.
+        assert_eq!(graph_with_title.direct_text(para_node.id), Some("Hello"));
+        let mut graph_without_direct = graph_with_title.clone();
+        graph_without_direct.set_direct_text(para_node.id, "MutatedDirectOnly");
+        assert_eq!(
+            graph_with_title, graph_without_direct,
+            "direct_texts metadata must not affect SemanticGraph PartialEq"
+        );
+        assert_eq!(
+            graph_with_title.merkle_root_hash(),
+            graph_without_direct.merkle_root_hash(),
+            "direct_texts metadata must not affect Merkle root hash"
+        );
+
+        let mut eng_mixed_container = PureRustWebEngine::new();
+        eng_mixed_container.set_viewport(390, 200);
+        eng_mixed_container.load_html(
+            "https://example.org/mixed-container",
+            r#"<html><body><div>Direct intro prose <button>Click</button></div></body></html>"#,
+        );
+        let mut eng_child_only_container = PureRustWebEngine::new();
+        eng_child_only_container.set_viewport(390, 200);
+        eng_child_only_container.load_html(
+            "https://example.org/child-only-container",
+            r#"<html><body><div><button>Click</button></div></body></html>"#,
+        );
+        let (_, _, rgba_mixed_container, _) =
+            renderer.rasterize_rgba(&eng_mixed_container.extract_semantic_graph(), None, vp);
+        let (_, _, rgba_child_only_container, _) =
+            renderer.rasterize_rgba(&eng_child_only_container.extract_semantic_graph(), None, vp);
+        assert_ne!(
+            rgba_mixed_container, rgba_child_only_container,
+            "mixed-content container must paint its direct_text prose instead of dropping it"
+        );
+
+        // 5. Synthetic SemanticGraph without direct_texts suppresses pure multi-child duplicate
+        //    parent text, preserves unique parent prose, and terminates safely on cycles.
+        let mut synth_dup = SemanticGraph::new("https://example.org/synth-dup", "Dup");
+        let mut synth_parent = SemanticNode::new(NodeId(1), AriaRole::Generic, "Alpha Beta")
+            .with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 300.0,
+                height: 80.0,
+            });
+        synth_parent.children.extend([NodeId(2), NodeId(3)]);
+        let c1 = SemanticNode::new(NodeId(2), AriaRole::Button, "Alpha").with_bounds(BoundingBox {
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 30.0,
+        });
+        let c2 = SemanticNode::new(NodeId(3), AriaRole::Button, "Beta").with_bounds(BoundingBox {
+            x: 10.0,
+            y: 50.0,
+            width: 100.0,
+            height: 30.0,
+        });
+        synth_dup.upsert_node(synth_parent);
+        synth_dup.upsert_node(c1.clone());
+        synth_dup.upsert_node(c2.clone());
+
+        let mut synth_empty = SemanticGraph::new("https://example.org/synth-dup", "Dup");
+        let mut synth_empty_parent = SemanticNode::new(NodeId(1), AriaRole::Generic, "")
+            .with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 300.0,
+                height: 80.0,
+            });
+        synth_empty_parent.children.extend([NodeId(2), NodeId(3)]);
+        synth_empty.upsert_node(synth_empty_parent);
+        synth_empty.upsert_node(c1.clone());
+        synth_empty.upsert_node(c2);
+
+        let (_, _, rgba_synth_dup, _) = renderer.rasterize_rgba(&synth_dup, None, vp);
+        let (_, _, rgba_synth_empty, _) = renderer.rasterize_rgba(&synth_empty, None, vp);
+        assert_eq!(
+            rgba_synth_dup, rgba_synth_empty,
+            "synthetic container whose text equals joined descendant text must stay suppressed"
+        );
+
+        let mut synth_mixed = SemanticGraph::new("https://example.org/synth-mixed", "Mixed");
+        let mut synth_mixed_parent =
+            SemanticNode::new(NodeId(1), AriaRole::Generic, "Prefix Alpha").with_bounds(
+                BoundingBox {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 300.0,
+                    height: 80.0,
+                },
+            );
+        synth_mixed_parent.children.push(NodeId(2));
+        synth_mixed.upsert_node(synth_mixed_parent);
+        synth_mixed.upsert_node(c1.clone());
+        let mut synth_mixed_empty = SemanticGraph::new("https://example.org/synth-mixed", "Mixed");
+        let mut synth_mixed_empty_parent = SemanticNode::new(NodeId(1), AriaRole::Generic, "")
+            .with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 300.0,
+                height: 80.0,
+            });
+        synth_mixed_empty_parent.children.push(NodeId(2));
+        synth_mixed_empty.upsert_node(synth_mixed_empty_parent);
+        synth_mixed_empty.upsert_node(c1);
+        let (_, _, rgba_synth_mixed, _) = renderer.rasterize_rgba(&synth_mixed, None, vp);
+        let (_, _, rgba_synth_mixed_empty, _) =
+            renderer.rasterize_rgba(&synth_mixed_empty, None, vp);
+        assert_ne!(
+            rgba_synth_mixed, rgba_synth_mixed_empty,
+            "synthetic mixed container with extra parent prose must not drop its text"
+        );
+
+        // Cyclic synthetic graph must terminate safely without infinite loops.
+        let mut cyclic = SemanticGraph::new("https://example.org/cyclic", "Cyclic");
+        let mut a =
+            SemanticNode::new(NodeId(1), AriaRole::Generic, "Cycle A").with_bounds(BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 200.0,
+                height: 40.0,
+            });
+        a.children.push(NodeId(2));
+        let mut b =
+            SemanticNode::new(NodeId(2), AriaRole::Generic, "Cycle B").with_bounds(BoundingBox {
+                x: 10.0,
+                y: 60.0,
+                width: 200.0,
+                height: 40.0,
+            });
+        b.children.push(NodeId(1));
+        cyclic.upsert_node(a);
+        cyclic.upsert_node(b);
+        let (cw, ch, crgba, _) = renderer.rasterize_rgba(&cyclic, None, vp);
+        assert_eq!((cw, ch), (390, 200));
+        assert_eq!(crgba.len(), (390 * 200 * 4) as usize);
     }
 
     #[cfg(feature = "vector-render")]

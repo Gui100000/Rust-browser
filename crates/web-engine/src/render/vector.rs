@@ -5,7 +5,7 @@
 //! and deterministic single-threaded rasterization.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parley::fontique::{Collection, CollectionOptions, SourceCache};
@@ -118,14 +118,21 @@ fn rasterize_rgba_vector_with_contexts(
         }
     }
 
+    // Precompute which nodes have at least one non-hidden descendant with visible text in a
+    // single iterative, cycle-safe pass instead of per-node unmemoized DFS.
+    let visible_text_descendants = precompute_visible_text_descendants(graph);
+
     // Draw semantic nodes in deterministic NodeId order.
     for node in graph.nodes.values() {
         if suppressed_inline_nodes.contains(&node.id) {
             continue;
         }
         let visual = graph.visual_style(node.id).copied().unwrap_or_default();
-        let paint_text =
-            composed_inline_blocks.contains(&node.id) || should_paint_node_text(graph, node);
+        let text_to_paint = if composed_inline_blocks.contains(&node.id) {
+            Some(node.text.as_str())
+        } else {
+            select_node_display_text(graph, node, &visible_text_descendants)
+        };
         draw_semantic_node_vector(
             &mut ctx,
             &mut resources,
@@ -133,7 +140,7 @@ fn rasterize_rgba_vector_with_contexts(
             layout_cx,
             node,
             &visual,
-            paint_text,
+            text_to_paint,
             sanitized,
             viewport_w,
             viewport_h,
@@ -406,12 +413,62 @@ const fn role_corner_radius(role: &AriaRole) -> f64 {
     }
 }
 
-/// Returns `true` if `root` has at least one non-hidden descendant semantic node with non-empty
-/// visible text. Uses an iterative traversal with a visited set to stay safe on cyclic graphs.
-fn has_visible_text_descendant(graph: &SemanticGraph, root: &SemanticNode) -> bool {
+/// Precomputes the set of [`NodeId`]s that have at least one non-hidden descendant semantic node
+/// carrying non-empty visible text using a single iterative, cycle-safe reverse propagation pass.
+fn precompute_visible_text_descendants(graph: &SemanticGraph) -> HashSet<NodeId> {
+    let mut parents: HashMap<NodeId, Vec<NodeId>> = HashMap::with_capacity(graph.nodes.len());
+    for parent in graph.nodes.values() {
+        for &child_id in &parent.children {
+            if child_id == parent.id {
+                continue;
+            }
+            if graph
+                .nodes
+                .get(&child_id)
+                .is_some_and(|child| !child.is_hidden())
+            {
+                parents.entry(child_id).or_default().push(parent.id);
+            }
+        }
+    }
+
+    let mut has_descendant = HashSet::new();
+    let mut worklist = Vec::new();
+    for node in graph.nodes.values() {
+        if node.is_hidden() || node.text.trim().is_empty() {
+            continue;
+        }
+        if let Some(parent_ids) = parents.get(&node.id) {
+            for &parent_id in parent_ids {
+                if has_descendant.insert(parent_id) {
+                    worklist.push(parent_id);
+                }
+            }
+        }
+    }
+
+    while let Some(curr_id) = worklist.pop() {
+        if let Some(parent_ids) = parents.get(&curr_id) {
+            for &parent_id in parent_ids {
+                if has_descendant.insert(parent_id) {
+                    worklist.push(parent_id);
+                }
+            }
+        }
+    }
+
+    has_descendant
+}
+
+/// Returns `true` if `node.text` matches the whitespace-normalized concatenation of its visible
+/// text-bearing descendants (cycle-safe fallback for synthetic [`SemanticGraph`]s without
+/// `direct_texts` metadata).
+fn parent_text_equals_visible_descendants(graph: &SemanticGraph, node: &SemanticNode) -> bool {
     let mut visited = HashSet::new();
-    visited.insert(root.id);
-    let mut stack: Vec<NodeId> = root.children.clone();
+    visited.insert(node.id);
+    let mut stack: Vec<NodeId> = node.children.iter().rev().copied().collect();
+    let mut descendant_texts: Vec<&str> = Vec::new();
+
     while let Some(child_id) = stack.pop() {
         if !visited.insert(child_id) {
             continue;
@@ -422,28 +479,51 @@ fn has_visible_text_descendant(graph: &SemanticGraph, root: &SemanticNode) -> bo
         if child.is_hidden() {
             continue;
         }
-        if !child.text.trim().is_empty() {
-            return true;
+        let trimmed = child.text.trim();
+        if !trimmed.is_empty() {
+            descendant_texts.push(trimmed);
+        } else {
+            for &grandchild_id in child.children.iter().rev() {
+                stack.push(grandchild_id);
+            }
         }
-        stack.extend(child.children.iter().copied());
     }
-    false
+
+    node.text
+        .split_whitespace()
+        .eq(descendant_texts.iter().flat_map(|s| s.split_whitespace()))
 }
 
-/// Decides whether `node.text` should be painted onto the canvas.
+/// Selects the display text slice to paint for `node`, if any.
 ///
 /// - Never paints `AriaRole::Document` (which stores the HTML `<title>` over `(0, 0)`).
-/// - Always allows `AriaRole::CodeBlock` and leaf nodes (`node.children.is_empty()`).
-/// - Skips aggregated container text when a visible descendant semantic node already carries text,
-///   avoiding duplicate parent + child text overpainting while keeping `SemanticGraph` intact.
-fn should_paint_node_text(graph: &SemanticGraph, node: &SemanticNode) -> bool {
+/// - Always paints `node.text` for `AriaRole::CodeBlock`, leaf nodes, and containers with no
+///   visible text-bearing descendants.
+/// - For mixed-content containers with visible text descendants, paints `graph.direct_text(node.id)`
+///   when non-empty so parent prose is preserved without duplicating child text, and suppresses
+///   pure duplicate container text (including synthetic graphs without `direct_texts` metadata).
+fn select_node_display_text<'a>(
+    graph: &'a SemanticGraph,
+    node: &'a SemanticNode,
+    visible_text_descendants: &HashSet<NodeId>,
+) -> Option<&'a str> {
     if node.role == AriaRole::Document {
-        return false;
+        return None;
     }
-    if node.role == AriaRole::CodeBlock || node.children.is_empty() {
-        return true;
+    if node.role == AriaRole::CodeBlock
+        || node.children.is_empty()
+        || !visible_text_descendants.contains(&node.id)
+    {
+        return Some(node.text.as_str());
     }
-    !has_visible_text_descendant(graph, node)
+    if let Some(direct) = graph.direct_text(node.id) {
+        return (!direct.trim().is_empty()).then_some(direct);
+    }
+    if node.text.trim().is_empty() || parent_text_equals_visible_descendants(graph, node) {
+        None
+    } else {
+        Some(node.text.as_str())
+    }
 }
 
 /// Truncates `text` cleanly at a UTF-8 character boundary to at most `MAX_NODE_TEXT_CHARS`.
@@ -574,7 +654,7 @@ fn draw_semantic_node_vector(
     layout_cx: &mut LayoutContext<()>,
     node: &SemanticNode,
     visual: &NodeVisualStyle,
-    paint_text: bool,
+    text_to_paint: Option<&str>,
     viewport: LayoutViewport,
     viewport_w: f64,
     viewport_h: f64,
@@ -661,11 +741,11 @@ fn draw_semantic_node_vector(
         }
     }
 
-    if !paint_text {
+    let Some(raw_text) = text_to_paint else {
         return;
-    }
+    };
 
-    let display_text = truncate_display_text(&node.text);
+    let display_text = truncate_display_text(raw_text);
     if display_text.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
         return;
     }

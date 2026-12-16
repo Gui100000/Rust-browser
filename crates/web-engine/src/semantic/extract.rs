@@ -304,6 +304,7 @@ fn extract_subtree(
                         bounds: bounds.get(&dom_id).copied(),
                     });
                     graph.set_visual_style(my_id, dom_node.computed_style.visual_style());
+                    graph.set_direct_text(my_id, direct_text);
                     if let Some(parent_children) = accum.last_mut() {
                         parent_children.push(my_id);
                     }

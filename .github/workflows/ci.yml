@@ -282,10 +282,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
         with:
-          command: check advisories licenses bans sources
+          cache: "false"
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Run cargo-deny
+        run: cargo deny check advisories licenses bans sources
 
   cargo-audit:
     name: Cargo Audit (Security Advisories)

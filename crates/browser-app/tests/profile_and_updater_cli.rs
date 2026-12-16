@@ -1,7 +1,13 @@
+#[cfg(feature = "updater")]
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "updater")]
+use common::TempProfileDir;
 
 static CLI_PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -37,6 +43,7 @@ fn cli_version_flags_print_version_and_target_and_exit_zero() {
     }
 }
 
+#[cfg(feature = "persistence")]
 #[test]
 fn cli_profile_dir_loads_migrates_legacy_config_and_rejects_future_schema_and_traversal() {
     let dir = temp_profile_dir("legacy-config");
@@ -153,6 +160,109 @@ adblock_enabled = true
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(feature = "persistence"))]
+#[test]
+fn cli_without_persistence_fails_closed_for_explicit_profile_dir_and_warns_for_default() {
+    let dir = temp_profile_dir("no-persistence");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp profile dir");
+
+    // Explicit --profile-dir must fail closed with an error naming the `persistence` feature.
+    let explicit_run = Command::new(browser_app_bin())
+        .args([
+            "--profile-dir",
+            dir.to_str().expect("utf8 path"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("browser-app --profile-dir without persistence should execute");
+    assert!(
+        !explicit_run.status.success(),
+        "expected non-zero exit code when --profile-dir is used without persistence"
+    );
+    let explicit_stderr = String::from_utf8_lossy(&explicit_run.stderr);
+    assert!(
+        explicit_stderr.contains("persistence"),
+        "expected error naming `persistence` feature, got: {explicit_stderr}"
+    );
+    assert!(
+        explicit_run.stdout.is_empty(),
+        "stdout must stay clean on profile error, got: {}",
+        String::from_utf8_lossy(&explicit_run.stdout)
+    );
+
+    // Default profile (no --profile-dir) warns clearly on stderr and exits cleanly.
+    let default_run = Command::new(browser_app_bin())
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("XDG_DATA_HOME", &dir)
+        .env("APPDATA", &dir)
+        .env("LOCALAPPDATA", &dir)
+        .env("HOME", &dir)
+        .arg("--dry-run")
+        .output()
+        .expect("browser-app --dry-run without persistence should execute");
+    assert!(
+        default_run.status.success(),
+        "expected default dry-run to succeed, stderr: {}",
+        String::from_utf8_lossy(&default_run.stderr)
+    );
+    let default_stderr = String::from_utf8_lossy(&default_run.stderr);
+    assert!(
+        default_stderr.contains("persistence") && default_stderr.contains("tabs.redb"),
+        "expected actionable persistence warning on stderr, got: {default_stderr}"
+    );
+    let default_stdout = String::from_utf8_lossy(&default_run.stdout);
+    assert!(default_stdout.contains("Rust-browser initialized"));
+    assert!(!default_stdout.contains("warning:"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn cli_symlinked_default_profile_dir_warns_on_stderr_and_falls_back_cleanly() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_profile_dir("symlink-default-profile");
+    let _ = fs::remove_dir_all(&dir);
+    let target_dir = dir.join("real-target");
+    fs::create_dir_all(&target_dir).expect("create target dir");
+    let symlinked_profile = dir.join("rust-browser");
+    symlink(&target_dir, &symlinked_profile).expect("create symlinked default profile");
+
+    let run = Command::new(browser_app_bin())
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("XDG_DATA_HOME", &dir)
+        .env("HOME", &dir)
+        .arg("--dry-run")
+        .output()
+        .expect("browser-app --dry-run with symlinked default profile should execute");
+    assert!(
+        run.status.success(),
+        "expected clean fallback exit 0, stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("warning:") && stderr.contains("default profile directory"),
+        "expected plain-language default profile warning on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("temporary") && stderr.contains("--profile-dir"),
+        "expected temporary-settings notice and --profile-dir guidance on stderr, got: {stderr}"
+    );
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("Rust-browser initialized"));
+    assert!(
+        !stdout.contains("warning:"),
+        "warnings must never leak into stdout: {stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn cli_update_channel_validation_and_help_text() {
     let help = Command::new(browser_app_bin())
@@ -162,6 +272,7 @@ fn cli_update_channel_validation_and_help_text() {
     assert!(help.status.success());
     let help_stdout = String::from_utf8_lossy(&help.stdout);
     assert!(help_stdout.contains("--profile-dir"));
+    assert!(help_stdout.contains("requires persistence"));
     assert!(help_stdout.contains("--version"));
     assert!(help_stdout.contains("--check-update"));
     assert!(help_stdout.contains("--apply-update"));
@@ -191,8 +302,7 @@ fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
     let copied_exe = dir.join(exe_name);
     let backup_exe = dir.join(format!("{exe_name}.old"));
     let marker_path = dir.join(".browser-app.upgrade-pending.json");
-    let profile_dir = dir.join("profile");
-    fs::create_dir_all(&profile_dir).expect("create profile dir");
+    let profile_dir = TempProfileDir::new("updater-boot-profile");
 
     fs::copy(browser_app_bin(), &copied_exe).expect("copy browser-app binary");
 
@@ -215,13 +325,10 @@ fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
         r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":0}"#,
     )
     .expect("write pending marker");
-    let healthy_run = Command::new(&copied_exe)
-        .args([
-            "--headless",
-            "--dry-run",
-            "--profile-dir",
-            profile_dir.to_str().expect("utf8 path"),
-        ])
+    let mut healthy_cmd = Command::new(&copied_exe);
+    profile_dir.apply_to_command(&mut healthy_cmd);
+    let healthy_run = healthy_cmd
+        .args(["--headless", "--dry-run"])
         .output()
         .expect("healthy boot should execute");
     assert!(
@@ -246,13 +353,10 @@ fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
         r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":1}"#,
     )
     .expect("write crashed marker");
-    let crash_recovery = Command::new(&copied_exe)
-        .args([
-            "--headless",
-            "--dry-run",
-            "--profile-dir",
-            profile_dir.to_str().expect("utf8 path"),
-        ])
+    let mut crash_cmd = Command::new(&copied_exe);
+    profile_dir.apply_to_command(&mut crash_cmd);
+    let crash_recovery = crash_cmd
+        .args(["--headless", "--dry-run"])
         .output()
         .expect("crash recovery boot should execute");
     assert!(!crash_recovery.status.success());

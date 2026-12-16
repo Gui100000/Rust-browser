@@ -53,7 +53,7 @@ Options:
   --headless                         Launch in Headless Grounding mode
   --offline                          Disable live HTTP/HTTPS fetching and use offline fallback pages
   --dry-run                          Initialize BrowserApp without entering GUI or transport server loops
-  --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, and audit.redb
+  --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, and audit.redb (requires persistence)
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (Headless)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
   --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787)
@@ -505,7 +505,20 @@ fn configure_desktop_subsystems(
     }
 
     #[cfg(not(feature = "persistence"))]
-    let _ = (profile_dir, explicit_profile_dir);
+    {
+        if explicit_profile_dir {
+            return Err(
+                "--profile-dir requires the `persistence` Cargo feature for durable tabs.redb and audit.redb storage; rebuild with `--features persistence` (or default features)"
+                    .to_owned(),
+            );
+        }
+        if profile_dir.is_some() {
+            eprintln!(
+                "Rust-browser warning: durable tab and audit persistence (tabs.redb, audit.redb) is disabled because this build was compiled without the `persistence` feature. \
+                 Rebuild with `--features persistence` (or default features) to persist tabs and audit logs."
+            );
+        }
+    }
 
     Ok(app)
 }
@@ -678,12 +691,19 @@ fn main() -> ExitCode {
             eprintln!("Rust-browser CLI error: {err}");
             return ExitCode::FAILURE;
         }
-        Err(_) => None,
+        Err(err) => {
+            eprintln!(
+                "Rust-browser warning: could not use the default profile directory ({err}). \
+                 Starting with temporary default settings that will not be saved on exit. \
+                 Fix the directory path or pass --profile-dir <PATH> to use a custom profile."
+            );
+            None
+        }
     };
 
-    let mut config = if let Some(ref dir) = profile_dir {
-        let config_path = dir.join("config.toml");
-        match BrowserConfig::load_or_migrate_file(&config_path) {
+    let config_path = profile_dir.as_ref().map(|dir| dir.join("config.toml"));
+    let mut config = if let Some(ref config_path) = config_path {
+        match BrowserConfig::load_or_migrate_file(config_path) {
             Ok(report) => {
                 if report.migrated
                     && let Some(ref backup) = report.backup_path
@@ -716,7 +736,10 @@ fn main() -> ExitCode {
     }
 
     let initial_viewport = ViewportSize::new(1440, 900, 1.0);
-    let app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), initial_viewport);
+    let mut app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), initial_viewport);
+    if let Some(path) = config_path {
+        app = app.with_config_path(path);
+    }
     let app = configure_http_fetcher(app, options.offline);
     let app = match configure_desktop_subsystems(
         app,

@@ -15,7 +15,7 @@ keywords = ["browser", "headless", "ai-agent", "embeddable", "cross-platform"]
 categories = ["web-programming", "gui", "command-line-utilities"]
 
 [features]
-default = ["desktop-profiles", "js", "layout", "documents", "pdf", "search", "ocr"]
+default = ["desktop-profiles", "persistence", "js", "layout", "documents", "pdf", "search", "ocr"]
 desktop-profiles = ["browser-migrator/desktop-profiles"]
 js = ["web-engine/js"]
 layout = ["web-engine/layout"]

@@ -2,7 +2,7 @@
 //! DRM compatibility notices, and viewport/engine metric synchronization for [`BrowserApp`].
 
 use browser_core::{
-    AccessibilityConfig, ControlMode, DefaultTaintFirewall, ExecutionMode, HandoffState,
+    AccessibilityConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode, HandoffState,
     TabManager, TabState, TrustLevel, ViewportSize,
 };
 use browser_ui::{
@@ -25,16 +25,33 @@ impl BrowserApp {
         self.ui.settings()
     }
 
-    /// Updates UI settings and synchronizes them back onto [`browser_core::BrowserConfig`],
-    /// [`HeadlessUiShell`], and [`PureRustWebEngine`].
+    /// Atomically persists the active [`browser_core::BrowserConfig`] to the configured
+    /// `config.toml` path (if attached via [`Self::with_config_path`]), safely creating any
+    /// missing parent directory without following symlinks.
     ///
-    /// Changing `font_scale` immediately recomputes [`Self::layout`] (`LayoutScaleMetrics`) and
-    /// forwards the sanitized zoom factor to [`PureRustWebEngine::set_viewport_metrics`] without
-    /// requiring a separate [`Self::handle_viewport_resize`] call. Changing `high_contrast_mode` or
-    /// `prefers_reduced_motion` immediately propagates [`PreferredContrast`] and
-    /// [`PreferredReducedMotion`] (preserving the current [`PreferredColorScheme`]) to
-    /// [`PureRustWebEngine::set_media_preferences`] so active `@media` rules recascade.
-    pub fn update_settings(&mut self, settings: GranularSettingsModel) {
+    /// Returns `Ok(())` without touching disk when no `config.toml` path is attached.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if config validation, parent-directory validation/creation,
+    /// TOML serialization, or atomic file write fails.
+    pub fn persist_config(&self) -> Result<(), CoreError> {
+        if let Some(ref path) = self.config_path {
+            self.config.save_to_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Updates UI settings, synchronizes them back onto [`browser_core::BrowserConfig`],
+    /// [`HeadlessUiShell`], and [`PureRustWebEngine`], and atomically persists `config.toml`
+    /// when a config path is attached via [`Self::with_config_path`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if persisting `config.toml` fails after applying the in-memory
+    /// settings update.
+    pub fn update_settings_persisted(
+        &mut self,
+        settings: GranularSettingsModel,
+    ) -> Result<(), CoreError> {
         settings.apply_to_config(&mut self.config);
         self.orchestrator
             .set_taint_firewall(DefaultTaintFirewall::new(
@@ -47,6 +64,21 @@ impl BrowserApp {
             .set_sandbox_policy(self.sandbox_execution_policy());
         self.sync_web_engine_viewport_metrics();
         self.sync_web_engine_accessibility_media_preferences();
+        self.persist_config()
+    }
+
+    /// Updates UI settings and synchronizes them back onto [`browser_core::BrowserConfig`],
+    /// [`HeadlessUiShell`], and [`PureRustWebEngine`], persisting `config.toml` when a config
+    /// path is attached via [`Self::with_config_path`].
+    ///
+    /// Changing `font_scale` immediately recomputes [`Self::layout`] (`LayoutScaleMetrics`) and
+    /// forwards the sanitized zoom factor to [`PureRustWebEngine::set_viewport_metrics`] without
+    /// requiring a separate [`Self::handle_viewport_resize`] call. Changing `high_contrast_mode` or
+    /// `prefers_reduced_motion` immediately propagates [`PreferredContrast`] and
+    /// [`PreferredReducedMotion`] (preserving the current [`PreferredColorScheme`]) to
+    /// [`PureRustWebEngine::set_media_preferences`] so active `@media` rules recascade.
+    pub fn update_settings(&mut self, settings: GranularSettingsModel) {
+        let _ = self.update_settings_persisted(settings);
     }
 
     /// Updates [`AccessibilityConfig`] directly, synchronizing [`HeadlessUiShell`], viewport font

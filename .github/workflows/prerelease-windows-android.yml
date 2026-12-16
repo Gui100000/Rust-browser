@@ -25,6 +25,11 @@ on:
     paths:
       - '.github/prerelease-manifest.json'
       - '.github/workflows/prerelease-windows-android.yml'
+  workflow_run:
+    workflows:
+      - "PR Automation"
+    types:
+      - completed
 
 permissions:
   contents: read
@@ -62,8 +67,6 @@ jobs:
           INPUT_PUBLISH_ANDROID: ${{ inputs.publish_android }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          PR_SAME_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -75,12 +78,37 @@ jobs:
           import subprocess
           import sys
 
+          event_name = os.environ.get("EVENT_NAME", "").strip()
           manifest_path = pathlib.Path(".github/prerelease-manifest.json")
-          if not manifest_path.is_file():
-              raise SystemExit(f"ERROR: Missing prerelease manifest at {manifest_path}")
+
+          if event_name == "workflow_run":
+              subprocess.run(
+                  ["git", "fetch", "origin", "main", "--depth=1"],
+                  check=True,
+              )
+              target_sha = subprocess.check_output(
+                  ["git", "rev-parse", "FETCH_HEAD"],
+                  text=True,
+              ).strip()
+              manifest_show = subprocess.run(
+                  ["git", "show", f"FETCH_HEAD:{manifest_path.as_posix()}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if manifest_show.returncode != 0:
+                  raise SystemExit(
+                      f"ERROR: Missing prerelease manifest at {manifest_path} on FETCH_HEAD ({target_sha})"
+                  )
+              manifest_text = manifest_show.stdout
+          else:
+              target_sha = os.environ.get("GITHUB_SHA", "").strip()
+              if not manifest_path.is_file():
+                  raise SystemExit(f"ERROR: Missing prerelease manifest at {manifest_path}")
+              manifest_text = manifest_path.read_text(encoding="utf-8")
 
           try:
-              data = json.loads(manifest_path.read_text(encoding="utf-8"))
+              data = json.loads(manifest_text)
           except json.JSONDecodeError as exc:
               raise SystemExit(f"ERROR: Invalid JSON in {manifest_path}: {exc}") from exc
 
@@ -151,31 +179,7 @@ jobs:
                   f"ERROR: windows.tag and android.tag must be distinct (both are {resolved['windows']['tag']!r})"
               )
 
-          event_name = os.environ.get("EVENT_NAME", "").strip()
-          pr_same_repo = os.environ.get("PR_SAME_REPO", "").strip().lower() == "true"
-          pr_author = os.environ.get("PR_AUTHOR", "").strip()
-          authorized_pr_authors = ("google-labs-stitch[bot]", "Gui100000")
-
-          allow_publish = (
-              event_name in ("push", "workflow_dispatch")
-              or (
-                  event_name == "pull_request"
-                  and pr_same_repo
-                  and pr_author in authorized_pr_authors
-              )
-          )
-
-          if event_name == "pull_request" and allow_publish:
-              subprocess.run(
-                  ["git", "fetch", "origin", "main", "--depth=1"],
-                  check=True,
-              )
-              target_sha = subprocess.check_output(
-                  ["git", "rev-parse", "FETCH_HEAD"],
-                  text=True,
-              ).strip()
-          else:
-              target_sha = os.environ.get("GITHUB_SHA", "").strip()
+          allow_publish = event_name in ("push", "workflow_dispatch", "workflow_run")
 
           if not target_sha:
               raise SystemExit("ERROR: Failed to resolve target_sha")

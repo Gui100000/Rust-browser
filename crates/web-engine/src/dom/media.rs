@@ -857,7 +857,7 @@ fn has_unclosed_brace(css: &str) -> bool {
 
 /// Truncates `input` to at most `max_bytes` along a valid UTF-8 character boundary.
 #[must_use]
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+pub(super) fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
     }

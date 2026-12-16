@@ -6,13 +6,25 @@ use muskitty_css_parser::{
     tokenize,
 };
 
-use super::media::{MediaQueryContext, parse_stylesheet_rules_with_media};
+use super::media::{
+    MAX_MEDIA_CSS_BYTES, MediaQueryContext, parse_stylesheet_rules_with_media, truncate_utf8,
+};
 use super::values::{
     MAX_BORDER_RADIUS_PX, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX, parse_background_shorthand_color,
     parse_border_shorthand, parse_border_width_px, parse_css_color, parse_css_length_px,
     parse_font_weight, parse_opacity, split_css_value_tokens,
 };
 use super::{ComputedStyle, CssDisplay, CssRule, CssTextAlign, CssWhiteSpace, ElementData};
+
+/// Maximum nesting depth permitted when serializing nested CSS [`ComponentValue`] trees.
+pub const MAX_CSS_VALUE_NESTING_DEPTH: usize = 128;
+
+/// Maximum serialized byte length emitted for a single CSS value or prelude (64 KiB).
+pub const MAX_CSS_SERIALIZED_VALUE_BYTES: usize = 64 * 1024;
+
+/// Maximum inline `style="..."` attribute byte length processed by CSS declaration parsing
+/// (512 KiB).
+pub const MAX_INLINE_STYLE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Combinator {
@@ -608,104 +620,201 @@ pub(super) fn declarations_to_pairs(decls: &[Declaration]) -> Vec<(String, Strin
     out
 }
 
+enum SerializeFrame<'a> {
+    Value(&'a ComponentValue, usize),
+    Close(char),
+}
+
 /// Serializes a slice of CSS [`ComponentValue`] items back into canonical CSS source text,
 /// skipping comment tokens and preserving quoted strings, `data:` URLs, and escapes.
+///
+/// Uses an explicit heap-allocated traversal stack bounded by [`MAX_CSS_VALUE_NESTING_DEPTH`]
+/// and [`MAX_CSS_SERIALIZED_VALUE_BYTES`] so deeply nested or oversized CSS values cannot
+/// overflow the native thread stack or amplify memory.
 pub(super) fn serialize_component_values(values: &[ComponentValue]) -> String {
     let mut out = String::new();
-    for cv in values {
-        serialize_component_value(cv, &mut out);
+    let mut stack: Vec<SerializeFrame<'_>> = Vec::with_capacity(values.len());
+    for cv in values.iter().rev() {
+        stack.push(SerializeFrame::Value(cv, 0));
     }
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            SerializeFrame::Close(close) => {
+                push_bounded_char(&mut out, close);
+            }
+            SerializeFrame::Value(cv, depth) => {
+                if out.len() >= MAX_CSS_SERIALIZED_VALUE_BYTES {
+                    continue;
+                }
+                match cv {
+                    ComponentValue::PreservedToken(token) => serialize_token(token, &mut out),
+                    ComponentValue::Function(func) => {
+                        push_bounded_str(&mut out, &func.name);
+                        push_bounded_char(&mut out, '(');
+                        stack.push(SerializeFrame::Close(')'));
+                        if depth < MAX_CSS_VALUE_NESTING_DEPTH
+                            && out.len() < MAX_CSS_SERIALIZED_VALUE_BYTES
+                        {
+                            let next_depth = depth + 1;
+                            for arg in func.value.iter().rev() {
+                                stack.push(SerializeFrame::Value(arg, next_depth));
+                            }
+                        }
+                    }
+                    ComponentValue::SimpleBlock(block) => {
+                        let (open, close) = match block.kind {
+                            BlockKind::Curly => ('{', '}'),
+                            BlockKind::Square => ('[', ']'),
+                            BlockKind::Paren => ('(', ')'),
+                        };
+                        push_bounded_char(&mut out, open);
+                        stack.push(SerializeFrame::Close(close));
+                        if depth < MAX_CSS_VALUE_NESTING_DEPTH
+                            && out.len() < MAX_CSS_SERIALIZED_VALUE_BYTES
+                        {
+                            let next_depth = depth + 1;
+                            for item in block.value.iter().rev() {
+                                stack.push(SerializeFrame::Value(item, next_depth));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     out.trim().to_owned()
 }
 
-fn serialize_component_value(cv: &ComponentValue, out: &mut String) {
-    match cv {
-        ComponentValue::PreservedToken(token) => serialize_token(token, out),
-        ComponentValue::Function(func) => {
-            out.push_str(&func.name);
-            out.push('(');
-            for arg in &func.value {
-                serialize_component_value(arg, out);
-            }
-            out.push(')');
+fn push_bounded_str(out: &mut String, text: &str) -> bool {
+    let remaining = MAX_CSS_SERIALIZED_VALUE_BYTES.saturating_sub(out.len());
+    if remaining == 0 {
+        return text.is_empty();
+    }
+    if text.len() <= remaining {
+        out.push_str(text);
+        true
+    } else {
+        out.push_str(truncate_utf8(text, remaining));
+        false
+    }
+}
+
+fn push_bounded_char(out: &mut String, ch: char) -> bool {
+    if out.len().saturating_add(ch.len_utf8()) <= MAX_CSS_SERIALIZED_VALUE_BYTES {
+        out.push(ch);
+        true
+    } else {
+        false
+    }
+}
+
+fn push_bounded_fmt(out: &mut String, args: std::fmt::Arguments<'_>) {
+    if out.len() >= MAX_CSS_SERIALIZED_VALUE_BYTES {
+        return;
+    }
+    let prev_len = out.len();
+    let _ = out.write_fmt(args);
+    if out.len() > MAX_CSS_SERIALIZED_VALUE_BYTES {
+        let mut end = MAX_CSS_SERIALIZED_VALUE_BYTES;
+        while end > prev_len && !out.is_char_boundary(end) {
+            end -= 1;
         }
-        ComponentValue::SimpleBlock(block) => {
-            let (open, close) = match block.kind {
-                BlockKind::Curly => ('{', '}'),
-                BlockKind::Square => ('[', ']'),
-                BlockKind::Paren => ('(', ')'),
-            };
-            out.push(open);
-            for item in &block.value {
-                serialize_component_value(item, out);
-            }
-            out.push(close);
-        }
+        out.truncate(end);
     }
 }
 
 fn serialize_token(token: &Token, out: &mut String) {
     match token {
-        Token::Ident(s) => out.push_str(s),
+        Token::Ident(s) => {
+            push_bounded_str(out, s);
+        }
         Token::Function(name) => {
-            out.push_str(name);
-            out.push('(');
+            if push_bounded_str(out, name) {
+                push_bounded_char(out, '(');
+            }
         }
         Token::AtKeyword(name) => {
-            out.push('@');
-            out.push_str(name);
+            if push_bounded_char(out, '@') {
+                push_bounded_str(out, name);
+            }
         }
         Token::Hash(name, _) => {
-            out.push('#');
-            out.push_str(name);
+            if push_bounded_char(out, '#') {
+                push_bounded_str(out, name);
+            }
         }
         Token::String(s) => {
             push_css_quoted_string(s, out);
         }
         Token::Url(u) => {
-            out.push_str("url(");
+            if !push_bounded_str(out, "url(") {
+                return;
+            }
             if u.chars()
                 .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')'))
             {
                 push_css_quoted_string(u, out);
             } else {
-                out.push_str(u);
+                push_bounded_str(out, u);
             }
-            out.push(')');
+            push_bounded_char(out, ')');
         }
-        Token::Delim(c) => out.push(*c),
+        Token::Delim(c) => {
+            push_bounded_char(out, *c);
+        }
         Token::Number(n) => {
-            let _ = write!(out, "{n}");
+            push_bounded_fmt(out, format_args!("{n}"));
         }
         Token::Percentage(n) => {
-            let _ = write!(out, "{n}%");
+            push_bounded_fmt(out, format_args!("{n}%"));
         }
         Token::Dimension(n, unit) => {
-            let _ = write!(out, "{n}{unit}");
+            push_bounded_fmt(out, format_args!("{n}"));
+            push_bounded_str(out, unit);
         }
         Token::UnicodeRange(start, end) => match (start, end) {
             (Some(s), Some(e)) if s != e => {
-                let _ = write!(out, "U+{s:X}-{e:X}");
+                push_bounded_fmt(out, format_args!("U+{s:X}-{e:X}"));
             }
             (Some(s), _) => {
-                let _ = write!(out, "U+{s:X}");
+                push_bounded_fmt(out, format_args!("U+{s:X}"));
             }
             _ => {}
         },
         Token::Whitespace => {
             if !out.ends_with(' ') {
-                out.push(' ');
+                push_bounded_char(out, ' ');
             }
         }
-        Token::Colon => out.push(':'),
-        Token::Semicolon => out.push(';'),
-        Token::Comma => out.push(','),
-        Token::OpenBracket => out.push('['),
-        Token::CloseBracket => out.push(']'),
-        Token::OpenParen => out.push('('),
-        Token::CloseParen => out.push(')'),
-        Token::OpenBrace => out.push('{'),
-        Token::CloseBrace => out.push('}'),
+        Token::Colon => {
+            push_bounded_char(out, ':');
+        }
+        Token::Semicolon => {
+            push_bounded_char(out, ';');
+        }
+        Token::Comma => {
+            push_bounded_char(out, ',');
+        }
+        Token::OpenBracket => {
+            push_bounded_char(out, '[');
+        }
+        Token::CloseBracket => {
+            push_bounded_char(out, ']');
+        }
+        Token::OpenParen => {
+            push_bounded_char(out, '(');
+        }
+        Token::CloseParen => {
+            push_bounded_char(out, ')');
+        }
+        Token::OpenBrace => {
+            push_bounded_char(out, '{');
+        }
+        Token::CloseBrace => {
+            push_bounded_char(out, '}');
+        }
         Token::Comment(_)
         | Token::BadString
         | Token::BadUrl
@@ -716,16 +825,21 @@ fn serialize_token(token: &Token, out: &mut String) {
 }
 
 fn push_css_quoted_string(s: &str, out: &mut String) {
-    out.push('"');
+    if !push_bounded_char(out, '"') {
+        return;
+    }
     for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\a "),
-            _ => out.push(ch),
+        let ok = match ch {
+            '"' => push_bounded_str(out, "\\\""),
+            '\\' => push_bounded_str(out, "\\\\"),
+            '\n' => push_bounded_str(out, "\\a "),
+            _ => push_bounded_char(out, ch),
+        };
+        if !ok {
+            return;
         }
     }
-    out.push('"');
+    push_bounded_char(out, '"');
 }
 
 /// Serializes a qualified-rule prelude into a selector string, trimming any stray leading
@@ -751,6 +865,7 @@ pub(super) fn serialize_selector_prelude(prelude: &[ComponentValue]) -> String {
 /// (ignoring `/* ... */` comments and `@` rules).
 #[must_use]
 pub fn parse_css_rules(css: &str) -> Vec<CssRule> {
+    let css = truncate_utf8(css, MAX_MEDIA_CSS_BYTES);
     let stylesheet = parse_stylesheet(css);
     let mut rules = Vec::new();
     for rule in &stylesheet.rules {
@@ -785,6 +900,7 @@ pub fn parse_stylesheet_for_media(css: &str, media: &MediaQueryContext) -> Vec<C
 /// `muskitty-css-parser`, preserving quoted strings, `data:` URLs, escapes, and `!important`.
 #[must_use]
 pub fn parse_css_declarations(decls: &str) -> Vec<(String, String)> {
+    let decls = truncate_utf8(decls, MAX_INLINE_STYLE_BYTES);
     let block = parse_a_blocks_contents(decls);
     let mut out = Vec::new();
     for item in &block.rules {

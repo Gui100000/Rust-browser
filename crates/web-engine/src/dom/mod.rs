@@ -17,7 +17,10 @@ use std::collections::BTreeMap;
 use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
 
-pub use self::css::{parse_css_declarations, parse_css_rules, parse_stylesheet_for_media};
+pub use self::css::{
+    MAX_CSS_SERIALIZED_VALUE_BYTES, MAX_CSS_VALUE_NESTING_DEPTH, MAX_INLINE_STYLE_BYTES,
+    parse_css_declarations, parse_css_rules, parse_stylesheet_for_media,
+};
 pub use self::media::{
     DEFAULT_ROOT_FONT_SIZE_PX, MAX_MEDIA_CSS_BYTES, MAX_MEDIA_NESTING_DEPTH,
     MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation, MediaQueryContext,
@@ -33,6 +36,7 @@ use self::css::{
     Combinator, ParsedCompoundSelector, ParsedSelector, SelectorIndex, apply_css_declaration,
     apply_ua_defaults, split_important_value,
 };
+use self::media::truncate_utf8;
 use self::parser::ArenaTreeSink;
 
 /// Index into [`DomDocument::nodes`].
@@ -486,7 +490,9 @@ impl DomDocument {
                 // Apply matching stylesheet rules in specificity order using indexed buckets,
                 // honoring CSS Cascade Level 4 `!important` precedence:
                 // normal stylesheet -> normal inline -> !important stylesheet -> !important inline.
-                let inline_decls = el.attr("style").map(parse_css_declarations);
+                let inline_decls = el
+                    .attr("style")
+                    .map(|raw| parse_css_declarations(truncate_utf8(raw, MAX_INLINE_STYLE_BYTES)));
 
                 if !rules.is_empty() {
                     matched.clear();

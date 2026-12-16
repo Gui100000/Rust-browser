@@ -493,3 +493,148 @@ fn visual_css_properties_cascade_and_inherit_cleanly() {
     assert_eq!(bad.border_radius, 0.0);
     assert!((bad.opacity - 1.0).abs() < f32::EPSILON);
 }
+
+/// Iteratively dismantles a deeply nested `ComponentValue` tree so dropping it in debug builds
+/// cannot overflow the test thread stack.
+fn dismantle_component_value(root: muskitty_css_parser::ComponentValue) {
+    let mut stack = vec![root];
+    while let Some(cv) = stack.pop() {
+        match cv {
+            muskitty_css_parser::ComponentValue::Function(func) => {
+                stack.extend(func.value);
+            }
+            muskitty_css_parser::ComponentValue::SimpleBlock(block) => {
+                stack.extend(block.value);
+            }
+            muskitty_css_parser::ComponentValue::PreservedToken(_) => {}
+        }
+    }
+}
+
+#[test]
+fn serialize_component_values_handles_10000_nested_functions_and_blocks_without_stack_overflow() {
+    use muskitty_css_parser::{BlockKind, ComponentValue, Function, SimpleBlock, Token};
+
+    // 10,000-level nested `calc(...)` Function tree.
+    let mut func_tree = ComponentValue::PreservedToken(Token::Ident("1px".to_owned()));
+    for _ in 0..10_000 {
+        func_tree = ComponentValue::Function(Function {
+            name: "calc".to_owned(),
+            value: vec![func_tree],
+        });
+    }
+    let serialized_func = css::serialize_component_values(std::slice::from_ref(&func_tree));
+    assert!(serialized_func.len() <= MAX_CSS_SERIALIZED_VALUE_BYTES);
+    assert!(serialized_func.starts_with("calc("));
+    assert!(serialized_func.ends_with(')'));
+    assert_eq!(
+        serialized_func.matches("calc(").count(),
+        MAX_CSS_VALUE_NESTING_DEPTH + 1
+    );
+    assert_eq!(
+        serialized_func.matches(')').count(),
+        MAX_CSS_VALUE_NESTING_DEPTH + 1
+    );
+    dismantle_component_value(func_tree);
+
+    // 10,000-level nested SimpleBlock tree alternating (), [], {}.
+    let mut block_tree = ComponentValue::PreservedToken(Token::Ident("leaf".to_owned()));
+    for i in 0..10_000 {
+        let kind = match i % 3 {
+            0 => BlockKind::Paren,
+            1 => BlockKind::Square,
+            _ => BlockKind::Curly,
+        };
+        block_tree = ComponentValue::SimpleBlock(SimpleBlock {
+            kind,
+            value: vec![block_tree],
+        });
+    }
+    let serialized_block = css::serialize_component_values(std::slice::from_ref(&block_tree));
+    assert!(serialized_block.len() <= MAX_CSS_SERIALIZED_VALUE_BYTES);
+    assert!(!serialized_block.is_empty());
+    assert!(!serialized_block.contains("leaf"));
+    dismantle_component_value(block_tree);
+}
+
+#[test]
+fn serialize_component_values_truncates_multibyte_utf8_at_byte_cap_without_panicking() {
+    use muskitty_css_parser::{ComponentValue, Token};
+
+    for prefix_len in 0..4usize {
+        let mut payload = "a".repeat(prefix_len);
+        payload.push_str(&"🚀".repeat((MAX_CSS_SERIALIZED_VALUE_BYTES / 4) + 64));
+
+        let ident_cv = ComponentValue::PreservedToken(Token::Ident(payload.clone()));
+        let serialized_ident = css::serialize_component_values(&[ident_cv]);
+        assert!(serialized_ident.len() <= MAX_CSS_SERIALIZED_VALUE_BYTES);
+        assert!(serialized_ident.len() >= MAX_CSS_SERIALIZED_VALUE_BYTES - 4);
+
+        let string_cv = ComponentValue::PreservedToken(Token::String(payload));
+        let serialized_string = css::serialize_component_values(&[string_cv]);
+        assert!(serialized_string.len() <= MAX_CSS_SERIALIZED_VALUE_BYTES);
+        assert!(serialized_string.starts_with('"'));
+    }
+}
+
+#[test]
+fn serialize_component_values_preserves_standard_calc_url_strings_and_important() {
+    let decls = parse_css_declarations(
+        r#"width: calc(100% - 24px); background-image: url("data:image/svg+xml,<svg></svg>"); content: "hello \"world\""; color: #123456 !important;"#,
+    );
+    assert_eq!(decls.len(), 4);
+    assert_eq!(
+        decls[0],
+        ("width".to_owned(), "calc(100% - 24px)".to_owned())
+    );
+    assert_eq!(
+        decls[1],
+        (
+            "background-image".to_owned(),
+            "url(\"data:image/svg+xml,<svg></svg>\")".to_owned()
+        )
+    );
+    assert_eq!(
+        decls[2],
+        ("content".to_owned(), "\"hello \\\"world\\\"\"".to_owned())
+    );
+    assert_eq!(
+        decls[3],
+        ("color".to_owned(), "#123456 !important".to_owned())
+    );
+}
+
+#[test]
+fn parse_css_declarations_and_rules_truncate_multibyte_utf8_at_limits_without_panicking() {
+    // Inline style exceeding MAX_INLINE_STYLE_BYTES with 4-byte UTF-8 straddling the boundary.
+    let prefix = "color: #112233; /* ";
+    let mut big_inline = String::with_capacity(MAX_INLINE_STYLE_BYTES + 128);
+    big_inline.push_str(prefix);
+    while big_inline.len() < MAX_INLINE_STYLE_BYTES + 16 {
+        big_inline.push('🚀');
+    }
+    big_inline.push_str(" */ border-radius: 33px;");
+
+    let decls = parse_css_declarations(&big_inline);
+    assert!(decls.iter().any(|(k, v)| k == "color" && v == "#112233"));
+    assert!(
+        !decls.iter().any(|(k, _)| k == "border-radius"),
+        "declarations past MAX_INLINE_STYLE_BYTES must be truncated"
+    );
+
+    // Stylesheet exceeding MAX_MEDIA_CSS_BYTES with 3-byte UTF-8 straddling the boundary.
+    let rule_prefix = ".before { color: #445566; } /* ";
+    let mut big_css = String::with_capacity(MAX_MEDIA_CSS_BYTES + 128);
+    big_css.push_str(rule_prefix);
+    while big_css.len() < MAX_MEDIA_CSS_BYTES + 16 {
+        big_css.push('漢');
+    }
+    big_css.push_str(" */ .after { color: #778899; }");
+
+    let rules = parse_css_rules(&big_css);
+    assert!(rules.iter().any(|r| r.selector == ".before"));
+    assert!(
+        !rules.iter().any(|r| r.selector == ".after"),
+        "rules past MAX_MEDIA_CSS_BYTES must be truncated"
+    );
+}

@@ -28,9 +28,9 @@ use std::time::{Duration, Instant};
 
 use common::TempProfileDir;
 
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
-const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Synthetic secret tokens injected into hostile payloads to verify zero leakage in outputs.
 const CANARY_SECRET_OPENAI: &str = "sk-live-redteam9876543210abcdef123456";

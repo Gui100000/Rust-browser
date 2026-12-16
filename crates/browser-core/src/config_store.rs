@@ -242,29 +242,44 @@ pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CoreE
 }
 
 fn rename_replace(from: &Path, to: &Path) -> Result<(), CoreError> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(target_os = "windows")]
-        Err(_) if to.exists() => {
-            fs::remove_file(to).map_err(|err| {
-                CoreError::ConfigError(format!(
-                    "failed to replace existing file '{}': {err}",
-                    to.display()
-                ))
-            })?;
-            fs::rename(from, to).map_err(|err| {
-                CoreError::ConfigError(format!(
-                    "failed to move '{}' into '{}': {err}",
-                    from.display(),
-                    to.display()
-                ))
-            })
+    #[cfg(target_os = "windows")]
+    {
+        const MAX_ATTEMPTS: usize = 5;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if to.exists() && fs::remove_file(to).is_ok() {
+                        match fs::rename(from, to) {
+                            Ok(()) => return Ok(()),
+                            Err(retry_err) => last_err = Some(retry_err),
+                        }
+                    } else {
+                        last_err = Some(err);
+                    }
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
         }
-        Err(err) => Err(CoreError::ConfigError(format!(
+        let err = last_err.unwrap_or_else(|| std::io::Error::other("unknown Windows rename error"));
+        Err(CoreError::ConfigError(format!(
             "failed to atomically rename '{}' to '{}': {err}",
             from.display(),
             to.display()
-        ))),
+        )))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to).map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to atomically rename '{}' to '{}': {err}",
+                from.display(),
+                to.display()
+            ))
+        })
     }
 }
 
@@ -310,6 +325,7 @@ pub fn create_atomic_backup(source: &Path) -> Result<PathBuf, CoreError> {
                 source.display()
             ))
         })?;
+        drop(src);
         if copied != expected_len {
             return Err(CoreError::ConfigError(format!(
                 "pre-upgrade backup size mismatch for '{}' (expected {expected_len} bytes, copied {copied})",

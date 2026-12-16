@@ -526,7 +526,10 @@ fn configure_desktop_subsystems(
 #[cfg(feature = "persistence")]
 fn is_redb_lock_contention(err: &browser_core::CoreError) -> bool {
     let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("already open") || msg.contains("locked")
+    msg.contains("already open")
+        || msg.contains("locked")
+        || msg.contains("sharing violation")
+        || msg.contains("cannot access the file")
 }
 
 #[cfg(feature = "persistence")]
@@ -536,15 +539,34 @@ fn attach_redb_stores_with_retry(
     tabs_path: &Path,
     explicit_profile_dir: bool,
 ) -> Result<(BrowserApp, bool), String> {
-    let max_attempts = if explicit_profile_dir { 1 } else { 5 };
-    for attempt in 0..max_attempts {
+    if explicit_profile_dir {
+        let audit_sink = browser_core::RedbAuditSink::open(audit_path).map_err(|err| {
+            format!(
+                "failed to open profile audit store '{}': {err}",
+                audit_path.display()
+            )
+        })?;
+        app = app.with_audit_sink(Box::new(audit_sink));
+        app = app
+            .with_redb_tab_manager(tabs_path, "desktop-profile")
+            .map_err(|err| {
+                format!(
+                    "failed to open profile tab store '{}': {err}",
+                    tabs_path.display()
+                )
+            })?;
+        return Ok((app, true));
+    }
+
+    const MAX_ATTEMPTS: usize = 5;
+    for attempt in 0..MAX_ATTEMPTS {
         match browser_core::RedbAuditSink::open(audit_path) {
             Ok(audit_sink) => {
                 app = app.with_audit_sink(Box::new(audit_sink));
                 break;
             }
-            Err(err) if !explicit_profile_dir && is_redb_lock_contention(&err) => {
-                if attempt + 1 < max_attempts {
+            Err(err) if is_redb_lock_contention(&err) => {
+                if attempt + 1 < MAX_ATTEMPTS {
                     thread::sleep(Duration::from_millis(25));
                     continue;
                 }
@@ -563,7 +585,7 @@ fn attach_redb_stores_with_retry(
         }
     }
 
-    for attempt in 0..max_attempts {
+    for attempt in 0..MAX_ATTEMPTS {
         match browser_core::RedbTabManager::open(tabs_path, "desktop-profile") {
             Ok(manager) => {
                 drop(manager);
@@ -577,8 +599,8 @@ fn attach_redb_stores_with_retry(
                     })?;
                 return Ok((app, true));
             }
-            Err(err) if !explicit_profile_dir && is_redb_lock_contention(&err) => {
-                if attempt + 1 < max_attempts {
+            Err(err) if is_redb_lock_contention(&err) => {
+                if attempt + 1 < MAX_ATTEMPTS {
                     thread::sleep(Duration::from_millis(25));
                     continue;
                 }

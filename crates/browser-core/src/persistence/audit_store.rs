@@ -91,10 +91,14 @@ impl RedbAuditSink {
         let mut detected_version = if path.exists() {
             match redb::ReadOnlyDatabase::open(path) {
                 Ok(ro_db) => {
-                    let read_txn = ro_db.begin_read().map_err(|err| {
-                        CoreError::ConfigError(format!("failed to begin audit read: {err}"))
-                    })?;
-                    read_audit_schema_version(&read_txn)?
+                    let version = {
+                        let read_txn = ro_db.begin_read().map_err(|err| {
+                            CoreError::ConfigError(format!("failed to begin audit read: {err}"))
+                        })?;
+                        read_audit_schema_version(&read_txn)?
+                    };
+                    let _ = ro_db.close();
+                    version
                 }
                 Err(redb::DatabaseError::RepairAborted) => {
                     needs_post_open_check = true;

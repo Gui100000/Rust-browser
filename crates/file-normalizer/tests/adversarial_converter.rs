@@ -624,6 +624,142 @@ fn json_csv_handles_nested_json_empty_inputs_and_rejects_malformed_or_ragged_inp
     ));
 }
 
+#[test]
+fn sparse_json_and_csv_amplification_payloads_reject_without_oom() {
+    let converter = BidirectionalFormatConverter::new();
+
+    // 1. Sparse Json -> Csv near MAX_CSV_ROWS (100,000) x MAX_CSV_COLUMNS (1,024):
+    //    First object declares 1,024 columns, remaining 99,999 objects are `{}`.
+    //    Payload is ~315 KiB, while dense expansion would exceed 102M cells (>102 MiB).
+    let mut sparse_json = String::with_capacity(400_000);
+    sparse_json.push_str("[{");
+    for col in 0..1_024 {
+        if col > 0 {
+            sparse_json.push(',');
+        }
+        sparse_json.push_str(&format!("\"c{col}\":\"\""));
+    }
+    sparse_json.push('}');
+    for _ in 1..100_000 {
+        sparse_json.push_str(",{}");
+    }
+    sparse_json.push(']');
+
+    let json_req = ConversionRequest::new(
+        MediaFormat::Json,
+        MediaFormat::Csv,
+        sparse_json.into_bytes(),
+    );
+    assert!(
+        matches!(
+            converter.convert(&json_req),
+            Err(ConversionError::OutputTooLarge { actual, max })
+                if actual > max && max == file_normalizer::MAX_CONVERSION_OUTPUT_BYTES
+        ),
+        "sparse 100k x 1024 Json -> Csv must reject with OutputTooLarge without OOM"
+    );
+
+    // 2. Sparse Csv -> Json near MAX_CSV_ROWS (100,000) x MAX_CSV_COLUMNS (1,024):
+    //    1,024-column header + 99,999 short ragged rows (`x`).
+    //    Payload is ~205 KiB, while dense JSON expansion would exceed 1 GiB.
+    let mut sparse_csv = String::with_capacity(256_000);
+    for col in 0..1_024 {
+        if col > 0 {
+            sparse_csv.push(',');
+        }
+        sparse_csv.push_str(&format!("c{col}"));
+    }
+    sparse_csv.push('\n');
+    for _ in 1..100_000 {
+        sparse_csv.push_str("x\n");
+    }
+
+    let csv_req =
+        ConversionRequest::new(MediaFormat::Csv, MediaFormat::Json, sparse_csv.into_bytes());
+    assert!(
+        matches!(
+            converter.convert(&csv_req),
+            Err(ConversionError::OutputTooLarge { actual, max })
+                if actual > max && max == file_normalizer::MAX_CONVERSION_OUTPUT_BYTES
+        ),
+        "sparse 100k x 1024 Csv -> Json must reject with OutputTooLarge without OOM"
+    );
+
+    // 3. Mid-stream BoundedWriter rejection for Json -> Csv where the O(1) lower bound passes
+    //    (4 rows * 3 bytes = 12 <= 128), but cell values exceed max_output_bytes.
+    let tight_output = BidirectionalFormatConverter::with_limits(ConversionLimits {
+        max_output_bytes: 128,
+        ..ConversionLimits::default()
+    });
+    let wide_cell = "A".repeat(80);
+    let mid_stream_json = serde_json::json!([
+        {"a": wide_cell, "b": "1"},
+        {"a": wide_cell, "b": "2"},
+        {"a": wide_cell, "b": "3"},
+        {"a": wide_cell, "b": "4"}
+    ]);
+    let mid_stream_req = ConversionRequest::new(
+        MediaFormat::Json,
+        MediaFormat::Csv,
+        serde_json::to_vec(&mid_stream_json).expect("serialize JSON"),
+    );
+    assert!(matches!(
+        tight_output.convert(&mid_stream_req),
+        Err(ConversionError::OutputTooLarge { actual, max: 128 }) if actual > 128
+    ));
+}
+
+#[test]
+fn csv_json_regression_duplicate_headers_empty_objects_ragged_rows_and_byte_parity() {
+    let converter = BidirectionalFormatConverter::new();
+
+    // 1. Empty JSON object arrays (`[{}]`, `[{}, {}]`) return empty CSV even with tiny max_output_bytes.
+    let zero_out = BidirectionalFormatConverter::with_limits(ConversionLimits {
+        max_output_bytes: 0,
+        ..ConversionLimits::default()
+    });
+    for payload in [b"[]".as_slice(), b"[{}]".as_slice(), b"[{},{}]".as_slice()] {
+        let res = zero_out
+            .convert(&ConversionRequest::new(
+                MediaFormat::Json,
+                MediaFormat::Csv,
+                payload.to_vec(),
+            ))
+            .expect("empty array or empty objects must return empty CSV");
+        assert!(res.output_bytes.is_empty());
+    }
+
+    // 2. Duplicate CSV headers resolve to the last column value in sorted key order,
+    //    including when a short ragged row omits the trailing duplicate column.
+    let dup_csv = "z,a,z,m\nfirst_z,val_a,last_z,val_m\nonly_first_z,val_a2\n";
+    let dup_res = converter
+        .convert(&ConversionRequest::new(
+            MediaFormat::Csv,
+            MediaFormat::Json,
+            dup_csv.as_bytes().to_vec(),
+        ))
+        .expect("duplicate CSV headers must convert cleanly");
+
+    // Exact byte-for-byte parity with BTreeMap-backed serde_json::Map serialization.
+    let expected_bytes =
+        br#"[{"a":"val_a","m":"val_m","z":"last_z"},{"a":"val_a2","m":"","z":""}]"#;
+    assert_eq!(
+        dup_res.output_bytes.as_slice(),
+        expected_bytes.as_slice(),
+        "streamed Csv -> Json must match exact byte-for-byte sorted-key JSON output"
+    );
+
+    // 3. Header-only CSV returns empty JSON array `[]`.
+    let header_only = converter
+        .convert(&ConversionRequest::new(
+            MediaFormat::Csv,
+            MediaFormat::Json,
+            b"col_b,col_a\n".to_vec(),
+        ))
+        .expect("header-only CSV returns empty JSON array");
+    assert_eq!(header_only.output_bytes, b"[]");
+}
+
 // ===========================================================================
 // 4. RawRgba <-> Ppm <-> Png Pixel Fidelity & Image Bomb Defenses
 // ===========================================================================

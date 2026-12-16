@@ -31,6 +31,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   desktop-artifacts:
@@ -68,9 +69,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${INCLUDE_GUI_WGPU}" = "false" ]; then
-            features="desktop-profiles,wasmi,net,persistence,desktop-keyring,media"
+            features="desktop-profiles,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"
           else
-            features="desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media"
+            features="desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"
           fi
 
           if [ "${BUILD_PROFILE}" = "debug" ]; then
@@ -470,14 +471,15 @@ jobs:
       - name: Validate C99 FFI header
         run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
 
-      - name: Build host Linux staticlib (--no-default-features --release)
-        run: cargo build -p browser-app-ffi --no-default-features --release
+      - name: Build host Linux staticlib (--no-default-features --features MOBILE_FFI_FEATURES --release)
+        shell: bash
+        run: cargo build -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release
 
-      - name: Check and build Android ARM64 FFI library (--no-default-features --release)
+      - name: Check and build Android ARM64 FFI library (--no-default-features --features MOBILE_FFI_FEATURES --release)
         shell: bash
         run: |
           set -euo pipefail
-          cargo check -p browser-app-ffi --no-default-features --target aarch64-linux-android
+          cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target aarch64-linux-android
 
           ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           android_linker=""
@@ -488,10 +490,10 @@ jobs:
           if [ -n "${android_linker}" ] && [ -x "${android_linker}" ]; then
             echo "Building Android ARM64 staticlib + cdylib with NDK linker: ${android_linker}"
             CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${android_linker}" \
-              cargo build -p browser-app-ffi --no-default-features --release --target aarch64-linux-android
+              cargo build -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release --target aarch64-linux-android
           else
             echo "Android NDK linker not found on runner; building Android ARM64 staticlib via cargo rustc"
-            cargo rustc -p browser-app-ffi --no-default-features --release --target aarch64-linux-android --lib --crate-type staticlib
+            cargo rustc -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release --target aarch64-linux-android --lib --crate-type staticlib
           fi
 
       - name: Stage Android and Linux host FFI outputs
@@ -538,15 +540,16 @@ jobs:
       - name: Validate C99 FFI header
         run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
 
-      - name: Build host macOS staticlib (--no-default-features --release)
-        run: cargo build -p browser-app-ffi --no-default-features --release
+      - name: Build host macOS staticlib (--no-default-features --features MOBILE_FFI_FEATURES --release)
+        shell: bash
+        run: cargo build -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release
 
-      - name: Check and build iOS ARM64 staticlib (--no-default-features --release)
+      - name: Check and build iOS ARM64 staticlib (--no-default-features --features MOBILE_FFI_FEATURES --release)
         shell: bash
         run: |
           set -euo pipefail
-          cargo check -p browser-app-ffi --no-default-features --target aarch64-apple-ios
-          cargo rustc -p browser-app-ffi --no-default-features --release --target aarch64-apple-ios --lib --crate-type staticlib
+          cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target aarch64-apple-ios
+          cargo rustc -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release --target aarch64-apple-ios --lib --crate-type staticlib
 
       - name: Stage iOS and macOS host FFI outputs
         shell: bash

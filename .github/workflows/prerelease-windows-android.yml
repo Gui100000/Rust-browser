@@ -41,6 +41,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   validate-manifest:
@@ -740,11 +741,11 @@ jobs:
       - name: Validate C99 FFI header
         run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
 
-      - name: Build Android ARM64 FFI shared library (--no-default-features --features net,vector-render,layout --release)
+      - name: Build Android ARM64 FFI shared library (--no-default-features --features MOBILE_FFI_FEATURES --release)
         shell: bash
         run: |
           set -euo pipefail
-          cargo check -p browser-app-ffi --no-default-features --features net,vector-render,layout --target aarch64-linux-android
+          cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target aarch64-linux-android
 
           ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           android_linker=""
@@ -759,7 +760,7 @@ jobs:
 
           echo "Building Android ARM64 staticlib + cdylib with NDK linker: ${android_linker}"
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${android_linker}" \
-            cargo build -p browser-app-ffi --no-default-features --features net,vector-render,layout --release --target aarch64-linux-android
+            cargo build -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release --target aarch64-linux-android
 
           so_path="target/aarch64-linux-android/release/libbrowser_app_ffi.so"
           if [ ! -s "${so_path}" ]; then
@@ -1098,6 +1099,7 @@ jobs:
           version = os.environ["VERSION"]
           version_code = os.environ["ANDROID_VERSION_CODE"]
           target_sha = os.environ["TARGET_SHA"]
+          mobile_ffi_features = os.environ["MOBILE_FFI_FEATURES"]
           release_signed = os.environ.get("RELEASE_SIGNED", "false").lower() == "true"
           cert_sha256 = os.environ.get("SIGNING_CERT_SHA256", "").strip()
           debug_apk = f"rust-browser-{version}-android-arm64-debug.apk"
@@ -1128,6 +1130,7 @@ jobs:
               f"- **Package:** `dev.rustbrowser`\n"
               f"- **ABI:** `arm64-v8a`\n"
               f"- **Android SDK:** `minSdk 26` (Android 8.0+), `targetSdk 35`\n"
+              f"- **Enabled FFI Cargo Features:** `{mobile_ffi_features}`\n"
               f"{cert_line}\n"
               f"### Which APK to Install\n\n"
               f"{apk_bullets}\n\n"

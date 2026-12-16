@@ -13,6 +13,8 @@ env:
   CARGO_ABOUT_VERSION: "0.9.3"
   CARGO_CYCLONEDX_VERSION: "0.5.10"
   DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"
+  DESKTOP_FFI_FEATURES: "desktop-profiles,vector-render,layout,js,persistence,adblock,wasmi,updater"
+  MOBILE_FFI_FEATURES: "vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   build:
@@ -72,10 +74,12 @@ jobs:
 
       - name: Build browser-app release binary and browser-app-ffi libraries
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo build --release --target ${{ matrix.target }} -p browser-app --features "$DESKTOP_FEATURES"
-          cargo build --release --target ${{ matrix.target }} -p browser-app-ffi --no-default-features
+          cargo build --release --target "$TARGET" -p browser-app --features "$DESKTOP_FEATURES"
+          cargo build --release --target "$TARGET" -p browser-app-ffi --no-default-features --features "$DESKTOP_FFI_FEATURES"
 
       - name: Install compliance tools
         shell: bash
@@ -366,9 +370,600 @@ jobs:
             dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive_ext }}
             dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
 
+  mobile-ffi-android:
+    name: Build Mobile FFI (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-linux-android
+
+      - name: Validate C99 FFI header
+        run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
+
+      - name: Build Android ARM64 FFI libraries (--no-default-features --features MOBILE_FFI_FEATURES --release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target aarch64-linux-android
+
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          android_linker=""
+          if [ -n "${ndk_dir}" ] && [ -d "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            android_linker="$(ls "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin"/aarch64-linux-android*-clang 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -z "${android_linker}" ] || [ ! -x "${android_linker}" ]; then
+            echo "ERROR: Android NDK aarch64-linux-android clang linker not found on runner" >&2
+            exit 1
+          fi
+
+          echo "Building Android ARM64 staticlib + cdylib with NDK linker: ${android_linker}"
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${android_linker}" \
+            cargo build -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release --target aarch64-linux-android
+
+          for lib in \
+            target/aarch64-linux-android/release/libbrowser_app_ffi.a \
+            target/aarch64-linux-android/release/libbrowser_app_ffi.so; do
+            if [ ! -s "${lib}" ]; then
+              echo "ERROR: Expected Android FFI library not found or empty at ${lib}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Install compliance tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked --version "$CARGO_ABOUT_VERSION" --features cli cargo-about
+          cargo install --locked --version "$CARGO_CYCLONEDX_VERSION" cargo-cyclonedx
+
+      - name: Generate third-party notices and SBOM (Android FFI)
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: aarch64-linux-android
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          cargo about generate \
+            --locked \
+            --fail \
+            --config about.toml \
+            --manifest-path crates/browser-app-ffi/Cargo.toml \
+            --no-default-features \
+            --features "$MOBILE_FFI_FEATURES" \
+            --target "$TARGET" \
+            -o dist/THIRD_PARTY_LICENSES.txt \
+            about.hbs
+
+          cargo cyclonedx \
+            --manifest-path crates/browser-app-ffi/Cargo.toml \
+            --no-default-features \
+            --features "$MOBILE_FFI_FEATURES" \
+            --format json \
+            --spec-version 1.5 \
+            --describe crate \
+            --target "$TARGET"
+
+          sbom_path="dist/rust-browser-${TAG}-${TARGET}-ffi.cdx.json"
+          mv crates/browser-app-ffi/browser-app-ffi.cdx.json "$sbom_path"
+
+          python3 - "$TARGET" "$sbom_path" <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          target = sys.argv[1]
+          sbom_path = pathlib.Path(sys.argv[2])
+          mobile_features = os.environ["MOBILE_FFI_FEATURES"]
+
+          sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+          if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
+              raise SystemExit(f"Invalid or empty CycloneDX SBOM: {sbom_path}")
+
+          component_names = {
+              comp.get("name", "")
+              for comp in sbom.get("components", [])
+              if isinstance(comp, dict)
+          }
+          expected = ["vello_cpu", "taffy", "boa_engine", "redb", "adblock", "wasmi"]
+          missing = [c for c in expected if c not in component_names]
+          if missing:
+              raise SystemExit(f"ERROR: Mobile SBOM {sbom_path} missing expected crates: {missing}")
+          if "rustls-rustcrypto" in component_names:
+              raise SystemExit(f"ERROR: ADR 0005 violation — rustls-rustcrypto found in tagged release SBOM {sbom_path}")
+
+          licenses_path = pathlib.Path("dist/THIRD_PARTY_LICENSES.txt")
+          if not licenses_path.is_file() or licenses_path.stat().st_size == 0:
+              raise SystemExit(f"Missing or empty license notice file: {licenses_path}")
+
+          meta = json.loads(
+              subprocess.check_output(
+                  [
+                      "cargo",
+                      "metadata",
+                      "--manifest-path",
+                      "crates/browser-app-ffi/Cargo.toml",
+                      "--no-default-features",
+                      "--features",
+                      mobile_features,
+                      "--format-version",
+                      "1",
+                      "--locked",
+                      "--filter-platform",
+                      target,
+                  ],
+                  text=True,
+              )
+          )
+
+          packages = {p["id"]: p for p in meta["packages"]}
+          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+          root_ids = [p["id"] for p in meta["packages"] if p["name"] == "browser-app-ffi"]
+          if len(root_ids) != 1:
+              raise SystemExit(f"Expected 1 browser-app-ffi package, found {len(root_ids)}")
+
+          visited = set()
+          stack = list(root_ids)
+          while stack:
+              pid = stack.pop()
+              if pid in visited:
+                  continue
+              visited.add(pid)
+              node = nodes.get(pid)
+              if not node:
+                  continue
+              for dep in node.get("deps", []):
+                  kinds = dep.get("dep_kinds", [])
+                  if kinds and all(k.get("kind") == "dev" for k in kinds):
+                      continue
+                  stack.append(dep["pkg"])
+
+          sections = []
+          for pid in sorted(visited, key=lambda i: (packages[i]["name"], packages[i]["version"])):
+              pkg = packages[pid]
+              if pkg.get("source") is None:
+                  continue
+              pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
+              if not pkg_dir.is_dir():
+                  continue
+              notice_files = sorted(
+                  p for p in pkg_dir.iterdir()
+                  if p.is_file() and p.name.upper().startswith("NOTICE")
+              )
+              for notice in notice_files:
+                  text = notice.read_text(encoding="utf-8", errors="replace").strip()
+                  if text:
+                      sections.append(
+                          "================================================================================\n"
+                          f"Package: {pkg['name']} {pkg['version']} ({notice.name})\n"
+                          "--------------------------------------------------------------------------------\n"
+                          f"{text}\n"
+                      )
+
+          header = (
+              "THIRD-PARTY NOTICES\n"
+              "===================\n\n"
+              "This file collects upstream NOTICE files from third-party dependencies\n"
+              "included in Rust-browser (browser-app-ffi).\n\n"
+          )
+          body = (
+              "\n".join(sections)
+              if sections
+              else "No upstream NOTICE files were found in third-party dependencies.\n"
+          )
+          pathlib.Path("dist/NOTICE").write_text(header + body, encoding="utf-8")
+          PY
+
+      - name: Package Android FFI release archive and stage for APK
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          stage_dir="dist/rust-browser-${TAG}-aarch64-linux-android-ffi"
+          mkdir -p "$stage_dir/include" "$stage_dir/lib/android-aarch64"
+          cp crates/browser-app-ffi/include/browser_app_ffi.h "$stage_dir/include/"
+          cp target/aarch64-linux-android/release/libbrowser_app_ffi.a "$stage_dir/lib/android-aarch64/"
+          cp target/aarch64-linux-android/release/libbrowser_app_ffi.so "$stage_dir/lib/android-aarch64/"
+          cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
+          tar -C dist -czf "dist/rust-browser-${TAG}-aarch64-linux-android-ffi.tar.gz" "rust-browser-${TAG}-aarch64-linux-android-ffi"
+
+          apk_stage="dist/staging-mobile-ffi-android"
+          mkdir -p "$apk_stage"
+          cp target/aarch64-linux-android/release/libbrowser_app_ffi.so "$apk_stage/"
+          cp dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$apk_stage/"
+          cp "dist/rust-browser-${TAG}-aarch64-linux-android-ffi.cdx.json" "$apk_stage/android-ffi.cdx.json"
+
+      - name: Upload Android FFI release artifact and SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-aarch64-linux-android-ffi
+          path: |
+            dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi.cdx.json
+
+      - name: Upload Android FFI staging artifact for APK job
+        uses: actions/upload-artifact@v7
+        with:
+          name: staging-mobile-ffi-android
+          path: dist/staging-mobile-ffi-android
+          retention-days: 1
+
+  mobile-ffi-ios:
+    name: Build Mobile FFI (aarch64-apple-ios)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Validate C99 FFI header
+        run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
+
+      - name: Build iOS ARM64 FFI staticlib (--no-default-features --features MOBILE_FFI_FEATURES --release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target aarch64-apple-ios
+          cargo rustc -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release --target aarch64-apple-ios --lib --crate-type staticlib
+          if [ ! -s target/aarch64-apple-ios/release/libbrowser_app_ffi.a ]; then
+            echo "ERROR: Expected iOS FFI staticlib not found or empty" >&2
+            exit 1
+          fi
+
+      - name: Install compliance tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked --version "$CARGO_ABOUT_VERSION" --features cli cargo-about
+          cargo install --locked --version "$CARGO_CYCLONEDX_VERSION" cargo-cyclonedx
+
+      - name: Generate third-party notices and SBOM (iOS FFI)
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: aarch64-apple-ios
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          cargo about generate \
+            --locked \
+            --fail \
+            --config about.toml \
+            --manifest-path crates/browser-app-ffi/Cargo.toml \
+            --no-default-features \
+            --features "$MOBILE_FFI_FEATURES" \
+            --target "$TARGET" \
+            -o dist/THIRD_PARTY_LICENSES.txt \
+            about.hbs
+
+          cargo cyclonedx \
+            --manifest-path crates/browser-app-ffi/Cargo.toml \
+            --no-default-features \
+            --features "$MOBILE_FFI_FEATURES" \
+            --format json \
+            --spec-version 1.5 \
+            --describe crate \
+            --target "$TARGET"
+
+          sbom_path="dist/rust-browser-${TAG}-${TARGET}-ffi.cdx.json"
+          mv crates/browser-app-ffi/browser-app-ffi.cdx.json "$sbom_path"
+
+          python3 - "$TARGET" "$sbom_path" <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          target = sys.argv[1]
+          sbom_path = pathlib.Path(sys.argv[2])
+          mobile_features = os.environ["MOBILE_FFI_FEATURES"]
+
+          sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+          if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
+              raise SystemExit(f"Invalid or empty CycloneDX SBOM: {sbom_path}")
+
+          component_names = {
+              comp.get("name", "")
+              for comp in sbom.get("components", [])
+              if isinstance(comp, dict)
+          }
+          expected = ["vello_cpu", "taffy", "boa_engine", "redb", "adblock", "wasmi"]
+          missing = [c for c in expected if c not in component_names]
+          if missing:
+              raise SystemExit(f"ERROR: Mobile SBOM {sbom_path} missing expected crates: {missing}")
+          if "rustls-rustcrypto" in component_names:
+              raise SystemExit(f"ERROR: ADR 0005 violation — rustls-rustcrypto found in tagged release SBOM {sbom_path}")
+
+          licenses_path = pathlib.Path("dist/THIRD_PARTY_LICENSES.txt")
+          if not licenses_path.is_file() or licenses_path.stat().st_size == 0:
+              raise SystemExit(f"Missing or empty license notice file: {licenses_path}")
+
+          meta = json.loads(
+              subprocess.check_output(
+                  [
+                      "cargo",
+                      "metadata",
+                      "--manifest-path",
+                      "crates/browser-app-ffi/Cargo.toml",
+                      "--no-default-features",
+                      "--features",
+                      mobile_features,
+                      "--format-version",
+                      "1",
+                      "--locked",
+                      "--filter-platform",
+                      target,
+                  ],
+                  text=True,
+              )
+          )
+
+          packages = {p["id"]: p for p in meta["packages"]}
+          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+          root_ids = [p["id"] for p in meta["packages"] if p["name"] == "browser-app-ffi"]
+          if len(root_ids) != 1:
+              raise SystemExit(f"Expected 1 browser-app-ffi package, found {len(root_ids)}")
+
+          visited = set()
+          stack = list(root_ids)
+          while stack:
+              pid = stack.pop()
+              if pid in visited:
+                  continue
+              visited.add(pid)
+              node = nodes.get(pid)
+              if not node:
+                  continue
+              for dep in node.get("deps", []):
+                  kinds = dep.get("dep_kinds", [])
+                  if kinds and all(k.get("kind") == "dev" for k in kinds):
+                      continue
+                  stack.append(dep["pkg"])
+
+          sections = []
+          for pid in sorted(visited, key=lambda i: (packages[i]["name"], packages[i]["version"])):
+              pkg = packages[pid]
+              if pkg.get("source") is None:
+                  continue
+              pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
+              if not pkg_dir.is_dir():
+                  continue
+              notice_files = sorted(
+                  p for p in pkg_dir.iterdir()
+                  if p.is_file() and p.name.upper().startswith("NOTICE")
+              )
+              for notice in notice_files:
+                  text = notice.read_text(encoding="utf-8", errors="replace").strip()
+                  if text:
+                      sections.append(
+                          "================================================================================\n"
+                          f"Package: {pkg['name']} {pkg['version']} ({notice.name})\n"
+                          "--------------------------------------------------------------------------------\n"
+                          f"{text}\n"
+                      )
+
+          header = (
+              "THIRD-PARTY NOTICES\n"
+              "===================\n\n"
+              "This file collects upstream NOTICE files from third-party dependencies\n"
+              "included in Rust-browser (browser-app-ffi).\n\n"
+          )
+          body = (
+              "\n".join(sections)
+              if sections
+              else "No upstream NOTICE files were found in third-party dependencies.\n"
+          )
+          pathlib.Path("dist/NOTICE").write_text(header + body, encoding="utf-8")
+          PY
+
+      - name: Package iOS FFI release archive
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          stage_dir="dist/rust-browser-${TAG}-aarch64-apple-ios-ffi"
+          mkdir -p "$stage_dir/include" "$stage_dir/lib/ios-aarch64"
+          cp crates/browser-app-ffi/include/browser_app_ffi.h "$stage_dir/include/"
+          cp target/aarch64-apple-ios/release/libbrowser_app_ffi.a "$stage_dir/lib/ios-aarch64/"
+          cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
+          tar -C dist -czf "dist/rust-browser-${TAG}-aarch64-apple-ios-ffi.tar.gz" "rust-browser-${TAG}-aarch64-apple-ios-ffi"
+
+      - name: Upload iOS FFI release artifact and SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-aarch64-apple-ios-ffi
+          path: |
+            dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi.cdx.json
+
+  android-apk:
+    name: Build Android APK (arm64-v8a)
+    needs: mobile-ffi-android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Android FFI staging artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: staging-mobile-ffi-android
+          path: dist/staging-mobile-ffi-android
+
+      - name: Stage libbrowser_app_ffi.so into Android jniLibs
+        shell: bash
+        run: |
+          set -euo pipefail
+          so_src="dist/staging-mobile-ffi-android/libbrowser_app_ffi.so"
+          if [ ! -s "${so_src}" ]; then
+            echo "ERROR: Missing or empty Android FFI shared library at ${so_src}" >&2
+            exit 1
+          fi
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp "${so_src}" android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          validate-wrappers: true
+
+      - name: Ensure Android SDK 35, Build-Tools, and CMake are installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="${sdk_root}"
+          export ANDROID_SDK_ROOT="${sdk_root}"
+          echo "ANDROID_HOME=${sdk_root}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${sdk_root}" >> "$GITHUB_ENV"
+
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -n "${ndk_dir}" ] && [ -d "${ndk_dir}" ]; then
+            echo "ANDROID_NDK_HOME=${ndk_dir}" >> "$GITHUB_ENV"
+          fi
+
+          sdkmanager_bin="$(command -v sdkmanager || ls "${sdk_root}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -n "${sdkmanager_bin}" ] && [ -x "${sdkmanager_bin}" ]; then
+            yes | "${sdkmanager_bin}" --sdk_root="${sdk_root}" --licenses >/dev/null || true
+            missing_pkgs=()
+            [ -d "${sdk_root}/platforms/android-35" ] || missing_pkgs+=("platforms;android-35")
+            [ -d "${sdk_root}/build-tools/35.0.0" ] || missing_pkgs+=("build-tools;35.0.0")
+            [ -d "${sdk_root}/cmake/3.22.1" ] || missing_pkgs+=("cmake;3.22.1")
+            if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+              echo "Installing missing Android SDK packages: ${missing_pkgs[*]}"
+              "${sdkmanager_bin}" --sdk_root="${sdk_root}" "${missing_pkgs[@]}"
+            fi
+          fi
+
+      - name: Build Android APKs (debug-signed + unsigned release)
+        shell: bash
+        working-directory: android
+        run: |
+          set -euo pipefail
+          max_attempts=3
+          delay=15
+          for attempt in $(seq 1 "${max_attempts}"); do
+            echo "Gradle APK build attempt ${attempt}/${max_attempts}..."
+            if ./gradlew --no-daemon --max-workers=2 assembleDebug assembleRelease; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Gradle build attempt ${attempt} failed; retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "ERROR: Gradle APK build failed after ${max_attempts} attempts" >&2
+          exit 1
+
+      - name: Verify APK archive structure and aapt2 metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          debug_apk="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "${debug_apk}" ]; then
+            echo "ERROR: Expected debug APK not found or empty at ${debug_apk}" >&2
+            exit 1
+          fi
+
+          python3 - "${debug_apk}" <<'PY'
+          import sys
+          import zipfile
+
+          apk_path = sys.argv[1]
+          required = [
+              "AndroidManifest.xml",
+              "classes.dex",
+              "lib/arm64-v8a/libbrowser_app_ffi.so",
+              "lib/arm64-v8a/libbrowser_jni.so",
+          ]
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              infos = {info.filename: info for info in zf.infolist()}
+              for entry in required:
+                  if entry not in infos:
+                      raise SystemExit(f"ERROR: Missing required APK entry: {entry}")
+                  if infos[entry].file_size <= 0:
+                      raise SystemExit(f"ERROR: APK entry is empty: {entry}")
+          PY
+
+          aapt2_bin="$(ls "${ANDROID_HOME}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${aapt2_bin}" ] || [ ! -x "${aapt2_bin}" ]; then
+            echo "ERROR: aapt2 not found under ${ANDROID_HOME}/build-tools" >&2
+            exit 1
+          fi
+          badging="$("${aapt2_bin}" dump badging "${debug_apk}")"
+          echo "${badging}" | grep -q "package: name='dev.rustbrowser'"
+          echo "${badging}" | grep -Eq "(minSdkVersion|sdkVersion):'26'"
+          echo "${badging}" | grep -q "targetSdkVersion:'35'"
+          echo "${badging}" | grep -q "arm64-v8a"
+
+      - name: Package Android APK release archive and matching SBOM
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          stage_dir="dist/rust-browser-${TAG}-android-arm64-apk"
+          rm -rf "${stage_dir}"
+          mkdir -p "${stage_dir}"
+
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            "${stage_dir}/rust-browser-${TAG}-android-arm64-debug.apk"
+
+          release_apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ -s "${release_apk}" ]; then
+            cp "${release_apk}" \
+              "${stage_dir}/rust-browser-${TAG}-android-arm64-release-unsigned.apk"
+          fi
+
+          cp LICENSE README.md \
+            dist/staging-mobile-ffi-android/THIRD_PARTY_LICENSES.txt \
+            dist/staging-mobile-ffi-android/NOTICE \
+            "${stage_dir}/"
+
+          tar -C dist -czf "dist/rust-browser-${TAG}-android-arm64-apk.tar.gz" "rust-browser-${TAG}-android-arm64-apk"
+          cp dist/staging-mobile-ffi-android/android-ffi.cdx.json \
+            "dist/rust-browser-${TAG}-android-arm64-apk.cdx.json"
+
+      - name: Upload Android APK release artifact and SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-android-arm64-apk
+          path: |
+            dist/rust-browser-${{ github.ref_name }}-android-arm64-apk.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-android-arm64-apk.cdx.json
+
   release:
     name: Create GitHub Release
-    needs: build
+    needs:
+      - build
+      - mobile-ffi-android
+      - mobile-ffi-ios
+      - android-apk
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

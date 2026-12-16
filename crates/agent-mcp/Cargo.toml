@@ -21,6 +21,7 @@ wasmi = ["web-engine/wasmi"]
 [dependencies]
 browser-core.workspace = true
 file-normalizer.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

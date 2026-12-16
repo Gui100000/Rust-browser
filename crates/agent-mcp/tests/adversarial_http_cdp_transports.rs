@@ -1458,3 +1458,543 @@ fn cdp_governed_commands_ssrf_taint_and_secret_redaction() {
     );
     assert!(err_str.contains("[REDACTED]"));
 }
+
+// =============================================================================
+// 3. Pool Starvation, Liveness, Cross-Port Origin, and CSPRNG Session Regression
+// =============================================================================
+
+#[test]
+fn http_and_cdp_slowloris_cumulative_deadline_returns_408_and_recovers_pool() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+
+    // 1. Streamable-HTTP Slowloris (trickled headers and trickled body) -> 408 Request Timeout.
+    let http_cfg = StreamableHttpConfig {
+        read_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let http_handle =
+        StreamableHttpServer::bind(Arc::clone(&orch), http_cfg).expect("bind HTTP server");
+    let http_addr = http_handle.local_addr();
+
+    // 1a. Trickle header bytes slower than total deadline (50ms per byte).
+    {
+        let mut slow = TcpStream::connect(http_addr).expect("connect slow header client");
+        slow.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        let partial_headers = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
+        for byte in partial_headers {
+            if slow.write_all(&[*byte]).is_err() {
+                break;
+            }
+            let _ = slow.flush();
+            thread::sleep(Duration::from_millis(40));
+        }
+        let mut resp = Vec::new();
+        let _ = slow.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 408"),
+            "Slowloris headers must return HTTP 408 Request Timeout, got: {text:?}"
+        );
+    }
+
+    // 1b. Complete headers quickly, then trickle body bytes past cumulative deadline.
+    {
+        let mut slow_body = TcpStream::connect(http_addr).expect("connect slow body client");
+        slow_body
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n",
+            http_addr.port()
+        );
+        slow_body
+            .write_all(head.as_bytes())
+            .expect("write fast headers");
+        let _ = slow_body.flush();
+        for _ in 0..20 {
+            if slow_body.write_all(b"{").is_err() {
+                break;
+            }
+            let _ = slow_body.flush();
+            thread::sleep(Duration::from_millis(40));
+        }
+        let mut resp = Vec::new();
+        let _ = slow_body.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 408"),
+            "Slowloris body must return HTTP 408 Request Timeout, got: {text:?}"
+        );
+    }
+
+    // Pool recovers immediately after Slowloris clients time out.
+    let (status, _, _) = post_mcp_json(
+        http_addr,
+        &[],
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+    );
+    assert_eq!(status, 200);
+
+    // 2. CDP HTTP Slowloris -> 408 Request Timeout and pool recovery.
+    let cdp_cfg = CdpServerConfig {
+        read_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let cdp_handle = CdpServer::bind(Arc::clone(&orch), cdp_cfg).expect("bind CDP server");
+    let cdp_addr = cdp_handle.local_addr();
+    {
+        let mut slow_cdp = TcpStream::connect(cdp_addr).expect("connect slow CDP client");
+        slow_cdp
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        for byte in b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: " {
+            if slow_cdp.write_all(&[*byte]).is_err() {
+                break;
+            }
+            let _ = slow_cdp.flush();
+            thread::sleep(Duration::from_millis(40));
+        }
+        let mut resp = Vec::new();
+        let _ = slow_cdp.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 408"),
+            "Slowloris CDP HTTP request must return HTTP 408, got: {text:?}"
+        );
+    }
+
+    let (status, _, _) = send_raw_http(
+        cdp_addr,
+        &format!(
+            "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            cdp_addr.port()
+        ),
+    );
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn http_sse_requires_valid_session_reclaims_16_zombie_slots_and_sends_keepalive() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+    let cfg = StreamableHttpConfig {
+        sse_poll_interval: Duration::from_millis(20),
+        sse_keepalive_interval: Duration::from_millis(120),
+        ..Default::default()
+    };
+    let handle =
+        StreamableHttpServer::bind(Arc::clone(&orch), cfg).expect("bind loopback HTTP server");
+    let addr = handle.local_addr();
+
+    // 1. Unauthenticated GET /mcp (missing or empty Mcp-Session-Id) -> 400 Bad Request.
+    let get_missing_sid = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
+        addr.port()
+    );
+    assert_eq!(send_raw_http(addr, &get_missing_sid).0, 400);
+
+    let get_empty_sid = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id:    \r\n\r\n",
+        addr.port()
+    );
+    assert_eq!(send_raw_http(addr, &get_empty_sid).0, 400);
+
+    // Unknown Mcp-Session-Id -> 404 Not Found.
+    let get_unknown_sid = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id: mcp-deadbeefdeadbeefdeadbeefdeadbeef\r\n\r\n",
+        addr.port()
+    );
+    assert_eq!(send_raw_http(addr, &get_unknown_sid).0, 404);
+
+    // 2. Initialize a valid session and saturate all 16 worker slots with SSE connections.
+    let (status, headers, _) = post_mcp_json(
+        addr,
+        &[],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+        }),
+    );
+    assert_eq!(status, 200);
+    let sid = header_value(&headers, "mcp-session-id")
+        .expect("Mcp-Session-Id")
+        .to_owned();
+
+    let mut zombies = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let mut s = TcpStream::connect(addr).expect("connect SSE zombie");
+        s.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set timeout");
+        let req = format!(
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\n\r\n",
+            addr.port()
+        );
+        s.write_all(req.as_bytes()).expect("write GET /mcp");
+        s.flush().expect("flush GET /mcp");
+
+        let mut head_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head_buf.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut byte).expect("read SSE headers");
+            head_buf.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head_buf);
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "expected 200 OK for SSE stream, got: {head}"
+        );
+        zombies.push(s);
+    }
+
+    // Drop all 16 SSE clients cleanly; non-blocking peek must reclaim all 16 worker slots.
+    drop(zombies);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        let (status, _, _) = post_mcp_json(
+            addr,
+            &[("Mcp-Session-Id", &sid)],
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        );
+        if status == 200 {
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        recovered,
+        "16 zombie SSE worker slots must be reclaimed promptly after peer EOF"
+    );
+
+    // 3. Periodic `: keepalive` comments arrive without breaking Zero-Token Sleep.
+    let (status, _, _) = post_mcp_json(
+        addr,
+        &[("Mcp-Session-Id", &sid)],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "navigate",
+                "arguments": { "url": "https://example.org/keepalive-zts" }
+            }
+        }),
+    );
+    assert_eq!(status, 200);
+
+    let mut sse = TcpStream::connect(addr).expect("connect keepalive SSE");
+    sse.set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("set SSE read timeout");
+    let get_req = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\n\r\n",
+        addr.port()
+    );
+    sse.write_all(get_req.as_bytes()).expect("write GET /mcp");
+    sse.flush().expect("flush GET /mcp");
+
+    let mut data = String::new();
+    let mut buf = [0u8; 2048];
+    let collect_deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < collect_deadline {
+        match sse.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if data.contains(": keepalive") && data.contains(": zero-token-sleep") {
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    assert_eq!(
+        data.matches(": zero-token-sleep").count(),
+        1,
+        "Zero-Token Sleep comment must be emitted once, got: {data}"
+    );
+    assert!(
+        data.contains(": keepalive"),
+        "expected periodic `: keepalive` comment on idle SSE stream, got: {data}"
+    );
+    assert!(
+        !data.contains("event: message"),
+        "keepalive must never emit agent events during Zero-Token Sleep: {data}"
+    );
+}
+
+#[test]
+fn cdp_16_idle_websockets_close_with_1001_and_active_frames_reset_deadline() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+    let cfg = CdpServerConfig::default().with_ws_idle_timeout(Duration::from_millis(250));
+    let handle = CdpServer::bind(Arc::clone(&orch), cfg).expect("bind CDP server");
+    let addr = handle.local_addr();
+
+    // 1. Saturate all 16 worker slots with silent WebSocket clients.
+    let mut idle_sockets: Vec<TcpStream> = (0..16)
+        .map(|_| ws_connect(addr, "/devtools/page/1"))
+        .collect();
+
+    // Every silent WebSocket must be closed with RFC 6455 close code 1001 (Going Away).
+    for (idx, sock) in idle_sockets.iter_mut().enumerate() {
+        let code = ws_read_close_code(sock);
+        assert_eq!(
+            code, 1001,
+            "idle CDP WebSocket #{idx} must close with RFC 6455 code 1001"
+        );
+    }
+    drop(idle_sockets);
+
+    // 2. Worker pool recovers immediately after idle closures.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        let (status, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr.port()
+            ),
+        );
+        if status == 200 {
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        recovered,
+        "CDP worker pool must recover after 16 idle WebSocket timeouts"
+    );
+
+    // 3. Valid client frames reset the idle timeout and keep the socket alive past ws_idle_timeout.
+    let mut active_ws = ws_connect(addr, "/devtools/page/1");
+    for iter in 0..4 {
+        thread::sleep(Duration::from_millis(100));
+        let payload = format!("keep-{iter}");
+        ws_send_masked_frame(&mut active_ws, true, WsOpcode::Ping, payload.as_bytes());
+        let (opcode, pong) = ws_read_server_frame(&mut active_ws);
+        assert_eq!(opcode, WsOpcode::Pong.as_byte());
+        assert_eq!(pong, payload.as_bytes());
+    }
+    let resp = ws_cdp_call(
+        &mut active_ws,
+        &json!({ "id": 42, "method": "Browser.getVersion" }),
+    );
+    assert_eq!(resp["id"], 42);
+    assert_eq!(resp["result"]["protocolVersion"], CDP_PROTOCOL_VERSION);
+}
+
+#[test]
+fn http_and_cdp_cross_port_loopback_origin_rejected_with_403() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+
+    // 1. Streamable-HTTP MCP server exact bound-port Origin enforcement.
+    let http_handle =
+        StreamableHttpServer::bind(Arc::clone(&orch), StreamableHttpConfig::default())
+            .expect("bind HTTP server");
+    let http_addr = http_handle.local_addr();
+    let other_http_port = if http_addr.port() == 8080 { 8081 } else { 8080 };
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+
+    // Omitted Origin (CLI clients) and exact bound-port loopback origins succeed.
+    assert_eq!(post_mcp_json(http_addr, &[], &ping).0, 200);
+    for allowed_origin in [
+        format!("http://127.0.0.1:{}", http_addr.port()),
+        format!("http://localhost:{}", http_addr.port()),
+        format!("http://[::1]:{}", http_addr.port()),
+    ] {
+        let (status, _, _) = post_mcp_json(http_addr, &[("Origin", &allowed_origin)], &ping);
+        assert_eq!(
+            status, 200,
+            "exact bound-port Origin `{allowed_origin}` must be allowed"
+        );
+    }
+
+    // Cross-port loopback origins (including implicit port 80/443) fail closed with 403.
+    for cross_port_origin in [
+        format!("http://127.0.0.1:{other_http_port}"),
+        format!("http://localhost:{other_http_port}"),
+        format!("http://[::1]:{other_http_port}"),
+        "http://127.0.0.1".to_owned(),
+        "https://localhost".to_owned(),
+    ] {
+        let (status, _, _) = post_mcp_json(http_addr, &[("Origin", &cross_port_origin)], &ping);
+        assert_eq!(
+            status, 403,
+            "cross-port loopback Origin `{cross_port_origin}` must return 403 Forbidden"
+        );
+    }
+
+    // 2. CDP server exact bound-port Origin enforcement.
+    let cdp_handle =
+        CdpServer::bind(Arc::clone(&orch), CdpServerConfig::default()).expect("bind CDP server");
+    let cdp_addr = cdp_handle.local_addr();
+    let other_cdp_port = if cdp_addr.port() == 9222 { 9223 } else { 9222 };
+
+    // Exact bound-port Origin succeeds on discovery.
+    let valid_cdp_req = format!(
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n\r\n",
+        cdp_addr.port(),
+        cdp_addr.port()
+    );
+    assert_eq!(send_raw_http(cdp_addr, &valid_cdp_req).0, 200);
+
+    // Cross-port loopback origins fail closed with 403 across discovery and WS upgrade paths.
+    for path in ["/json/version", "/json/list", "/devtools/page/1"] {
+        for cross_port_origin in [
+            format!("http://127.0.0.1:{other_cdp_port}"),
+            format!("http://localhost:{other_cdp_port}"),
+            format!("http://[::1]:{other_cdp_port}"),
+            "http://127.0.0.1".to_owned(),
+        ] {
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {cross_port_origin}\r\n\r\n",
+                cdp_addr.port()
+            );
+            let (status, _, _) = send_raw_http(cdp_addr, &req);
+            assert_eq!(
+                status, 403,
+                "cross-port Origin `{cross_port_origin}` on CDP {path} must return 403"
+            );
+        }
+    }
+}
+
+#[test]
+fn http_session_flood_65_initialize_returns_503_preserves_active_and_uses_128bit_csprng() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+    let handle = StreamableHttpServer::bind(Arc::clone(&orch), StreamableHttpConfig::default())
+        .expect("bind loopback HTTP server");
+    let addr = handle.local_addr();
+
+    let init_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+    });
+
+    // 1. Fill all 64 session slots and inspect 128-bit CSPRNG token format & entropy.
+    let mut tokens = Vec::with_capacity(64);
+    let mut unique_tokens = std::collections::BTreeSet::new();
+    let mut unique_prefixes = std::collections::BTreeSet::new();
+    for i in 0..64usize {
+        let (status, headers, _) = post_mcp_json(addr, &[], &init_payload);
+        assert_eq!(
+            status, 200,
+            "initialize #{i} within 64-session cap must succeed"
+        );
+        let sid = header_value(&headers, "mcp-session-id")
+            .expect("Mcp-Session-Id header")
+            .to_owned();
+        let hex_part = sid
+            .strip_prefix("mcp-")
+            .unwrap_or_else(|| panic!("session ID must start with `mcp-`, got: {sid}"));
+        assert_eq!(
+            hex_part.len(),
+            32,
+            "128-bit CSPRNG session token must be 32 hex chars, got: {sid}"
+        );
+        assert!(
+            hex_part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "session token must be lowercase hex, got: {sid}"
+        );
+        assert!(
+            !hex_part.starts_with("00000000000000"),
+            "session token must not use predictable sequential counter prefix: {sid}"
+        );
+        assert!(
+            unique_tokens.insert(sid.clone()),
+            "duplicate session token generated: {sid}"
+        );
+        unique_prefixes.insert(hex_part[..8].to_owned());
+        tokens.push(sid);
+    }
+    assert!(
+        unique_prefixes.len() >= 48,
+        "128-bit CSPRNG tokens must have high prefix entropy, got only {} unique 32-bit prefixes",
+        unique_prefixes.len()
+    );
+
+    // 2. 65th initialize must fail closed with 503 Service Unavailable without evicting active sessions.
+    let (status_65, headers_65, _) = post_mcp_json(addr, &[], &init_payload);
+    assert_eq!(
+        status_65, 503,
+        "65th initialize at capacity 64 must return 503 Service Unavailable"
+    );
+    assert!(
+        header_value(&headers_65, "mcp-session-id").is_none(),
+        "rejected 503 initialize must not issue a session ID"
+    );
+
+    // First and last active sessions must remain intact (never evicted).
+    for preserved_sid in [&tokens[0], &tokens[63]] {
+        let (status, _, _) = post_mcp_json(
+            addr,
+            &[("Mcp-Session-Id", preserved_sid)],
+            &json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }),
+        );
+        assert_eq!(
+            status, 200,
+            "active session `{preserved_sid}` must not be evicted by initialize flood"
+        );
+    }
+
+    // 3. Expired sessions ARE purged at capacity so legitimate new clients can connect after TTL.
+    let short_ttl_cfg = StreamableHttpConfig {
+        max_sessions: 2,
+        session_ttl: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let ttl_handle =
+        StreamableHttpServer::bind(Arc::clone(&orch), short_ttl_cfg).expect("bind short-TTL HTTP");
+    let ttl_addr = ttl_handle.local_addr();
+
+    let (s1, h1, _) = post_mcp_json(ttl_addr, &[], &init_payload);
+    assert_eq!(s1, 200);
+    let expired_sid = header_value(&h1, "mcp-session-id")
+        .expect("sid 1")
+        .to_owned();
+    assert_eq!(post_mcp_json(ttl_addr, &[], &init_payload).0, 200);
+    assert_eq!(
+        post_mcp_json(ttl_addr, &[], &init_payload).0,
+        503,
+        "capacity 2 must fail closed while sessions are active"
+    );
+
+    thread::sleep(Duration::from_millis(250));
+
+    // After TTL elapses, expired sessions are purged and a new initialize succeeds.
+    assert_eq!(post_mcp_json(ttl_addr, &[], &init_payload).0, 200);
+    // And the expired session is rejected with 404 Not Found.
+    assert_eq!(
+        post_mcp_json(
+            ttl_addr,
+            &[("Mcp-Session-Id", &expired_sid)],
+            &json!({ "jsonrpc": "2.0", "id": 100, "method": "ping" }),
+        )
+        .0,
+        404
+    );
+}

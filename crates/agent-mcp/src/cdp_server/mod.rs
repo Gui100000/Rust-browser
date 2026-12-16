@@ -22,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use browser_core::{TabId, TrustLevel, redact_sensitive_text};
 use serde_json::{Value, json};
@@ -31,8 +31,8 @@ use web_engine::WebEngineBackend;
 
 use crate::governance_core::CDP_PROTOCOL_VERSION;
 use crate::http_transport::{
-    HttpReadError, HttpRequest, read_http_request, validate_loopback_host_header,
-    validate_loopback_origin, write_http_response,
+    HttpReadError, HttpRequest, read_http_request_with_timeout, validate_loopback_host_header,
+    validate_loopback_origin_for_port, write_http_response,
 };
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::protocol::{
@@ -52,6 +52,9 @@ pub const HARD_MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default maximum concurrent CDP client connections.
 pub const DEFAULT_MAX_CDP_CONCURRENT_CONNECTIONS: usize = 16;
+
+/// Default idle timeout for silent CDP WebSocket connections before closing with code `1001`.
+pub const DEFAULT_CDP_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Errors returned when starting or configuring [`CdpServer`].
 #[derive(Debug, Error)]
@@ -84,10 +87,13 @@ pub struct CdpServerConfig {
     pub max_trust_level: TrustLevel,
     /// Maximum concurrent client connections (defaults to 16, clamped to `1..=64`).
     pub max_concurrent_connections: usize,
-    /// Socket read timeout for HTTP discovery and WebSocket frames.
+    /// Cumulative socket read deadline for HTTP discovery and WebSocket upgrade requests.
     pub read_timeout: Duration,
     /// Socket write timeout.
     pub write_timeout: Duration,
+    /// Idle timeout for silent upgraded WebSocket connections before closing with RFC 6455
+    /// close code `1001` (defaults to [`DEFAULT_CDP_WS_IDLE_TIMEOUT`]).
+    pub ws_idle_timeout: Duration,
 }
 
 impl Default for CdpServerConfig {
@@ -99,6 +105,7 @@ impl Default for CdpServerConfig {
             max_concurrent_connections: DEFAULT_MAX_CDP_CONCURRENT_CONNECTIONS,
             read_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),
+            ws_idle_timeout: DEFAULT_CDP_WS_IDLE_TIMEOUT,
         }
     }
 }
@@ -123,6 +130,19 @@ impl CdpServerConfig {
     pub const fn with_max_trust_level(mut self, level: TrustLevel) -> Self {
         self.max_trust_level = clamp_wire_trust_ceiling(level);
         self
+    }
+
+    /// Sets the idle timeout for silent upgraded WebSocket connections.
+    #[must_use]
+    pub const fn with_ws_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.ws_idle_timeout = timeout;
+        self
+    }
+
+    /// Returns the effective bounded WebSocket idle timeout (at least 50 ms).
+    #[must_use]
+    pub fn effective_ws_idle_timeout(&self) -> Duration {
+        self.ws_idle_timeout.max(Duration::from_millis(50))
     }
 
     /// Returns the effective bounded maximum frame size.
@@ -302,9 +322,20 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
     let _ = stream.set_read_timeout(Some(config.read_timeout));
     let _ = stream.set_write_timeout(Some(config.write_timeout));
 
-    let req = match read_http_request(&mut stream, 64 * 1024) {
+    let req = match read_http_request_with_timeout(&mut stream, 64 * 1024, config.read_timeout) {
         Ok(req) => req,
         Err(HttpReadError::Eof | HttpReadError::Io(_)) => return,
+        Err(HttpReadError::Timeout) => {
+            let _ = write_http_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                &[],
+                "application/json",
+                br#"{"error":"HTTP request exceeded cumulative read deadline"}"#,
+            );
+            return;
+        }
         Err(HttpReadError::HeadersTooLarge) => {
             let _ = write_http_response(
                 &mut stream,
@@ -329,10 +360,11 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
         }
     };
 
-    // Fail-closed DNS-rebinding defense: validate every Origin and Host header.
+    // Fail-closed DNS-rebinding & cross-port defense: validate every Origin against the exact
+    // bound port, and validate Host against loopback authorities.
     let origins_valid = req
         .header_values("origin")
-        .all(|origin| validate_loopback_origin(Some(origin)));
+        .all(|origin| validate_loopback_origin_for_port(Some(origin), local_addr.port()));
     if !origins_valid || !validate_loopback_host_header(req.header("host")) {
         let _ = write_http_response(
             &mut stream,
@@ -548,40 +580,50 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
 
     let max_frame_bytes = config.effective_max_frame_bytes();
     let max_trust = config.effective_max_trust_level();
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let idle_timeout = config.effective_ws_idle_timeout();
+    let poll_slice = idle_timeout.min(Duration::from_millis(200));
+    let _ = stream.set_read_timeout(Some(poll_slice));
+    let mut last_activity = Instant::now();
 
     while !shutdown.load(Ordering::SeqCst) {
         match read_client_message(stream, max_frame_bytes) {
-            Ok(frame) => match frame.opcode {
-                WsOpcode::Ping => {
-                    if write_server_pong(stream, &frame.payload).is_err() {
+            Ok(frame) => {
+                last_activity = Instant::now();
+                match frame.opcode {
+                    WsOpcode::Ping => {
+                        if write_server_pong(stream, &frame.payload).is_err() {
+                            break;
+                        }
+                    }
+                    WsOpcode::Pong => {}
+                    WsOpcode::Close => {
+                        close_ws_gracefully(stream, 1000);
                         break;
                     }
-                }
-                WsOpcode::Pong => {}
-                WsOpcode::Close => {
-                    close_ws_gracefully(stream, 1000);
-                    break;
-                }
-                WsOpcode::Binary | WsOpcode::Continuation => {
-                    close_ws_gracefully(stream, 1003);
-                    break;
-                }
-                WsOpcode::Text => {
-                    let reply = dispatch_cdp_text_frame(
-                        &frame.payload,
-                        target_tab,
-                        max_trust,
-                        orchestrator,
-                    );
-                    if write_server_text(stream, &reply).is_err() {
+                    WsOpcode::Binary | WsOpcode::Continuation => {
+                        close_ws_gracefully(stream, 1003);
                         break;
                     }
+                    WsOpcode::Text => {
+                        let reply = dispatch_cdp_text_frame(
+                            &frame.payload,
+                            target_tab,
+                            max_trust,
+                            orchestrator,
+                        );
+                        if write_server_text(stream, &reply).is_err() {
+                            break;
+                        }
+                    }
                 }
-            },
+            }
             Err(WsReadError::Io(ref err))
                 if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
+                if last_activity.elapsed() >= idle_timeout {
+                    close_ws_gracefully(stream, 1001);
+                    break;
+                }
                 continue;
             }
             Err(WsReadError::FrameTooLarge { .. }) => {

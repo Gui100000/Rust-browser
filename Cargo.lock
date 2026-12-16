@@ -191,6 +191,7 @@ version = "0.1.0"
 dependencies = [
  "browser-core",
  "file-normalizer",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

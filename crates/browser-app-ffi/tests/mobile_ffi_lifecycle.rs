@@ -456,7 +456,8 @@ fn interactive_navigation_switching_closing_and_tab_metadata_roundtrip() {
     assert_eq!(tab_meta["active_tab"]["url"], "https://crates.io");
     assert_eq!(tab_meta["tabs"].as_array().expect("tabs array").len(), 2);
 
-    // Switch back to initial tab (tab 1), then close tab 2.
+    // Switch back to initial tab (tab 1), then switch back to navigated tab 2 to verify
+    // the navigated URL (and title fallback) is retained rather than reverting to `https://docs.rs`.
     assert_eq!(
         unsafe { browser_app_switch_tab(handle, 1) },
         FfiStatus::Ok as i32
@@ -467,6 +468,36 @@ fn interactive_navigation_switching_closing_and_tab_metadata_roundtrip() {
     );
     let switched_meta = take_json(tab_json_ptr);
     assert_eq!(switched_meta["active_tab"]["id"], 1);
+
+    assert_eq!(
+        unsafe { browser_app_switch_tab(handle, tab2) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(handle, &mut tab_json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let roundtrip_meta = take_json(tab_json_ptr);
+    assert_eq!(roundtrip_meta["active_tab"]["id"], tab2);
+    assert_eq!(roundtrip_meta["active_tab"]["url"], "https://crates.io");
+    assert_eq!(roundtrip_meta["active_tab"]["title"], "https://crates.io");
+
+    let mut snap_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { browser_app_accessibility_snapshot_json(handle, &mut snap_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let roundtrip_snap = take_json(snap_ptr);
+    let roundtrip_viewport_url = roundtrip_snap["viewport_subtree"]["url"]
+        .as_str()
+        .expect("viewport_subtree url must be a string");
+    assert!(
+        matches!(
+            roundtrip_viewport_url,
+            "https://crates.io" | "https://crates.io/"
+        ),
+        "round-trip tab switch must keep rendered viewport at the navigated URL, got {roundtrip_viewport_url}"
+    );
 
     assert_eq!(
         unsafe { browser_app_close_tab(handle, tab2) },

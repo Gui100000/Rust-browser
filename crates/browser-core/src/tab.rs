@@ -609,6 +609,9 @@ impl TabManager for InMemoryTabManager {
         let validated = self.navigation_policy.validate_url(&raw_url)?;
         let url = validated.into_inner();
         let tab = self.tabs.get_mut(&id).ok_or(CoreError::TabNotFound(id))?;
+        if tab.title == tab.url {
+            tab.title = url.clone();
+        }
         tab.url = url.clone();
         if let Some(stack) = self.history.get_mut(&id)
             && let Some(entry) = stack.entries.get_mut(stack.current_index)
@@ -623,6 +626,9 @@ impl TabManager for InMemoryTabManager {
         let validated = self.navigation_policy.validate_url(&raw_url)?;
         let url = validated.into_inner();
         let tab = self.tabs.get_mut(&id).ok_or(CoreError::TabNotFound(id))?;
+        if tab.title == tab.url {
+            tab.title = url.clone();
+        }
         tab.url = url.clone();
         let max_entries = self.max_history_per_tab;
         self.history

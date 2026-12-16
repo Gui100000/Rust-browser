@@ -11,10 +11,10 @@ use std::thread;
 use std::time::Duration;
 
 use web_engine::{
-    DEFAULT_MAX_RESPONSE_BODY_BYTES, DisabledHttpFetcher, EngineError, EngineNavigationPolicy,
-    HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest, InMemoryHttpFetcher,
-    PureRustHttpFetcher, PureRustWebEngine, WebEngineBackend, origin_robots_txt_url,
-    redact_url_for_error,
+    CookieJar, DEFAULT_MAX_RESPONSE_BODY_BYTES, DisabledHttpFetcher, EngineError,
+    EngineNavigationPolicy, HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest,
+    InMemoryHttpFetcher, PureRustHttpFetcher, PureRustWebEngine, WebEngineBackend,
+    origin_robots_txt_url, redact_url_for_error,
 };
 
 // --- Shared Pure-Rust test helpers (zero new dependencies, loopback-only) ---
@@ -373,7 +373,9 @@ fn cross_origin_redirect_strips_sensitive_credentials_and_preserves_head_on_303(
         .with_header("Authorization", "Bearer TOP_SECRET_BEARER")
         .with_header("Cookie", "session=SUPER_SECRET_COOKIE")
         .with_header("Proxy-Authorization", "Basic SECRET_PROXY")
-        .with_header("X-Safe-Trace", "trace-42");
+        .with_header("X-API-Key", "SECRET_CUSTOM_API_KEY")
+        .with_header("X-Safe-Trace", "trace-42")
+        .with_header("Accept-Language", "en-US");
 
     let resp = loopback_fetcher()
         .fetch(&req)
@@ -389,7 +391,124 @@ fn cross_origin_redirect_strips_sensitive_credentials_and_preserves_head_on_303(
     assert!(!forwarded.contains("TOP_SECRET_BEARER"));
     assert!(!forwarded.contains("SUPER_SECRET_COOKIE"));
     assert!(!forwarded.contains("SECRET_PROXY"));
-    assert!(forwarded.contains("X-Safe-Trace: trace-42"));
+    assert!(!forwarded.contains("SECRET_CUSTOM_API_KEY"));
+    assert!(!forwarded.contains("trace-42"));
+    assert!(forwarded.contains("Accept-Language: en-US"));
+}
+
+#[test]
+fn cross_origin_307_and_308_body_redirects_fail_closed_without_connecting_to_second_origin() {
+    let second_origin = TcpListener::bind("127.0.0.1:0").expect("bind second origin listener");
+    second_origin
+        .set_nonblocking(true)
+        .expect("set second origin nonblocking");
+    let second_port = second_origin.local_addr().expect("second addr").port();
+
+    let responses = vec![
+        format!(
+            "HTTP/1.1 307 Temporary Redirect\r\n\
+             Location: http://127.0.0.1:{second_port}/steal?token=SECRET_307\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes(),
+        format!(
+            "HTTP/1.1 308 Permanent Redirect\r\n\
+             Location: http://127.0.0.1:{second_port}/steal?token=SECRET_308\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes(),
+    ];
+    let (origin_a, handle_a) = spawn_sequence_server(responses);
+    let fetcher = loopback_fetcher();
+
+    for (idx, (method, secret_tag)) in [
+        (HttpMethod::Post, "SECRET_307"),
+        (HttpMethod::Put, "SECRET_308"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = HttpRequest {
+            method,
+            url: format!("{origin_a}/submit-{idx}"),
+            headers: BTreeMap::from([
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("X-API-Key".to_owned(), "NEVER_REPLAY_KEY".to_owned()),
+            ]),
+            body: Some(b"{\"password\":\"hunter2\"}".to_vec()),
+        };
+        let err = fetcher
+            .fetch(&req)
+            .expect_err("cross-origin 307/308 with body must fail closed");
+        assert!(matches!(err, HttpFetchError::InvalidRedirect { .. }));
+        let msg = err.to_string();
+        assert!(!msg.contains(secret_tag), "leaked {secret_tag}: {msg}");
+    }
+
+    // Confirm zero TCP connections reached the second origin.
+    match second_origin.accept() {
+        Err(io_err) if io_err.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("expected zero connections to second origin, got {other:?}"),
+    }
+
+    handle_a.join().expect("origin A finished");
+}
+
+#[test]
+fn adversarial_cookie_jar_blocks_secure_overwrites_public_suffixes_and_bad_prefixes() {
+    let jar = CookieJar::new().with_max_cookies(2);
+    jar.store_from_response(
+        "https://auth.example.org/",
+        &[
+            "__Host-session=top_secret; Secure; Path=/; HttpOnly",
+            "__Secure-csrf=token_1; Secure; Path=/",
+        ],
+    );
+    assert_eq!(jar.len(), 2);
+
+    // Plaintext HTTP attempts to set Secure cookies, overwrite/delete existing Secure cookies,
+    // and flood the jar to evict Secure entries.
+    jar.store_from_response(
+        "http://auth.example.org/",
+        &[
+            "spoof=1; Secure; Path=/",
+            "__Host-session=evil; Path=/",
+            "__Host-session=gone; Path=/; Max-Age=0",
+            "__Secure-csrf=evil; Path=/",
+            "flood_a=1; Path=/",
+            "flood_b=2; Path=/",
+            "flood_c=3; Path=/",
+        ],
+    );
+    let header = jar
+        .cookie_header_for_request("https://auth.example.org/", HttpMethod::Get, false)
+        .expect("HTTPS Secure cookies must remain intact");
+    assert!(header.contains("__Host-session=top_secret"));
+    assert!(header.contains("__Secure-csrf=token_1"));
+    assert!(!header.contains("evil"));
+    assert!(!header.contains("flood"));
+
+    // Multi-label public suffix supercookie attempts and invalid prefixes must be rejected.
+    let psl_jar = CookieJar::new();
+    for (url, set_cookie) in [
+        ("https://a.co.uk/", "x=1; Domain=co.uk; Path=/"),
+        ("https://a.com.au/", "x=1; Domain=com.au; Path=/"),
+        ("https://a.co.jp/", "x=1; Domain=co.jp; Path=/"),
+        ("https://a.gov.uk/", "x=1; Domain=gov.uk; Path=/"),
+        ("https://a.github.io/", "x=1; Domain=github.io; Path=/"),
+        (
+            "https://auth.example.org/",
+            "__Host-bad=1; Secure; Domain=auth.example.org; Path=/",
+        ),
+        (
+            "https://auth.example.org/sub",
+            "__Host-bad2=1; Secure; Path=/sub",
+        ),
+        ("https://auth.example.org/", "__Secure-bad=1; Path=/"),
+    ] {
+        psl_jar.store_from_response(url, &[set_cookie]);
+    }
+    assert!(psl_jar.is_empty());
 }
 
 #[test]
@@ -959,6 +1078,166 @@ mod net_tls_adversarial_tests {
         ));
         assert!(!err.to_string().contains("TOP_SECRET_TLS_KEY"));
         handle.join().expect("non-TLS server finished");
+    }
+
+    fn hex_decode(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let s = std::str::from_utf8(pair).expect("valid hex utf8");
+                u8::from_str_radix(s, 16).expect("valid hex byte")
+            })
+            .collect()
+    }
+
+    // Test-only P-256 CA + end-entity certificate + PKCS#8 key for loopback IP 127.0.0.1.
+    const TEST_LOOPBACK_CA_DER_HEX: &str = "\
+        3082019f30820145a00302010202146493f13c36c2abcd19fd6387ac33e4a2f6493b6f300a06082a8648ce3d\
+        040302301c311a301806035504030c115275737442726f777365725465737443413020170d32363132313631\
+        37333435315a180f32313236313132323137333435315a301c311a301806035504030c115275737442726f77\
+        7365725465737443413059301306072a8648ce3d020106082a8648ce3d030107034200040fee3480f52626f4\
+        3d0c016152be84bb4dd370258bb758c4e29d4b02c48eaef70ce599c985d9504771ec48aef7dd515da6907c35\
+        5cf65b801a2d3d8af6c1398ca3633061301d0603551d0e04160414f3319afb9d8eabc0b8f14cbb3c8da8a028\
+        d796bf301f0603551d23041830168014f3319afb9d8eabc0b8f14cbb3c8da8a028d796bf300f0603551d1301\
+        01ff040530030101ff300e0603551d0f0101ff040403020204300a06082a8648ce3d04030203480030450221\
+        00970b8ce092b1934bceca1d11cbd313bfd6de640e284603a0de3d7b6d005cc60c0220411db189e6b553971f\
+        59d8ab28ee380bf0c5ceb3f4e14e3bf9eaf99892f9e294";
+    const TEST_LOOPBACK_CERT_DER_HEX: &str = "\
+        308201b53082015ba003020102021410074aa583334bb8d18879021044f3b06fae839e300a06082a8648ce3d\
+        040302301c311a301806035504030c115275737442726f777365725465737443413020170d32363132313631\
+        37333435315a180f32313236313132323137333435315a30143112301006035504030c093132372e302e302e\
+        313059301306072a8648ce3d020106082a8648ce3d03010703420004defc895a4f9ee3cf027eca240ecaeb05\
+        18eeafdea062dc293159070294ac6868a5796be1810ef72de406b86e378c394bc88598160a9ea61977851932\
+        35bb7caea38180307e30090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a\
+        06082b06010505070301300f0603551d110408300687047f000001301d0603551d0e0416041418ec4de47aa0\
+        9d4bec6c2ed64a753908700b0e16301f0603551d23041830168014f3319afb9d8eabc0b8f14cbb3c8da8a028\
+        d796bf300a06082a8648ce3d0403020348003045022013235a6e972f84612cb2cf5b915ec80f9bd06fdcb3b5\
+        86813f86bfc15b8c7921022100d25941caf2b5c9124cae7154fb95da569f60b315c4bf64c37557b331852b49\
+        8f";
+    const TEST_LOOPBACK_KEY_DER_HEX: &str = "\
+        308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420397a70385e3d38e6\
+        72edc13279e0006cac4df8e00d7e23ee0aee65e6cc8c4f91a14403420004defc895a4f9ee3cf027eca240eca\
+        eb0518eeafdea062dc293159070294ac6868a5796be1810ef72de406b86e378c394bc88598160a9ea6197785\
+        193235bb7cae";
+
+    #[test]
+    fn https_to_http_downgrade_redirect_fails_closed_before_plaintext_socket_and_never_leaks_lax_cookies()
+     {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+
+        let provider = default_pure_rust_crypto_provider();
+        let ca_der = CertificateDer::from(hex_decode(TEST_LOOPBACK_CA_DER_HEX));
+        let cert_der = CertificateDer::from(hex_decode(TEST_LOOPBACK_CERT_DER_HEX));
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(hex_decode(
+            TEST_LOOPBACK_KEY_DER_HEX,
+        )));
+
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .expect("server TLS versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .expect("server cert"),
+        );
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).expect("add test root CA");
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("client TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        // Plaintext HTTP listener that must NEVER receive a connection when default fail-closed.
+        let plain_listener = TcpListener::bind("127.0.0.1:0").expect("bind plaintext listener");
+        plain_listener
+            .set_nonblocking(true)
+            .expect("plaintext listener nonblocking");
+        let plain_port = plain_listener.local_addr().expect("plain addr").port();
+
+        // Loopback TLS server issuing 301/302/303/307/308 HTTPS->HTTP downgrade redirects.
+        let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind tls listener");
+        let tls_port = tls_listener.local_addr().expect("tls addr").port();
+
+        let statuses = [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ];
+        let tls_handle = thread::spawn(move || {
+            for status in statuses {
+                let Ok((tcp, _)) = tls_listener.accept() else {
+                    break;
+                };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
+                let mut tls_stream = StreamOwned::new(conn, tcp);
+                let mut req_buf = [0u8; 4096];
+                let _ = tls_stream.read(&mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n\
+                     Location: http://127.0.0.1:{plain_port}/plain?secret=DOWNGRADE_LEAK\r\n\
+                     Content-Length: 0\r\n\r\n"
+                );
+                let _ = tls_stream.write_all(resp.as_bytes());
+                let _ = tls_stream.flush();
+            }
+        });
+
+        let jar = Arc::new(CookieJar::new());
+        jar.store_from_response(
+            &format!("https://127.0.0.1:{tls_port}/"),
+            &["lax_session=LAX_SECRET_VALUE; Path=/; SameSite=Lax"],
+        );
+
+        let fetcher = loopback_fetcher()
+            .with_cookie_jar(jar)
+            .with_tls_client_config(client_cfg);
+
+        for (idx, method) in [
+            HttpMethod::Get,
+            HttpMethod::Head,
+            HttpMethod::Get,
+            HttpMethod::Post,
+            HttpMethod::Put,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = HttpRequest {
+                method,
+                url: format!("https://127.0.0.1:{tls_port}/hop-{idx}"),
+                headers: BTreeMap::from([("X-Secret-Token".to_owned(), "HEADER_LEAK".to_owned())]),
+                body: matches!(method, HttpMethod::Post | HttpMethod::Put)
+                    .then(|| b"sensitive-body".to_vec()),
+            };
+            let err = fetcher
+                .fetch(&req)
+                .expect_err("HTTPS-to-HTTP downgrade must fail closed");
+            assert!(
+                matches!(err, HttpFetchError::InvalidRedirect { .. }),
+                "hop #{idx}: {err:?}"
+            );
+            assert!(!err.to_string().contains("DOWNGRADE_LEAK"));
+        }
+
+        // Zero TCP connections should have reached the plaintext HTTP listener, proving
+        // SameSite=Lax cookies, headers, and bodies were never transmitted in plaintext.
+        match plain_listener.accept() {
+            Err(io_err) if io_err.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("expected zero plaintext TCP connections, got {other:?}"),
+        }
+
+        tls_handle.join().expect("TLS downgrade server finished");
     }
 }
 

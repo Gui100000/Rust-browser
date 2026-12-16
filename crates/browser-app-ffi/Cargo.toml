@@ -23,6 +23,11 @@ desktop-profiles = ["browser-app/desktop-profiles"]
 net = ["browser-app/net"]
 vector-render = ["browser-app/vector-render"]
 layout = ["browser-app/layout"]
+js = ["browser-app/js"]
+persistence = ["browser-app/persistence"]
+adblock = ["browser-app/adblock"]
+wasmi = ["browser-app/wasmi"]
+updater = ["browser-app/updater"]
 
 [dependencies]
 browser-app.workspace = true

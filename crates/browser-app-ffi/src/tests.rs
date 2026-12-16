@@ -992,6 +992,15 @@ fn navigate_tab_syncs_viewport_subtree_and_renders_scrollable_rgba_pixels() {
         unsafe { browser_app_switch_tab(handle, tab_id) },
         FfiStatus::Ok as i32
     );
+    let post_switch_snap = take_snapshot(handle);
+    assert!(
+        post_switch_snap["viewport_subtree"].is_object(),
+        "browser_app_switch_tab back to navigated tab must keep viewport_subtree populated"
+    );
+    assert_eq!(
+        post_switch_snap["viewport_subtree"]["url"], "https://www.rust-lang.org",
+        "switching away and back must retain the navigated URL instead of reverting to creation URL"
+    );
 
     // 3. Load a tall HTML page so scrolling visibly moves content across the RGBA viewport.
     let mut tall_html = String::from(

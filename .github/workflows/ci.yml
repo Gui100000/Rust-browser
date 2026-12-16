@@ -21,6 +21,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   workspace-matrix:
@@ -154,6 +155,16 @@ jobs:
             feature: vector-render
           - crate: browser-app-ffi
             feature: layout
+          - crate: browser-app-ffi
+            feature: js
+          - crate: browser-app-ffi
+            feature: persistence
+          - crate: browser-app-ffi
+            feature: adblock
+          - crate: browser-app-ffi
+            feature: wasmi
+          - crate: browser-app-ffi
+            feature: updater
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -244,7 +255,15 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Check browser-app and browser-app-ffi (--no-default-features)
-        run: cargo check -p browser-app -p browser-app-ffi --no-default-features --target ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo check -p browser-app -p browser-app-ffi --no-default-features --target "$TARGET"
+
+      - name: Check browser-app-ffi with live mobile features
+        if: matrix.target == 'aarch64-linux-android' || matrix.target == 'aarch64-apple-ios'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target "$TARGET"
 
   cargo-deny:
     name: Cargo Deny (Licenses & Pure-Rust Bans)

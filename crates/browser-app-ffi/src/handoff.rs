@@ -116,7 +116,8 @@ pub unsafe extern "C" fn browser_app_emergency_stop(handle: *mut BrowserAppHandl
         let _ = handle_ref
             .app
             .handle_input_command(InputEvent::EmergencyStopHotkey);
-        handle_ref.sync_ui_tabs_with_overrides();
+        let tabs = handle_ref.app.tabs().list_tabs();
+        handle_ref.app.ui_mut().sync_tabs(&tabs);
         FfiStatus::Ok
     })
 }

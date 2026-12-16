@@ -291,6 +291,7 @@ fn cli_dry_run_initializes_gui_host_without_requiring_display_server() {
     assert!(stdout.contains("mode=GUI"));
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn cli_gui_without_display_server_exits_with_failure_and_guidance() {
     let profile_dir = TempProfileDir::new("gui-wgpu-no-display");
@@ -309,4 +310,48 @@ fn cli_gui_without_display_server_exits_with_failure_and_guidance() {
         stderr.contains("DISPLAY") || stderr.contains("--headless"),
         "expected display server guidance on stderr, got: {stderr}"
     );
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn cli_gui_wayland_only_exits_with_failure_and_xwayland_guidance() {
+    for display_env in [None, Some("")] {
+        let profile_dir = TempProfileDir::new("gui-wgpu-wayland-only");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_browser-app"));
+        command
+            .arg("--profile-dir")
+            .arg(profile_dir.path())
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .arg("--gui");
+        match display_env {
+            Some(value) => {
+                command.env("DISPLAY", value);
+            }
+            None => {
+                command.env_remove("DISPLAY");
+            }
+        }
+
+        let output = command
+            .output()
+            .expect("browser-app --gui with WAYLAND_DISPLAY only should execute");
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit code for Wayland-only session (DISPLAY={display_env:?})"
+        );
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("X11") && stderr.contains("XWayland"),
+            "expected X11/XWayland requirement guidance on stderr, got: {stderr}"
+        );
+        assert!(
+            stderr.contains("--headless") && stderr.contains("--dry-run"),
+            "expected --headless and --dry-run guidance on stderr, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("EventLoopCreation"),
+            "Wayland-only check must return before winit EventLoop creation, got: {stderr}"
+        );
+    }
 }

@@ -125,9 +125,9 @@ fn omnibox_handles_adversarial_urls_schemes_control_chars_bidi_and_oversized_inp
         assert_eq!(queued, vec![ShellActionCommand::BrowserControl(cmd)]);
     }
 
-    // Valid HTTPS with leading/trailing whitespace: direct navigate vs draft submission.
+    // Valid HTTPS draft/navigate must NOT flip committed `is_secure` before tab state commits.
     let cmd = shell.navigate_to_url("https://www.rust-lang.org/learn");
-    assert!(shell.url_bar().is_secure);
+    assert!(!shell.url_bar().is_secure);
     assert_eq!(
         cmd,
         BrowserControlCommand::NavigateToUrl {
@@ -139,10 +139,11 @@ fn omnibox_handles_adversarial_urls_schemes_control_chars_bidi_and_oversized_inp
         vec![ShellActionCommand::BrowserControl(cmd)]
     );
 
-    // Oversized 128 KiB URL must be handled without panic or truncation corruption.
+    // Oversized 128 KiB URL must be handled without panic or truncation corruption,
+    // and draft text must not spoof `is_secure`.
     let oversized = format!("https://example.org/{}", "a".repeat(128 * 1024));
     shell.set_url_bar_draft(oversized.clone());
-    assert!(shell.url_bar().is_secure);
+    assert!(!shell.url_bar().is_secure);
     shell.set_focus(ChromeFocusTarget::UrlBar);
     assert_eq!(
         shell.handle_input_command(InputEvent::ActivateFocused),
@@ -156,6 +157,26 @@ fn omnibox_handles_adversarial_urls_schemes_control_chars_bidi_and_oversized_inp
             BrowserControlCommand::NavigateToUrl { url: oversized }
         )]
     );
+
+    // Committing an HTTPS tab via `sync_tabs` sets `is_secure == true`, and typing an
+    // uncommitted `http://` draft preserves the committed `is_secure == true` until commit.
+    let mut tabs = browser_core::InMemoryTabManager::new("draft-vs-committed");
+    let https_tab = tabs
+        .create_tab("https://www.rust-lang.org/learn")
+        .expect("https tab");
+    shell.sync_tabs(&tabs.list_tabs());
+    assert!(shell.url_bar().is_secure);
+    shell.set_url_bar_draft("http://insecure.example");
+    assert!(shell.url_bar().is_secure);
+
+    // Committing an HTTP tab flips `is_secure == false`, and typing an `https://` draft
+    // does not prematurely flip `is_secure` back to `true`.
+    tabs.navigate_tab(https_tab, "http://insecure.example")
+        .expect("http navigation");
+    shell.sync_tabs(&tabs.list_tabs());
+    assert!(!shell.url_bar().is_secure);
+    shell.set_url_bar_draft("https://spoofed-draft.example");
+    assert!(!shell.url_bar().is_secure);
 }
 
 #[test]

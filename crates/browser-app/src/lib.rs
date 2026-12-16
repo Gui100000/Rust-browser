@@ -97,7 +97,7 @@ use pre_auth::PendingPreAuthRequest;
 use sandbox_terminal::PendingTerminalApproval;
 use serde::{Deserialize, Serialize};
 use web_engine::translation::WebPageTranslationEngine;
-use web_engine::{CookieJar, HttpFetcher, PureRustWebEngine};
+use web_engine::{CookieJar, PureRustWebEngine};
 
 pub use accessibility_bridge::{
     map_aria_role_to_viewport_role, project_semantic_graph_to_viewport_subtree,
@@ -133,7 +133,9 @@ pub use tls_policy::TlsProviderProfile;
 pub use ui_controls::{ChatModerationOutcome, TranslationOverrideOutcome};
 pub use vault::ByokVaultBackend;
 pub use web_engine::{
+    HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
     MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+    WebEngineBackend,
 };
 
 /// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.

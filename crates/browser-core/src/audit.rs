@@ -358,7 +358,9 @@ fn redact_url_userinfo_cow(input: &str) -> Cow<'_, str> {
             .unwrap_or(remainder.len());
         let authority = &remainder[..authority_end_rel];
 
-        if let Some(at_pos) = authority.rfind('@') {
+        if let Some(at_pos) = authority.rfind('@')
+            && &authority[..at_pos] != "[REDACTED]"
+        {
             let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
             out.push_str(&input[copied_up_to..authority_start]);
             out.push_str("[REDACTED]@");
@@ -406,24 +408,18 @@ fn redact_sensitive_assignments_cow(input: &str) -> Cow<'_, str> {
         let rest = &input[i..];
         let at_word_boundary = i == 0 || !is_key_char(bytes[i - 1]);
 
-        if at_word_boundary {
-            if let Some((prefix_len, value_end)) = match_bearer_secret(rest, BEARER_PREFIXES) {
+        if at_word_boundary
+            && let Some((prefix_len, value_end)) = match_bearer_secret(rest, BEARER_PREFIXES)
+                .or_else(|| match_sensitive_key_value(rest, SENSITIVE_KEYS))
+        {
+            if &rest[prefix_len..value_end] != "[REDACTED]" {
                 let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
                 out.push_str(&input[copied_up_to..i + prefix_len]);
                 out.push_str("[REDACTED]");
-                i += value_end;
-                copied_up_to = i;
-                continue;
+                copied_up_to = i + value_end;
             }
-
-            if let Some((prefix_len, value_end)) = match_sensitive_key_value(rest, SENSITIVE_KEYS) {
-                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
-                out.push_str(&input[copied_up_to..i + prefix_len]);
-                out.push_str("[REDACTED]");
-                i += value_end;
-                copied_up_to = i;
-                continue;
-            }
+            i += value_end;
+            continue;
         }
 
         let ch = rest.chars().next().unwrap_or('\0');
@@ -508,7 +504,11 @@ fn match_sensitive_key_value(rest: &str, keys: &[&str]) -> Option<(usize, usize)
     None
 }
 
-fn find_token_value_end(slice: &str, until_line_end: bool) -> usize {
+fn is_token_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')
+}
+
+pub(crate) fn find_token_value_end(slice: &str, until_line_end: bool) -> usize {
     if until_line_end {
         return slice.find(['\r', '\n']).unwrap_or(slice.len());
     }
@@ -535,11 +535,63 @@ fn find_token_value_end(slice: &str, until_line_end: bool) -> usize {
         return idx;
     }
 
-    slice
-        .find(|ch: char| {
-            ch.is_whitespace() || matches!(ch, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')
-        })
-        .unwrap_or(slice.len())
+    if let Some(quote_byte) = match slice.as_bytes() {
+        [b'\\', b'"', ..] => Some(b'"'),
+        [b'\\', b'\'', ..] => Some(b'\''),
+        _ => None,
+    } {
+        let bytes = slice.as_bytes();
+        let mut idx = 2;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\\' {
+                let mut bs_count = 0;
+                while bytes.get(idx + bs_count) == Some(&b'\\') {
+                    bs_count += 1;
+                }
+                if bytes.get(idx + bs_count) == Some(&quote_byte) {
+                    if bs_count % 2 == 0 {
+                        // Even backslashes escape each other; the following quote is an
+                        // unescaped outer delimiter and must not be consumed.
+                        idx += bs_count;
+                        break;
+                    }
+                    idx += bs_count + 1;
+                    if bs_count % 4 == 1 {
+                        // Closing escaped quote (`\"`, `\\\\\"`, ...).
+                        break;
+                    }
+                    // Inner escaped quote (`\\\"`, ...); keep scanning.
+                    continue;
+                }
+                idx += bs_count;
+                continue;
+            }
+            if bytes[idx] == quote_byte || bytes[idx] == b'\r' || bytes[idx] == b'\n' {
+                break;
+            }
+            let ch = slice[idx..].chars().next().unwrap_or('\0');
+            idx += ch.len_utf8();
+        }
+        return idx;
+    }
+
+    if let Some(rest_after_marker) = slice.strip_prefix("[REDACTED]") {
+        let marker_len = "[REDACTED]".len();
+        if rest_after_marker.is_empty()
+            || rest_after_marker
+                .chars()
+                .next()
+                .is_some_and(is_token_delimiter)
+        {
+            return marker_len;
+        }
+        return marker_len
+            + rest_after_marker
+                .find(is_token_delimiter)
+                .unwrap_or(rest_after_marker.len());
+    }
+
+    slice.find(is_token_delimiter).unwrap_or(slice.len())
 }
 
 fn truncate_for_debug(text: &str, max_chars: usize) -> String {
@@ -1197,6 +1249,78 @@ mod tests {
             let err = checked_utc_timestamp_ms_from_system_time(far_future)
                 .expect_err("u64 millisecond overflow must fail closed");
             assert!(err.to_string().contains("overflowed"));
+        }
+    }
+
+    #[test]
+    fn redacts_json_escaped_quoted_assignments_and_preserves_json_escaping() {
+        let json_payload =
+            r#"{"text":"password=\"super_secret_pw_999\" api_key=\"opaque_key_777\" keep=ok"}"#;
+        let redacted = redact_sensitive_text(json_payload);
+        assert!(!redacted.contains("super_secret_pw_999"));
+        assert!(!redacted.contains("opaque_key_777"));
+        assert!(redacted.contains("keep=ok"));
+        assert_eq!(
+            redacted,
+            r#"{"text":"password=[REDACTED] api_key=[REDACTED] keep=ok"}"#
+        );
+
+        // Single-quoted escaped assignment and inner escaped quote.
+        let escaped_single = r#"password=\'single_val_123\' token=\"a\\\"b\" tail=1"#;
+        let redacted_single = redact_sensitive_text(escaped_single);
+        assert!(!redacted_single.contains("single_val_123"));
+        assert!(!redacted_single.contains(r#"a\\\"b"#));
+        assert_eq!(
+            redacted_single,
+            "password=[REDACTED] token=[REDACTED] tail=1"
+        );
+
+        // Unterminated escaped quote must stop before unescaped outer JSON quote.
+        let unterminated = r#"{"text":"password=\"unterminated_val"}"#;
+        let redacted_unterminated = redact_sensitive_text(unterminated);
+        assert!(!redacted_unterminated.contains("unterminated_val"));
+        assert_eq!(redacted_unterminated, r#"{"text":"password=[REDACTED]"}"#);
+    }
+
+    #[test]
+    fn redaction_is_idempotent_and_borrows_already_redacted_markers() {
+        let inputs = [
+            "password=\"super_secret_pw_999\" api_key=\"opaque_key_777\"",
+            "Bearer eyJabc.def.ghi",
+            "https://alice:hunter2@example.com/path?token=tok_999&page=1",
+            "Cookie: sid=xyz123; prefs=dark",
+            "Set-Cookie: session=abc; HttpOnly",
+            "Authorization: Bearer tok_123",
+        ];
+        for raw in inputs {
+            let first = redact_sensitive_text(raw);
+            let second = redact_sensitive_text_cow(&first);
+            assert!(
+                matches!(second, Cow::Borrowed(_)),
+                "second redaction pass must borrow without allocating"
+            );
+            assert_eq!(second.as_ref(), first);
+            assert!(!first.contains("[REDACTED]]"));
+        }
+    }
+
+    #[test]
+    fn redaction_never_weakens_headers_or_values_prefixed_with_redacted_marker() {
+        let cases = [
+            ("Cookie: [REDACTED] sid=xyz123; prefs=dark", "xyz123"),
+            ("Set-Cookie: [REDACTED]; session=abc123", "abc123"),
+            ("Authorization: [REDACTED] Bearer tok_123", "tok_123"),
+            ("password=[REDACTED]real_pw_456&keep=1", "real_pw_456"),
+            ("Bearer [REDACTED]real_bearer_789", "real_bearer_789"),
+            ("https://[REDACTED]:real_pass@example.com/x", "real_pass"),
+        ];
+        for (raw, leaked_marker) in cases {
+            let redacted = redact_sensitive_text(raw);
+            assert!(
+                !redacted.contains(leaked_marker),
+                "prefixed marker must not bypass redaction"
+            );
+            assert!(redacted.contains("[REDACTED]"));
         }
     }
 }

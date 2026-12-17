@@ -463,24 +463,35 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 }
                 let mut structured = serde_json::to_value(&outcome)
                     .unwrap_or_else(|_| json!({ "error": "failed to serialize MCP tool outcome" }));
-                let text = if self.config.legacy_dual_text_content {
+                if self.config.legacy_dual_text_content {
                     redact_json_value(&mut structured);
-                    serde_json::to_string(&structured)
-                        .unwrap_or_else(|_| "{\"error\":\"serialization failure\"}".to_owned())
+                    let text = serde_json::to_string(&structured)
+                        .unwrap_or_else(|_| "{\"error\":\"serialization failure\"}".to_owned());
+                    encode_jsonrpc_result_pre_redacted(
+                        request_id,
+                        json!({
+                            "content": [{
+                                "type": "text",
+                                "text": text,
+                            }],
+                            "structuredContent": structured,
+                            "isError": is_error,
+                        }),
+                    )
                 } else {
-                    summarize_stdio_tool_outcome(&outcome)
-                };
-                encode_jsonrpc_result(
-                    request_id,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": text,
-                        }],
-                        "structuredContent": structured,
-                        "isError": is_error,
-                    }),
-                )
+                    let text = summarize_stdio_tool_outcome(&outcome);
+                    encode_jsonrpc_result(
+                        request_id,
+                        json!({
+                            "content": [{
+                                "type": "text",
+                                "text": text,
+                            }],
+                            "structuredContent": structured,
+                            "isError": is_error,
+                        }),
+                    )
+                }
             }
             Err(err) => {
                 self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
@@ -643,6 +654,10 @@ fn summarize_stdio_tool_outcome(outcome: &McpToolOutcome) -> String {
 
 fn encode_jsonrpc_result(id: Value, mut result: Value) -> String {
     redact_json_value(&mut result);
+    encode_jsonrpc_result_pre_redacted(id, result)
+}
+
+fn encode_jsonrpc_result_pre_redacted(id: Value, result: Value) -> String {
     let envelope = json!({
         "jsonrpc": "2.0",
         "id": id,

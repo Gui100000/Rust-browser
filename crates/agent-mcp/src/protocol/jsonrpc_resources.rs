@@ -19,6 +19,10 @@ use super::{
 
 /// Recursively redacts credentials, bearer tokens, URL userinfo, API key prefixes, JWTs,
 /// and sensitive JSON fields in a single tree pass, avoiding allocations on clean leaves.
+///
+/// For MCP resource objects carrying `mimeType: "application/json"`, parses and redacts the
+/// embedded JSON `text` field structurally before re-serializing instead of running flat-text
+/// redaction over serialized JSON syntax.
 pub(crate) fn redact_json_value(value: &mut Value) {
     match value {
         Value::String(s) => {
@@ -32,10 +36,26 @@ pub(crate) fn redact_json_value(value: &mut Value) {
             }
         }
         Value::Object(map) => {
+            let is_json_resource = map
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .is_some_and(is_application_json_mime);
             for (key, val) in map.iter_mut() {
                 if is_sensitive_json_key(key) && val.is_string() {
                     if val.as_str() != Some("[REDACTED]") {
                         *val = Value::String("[REDACTED]".to_owned());
+                    }
+                } else if is_json_resource
+                    && key == "text"
+                    && let Value::String(text) = val
+                {
+                    if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
+                        redact_json_value(&mut parsed);
+                        if let Ok(serialized) = serde_json::to_string(&parsed) {
+                            *text = serialized;
+                        }
+                    } else if let Cow::Owned(redacted) = redact_action_log_text_cow(text) {
+                        *text = redacted;
                     }
                 } else {
                     redact_json_value(val);
@@ -44,6 +64,12 @@ pub(crate) fn redact_json_value(value: &mut Value) {
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+fn is_application_json_mime(mime: &str) -> bool {
+    mime.split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
 }
 
 fn is_sensitive_json_key(key: &str) -> bool {
@@ -249,12 +275,16 @@ pub(crate) fn encode_subscription_listen_result(
 
 /// Encodes a JSON payload into an MCP `2026-07-28` `resources/read` content envelope.
 ///
-/// Redaction is applied once at the outbound `JsonRpcResponse::ok` envelope boundary.
-pub(crate) fn encode_resource_read_content(uri: &str, payload: Value) -> Value {
+/// Redacts `payload` structurally before JSON string serialization and redacts `uri`
+/// so both direct `read_mcp_resource` callers and wire transports receive valid,
+/// secret-redacted JSON without flat-text re-scanning corruption.
+pub(crate) fn encode_resource_read_content(uri: &str, mut payload: Value) -> Value {
+    redact_json_value(&mut payload);
+    let safe_uri = redact_action_log_text_cow(uri);
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     json!({
         "contents": [{
-            "uri": uri,
+            "uri": safe_uri.as_ref(),
             "mimeType": "application/json",
             "text": text,
         }]

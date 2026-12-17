@@ -735,3 +735,244 @@ fn pure_rust_web_engine_spawns_zero_boa_workers_until_evaluate_script() {
     drop(engine);
     assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[cfg(feature = "js")]
+#[test]
+fn subprocess_idle_reset_and_static_load_html_do_not_spawn_worker() {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use crate::backend::PureRustWebEngine;
+
+    struct SpyRuntime(Arc<Mutex<SubprocessJsRuntime>>);
+
+    impl JsRuntime for SpyRuntime {
+        fn eval(&mut self, script: &str, page: &JsPageContext) -> Result<String, EngineError> {
+            self.0.lock().unwrap().eval(script, page)
+        }
+
+        fn eval_with_journal(
+            &mut self,
+            script: &str,
+            page: &JsPageContext,
+            journal: &mut dyn MutationJournal,
+        ) -> Result<String, EngineError> {
+            self.0
+                .lock()
+                .unwrap()
+                .eval_with_journal(script, page, journal)
+        }
+
+        fn reset(&mut self) {
+            self.0.lock().unwrap().reset();
+        }
+    }
+
+    let rt = Arc::new(Mutex::new(SubprocessJsRuntime::new(
+        SubprocessJsWorkerConfig::new(
+            PathBuf::from("/nonexistent/js-worker-binary"),
+            JsExecutionLimits::default(),
+        ),
+    )));
+
+    assert_eq!(rt.lock().unwrap().active_worker_pid(), None);
+    rt.lock().unwrap().reset();
+    assert_eq!(
+        rt.lock().unwrap().active_worker_pid(),
+        None,
+        "reset() on an idle SubprocessJsRuntime must not spawn a child worker"
+    );
+
+    let mut engine =
+        PureRustWebEngine::new().with_js_runtime(Box::new(SpyRuntime(Arc::clone(&rt))));
+    engine.load_html(
+        "https://example.org/static-subprocess",
+        "<html><head><title>Static Subprocess</title></head><body><p>Hello</p></body></html>",
+    );
+    assert_eq!(
+        rt.lock().unwrap().active_worker_pid(),
+        None,
+        "load_html on a static page must leave active_worker_pid() as None"
+    );
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn subprocess_host_rejects_oversized_eval_output_and_terminates_worker() {
+    use std::sync::atomic::Ordering;
+
+    use super::protocol::WorkerResponse;
+
+    let limits = JsExecutionLimits {
+        max_output_bytes: 32,
+        ..JsExecutionLimits::default()
+    };
+    let (mut rt, terminated) = SubprocessJsRuntime::with_mock_worker_for_test(
+        limits,
+        42_001,
+        vec![WorkerResponse::EvalResult {
+            output: "x".repeat(64),
+        }],
+    );
+    assert_eq!(rt.active_worker_pid(), Some(42_001));
+
+    let err = rt.eval("1 + 1", &JsPageContext::default()).unwrap_err();
+    match err {
+        EngineError::ScriptError(msg) => assert!(msg.contains("maximum allowed size")),
+        other => panic!("expected ScriptError, got {other:?}"),
+    }
+    assert_eq!(rt.active_worker_pid(), None);
+    assert!(terminated.load(Ordering::SeqCst));
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn subprocess_host_rejects_oversized_journal_output_and_commits_zero_mutations() {
+    use std::sync::atomic::Ordering;
+
+    use super::protocol::WorkerResponse;
+    use crate::backend::{DomMutation, InMemoryMutationJournal};
+    use crate::semantic::NodeId;
+
+    let limits = JsExecutionLimits {
+        max_output_bytes: 32,
+        ..JsExecutionLimits::default()
+    };
+    let (mut rt, terminated) = SubprocessJsRuntime::with_mock_worker_for_test(
+        limits,
+        42_002,
+        vec![WorkerResponse::EvalWithJournalResult {
+            output: "y".repeat(64),
+            mutations: vec![DomMutation::SetText {
+                node_id: NodeId(1),
+                text: "ok".to_owned(),
+            }],
+        }],
+    );
+    let mut journal = InMemoryMutationJournal::new();
+
+    let err = rt
+        .eval_with_journal("1 + 1", &JsPageContext::default(), &mut journal)
+        .unwrap_err();
+    assert!(matches!(err, EngineError::ScriptError(_)));
+    assert!(
+        journal.is_empty(),
+        "oversized output must commit zero mutations"
+    );
+    assert_eq!(rt.active_worker_pid(), None);
+    assert!(terminated.load(Ordering::SeqCst));
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn subprocess_host_rejects_excessive_mutation_count_and_commits_zero_mutations() {
+    use std::sync::atomic::Ordering;
+
+    use super::protocol::WorkerResponse;
+    use crate::backend::{DomMutation, InMemoryMutationJournal};
+    use crate::semantic::NodeId;
+
+    let limits = JsExecutionLimits {
+        max_pending_mutations: 2,
+        ..JsExecutionLimits::default()
+    };
+    let (mut rt, terminated) = SubprocessJsRuntime::with_mock_worker_for_test(
+        limits,
+        42_003,
+        vec![WorkerResponse::EvalWithJournalResult {
+            output: "ok".to_owned(),
+            mutations: vec![
+                DomMutation::SetText {
+                    node_id: NodeId(1),
+                    text: "a".to_owned(),
+                },
+                DomMutation::SetText {
+                    node_id: NodeId(2),
+                    text: "b".to_owned(),
+                },
+                DomMutation::SetText {
+                    node_id: NodeId(3),
+                    text: "c".to_owned(),
+                },
+            ],
+        }],
+    );
+    let mut journal = InMemoryMutationJournal::new();
+
+    let err = rt
+        .eval_with_journal("1 + 1", &JsPageContext::default(), &mut journal)
+        .unwrap_err();
+    match err {
+        EngineError::ScriptError(msg) => assert!(msg.contains("mutation count")),
+        other => panic!("expected ScriptError, got {other:?}"),
+    }
+    assert!(
+        journal.is_empty(),
+        "excessive mutation count must commit zero mutations"
+    );
+    assert_eq!(rt.active_worker_pid(), None);
+    assert!(terminated.load(Ordering::SeqCst));
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn subprocess_host_rejects_oversized_mutation_payload_bytes_and_commits_zero_mutations() {
+    use std::sync::atomic::Ordering;
+
+    use super::protocol::WorkerResponse;
+    use crate::backend::{DomMutation, InMemoryMutationJournal};
+    use crate::semantic::{AriaRole, NodeId, SemanticNode};
+
+    let limits = JsExecutionLimits {
+        max_pending_mutation_bytes: 64,
+        ..JsExecutionLimits::default()
+    };
+
+    let mut inserted_node = SemanticNode::new(NodeId(10), AriaRole::Paragraph, "a".repeat(40));
+    inserted_node
+        .attributes
+        .insert("data-extra".to_owned(), "b".repeat(30));
+
+    let rogue_batches = vec![
+        vec![DomMutation::SetText {
+            node_id: NodeId(1),
+            text: "z".repeat(65),
+        }],
+        vec![DomMutation::SetAttribute {
+            node_id: NodeId(2),
+            name: "data-key".to_owned(),
+            value: Some("v".repeat(60)),
+        }],
+        vec![DomMutation::InsertNode {
+            parent_id: None,
+            index: None,
+            node: inserted_node,
+        }],
+    ];
+
+    for (idx, mutations) in rogue_batches.into_iter().enumerate() {
+        let (mut rt, terminated) = SubprocessJsRuntime::with_mock_worker_for_test(
+            limits,
+            42_100 + idx as u32,
+            vec![WorkerResponse::EvalWithJournalResult {
+                output: "ok".to_owned(),
+                mutations,
+            }],
+        );
+        let mut journal = InMemoryMutationJournal::new();
+
+        let err = rt
+            .eval_with_journal("1 + 1", &JsPageContext::default(), &mut journal)
+            .unwrap_err();
+        match err {
+            EngineError::ScriptError(msg) => assert!(msg.contains("mutation payload")),
+            other => panic!("expected ScriptError, got {other:?}"),
+        }
+        assert!(
+            journal.is_empty(),
+            "oversized mutation payload batch #{idx} must commit zero mutations"
+        );
+        assert_eq!(rt.active_worker_pid(), None);
+        assert!(terminated.load(Ordering::SeqCst));
+    }
+}

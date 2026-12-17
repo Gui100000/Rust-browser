@@ -14,7 +14,7 @@ use super::protocol::{
     MAX_IPC_FRAME_BYTES, WorkerRequest, WorkerResponse, read_frame, write_frame,
 };
 use super::{JsExecutionLimits, JsPageContext, JsRuntime, validate_script};
-use crate::backend::{EngineError, MutationJournal};
+use crate::backend::{DomMutation, EngineError, MutationJournal};
 
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const WORKER_STARTUP_TIMEOUT_FLOOR_MS: u64 = 10_000;
@@ -157,31 +157,112 @@ pub fn run_js_worker_stdio() -> io::Result<()> {
     run_js_worker_loop(stdin.lock(), stdout.lock())
 }
 
-struct ActiveWorker {
+enum ActiveWorker {
+    Process(ProcessWorker),
+    #[cfg(test)]
+    Mock(MockWorker),
+}
+
+struct ProcessWorker {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     response_rx: Receiver<io::Result<Option<WorkerResponse>>>,
     reader_thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(test)]
+struct MockWorker {
+    pid: u32,
+    terminated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    responses: std::collections::VecDeque<WorkerResponse>,
+}
+
 impl ActiveWorker {
-    fn terminate(self) {
-        let ActiveWorker {
-            mut child,
-            stdin,
-            response_rx,
-            reader_thread,
-        } = self;
-        // Drop stdin and response_rx before killing/joining so the reader thread cannot block
-        // on a full sync_channel(1) while waiting to deliver EOF or an error frame.
-        drop(stdin);
-        drop(response_rx);
-        let _ = child.kill();
-        let _ = child.wait();
-        if let Some(handle) = reader_thread {
-            let _ = handle.join();
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Process(proc_worker) => proc_worker.child.id(),
+            #[cfg(test)]
+            Self::Mock(mock) => mock.pid,
         }
     }
+
+    fn terminate(self) {
+        match self {
+            Self::Process(ProcessWorker {
+                mut child,
+                stdin,
+                response_rx,
+                reader_thread,
+            }) => {
+                // Drop stdin and response_rx before killing/joining so the reader thread cannot
+                // block on a full sync_channel(1) while waiting to deliver EOF or an error frame.
+                drop(stdin);
+                drop(response_rx);
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = reader_thread {
+                    let _ = handle.join();
+                }
+            }
+            #[cfg(test)]
+            Self::Mock(mock) => {
+                mock.terminated
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn mutation_payload_bytes(mutation: &DomMutation) -> usize {
+    match mutation {
+        DomMutation::InsertNode { node, .. } => {
+            let mut total = node.text.len();
+            for (k, v) in &node.attributes {
+                total = total.saturating_add(k.len()).saturating_add(v.len());
+            }
+            total
+        }
+        DomMutation::SetAttribute { name, value, .. } => name
+            .len()
+            .saturating_add(value.as_ref().map_or(0, String::len)),
+        DomMutation::SetText { text, .. } => text.len(),
+        DomMutation::RemoveNode { .. } | DomMutation::MoveNode { .. } => 0,
+    }
+}
+
+fn validate_eval_output(output: &str, limits: JsExecutionLimits) -> Result<(), EngineError> {
+    if output.len() > limits.max_output_bytes {
+        return Err(EngineError::ScriptError(format!(
+            "JavaScript worker output exceeds maximum allowed size of {} bytes (got {} bytes)",
+            limits.max_output_bytes,
+            output.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_eval_mutations(
+    mutations: &[DomMutation],
+    limits: JsExecutionLimits,
+) -> Result<(), EngineError> {
+    if mutations.len() > limits.max_pending_mutations {
+        return Err(EngineError::ScriptError(format!(
+            "JavaScript worker mutation count exceeds maximum allowed limit of {} (got {})",
+            limits.max_pending_mutations,
+            mutations.len()
+        )));
+    }
+    let mut total_bytes = 0usize;
+    for mutation in mutations {
+        total_bytes = total_bytes.saturating_add(mutation_payload_bytes(mutation));
+        if total_bytes > limits.max_pending_mutation_bytes {
+            return Err(EngineError::ScriptError(format!(
+                "JavaScript worker mutation payload exceeds maximum allowed size of {} bytes",
+                limits.max_pending_mutation_bytes
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Process-isolated Pure-Rust JavaScript runtime executing `boa_engine` in a child worker process.
@@ -212,7 +293,7 @@ impl fmt::Debug for SubprocessJsRuntime {
 impl SubprocessJsRuntime {
     /// Creates a new [`SubprocessJsRuntime`] with the given [`SubprocessJsWorkerConfig`].
     ///
-    /// The child worker process is spawned lazily on the first evaluation or reset call.
+    /// The child worker process is spawned lazily on the first evaluation call.
     #[must_use]
     pub fn new(mut config: SubprocessJsWorkerConfig) -> Self {
         config.limits = config.limits.clamped();
@@ -276,7 +357,33 @@ impl SubprocessJsRuntime {
         self.worker
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|w| w.child.id()))
+            .and_then(|guard| guard.as_ref().map(ActiveWorker::pid))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_mock_worker_for_test(
+        limits: JsExecutionLimits,
+        pid: u32,
+        responses: Vec<WorkerResponse>,
+    ) -> (Self, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let terminated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runtime = Self {
+            config: SubprocessJsWorkerConfig::new(PathBuf::from("mock-js-worker"), limits),
+            worker: Mutex::new(Some(ActiveWorker::Mock(MockWorker {
+                pid,
+                terminated: std::sync::Arc::clone(&terminated),
+                responses: responses.into(),
+            }))),
+        };
+        (runtime, terminated)
+    }
+
+    fn terminate_active_worker(&self) {
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(dead) = guard.take()
+        {
+            dead.terminate();
+        }
     }
 
     fn spawn_child(&self) -> Result<ActiveWorker, EngineError> {
@@ -341,12 +448,12 @@ impl SubprocessJsRuntime {
                 EngineError::ScriptError(format!("failed to spawn JS worker reader thread: {err}"))
             })?;
 
-        let mut active = ActiveWorker {
+        let mut active = ActiveWorker::Process(ProcessWorker {
             child,
             stdin: BufWriter::new(stdin),
             response_rx,
             reader_thread: Some(reader_thread),
-        };
+        });
 
         let init_req = WorkerRequest::Init {
             limits: self.config.limits,
@@ -379,6 +486,19 @@ impl SubprocessJsRuntime {
         request: &WorkerRequest,
         timeout_ms: u64,
     ) -> Result<WorkerResponse, EngineError> {
+        #[allow(clippy::infallible_destructuring_match)]
+        let worker = match worker {
+            ActiveWorker::Process(proc_worker) => proc_worker,
+            #[cfg(test)]
+            ActiveWorker::Mock(mock) => {
+                return mock.responses.pop_front().ok_or_else(|| {
+                    EngineError::ScriptError(
+                        "JavaScript worker process exited unexpectedly".to_owned(),
+                    )
+                });
+            }
+        };
+
         if let Err(err) = write_frame(&mut worker.stdin, request, MAX_IPC_FRAME_BYTES) {
             return Err(EngineError::ScriptError(format!(
                 "JS worker IPC write failed: {err}"
@@ -477,14 +597,16 @@ impl JsRuntime for SubprocessJsRuntime {
         })?;
 
         match response {
-            WorkerResponse::EvalResult { output } => Ok(output),
+            WorkerResponse::EvalResult { output } => {
+                if let Err(err) = validate_eval_output(&output, self.config.limits) {
+                    self.terminate_active_worker();
+                    return Err(err);
+                }
+                Ok(output)
+            }
             WorkerResponse::Error { message } => Err(EngineError::ScriptError(message)),
             _ => {
-                if let Ok(mut guard) = self.worker.lock()
-                    && let Some(dead) = guard.take()
-                {
-                    dead.terminate();
-                }
+                self.terminate_active_worker();
                 Err(EngineError::ScriptError(
                     "JavaScript worker returned unexpected response for Eval".to_owned(),
                 ))
@@ -507,6 +629,12 @@ impl JsRuntime for SubprocessJsRuntime {
 
         match response {
             WorkerResponse::EvalWithJournalResult { output, mutations } => {
+                if let Err(err) = validate_eval_output(&output, self.config.limits)
+                    .and_then(|()| validate_eval_mutations(&mutations, self.config.limits))
+                {
+                    self.terminate_active_worker();
+                    return Err(err);
+                }
                 for mutation in mutations {
                     journal.record(mutation);
                 }
@@ -514,11 +642,7 @@ impl JsRuntime for SubprocessJsRuntime {
             }
             WorkerResponse::Error { message } => Err(EngineError::ScriptError(message)),
             _ => {
-                if let Ok(mut guard) = self.worker.lock()
-                    && let Some(dead) = guard.take()
-                {
-                    dead.terminate();
-                }
+                self.terminate_active_worker();
                 Err(EngineError::ScriptError(
                     "JavaScript worker returned unexpected response for EvalWithJournal".to_owned(),
                 ))
@@ -527,7 +651,22 @@ impl JsRuntime for SubprocessJsRuntime {
     }
 
     fn reset(&mut self) {
-        let _ = self.send_request(&WorkerRequest::Reset);
+        let Ok(mut guard) = self.worker.lock() else {
+            return;
+        };
+        let Some(active) = guard.as_mut() else {
+            return;
+        };
+        let result = self.exchange_on_worker(
+            active,
+            &WorkerRequest::Reset,
+            self.config.limits.execution_timeout_ms,
+        );
+        if !matches!(result, Ok(WorkerResponse::Ack))
+            && let Some(dead) = guard.take()
+        {
+            dead.terminate();
+        }
     }
 }
 

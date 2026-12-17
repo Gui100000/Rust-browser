@@ -232,3 +232,162 @@ fn subprocess_and_boa_runtimes_match_on_persistent_realm_reset_and_engine_wiring
         .expect("PureRustWebEngine should evaluate via SubprocessJsRuntime");
     assert_eq!(eval_out, "Isolated:42");
 }
+
+#[test]
+fn subprocess_idle_reset_and_static_load_html_are_lazy_until_evaluate_script() {
+    use std::sync::{Arc, Mutex};
+
+    struct SpyRuntime(Arc<Mutex<SubprocessJsRuntime>>);
+
+    impl JsRuntime for SpyRuntime {
+        fn eval(&mut self, script: &str, page: &JsPageContext) -> Result<String, EngineError> {
+            self.0.lock().unwrap().eval(script, page)
+        }
+
+        fn eval_with_journal(
+            &mut self,
+            script: &str,
+            page: &JsPageContext,
+            journal: &mut dyn MutationJournal,
+        ) -> Result<String, EngineError> {
+            self.0
+                .lock()
+                .unwrap()
+                .eval_with_journal(script, page, journal)
+        }
+
+        fn reset(&mut self) {
+            self.0.lock().unwrap().reset();
+        }
+    }
+
+    let rt = Arc::new(Mutex::new(spawn_subprocess_runtime(
+        JsExecutionLimits::default(),
+    )));
+
+    assert_eq!(rt.lock().unwrap().active_worker_pid(), None);
+    rt.lock().unwrap().reset();
+    assert_eq!(
+        rt.lock().unwrap().active_worker_pid(),
+        None,
+        "reset() on an idle SubprocessJsRuntime must not spawn a child worker"
+    );
+
+    let mut engine =
+        PureRustWebEngine::new().with_js_runtime(Box::new(SpyRuntime(Arc::clone(&rt))));
+    engine.load_html(
+        "https://example.org/static-page",
+        "<html><head><title>StaticLazy</title></head><body><p>No scripts here</p></body></html>",
+    );
+    assert_eq!(
+        rt.lock().unwrap().active_worker_pid(),
+        None,
+        "loading static HTML must leave active_worker_pid() as None until evaluate_script runs"
+    );
+
+    let result = engine
+        .evaluate_script("globalThis.marker = 42; document.title + ':' + globalThis.marker")
+        .expect("evaluate_script should lazily spawn the JS worker");
+    assert_eq!(result, "StaticLazy:42");
+    assert!(
+        rt.lock().unwrap().active_worker_pid().is_some(),
+        "worker PID should be active after first evaluate_script"
+    );
+
+    // Subsequent static navigation resets the active worker's JS realm cleanly.
+    engine.load_html(
+        "https://example.org/next-page",
+        "<html><head><title>NextPage</title></head><body><p>Clean</p></body></html>",
+    );
+    let after_nav = engine
+        .evaluate_script("typeof globalThis.marker + ':' + document.title")
+        .expect("evaluate_script after reset should succeed");
+    assert_eq!(after_nav, "undefined:NextPage");
+}
+
+#[test]
+fn desktop_browser_app_wires_subprocess_js_runtime_and_preserves_across_clear_browsing_data() {
+    use browser_app::{AppHostTarget, BrowserApp};
+    use browser_core::{BrowserConfig, ClearBrowsingDataScope, ViewportSize};
+
+    let viewport = ViewportSize::new(1440, 900, 1.0);
+    let mut app = BrowserApp::new(AppHostTarget::Desktop, BrowserConfig::default(), viewport)
+        .with_js_worker_executable(browser_app_bin());
+    assert_eq!(
+        app.js_worker_executable(),
+        Some(browser_app_bin().as_path())
+    );
+
+    app.orchestrator_mut().engine_mut().load_html(
+        "https://example.org/desktop",
+        "<html><head><title>DesktopIsolated</title></head><body><p>Hello</p></body></html>",
+    );
+    let first = app
+        .orchestrator_mut()
+        .engine_mut()
+        .evaluate_script("globalThis.sessionVar = 'secret'; document.title + ':' + (20 + 22)")
+        .expect("desktop BrowserApp should evaluate JS via browser-app --js-worker");
+    assert_eq!(first, "DesktopIsolated:42");
+
+    // Rebuilding the web engine via clear_browsing_data must preserve SubprocessJsRuntime wiring.
+    let _receipt = app.clear_browsing_data(ClearBrowsingDataScope::all());
+    app.orchestrator_mut().engine_mut().load_html(
+        "https://example.org/post-clear",
+        "<html><head><title>PostClear</title></head><body><p>Clean</p></body></html>",
+    );
+    let second = app
+        .orchestrator_mut()
+        .engine_mut()
+        .evaluate_script("typeof globalThis.sessionVar + ':' + document.title")
+        .expect("desktop BrowserApp should still evaluate JS in isolated worker after clear_browsing_data");
+    assert_eq!(second, "undefined:PostClear");
+
+    // Verify with a non-executable sentinel file that Desktop actually wires SubprocessJsRuntime
+    // (lazy on load_html, fails spawn on evaluate_script before and after clear_browsing_data),
+    // whereas Android and iOS never attempt subprocess spawning and stay on in-process BoaJsRuntime.
+    let sentinel_path = std::env::temp_dir().join(format!(
+        "rust_browser_js_worker_sentinel_{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&sentinel_path, b"not-an-executable").expect("sentinel file should be written");
+
+    let mut desktop_sentinel =
+        BrowserApp::new(AppHostTarget::Desktop, BrowserConfig::default(), viewport)
+            .with_js_worker_executable(&sentinel_path);
+    desktop_sentinel.orchestrator_mut().engine_mut().load_html(
+        "https://example.org/sentinel",
+        "<html><head><title>Sentinel</title></head><body></body></html>",
+    );
+    let desktop_err = desktop_sentinel
+        .orchestrator_mut()
+        .engine_mut()
+        .evaluate_script("1 + 1")
+        .expect_err("desktop with sentinel worker file must attempt subprocess spawn and fail");
+    assert!(
+        matches!(desktop_err, EngineError::ScriptError(_)),
+        "expected ScriptError from failed worker spawn, got {desktop_err:?}"
+    );
+
+    let _ = desktop_sentinel.clear_browsing_data(ClearBrowsingDataScope::all());
+    let after_clear_err = desktop_sentinel
+        .orchestrator_mut()
+        .engine_mut()
+        .evaluate_script("1 + 1")
+        .expect_err("clear_browsing_data must keep desktop SubprocessJsRuntime wiring");
+    assert!(matches!(after_clear_err, EngineError::ScriptError(_)));
+
+    for mobile_target in [AppHostTarget::Android, AppHostTarget::Ios] {
+        let mut mobile_app = BrowserApp::new(mobile_target, BrowserConfig::default(), viewport)
+            .with_js_worker_executable(&sentinel_path);
+        let out = mobile_app
+            .orchestrator_mut()
+            .engine_mut()
+            .evaluate_script("20 + 22")
+            .expect(
+                "mobile targets must never spawn subprocesses and must use in-process BoaJsRuntime",
+            );
+        assert_eq!(out, "42");
+    }
+
+    let _ = std::fs::remove_file(&sentinel_path);
+}

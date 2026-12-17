@@ -1,13 +1,13 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dom::MAX_DOM_DEPTH;
 
 use super::{
-    DiffStats, NodeId, SemanticGraph, SemanticNode, VolatilityFilter, fnv_mix, mix_opt_bool,
-    quantize_px,
+    DiffStats, NodeId, SemanticGraph, SemanticNode, SubtreeHashView, VolatilityFilter, fnv_mix,
+    mix_opt_bool, quantize_px,
 };
 
 /// Incremental diff between two [`SemanticGraph`] snapshots.
@@ -132,6 +132,76 @@ impl SemanticGraph {
         cache
     }
 
+    pub(super) fn compute_all_subtree_hashes_map(&self) -> HashMap<NodeId, u64> {
+        enum HashFrame {
+            Enter { id: NodeId, depth: usize },
+            Exit { id: NodeId, descend: bool },
+        }
+
+        let mut cache: HashMap<NodeId, u64> = HashMap::with_capacity(self.nodes.len());
+        let mut visiting = HashSet::new();
+        let mut stack = Vec::new();
+
+        for &root_id in self.nodes.keys() {
+            if cache.contains_key(&root_id) {
+                continue;
+            }
+            stack.push(HashFrame::Enter {
+                id: root_id,
+                depth: 0,
+            });
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    HashFrame::Enter { id, depth } => {
+                        if cache.contains_key(&id) {
+                            continue;
+                        }
+                        let Some(node) = self.nodes.get(&id) else {
+                            continue;
+                        };
+                        if !visiting.insert(id) {
+                            continue;
+                        }
+                        let descend = depth < MAX_DOM_DEPTH;
+                        stack.push(HashFrame::Exit { id, descend });
+                        if descend {
+                            for &child_id in node.children.iter().rev() {
+                                if !cache.contains_key(&child_id) {
+                                    stack.push(HashFrame::Enter {
+                                        id: child_id,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    HashFrame::Exit { id, descend } => {
+                        let Some(node) = self.nodes.get(&id) else {
+                            visiting.remove(&id);
+                            continue;
+                        };
+                        let mut hash = self.cached_node_hash(id, node);
+                        if descend {
+                            for &child_id in &node.children {
+                                if let Some(&child_hash) = cache.get(&child_id) {
+                                    fnv_mix(&mut hash, &child_hash.to_le_bytes());
+                                } else if let Some(child_node) = self.nodes.get(&child_id) {
+                                    fnv_mix(
+                                        &mut hash,
+                                        &self.cached_node_hash(child_id, child_node).to_le_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                        visiting.remove(&id);
+                        cache.insert(id, hash);
+                    }
+                }
+            }
+        }
+        cache
+    }
+
     fn compute_subtree_hash(
         &self,
         root_id: NodeId,
@@ -206,7 +276,7 @@ impl SemanticGraph {
         cache.get(&root_id).copied()
     }
 
-    fn merkle_root_hash_from_subtrees(&self, subtree_hashes: &BTreeMap<NodeId, u64>) -> u64 {
+    fn merkle_root_hash_from_subtrees(&self, subtree_hashes: &SubtreeHashView<'_>) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         fnv_mix(&mut hash, self.url.as_bytes());
         fnv_mix(&mut hash, b"|");
@@ -214,7 +284,7 @@ impl SemanticGraph {
 
         if self.is_single_rooted_tree()
             && let Some(root) = self.root_id
-            && let Some(&root_sh) = subtree_hashes.get(&root)
+            && let Some(root_sh) = subtree_hashes.get(root)
         {
             fnv_mix(&mut hash, &root.0.to_le_bytes());
             fnv_mix(&mut hash, &root_sh.to_le_bytes());
@@ -228,19 +298,24 @@ impl SemanticGraph {
             }
         }
 
-        // Mix root nodes (nodes without a parent in the graph) by their recursive Merkle subtree hashes.
+        // Mix root nodes (nodes without a parent in the graph) by their recursive Merkle subtree
+        // hashes in deterministic NodeId order.
         let mut mixed_any = false;
-        for (&id, &sh) in subtree_hashes {
-            if !has_parent.contains(&id) {
+        for &id in self.nodes.keys() {
+            if !has_parent.contains(&id)
+                && let Some(sh) = subtree_hashes.get(id)
+            {
                 fnv_mix(&mut hash, &id.0.to_le_bytes());
                 fnv_mix(&mut hash, &sh.to_le_bytes());
                 mixed_any = true;
             }
         }
         if !mixed_any {
-            for (&id, &sh) in subtree_hashes {
-                fnv_mix(&mut hash, &id.0.to_le_bytes());
-                fnv_mix(&mut hash, &sh.to_le_bytes());
+            for &id in self.nodes.keys() {
+                if let Some(sh) = subtree_hashes.get(id) {
+                    fnv_mix(&mut hash, &id.0.to_le_bytes());
+                    fnv_mix(&mut hash, &sh.to_le_bytes());
+                }
             }
         }
         hash
@@ -250,7 +325,7 @@ impl SemanticGraph {
     #[must_use]
     pub fn merkle_root_hash(&self) -> u64 {
         let subtree_hashes = self.resolved_subtree_hashes();
-        self.merkle_root_hash_from_subtrees(subtree_hashes.as_ref())
+        self.merkle_root_hash_from_subtrees(&subtree_hashes)
     }
 
     /// Computes a volatility-filtered deterministic FNV-1a 64-bit Merkle stability root hash
@@ -508,8 +583,8 @@ impl SemanticGraph {
     pub fn diff_with_stats(&self, next: &Self) -> (SemanticDiff, DiffStats) {
         let prev_subtrees = self.resolved_subtree_hashes();
         let next_subtrees = next.resolved_subtree_hashes();
-        let prev_root_hash = self.merkle_root_hash_from_subtrees(prev_subtrees.as_ref());
-        let next_root_hash = next.merkle_root_hash_from_subtrees(next_subtrees.as_ref());
+        let prev_root_hash = self.merkle_root_hash_from_subtrees(&prev_subtrees);
+        let next_root_hash = next.merkle_root_hash_from_subtrees(&next_subtrees);
 
         if prev_root_hash == next_root_hash && self.nodes.len() == next.nodes.len() {
             let pruned = usize::from(!self.nodes.is_empty());
@@ -535,9 +610,9 @@ impl SemanticGraph {
             && let Some(root) = self.root_id
         {
             let mut stats = DiffStats::default();
-            let mut added_ids = BTreeSet::new();
-            let mut removed_ids = BTreeSet::new();
-            let mut modified_ids = BTreeSet::new();
+            let mut added_ids = Vec::new();
+            let mut removed_ids = Vec::new();
+            let mut modified_ids = Vec::new();
             let mut visited = HashSet::new();
             let mut stack = vec![(root, 0usize)];
 
@@ -551,8 +626,8 @@ impl SemanticGraph {
                 let Some(next_node) = next.nodes.get(&id) else {
                     continue;
                 };
-                let prev_sh = prev_subtrees.get(&id).copied();
-                let next_sh = next_subtrees.get(&id).copied();
+                let prev_sh = prev_subtrees.get(id);
+                let next_sh = next_subtrees.get(id);
                 if prev_sh.is_some() && prev_sh == next_sh {
                     stats.pruned_subtrees += 1;
                     continue;
@@ -560,13 +635,13 @@ impl SemanticGraph {
 
                 stats.visited_nodes += 1;
                 if self.cached_node_hash(id, prev_node) != next.cached_node_hash(id, next_node) {
-                    modified_ids.insert(id);
+                    modified_ids.push(id);
                 }
 
                 let child_depth = depth + 1;
                 for &cid in &next_node.children {
-                    match (prev_subtrees.get(&cid), next_subtrees.get(&cid)) {
-                        (Some(&prev_child_sh), Some(&next_child_sh)) => {
+                    match (prev_subtrees.get(cid), next_subtrees.get(cid)) {
+                        (Some(prev_child_sh), Some(next_child_sh)) => {
                             if prev_child_sh == next_child_sh {
                                 if child_depth <= MAX_DOM_DEPTH && visited.insert(cid) {
                                     stats.pruned_subtrees += 1;
@@ -590,7 +665,7 @@ impl SemanticGraph {
 
                 if prev_node.children != next_node.children {
                     for &cid in &prev_node.children {
-                        if !next_subtrees.contains_key(&cid) {
+                        if !next_subtrees.contains_key(cid) {
                             next.collect_subtree_ids_not_in(
                                 self,
                                 cid,
@@ -603,11 +678,18 @@ impl SemanticGraph {
                 }
             }
 
+            added_ids.sort_unstable();
+            added_ids.dedup();
+            removed_ids.sort_unstable();
+            removed_ids.dedup();
+            modified_ids.sort_unstable();
+            modified_ids.dedup();
+
             let added = added_ids
                 .into_iter()
                 .filter_map(|id| next.nodes.get(&id).cloned())
                 .collect();
-            let removed = removed_ids.into_iter().collect();
+            let removed = removed_ids;
             let modified = modified_ids
                 .into_iter()
                 .filter_map(|id| next.nodes.get(&id).cloned())
@@ -631,10 +713,10 @@ impl SemanticGraph {
         let mut modified = Vec::new();
         let mut stats = DiffStats::default();
 
-        let mut prev_iter = self.nodes.iter().zip(prev_subtrees.values()).peekable();
-        let mut next_iter = next.nodes.iter().zip(next_subtrees.values()).peekable();
+        let mut prev_iter = self.nodes.iter().peekable();
+        let mut next_iter = next.nodes.iter().peekable();
 
-        while let (Some(&((prev_id, prev_node), prev_sh)), Some(&((next_id, next_node), next_sh))) =
+        while let (Some(&(prev_id, prev_node)), Some(&(next_id, next_node))) =
             (prev_iter.peek(), next_iter.peek())
         {
             match prev_id.cmp(next_id) {
@@ -649,7 +731,9 @@ impl SemanticGraph {
                     next_iter.next();
                 }
                 Ordering::Equal => {
-                    if prev_sh == next_sh {
+                    let prev_sh = prev_subtrees.get(*prev_id);
+                    let next_sh = next_subtrees.get(*next_id);
+                    if prev_sh.is_some() && prev_sh == next_sh {
                         stats.pruned_subtrees += 1;
                     } else {
                         stats.visited_nodes += 1;
@@ -665,11 +749,11 @@ impl SemanticGraph {
             }
         }
 
-        for ((prev_id, _), _) in prev_iter {
+        for (prev_id, _) in prev_iter {
             stats.visited_nodes += 1;
             removed.push(*prev_id);
         }
-        for ((_, next_node), _) in next_iter {
+        for (_, next_node) in next_iter {
             stats.visited_nodes += 1;
             added.push(next_node.clone());
         }
@@ -690,11 +774,34 @@ impl SemanticGraph {
         &self,
         source: &Self,
         root_id: NodeId,
-        out: &mut BTreeSet<NodeId>,
+        out: &mut Vec<NodeId>,
         start_depth: usize,
         mut reparented: Option<&mut Vec<(NodeId, usize)>>,
     ) {
-        let mut stack = vec![(root_id, start_depth)];
+        if start_depth > MAX_DOM_DEPTH {
+            return;
+        }
+        if self.nodes.contains_key(&root_id) {
+            if let Some(queue) = reparented.as_deref_mut() {
+                queue.push((root_id, start_depth));
+            }
+            return;
+        }
+        out.push(root_id);
+        let Some(root_node) = source.nodes.get(&root_id) else {
+            return;
+        };
+        if root_node.children.is_empty() {
+            return;
+        }
+
+        let mut seen = HashSet::new();
+        seen.insert(root_id);
+        let mut stack: Vec<(NodeId, usize)> = root_node
+            .children
+            .iter()
+            .map(|&child_id| (child_id, start_depth + 1))
+            .collect();
         while let Some((id, depth)) = stack.pop() {
             if depth > MAX_DOM_DEPTH {
                 continue;
@@ -705,9 +812,10 @@ impl SemanticGraph {
                 }
                 continue;
             }
-            if !out.insert(id) {
+            if !seen.insert(id) {
                 continue;
             }
+            out.push(id);
             if let Some(node) = source.nodes.get(&id) {
                 for &child_id in &node.children {
                     stack.push((child_id, depth + 1));

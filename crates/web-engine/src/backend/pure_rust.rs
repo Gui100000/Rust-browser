@@ -17,7 +17,7 @@ use crate::recorder::{
 use crate::render::{CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderedFrame, ScreenshotRenderer};
 use crate::semantic::{
     NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_from_dom,
-    extract_semantic_graph_with_dom_map,
+    extract_semantic_graph_with_dom_map, extract_semantic_graph_with_dom_map_unhashed,
 };
 use crate::translation::{
     AgentTranslationOverride, TranslatedPageResult, TranslationAudience,
@@ -449,10 +449,10 @@ impl PureRustWebEngine {
             .compute_styles_with_media(&self.media_query_context);
         let bounds = compute_layout_with_scale(&self.dom, self.viewport_metrics());
         let (extracted, dom_map) =
-            extract_semantic_graph_with_dom_map(&self.url, &self.dom, &bounds);
+            extract_semantic_graph_with_dom_map_unhashed(&self.url, &self.dom, &bounds);
         self.graph = self
             .node_id_registry
-            .reconcile_graph_with_dom_map(&extracted, &dom_map);
+            .reconcile_graph_with_dom_map_owned(extracted, &dom_map);
         let (max_x, max_y) = self.max_scroll_offset();
         self.scroll_x = self.scroll_x.clamp(0.0, max_x);
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
@@ -496,12 +496,14 @@ impl PureRustWebEngine {
         let dom = DomDocument::parse_html_with_media(html, &self.media_query_context);
         let diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
         let bounds = compute_layout_with_scale(&dom, self.viewport_metrics());
-        let (extracted, dom_map) = extract_semantic_graph_with_dom_map(url, &dom, &bounds);
+        let (mut extracted, dom_map) =
+            extract_semantic_graph_with_dom_map_unhashed(url, &dom, &bounds);
         let graph = if same_url {
             self.node_id_registry.clear_dom_bindings();
             self.node_id_registry
-                .reconcile_graph_with_dom_map(&extracted, &dom_map)
+                .reconcile_graph_with_dom_map_owned(extracted, &dom_map)
         } else {
+            extracted.rebuild_hash_cache();
             self.node_id_registry = NodeIdRegistry::from_graph_with_dom_map(&extracted, &dom_map);
             extracted
         };

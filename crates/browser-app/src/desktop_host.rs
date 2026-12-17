@@ -2,7 +2,10 @@
 //! drainer, structured redacted error surfacing, and authoritative state synchronization for
 //! [`BrowserApp`].
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use agent_mcp::BridgeChannelId;
 use browser_core::action_log::{
@@ -10,7 +13,7 @@ use browser_core::action_log::{
 };
 use browser_core::{
     BookmarkId, ControlMode, CoreError, DownloadId, ExecutionMode, HandoffState, HistoryEntryId,
-    TabManager, TabState, TrustLevel, ViewportSize, redact_sensitive_text,
+    TabId, TabManager, TabState, TrustLevel, ViewportSize, redact_sensitive_text,
 };
 use browser_ui::{
     AiInspectorCommand, BrowserControlCommand, BrowserDrawerKind, ChromeRenderAction,
@@ -19,7 +22,12 @@ use browser_ui::{
     ShellActionCommand, UiCommand, UiHost, UiHostError, UiShell, WgpuEguiUiHost, WgpuHostConfig,
     WgpuHostError, WgpuHostProxy,
 };
+use web_engine::net::FetchCancellation;
+use web_engine::{
+    EngineError, EngineNavigationPolicy, FetchedPageMetadata, HttpFetcher, PureRustWebEngine,
+};
 
+use crate::browsing::normalize_omnibox_url;
 use crate::{ActionLogCommandOutcome, BrowserApp};
 
 static NEXT_VIEWPORT_FRAME_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -129,6 +137,419 @@ fn record_desktop_core_error(app: &mut BrowserApp, action_kind: &str, err: &Core
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundNavigationKind {
+    NavigateToUrl,
+    NavigateBack,
+    NavigateForward,
+    ReloadPage,
+    SelectTab,
+}
+
+impl BackgroundNavigationKind {
+    const fn action_kind(self) -> &'static str {
+        match self {
+            Self::SelectTab => "desktop.select_tab",
+            Self::NavigateToUrl | Self::NavigateBack | Self::NavigateForward | Self::ReloadPage => {
+                "desktop.browser_control"
+            }
+        }
+    }
+}
+
+struct BackgroundFetchRequest {
+    tab_id: TabId,
+    request_id: u64,
+    kind: BackgroundNavigationKind,
+    requested_url: String,
+    fetcher: Arc<dyn HttpFetcher>,
+    navigation_policy: EngineNavigationPolicy,
+    cancellation: FetchCancellation,
+    wakeup_proxy: Option<WgpuHostProxy>,
+}
+
+enum BackgroundFetchOutcome {
+    Completed {
+        html: String,
+        metadata: FetchedPageMetadata,
+    },
+    Cancelled,
+    Failed(EngineError),
+}
+
+struct BackgroundFetchResult {
+    tab_id: TabId,
+    request_id: u64,
+    kind: BackgroundNavigationKind,
+    requested_url: String,
+    outcome: BackgroundFetchOutcome,
+}
+
+struct ActiveTabRequest {
+    request_id: u64,
+    kind: BackgroundNavigationKind,
+    cancellation: FetchCancellation,
+}
+
+fn execute_background_fetch(
+    req: BackgroundFetchRequest,
+    result_tx: &mpsc::Sender<BackgroundFetchResult>,
+) {
+    let outcome = if req.cancellation.is_cancelled() {
+        BackgroundFetchOutcome::Cancelled
+    } else {
+        match PureRustWebEngine::fetch_remote_document_cancellable(
+            req.fetcher.as_ref(),
+            &req.navigation_policy,
+            &req.requested_url,
+            &req.cancellation,
+        ) {
+            Ok((html, metadata)) if !req.cancellation.is_cancelled() => {
+                BackgroundFetchOutcome::Completed { html, metadata }
+            }
+            Ok(_) => BackgroundFetchOutcome::Cancelled,
+            Err(_) if req.cancellation.is_cancelled() => BackgroundFetchOutcome::Cancelled,
+            Err(err) => BackgroundFetchOutcome::Failed(err),
+        }
+    };
+    let _ = result_tx.send(BackgroundFetchResult {
+        tab_id: req.tab_id,
+        request_id: req.request_id,
+        kind: req.kind,
+        requested_url: req.requested_url,
+        outcome,
+    });
+    if let Some(proxy) = req.wakeup_proxy {
+        let _ = proxy.request_app_wakeup();
+    }
+}
+
+fn run_background_navigation_worker(
+    request_rx: mpsc::Receiver<BackgroundFetchRequest>,
+    result_tx: mpsc::Sender<BackgroundFetchResult>,
+) {
+    while let Ok(req) = request_rx.recv() {
+        if req.cancellation.is_cancelled() {
+            execute_background_fetch(req, &result_tx);
+            continue;
+        }
+        let tx = result_tx.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("rust-browser-nav-fetch".to_owned())
+            .spawn(move || execute_background_fetch(req, &tx))
+        {
+            // Thread spawn failure is rare; log and keep the coordinator running.
+            eprintln!("Rust-browser background fetch thread spawn failed: {err}");
+        }
+    }
+}
+
+/// Offloads desktop HTTP/HTTPS navigations onto a `std::thread` background worker with per-tab
+/// monotonic request IDs, cooperative [`FetchCancellation`], and [`WgpuHostProxy`] wakeups.
+pub struct BackgroundNavigationCoordinator {
+    request_tx: Option<mpsc::Sender<BackgroundFetchRequest>>,
+    result_rx: mpsc::Receiver<BackgroundFetchResult>,
+    worker: Option<thread::JoinHandle<()>>,
+    next_request_id: u64,
+    in_flight: BTreeMap<TabId, ActiveTabRequest>,
+}
+
+impl Default for BackgroundNavigationCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackgroundNavigationCoordinator {
+    /// Creates a new [`BackgroundNavigationCoordinator`] and spawns its `std::thread` worker.
+    #[must_use]
+    pub fn new() -> Self {
+        let (request_tx, request_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("rust-browser-nav-worker".to_owned())
+            .spawn(move || run_background_navigation_worker(request_rx, result_tx))
+            .ok();
+        Self {
+            request_tx: Some(request_tx),
+            result_rx,
+            worker,
+            next_request_id: 1,
+            in_flight: BTreeMap::new(),
+        }
+    }
+
+    /// Cancels any active background navigation for `tab_id`, returning `true` if a request was
+    /// in flight.
+    pub fn cancel_tab(&mut self, tab_id: TabId) -> bool {
+        if let Some(active) = self.in_flight.remove(&tab_id) {
+            active.cancellation.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels all active background navigations across every tab and returns the number cancelled.
+    pub fn cancel_all(&mut self) -> usize {
+        let active = std::mem::take(&mut self.in_flight);
+        let count = active.len();
+        for (_, req) in active {
+            req.cancellation.cancel();
+        }
+        count
+    }
+
+    /// Returns `true` when `tab_id` currently has an active background navigation in flight.
+    #[must_use]
+    pub fn has_in_flight(&self, tab_id: TabId) -> bool {
+        self.in_flight.contains_key(&tab_id)
+    }
+
+    /// Returns `true` when any tab currently has an active background navigation in flight.
+    #[must_use]
+    pub fn has_any_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    fn has_pending_select_tab(&self) -> bool {
+        self.in_flight
+            .values()
+            .any(|req| req.kind == BackgroundNavigationKind::SelectTab)
+    }
+
+    fn enqueue(
+        &mut self,
+        tab_id: TabId,
+        kind: BackgroundNavigationKind,
+        requested_url: String,
+        fetcher: Arc<dyn HttpFetcher>,
+        navigation_policy: EngineNavigationPolicy,
+        wakeup_proxy: Option<WgpuHostProxy>,
+    ) -> bool {
+        let _ = self.cancel_tab(tab_id);
+        let Some(tx) = self.request_tx.as_ref() else {
+            return false;
+        };
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let cancellation = FetchCancellation::new();
+        let req = BackgroundFetchRequest {
+            tab_id,
+            request_id,
+            kind,
+            requested_url,
+            fetcher,
+            navigation_policy,
+            cancellation: cancellation.clone(),
+            wakeup_proxy,
+        };
+        if tx.send(req).is_err() {
+            return false;
+        }
+        self.in_flight.insert(
+            tab_id,
+            ActiveTabRequest {
+                request_id,
+                kind,
+                cancellation,
+            },
+        );
+        true
+    }
+
+    /// Drains all completed background navigation results on the main thread, discarding stale
+    /// request IDs, committing HTML into [`PureRustWebEngine`], refreshing viewport accessibility
+    /// and RGBA8 frames via [`send_active_page_frame`], and recording redacted errors.
+    ///
+    /// Returns the number of non-stale results applied.
+    pub fn drain_results(
+        &mut self,
+        app: &mut BrowserApp,
+        live_shell: &mut HeadlessUiShell,
+        host_proxy: Option<&WgpuHostProxy>,
+    ) -> usize {
+        let mut applied = 0usize;
+        let mut needs_viewport_frame_refresh = false;
+        let mut errors: Vec<String> = Vec::new();
+
+        while let Ok(result) = self.result_rx.try_recv() {
+            let is_current = self
+                .in_flight
+                .get(&result.tab_id)
+                .is_some_and(|active| active.request_id == result.request_id);
+            if !is_current {
+                continue;
+            }
+            let _ = self.in_flight.remove(&result.tab_id);
+            if app.tabs().get_tab(result.tab_id).is_none() {
+                continue;
+            }
+
+            applied += 1;
+            match result.outcome {
+                BackgroundFetchOutcome::Cancelled => {
+                    app.clear_tab_loading(result.tab_id);
+                }
+                BackgroundFetchOutcome::Failed(engine_err) => {
+                    let core_err = app.apply_background_navigation_error(
+                        result.tab_id,
+                        &result.requested_url,
+                        &engine_err,
+                    );
+                    if matches!(core_err, CoreError::NavigationFailed(_)) {
+                        needs_viewport_frame_refresh = true;
+                    }
+                    errors.push(record_desktop_core_error(
+                        app,
+                        result.kind.action_kind(),
+                        &core_err,
+                    ));
+                }
+                BackgroundFetchOutcome::Completed { html, metadata } => {
+                    match app.commit_background_page(
+                        result.tab_id,
+                        &result.requested_url,
+                        &html,
+                        metadata,
+                    ) {
+                        Ok(final_url) => {
+                            let finish_res = match result.kind {
+                                BackgroundNavigationKind::NavigateToUrl => {
+                                    app.finish_background_navigate_to_url(result.tab_id, &final_url)
+                                }
+                                BackgroundNavigationKind::NavigateBack => app
+                                    .finish_background_go_back(
+                                        result.tab_id,
+                                        &result.requested_url,
+                                        &final_url,
+                                    ),
+                                BackgroundNavigationKind::NavigateForward => app
+                                    .finish_background_go_forward(
+                                        result.tab_id,
+                                        &result.requested_url,
+                                        &final_url,
+                                    ),
+                                BackgroundNavigationKind::ReloadPage => {
+                                    app.finish_background_reload(result.tab_id, &final_url);
+                                    Ok(())
+                                }
+                                BackgroundNavigationKind::SelectTab => app
+                                    .finish_background_select_tab(
+                                        result.tab_id,
+                                        &result.requested_url,
+                                        &final_url,
+                                    ),
+                            };
+                            if let Err(err) = finish_res {
+                                errors.push(record_desktop_core_error(
+                                    app,
+                                    result.kind.action_kind(),
+                                    &err,
+                                ));
+                            } else {
+                                needs_viewport_frame_refresh = true;
+                            }
+                        }
+                        Err(err) => {
+                            if matches!(err, CoreError::NavigationFailed(_)) {
+                                needs_viewport_frame_refresh = true;
+                            }
+                            errors.push(record_desktop_core_error(
+                                app,
+                                result.kind.action_kind(),
+                                &err,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if applied > 0 {
+            if let Some(proxy) = host_proxy
+                && needs_viewport_frame_refresh
+                && app.status_summary().execution_mode == ExecutionMode::Gui
+                && let Err(err) = send_active_page_frame(app, proxy)
+            {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.viewport_frame",
+                    &err.to_string(),
+                ));
+            }
+            sync_shell_from_app(app, live_shell);
+            if self.has_pending_select_tab() {
+                let mut nav = live_shell.navigation_state();
+                nav.is_loading = true;
+                live_shell.set_navigation_state(nav);
+            }
+            if let Some(last_error) = errors.last() {
+                live_shell.announce_polite_status(last_error.clone());
+            }
+        }
+
+        applied
+    }
+}
+
+impl Drop for BackgroundNavigationCoordinator {
+    fn drop(&mut self) {
+        let _ = self.cancel_all();
+        let _ = self.request_tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Attempts to offload a validated remote HTTP/HTTPS navigation onto `coordinator`.
+///
+/// Returns `Ok(true)` if the navigation was queued asynchronously, `Ok(false)` if it should run
+/// synchronously (e.g., `about:blank`, `file://`, or no `HttpFetcher` attached), or `Err(err)` if
+/// policy/adblock pre-checks rejected the target URL.
+fn try_dispatch_background_navigation(
+    app: &mut BrowserApp,
+    coordinator: &mut BackgroundNavigationCoordinator,
+    tab_id: TabId,
+    kind: BackgroundNavigationKind,
+    url: &str,
+    host_proxy: Option<&WgpuHostProxy>,
+) -> Result<bool, CoreError> {
+    if !app.can_offload_network_url(url) {
+        let _ = coordinator.cancel_tab(tab_id);
+        return Ok(false);
+    }
+    let validated_url = app
+        .web_engine()
+        .check_remote_document_url(url)
+        .map_err(|err| {
+            let redacted = redact_sensitive_text(&err.to_string());
+            if err.is_policy_block() {
+                CoreError::NavigationBlocked(redacted)
+            } else {
+                CoreError::NavigationFailed(redacted)
+            }
+        })?;
+    let Some(fetcher) = app.http_fetcher() else {
+        return Ok(false);
+    };
+    let navigation_policy = app.web_engine().navigation_policy().clone();
+    if coordinator.enqueue(
+        tab_id,
+        kind,
+        validated_url,
+        fetcher,
+        navigation_policy,
+        host_proxy.cloned(),
+    ) {
+        app.begin_tab_loading(tab_id);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Processes a single rendered desktop chrome frame:
 /// 1. Drains all queued [`ShellActionCommand`] variants from `live_shell` into [`BrowserApp`].
 /// 2. Applies all emitted [`ChromeRenderAction`] items to [`BrowserApp`] (avoiding duplicate
@@ -144,6 +565,19 @@ pub fn process_desktop_frame(
     actions: &[ChromeRenderAction],
     host_proxy: Option<&WgpuHostProxy>,
 ) {
+    process_desktop_frame_with_coordinator(app, live_shell, actions, host_proxy, None);
+}
+
+/// Processes a single rendered desktop chrome frame using an optional
+/// [`BackgroundNavigationCoordinator`] so HTTP/HTTPS navigations, history traversals, reloads,
+/// and tab switches execute off the `winit` main thread without blocking frame presentation.
+pub fn process_desktop_frame_with_coordinator(
+    app: &mut BrowserApp,
+    live_shell: &mut HeadlessUiShell,
+    actions: &[ChromeRenderAction],
+    host_proxy: Option<&WgpuHostProxy>,
+    mut nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+) {
     let mut errors: Vec<String> = Vec::new();
     let mut status_announcements: Vec<String> = Vec::new();
     let mut pre_auth_resolved_via_command = false;
@@ -153,6 +587,8 @@ pub fn process_desktop_frame(
     drain_live_shell_commands(
         app,
         live_shell,
+        host_proxy,
+        nav_coordinator.as_deref_mut(),
         &mut pre_auth_resolved_via_command,
         &mut media_edits_reset,
         &mut needs_viewport_frame_refresh,
@@ -172,7 +608,13 @@ pub fn process_desktop_frame(
         {
             continue;
         }
-        if apply_chrome_action_collecting_errors(app, action, &mut errors) {
+        if apply_chrome_action_collecting_errors(
+            app,
+            action,
+            host_proxy,
+            nav_coordinator.as_deref_mut(),
+            &mut errors,
+        ) {
             needs_viewport_frame_refresh = true;
         }
     }
@@ -200,6 +642,14 @@ pub fn process_desktop_frame(
     }
 
     sync_shell_from_app(app, live_shell);
+    if nav_coordinator
+        .as_deref()
+        .is_some_and(BackgroundNavigationCoordinator::has_pending_select_tab)
+    {
+        let mut nav = live_shell.navigation_state();
+        nav.is_loading = true;
+        live_shell.set_navigation_state(nav);
+    }
 
     if media_edits_reset {
         sync_media_editor_reset_state(app, live_shell);
@@ -214,9 +664,12 @@ pub fn process_desktop_frame(
 
 /// Drains all queued [`ShellActionCommand`] variants from `live_shell` and dispatches them to
 /// authoritative [`BrowserApp`] handlers with [`TrustLevel::UserDirect`].
+#[allow(clippy::too_many_arguments)]
 fn drain_live_shell_commands(
     app: &mut BrowserApp,
     live_shell: &mut HeadlessUiShell,
+    host_proxy: Option<&WgpuHostProxy>,
+    mut nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
     pre_auth_resolved: &mut bool,
     media_edits_reset: &mut bool,
     needs_viewport_frame_refresh: &mut bool,
@@ -226,11 +679,29 @@ fn drain_live_shell_commands(
     for command in live_shell.drain_shell_commands() {
         match command {
             ShellActionCommand::Core(ui_cmd) => {
-                if dispatch_core_ui_command(app, ui_cmd, errors) {
+                if dispatch_core_ui_command(
+                    app,
+                    ui_cmd,
+                    host_proxy,
+                    nav_coordinator.as_deref_mut(),
+                    errors,
+                ) {
                     *needs_viewport_frame_refresh = true;
                 }
             }
             ShellActionCommand::BrowserControl(control_cmd) => {
+                if let Some(coord) = nav_coordinator.as_deref_mut()
+                    && handle_desktop_browser_control_with_coordinator(
+                        app,
+                        control_cmd.clone(),
+                        host_proxy,
+                        coord,
+                        needs_viewport_frame_refresh,
+                        errors,
+                    )
+                {
+                    continue;
+                }
                 let refreshes_page = matches!(
                     control_cmd,
                     BrowserControlCommand::NavigateToUrl { .. }
@@ -443,24 +914,257 @@ fn drain_live_shell_commands(
     }
 }
 
+fn handle_desktop_browser_control_with_coordinator(
+    app: &mut BrowserApp,
+    command: BrowserControlCommand,
+    host_proxy: Option<&WgpuHostProxy>,
+    coordinator: &mut BackgroundNavigationCoordinator,
+    needs_viewport_frame_refresh: &mut bool,
+    errors: &mut Vec<String>,
+) -> bool {
+    match command {
+        BrowserControlCommand::NavigateToUrl { url } => {
+            let normalized = normalize_omnibox_url(&url);
+            let validated = match app.config().navigation.validate_url(&normalized) {
+                Ok(v) => v.into_inner(),
+                Err(err) => {
+                    let tabs = app.tabs().list_tabs();
+                    app.ui_mut().sync_tabs(&tabs);
+                    app.sync_active_tab_navigation_state();
+                    errors.push(record_desktop_core_error(
+                        app,
+                        "desktop.browser_control",
+                        &err,
+                    ));
+                    return true;
+                }
+            };
+            let Some(active_id) = app.tabs().active_tab().map(|tab| tab.id) else {
+                return false;
+            };
+            match try_dispatch_background_navigation(
+                app,
+                coordinator,
+                active_id,
+                BackgroundNavigationKind::NavigateToUrl,
+                &validated,
+                host_proxy,
+            ) {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(err) => {
+                    let tabs = app.tabs().list_tabs();
+                    app.ui_mut().sync_tabs(&tabs);
+                    app.sync_active_tab_navigation_state();
+                    errors.push(record_desktop_core_error(
+                        app,
+                        "desktop.browser_control",
+                        &err,
+                    ));
+                    true
+                }
+            }
+        }
+        BrowserControlCommand::NavigateBack => {
+            let Some(active_id) = app.tabs().active_tab().map(|tab| tab.id) else {
+                return false;
+            };
+            let Some(snapshot) = app.tabs().tab_history_snapshot(active_id) else {
+                return false;
+            };
+            if !snapshot.can_go_back || snapshot.current_index == 0 {
+                return true;
+            }
+            let Some(target_url) = snapshot
+                .entries
+                .get(snapshot.current_index - 1)
+                .map(|entry| entry.url.clone())
+            else {
+                return true;
+            };
+            match try_dispatch_background_navigation(
+                app,
+                coordinator,
+                active_id,
+                BackgroundNavigationKind::NavigateBack,
+                &target_url,
+                host_proxy,
+            ) {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(err) => {
+                    let tabs = app.tabs().list_tabs();
+                    app.ui_mut().sync_tabs(&tabs);
+                    app.sync_active_tab_navigation_state();
+                    errors.push(record_desktop_core_error(
+                        app,
+                        "desktop.browser_control",
+                        &err,
+                    ));
+                    true
+                }
+            }
+        }
+        BrowserControlCommand::NavigateForward => {
+            let Some(active_id) = app.tabs().active_tab().map(|tab| tab.id) else {
+                return false;
+            };
+            let Some(snapshot) = app.tabs().tab_history_snapshot(active_id) else {
+                return false;
+            };
+            if !snapshot.can_go_forward {
+                return true;
+            }
+            let Some(target_url) = snapshot
+                .entries
+                .get(snapshot.current_index + 1)
+                .map(|entry| entry.url.clone())
+            else {
+                return true;
+            };
+            match try_dispatch_background_navigation(
+                app,
+                coordinator,
+                active_id,
+                BackgroundNavigationKind::NavigateForward,
+                &target_url,
+                host_proxy,
+            ) {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(err) => {
+                    let tabs = app.tabs().list_tabs();
+                    app.ui_mut().sync_tabs(&tabs);
+                    app.sync_active_tab_navigation_state();
+                    errors.push(record_desktop_core_error(
+                        app,
+                        "desktop.browser_control",
+                        &err,
+                    ));
+                    true
+                }
+            }
+        }
+        BrowserControlCommand::ReloadPage => {
+            let Some((active_id, url)) =
+                app.tabs().active_tab().map(|tab| (tab.id, tab.url.clone()))
+            else {
+                return true;
+            };
+            match try_dispatch_background_navigation(
+                app,
+                coordinator,
+                active_id,
+                BackgroundNavigationKind::ReloadPage,
+                &url,
+                host_proxy,
+            ) {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(err) => {
+                    let tabs = app.tabs().list_tabs();
+                    app.ui_mut().sync_tabs(&tabs);
+                    app.sync_active_tab_navigation_state();
+                    errors.push(record_desktop_core_error(
+                        app,
+                        "desktop.browser_control",
+                        &err,
+                    ));
+                    true
+                }
+            }
+        }
+        BrowserControlCommand::StopLoading => {
+            let _ = coordinator.cancel_all();
+            app.clear_all_tabs_loading();
+            if let Err(err) = app.stop_loading_active_tab() {
+                errors.push(record_desktop_core_error(
+                    app,
+                    "desktop.browser_control",
+                    &err,
+                ));
+            }
+            true
+        }
+        BrowserControlCommand::CloseTab(raw_id) => {
+            let _ = coordinator.cancel_tab(TabId(raw_id));
+            if let Err(err) = app.close_tab(TabId(raw_id)) {
+                errors.push(record_desktop_core_error(
+                    app,
+                    "desktop.browser_control",
+                    &err,
+                ));
+            } else {
+                *needs_viewport_frame_refresh = true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn dispatch_select_tab(
+    app: &mut BrowserApp,
+    tab_id: TabId,
+    host_proxy: Option<&WgpuHostProxy>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    errors: &mut Vec<String>,
+) -> bool {
+    if let Some(coord) = nav_coordinator {
+        let Some(url) = app.tabs().get_tab(tab_id).map(|tab| tab.url.clone()) else {
+            errors.push(record_desktop_core_error(
+                app,
+                "desktop.select_tab",
+                &CoreError::TabNotFound(tab_id),
+            ));
+            return false;
+        };
+        match try_dispatch_background_navigation(
+            app,
+            coord,
+            tab_id,
+            BackgroundNavigationKind::SelectTab,
+            &url,
+            host_proxy,
+        ) {
+            Ok(true) => return false,
+            Ok(false) => {}
+            Err(err) => {
+                let tabs = app.tabs().list_tabs();
+                app.ui_mut().sync_tabs(&tabs);
+                app.sync_active_tab_navigation_state();
+                errors.push(record_desktop_core_error(app, "desktop.select_tab", &err));
+                return false;
+            }
+        }
+    }
+    if let Err(err) = app.activate_tab(tab_id) {
+        let should_repaint = matches!(err, CoreError::NavigationFailed(_));
+        errors.push(record_desktop_core_error(app, "desktop.select_tab", &err));
+        should_repaint
+    } else {
+        true
+    }
+}
+
 fn dispatch_core_ui_command(
     app: &mut BrowserApp,
     command: UiCommand,
+    host_proxy: Option<&WgpuHostProxy>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
     errors: &mut Vec<String>,
 ) -> bool {
     match command {
         UiCommand::EmergencyStop => {
+            if let Some(coord) = nav_coordinator {
+                let _ = coord.cancel_all();
+                app.clear_all_tabs_loading();
+            }
             let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
             false
         }
         UiCommand::SelectTab { tab_id } => {
-            if let Err(err) = app.activate_tab(tab_id) {
-                let should_repaint = matches!(err, CoreError::NavigationFailed(_));
-                errors.push(record_desktop_core_error(app, "desktop.select_tab", &err));
-                should_repaint
-            } else {
-                true
-            }
+            dispatch_select_tab(app, tab_id, host_proxy, nav_coordinator, errors)
         }
         UiCommand::ToggleTabExpanded { tab_id, expanded } => {
             if let Err(err) = app.tabs.set_tab_expanded(tab_id, expanded) {
@@ -481,6 +1185,8 @@ fn dispatch_core_ui_command(
                 action,
                 pre_auth: None,
             },
+            host_proxy,
+            nav_coordinator,
             errors,
         ),
         UiCommand::DismissSafetyPrompt => {
@@ -503,24 +1209,20 @@ fn dispatch_core_ui_command(
 /// state mutations without panicking, recording redacted errors on failure.
 pub fn apply_chrome_action(app: &mut BrowserApp, action: &ChromeRenderAction) -> Option<String> {
     let mut errors = Vec::new();
-    let _ = apply_chrome_action_collecting_errors(app, action, &mut errors);
+    let _ = apply_chrome_action_collecting_errors(app, action, None, None, &mut errors);
     errors.pop()
 }
 
 fn apply_chrome_action_collecting_errors(
     app: &mut BrowserApp,
     action: &ChromeRenderAction,
+    host_proxy: Option<&WgpuHostProxy>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
     errors: &mut Vec<String>,
 ) -> bool {
     match action {
         ChromeRenderAction::SelectTab(tab_id) => {
-            if let Err(err) = app.activate_tab(*tab_id) {
-                let should_repaint = matches!(err, CoreError::NavigationFailed(_));
-                errors.push(record_desktop_core_error(app, "desktop.select_tab", &err));
-                should_repaint
-            } else {
-                true
-            }
+            dispatch_select_tab(app, *tab_id, host_proxy, nav_coordinator, errors)
         }
         ChromeRenderAction::RequestControlMode(mode) => {
             if *mode == ControlMode::HeadlessGrounding {
@@ -542,6 +1244,10 @@ fn apply_chrome_action_collecting_errors(
             false
         }
         ChromeRenderAction::EmergencyStop => {
+            if let Some(coord) = nav_coordinator {
+                let _ = coord.cancel_all();
+                app.clear_all_tabs_loading();
+            }
             let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
             false
         }
@@ -940,12 +1646,27 @@ pub(crate) fn prepare_desktop_live_shell(app: &mut BrowserApp) -> HeadlessUiShel
 
 /// Dispatches a single desktop event-loop callback event and invokes `on_boot_ready` once
 /// when [`DesktopLoopCallbackEvent::ProxyReady`] signals that the desktop window host is ready.
+#[cfg(test)]
 pub(crate) fn handle_desktop_loop_event(
     app: &mut BrowserApp,
     shell: &mut HeadlessUiShell,
     event: DesktopLoopCallbackEvent<'_>,
     proxy: &WgpuHostProxy,
     on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
+) {
+    handle_desktop_loop_event_with_coordinator(app, shell, event, proxy, on_boot_ready, None);
+}
+
+/// Dispatches a single desktop event-loop callback event with an optional
+/// [`BackgroundNavigationCoordinator`] for off-main-thread network navigations and
+/// [`DesktopLoopCallbackEvent::BackgroundWakeup`] draining.
+pub(crate) fn handle_desktop_loop_event_with_coordinator(
+    app: &mut BrowserApp,
+    shell: &mut HeadlessUiShell,
+    event: DesktopLoopCallbackEvent<'_>,
+    proxy: &WgpuHostProxy,
+    on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
 ) {
     match event {
         DesktopLoopCallbackEvent::ProxyReady => {
@@ -962,13 +1683,24 @@ pub(crate) fn handle_desktop_loop_event(
             }
         }
         DesktopLoopCallbackEvent::FrameActions(actions) => {
-            process_desktop_frame(app, shell, actions, Some(proxy));
+            process_desktop_frame_with_coordinator(
+                app,
+                shell,
+                actions,
+                Some(proxy),
+                nav_coordinator,
+            );
         }
         DesktopLoopCallbackEvent::ViewportResized(viewport) => {
             app.handle_viewport_resize(viewport, SafeAreaInsets::default());
             shell.update_viewport(viewport, SafeAreaInsets::default());
             if let Err(err) = send_active_page_frame(app, proxy) {
                 eprintln!("Rust-browser resized viewport frame skipped: {err}");
+            }
+        }
+        DesktopLoopCallbackEvent::BackgroundWakeup => {
+            if let Some(coordinator) = nav_coordinator {
+                let _ = coordinator.drain_results(app, shell, Some(proxy));
             }
         }
     }
@@ -1030,9 +1762,17 @@ pub fn run_desktop_gui(
     }
 
     let mut live_shell = prepare_desktop_live_shell(app);
+    let mut nav_coordinator = BackgroundNavigationCoordinator::new();
     let _ = present_active_page_frame(app, &mut host);
     match host.run_desktop_event_loop_with_handler(&mut live_shell, |shell, event, proxy| {
-        handle_desktop_loop_event(app, shell, event, proxy, &mut on_boot_ready);
+        handle_desktop_loop_event_with_coordinator(
+            app,
+            shell,
+            event,
+            proxy,
+            &mut on_boot_ready,
+            Some(&mut nav_coordinator),
+        );
     }) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {

@@ -1553,3 +1553,602 @@ fn desktop_navigation_failures_paint_about_error_and_announce_plain_language_whi
         "policy block must not emit a viewport repaint frame"
     );
 }
+
+mod background_navigation_tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    use browser_core::{HandoffState, TabManager, TabState};
+    use browser_ui::{ChromeRenderAction, DesktopLoopCallbackEvent, WgpuHostProxy};
+    use web_engine::net::FetchCancellation;
+    use web_engine::{
+        HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
+        WebEngineBackend,
+    };
+
+    use super::make_desktop_app_and_shell;
+    use crate::desktop_host::{
+        BackgroundNavigationCoordinator, handle_desktop_loop_event_with_coordinator,
+        process_desktop_frame_with_coordinator, sync_shell_from_app,
+    };
+
+    struct Gate {
+        released: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                released: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn release(&self) {
+            let mut guard = self.released.lock().expect("gate lock");
+            *guard = true;
+            self.cv.notify_all();
+        }
+
+        fn wait_or_cancel(&self, cancellation: &FetchCancellation) -> bool {
+            let mut guard = self.released.lock().expect("gate lock");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !*guard {
+                if cancellation.is_cancelled() {
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let wait_step = remaining.min(Duration::from_millis(5));
+                let (next_guard, _) = self.cv.wait_timeout(guard, wait_step).expect("gate wait");
+                guard = next_guard;
+            }
+            !cancellation.is_cancelled()
+        }
+    }
+
+    struct DelayedRoute {
+        gate: Option<Arc<Gate>>,
+        html: String,
+    }
+
+    struct DelayedTestFetcher {
+        routes: Mutex<BTreeMap<String, DelayedRoute>>,
+        started_urls: Mutex<Vec<String>>,
+        cancellations: Mutex<BTreeMap<String, FetchCancellation>>,
+    }
+
+    impl DelayedTestFetcher {
+        fn new() -> Self {
+            Self {
+                routes: Mutex::new(BTreeMap::new()),
+                started_urls: Mutex::new(Vec::new()),
+                cancellations: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn add_route(&self, url: &str, html: &str, gate: Option<Arc<Gate>>) {
+            self.routes.lock().expect("routes").insert(
+                url.to_owned(),
+                DelayedRoute {
+                    gate,
+                    html: html.to_owned(),
+                },
+            );
+        }
+
+        fn wait_until_started(&self, url: &str) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if self
+                    .started_urls
+                    .lock()
+                    .expect("started")
+                    .iter()
+                    .any(|u| u == url)
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for background fetch of {url} to start");
+        }
+
+        fn cancellation_for(&self, url: &str) -> Option<FetchCancellation> {
+            self.cancellations
+                .lock()
+                .expect("cancellations")
+                .get(url)
+                .cloned()
+        }
+    }
+
+    impl HttpFetcher for DelayedTestFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            self.fetch_cancellable(request, &FetchCancellation::new())
+        }
+
+        fn fetch_cancellable(
+            &self,
+            request: &HttpRequest,
+            cancellation: &FetchCancellation,
+        ) -> Result<HttpResponse, HttpFetchError> {
+            if request.url.ends_with("/robots.txt") {
+                return Err(HttpFetchError::Io {
+                    redacted_url: request.url.clone(),
+                    reason: "no robots.txt".to_owned(),
+                });
+            }
+            self.started_urls
+                .lock()
+                .expect("started")
+                .push(request.url.clone());
+            self.cancellations
+                .lock()
+                .expect("cancellations")
+                .insert(request.url.clone(), cancellation.clone());
+
+            let (gate, html) = {
+                let guard = self.routes.lock().expect("routes");
+                let route = guard.get(&request.url).ok_or_else(|| HttpFetchError::Io {
+                    redacted_url: request.url.clone(),
+                    reason: "unmapped route".to_owned(),
+                })?;
+                (route.gate.clone(), route.html.clone())
+            };
+
+            if let Some(gate) = gate
+                && !gate.wait_or_cancel(cancellation)
+            {
+                return Err(HttpFetchError::Cancelled {
+                    redacted_url: request.url.clone(),
+                });
+            }
+
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    request.url.clone(),
+                    200,
+                    BTreeMap::from([(
+                        "content-type".to_owned(),
+                        "text/html; charset=utf-8".to_owned(),
+                    )]),
+                ),
+                body: html.into_bytes(),
+            })
+        }
+    }
+
+    fn wait_for_wakeup(proxy: &WgpuHostProxy) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if proxy.recorded_wakeup_count() > 0 {
+                let _ = proxy.take_recorded_wakeups();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for WgpuHostProxy wakeup");
+    }
+
+    #[test]
+    fn desktop_background_navigation_dispatches_non_blocking_and_commits_on_wakeup() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_one = Gate::new();
+        let gate_two = Gate::new();
+        let gate_reload = Gate::new();
+        fetcher.add_route(
+            "https://slow.example/one",
+            "<html><head><title>Page One</title></head><body><h1>One</h1></body></html>",
+            Some(Arc::clone(&gate_one)),
+        );
+        fetcher.add_route(
+            "https://slow.example/two",
+            "<html><head><title>Page Two</title></head><body><h1>Two</h1></body></html>",
+            Some(Arc::clone(&gate_two)),
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        // 1. NavigateToUrl returns immediately without blocking while fetch is gated.
+        let _ = live_shell.navigate_to_url("https://slow.example/one");
+        let start = Instant::now();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "process_desktop_frame_with_coordinator must return immediately"
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        assert_eq!(
+            app.tabs().active_tab().map(|t| t.state.clone()),
+            Some(TabState::Loading)
+        );
+
+        fetcher.wait_until_started("https://slow.example/one");
+        gate_one.release();
+        wait_for_wakeup(&proxy);
+
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert!(!live_shell.navigation_state().is_loading);
+        assert_eq!(
+            app.tabs().active_tab().map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert_eq!(app.web_engine().current_url(), "https://slow.example/one");
+        assert_eq!(live_shell.url_bar().value, "https://slow.example/one");
+        assert_eq!(proxy.drain_recorded_frames().len(), 1);
+
+        // 2. Navigate to page two, then test Back, Forward, and Reload off the main thread.
+        let _ = live_shell.navigate_to_url("https://slow.example/two");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        gate_two.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.web_engine().current_url(), "https://slow.example/two");
+        assert!(!live_shell.navigation_state().is_loading);
+        let _ = proxy.drain_recorded_frames();
+
+        // Back (non-blocking -> wakeup -> committed).
+        let _ = live_shell.navigate_back();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.web_engine().current_url(), "https://slow.example/one");
+        assert!(!live_shell.navigation_state().is_loading);
+
+        // Forward (non-blocking -> wakeup -> committed).
+        let _ = live_shell.navigate_forward();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.web_engine().current_url(), "https://slow.example/two");
+        assert!(!live_shell.navigation_state().is_loading);
+
+        // Reload (non-blocking -> sets is_loading -> clears is_loading on wakeup).
+        fetcher.add_route(
+            "https://slow.example/two",
+            "<html><head><title>Page Two Reloaded</title></head><body><h1>Two Reloaded</h1></body></html>",
+            Some(Arc::clone(&gate_reload)),
+        );
+        let _ = live_shell.reload_page();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        gate_reload.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert!(!live_shell.navigation_state().is_loading);
+        assert_eq!(
+            app.tabs().active_tab().map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+    }
+
+    #[test]
+    fn desktop_stop_loading_and_emergency_stop_cancel_active_fetch_immediately() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_slow = Gate::new();
+        let gate_emerg = Gate::new();
+        fetcher.add_route(
+            "https://initial.example/",
+            "<html><head><title>Initial</title></head><body><h1>Initial</h1></body></html>",
+            None,
+        );
+        fetcher.add_route(
+            "https://stalled.example/load",
+            "<html><head><title>Should Not Load</title></head><body><h1>Nope</h1></body></html>",
+            Some(Arc::clone(&gate_slow)),
+        );
+        fetcher.add_route(
+            "https://stalled.example/emergency",
+            "<html><head><title>Emergency</title></head><body><h1>Nope</h1></body></html>",
+            Some(Arc::clone(&gate_emerg)),
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        app.navigate_active_tab("https://initial.example/")
+            .expect("initial page loads");
+        sync_shell_from_app(&app, &mut live_shell);
+
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        // 1. Start slow load, then click StopLoading.
+        let _ = live_shell.navigate_to_url("https://stalled.example/load");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        fetcher.wait_until_started("https://stalled.example/load");
+
+        let _ = live_shell.stop_loading();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(!live_shell.navigation_state().is_loading);
+        assert_eq!(
+            app.tabs().active_tab().map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://stalled.example/load")
+                .expect("cancellation handle")
+                .is_cancelled()
+        );
+
+        // Drain the cancelled wakeup and confirm the initial page stayed intact.
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.web_engine().current_url(), "https://initial.example/");
+        assert!(!live_shell.navigation_state().is_loading);
+
+        // 2. Start another slow load, then trigger EmergencyStop.
+        let _ = live_shell.navigate_to_url("https://stalled.example/emergency");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        fetcher.wait_until_started("https://stalled.example/emergency");
+
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::EmergencyStop],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(!live_shell.navigation_state().is_loading);
+        assert!(
+            matches!(
+                app.orchestrator().handoff().state(),
+                HandoffState::WaitingForHuman {
+                    token_emissions_suspended: true,
+                    ..
+                }
+            ),
+            "EmergencyStop must activate Zero-Token Sleep immediately"
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://stalled.example/emergency")
+                .expect("emergency cancellation handle")
+                .is_cancelled()
+        );
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.web_engine().current_url(), "https://initial.example/");
+    }
+
+    #[test]
+    fn desktop_superseding_navigation_and_tab_switch_reject_stale_worker_results() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_old = Gate::new();
+        let gate_new = Gate::new();
+        let gate_tab2 = Gate::new();
+        fetcher.add_route(
+            "https://race.example/old",
+            "<html><head><title>Old</title></head><body><h1>Old</h1></body></html>",
+            Some(Arc::clone(&gate_old)),
+        );
+        fetcher.add_route(
+            "https://race.example/new",
+            "<html><head><title>New</title></head><body><h1>New</h1></body></html>",
+            Some(Arc::clone(&gate_new)),
+        );
+        fetcher.add_route(
+            "https://tab2.example/slow",
+            "<html><head><title>Tab Two</title></head><body><h1>Tab Two</h1></body></html>",
+            Some(Arc::clone(&gate_tab2)),
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        // Start old navigation, then supersede it with new navigation before old completes.
+        let _ = live_shell.navigate_to_url("https://race.example/old");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://race.example/old");
+
+        let _ = live_shell.navigate_to_url("https://race.example/new");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://race.example/old")
+                .expect("old cancellation")
+                .is_cancelled()
+        );
+        fetcher.wait_until_started("https://race.example/new");
+
+        // Release both; drain wakeups and verify the newer page wins and is never overwritten.
+        gate_new.release();
+        gate_old.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        // Give any second wakeup a moment to arrive and drain it as well.
+        std::thread::sleep(Duration::from_millis(20));
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.web_engine().current_url(), "https://race.example/new");
+        assert_eq!(live_shell.url_bar().value, "https://race.example/new");
+        assert!(!live_shell.navigation_state().is_loading);
+
+        // Open tab2 (without triggering network yet), select it asynchronously, then close tab2 mid-load.
+        let tab1_id = app.tabs().active_tab().expect("tab1").id;
+        let tab2_id = app
+            .open_tab_without_engine_sync("https://tab2.example/slow")
+            .expect("tab2 created");
+        app.tabs
+            .activate_tab(tab1_id)
+            .expect("tab1 remains active before SelectTab");
+        sync_shell_from_app(&app, &mut live_shell);
+
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab2_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        fetcher.wait_until_started("https://tab2.example/slow");
+
+        let _ = live_shell.close_tab(tab2_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://tab2.example/slow")
+                .expect("tab2 cancellation")
+                .is_cancelled()
+        );
+        gate_tab2.release();
+        std::thread::sleep(Duration::from_millis(20));
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab1_id));
+        assert_eq!(app.web_engine().current_url(), "https://race.example/new");
+    }
+}

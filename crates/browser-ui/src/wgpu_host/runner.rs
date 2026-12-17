@@ -7,6 +7,7 @@
 //! `RequestRedraw`, `Shutdown`) can be delivered continuously on every frame.
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use browser_core::ViewportSize;
@@ -33,6 +34,9 @@ pub enum DesktopLoopCallbackEvent<'a> {
     /// Emitted when the native OS window receives `winit::event::WindowEvent::Resized` with the
     /// sanitized logical [`ViewportSize`].
     ViewportResized(ViewportSize),
+    /// Emitted when a background worker signals [`WgpuHostProxy::request_app_wakeup`] so the
+    /// main-thread application coordinator can drain completed background work.
+    BackgroundWakeup,
 }
 
 /// Owned CPU RGBA8 frame payload forwarded through [`WgpuHostProxy`] to [`UiHost::present_frame`].
@@ -71,6 +75,7 @@ enum WgpuHostProxyInner {
     Recording {
         commands: Arc<Mutex<Vec<UiHostCommand>>>,
         frames: Arc<Mutex<Vec<CpuRgbaFramePayload>>>,
+        wakeups: Arc<AtomicUsize>,
     },
 }
 
@@ -90,12 +95,18 @@ impl fmt::Debug for WgpuHostProxy {
         match &self.inner {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             WgpuHostProxyInner::EventLoop(_) => f.write_str("WgpuHostProxy::EventLoop(..)"),
-            WgpuHostProxyInner::Recording { commands, frames } => {
+            WgpuHostProxyInner::Recording {
+                commands,
+                frames,
+                wakeups,
+            } => {
                 let cmd_count = commands.lock().map_or(0, |guard| guard.len());
                 let frame_count = frames.lock().map_or(0, |guard| guard.len());
+                let wakeup_count = wakeups.load(Ordering::Acquire);
                 f.debug_struct("WgpuHostProxy::Recording")
                     .field("pending_commands", &cmd_count)
                     .field("pending_frames", &frame_count)
+                    .field("pending_wakeups", &wakeup_count)
                     .finish()
             }
         }
@@ -123,6 +134,7 @@ impl WgpuHostProxy {
             inner: WgpuHostProxyInner::Recording {
                 commands: Arc::new(Mutex::new(Vec::new())),
                 frames: Arc::new(Mutex::new(Vec::new())),
+                wakeups: Arc::new(AtomicUsize::new(0)),
             },
         }
     }
@@ -201,6 +213,48 @@ impl WgpuHostProxy {
             WgpuHostProxyInner::Recording { commands, .. } => commands
                 .lock()
                 .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard)),
+        }
+    }
+
+    /// Signals the main-thread desktop event loop to wake up and deliver
+    /// [`DesktopLoopCallbackEvent::BackgroundWakeup`] so completed background work can be drained
+    /// immediately (or increments the wakeup counter when constructed via [`Self::recording`]).
+    ///
+    /// # Errors
+    /// Returns [`UiHostError::HostShutDown`] if the desktop event loop has already exited.
+    pub fn request_app_wakeup(&self) -> Result<(), UiHostError> {
+        match &self.inner {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WgpuHostProxyInner::EventLoop(proxy) => proxy
+                .send_event(WgpuHostEvent::AppWakeup)
+                .map_err(|_| UiHostError::HostShutDown),
+            WgpuHostProxyInner::Recording { wakeups, .. } => {
+                wakeups.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns and resets the number of recorded [`Self::request_app_wakeup`] calls when
+    /// constructed via [`Self::recording`], returning `0` for live `EventLoop` proxies.
+    #[must_use]
+    pub fn take_recorded_wakeups(&self) -> usize {
+        match &self.inner {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WgpuHostProxyInner::EventLoop(_) => 0,
+            WgpuHostProxyInner::Recording { wakeups, .. } => wakeups.swap(0, Ordering::AcqRel),
+        }
+    }
+
+    /// Returns the current number of recorded [`Self::request_app_wakeup`] calls without resetting
+    /// the counter when constructed via [`Self::recording`], returning `0` for live `EventLoop`
+    /// proxies.
+    #[must_use]
+    pub fn recorded_wakeup_count(&self) -> usize {
+        match &self.inner {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WgpuHostProxyInner::EventLoop(_) => 0,
+            WgpuHostProxyInner::Recording { wakeups, .. } => wakeups.load(Ordering::Acquire),
         }
     }
 
@@ -504,6 +558,17 @@ where
                     }
                 }
             },
+            WgpuHostEvent::AppWakeup => {
+                (self.on_event)(
+                    self.shell,
+                    DesktopLoopCallbackEvent::BackgroundWakeup,
+                    &self.host_proxy,
+                );
+                let _ = self.host.accesskit_adapter.flush_pending();
+                if let Some(gpu) = &self.host.gpu_surface {
+                    gpu.window.request_redraw();
+                }
+            }
         }
     }
 

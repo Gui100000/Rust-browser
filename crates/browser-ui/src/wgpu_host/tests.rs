@@ -2173,3 +2173,16 @@ fn adapter_unavailable_diagnostic_formats_plain_language_guidance_for_enabled_an
     assert!(disabled_err.contains("WGPU_BACKEND"));
     assert!(disabled_err.contains("WGPU_POWER_PREF"));
 }
+
+#[test]
+fn wgpu_host_proxy_recording_tracks_app_wakeups() {
+    use super::WgpuHostProxy;
+
+    let proxy = WgpuHostProxy::recording();
+    assert_eq!(proxy.recorded_wakeup_count(), 0);
+    proxy.request_app_wakeup().expect("first wakeup succeeds");
+    proxy.request_app_wakeup().expect("second wakeup succeeds");
+    assert_eq!(proxy.recorded_wakeup_count(), 2);
+    assert_eq!(proxy.take_recorded_wakeups(), 2);
+    assert_eq!(proxy.recorded_wakeup_count(), 0);
+}

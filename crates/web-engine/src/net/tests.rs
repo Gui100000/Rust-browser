@@ -2001,3 +2001,143 @@ fn loopback_fetcher_handles_103_early_hints_and_empty_compressed_redirects() {
 
     handle.join().expect("server thread finished");
 }
+
+#[test]
+fn fetch_cancellation_aborts_precancelled_request_without_connecting() {
+    use super::FetchCancellation;
+
+    let cancellation = FetchCancellation::new();
+    cancellation.cancel();
+    assert!(cancellation.is_cancelled());
+
+    let fetcher = PureRustHttpFetcher::new();
+    let err = fetcher
+        .get_cancellable("https://example.com/slow?token=secret", &cancellation)
+        .expect_err("pre-cancelled request must fail with Cancelled");
+    assert!(
+        matches!(err, HttpFetchError::Cancelled { ref redacted_url } if !redacted_url.contains("secret")),
+        "expected redacted HttpFetchError::Cancelled, got {err:?}"
+    );
+}
+
+#[test]
+fn fetch_cancellation_unblocks_stalled_tcp_read_under_200ms() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use super::FetchCancellation;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local_addr");
+    let url = format!("http://127.0.0.1:{}/stalled", addr.port());
+
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = accepted_tx.send(());
+            // Hold the socket open without writing any response bytes until released.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let cancellation = FetchCancellation::new();
+    let cancel_for_worker = cancellation.clone();
+    let fetcher = PureRustHttpFetcher::new()
+        .with_allow_loopback_for_tests(true)
+        .with_limits(HttpFetchLimits {
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(15),
+            write_timeout: Duration::from_secs(5),
+            ..HttpFetchLimits::default()
+        });
+
+    let worker = thread::spawn(move || fetcher.get_cancellable(&url, &cancel_for_worker));
+
+    accepted_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server should accept connection");
+    let cancel_started = Instant::now();
+    cancellation.cancel();
+
+    let result = worker.join().expect("fetch worker should not panic");
+    let elapsed = cancel_started.elapsed();
+    let _ = release_tx.send(());
+    let _ = server.join();
+
+    assert!(
+        matches!(result, Err(HttpFetchError::Cancelled { .. })),
+        "expected HttpFetchError::Cancelled, got {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "cancellation should unblock stalled TCP read in <200ms, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn fetch_remote_document_cancellable_skips_robots_txt_when_cancelled_after_document() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{FetchCancellation, HttpResponse, HttpResponseMetadata};
+
+    struct CancelAfterDocFetcher {
+        cancellation: FetchCancellation,
+        robots_calls: AtomicUsize,
+    }
+
+    impl HttpFetcher for CancelAfterDocFetcher {
+        fn fetch(&self, _request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            unreachable!("fetch_cancellable should be called")
+        }
+
+        fn fetch_cancellable(
+            &self,
+            request: &HttpRequest,
+            cancellation: &FetchCancellation,
+        ) -> Result<HttpResponse, HttpFetchError> {
+            if request.url.ends_with("/robots.txt") {
+                self.robots_calls.fetch_add(1, Ordering::SeqCst);
+                return Err(HttpFetchError::Cancelled {
+                    redacted_url: redact_url_for_error(&request.url),
+                });
+            }
+            assert!(!cancellation.is_cancelled());
+            // Cancel right as the main document finishes so robots.txt must never run.
+            self.cancellation.cancel();
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    request.url.clone(),
+                    200,
+                    BTreeMap::from([(
+                        "content-type".to_owned(),
+                        "text/html; charset=utf-8".to_owned(),
+                    )]),
+                ),
+                body: b"<html><head><title>Doc</title></head><body>Hi</body></html>".to_vec(),
+            })
+        }
+    }
+
+    let cancellation = FetchCancellation::new();
+    let fetcher = CancelAfterDocFetcher {
+        cancellation: cancellation.clone(),
+        robots_calls: AtomicUsize::new(0),
+    };
+    let policy = EngineNavigationPolicy::default();
+    let err = PureRustWebEngine::fetch_remote_document_cancellable(
+        &fetcher,
+        &policy,
+        "https://example.com/page",
+        &cancellation,
+    )
+    .expect_err("cancelled fetch must not succeed");
+    assert!(err.to_string().contains("cancelled"));
+    assert_eq!(
+        fetcher.robots_calls.load(Ordering::SeqCst),
+        0,
+        "robots.txt must not be fetched after cancellation"
+    );
+}

@@ -20,8 +20,8 @@ use super::tls::{
 };
 use super::url_util::{HttpScheme, ParsedHttpUrl};
 use super::{
-    DEFAULT_USER_AGENT, HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest,
-    HttpResponse, HttpResponseMetadata,
+    DEFAULT_USER_AGENT, FetchCancellation, HttpFetchError, HttpFetchLimits, HttpFetcher,
+    HttpMethod, HttpRequest, HttpResponse, HttpResponseMetadata, redact_url_for_error,
 };
 
 /// 100% Pure-Rust HTTP/1.1 & HTTPS fetcher with fail-closed SSRF and DNS-rebinding defenses.
@@ -77,6 +77,30 @@ struct RawHopResponse {
     headers: BTreeMap<String, String>,
     raw_headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+struct ActiveStreamGuard<'a> {
+    cancellation: Option<&'a FetchCancellation>,
+}
+
+impl Drop for ActiveStreamGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancellation {
+            cancel.clear_stream();
+        }
+    }
+}
+
+fn check_cancelled(
+    cancellation: Option<&FetchCancellation>,
+    redacted_url: &str,
+) -> Result<(), HttpFetchError> {
+    if cancellation.is_some_and(FetchCancellation::is_cancelled) {
+        return Err(HttpFetchError::Cancelled {
+            redacted_url: redacted_url.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 impl PureRustHttpFetcher {
@@ -290,8 +314,10 @@ impl PureRustHttpFetcher {
     fn resolve_and_validate_addrs(
         &self,
         parsed: &ParsedHttpUrl,
+        cancellation: Option<&FetchCancellation>,
     ) -> Result<Vec<SocketAddr>, HttpFetchError> {
         let redacted = parsed.redacted();
+        check_cancelled(cancellation, &redacted)?;
 
         // Fast path for IP literals: avoid unnecessary DNS queries.
         if let Ok(ip) = parsed.host.parse::<IpAddr>() {
@@ -306,6 +332,7 @@ impl PureRustHttpFetcher {
                 reason: format!("DNS lookup failed: {err}"),
             })?
             .collect();
+        check_cancelled(cancellation, &redacted)?;
 
         if resolved.is_empty() {
             return Err(HttpFetchError::DnsResolutionFailed {
@@ -327,11 +354,14 @@ impl PureRustHttpFetcher {
         &self,
         addrs: &[SocketAddr],
         redacted_url: &str,
+        cancellation: Option<&FetchCancellation>,
     ) -> Result<TcpStream, HttpFetchError> {
         let mut last_err: Option<std::io::Error> = None;
         for addr in addrs {
+            check_cancelled(cancellation, redacted_url)?;
             match TcpStream::connect_timeout(addr, self.limits.connect_timeout) {
                 Ok(stream) => {
+                    check_cancelled(cancellation, redacted_url)?;
                     stream
                         .set_read_timeout(Some(self.limits.read_timeout))
                         .map_err(|err| HttpFetchError::Io {
@@ -347,6 +377,7 @@ impl PureRustHttpFetcher {
                     return Ok(stream);
                 }
                 Err(err) => {
+                    check_cancelled(cancellation, redacted_url)?;
                     last_err = Some(err);
                 }
             }
@@ -368,8 +399,10 @@ impl PureRustHttpFetcher {
         parsed: &ParsedHttpUrl,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
+        cancellation: Option<&FetchCancellation>,
     ) -> Result<RawHopResponse, HttpFetchError> {
         let redacted = parsed.redacted();
+        check_cancelled(cancellation, &redacted)?;
 
         // Fail-closed BEFORE any DNS lookup or TCP socket open when `net` feature is disabled.
         #[cfg(not(feature = "net"))]
@@ -379,32 +412,59 @@ impl PureRustHttpFetcher {
             });
         }
 
-        let addrs = self.resolve_and_validate_addrs(parsed)?;
-        let tcp_stream = self.connect_validated_tcp(&addrs, &redacted)?;
-
-        match parsed.scheme {
-            HttpScheme::Http => {
-                let mut stream = tcp_stream;
-                write_http1_request(
-                    &mut stream,
-                    method,
-                    parsed,
-                    &self.user_agent,
-                    headers,
-                    body,
-                    self.limits.max_body_bytes,
-                )?;
-                let (head, resp_body) =
-                    read_http1_response(stream, method, &redacted, &self.limits)?;
-                Ok(RawHopResponse {
-                    status_code: head.status_code,
-                    headers: head.headers,
-                    raw_headers: head.raw_headers,
-                    body: resp_body,
-                })
-            }
-            HttpScheme::Https => self.execute_https_hop(tcp_stream, method, parsed, headers, body),
+        let addrs = self.resolve_and_validate_addrs(parsed, cancellation)?;
+        let tcp_stream = self.connect_validated_tcp(&addrs, &redacted, cancellation)?;
+        if let Some(cancel) = cancellation
+            && !cancel.register_stream(&tcp_stream)
+        {
+            return Err(HttpFetchError::Cancelled {
+                redacted_url: redacted,
+            });
         }
+        let _stream_guard = ActiveStreamGuard { cancellation };
+
+        let result = match parsed.scheme {
+            HttpScheme::Http => self.execute_http_hop(tcp_stream, method, parsed, headers, body),
+            HttpScheme::Https => self.execute_https_hop(tcp_stream, method, parsed, headers, body),
+        };
+
+        match result {
+            Ok(resp) => {
+                check_cancelled(cancellation, &redacted)?;
+                Ok(resp)
+            }
+            Err(err) => {
+                check_cancelled(cancellation, &redacted)?;
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_http_hop(
+        &self,
+        mut stream: TcpStream,
+        method: HttpMethod,
+        parsed: &ParsedHttpUrl,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Result<RawHopResponse, HttpFetchError> {
+        let redacted = parsed.redacted();
+        write_http1_request(
+            &mut stream,
+            method,
+            parsed,
+            &self.user_agent,
+            headers,
+            body,
+            self.limits.max_body_bytes,
+        )?;
+        let (head, resp_body) = read_http1_response(stream, method, &redacted, &self.limits)?;
+        Ok(RawHopResponse {
+            status_code: head.status_code,
+            headers: head.headers,
+            raw_headers: head.raw_headers,
+            body: resp_body,
+        })
     }
 
     #[cfg(feature = "net")]
@@ -450,10 +510,12 @@ impl PureRustHttpFetcher {
             redacted_url: parsed.redacted(),
         })
     }
-}
-
-impl HttpFetcher for PureRustHttpFetcher {
-    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+    fn fetch_with_cancellation(
+        &self,
+        request: &HttpRequest,
+        cancellation: Option<&FetchCancellation>,
+    ) -> Result<HttpResponse, HttpFetchError> {
+        check_cancelled(cancellation, &redact_url_for_error(&request.url))?;
         let mut current = ParsedHttpUrl::parse(&request.url)?;
         self.validate_url_policy(&current)?;
 
@@ -474,6 +536,7 @@ impl HttpFetcher for PureRustHttpFetcher {
         let mut is_cross_site = false;
 
         loop {
+            check_cancelled(cancellation, &current.redacted())?;
             let mut hop_headers = headers.clone();
             let has_explicit_cookie = hop_headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"));
             if !has_explicit_cookie
@@ -493,7 +556,13 @@ impl HttpFetcher for PureRustHttpFetcher {
                 headers: response_headers,
                 raw_headers,
                 body: response_body,
-            } = self.execute_single_hop(method, &current, &hop_headers, body.as_deref())?;
+            } = self.execute_single_hop(
+                method,
+                &current,
+                &hop_headers,
+                body.as_deref(),
+                cancellation,
+            )?;
 
             if let Some(ref jar) = self.cookie_jar {
                 let now = current_epoch_secs();
@@ -505,6 +574,7 @@ impl HttpFetcher for PureRustHttpFetcher {
             }
 
             if is_redirect_status(status_code) {
+                check_cancelled(cancellation, &current.redacted())?;
                 let Some(location) = response_headers.get("location") else {
                     return Err(HttpFetchError::InvalidRedirect {
                         redacted_url: current.redacted(),
@@ -569,6 +639,20 @@ impl HttpFetcher for PureRustHttpFetcher {
                 body: response_body,
             });
         }
+    }
+}
+
+impl HttpFetcher for PureRustHttpFetcher {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        self.fetch_with_cancellation(request, None)
+    }
+
+    fn fetch_cancellable(
+        &self,
+        request: &HttpRequest,
+        cancellation: &FetchCancellation,
+    ) -> Result<HttpResponse, HttpFetchError> {
+        self.fetch_with_cancellation(request, Some(cancellation))
     }
 }
 

@@ -223,7 +223,15 @@ impl BrowserApp {
         let raw_url = url.into();
         let validated = self.config.navigation.validate_url(&raw_url)?.into_inner();
 
-        let final_url = match self.sync_engine_to_url(&validated) {
+        let active_id = self.tabs.active_tab().map(|tab| tab.id);
+        if let Some(id) = active_id {
+            let _ = self.tabs.set_tab_loading(id, true);
+        }
+        let nav_result = self.sync_engine_to_url(&validated);
+        if let Some(id) = active_id {
+            let _ = self.tabs.set_tab_loading(id, false);
+        }
+        let final_url = match nav_result {
             Ok(final_url) => {
                 if final_url.is_empty() {
                     validated
@@ -307,7 +315,10 @@ impl BrowserApp {
             return Ok(None);
         };
 
-        let final_url = match self.sync_engine_to_url(&target_url) {
+        let _ = self.tabs.set_tab_loading(active_id, true);
+        let nav_result = self.sync_engine_to_url(&target_url);
+        let _ = self.tabs.set_tab_loading(active_id, false);
+        let final_url = match nav_result {
             Ok(final_url) => {
                 if final_url.is_empty() {
                     target_url.clone()
@@ -358,7 +369,10 @@ impl BrowserApp {
             return Ok(None);
         };
 
-        let final_url = match self.sync_engine_to_url(&target_url) {
+        let _ = self.tabs.set_tab_loading(active_id, true);
+        let nav_result = self.sync_engine_to_url(&target_url);
+        let _ = self.tabs.set_tab_loading(active_id, false);
+        let final_url = match nav_result {
             Ok(final_url) => {
                 if final_url.is_empty() {
                     target_url.clone()

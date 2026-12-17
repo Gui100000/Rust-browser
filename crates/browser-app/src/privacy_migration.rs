@@ -10,15 +10,16 @@ use browser_core::{
     SessionId, SkillManifest, SkillRegistry, TabId, TabManager, TrustLevel,
 };
 use browser_migrator::{ExportSelection, PortableMigrationBundle, PortableMigrator};
+use browser_ui::UiShell;
 use file_normalizer::{NormalizationInput, NormalizedBundle};
-use web_engine::PureRustWebEngine;
 
 use crate::BrowserApp;
+use crate::bootstrap::build_web_engine;
 
 impl BrowserApp {
     /// Clears user-selected browsing data categories, rotates the shared [`SessionId`] when
     /// cookies or storage are cleared, resynchronizes [`browser_ui::HeadlessUiShell`] tab summaries
-    /// and active tab state, resets [`PureRustWebEngine`] snapshot state cleanly when any category
+    /// and active tab state, resets [`web_engine::PureRustWebEngine`] snapshot state cleanly when any category
     /// is cleared, and records a redacted [`AuditRecord`] on [`Self::audit_sink`].
     ///
     /// Open tabs are preserved when `scope.open_tabs` is `false` and closed across the tab
@@ -64,11 +65,14 @@ impl BrowserApp {
         }
 
         if !scope.is_empty() {
-            let _ = self.orchestrator.replace_engine(
-                PureRustWebEngine::new().with_adblock(self.config.privacy.adblock_enabled),
+            let media_preferences = self.orchestrator.engine().media_query_context();
+            let replacement = build_web_engine(
+                &self.config,
+                &self.ui.layout(),
+                &media_preferences,
+                self.http_fetcher.as_ref(),
             );
-            self.reattach_http_fetcher();
-            self.sync_web_engine_viewport_metrics();
+            let _ = self.orchestrator.replace_engine(replacement);
             self.ui.sync_compatibility_notices(Vec::new());
         }
 

@@ -22,14 +22,18 @@ use browser_core::{
     TerminalCommandRequest, TerminalCommandResult,
 };
 use browser_migrator::JsonPortableMigrator;
-use browser_ui::{GraphicsStackProfile, HeadlessUiShell, HostBridgeState, UiShell};
+use browser_ui::{
+    GraphicsStackProfile, HeadlessUiShell, HostBridgeState, ResponsiveLayout, SafeAreaInsets,
+    UiShell,
+};
 use file_normalizer::converter::BidirectionalFormatConverter;
 use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor, UniversalNormalizer};
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use std::collections::BTreeMap;
 use web_engine::{
     CookieJar, EngineNavigationPolicy, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse,
-    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
+    MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+    PureRustWebEngine,
 };
 
 /// Translates a [`browser_core::NavigationPolicy`] into the decoupled
@@ -55,6 +59,41 @@ impl HttpFetcher for ArcHttpFetcher {
     fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
         self.0.fetch(request)
     }
+}
+
+/// Builds a configured [`PureRustWebEngine`] from the active [`BrowserConfig`], responsive
+/// layout metrics, [`MediaQueryContext`] user preferences, and optional [`HttpFetcher`].
+///
+/// Centralizing engine construction here keeps startup ([`BrowserApp::new`]) and browsing-data
+/// erasure ([`BrowserApp::clear_browsing_data`]) aligned on adblock policy,
+/// [`EngineNavigationPolicy`], viewport/font metrics, WCAG 2.2 media preferences, and live
+/// network transport without emitting duplicate compliance audit records.
+#[must_use]
+pub(crate) fn build_web_engine(
+    config: &BrowserConfig,
+    layout: &ResponsiveLayout,
+    media_preferences: &MediaQueryContext,
+    http_fetcher: Option<&Arc<dyn HttpFetcher>>,
+) -> PureRustWebEngine {
+    let mut engine = PureRustWebEngine::new()
+        .with_adblock(config.privacy.adblock_enabled)
+        .with_navigation_policy(to_engine_navigation_policy(&config.navigation));
+    engine.set_viewport_metrics(
+        layout.viewport.width,
+        layout.viewport.height,
+        layout.scale_metrics.scale_factor,
+        layout.scale_metrics.font_scale,
+    );
+    engine.set_media_preferences(
+        media_preferences.prefers_color_scheme,
+        media_preferences.prefers_contrast,
+        media_preferences.prefers_reduced_motion,
+    );
+    if let Some(fetcher) = http_fetcher {
+        let boxed: Box<dyn HttpFetcher> = Box::new(ArcHttpFetcher(Arc::clone(fetcher)));
+        engine.set_http_fetcher(Some(boxed));
+    }
+    engine
 }
 
 #[cfg(feature = "desktop-profiles")]
@@ -141,11 +180,31 @@ impl BrowserApp {
 
         let taint_firewall = DefaultTaintFirewall::new(config.privacy.strict_taint_firewall);
         let hook_bus = InMemoryHookBus::with_enabled(config.agent.hooks_enabled);
-        let engine_navigation_policy = to_engine_navigation_policy(&config.navigation);
+        let initial_layout = ResponsiveLayout::from_viewport_and_font_scale(
+            viewport,
+            SafeAreaInsets::default(),
+            config.form_factor_override,
+            config.accessibility.clamped_font_scale(),
+        );
+        let initial_contrast = if config.accessibility.high_contrast_mode {
+            PreferredContrast::More
+        } else {
+            PreferredContrast::NoPreference
+        };
+        let initial_reduced_motion = if config.accessibility.prefers_reduced_motion {
+            PreferredReducedMotion::Reduce
+        } else {
+            PreferredReducedMotion::NoPreference
+        };
+        let initial_media_preferences = MediaQueryContext {
+            prefers_color_scheme: PreferredColorScheme::default(),
+            prefers_contrast: initial_contrast,
+            prefers_reduced_motion: initial_reduced_motion,
+            ..MediaQueryContext::default()
+        };
+        let engine = build_web_engine(&config, &initial_layout, &initial_media_preferences, None);
         let mut orchestrator = SharedStateOrchestrator::with_policies_and_config(
-            PureRustWebEngine::new()
-                .with_adblock(config.privacy.adblock_enabled)
-                .with_navigation_policy(engine_navigation_policy),
+            engine,
             initial_control_mode,
             taint_firewall,
             config.navigation.clone(),
@@ -189,27 +248,6 @@ impl BrowserApp {
         let downloads = DownloadRegistry::new().with_navigation_policy(config.navigation.clone());
 
         let initial_layout = ui.layout();
-        orchestrator.engine_mut().set_viewport_metrics(
-            initial_layout.viewport.width,
-            initial_layout.viewport.height,
-            initial_layout.scale_metrics.scale_factor,
-            config.accessibility.clamped_font_scale(),
-        );
-        let initial_contrast = if config.accessibility.high_contrast_mode {
-            PreferredContrast::More
-        } else {
-            PreferredContrast::NoPreference
-        };
-        let initial_reduced_motion = if config.accessibility.prefers_reduced_motion {
-            PreferredReducedMotion::Reduce
-        } else {
-            PreferredReducedMotion::NoPreference
-        };
-        orchestrator.engine_mut().set_media_preferences(
-            PreferredColorScheme::default(),
-            initial_contrast,
-            initial_reduced_motion,
-        );
 
         let desktop_terminal_enabled =
             cfg!(feature = "desktop-profiles") && host_target == AppHostTarget::Desktop;

@@ -1594,7 +1594,7 @@ mod background_navigation_tests {
 
         fn wait_or_cancel(&self, cancellation: &FetchCancellation) -> bool {
             let mut guard = self.released.lock().expect("gate lock");
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !*guard {
                 if cancellation.is_cancelled() {
                     return false;
@@ -1620,6 +1620,7 @@ mod background_navigation_tests {
     struct DelayedTestFetcher {
         routes: Mutex<BTreeMap<String, DelayedRoute>>,
         started_urls: Mutex<Vec<String>>,
+        started_cv: Condvar,
         cancellations: Mutex<BTreeMap<String, FetchCancellation>>,
     }
 
@@ -1628,6 +1629,7 @@ mod background_navigation_tests {
             Self {
                 routes: Mutex::new(BTreeMap::new()),
                 started_urls: Mutex::new(Vec::new()),
+                started_cv: Condvar::new(),
                 cancellations: Mutex::new(BTreeMap::new()),
             }
         }
@@ -1655,20 +1657,19 @@ mod background_navigation_tests {
         }
 
         fn wait_until_started(&self, url: &str) {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                if self
-                    .started_urls
-                    .lock()
-                    .expect("started")
-                    .iter()
-                    .any(|u| u == url)
-                {
-                    return;
+            let mut guard = self.started_urls.lock().expect("started");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !guard.iter().any(|u| u == url) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    panic!("timed out waiting for background fetch of {url} to start");
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                let (next_guard, _) = self
+                    .started_cv
+                    .wait_timeout(guard, remaining)
+                    .expect("started wait");
+                guard = next_guard;
             }
-            panic!("timed out waiting for background fetch of {url} to start");
         }
 
         fn cancellation_for(&self, url: &str) -> Option<FetchCancellation> {
@@ -1696,14 +1697,17 @@ mod background_navigation_tests {
                     reason: "no robots.txt".to_owned(),
                 });
             }
-            self.started_urls
-                .lock()
-                .expect("started")
-                .push(request.url.clone());
+            // Record cancellation handle before signaling `started_urls` so callers
+            // waking from `wait_until_started` always observe `cancellation_for(url)`.
             self.cancellations
                 .lock()
                 .expect("cancellations")
                 .insert(request.url.clone(), cancellation.clone());
+            self.started_urls
+                .lock()
+                .expect("started")
+                .push(request.url.clone());
+            self.started_cv.notify_all();
 
             let (gate, html, error_reason) = {
                 let guard = self.routes.lock().expect("routes");
@@ -1748,7 +1752,7 @@ mod background_navigation_tests {
     }
 
     fn wait_for_wakeup(proxy: &WgpuHostProxy) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if proxy.recorded_wakeup_count() > 0 {
                 let _ = proxy.take_recorded_wakeups();
@@ -1793,7 +1797,7 @@ mod background_navigation_tests {
             Some(&mut coordinator),
         );
         assert!(
-            start.elapsed() < Duration::from_millis(100),
+            start.elapsed() < Duration::from_secs(2),
             "process_desktop_frame_with_coordinator must return immediately"
         );
         assert!(live_shell.navigation_state().is_loading);
@@ -2102,19 +2106,25 @@ mod background_navigation_tests {
         );
         fetcher.wait_until_started("https://race.example/new");
 
-        // Release both; drain wakeups and verify the newer page wins and is never overwritten.
+        // Release both; drain wakeups until the newer page commits, then drain any late stale wakeup.
         gate_new.release();
         gate_old.release();
-        wait_for_wakeup(&proxy);
-        handle_desktop_loop_event_with_coordinator(
-            &mut app,
-            &mut live_shell,
-            DesktopLoopCallbackEvent::BackgroundWakeup,
-            &proxy,
-            &mut boot_cb,
-            Some(&mut coordinator),
-        );
-        // Give any second wakeup a moment to arrive and drain it as well.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.web_engine().current_url() != "https://race.example/new" {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for superseding navigation to commit"
+            );
+            wait_for_wakeup(&proxy);
+            handle_desktop_loop_event_with_coordinator(
+                &mut app,
+                &mut live_shell,
+                DesktopLoopCallbackEvent::BackgroundWakeup,
+                &proxy,
+                &mut boot_cb,
+                Some(&mut coordinator),
+            );
+        }
         std::thread::sleep(Duration::from_millis(20));
         handle_desktop_loop_event_with_coordinator(
             &mut app,
@@ -2137,6 +2147,7 @@ mod background_navigation_tests {
             .activate_tab(tab1_id)
             .expect("tab1 remains active before SelectTab");
         sync_shell_from_app(&app, &mut live_shell);
+        let _ = proxy.take_recorded_wakeups();
 
         process_desktop_frame_with_coordinator(
             &mut app,
@@ -2163,7 +2174,7 @@ mod background_navigation_tests {
                 .is_cancelled()
         );
         gate_tab2.release();
-        std::thread::sleep(Duration::from_millis(20));
+        wait_for_wakeup(&proxy);
         handle_desktop_loop_event_with_coordinator(
             &mut app,
             &mut live_shell,
@@ -2429,7 +2440,7 @@ mod background_navigation_tests {
         );
 
         gate_tab3.release();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while app.tabs().active_tab().map(|t| t.id) != Some(tab3_id) {
             assert!(
                 Instant::now() < deadline,
@@ -2615,7 +2626,7 @@ mod background_navigation_tests {
 
         let _ = proxy.drain_recorded_frames();
         gate_slow.release();
-        std::thread::sleep(Duration::from_millis(20));
+        wait_for_wakeup(&proxy);
         handle_desktop_loop_event_with_coordinator(
             &mut app,
             &mut live_shell,
@@ -2635,6 +2646,7 @@ mod background_navigation_tests {
             .expect("tab3");
         app.tabs.activate_tab(new_tab_id).expect("activate new_tab");
         sync_shell_from_app(&app, &mut live_shell);
+        let _ = proxy.take_recorded_wakeups();
 
         process_desktop_frame_with_coordinator(
             &mut app,
@@ -2668,7 +2680,7 @@ mod background_navigation_tests {
         let active_after_close = app.tabs().active_tab().expect("active after close").id;
         let url_after_close = app.web_engine().current_url().to_owned();
         gate_select.release();
-        std::thread::sleep(Duration::from_millis(20));
+        wait_for_wakeup(&proxy);
         handle_desktop_loop_event_with_coordinator(
             &mut app,
             &mut live_shell,

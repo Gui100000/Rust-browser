@@ -547,16 +547,16 @@ mod tests {
             FfiStatus::Ok as i32
         );
 
-        unsafe {
-            (*handle).load_html_for_testing(
-                "https://controls.e2e.invalid/form",
-                "<html><body>\
-                 <p><button aria-pressed=\"false\">Toggle Feature</button></p>\
-                 <p><a href=\"http://169.254.169.254/latest/meta-data/\">Blocked Metadata Link</a></p>\
-                 <p><a href=\"javascript:alert(1)\">Blocked Script Link</a></p>\
-                 </body></html>",
-            );
-        }
+        assert!(!handle.is_null());
+
+        unsafe { handle.as_mut().expect("non-null BrowserAppHandle") }.load_html_for_testing(
+            "https://controls.e2e.invalid/form",
+            "<html><body>\
+             <p><button aria-pressed=\"false\">Toggle Feature</button></p>\
+             <p><a href=\"http://169.254.169.254/latest/meta-data/\">Blocked Metadata Link</a></p>\
+             <p><a href=\"javascript:alert(1)\">Blocked Script Link</a></p>\
+             </body></html>",
+        );
 
         // 1) Tapping a button toggles `aria-pressed` and reports consumed == true.
         let (bx, by) = find_node_bounds(handle, ViewportNodeRole::Button, "Toggle Feature", false);
@@ -584,14 +584,12 @@ mod tests {
         }
 
         // 3) Active modal safety prompt blocks background button taps fail-closed.
-        unsafe {
-            (*handle)
-                .app
-                .ui_mut()
-                .open_safety_prompt(SafetyPromptModel::from_handoff_reason(
-                    HandoffReason::PaymentConfirmation,
-                ));
-        }
+        unsafe { handle.as_mut().expect("non-null BrowserAppHandle") }
+            .app
+            .ui_mut()
+            .open_safety_prompt(SafetyPromptModel::from_handoff_reason(
+                HandoffReason::PaymentConfirmation,
+            ));
         assert_eq!(
             unsafe { browser_app_dispatch_touch_tap(handle, bx, by, 0, &mut out_ptr) },
             FfiStatus::Ok as i32
@@ -622,14 +620,14 @@ mod tests {
             FfiStatus::Ok as i32
         );
 
-        unsafe {
-            (*handle).load_html_for_testing(
-                "https://desktop.e2e.invalid/index",
-                "<html><body>\
-                 <p><a href=\"about:blank\">Open Blank Target</a></p>\
-                 </body></html>",
-            );
-        }
+        assert!(!handle.is_null());
+
+        unsafe { handle.as_mut().expect("non-null BrowserAppHandle") }.load_html_for_testing(
+            "https://desktop.e2e.invalid/index",
+            "<html><body>\
+             <p><a href=\"about:blank\">Open Blank Target</a></p>\
+             </body></html>",
+        );
 
         let (wx, wy) = find_node_bounds(handle, ViewportNodeRole::Link, "Open Blank Target", true);
         let mut out_ptr: *mut c_char = ptr::null_mut();

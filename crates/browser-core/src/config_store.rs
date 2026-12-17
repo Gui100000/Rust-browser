@@ -3,11 +3,12 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{BrowserConfig, CONFIG_SCHEMA_VERSION};
 use crate::error::CoreError;
+use crate::path_guard::{ensure_safe_output_dir, validate_output_file_path};
 
 /// Maximum permitted byte length for a persisted `config.toml` file (1 MiB).
 pub const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
@@ -32,57 +33,8 @@ pub struct ConfigLoadReport {
 /// Fails closed on empty paths, NUL bytes, `..` parent-directory traversal components,
 /// symbolic links, and directories.
 pub(crate) fn validate_config_file_path(path: &Path) -> Result<(), CoreError> {
-    if path.as_os_str().is_empty() {
-        return Err(CoreError::ConfigError(
-            "config file path must not be empty".to_owned(),
-        ));
-    }
-    if path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(CoreError::ConfigError(
-            "config file path must not contain NUL bytes".to_owned(),
-        ));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(CoreError::ConfigError(
-            "config file path must not contain '..' traversal components".to_owned(),
-        ));
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(CoreError::ConfigError(
-                    "config parent directory must not be a symbolic link".to_owned(),
-                ));
-            }
-            Ok(_) | Err(_) => {}
-        }
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::ConfigError(
-                    "config file path must not be a symbolic link".to_owned(),
-                ));
-            }
-            if meta.is_dir() {
-                return Err(CoreError::ConfigError(
-                    "config file path must not be a directory".to_owned(),
-                ));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(CoreError::ConfigError(format!(
-                "failed to inspect config file path: {err}"
-            )));
-        }
-    }
-    Ok(())
+    validate_output_file_path(path, "config file")
+        .map_err(|err| CoreError::ConfigError(err.to_string()))
 }
 
 /// Safely validates and creates any missing parent directories for `path` without following
@@ -95,96 +47,8 @@ fn ensure_config_parent_dir(path: &Path) -> Result<(), CoreError> {
         return Ok(());
     };
 
-    if parent
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(CoreError::ConfigError(
-            "config parent directory must not contain '..' traversal components".to_owned(),
-        ));
-    }
-
-    match fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::ConfigError(
-                    "config parent directory must not be a symbolic link".to_owned(),
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(CoreError::ConfigError(format!(
-                    "config parent path '{}' exists and is not a directory",
-                    parent.display()
-                )));
-            }
-            return Ok(());
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(CoreError::ConfigError(format!(
-                "failed to inspect config parent directory '{}': {err}",
-                parent.display()
-            )));
-        }
-    }
-
-    let mut missing_dirs: Vec<PathBuf> = Vec::new();
-    for ancestor in parent.ancestors() {
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
-        match fs::symlink_metadata(ancestor) {
-            Ok(meta) => {
-                if ancestor.file_name().is_some() && meta.file_type().is_symlink() {
-                    return Err(CoreError::ConfigError(
-                        "config parent directory ancestor must not be a symbolic link".to_owned(),
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(CoreError::ConfigError(format!(
-                        "config parent ancestor '{}' exists and is not a directory",
-                        ancestor.display()
-                    )));
-                }
-                break;
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                missing_dirs.push(ancestor.to_path_buf());
-            }
-            Err(err) => {
-                return Err(CoreError::ConfigError(format!(
-                    "failed to inspect config parent ancestor '{}': {err}",
-                    ancestor.display()
-                )));
-            }
-        }
-    }
-
-    for dir in missing_dirs.into_iter().rev() {
-        match fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(CoreError::ConfigError(format!(
-                    "failed to create config directory '{}': {err}",
-                    dir.display()
-                )));
-            }
-        }
-        let meta = fs::symlink_metadata(&dir).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to verify created config directory '{}': {err}",
-                dir.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(CoreError::ConfigError(
-                "config parent directory must be a real directory, not a symbolic link".to_owned(),
-            ));
-        }
-    }
-
-    Ok(())
+    ensure_safe_output_dir(parent, "config parent directory")
+        .map_err(|err| CoreError::ConfigError(err.to_string()))
 }
 
 /// Computes the sibling `.bak` backup path for `path` (e.g. `config.toml` -> `config.toml.bak`).

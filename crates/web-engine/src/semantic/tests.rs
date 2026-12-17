@@ -1454,3 +1454,72 @@ fn resolves_label_for_wrapping_label_fieldset_legend_table_caption_and_title_fal
         .expect("icon-btn should exist");
     assert_eq!(icon_btn.text, "Close dialog");
 }
+
+#[test]
+fn is_hidden_matches_aria_states_across_aria_and_html_cases() {
+    let aria_values = [
+        None,
+        Some(""),
+        Some("true"),
+        Some("TRUE"),
+        Some("  TrUe \t"),
+        Some("1"),
+        Some("mixed"),
+        Some("MiXeD"),
+        Some("false"),
+        Some("FALSE"),
+        Some(" 0 "),
+        Some("invalid"),
+    ];
+    let html_values = [
+        None,
+        Some(""),
+        Some("hidden"),
+        Some("true"),
+        Some("false"),
+        Some("FALSE"),
+        Some("  False "),
+    ];
+
+    let mut id = 1u64;
+    for aria in aria_values {
+        for html in html_values {
+            let mut node = SemanticNode::new(NodeId(id), AriaRole::Generic, "item");
+            id += 1;
+            node.attributes
+                .insert("aria-label".to_owned(), "Extra".to_owned());
+            node.attributes.insert("value".to_owned(), "42".to_owned());
+            if let Some(a) = aria {
+                node.attributes
+                    .insert("aria-hidden".to_owned(), a.to_owned());
+            }
+            if let Some(h) = html {
+                node.attributes.insert("hidden".to_owned(), h.to_owned());
+            }
+            assert_eq!(
+                node.is_hidden(),
+                node.aria_states().hidden,
+                "is_hidden mismatch for aria-hidden={aria:?}, hidden={html:?}"
+            );
+        }
+    }
+
+    // Spot-check key precedence cases explicitly.
+    let mut overridden = SemanticNode::new(NodeId(900), AriaRole::Button, "Shown");
+    overridden
+        .attributes
+        .insert("aria-hidden".to_owned(), "FALSE".to_owned());
+    overridden
+        .attributes
+        .insert("hidden".to_owned(), String::new());
+    assert!(!overridden.is_hidden());
+
+    let mut fallback = SemanticNode::new(NodeId(901), AriaRole::Button, "Hidden");
+    fallback
+        .attributes
+        .insert("aria-hidden".to_owned(), "bogus".to_owned());
+    fallback
+        .attributes
+        .insert("hidden".to_owned(), "hidden".to_owned());
+    assert!(fallback.is_hidden());
+}

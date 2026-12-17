@@ -13,6 +13,8 @@
 
 #[cfg(feature = "vector-render")]
 mod vector;
+#[cfg(feature = "vector-render")]
+mod vector_cache;
 #[cfg(not(feature = "vector-render"))]
 mod wireframe;
 
@@ -1258,5 +1260,203 @@ mod tests {
             x20 >= x0 + 15 && y20 >= y0 + 15,
             "CSS padding: 20px should shift text right and down: zero=({x0},{y0}) pad20=({x20},{y20})"
         );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_scratch_reuses_context_bounds_cache_and_handles_reentrant_fallback() {
+        use crate::backend::{SetOfMarkItem, SetOfMarkOverlay};
+        use crate::dom::NodeVisualStyle;
+        use crate::semantic::{BoundingBox, NodeId, SemanticNode};
+
+        let mut graph = SemanticGraph::new("https://example.org/scratch", "Scratch");
+        let mut hidden_parent = SemanticNode::new(NodeId(1), AriaRole::Generic, "Hidden Parent")
+            .with_bounds(BoundingBox {
+                x: 8.0,
+                y: 8.0,
+                width: 240.0,
+                height: 40.0,
+            });
+        hidden_parent
+            .attributes
+            .insert("aria-hidden".to_owned(), "TRUE".to_owned());
+        hidden_parent.children.push(NodeId(2));
+        graph.upsert_node(hidden_parent);
+        graph.upsert_node(
+            SemanticNode::new(NodeId(2), AriaRole::Paragraph, "Hidden Child").with_bounds(
+                BoundingBox {
+                    x: 8.0,
+                    y: 8.0,
+                    width: 200.0,
+                    height: 30.0,
+                },
+            ),
+        );
+        graph.upsert_node(
+            SemanticNode::new(NodeId(3), AriaRole::Heading, "Bold Title").with_bounds(
+                BoundingBox {
+                    x: 12.0,
+                    y: 12.0,
+                    width: 260.0,
+                    height: 36.0,
+                },
+            ),
+        );
+        graph.set_visual_style(
+            NodeId(3),
+            NodeVisualStyle {
+                font_weight: 700,
+                ..NodeVisualStyle::default()
+            },
+        );
+        graph.upsert_node(
+            SemanticNode::new(NodeId(4), AriaRole::Link, "Read More").with_bounds(BoundingBox {
+                x: 12.0,
+                y: 56.0,
+                width: 140.0,
+                height: 28.0,
+            }),
+        );
+        // Off-screen node must be culled cleanly before styling/shaping.
+        graph.upsert_node(
+            SemanticNode::new(NodeId(5), AriaRole::Paragraph, "Offscreen").with_bounds(
+                BoundingBox {
+                    x: 2000.0,
+                    y: 2000.0,
+                    width: 120.0,
+                    height: 30.0,
+                },
+            ),
+        );
+
+        let som = SetOfMarkOverlay {
+            viewport_width: 320,
+            viewport_height: 160,
+            items: vec![SetOfMarkItem {
+                mark_id: 1,
+                node_id: NodeId(4),
+                role: AriaRole::Link,
+                label: "Read More".to_owned(),
+                bounds: BoundingBox {
+                    x: 12.0,
+                    y: 56.0,
+                    width: 140.0,
+                    height: 28.0,
+                },
+            }],
+        };
+
+        let renderer = CpuSoftwareRenderer::new();
+        let vp = LayoutViewport::from_dimensions(320, 160);
+        let frame1 = renderer.rasterize_rgba(&graph, Some(&som), vp);
+        let (dims1, cache_len1) = vector::test_scratch_stats();
+        assert_eq!(dims1, Some((320, 160)));
+        assert!(cache_len1 >= 2);
+
+        let frame2 = renderer.rasterize_rgba(&graph, Some(&som), vp);
+        assert_eq!(
+            frame1, frame2,
+            "reused RenderContext and layout cache must produce bit-identical pixels"
+        );
+
+        // Re-entrant call while thread-local scratch is already borrowed must fall back cleanly.
+        let mut reentrant_frame = None;
+        vector::test_with_borrowed_scratch(|| {
+            reentrant_frame = Some(renderer.rasterize_rgba(&graph, Some(&som), vp));
+        });
+        assert_eq!(
+            reentrant_frame.as_ref(),
+            Some(&frame1),
+            "re-entrant try_borrow_mut fallback must match normal rasterization output"
+        );
+
+        // Resized viewport replaces cached RenderContext dimensions.
+        let vp_resized = LayoutViewport::from_dimensions(240, 120);
+        let (rw, rh, _, _) = renderer.rasterize_rgba(&graph, None, vp_resized);
+        assert_eq!((rw, rh), (240, 120));
+        let (dims_resized, _) = vector::test_scratch_stats();
+        assert_eq!(dims_resized, Some((240, 120)));
+
+        // Stress layout cache beyond MAX_LAYOUT_CACHE_ENTRIES and verify deterministic cap.
+        let mut many_texts = SemanticGraph::new("https://example.org/many", "Many");
+        for i in 0..(vector_cache::MAX_LAYOUT_CACHE_ENTRIES + 64) {
+            many_texts.upsert_node(
+                SemanticNode::new(
+                    NodeId(i as u64 + 1),
+                    AriaRole::Paragraph,
+                    format!("Unique cached text entry #{i}"),
+                )
+                .with_bounds(BoundingBox {
+                    x: 4.0,
+                    y: (i % 10) as f32 * 10.0,
+                    width: 200.0,
+                    height: 14.0,
+                }),
+            );
+        }
+        let _ = renderer.rasterize_rgba(&many_texts, None, vp);
+        let (_, cache_len_capped) = vector::test_scratch_stats();
+        assert!(
+            cache_len_capped <= vector_cache::MAX_LAYOUT_CACHE_ENTRIES,
+            "layout cache len {cache_len_capped} exceeded cap {}",
+            vector_cache::MAX_LAYOUT_CACHE_ENTRIES
+        );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_handles_deep_nested_wrappers_and_static_grid() {
+        use crate::semantic::{BoundingBox, NodeId, SemanticNode};
+
+        let mut nested = SemanticGraph::new("https://example.org/nested-2000", "Nested");
+        let total = 2_000u64;
+        for i in 1..total {
+            let mut wrapper =
+                SemanticNode::new(NodeId(i), AriaRole::Generic, "").with_bounds(BoundingBox {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 300.0,
+                    height: 40.0,
+                });
+            wrapper.children.push(NodeId(i + 1));
+            nested.upsert_node(wrapper);
+        }
+        nested.upsert_node(
+            SemanticNode::new(NodeId(total), AriaRole::Paragraph, "Deep leaf text").with_bounds(
+                BoundingBox {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 300.0,
+                    height: 40.0,
+                },
+            ),
+        );
+
+        let renderer = CpuSoftwareRenderer::new();
+        let vp = LayoutViewport::from_dimensions(320, 80);
+        let first = renderer.rasterize_rgba(&nested, None, vp);
+        let second = renderer.rasterize_rgba(&nested, None, vp);
+        assert_eq!(first, second);
+        assert_eq!((first.0, first.1), (320, 80));
+
+        // 257-node static visible text grid parity across cold and warm layout cache frames.
+        let mut grid = SemanticGraph::new("https://example.org/grid-257", "Grid");
+        for i in 0..257u64 {
+            let col = (i % 16) as f32;
+            let row = (i / 16) as f32;
+            grid.upsert_node(
+                SemanticNode::new(NodeId(i + 1), AriaRole::Paragraph, format!("Cell {i}"))
+                    .with_bounds(BoundingBox {
+                        x: col * 40.0,
+                        y: row * 20.0,
+                        width: 38.0,
+                        height: 18.0,
+                    }),
+            );
+        }
+        let grid_vp = LayoutViewport::from_dimensions(640, 360);
+        let g1 = renderer.rasterize_rgba(&grid, None, grid_vp);
+        let g2 = renderer.rasterize_rgba(&grid, None, grid_vp);
+        assert_eq!(g1, g2);
     }
 }

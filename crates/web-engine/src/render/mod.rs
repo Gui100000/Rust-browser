@@ -198,14 +198,75 @@ impl CpuSoftwareRenderer {
         som: Option<&SetOfMarkOverlay>,
         viewport: LayoutViewport,
     ) -> (u32, u32, Vec<u8>, usize) {
+        self.rasterize_rgba_with_scroll(graph, som, viewport, 0.0, 0.0, 1.0)
+    }
+
+    /// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer,
+    /// translating node coordinates by `(scroll_x, scroll_y)` and scaling by `viewport_zoom`
+    /// during projection without cloning `graph`.
+    #[must_use]
+    pub(crate) fn rasterize_rgba_with_scroll(
+        &self,
+        graph: &SemanticGraph,
+        som: Option<&SetOfMarkOverlay>,
+        viewport: LayoutViewport,
+        scroll_x: f32,
+        scroll_y: f32,
+        viewport_zoom: f32,
+    ) -> (u32, u32, Vec<u8>, usize) {
         #[cfg(feature = "vector-render")]
         {
-            vector::rasterize_rgba_vector(self.max_dimension, graph, som, viewport)
+            vector::rasterize_rgba_vector(
+                self.max_dimension,
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+            )
         }
         #[cfg(not(feature = "vector-render"))]
         {
-            wireframe::rasterize_rgba_wireframe(self.max_dimension, graph, som, viewport)
+            wireframe::rasterize_rgba_wireframe(
+                self.max_dimension,
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+            )
         }
+    }
+
+    /// Renders `graph` and optional Set-of-Mark `som` overlay to a PNG [`RenderedFrame`] while
+    /// applying `(scroll_x, scroll_y)` and `viewport_zoom` directly during projection.
+    pub(crate) fn render_png_with_scroll(
+        &self,
+        graph: &SemanticGraph,
+        som: Option<&SetOfMarkOverlay>,
+        viewport: LayoutViewport,
+        scroll_x: f32,
+        scroll_y: f32,
+        viewport_zoom: f32,
+    ) -> Result<RenderedFrame, EngineError> {
+        let (width, height, pixels, som_marker_count) = self.rasterize_rgba_with_scroll(
+            graph,
+            som,
+            viewport,
+            scroll_x,
+            scroll_y,
+            viewport_zoom,
+        );
+        let png_bytes = encode_rgba_png(width, height, &pixels);
+        Ok(RenderedFrame {
+            width,
+            height,
+            mode_used: RenderMode::CpuSoftware,
+            png_bytes,
+            som_marker_count,
+        })
     }
 }
 
@@ -1458,5 +1519,121 @@ mod tests {
         let g1 = renderer.rasterize_rgba(&grid, None, grid_vp);
         let g2 = renderer.rasterize_rgba(&grid, None, grid_vp);
         assert_eq!(g1, g2);
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_composes_mixed_inline_generic_text_blocks_without_overlap() {
+        use crate::backend::{PureRustWebEngine, WebEngineBackend};
+
+        let renderer = CpuSoftwareRenderer::new();
+        let vp = LayoutViewport::from_dimensions(480, 120);
+
+        for tag in ["blockquote", "dt", "dd", "figcaption", "summary", "legend"] {
+            let mixed_html = format!(
+                r#"<html><body><{tag} id="blk">Lead <strong>bold</strong> and <code>code</code> plus <a href="/doc">link</a></{tag}></body></html>"#
+            );
+            let plain_html = format!(
+                r#"<html><body><{tag} id="blk">Lead bold and code plus link</{tag}></body></html>"#
+            );
+
+            let mut eng_mixed = PureRustWebEngine::new();
+            eng_mixed.set_viewport(480, 120);
+            eng_mixed.load_html("https://example.org/mixed-block", &mixed_html);
+
+            let mut eng_plain = PureRustWebEngine::new();
+            eng_plain.set_viewport(480, 120);
+            eng_plain.load_html("https://example.org/plain-block", &plain_html);
+
+            let mixed_graph = eng_mixed.extract_semantic_graph();
+            let blk_node = mixed_graph
+                .nodes
+                .values()
+                .find(|n| n.attributes.get("id").map(String::as_str) == Some("blk"))
+                .unwrap_or_else(|| panic!("expected <{tag} id=\"blk\"> semantic node"));
+            assert_eq!(blk_node.text, "Lead bold and code plus link");
+            assert!(
+                mixed_graph
+                    .visual_style(blk_node.id)
+                    .is_some_and(|v| v.composed_inline_block),
+                "<{tag}> with mixed phrasing children must record composed_inline_block = true"
+            );
+
+            let (_, _, rgba_mixed, _) = renderer.rasterize_rgba(&mixed_graph, None, vp);
+            let (_, _, rgba_plain, _) =
+                renderer.rasterize_rgba(&eng_plain.extract_semantic_graph(), None, vp);
+            assert_eq!(
+                rgba_mixed, rgba_plain,
+                "mixed inline <{tag}> must paint once without overlapping child text"
+            );
+        }
+
+        // Single-child link exemption must remain intact so standalone heading/blockquote links
+        // keep their own interactive box and link styling.
+        let mut eng_link = PureRustWebEngine::new();
+        eng_link.set_viewport(480, 120);
+        eng_link.load_html(
+            "https://example.org/single-link",
+            r#"<html><body><blockquote id="bq-link"><a href="/ref">Only Link</a></blockquote></body></html>"#,
+        );
+        let link_graph = eng_link.extract_semantic_graph();
+        let bq_node = link_graph
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some("bq-link"))
+            .expect("expected blockquote node");
+        assert!(
+            link_graph
+                .visual_style(bq_node.id)
+                .is_some_and(|v| !v.composed_inline_block),
+            "single-child <a> wrapper must stay exempt from composed_inline_block"
+        );
+    }
+
+    #[cfg(feature = "vector-render")]
+    #[test]
+    fn vector_renderer_pools_pixmap_and_produces_deterministic_scrolled_frames() {
+        use crate::backend::{PureRustWebEngine, WebEngineBackend};
+
+        let mut engine = PureRustWebEngine::new();
+        engine.set_viewport(320, 160);
+        let mut html = String::from("<html><body><main>");
+        for i in 0..16 {
+            html.push_str(&format!(
+                "<p style=\"height: 36px;\">Pooled frame row {i}</p>"
+            ));
+        }
+        html.push_str("</main></body></html>");
+        engine.load_html("https://example.org/pooled", &html);
+
+        let graph = engine.extract_semantic_graph();
+        let renderer = CpuSoftwareRenderer::new();
+        let vp = LayoutViewport::from_dimensions(320, 160);
+
+        let top_frame_1 = renderer.rasterize_rgba_with_scroll(&graph, None, vp, 0.0, 0.0, 1.0);
+        assert_eq!(vector::test_scratch_stats().0, Some((320, 160)));
+        assert_eq!(vector::test_pixmap_dims(), Some((320, 160)));
+
+        // Render an intermediate scrolled frame to ensure pooled buffers are cleared cleanly.
+        let scrolled_frame = renderer.rasterize_rgba_with_scroll(&graph, None, vp, 0.0, 180.0, 1.0);
+        assert_ne!(
+            top_frame_1.2, scrolled_frame.2,
+            "scrolled frame must differ from top-of-page frame"
+        );
+        assert_eq!(vector::test_pixmap_dims(), Some((320, 160)));
+
+        // Returning to scroll_y = 0.0 on the pooled RenderContext + Pixmap must be bit-identical.
+        let top_frame_2 = renderer.rasterize_rgba_with_scroll(&graph, None, vp, 0.0, 0.0, 1.0);
+        assert_eq!(
+            top_frame_1, top_frame_2,
+            "pooled RenderContext + Pixmap must produce bit-identical deterministic output"
+        );
+
+        // Resizing updates both cached RenderContext and Pixmap dimensions.
+        let vp_small = LayoutViewport::from_dimensions(200, 100);
+        let resized = renderer.rasterize_rgba_with_scroll(&graph, None, vp_small, 0.0, 0.0, 1.0);
+        assert_eq!((resized.0, resized.1), (200, 100));
+        assert_eq!(vector::test_scratch_stats().0, Some((200, 100)));
+        assert_eq!(vector::test_pixmap_dims(), Some((200, 100)));
     }
 }

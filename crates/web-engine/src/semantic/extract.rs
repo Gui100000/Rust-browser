@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::dom::{DomDocument, DomNodeData, DomNodeId, ElementData, MAX_DOM_DEPTH};
 use crate::layout::LayoutBoundsMap;
+use crate::style_rules::{
+    has_only_phrasing_element_children, is_mixed_inline_text_block, is_text_block_tag,
+    resolve_element_base_font_size,
+};
 
 use super::{AriaRole, NodeId, SemanticGraph, SemanticNode};
 
@@ -204,6 +208,7 @@ fn extract_subtree(
             my_id: NodeId,
             role: AriaRole,
             direct_text: String,
+            composed_inline_block: bool,
         },
     }
 
@@ -248,12 +253,13 @@ fn extract_subtree(
 
                         let role = AriaRole::from_html_element(el);
                         let semantic = is_semantic(el, &role);
+                        let composed_inline_block = is_mixed_inline_text_block(doc, dom_id);
 
                         // Collect direct text owned by this element (not descendant elements).
                         let direct_text =
                             direct_element_text(doc, dom_id, role == AriaRole::CodeBlock);
 
-                        if !semantic && direct_text.is_empty() {
+                        if !semantic && direct_text.is_empty() && !composed_inline_block {
                             // Transparent structural wrapper (`<div>`/`<span>` with no semantics or direct text):
                             // hoist semantic children to keep the graph compact.
                             if depth < MAX_DOM_DEPTH {
@@ -276,6 +282,7 @@ fn extract_subtree(
                             my_id,
                             role,
                             direct_text,
+                            composed_inline_block,
                         });
                         // For CodeBlock (`<pre>`/`<code>`), keep code intact in `text` without fragmenting into span children.
                         if should_descend {
@@ -318,6 +325,7 @@ fn extract_subtree(
                 my_id,
                 role,
                 direct_text,
+                composed_inline_block,
             } => {
                 let child_ids = accum.pop().unwrap_or_default();
                 if let Some(dom_node) = doc.node(dom_id)
@@ -326,6 +334,13 @@ fn extract_subtree(
                     let accessible_text =
                         accessible_name(doc, acc_index, dom_id, el, &role, &direct_text);
                     let attributes = extract_essential_attributes(doc, acc_index, dom_id, el);
+                    let mut visual = dom_node.computed_style.visual_style();
+                    visual.font_size = Some(resolve_element_base_font_size(
+                        &dom_node.computed_style,
+                        &el.tag_name,
+                        Some(&role),
+                    ));
+                    visual.composed_inline_block = composed_inline_block;
                     graph.nodes.insert(
                         my_id,
                         SemanticNode {
@@ -338,7 +353,7 @@ fn extract_subtree(
                         },
                     );
                     dom_map.insert(my_id, dom_id);
-                    graph.set_visual_style(my_id, dom_node.computed_style.visual_style());
+                    graph.set_visual_style(my_id, visual);
                     graph.set_direct_text(my_id, direct_text);
                     if let Some(parent_children) = accum.last_mut() {
                         parent_children.push(my_id);
@@ -426,8 +441,7 @@ fn accessible_name(
             | AriaRole::Status
             | AriaRole::Tab
             | AriaRole::Cell
-    ) || ((*role == AriaRole::ListItem || el.tag_name == "blockquote")
-        && has_only_phrasing_element_children(doc, dom_id))
+    ) || (is_text_block_tag(&el.tag_name) && has_only_phrasing_element_children(doc, dom_id))
     {
         let full = collapse_whitespace(&doc.collect_visible_text(dom_id));
         if !full.is_empty() {
@@ -703,62 +717,6 @@ fn extract_essential_attributes(
         attrs.insert("aria-level".to_owned(), level.to_owned());
     }
     attrs
-}
-
-fn has_only_phrasing_element_children(doc: &DomDocument, dom_id: DomNodeId) -> bool {
-    let Some(root) = doc.node(dom_id) else {
-        return false;
-    };
-    let mut stack: Vec<(DomNodeId, usize)> = root.children.iter().map(|&c| (c, 1)).collect();
-    while let Some((curr_id, depth)) = stack.pop() {
-        if depth > MAX_DOM_DEPTH {
-            return false;
-        }
-        let Some(node) = doc.node(curr_id) else {
-            continue;
-        };
-        if node.is_hidden_for_agent() {
-            continue;
-        }
-        if let DomNodeData::Element(el) = &node.data {
-            if !matches!(
-                el.tag_name.as_str(),
-                "span"
-                    | "strong"
-                    | "em"
-                    | "b"
-                    | "i"
-                    | "u"
-                    | "s"
-                    | "code"
-                    | "small"
-                    | "mark"
-                    | "abbr"
-                    | "cite"
-                    | "kbd"
-                    | "samp"
-                    | "sub"
-                    | "sup"
-                    | "time"
-                    | "var"
-                    | "q"
-                    | "a"
-                    | "del"
-                    | "ins"
-                    | "bdi"
-                    | "bdo"
-                    | "wbr"
-                    | "data"
-                    | "dfn"
-            ) {
-                return false;
-            }
-            for &c in &node.children {
-                stack.push((c, depth + 1));
-            }
-        }
-    }
-    true
 }
 
 fn collapse_whitespace(input: &str) -> String {

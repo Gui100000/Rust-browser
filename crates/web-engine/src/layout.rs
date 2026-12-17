@@ -10,8 +10,12 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "layout")]
 use crate::dom::CssDisplay;
-use crate::dom::{DomDocument, DomNodeData, DomNodeId, MAX_DOM_DEPTH};
-use crate::semantic::BoundingBox;
+use crate::dom::{ComputedStyle, DomDocument, DomNodeData, DomNodeId, MAX_DOM_DEPTH};
+use crate::semantic::{AriaRole, BoundingBox};
+use crate::style_rules::{
+    default_inner_padding, is_mixed_inline_text_block, resolve_element_base_font_size,
+    truncate_node_text,
+};
 
 /// Minimum interactive control height in logical CSS pixels (WCAG 2.2 SC 2.5.8).
 const WCAG_MIN_CONTROL_HEIGHT_PX: f32 = 24.0;
@@ -174,144 +178,6 @@ pub fn compute_layout_with_scale(doc: &DomDocument, viewport: LayoutViewport) ->
     }
 }
 
-/// Returns `true` for HTML phrasing/inline tags that flow inside a text-bearing block element.
-fn is_phrasing_inline_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "span"
-            | "strong"
-            | "em"
-            | "b"
-            | "i"
-            | "u"
-            | "s"
-            | "code"
-            | "small"
-            | "mark"
-            | "abbr"
-            | "cite"
-            | "kbd"
-            | "samp"
-            | "sub"
-            | "sup"
-            | "time"
-            | "var"
-            | "q"
-            | "a"
-            | "del"
-            | "ins"
-            | "bdi"
-            | "bdo"
-            | "wbr"
-            | "data"
-            | "dfn"
-    )
-}
-
-/// Returns `true` for text-bearing block tags that may contain mixed direct text and phrasing spans.
-fn is_text_block_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "p" | "li"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "blockquote"
-            | "figcaption"
-            | "dt"
-            | "dd"
-            | "td"
-            | "th"
-            | "summary"
-            | "legend"
-    )
-}
-
-/// Returns `true` when `dom_id` is a text-bearing block containing mixed direct text + phrasing
-/// inline children (or multiple phrasing inline children) that should be laid out as a single
-/// flowing text block rather than vertically stacked rows.
-///
-/// A heading or paragraph wrapping a single `<a>` with no surrounding direct text (e.g.,
-/// `<h2><a href="...">Title</a></h2>`) returns `false` so the link retains its own interactive
-/// box and inherits the heading's `font_size`.
-fn is_mixed_inline_text_block(doc: &DomDocument, dom_id: DomNodeId) -> bool {
-    let Some(node) = doc.node(dom_id) else {
-        return false;
-    };
-    let DomNodeData::Element(el) = &node.data else {
-        return false;
-    };
-    if !is_text_block_tag(&el.tag_name) {
-        return false;
-    }
-
-    let mut has_direct_text = false;
-    let mut visible_elem_children = 0usize;
-    let mut single_child_is_link = false;
-    let mut stack: Vec<(DomNodeId, usize)> = Vec::new();
-
-    for &child_id in &node.children {
-        let Some(child) = doc.node(child_id) else {
-            continue;
-        };
-        if child.computed_style.is_hidden() {
-            continue;
-        }
-        match &child.data {
-            DomNodeData::Text(t) => {
-                if !t.trim().is_empty() {
-                    has_direct_text = true;
-                }
-            }
-            DomNodeData::Element(child_el) => {
-                if !is_phrasing_inline_tag(&child_el.tag_name) {
-                    return false;
-                }
-                visible_elem_children += 1;
-                single_child_is_link = visible_elem_children == 1 && child_el.tag_name == "a";
-                stack.push((child_id, 1));
-            }
-            DomNodeData::Document | DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
-        }
-    }
-
-    if visible_elem_children == 0 {
-        return false;
-    }
-    if !has_direct_text && visible_elem_children == 1 && single_child_is_link {
-        return false;
-    }
-
-    // Ensure no nested non-phrasing block/control elements exist inside the phrasing descendants.
-    while let Some((curr_id, depth)) = stack.pop() {
-        if depth >= MAX_DOM_DEPTH {
-            return false;
-        }
-        let Some(curr) = doc.node(curr_id) else {
-            continue;
-        };
-        for &c in &curr.children {
-            let Some(cn) = doc.node(c) else {
-                continue;
-            };
-            if cn.computed_style.is_hidden() {
-                continue;
-            }
-            if let DomNodeData::Element(cel) = &cn.data {
-                if !is_phrasing_inline_tag(&cel.tag_name) {
-                    return false;
-                }
-                stack.push((c, depth + 1));
-            }
-        }
-    }
-
-    true
-}
-
 /// Propagates `parent_bbox` to visible phrasing inline element descendants of a mixed inline block
 /// so Set-of-Mark hit-testing on inline links still receives valid viewport bounds.
 fn propagate_inline_descendant_bounds(
@@ -387,23 +253,28 @@ fn estimate_wrapped_lines(text: &str, max_line_width: f32, char_width: f32) -> f
     (total_lines.max(1)) as f32
 }
 
-/// Returns the effective logical font size (in CSS pixels, before `font_scale`) for an element.
-fn effective_base_font_size(style: &crate::dom::ComputedStyle, tag: &str) -> f32 {
-    style
-        .font_size
-        .filter(|fs| fs.is_finite() && *fs > 0.0)
-        .unwrap_or(match tag {
-            "h1" => 28.0,
-            "h2" => 22.0,
-            "h3" => 18.0,
-            "h4" => 16.0,
-            "h5" => 14.0,
-            "h6" => 13.0,
-            "pre" | "code" => 12.5,
-            "button" | "a" => 13.5,
-            "input" | "select" | "textarea" => 13.0,
-            _ => 14.0,
-        })
+/// Computes `(node_avail_w, child_avail_w)` from a node's [`ComputedStyle`] and its parent's
+/// available width, shared between `compute_taffy_layout` and `compute_fallback_layout`.
+#[must_use]
+fn compute_available_widths(cs: &ComputedStyle, parent_avail_w: f32) -> (f32, f32) {
+    let margin_h = if cs.margin_px.is_finite() && cs.margin_px > 0.0 {
+        cs.margin_px * 2.0
+    } else {
+        0.0
+    };
+    let pad_h = if cs.padding_px.is_finite() && cs.padding_px > 0.0 {
+        cs.padding_px * 2.0
+    } else {
+        0.0
+    };
+    let node_avail_w = cs
+        .width_px
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map_or((parent_avail_w - margin_h).max(24.0), |w| {
+            w.min(parent_avail_w).max(24.0)
+        });
+    let child_avail_w = (node_avail_w - pad_h).max(24.0);
+    (node_avail_w, child_avail_w)
 }
 
 fn intrinsic_size(
@@ -421,11 +292,15 @@ fn intrinsic_size(
     } else {
         0.0
     };
-    let tag = match &node.data {
-        DomNodeData::Element(el) => el.tag_name.as_str(),
-        _ => "",
+    let (tag, role) = match &node.data {
+        DomNodeData::Element(el) => (el.tag_name.as_str(), Some(AriaRole::from_html_element(el))),
+        _ => ("", None),
     };
-    let font_size = (effective_base_font_size(style, tag) * font_scale).clamp(6.0, 256.0);
+    let (default_pad_x, default_pad_y) = role.as_ref().map_or((2.0, 2.0), default_inner_padding);
+    let pad_x = css_pad.max(default_pad_x) * 2.0;
+    let pad_y = css_pad.max(default_pad_y) * 2.0;
+    let font_size =
+        (resolve_element_base_font_size(style, tag, role.as_ref()) * font_scale).clamp(6.0, 256.0);
     let char_width = font_size * if style.font_weight >= 600 { 0.60 } else { 0.56 };
     let line_height = font_size * 1.4;
 
@@ -442,7 +317,6 @@ fn intrinsic_size(
                         .chars()
                         .count()
                         .max(4) as f32;
-                    let pad_x = css_pad.max(10.0) * 2.0;
                     (chars * char_width + pad_x + (8.0 * font_scale)).min(max_width)
                 }
                 "a" => {
@@ -452,7 +326,6 @@ fn intrinsic_size(
                         .chars()
                         .count()
                         .max(4) as f32;
-                    let pad_x = css_pad.max(2.0) * 2.0;
                     (chars * char_width + pad_x + (8.0 * font_scale)).min(max_width)
                 }
                 "input" | "select" => (220.0 * font_scale).min(max_width),
@@ -476,9 +349,7 @@ fn intrinsic_size(
                         _ => 28.0 * font_scale,
                     };
                     let text = doc.collect_visible_text(node_id);
-                    let trimmed = text.trim();
-                    let pad_x = css_pad.max(2.0) * 2.0;
-                    let pad_y = css_pad.max(2.0) * 2.0;
+                    let trimmed = truncate_node_text(&text);
                     if trimmed.is_empty() {
                         min_h + pad_y
                     } else {
@@ -489,9 +360,7 @@ fn intrinsic_size(
                 }
                 "button" => {
                     let text = doc.collect_visible_text(node_id);
-                    let trimmed = text.trim();
-                    let pad_x = css_pad.max(10.0) * 2.0;
-                    let pad_y = css_pad.max(6.0) * 2.0;
+                    let trimmed = truncate_node_text(&text);
                     let inner_w = (default_w - pad_x).max(char_width);
                     let lines = estimate_wrapped_lines(trimmed, inner_w, char_width);
                     let wrapped_h = lines * line_height + pad_y + (4.0 * font_scale);
@@ -499,15 +368,15 @@ fn intrinsic_size(
                         .max(36.0 * font_scale)
                         .max(WCAG_MIN_CONTROL_HEIGHT_PX)
                 }
-                "input" | "select" => {
-                    (36.0 * font_scale + css_pad * 2.0).max(WCAG_MIN_CONTROL_HEIGHT_PX)
-                }
-                "textarea" => (96.0 * font_scale + css_pad * 2.0).max(WCAG_MIN_CONTROL_HEIGHT_PX),
+                "input" | "select" => (line_height + pad_y + (4.0 * font_scale))
+                    .max(36.0 * font_scale + css_pad * 2.0)
+                    .max(WCAG_MIN_CONTROL_HEIGHT_PX),
+                "textarea" => (line_height + pad_y + (4.0 * font_scale))
+                    .max(96.0 * font_scale + css_pad * 2.0)
+                    .max(WCAG_MIN_CONTROL_HEIGHT_PX),
                 "a" => {
                     let text = doc.collect_visible_text(node_id);
-                    let trimmed = text.trim();
-                    let pad_x = css_pad.max(2.0) * 2.0;
-                    let pad_y = css_pad.max(2.0) * 2.0;
+                    let trimmed = truncate_node_text(&text);
                     let inner_w = (default_w - pad_x).max(char_width);
                     let lines = estimate_wrapped_lines(trimmed, inner_w, char_width);
                     let wrapped_h = lines * line_height + pad_y + (4.0 * font_scale);
@@ -518,20 +387,16 @@ fn intrinsic_size(
                 "img" => parse_img_dimension(el.attr("height"), 120.0),
                 "pre" => {
                     let text = doc.collect_visible_text(node_id);
-                    let pad_x = css_pad.max(12.0) * 2.0;
-                    let pad_y = css_pad.max(8.0) * 2.0;
                     let inner_w = (default_w - pad_x).max(char_width);
                     let lines = estimate_wrapped_lines(&text, inner_w, char_width);
                     lines * line_height + pad_y + (4.0 * font_scale)
                 }
                 _ => {
                     let text = doc.collect_visible_text(node_id);
-                    let trimmed = text.trim();
+                    let trimmed = truncate_node_text(&text);
                     if trimmed.is_empty() {
                         0.0
                     } else {
-                        let pad_x = css_pad.max(2.0) * 2.0;
-                        let pad_y = css_pad.max(2.0) * 2.0;
                         let inner_w = (default_w - pad_x).max(char_width);
                         let lines = estimate_wrapped_lines(trimmed, inner_w, char_width);
                         lines * line_height + pad_y + (4.0 * font_scale)
@@ -594,27 +459,11 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
             continue;
         }
 
-        let cs = &node.computed_style;
-        let margin_h = if cs.margin_px.is_finite() && cs.margin_px > 0.0 {
-            cs.margin_px * 2.0
-        } else {
-            0.0
-        };
-        let pad_h = if cs.padding_px.is_finite() && cs.padding_px > 0.0 {
-            cs.padding_px * 2.0
-        } else {
-            0.0
-        };
-        let node_avail_w = cs
-            .width_px
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .map_or((parent_avail_w - margin_h).max(24.0), |w| {
-                w.min(parent_avail_w).max(24.0)
-            });
+        let (node_avail_w, child_avail_w) =
+            compute_available_widths(&node.computed_style, parent_avail_w);
         if let Some(slot) = avail_widths.get_mut(dom_id) {
             *slot = node_avail_w;
         }
-        let child_avail_w = (node_avail_w - pad_h).max(24.0);
 
         let is_mixed_block = is_mixed_inline_text_block(doc, dom_id);
         if let Some(slot) = mixed_inline_blocks.get_mut(dom_id) {
@@ -783,22 +632,8 @@ fn compute_fallback_layout(doc: &DomDocument, viewport: LayoutViewport) -> Layou
                     continue;
                 }
 
-                let cs = &node.computed_style;
-                let margin_h = if cs.margin_px.is_finite() && cs.margin_px > 0.0 {
-                    cs.margin_px * 2.0
-                } else {
-                    0.0
-                };
-                let pad_h = if cs.padding_px.is_finite() && cs.padding_px > 0.0 {
-                    cs.padding_px * 2.0
-                } else {
-                    0.0
-                };
-                let node_avail_w = cs
-                    .width_px
-                    .filter(|w| w.is_finite() && *w > 0.0)
-                    .map_or((avail_w - margin_h).max(24.0), |w| w.min(avail_w).max(24.0));
-                let child_avail_w = (node_avail_w - pad_h).max(24.0);
+                let (node_avail_w, child_avail_w) =
+                    compute_available_widths(&node.computed_style, avail_w);
 
                 let start_y = cursor_y;
                 let is_mixed_block = is_mixed_inline_text_block(doc, dom_id);

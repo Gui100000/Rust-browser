@@ -4,7 +4,7 @@ use crate::render::CpuSoftwareRenderer;
 
 use super::{
     MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM, PureRustWebEngine, WebEngineBackend,
-    build_set_of_mark_overlay, compute_max_scroll_offset_with_zoom, transform_graph_for_viewport,
+    compute_max_scroll_offset_with_zoom,
 };
 
 impl PureRustWebEngine {
@@ -62,26 +62,15 @@ impl PureRustWebEngine {
     pub fn render_viewport_rgba(&self, include_som: bool) -> (u32, u32, Vec<u8>) {
         let viewport = self.viewport_metrics();
         let renderer = CpuSoftwareRenderer::new();
-        let is_identity = (self.viewport_zoom - 1.0).abs() <= f32::EPSILON
-            && self.scroll_x.abs() <= f32::EPSILON
-            && self.scroll_y.abs() <= f32::EPSILON;
-        if is_identity {
-            let som =
-                include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
-            let (width, height, rgba, _) =
-                renderer.rasterize_rgba(&self.graph, som.as_ref(), viewport);
-            return (width, height, rgba);
-        }
-        let transformed = transform_graph_for_viewport(
+        let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
+        let (width, height, rgba, _) = renderer.rasterize_rgba_with_scroll(
             &self.graph,
+            som.as_ref(),
+            viewport,
             self.scroll_x,
             self.scroll_y,
             self.viewport_zoom,
         );
-        let som = include_som
-            .then(|| build_set_of_mark_overlay(&transformed, viewport.width, viewport.height));
-        let (width, height, rgba, _) =
-            renderer.rasterize_rgba(&transformed, som.as_ref(), viewport);
         (width, height, rgba)
     }
 }

@@ -14,7 +14,7 @@ use crate::net::{FetchedPageMetadata, HttpFetcher, origin_robots_txt_url, redact
 use crate::recorder::{
     CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecorder, ViewportRecording,
 };
-use crate::render::{CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderedFrame, ScreenshotRenderer};
+use crate::render::{CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderedFrame};
 use crate::semantic::{
     NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_from_dom,
     extract_semantic_graph_with_dom_map, extract_semantic_graph_with_dom_map_unhashed,
@@ -33,7 +33,7 @@ use super::policy::{ValidatedTarget, escape_html};
 use super::{
     DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal, MutationJournal,
     SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay,
-    push_diagnostic_dedup,
+    build_set_of_mark_overlay_with_scroll, push_diagnostic_dedup,
 };
 
 /// Cached granular video capture key enabling zero-layout static-frame deduplication.
@@ -868,7 +868,14 @@ impl WebEngineBackend for PureRustWebEngine {
 
     fn capture_set_of_mark(&self, viewport_width: u32, viewport_height: u32) -> SetOfMarkOverlay {
         if viewport_width == self.viewport_width && viewport_height == self.viewport_height {
-            return build_set_of_mark_overlay(&self.graph, viewport_width, viewport_height);
+            return build_set_of_mark_overlay_with_scroll(
+                &self.graph,
+                viewport_width,
+                viewport_height,
+                self.scroll_x,
+                self.scroll_y,
+                self.viewport_zoom,
+            );
         }
         let target_viewport = LayoutViewport::new(
             viewport_width,
@@ -877,7 +884,14 @@ impl WebEngineBackend for PureRustWebEngine {
             self.font_scale,
         );
         let graph = self.extract_graph_for_viewport(target_viewport);
-        build_set_of_mark_overlay(&graph, viewport_width, viewport_height)
+        build_set_of_mark_overlay_with_scroll(
+            &graph,
+            viewport_width,
+            viewport_height,
+            self.scroll_x,
+            self.scroll_y,
+            self.viewport_zoom,
+        )
     }
 
     fn diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
@@ -940,6 +954,13 @@ impl WebEngineBackend for PureRustWebEngine {
     fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
         let viewport = self.viewport_metrics();
         let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
-        CpuSoftwareRenderer::new().render_png(&self.graph, som.as_ref(), viewport)
+        CpuSoftwareRenderer::new().render_png_with_scroll(
+            &self.graph,
+            som.as_ref(),
+            viewport,
+            self.scroll_x,
+            self.scroll_y,
+            self.viewport_zoom,
+        )
     }
 }

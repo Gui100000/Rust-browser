@@ -598,6 +598,7 @@ fn visual_styles_add_zero_token_and_hash_overhead_and_zero_serialized_json_overh
             text_align: CssTextAlign::Center,
             opacity: 0.85,
             padding: 8.0,
+            ..NodeVisualStyle::default()
         },
     );
     styled.rebuild_hash_cache();
@@ -729,6 +730,7 @@ fn rasterizer_handles_extreme_viewports_overlapping_rounded_borders_opacity_and_
                 text_align: CssTextAlign::Center,
                 opacity: 1.0,
                 padding: 4.0,
+                ..NodeVisualStyle::default()
             },
         ),
         (
@@ -752,6 +754,7 @@ fn rasterizer_handles_extreme_viewports_overlapping_rounded_borders_opacity_and_
                 text_align: CssTextAlign::Right,
                 opacity: 0.5,
                 padding: 6.0,
+                ..NodeVisualStyle::default()
             },
         ),
         (
@@ -791,6 +794,7 @@ fn rasterizer_handles_extreme_viewports_overlapping_rounded_borders_opacity_and_
                 text_align: CssTextAlign::Left,
                 opacity: f32::NAN,
                 padding: f32::NAN,
+                ..NodeVisualStyle::default()
             },
         ),
         (

@@ -149,6 +149,10 @@ pub struct NodeVisualStyle {
     /// Computed uniform inner padding in logical CSS pixels (`0.0..=512.0`).
     #[serde(default)]
     pub padding: f32,
+    /// Whether this node was classified during extraction as a composed mixed-inline text block
+    /// whose phrasing inline descendants should be suppressed during vector rendering.
+    #[serde(default)]
+    pub composed_inline_block: bool,
 }
 
 impl Default for NodeVisualStyle {
@@ -164,6 +168,7 @@ impl Default for NodeVisualStyle {
             text_align: CssTextAlign::Left,
             opacity: DEFAULT_OPACITY,
             padding: 0.0,
+            composed_inline_block: false,
         }
     }
 }
@@ -272,6 +277,7 @@ impl ComputedStyle {
             text_align: self.text_align,
             opacity: self.opacity,
             padding: self.padding_px,
+            composed_inline_block: false,
         }
     }
     /// Returns `true` when `font-family` indicates a monospace/code font.

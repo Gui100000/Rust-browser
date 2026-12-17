@@ -17,6 +17,7 @@ pub mod net;
 pub mod recorder;
 pub mod render;
 pub mod semantic;
+pub(crate) mod style_rules;
 pub mod translation;
 pub mod wasm;
 

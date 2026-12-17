@@ -8,22 +8,32 @@ use crate::semantic::{BoundingBox, SemanticGraph, SemanticNode};
 use super::role_palette;
 
 /// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer using
-/// the zero-dependency wireframe canvas.
+/// the zero-dependency wireframe canvas, projecting node bounds with `(scroll_x, scroll_y, viewport_zoom)`.
 pub(super) fn rasterize_rgba_wireframe(
     max_dimension: u32,
     graph: &SemanticGraph,
     som: Option<&SetOfMarkOverlay>,
     viewport: LayoutViewport,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
 ) -> (u32, u32, Vec<u8>, usize) {
     let sanitized = viewport.sanitized();
     let width = sanitized.width.clamp(1, max_dimension);
     let height = sanitized.height.clamp(1, max_dimension);
+    let sx = if scroll_x.is_finite() { scroll_x } else { 0.0 };
+    let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+    let zoom = if viewport_zoom.is_finite() && viewport_zoom > 0.0 {
+        viewport_zoom
+    } else {
+        1.0
+    };
 
     let mut canvas = RgbaCanvas::new(width, height, [248, 250, 252, 255]);
 
     // Draw semantic nodes in deterministic NodeId order.
     for node in graph.nodes.values() {
-        draw_semantic_node(&mut canvas, node);
+        draw_semantic_node(&mut canvas, node, sx, sy, zoom);
     }
 
     // Draw optional Set-of-Mark overlays on top of semantic boxes.
@@ -201,12 +211,24 @@ const DIGIT_FONT_3X5: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b111, 0b001, 0b111], // 9
 ];
 
-fn draw_semantic_node(canvas: &mut RgbaCanvas, node: &SemanticNode) {
+fn draw_semantic_node(
+    canvas: &mut RgbaCanvas,
+    node: &SemanticNode,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
+) {
     if node.is_hidden() {
         return;
     }
-    let Some(bounds) = node.bounds else {
+    let Some(raw_bounds) = node.bounds else {
         return;
+    };
+    let bounds = BoundingBox {
+        x: raw_bounds.x * viewport_zoom - scroll_x,
+        y: raw_bounds.y * viewport_zoom - scroll_y,
+        width: raw_bounds.width * viewport_zoom,
+        height: raw_bounds.height * viewport_zoom,
     };
     let Some((x0, y0, x1, y1)) = canvas.clip_bounds(bounds) else {
         return;

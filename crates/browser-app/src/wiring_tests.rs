@@ -1065,3 +1065,115 @@ fn browser_app_propagates_navigation_policy_to_engine_and_live_fetcher() {
         assert!(!err.to_string().contains("SECRET"));
     }
 }
+
+#[test]
+fn clear_browsing_data_preserves_custom_navigation_policy_and_enforcement() {
+    use browser_core::NavigationPolicy;
+
+    let custom_roots = vec![std::env::temp_dir().join("rust-browser-erasure-policy-root")];
+    let nav_policy = NavigationPolicy {
+        allowed_schemes: vec!["https".to_owned()],
+        allow_about_blank: false,
+        block_private_networks: true,
+        block_https_downgrades: false,
+        allowed_file_roots: custom_roots.clone(),
+    };
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        navigation: nav_policy.clone(),
+        ..BrowserConfig::default()
+    };
+    let expected_engine_policy = crate::bootstrap::to_engine_navigation_policy(&config.navigation);
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    assert_eq!(
+        app.orchestrator().engine().navigation_policy(),
+        &expected_engine_policy
+    );
+
+    // Non-empty erasure replaces PureRustWebEngine and must preserve custom navigation policy.
+    app.clear_browsing_data(ClearBrowsingDataScope {
+        history: true,
+        cookies: true,
+        storage: false,
+        cache: true,
+        open_tabs: false,
+    });
+
+    assert_eq!(
+        app.orchestrator().engine().navigation_policy(),
+        &expected_engine_policy,
+        "custom EngineNavigationPolicy must match config.navigation after clear_browsing_data"
+    );
+    assert_eq!(
+        app.orchestrator()
+            .engine()
+            .navigation_policy()
+            .allowed_file_roots,
+        custom_roots
+    );
+    assert!(
+        app.orchestrator_mut()
+            .engine_mut()
+            .navigate("http://example.org/plain")
+            .is_err(),
+        "HTTPS-only navigation policy must still reject plaintext http:// after clear_browsing_data"
+    );
+    assert!(
+        app.orchestrator_mut()
+            .engine_mut()
+            .navigate("https://example.org/secure")
+            .is_ok(),
+        "HTTPS navigation must remain allowed after clear_browsing_data"
+    );
+}
+
+#[test]
+fn clear_browsing_data_preserves_live_media_query_preferences() {
+    use web_engine::{PreferredColorScheme, PreferredContrast, PreferredReducedMotion};
+
+    for contrast in [PreferredContrast::Less, PreferredContrast::More] {
+        let mut app = make_test_app();
+        app.set_media_preferences(
+            PreferredColorScheme::Dark,
+            contrast,
+            PreferredReducedMotion::Reduce,
+        );
+
+        let before = app.media_query_context();
+        assert_eq!(before.prefers_color_scheme, PreferredColorScheme::Dark);
+        assert_eq!(before.prefers_contrast, contrast);
+        assert_eq!(
+            before.prefers_reduced_motion,
+            PreferredReducedMotion::Reduce
+        );
+
+        app.clear_browsing_data(ClearBrowsingDataScope {
+            history: false,
+            cookies: false,
+            storage: false,
+            cache: true,
+            open_tabs: false,
+        });
+
+        let after = app.media_query_context();
+        assert_eq!(
+            after.prefers_color_scheme,
+            PreferredColorScheme::Dark,
+            "PreferredColorScheme::Dark must survive clear_browsing_data"
+        );
+        assert_eq!(
+            after.prefers_contrast, contrast,
+            "PreferredContrast ({contrast:?}) must survive clear_browsing_data"
+        );
+        assert_eq!(
+            after.prefers_reduced_motion,
+            PreferredReducedMotion::Reduce,
+            "PreferredReducedMotion::Reduce must survive clear_browsing_data"
+        );
+    }
+}

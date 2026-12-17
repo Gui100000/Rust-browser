@@ -92,7 +92,8 @@ fn granular_capture_zoom_resize_export_ppm_and_metadata_inspection() {
     assert!(!inspected.extension_mismatch);
     assert_eq!(inspected.sha256_hex, edit_result.metadata_report.sha256_hex);
 
-    // Action log viewer must reflect the edit entry.
+    // Action log viewer must reflect the edit entry once synchronized.
+    app.sync_action_log_viewer();
     assert!(!app.ui().action_log_viewer().entries.is_empty());
 }
 

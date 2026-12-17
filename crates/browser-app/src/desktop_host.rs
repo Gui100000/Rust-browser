@@ -13,10 +13,11 @@ use browser_core::{
     TabManager, TabState, TrustLevel, ViewportSize, redact_sensitive_text,
 };
 use browser_ui::{
-    AiInspectorCommand, BrowserControlCommand, ChromeRenderAction, DesktopLoopCallbackEvent,
-    FrameSurfaceUpdate, HeadlessUiShell, InputEvent, PreAuthDecisionCommand, SafeAreaInsets,
-    SafetyPromptActionKind, SafetyPromptModel, ShellActionCommand, UiCommand, UiHost, UiHostError,
-    UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostError, WgpuHostProxy,
+    AiInspectorCommand, BrowserControlCommand, BrowserDrawerKind, ChromeRenderAction,
+    DesktopLoopCallbackEvent, FrameSurfaceUpdate, HeadlessUiShell, InputEvent,
+    PreAuthDecisionCommand, SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel,
+    ShellActionCommand, UiCommand, UiHost, UiHostError, UiShell, WgpuEguiUiHost, WgpuHostConfig,
+    WgpuHostError, WgpuHostProxy,
 };
 
 use crate::{ActionLogCommandOutcome, BrowserApp};
@@ -813,12 +814,22 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
     shell.sync_multi_agent_banned_participants(app_ai.banned_participants.clone());
 
     // 8. Segmented Action Log viewer (preserve active filter/search/selection)
-    shell.sync_action_log(app.action_log_store().snapshot());
+    if shell.active_drawer() == Some(BrowserDrawerKind::ActionLog) {
+        let synced_revision = shell.action_log_viewer().synced_revision();
+        if let Some((revision, entries)) =
+            app.action_log_store().snapshot_if_changed(synced_revision)
+        {
+            shell
+                .action_log_viewer_mut()
+                .sync_entries_with_revision(revision, entries);
+        }
+    }
     {
         let app_log = app.ui().action_log_viewer();
         let dst_log = shell.action_log_viewer_mut();
-        dst_log.last_export_payload = app_log.last_export_payload.clone();
-        dst_log.last_export_format = app_log.last_export_format;
+        if app_log.export_revision() != dst_log.export_revision() {
+            dst_log.sync_export_from(app_log);
+        }
     }
 
     // 9. Agent Translation Override (preserve custom_language_draft)

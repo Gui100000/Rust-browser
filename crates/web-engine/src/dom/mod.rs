@@ -233,6 +233,9 @@ impl DomDocument {
             }
             match &node.data {
                 DomNodeData::Text(t) => out.push_str(t),
+                DomNodeData::Element(el) if el.tag_name == "br" => {
+                    out.push('\n');
+                }
                 DomNodeData::Element(_) | DomNodeData::Document => {
                     if depth < MAX_DOM_DEPTH {
                         for &child in node.children.iter().rev() {
@@ -264,10 +267,10 @@ impl DomDocument {
     /// stripping whitespace, returning `None` if `node_id` does not exist in this document.
     #[must_use]
     pub fn select_subtree_exact_text(&self, node_id: DomNodeId) -> Option<String> {
-        self.nodes.get(node_id)?;
+        let root_node = self.nodes.get(node_id)?;
         let mut out = String::new();
-        let preserve_raw = self.nodes.get(node_id).is_some_and(is_raw_whitespace_node);
-        self.collect_exact_copy_into(node_id, &mut out, preserve_raw);
+        let suppress_root_block_exit = is_raw_whitespace_node(root_node);
+        self.collect_exact_copy_into(node_id, &mut out, suppress_root_block_exit);
         Some(out)
     }
 
@@ -284,13 +287,18 @@ impl DomDocument {
         out
     }
 
-    fn collect_exact_copy_into(&self, id: DomNodeId, out: &mut String, in_raw_pre: bool) {
+    fn collect_exact_copy_into(
+        &self,
+        id: DomNodeId,
+        out: &mut String,
+        suppress_root_block_exit: bool,
+    ) {
         enum Frame {
-            Enter(DomNodeId, usize, bool),
+            Enter(DomNodeId, usize),
             ExitBlock(bool),
         }
 
-        let mut stack = vec![Frame::Enter(id, 0, in_raw_pre)];
+        let mut stack = vec![Frame::Enter(id, 0)];
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::ExitBlock(should_separate) => {
@@ -298,7 +306,7 @@ impl DomDocument {
                         out.push('\n');
                     }
                 }
-                Frame::Enter(curr_id, depth, raw_pre) => {
+                Frame::Enter(curr_id, depth) => {
                     let Some(node) = self.nodes.get(curr_id) else {
                         continue;
                     };
@@ -311,24 +319,26 @@ impl DomDocument {
                             out.push('\n');
                         }
                         DomNodeData::Element(el) => {
-                            let child_raw_pre = raw_pre || is_raw_whitespace_node(node);
-                            let is_block = !raw_pre && is_exact_copy_block_element(&el.tag_name);
+                            let is_block = is_exact_copy_block_element(&el.tag_name)
+                                && !matches!(node.computed_style.display, CssDisplay::Inline);
                             if is_block && !out.is_empty() && !out.ends_with('\n') {
                                 out.push('\n');
                             }
                             if depth < MAX_DOM_DEPTH {
-                                if is_block {
+                                let emit_exit =
+                                    is_block && !(depth == 0 && suppress_root_block_exit);
+                                if emit_exit {
                                     stack.push(Frame::ExitBlock(true));
                                 }
                                 for &child in node.children.iter().rev() {
-                                    stack.push(Frame::Enter(child, depth + 1, child_raw_pre));
+                                    stack.push(Frame::Enter(child, depth + 1));
                                 }
                             }
                         }
                         DomNodeData::Document => {
                             if depth < MAX_DOM_DEPTH {
                                 for &child in node.children.iter().rev() {
-                                    stack.push(Frame::Enter(child, depth + 1, raw_pre));
+                                    stack.push(Frame::Enter(child, depth + 1));
                                 }
                             }
                         }

@@ -1,7 +1,7 @@
 //! Private code-container detection, indentation-preserving extraction, Markdown spacing
 //! compaction, and media MIME inference helpers for [`super::HtmlNormalizer`].
 
-use web_engine::dom::MAX_DOM_DEPTH;
+use web_engine::dom::{CssDisplay, MAX_DOM_DEPTH};
 use web_engine::{DomDocument, DomNodeData, DomNodeId, ElementData};
 
 use crate::bundle::CodeSourceStyle;
@@ -42,7 +42,8 @@ pub(super) fn detect_code_container(
         return Some(CodeSourceStyle::PreTag);
     }
 
-    // 2. Standalone block `<code>` containing newlines (not inline `<code>foo</code>`).
+    // 2. Standalone block `<code>` containing newlines (including `<br>` breaks),
+    // not inline `<code>foo</code>`.
     if el.tag_name == "code" {
         let raw = doc.collect_visible_text(node_id);
         if raw.contains('\n') {
@@ -51,26 +52,45 @@ pub(super) fn detect_code_container(
         return None;
     }
 
+    let node = doc.node(node_id)?;
+    let style = &node.computed_style;
+
     // 3. Modern web code-editor DOM patterns (GitHub, Monaco, CodeMirror, Colab, Jupyter).
     if EDITOR_CONTAINER_CLASSES.iter().any(|c| el.has_class(c))
         || el.attr("data-code-editor").is_some()
-        || el.attr("data-language").is_some()
     {
         return Some(CodeSourceStyle::MonospaceEditor);
     }
 
-    // 4. CSS computed `white-space: pre | pre-wrap | break-spaces` on a block container.
-    let node = doc.node(node_id)?;
-    let style = &node.computed_style;
-    if style.white_space.preserves_indentation()
-        && matches!(
-            el.tag_name.as_str(),
-            "div" | "section" | "article" | "table" | "tbody"
-        )
+    // `data-language` is also used by internationalized document wrappers (e.g.
+    // `<main data-language="en">`, `<article data-language="fr">`). Require corroborating
+    // code/editor signals and absence of rich prose/media descendants before classifying it
+    // as a code editor container.
+    if el.attr("data-language").is_some()
+        && !is_document_landmark_tag(&el.tag_name)
+        && !has_rich_prose_or_media_descendants(doc, node_id)
+        && (has_explicit_editor_line_descendant(doc, node_id)
+            || has_code_container_class_hint(el)
+            || (style.is_monospace()
+                && (has_line_structured_children(doc, node_id)
+                    || !doc.collect_visible_text(node_id).trim().is_empty())))
     {
-        // Only treat as a code block if it has actual text content.
-        if !doc.collect_visible_text(node_id).trim().is_empty() {
-            return Some(CodeSourceStyle::CssWhiteSpacePre);
+        return Some(CodeSourceStyle::MonospaceEditor);
+    }
+
+    // 4. CSS computed `white-space: pre | pre-wrap | break-spaces` on block or multi-line
+    // containers (any tag except document roots `html`/`body`).
+    if style.white_space.preserves_indentation() && !matches!(el.tag_name.as_str(), "html" | "body")
+    {
+        let visible = doc.collect_visible_text(node_id);
+        if !visible.trim().is_empty() {
+            let is_block_display = matches!(
+                style.display,
+                CssDisplay::Block | CssDisplay::Flex | CssDisplay::Grid
+            );
+            if is_block_display || visible.contains('\n') {
+                return Some(CodeSourceStyle::CssWhiteSpacePre);
+            }
         }
     }
 
@@ -83,6 +103,117 @@ pub(super) fn detect_code_container(
     }
 
     None
+}
+
+fn is_document_landmark_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name,
+        "html" | "body" | "main" | "article" | "nav" | "header" | "footer" | "aside"
+    )
+}
+
+fn has_code_container_class_hint(el: &ElementData) -> bool {
+    el.classes().any(|cls| {
+        let lower = cls.to_ascii_lowercase();
+        lower.contains("code")
+            || lower.contains("editor")
+            || lower.contains("highlight")
+            || lower.contains("prism")
+            || lower.contains("hljs")
+    })
+}
+
+fn has_rich_prose_or_media_descendants(doc: &DomDocument, root_id: DomNodeId) -> bool {
+    let Some(root) = doc.node(root_id) else {
+        return false;
+    };
+    let mut stack: Vec<(DomNodeId, usize)> = root
+        .children
+        .iter()
+        .rev()
+        .map(|&child_id| (child_id, 1usize))
+        .collect();
+
+    while let Some((curr_id, depth)) = stack.pop() {
+        if depth > MAX_DOM_DEPTH {
+            continue;
+        }
+        let Some(node) = doc.node(curr_id) else {
+            continue;
+        };
+        if node.is_hidden_for_agent() {
+            continue;
+        }
+        if let DomNodeData::Element(el) = &node.data {
+            if matches!(
+                el.tag_name.as_str(),
+                "h1" | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "p"
+                    | "img"
+                    | "video"
+                    | "audio"
+                    | "figure"
+                    | "picture"
+                    | "ul"
+                    | "ol"
+                    | "nav"
+                    | "article"
+                    | "main"
+                    | "header"
+                    | "footer"
+                    | "aside"
+                    | "blockquote"
+                    | "form"
+            ) {
+                return true;
+            }
+            if depth < MAX_DOM_DEPTH {
+                for &child_id in node.children.iter().rev() {
+                    stack.push((child_id, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_explicit_editor_line_descendant(doc: &DomDocument, root_id: DomNodeId) -> bool {
+    let Some(root) = doc.node(root_id) else {
+        return false;
+    };
+    let mut stack: Vec<(DomNodeId, usize)> = root
+        .children
+        .iter()
+        .rev()
+        .map(|&child_id| (child_id, 1usize))
+        .collect();
+
+    while let Some((curr_id, depth)) = stack.pop() {
+        if depth > MAX_DOM_DEPTH {
+            continue;
+        }
+        let Some(node) = doc.node(curr_id) else {
+            continue;
+        };
+        if node.is_hidden_for_agent() {
+            continue;
+        }
+        if let DomNodeData::Element(el) = &node.data {
+            if EDITOR_LINE_CLASSES.iter().any(|cls| el.has_class(cls)) {
+                return true;
+            }
+            if depth < MAX_DOM_DEPTH {
+                for &child_id in node.children.iter().rev() {
+                    stack.push((child_id, depth + 1));
+                }
+            }
+        }
+    }
+    false
 }
 
 fn has_line_structured_children(doc: &DomDocument, node_id: DomNodeId) -> bool {
@@ -190,9 +321,10 @@ fn collect_editor_lines(doc: &DomDocument, node_id: DomNodeId, out: &mut Vec<Str
         return;
     }
 
-    // Pass 2: if direct children are `<div>` or `<tr>` line wrappers (common in custom
+    // Pass 2: if direct children are `<div>`, `<tr>`, or `<p>` line wrappers (common in custom
     // `white-space: pre` editors and Colab cells), extract each child as a line verbatim.
-    let elem_children: Vec<DomNodeId> = node
+    // Unwrap a single implicit `<tbody>` child inside `<table>`.
+    let mut elem_children: Vec<DomNodeId> = node
         .children
         .iter()
         .copied()
@@ -203,6 +335,29 @@ fn collect_editor_lines(doc: &DomDocument, node_id: DomNodeId, out: &mut Vec<Str
         })
         .collect();
 
+    if elem_children.len() == 1
+        && matches!(
+            &node.data,
+            DomNodeData::Element(el) if el.tag_name == "table"
+        )
+        && let Some(tbody) = doc.node(elem_children[0])
+        && matches!(
+            &tbody.data,
+            DomNodeData::Element(el) if el.tag_name == "tbody"
+        )
+    {
+        elem_children = tbody
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| {
+                doc.node(c).is_some_and(|n| {
+                    !n.is_hidden_for_agent() && matches!(n.data, DomNodeData::Element(_))
+                })
+            })
+            .collect();
+    }
+
     if elem_children.len() >= 2
         && elem_children.iter().all(|&c| {
             matches!(
@@ -212,12 +367,7 @@ fn collect_editor_lines(doc: &DomDocument, node_id: DomNodeId, out: &mut Vec<Str
         })
     {
         for child_id in elem_children {
-            let mut line = String::new();
-            collect_verbatim_text(doc, child_id, &mut line);
-            // Strip only embedded newline from pretty-printed HTML wrapper between `</div>\n<div>`,
-            // never spaces or tabs!
-            let line = line.replace('\r', "");
-            out.push(line);
+            out.push(collect_editor_line_text(doc, child_id));
         }
     }
 }
@@ -245,12 +395,7 @@ fn find_explicit_editor_lines(doc: &DomDocument, root_id: DomNodeId, out: &mut V
         }
         if let DomNodeData::Element(el) = &node.data {
             if EDITOR_LINE_CLASSES.iter().any(|cls| el.has_class(cls)) {
-                let mut line = String::new();
-                collect_verbatim_text(doc, curr_id, &mut line);
-                // Convert non-breaking space `\u{00A0}` used by Monaco/CodeMirror indentation spans
-                // back to regular ASCII spaces while keeping exact count & tabs intact.
-                let line = line.replace('\u{00A0}', " ");
-                out.push(line);
+                out.push(collect_editor_line_text(doc, curr_id));
             } else if depth < MAX_DOM_DEPTH {
                 for &child_id in node.children.iter().rev() {
                     stack.push((child_id, depth + 1));
@@ -260,8 +405,31 @@ fn find_explicit_editor_lines(doc: &DomDocument, root_id: DomNodeId, out: &mut V
     }
 }
 
+/// Extracts a single editor line wrapper's text verbatim and strips at most one placeholder
+/// or trailing `<br>` break so blank editor lines (e.g. `<div class="cm-line"><br></div>`)
+/// do not double when lines are joined with `"\n"`, while preserving multiple explicit `<br>`
+/// breaks and all leading/trailing spaces and tabs.
+fn collect_editor_line_text(doc: &DomDocument, line_id: DomNodeId) -> String {
+    let mut line = String::new();
+    let ended_with_br = collect_verbatim_text_with_trailing_br(doc, line_id, &mut line);
+    let mut normalized = normalize_line_endings(&line);
+    if ended_with_br && normalized.ends_with('\n') {
+        normalized.pop();
+    }
+    normalized
+}
+
 fn collect_verbatim_text(doc: &DomDocument, root_id: DomNodeId, out: &mut String) {
+    let _ = collect_verbatim_text_with_trailing_br(doc, root_id, out);
+}
+
+fn collect_verbatim_text_with_trailing_br(
+    doc: &DomDocument,
+    root_id: DomNodeId,
+    out: &mut String,
+) -> bool {
     let mut stack = vec![(root_id, 0usize)];
+    let mut ended_with_br = false;
     while let Some((curr_id, depth)) = stack.pop() {
         let Some(node) = doc.node(curr_id) else {
             continue;
@@ -270,10 +438,16 @@ fn collect_verbatim_text(doc: &DomDocument, root_id: DomNodeId, out: &mut String
             continue;
         }
         match &node.data {
-            DomNodeData::Text(t) => out.push_str(&t.replace('\u{00A0}', " ")),
+            DomNodeData::Text(t) => {
+                if !t.is_empty() {
+                    out.push_str(&t.replace('\u{00A0}', " "));
+                    ended_with_br = false;
+                }
+            }
             DomNodeData::Element(el) => {
                 if el.tag_name == "br" {
                     out.push('\n');
+                    ended_with_br = true;
                     continue;
                 }
                 if el.has_class("blob-num") || el.has_class("line-numbers") {
@@ -295,6 +469,7 @@ fn collect_verbatim_text(doc: &DomDocument, root_id: DomNodeId, out: &mut String
             DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
         }
     }
+    ended_with_br
 }
 
 fn normalize_line_endings(s: &str) -> String {

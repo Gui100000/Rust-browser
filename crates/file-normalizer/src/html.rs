@@ -369,6 +369,7 @@ struct ExtractContext {
     include_markdown: bool,
     include_code_blocks: bool,
     include_media_manifests: bool,
+    pending_prose_space: bool,
     markdown: String,
     code_blocks: Vec<CodeBlock>,
     images: Vec<MediaManifestEntry>,
@@ -388,6 +389,7 @@ impl ExtractContext {
             include_markdown,
             include_code_blocks,
             include_media_manifests,
+            pending_prose_space: false,
             markdown: String::new(),
             code_blocks: Vec::new(),
             images: Vec::new(),
@@ -416,11 +418,13 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                 if ctx.include_markdown && !ctx.markdown.ends_with('\n') {
                     ctx.markdown.push('\n');
                 }
+                ctx.pending_prose_space = false;
             }
             WalkFrame::ClosePara => {
                 if ctx.include_markdown {
                     push_block_break(&mut ctx.markdown);
                 }
+                ctx.pending_prose_space = false;
             }
             WalkFrame::Enter { node_id, depth } => {
                 if depth > MAX_DOM_DEPTH {
@@ -446,15 +450,39 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                     }
                     DomNodeData::Text(text) => {
                         if ctx.include_markdown {
-                            let collapsed = collapse_prose(text);
-                            if !collapsed.is_empty() {
-                                if !ctx.markdown.is_empty()
+                            if node.computed_style.white_space.preserves_indentation() {
+                                let preserved = text.replace("\r\n", "\n").replace('\r', "\n");
+                                if !preserved.is_empty() {
+                                    if ctx.pending_prose_space
+                                        && !ctx.markdown.is_empty()
+                                        && !ctx.markdown.ends_with('\n')
+                                        && !ctx.markdown.ends_with(' ')
+                                        && !ctx.markdown.ends_with('\t')
+                                    {
+                                        ctx.markdown.push(' ');
+                                    }
+                                    ctx.markdown.push_str(&preserved);
+                                    ctx.pending_prose_space = false;
+                                }
+                            } else {
+                                let collapsed = collapse_prose(text);
+                                if !collapsed.is_empty() {
+                                    if !ctx.markdown.is_empty()
+                                        && !ctx.markdown.ends_with('\n')
+                                        && !ctx.markdown.ends_with(' ')
+                                    {
+                                        ctx.markdown.push(' ');
+                                    }
+                                    ctx.markdown.push_str(&collapsed);
+                                    ctx.pending_prose_space =
+                                        text.chars().last().is_some_and(char::is_whitespace);
+                                } else if !ctx.markdown.is_empty()
                                     && !ctx.markdown.ends_with('\n')
                                     && !ctx.markdown.ends_with(' ')
+                                    && text.chars().any(char::is_whitespace)
                                 {
-                                    ctx.markdown.push(' ');
+                                    ctx.pending_prose_space = true;
                                 }
-                                ctx.markdown.push_str(&collapsed);
                             }
                         }
                     }
@@ -495,6 +523,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                         }
                                         ctx.markdown.push_str(&fence);
                                         ctx.markdown.push_str("\n\n");
+                                        ctx.pending_prose_space = false;
                                     }
                                     if ctx.include_code_blocks {
                                         let clean_language = if lang_tag.is_empty() {
@@ -535,6 +564,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                             alt.as_deref().unwrap_or(""),
                                             src
                                         ));
+                                        ctx.pending_prose_space = false;
                                     }
                                     if ctx.include_media_manifests || ctx.manifests.is_some() {
                                         let mime_type = infer_media_mime(src, "image/png");
@@ -701,6 +731,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                         ctx.markdown.push(' ');
                                     }
                                     ctx.markdown.push_str(&format_inline_code_span(&raw));
+                                    ctx.pending_prose_space = false;
                                 }
                             }
                             continue;
@@ -721,6 +752,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                         ctx.markdown.push(' ');
                                         ctx.markdown.push_str(&text);
                                         ctx.markdown.push_str("\n\n");
+                                        ctx.pending_prose_space = false;
                                     }
                                 }
                             }
@@ -736,8 +768,10 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                         }
                                         let label = if text.is_empty() { href } else { &text };
                                         ctx.markdown.push_str(&format!("[{label}]({href})"));
+                                        ctx.pending_prose_space = false;
                                     } else if !text.is_empty() {
                                         ctx.markdown.push_str(&text);
+                                        ctx.pending_prose_space = false;
                                     }
                                 }
                             }
@@ -761,6 +795,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                             "br" => {
                                 if ctx.include_markdown {
                                     ctx.markdown.push('\n');
+                                    ctx.pending_prose_space = false;
                                 }
                             }
                             "p" | "blockquote" | "section" | "article" | "main" | "div" | "ul"
@@ -771,6 +806,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                     if el.tag_name == "blockquote" {
                                         ctx.markdown.push_str("> ");
                                     }
+                                    ctx.pending_prose_space = false;
                                     stack.push(WalkFrame::ClosePara);
                                 }
                                 if depth < MAX_DOM_DEPTH {

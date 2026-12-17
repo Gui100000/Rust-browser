@@ -38,6 +38,7 @@ pub use self::types::{
     MAX_IMAGE_DIMENSION, MAX_MEDIA_FRAMES, MAX_WAV_CHANNELS, MAX_WAV_SAMPLE_RATE,
     MIN_WAV_SAMPLE_RATE, MediaFormat, MediaMetadata, ParsedWav, WavHeader,
 };
+pub(crate) use self::video_audio::parse_wav_header;
 pub use self::video_audio::{decode_wav_pcm, encode_wav_pcm};
 
 use crate::bundle::NormalizedBundle;
@@ -58,8 +59,8 @@ use self::text::{
     strip_fenced_code_indentation,
 };
 use self::video_audio::{
-    ParsedFrameContainer, decode_avi_png, decode_pfs1, encode_avi_png, encode_pfs1,
-    encode_wav_with_format,
+    AviPngHeader, ParsedFrameContainer, decode_avi_png, decode_pfs1, encode_avi_png, encode_pfs1,
+    encode_wav_with_format, inspect_avi_png_header,
 };
 
 pub(crate) fn decode_png_to_rgba_for_internal(
@@ -101,6 +102,13 @@ pub(crate) fn decode_avi_png_for_internal(
     limits: ConversionLimits,
 ) -> Result<ParsedFrameContainer, ConversionError> {
     decode_avi_png(bytes, limits)
+}
+
+pub(crate) fn inspect_avi_png_header_for_internal(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<AviPngHeader, ConversionError> {
+    inspect_avi_png_header(bytes, limits)
 }
 
 pub(crate) fn encode_avi_png_for_internal(

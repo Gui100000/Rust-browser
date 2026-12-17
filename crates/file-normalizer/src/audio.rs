@@ -16,8 +16,11 @@ use browser_core::TrustLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::AudioManifestEntry;
+#[cfg(feature = "media")]
+use crate::converter::ConversionError;
 use crate::converter::{
-    ConversionLimits, MAX_CONVERSION_INPUT_BYTES, MAX_CONVERSION_OUTPUT_BYTES, decode_wav_pcm,
+    ConversionLimits, MAX_CONVERSION_INPUT_BYTES, MAX_CONVERSION_OUTPUT_BYTES, WavHeader,
+    decode_wav_pcm, parse_wav_header,
 };
 use crate::normalizer::NormalizerError;
 
@@ -240,31 +243,67 @@ impl AudioDecoder for WavFallbackAudioDecoder {
         let parsed = decode_wav_pcm(bytes, conv_limits)
             .map_err(|e| NormalizerError::ConversionFailed(format!("WAV decode failed: {e}")))?;
 
-        let duration_secs = if parsed.header.byte_rate > 0 {
-            Some(f64::from(parsed.header.data_bytes) / f64::from(parsed.header.byte_rate))
-        } else {
-            None
-        };
-        let codec = if parsed.header.audio_format == 3 {
-            "pcm_f32le".to_owned()
-        } else {
-            format!("pcm_s{}le", parsed.header.bits_per_sample)
-        };
-
         Ok(DecodedAudioPcm {
-            info: DecodedAudioInfo {
-                mime_type: "audio/wav".to_owned(),
-                codec: Some(codec),
-                sample_rate: parsed.header.sample_rate,
-                channels: parsed.header.channels,
-                bits_per_sample: parsed.header.bits_per_sample,
-                duration_secs,
-                title: None,
-                trust: TrustLevel::UntrustedWebContent,
-                provenance: non_empty_audio_provenance(provenance),
-            },
+            info: wav_header_to_decoded_info(&parsed.header, provenance),
             pcm_data: parsed.pcm_data,
         })
+    }
+
+    fn inspect_audio(
+        &self,
+        bytes: &[u8],
+        mime_or_ext: Option<&str>,
+        provenance: &str,
+        limits: AudioDecodeLimits,
+    ) -> Result<DecodedAudioInfo, NormalizerError> {
+        let limits = limits.sanitized();
+        if bytes.len() > limits.max_input_bytes {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "audio input size {} bytes exceeds limit of {} bytes",
+                bytes.len(),
+                limits.max_input_bytes
+            )));
+        }
+        let is_wav = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE";
+        if !is_wav {
+            let hint = mime_or_ext.unwrap_or("unknown");
+            return Err(NormalizerError::ConversionFailed(format!(
+                "compressed audio decoding for '{hint}' requires the optional 'media' Cargo feature (Symphonia)"
+            )));
+        }
+
+        let conv_limits = ConversionLimits {
+            max_input_bytes: limits.max_input_bytes,
+            max_output_bytes: limits.max_decoded_pcm_bytes,
+            ..ConversionLimits::default()
+        };
+        let header = parse_wav_header(bytes, conv_limits)
+            .map_err(|e| NormalizerError::ConversionFailed(format!("WAV decode failed: {e}")))?;
+        Ok(wav_header_to_decoded_info(&header, provenance))
+    }
+}
+
+fn wav_header_to_decoded_info(header: &WavHeader, provenance: &str) -> DecodedAudioInfo {
+    let duration_secs = if header.byte_rate > 0 {
+        Some(f64::from(header.data_bytes) / f64::from(header.byte_rate))
+    } else {
+        None
+    };
+    let codec = if header.audio_format == 3 {
+        "pcm_f32le".to_owned()
+    } else {
+        format!("pcm_s{}le", header.bits_per_sample)
+    };
+    DecodedAudioInfo {
+        mime_type: "audio/wav".to_owned(),
+        codec: Some(codec),
+        sample_rate: header.sample_rate,
+        channels: header.channels,
+        bits_per_sample: header.bits_per_sample,
+        duration_secs,
+        title: None,
+        trust: TrustLevel::UntrustedWebContent,
+        provenance: non_empty_audio_provenance(provenance),
     }
 }
 
@@ -543,16 +582,241 @@ impl AudioDecoder for SymphoniaAudioDecoder {
         provenance: &str,
         limits: AudioDecodeLimits,
     ) -> Result<DecodedAudioInfo, NormalizerError> {
-        let mut tracks = self.probe_tracks(bytes, mime_or_ext, provenance, limits)?;
-        let first = tracks.remove(0);
-        if first.sample_rate > 0 && first.channels > 0 && first.duration_secs.is_some() {
-            return Ok(first);
+        use symphonia::core::codecs::audio::AudioDecoderOptions;
+        use symphonia::core::errors::Error as SymphoniaError;
+        use symphonia::core::formats::TrackType;
+
+        let limits = limits.sanitized();
+        if bytes.len() > limits.max_input_bytes {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "audio input size {} bytes exceeds limit of {} bytes",
+                bytes.len(),
+                limits.max_input_bytes
+            )));
         }
-        match self.decode_audio(bytes, mime_or_ext, provenance, limits) {
-            Ok(decoded) => Ok(decoded.info),
-            Err(_) if first.sample_rate > 0 && first.channels > 0 => Ok(first),
-            Err(err) => Err(err),
+        if bytes.is_empty() {
+            return Err(NormalizerError::ConversionFailed(
+                "audio input payload is empty".to_owned(),
+            ));
         }
+
+        // Zero-copy WAV fast path: parse RIFF/WAVE headers directly without copying `bytes` into
+        // Symphonia or allocating PCM buffers.
+        let is_wav = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE";
+        if is_wav {
+            let conv_limits = ConversionLimits {
+                max_input_bytes: limits.max_input_bytes,
+                max_output_bytes: limits.max_decoded_pcm_bytes,
+                ..ConversionLimits::default()
+            };
+            match parse_wav_header(bytes, conv_limits) {
+                Ok(header) => return Ok(wav_header_to_decoded_info(&header, provenance)),
+                Err(ConversionError::OutputTooLarge { actual, max }) => {
+                    return Err(NormalizerError::ConversionFailed(format!(
+                        "decoded PCM size {actual} bytes exceeds limit of {max} bytes"
+                    )));
+                }
+                Err(_) => {
+                    // Fall through to Symphonia for non-PCM WAV codecs (e.g. ADPCM) or strict
+                    // Symphonia diagnostics.
+                }
+            }
+        }
+
+        // Probe once via Symphonia and inspect the selected audio track without calling
+        // `decode_audio` or retaining decoded PCM buffers.
+        let mut format = probe_symphonia_format(bytes, mime_or_ext)?;
+        let title = extract_track_title(format.as_mut());
+        let mime_type = canonical_audio_mime(mime_or_ext, bytes);
+        let prov = non_empty_audio_provenance(provenance);
+
+        let (track_id, audio_params, header_duration) = {
+            let track = format
+                .default_track(TrackType::Audio)
+                .or_else(|| {
+                    format
+                        .tracks()
+                        .iter()
+                        .find(|t| t.codec_params.as_ref().is_some_and(|p| p.is_audio()))
+                })
+                .ok_or_else(|| {
+                    NormalizerError::ConversionFailed(
+                        "no decodable audio tracks found in media container".to_owned(),
+                    )
+                })?;
+            let audio_params = track
+                .codec_params
+                .as_ref()
+                .and_then(|p| p.audio())
+                .cloned()
+                .ok_or_else(|| {
+                    NormalizerError::ConversionFailed(
+                        "audio track missing codec parameters".to_owned(),
+                    )
+                })?;
+            let sr = audio_params.sample_rate.unwrap_or(0);
+            let dur = compute_track_duration_secs(track, sr);
+            (track.id, audio_params, dur)
+        };
+
+        let mut sample_rate = audio_params.sample_rate.unwrap_or(0);
+        let mut channels = audio_params
+            .channels
+            .as_ref()
+            .map(|c| u16::try_from(c.count()).unwrap_or(u16::MAX))
+            .unwrap_or(0);
+        let bits_per_sample = audio_params
+            .bits_per_sample
+            .map(|b| u16::try_from(b).unwrap_or(16))
+            .unwrap_or(16);
+
+        let header_info = DecodedAudioInfo {
+            mime_type: mime_type.clone(),
+            codec: Some(format!("{:?}", audio_params.codec)),
+            sample_rate,
+            channels,
+            bits_per_sample,
+            duration_secs: header_duration,
+            title: title.clone(),
+            trust: TrustLevel::UntrustedWebContent,
+            provenance: prov.clone(),
+        };
+
+        if sample_rate > 0 && channels > 0 && header_duration.is_some() {
+            return Ok(header_info);
+        }
+
+        // Scan packets on the already-probed FormatReader without retaining PCM buffers,
+        // bounded by `limits.max_decoded_pcm_bytes` and packet/error caps.
+        let mut decoder = match symphonia::default::get_codecs()
+            .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+        {
+            Ok(dec) => dec,
+            Err(_) if sample_rate > 0 && channels > 0 => return Ok(header_info),
+            Err(err) => {
+                return Err(NormalizerError::ConversionFailed(format!(
+                    "unsupported audio codec: {err}"
+                )));
+            }
+        };
+
+        let mut total_decoded_frames: u64 = 0;
+        let mut estimated_pcm_bytes: usize = 0;
+        let mut consecutive_decode_errors: usize = 0;
+        let mut packets_scanned: usize = 0;
+        let mut scan_capped = false;
+        const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 8;
+        const MAX_INSPECT_PACKETS: usize = 65_536;
+
+        loop {
+            if packets_scanned >= MAX_INSPECT_PACKETS {
+                scan_capped = true;
+                break;
+            }
+            let packet = match format.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(SymphoniaError::ResetRequired) => {
+                    decoder.reset();
+                    continue;
+                }
+                Err(SymphoniaError::IoError(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    if total_decoded_frames > 0 {
+                        break;
+                    }
+                    if header_info.sample_rate > 0 && header_info.channels > 0 {
+                        return Ok(header_info);
+                    }
+                    return Err(NormalizerError::ConversionFailed(format!(
+                        "audio demuxing failed: {err}"
+                    )));
+                }
+            };
+            packets_scanned += 1;
+
+            if packet.track_id != track_id {
+                continue;
+            }
+
+            match decoder.decode(&packet) {
+                Ok(audio_buf) => {
+                    consecutive_decode_errors = 0;
+                    let spec = audio_buf.spec();
+                    if sample_rate == 0 {
+                        sample_rate = spec.rate();
+                    }
+                    if channels == 0 {
+                        channels = u16::try_from(spec.channels().count()).unwrap_or(0);
+                    }
+                    let frame_count = audio_buf.frames();
+                    if frame_count == 0 {
+                        continue;
+                    }
+                    let frame_pcm_bytes = frame_count
+                        .saturating_mul(usize::from(channels.max(1)))
+                        .saturating_mul(2);
+                    estimated_pcm_bytes = estimated_pcm_bytes.saturating_add(frame_pcm_bytes);
+                    if estimated_pcm_bytes > limits.max_decoded_pcm_bytes {
+                        scan_capped = true;
+                        break;
+                    }
+                    total_decoded_frames = total_decoded_frames.saturating_add(frame_count as u64);
+                }
+                Err(SymphoniaError::DecodeError(msg)) => {
+                    consecutive_decode_errors += 1;
+                    if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                        if header_info.sample_rate > 0 && header_info.channels > 0 {
+                            return Ok(header_info);
+                        }
+                        return Err(NormalizerError::ConversionFailed(format!(
+                            "audio decode failed after repeated errors: {msg}"
+                        )));
+                    }
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    decoder.reset();
+                }
+                Err(err) => {
+                    if header_info.sample_rate > 0 && header_info.channels > 0 {
+                        return Ok(header_info);
+                    }
+                    return Err(NormalizerError::ConversionFailed(format!(
+                        "audio decode failed: {err}"
+                    )));
+                }
+            }
+        }
+
+        if sample_rate == 0 || channels == 0 {
+            return Err(NormalizerError::ConversionFailed(
+                "audio stream did not yield valid sample rate or channel layout".to_owned(),
+            ));
+        }
+
+        let duration_secs = header_duration.or_else(|| {
+            if !scan_capped && total_decoded_frames > 0 && sample_rate > 0 {
+                Some(total_decoded_frames as f64 / f64::from(sample_rate))
+            } else {
+                None
+            }
+        });
+
+        Ok(DecodedAudioInfo {
+            mime_type,
+            codec: Some(format!("{:?}", audio_params.codec)),
+            sample_rate,
+            channels,
+            bits_per_sample,
+            duration_secs,
+            title,
+            trust: TrustLevel::UntrustedWebContent,
+            provenance: prov,
+        })
     }
 }
 
@@ -753,4 +1017,156 @@ fn canonical_audio_mime(mime_or_ext: Option<&str>, bytes: &[u8]) -> String {
         return "audio/aac".to_owned();
     }
     "audio/octet-stream".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::converter::encode_wav_pcm;
+
+    #[test]
+    fn wav_fallback_inspect_audio_parses_header_and_enforces_limits() {
+        let pcm = vec![0u8; 44_100 * 2 * 2 / 10]; // 0.1s of 44.1kHz stereo 16-bit PCM
+        let wav = encode_wav_pcm(44_100, 2, 16, &pcm, ConversionLimits::default())
+            .expect("valid wav should encode");
+
+        let info = WavFallbackAudioDecoder
+            .inspect_audio(
+                &wav,
+                Some("audio/wav"),
+                "https://example.org/tone.wav",
+                AudioDecodeLimits::default(),
+            )
+            .expect("header-only WAV inspection should succeed");
+        assert_eq!(info.mime_type, "audio/wav");
+        assert_eq!(info.codec.as_deref(), Some("pcm_s16le"));
+        assert_eq!(info.sample_rate, 44_100);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bits_per_sample, 16);
+        assert_eq!(info.trust, TrustLevel::UntrustedWebContent);
+        assert_eq!(info.provenance, "https://example.org/tone.wav");
+        let dur = info.duration_secs.expect("duration should be computed");
+        assert!((dur - 0.1).abs() < 1e-3, "unexpected duration: {dur}");
+
+        // Reject WAV whose data chunk exceeds max_decoded_pcm_bytes.
+        let tight = AudioDecodeLimits {
+            max_input_bytes: DEFAULT_MAX_AUDIO_INPUT_BYTES,
+            max_decoded_pcm_bytes: 64,
+        };
+        let err = WavFallbackAudioDecoder
+            .inspect_audio(
+                &wav,
+                Some("audio/wav"),
+                "https://example.org/tone.wav",
+                tight,
+            )
+            .expect_err("data chunk exceeding max_decoded_pcm_bytes must fail closed");
+        assert!(matches!(err, NormalizerError::ConversionFailed(_)));
+
+        // Reject malformed WAV with mismatched block_align.
+        let mut bad_wav = wav.clone();
+        bad_wav[32..34].copy_from_slice(&99u16.to_le_bytes());
+        let bad_err = WavFallbackAudioDecoder
+            .inspect_audio(
+                &bad_wav,
+                Some("audio/wav"),
+                "https://example.org/bad.wav",
+                AudioDecodeLimits::default(),
+            )
+            .expect_err("mismatched block_align must fail closed");
+        assert!(matches!(bad_err, NormalizerError::ConversionFailed(_)));
+
+        // Non-WAV input returns structured feature-disabled diagnostic.
+        let non_wav_err = WavFallbackAudioDecoder
+            .inspect_audio(
+                b"fLaC\x00\x00\x00\x22",
+                Some("audio/flac"),
+                "https://example.org/track.flac",
+                AudioDecodeLimits::default(),
+            )
+            .expect_err("compressed audio must error on WavFallbackAudioDecoder");
+        assert!(matches!(non_wav_err, NormalizerError::ConversionFailed(_)));
+        assert!(non_wav_err.to_string().contains("media"));
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn symphonia_inspect_audio_wav_fast_path_and_non_wav_packet_scan() {
+        // 1. WAV fast path via parse_wav_header (zero copy, zero PCM allocation).
+        let pcm = vec![0u8; 48_000 * 2 * 2 / 20]; // 0.05s of 48kHz stereo 16-bit PCM
+        let wav = encode_wav_pcm(48_000, 2, 16, &pcm, ConversionLimits::default())
+            .expect("valid wav should encode");
+        let wav_info = SymphoniaAudioDecoder
+            .inspect_audio(
+                &wav,
+                Some("audio/wav"),
+                "https://example.org/fast.wav",
+                AudioDecodeLimits::default(),
+            )
+            .expect("Symphonia WAV fast path should succeed");
+        assert_eq!(wav_info.mime_type, "audio/wav");
+        assert_eq!(wav_info.codec.as_deref(), Some("pcm_s16le"));
+        assert_eq!(wav_info.sample_rate, 48_000);
+        assert_eq!(wav_info.channels, 2);
+        assert_eq!(wav_info.bits_per_sample, 16);
+        assert!((wav_info.duration_secs.unwrap_or(0.0) - 0.05).abs() < 1e-3);
+
+        // WAV exceeding max_decoded_pcm_bytes fails closed without falling through.
+        let tight = AudioDecodeLimits {
+            max_input_bytes: DEFAULT_MAX_AUDIO_INPUT_BYTES,
+            max_decoded_pcm_bytes: 32,
+        };
+        let cap_err = SymphoniaAudioDecoder
+            .inspect_audio(
+                &wav,
+                Some("audio/wav"),
+                "https://example.org/fast.wav",
+                tight,
+            )
+            .expect_err("WAV exceeding max_decoded_pcm_bytes must fail closed");
+        assert!(matches!(cap_err, NormalizerError::ConversionFailed(_)));
+
+        // 2. Non-WAV (raw MPEG-1 Layer III frames without Xing/VBRI header) exercises the
+        //    single-probe bounded packet scan without retaining PCM buffers.
+        // Header: 0xFF 0xFB 0x90 0x00 => MPEG-1, Layer III, 128 kbps, 44100 Hz, Stereo (417 bytes/frame).
+        let mut mp3 = Vec::with_capacity(417 * 3);
+        for _ in 0..3 {
+            let mut frame = vec![0u8; 417];
+            frame[0] = 0xFF;
+            frame[1] = 0xFB;
+            frame[2] = 0x90;
+            frame[3] = 0x00;
+            mp3.extend_from_slice(&frame);
+        }
+        let mp3_info = SymphoniaAudioDecoder
+            .inspect_audio(
+                &mp3,
+                Some("audio/mpeg"),
+                "https://example.org/sample.mp3",
+                AudioDecodeLimits::default(),
+            )
+            .expect("MP3 inspection should succeed via single-probe packet scan");
+        assert_eq!(mp3_info.mime_type, "audio/mpeg");
+        assert_eq!(mp3_info.sample_rate, 44_100);
+        assert_eq!(mp3_info.channels, 2);
+        assert_eq!(mp3_info.trust, TrustLevel::UntrustedWebContent);
+        assert!(
+            mp3_info.duration_secs.is_some_and(|d| d > 0.0),
+            "packet scan should compute positive duration: {:?}",
+            mp3_info.duration_secs
+        );
+
+        // Tight PCM cap stops packet scan cleanly without panicking and preserves header metadata.
+        let capped_info = SymphoniaAudioDecoder
+            .inspect_audio(
+                &mp3,
+                Some("audio/mpeg"),
+                "https://example.org/sample.mp3",
+                tight,
+            )
+            .expect("capped MP3 inspection should return header metadata cleanly");
+        assert_eq!(capped_info.sample_rate, 44_100);
+        assert_eq!(capped_info.channels, 2);
+        assert!(capped_info.duration_secs.is_none());
+    }
 }

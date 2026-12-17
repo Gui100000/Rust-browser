@@ -118,6 +118,7 @@ pub unsafe extern "C" fn browser_app_emergency_stop(handle: *mut BrowserAppHandl
             .handle_input_command(InputEvent::EmergencyStopHotkey);
         let tabs = handle_ref.app.tabs().list_tabs();
         handle_ref.app.ui_mut().sync_tabs(&tabs);
+        handle_ref.bump_accessibility_revision();
         FfiStatus::Ok
     })
 }
@@ -345,6 +346,7 @@ unsafe fn submit_preauth_decision_impl(
             }
             let handoff_state = handle_ref.app.orchestrator().handoff().state();
             handle_ref.app.ui_mut().sync_handoff(handoff_state);
+            handle_ref.bump_accessibility_revision();
             let payload = if include_message_fields {
                 json!({
                     "decision": decision_name,
@@ -392,6 +394,7 @@ unsafe fn submit_preauth_decision_impl(
         }
         let handoff_state = handle_ref.app.orchestrator().handoff().state();
         handle_ref.app.ui_mut().sync_handoff(handoff_state);
+        handle_ref.bump_accessibility_revision();
 
         let (resolved_origin, resolved_action_kind) = match minted_grant.as_ref() {
             Some(grant) => (

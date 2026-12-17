@@ -231,8 +231,7 @@ pub unsafe extern "C" fn browser_app_dispatch_accessibility_action(
         }
         let snapshot = handle_ref.app.ui().accessibility_snapshot();
         let next_revision = handle_ref
-            .accessibility_snapshot_revision
-            .saturating_add(1)
+            .bump_accessibility_revision()
             .max(snapshot.latest_announcement.sequence);
         handle_ref.accessibility_snapshot_revision = next_revision;
 
@@ -292,6 +291,7 @@ pub unsafe extern "C" fn browser_app_set_media_preferences(
             .app
             .set_media_preferences(decoded_scheme, decoded_contrast, decoded_motion);
         handle_ref.app.sync_viewport_accessibility();
+        handle_ref.bump_accessibility_revision();
         FfiStatus::Ok
     })
 }

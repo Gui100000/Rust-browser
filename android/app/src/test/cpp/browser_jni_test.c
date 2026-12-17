@@ -30,6 +30,9 @@ JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatc
     JNIEnv *env, jobject thiz, jlong handle, jlong target_node_id, jint action, jbyteArray value);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeStatusSummaryJson(
     JNIEnv *env, jobject thiz, jlong handle);
+JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
+    JNIEnv *env, jobject thiz, jlong handle, jboolean include_tabs, jboolean include_a11y,
+    jlong last_a11y_revision);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderViewportRgba(
     JNIEnv *env, jobject thiz, jlong handle, jint width, jint height, jintArray out_dimensions);
 
@@ -58,6 +61,11 @@ static uint32_t g_handoff_mode = 0;
 static int32_t g_json_status = BROWSER_APP_FFI_OK;
 static char g_json_payload[256];
 static int g_json_return_null = 0;
+
+static int g_ui_snapshot_calls = 0;
+static uint32_t g_last_ui_snapshot_include_tabs = 0;
+static uint32_t g_last_ui_snapshot_include_a11y = 0;
+static uint64_t g_last_ui_snapshot_revision = 0;
 
 static int32_t g_a11y_action_status = BROWSER_APP_FFI_OK;
 static int g_a11y_action_calls = 0;
@@ -148,6 +156,11 @@ static void reset_mocks(void) {
 
     g_json_status = BROWSER_APP_FFI_OK;
     set_mock_json_payload("{\"ok\":true}");
+
+    g_ui_snapshot_calls = 0;
+    g_last_ui_snapshot_include_tabs = 0;
+    g_last_ui_snapshot_include_a11y = 0;
+    g_last_ui_snapshot_revision = 0;
 
     g_a11y_action_status = BROWSER_APP_FFI_OK;
     g_a11y_action_calls = 0;
@@ -452,6 +465,18 @@ int32_t browser_app_set_media_preferences(
 }
 int32_t browser_app_status_summary_json(const BrowserAppHandle *handle, char **out_json) {
     (void)handle;
+    *out_json = alloc_mock_json();
+    return g_json_status;
+}
+int32_t browser_app_ui_snapshot_json(
+    const BrowserAppHandle *handle, uint32_t include_tabs, uint32_t include_a11y,
+    uint64_t last_a11y_revision, char **out_json
+) {
+    (void)handle;
+    g_ui_snapshot_calls++;
+    g_last_ui_snapshot_include_tabs = include_tabs;
+    g_last_ui_snapshot_include_a11y = include_a11y;
+    g_last_ui_snapshot_revision = last_a11y_revision;
     *out_json = alloc_mock_json();
     return g_json_status;
 }
@@ -891,6 +916,66 @@ static void test_unsigned_ffi_output_upper_bounds(JNIEnv *env, jlong handle) {
     assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeHandoffMode(env, NULL, handle) == -1);
 }
 
+static void test_ui_snapshot_json(JNIEnv *env, jlong handle) {
+    static const char kSnapshotJson[] =
+        "{\"tab_count\":2,\"a11y_revision\":7,\"a11y_unchanged\":true,\"title\":\"\xF0\x9F\xA6\x80\"}";
+
+    /* Happy path: forwards flags and revision, copies UTF-8 bytes, and frees FFI string. */
+    reset_mocks();
+    set_mock_json_payload(kSnapshotJson);
+    jbyteArray out = Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
+        env, NULL, handle, JNI_TRUE, JNI_FALSE, 7);
+    assert(out != NULL);
+    assert(g_ui_snapshot_calls == 1);
+    assert(g_last_ui_snapshot_include_tabs == 1u);
+    assert(g_last_ui_snapshot_include_a11y == 0u);
+    assert(g_last_ui_snapshot_revision == 7ULL);
+    assert(g_string_free_calls == 1);
+    assert((size_t)g_copied_bytes_len == strlen(kSnapshotJson));
+    assert(memcmp(g_copied_bytes, kSnapshotJson, strlen(kSnapshotJson)) == 0);
+    assert(g_jni_called_with_pending_exception == 0);
+
+    /* include_tabs = false, include_a11y = true, last_a11y_revision = 0 */
+    reset_mocks();
+    set_mock_json_payload(kSnapshotJson);
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
+        env, NULL, handle, JNI_FALSE, JNI_TRUE, 0) != NULL);
+    assert(g_ui_snapshot_calls == 1);
+    assert(g_last_ui_snapshot_include_tabs == 0u);
+    assert(g_last_ui_snapshot_include_a11y == 1u);
+    assert(g_last_ui_snapshot_revision == 0ULL);
+    assert(g_string_free_calls == 1);
+
+    /* Fail-closed guards: NULL handle and negative revision skip FFI call. */
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
+        env, NULL, 0, JNI_FALSE, JNI_FALSE, 0) == NULL);
+    assert(g_ui_snapshot_calls == 0);
+
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
+        env, NULL, handle, JNI_FALSE, JNI_TRUE, -1) == NULL);
+    assert(g_ui_snapshot_calls == 0);
+
+    /* Non-OK FFI status frees string and returns NULL without JNI allocation. */
+    reset_mocks();
+    g_json_status = BROWSER_APP_FFI_ERR_INTERNAL;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
+        env, NULL, handle, JNI_FALSE, JNI_FALSE, 3) == NULL);
+    assert(g_ui_snapshot_calls == 1);
+    assert(g_string_free_calls == 1);
+    assert(g_new_byte_array_calls == 0);
+
+    /* Pending JNI exception during NewByteArray frees FFI string and local ref. */
+    reset_mocks();
+    g_new_byte_array_throw = 1;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
+        env, NULL, handle, JNI_TRUE, JNI_TRUE, 0) == NULL);
+    assert(g_string_free_calls == 1);
+    assert(g_delete_local_ref_calls == 1);
+    assert(g_jni_called_with_pending_exception == 0);
+}
+
 int main(void) {
     struct JNINativeInterface_ table;
     memset(&table, 0, sizeof(table));
@@ -913,6 +998,7 @@ int main(void) {
     test_render_viewport_dimension_and_overflow_guards(env, handle);
     test_render_viewport_jni_exception_guards(env, handle);
     test_unsigned_ffi_output_upper_bounds(env, handle);
+    test_ui_snapshot_json(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");
     return 0;

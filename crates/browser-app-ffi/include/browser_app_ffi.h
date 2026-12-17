@@ -520,6 +520,27 @@ int32_t browser_app_status_summary_json(
 );
 
 /**
+ * Serializes a coalesced UI chrome snapshot (tab_count, active_tab,
+ * can_go_back, can_go_forward, is_loading, handoff, a11y_revision,
+ * a11y_unchanged, plus optional tabs and accessibility payloads) as a
+ * NUL-terminated UTF-8 JSON string into *out_json.
+ *
+ * Includes "tabs" only when include_tabs != 0. Builds and serializes
+ * "accessibility" only when include_a11y != 0 and either
+ * last_a11y_revision == 0 or the current revision differs from
+ * last_a11y_revision.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_ui_snapshot_json(
+    const BrowserAppHandle *handle,
+    uint32_t include_tabs,
+    uint32_t include_a11y,
+    uint64_t last_a11y_revision,
+    char **out_json
+);
+
+/**
  * Inspects arbitrary file bytes using FileMetadataInspector, updates the UI
  * metadata inspector state (including extension-mismatch spoofing warnings and
  * AccessibilitySnapshot), records redacted audit/action-log entries, and writes

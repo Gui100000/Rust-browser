@@ -5,12 +5,14 @@ use std::ffi::c_char;
 use std::ptr;
 
 use browser_app::BrowserApp;
-use browser_core::{BrowserConfig, ViewportSize};
+use browser_core::{BrowserConfig, TabManager, ViewportSize};
+use browser_ui::UiShell;
+use serde_json::{Map, Value, json};
 
 use crate::string_ffi::write_json_string;
 use crate::types::{
     BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT, BrowserAppHandle,
-    FfiStatus, decode_execution_mode, decode_host_target, run_ffi_boundary,
+    FfiStatus, decode_execution_mode, decode_host_target, encode_handoff_mode, run_ffi_boundary,
 };
 
 /// Creates a new [`BrowserAppHandle`] for the requested host target, execution mode, and viewport.
@@ -126,6 +128,7 @@ pub unsafe extern "C" fn browser_app_hot_swap_mode(
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
         handle_ref.app.hot_swap_mode(mode);
+        handle_ref.bump_accessibility_revision();
         FfiStatus::Ok
     })
 }
@@ -163,5 +166,96 @@ pub unsafe extern "C" fn browser_app_status_summary_json(
         let summary = handle_ref.app.status_summary();
         // SAFETY: `out_json` was verified non-null and writable.
         unsafe { write_json_string(serde_json::to_string(&summary), out_json) }
+    })
+}
+
+/// Serializes a coalesced UI chrome snapshot (open tab count, active tab metadata, navigation
+/// flags, handoff state, accessibility revision metadata, and optional open tab list /
+/// [`browser_ui::AccessibilitySnapshot`]) in a single C-ABI call.
+///
+/// - Reads open tab state in a single pass and includes the `"tabs"` array only when
+///   `include_tabs != 0`.
+/// - Always includes `"a11y_revision"` and `"a11y_unchanged"`. Builds and serializes
+///   `"accessibility"` only when `include_a11y != 0` and either `last_a11y_revision == 0` or the
+///   current revision differs from `last_a11y_revision`.
+/// - On success, writes a heap-allocated NUL-terminated UTF-8 JSON C string into `out_json` that
+///   the caller must free with [`browser_app_string_free`](crate::browser_app_string_free).
+/// - On failure, writes `NULL` into `out_json` (when non-null) and returns an explicit
+///   [`FfiStatus`] code such as [`FfiStatus::NullPointer`].
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid shared pointer from [`browser_app_create`].
+/// - `out_json` must be null or a valid, writable pointer to a `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_ui_snapshot_json(
+    handle: *const BrowserAppHandle,
+    include_tabs: u32,
+    include_a11y: u32,
+    last_a11y_revision: u64,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if out_json.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `out_json` was verified non-null and writable per the safety contract.
+        unsafe {
+            *out_json = ptr::null_mut();
+        }
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+
+        // SAFETY: `handle` is non-null and valid for shared reads per the safety contract.
+        let handle_ref = unsafe { &*handle };
+        let tabs = handle_ref.app.tabs().list_tabs();
+        let tab_count = tabs.len();
+        let active_tab = tabs.iter().find(|tab| tab.active).cloned();
+        let (can_go_back, can_go_forward, is_loading) =
+            active_tab.as_ref().map_or((false, false, false), |tab| {
+                (
+                    handle_ref.app.tabs().can_go_back(tab.id),
+                    handle_ref.app.tabs().can_go_forward(tab.id),
+                    handle_ref.app.tabs().is_tab_loading(tab.id),
+                )
+            });
+
+        let handoff = handle_ref.app.orchestrator().handoff();
+        let handoff_state = handoff.state();
+        let (mode_code, mode_name) = encode_handoff_mode(handoff_state);
+        let handoff_payload = json!({
+            "mode_code": mode_code,
+            "mode": mode_name,
+            "handoff_state": handoff_state,
+            "status_badge": handle_ref.app.ui().handoff_switch().status_badge,
+            "emergency_stop_triggered": handle_ref.app.ui().emergency_stop_triggered(),
+            "can_emit_agent_updates": handoff.can_emit_agent_updates(),
+        });
+
+        let current_revision = handle_ref.accessibility_snapshot_revision;
+        let a11y_unchanged = last_a11y_revision != 0 && current_revision == last_a11y_revision;
+        let should_serialize_a11y = include_a11y != 0 && !a11y_unchanged;
+
+        let mut payload = Map::new();
+        payload.insert("tab_count".to_owned(), json!(tab_count));
+        payload.insert("active_tab".to_owned(), json!(active_tab));
+        payload.insert("can_go_back".to_owned(), json!(can_go_back));
+        payload.insert("can_go_forward".to_owned(), json!(can_go_forward));
+        payload.insert("is_loading".to_owned(), json!(is_loading));
+        payload.insert("handoff".to_owned(), handoff_payload);
+        payload.insert("a11y_revision".to_owned(), json!(current_revision));
+        payload.insert("a11y_unchanged".to_owned(), json!(a11y_unchanged));
+
+        if include_tabs != 0 {
+            payload.insert("tabs".to_owned(), json!(tabs));
+        }
+        if should_serialize_a11y {
+            let snapshot = handle_ref.app.ui().accessibility_snapshot();
+            payload.insert("accessibility".to_owned(), json!(snapshot));
+        }
+
+        // SAFETY: `out_json` was verified non-null and writable.
+        unsafe { write_json_string(serde_json::to_string(&Value::Object(payload)), out_json) }
     })
 }

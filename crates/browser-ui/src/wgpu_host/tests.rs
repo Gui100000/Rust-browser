@@ -2186,3 +2186,117 @@ fn wgpu_host_proxy_recording_tracks_app_wakeups() {
     assert_eq!(proxy.take_recorded_wakeups(), 2);
     assert_eq!(proxy.recorded_wakeup_count(), 0);
 }
+
+#[test]
+fn desktop_chrome_switches_between_light_dark_and_high_contrast_palettes() {
+    use browser_core::ThemePreference;
+
+    use super::theme::ChromePalette;
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = sample_desktop_shell();
+    host.drawer_state_mut().settings_open = true;
+
+    // 1. Default System preference with no OS hint resolves to standard light.
+    let (mut light_out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    light_out.textures_delta.clear();
+    let light_visuals = host.egui_ctx().global_style().visuals.clone();
+    assert!(!light_visuals.dark_mode);
+    assert_eq!(
+        light_visuals.panel_fill,
+        ChromePalette::standard_light().surface_container_low
+    );
+    let mut texts = Vec::new();
+    collect_text_shapes(&light_out.shapes, &mut texts);
+    for expected in ["System", "Light", "Dark"] {
+        assert!(
+            texts.iter().any(|t| t.galley.text() == expected),
+            "Settings drawer must expose Theme option '{expected}'"
+        );
+    }
+
+    // 2. OS reports dark theme while ThemePreference::System is active -> standard dark.
+    shell.set_system_prefers_dark(Some(true));
+    let (mut dark_out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    dark_out.textures_delta.clear();
+    let dark_visuals = host.egui_ctx().global_style().visuals.clone();
+    assert!(dark_visuals.dark_mode);
+    assert_eq!(
+        dark_visuals.panel_fill,
+        ChromePalette::standard_dark().surface_container_low
+    );
+    assert_ne!(dark_visuals.panel_fill, light_visuals.panel_fill);
+
+    // 3. High-contrast dark is distinct from standard dark and high-contrast light.
+    let mut settings = shell.settings().clone();
+    settings.high_contrast_mode = true;
+    shell.update_settings(settings.clone());
+    let (mut hc_dark_out, _) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    hc_dark_out.textures_delta.clear();
+    let hc_dark_visuals = host.egui_ctx().global_style().visuals.clone();
+    assert!(hc_dark_visuals.dark_mode);
+    assert_eq!(
+        hc_dark_visuals.panel_fill,
+        ChromePalette::high_contrast_dark().surface_container_low
+    );
+
+    // 4. Explicit Light override wins over OS dark preference (high-contrast light).
+    settings.theme_preference = ThemePreference::Light;
+    shell.update_settings(settings.clone());
+    let (mut hc_light_out, _) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    hc_light_out.textures_delta.clear();
+    let hc_light_visuals = host.egui_ctx().global_style().visuals.clone();
+    assert!(!hc_light_visuals.dark_mode);
+    assert_eq!(
+        hc_light_visuals.panel_fill,
+        ChromePalette::high_contrast_light().surface_container_low
+    );
+    assert_ne!(hc_light_visuals.panel_fill, hc_dark_visuals.panel_fill);
+
+    // 5. Explicit Dark override wins over OS light preference.
+    shell.set_system_prefers_dark(Some(false));
+    settings.high_contrast_mode = false;
+    settings.theme_preference = ThemePreference::Dark;
+    shell.update_settings(settings);
+    let (mut forced_dark_out, _) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    forced_dark_out.textures_delta.clear();
+    let forced_dark_visuals = host.egui_ctx().global_style().visuals.clone();
+    assert!(forced_dark_visuals.dark_mode);
+    assert_eq!(
+        forced_dark_visuals.panel_fill,
+        ChromePalette::standard_dark().surface_container_low
+    );
+}
+
+#[test]
+fn wgpu_egui_host_handle_theme_changed_updates_shell_and_invokes_callback() {
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = sample_desktop_shell();
+    assert_eq!(shell.system_prefers_dark(), None);
+
+    let mut observed = Vec::new();
+    host.handle_theme_changed(
+        &mut shell,
+        true,
+        &mut |_shell: &mut HeadlessUiShell, prefers_dark: bool| {
+            observed.push(prefers_dark);
+        },
+    );
+    assert_eq!(shell.system_prefers_dark(), Some(true));
+    assert!(shell.resolved_dark_mode());
+    assert_eq!(observed, vec![true]);
+
+    host.handle_theme_changed(
+        &mut shell,
+        false,
+        &mut |_shell: &mut HeadlessUiShell, prefers_dark: bool| {
+            observed.push(prefers_dark);
+        },
+    );
+    assert_eq!(shell.system_prefers_dark(), Some(false));
+    assert!(!shell.resolved_dark_mode());
+    assert_eq!(observed, vec![true, false]);
+}

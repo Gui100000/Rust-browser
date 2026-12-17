@@ -80,8 +80,8 @@ pub use circuit_breaker::{
 };
 pub use config::{
     AccessibilityConfig, AgentAutonomyLevel, AgentConfig, BrowserConfig, CONFIG_SCHEMA_VERSION,
-    DEFAULT_UI_LANGUAGE, ExecutionMode, PrivacyConfig, ShortcutBindingConfig, default_ui_language,
-    validate_bcp47_tag,
+    DEFAULT_UI_LANGUAGE, ExecutionMode, PrivacyConfig, ShortcutBindingConfig, ThemePreference,
+    default_ui_language, validate_bcp47_tag,
 };
 pub use config_store::{
     ConfigLoadReport, MAX_CONFIG_FILE_BYTES, backup_path_for, create_atomic_backup,

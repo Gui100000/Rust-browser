@@ -196,8 +196,13 @@ impl BrowserApp {
         } else {
             PreferredReducedMotion::NoPreference
         };
+        let initial_color_scheme = if config.accessibility.theme_preference.resolves_to_dark(None) {
+            PreferredColorScheme::Dark
+        } else {
+            PreferredColorScheme::Light
+        };
         let initial_media_preferences = MediaQueryContext {
-            prefers_color_scheme: PreferredColorScheme::default(),
+            prefers_color_scheme: initial_color_scheme,
             prefers_contrast: initial_contrast,
             prefers_reduced_motion: initial_reduced_motion,
             ..MediaQueryContext::default()

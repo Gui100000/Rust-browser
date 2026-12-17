@@ -26,6 +26,8 @@ pub(crate) mod media_and_metadata;
 pub mod runner;
 /// Right-hand collapsible Dual/Secondary Per-Tab Context controls drawer.
 pub(crate) mod tab_context;
+/// Semantic light, dark, and high-contrast desktop chrome palettes with WCAG 2.2 AA contrast.
+pub mod theme;
 /// Zero-copy `wgpu 30` GPU texture registration and CPU RGBA8 upload fallback for the web viewport.
 pub mod viewport;
 
@@ -61,6 +63,7 @@ pub use self::runner::{
     CpuRgbaFramePayload, DesktopLoopCallbackEvent, WgpuHostProxy,
     translate_accesskit_action_request,
 };
+pub use self::theme::{ChromePalette, relative_luminance, wcag_contrast_ratio};
 pub use self::viewport::{ViewportSurfaceBinding, ViewportTextureStore};
 
 /// Maximum number of recorded [`UiHostEvent`] values retained in [`WgpuEguiUiHost`]'s ring buffer.
@@ -709,12 +712,17 @@ impl WgpuEguiUiHost {
             surface_format,
             egui_wgpu::RendererOptions::default(),
         );
+        let initial_window_theme = window.theme();
+        let initial_os_prefers_dark =
+            initial_window_theme.map(|theme| matches!(theme, winit::window::Theme::Dark));
+        shell.set_system_prefers_dark(initial_os_prefers_dark);
+
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
             event_loop,
             Some(window.scale_factor() as f32),
-            window.theme(),
+            initial_window_theme,
             Some(device.limits().max_texture_dimension_2d as usize),
         );
 
@@ -833,6 +841,7 @@ impl WgpuEguiUiHost {
             &screen_descriptor,
         );
 
+        let clear_color = ChromePalette::for_shell(shell).wgpu_clear_color();
         {
             let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rust-browser-egui-pass"),
@@ -841,7 +850,7 @@ impl WgpuEguiUiHost {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],

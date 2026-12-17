@@ -1,6 +1,6 @@
 //! Granular user-facing settings model bridging `browser-ui` and [`browser_core::BrowserConfig`].
 
-pub use browser_core::AgentAutonomyLevel;
+pub use browser_core::{AgentAutonomyLevel, ThemePreference};
 use browser_core::{BrowserConfig, ShortcutBindingConfig, default_ui_language, validate_bcp47_tag};
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,9 @@ pub struct GranularSettingsModel {
     /// Active BCP 47 UI language tag for chrome and assistive technologies (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
     pub ui_language: String,
+    /// Color scheme preference (`system`, `light`, or `dark`) for browser chrome and web pages.
+    #[serde(default)]
+    pub theme_preference: ThemePreference,
     /// Configurable keyboard shortcut bindings (WCAG 2.2 SC 2.1.4).
     #[serde(default)]
     pub shortcuts: ShortcutMap,
@@ -73,6 +76,7 @@ impl GranularSettingsModel {
             font_scale: config.accessibility.clamped_font_scale(),
             prefers_reduced_motion: config.accessibility.prefers_reduced_motion,
             ui_language: config.accessibility.ui_language.clone(),
+            theme_preference: config.accessibility.theme_preference,
             shortcuts,
         }
     }
@@ -90,6 +94,7 @@ impl GranularSettingsModel {
             .accessibility
             .ui_language
             .clone_from(&self.ui_language);
+        config.accessibility.theme_preference = self.theme_preference;
         config.shortcuts = self
             .shortcuts
             .bindings
@@ -198,6 +203,28 @@ mod tests {
             assert!((reloaded.font_scale - 2.0).abs() < f32::EPSILON);
             assert!(reloaded.prefers_reduced_motion);
             assert_eq!(reloaded.ui_language, "fr-CA");
+            assert_eq!(reloaded.theme_preference, ThemePreference::System);
+        }
+    }
+
+    #[test]
+    fn theme_preference_round_trips_through_granular_settings_and_config_toml() {
+        for pref in [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ] {
+            let mut cfg = BrowserConfig::default();
+            let mut ui = GranularSettingsModel::from_config(&cfg);
+            ui.theme_preference = pref;
+            ui.apply_to_config(&mut cfg);
+            assert_eq!(cfg.accessibility.theme_preference, pref);
+
+            let toml = cfg.to_toml().expect("config should serialize to TOML");
+            let parsed =
+                BrowserConfig::from_toml(&toml).expect("config should deserialize from TOML");
+            let reloaded = GranularSettingsModel::from_config(&parsed);
+            assert_eq!(reloaded.theme_preference, pref);
         }
     }
 

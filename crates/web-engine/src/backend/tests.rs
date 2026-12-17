@@ -1864,3 +1864,90 @@ fn pure_rust_engine_viewport_zoom_clamps_expands_scroll_and_renders_bounded_rgba
     );
     assert!((engine.viewport_zoom() - 1.0).abs() < f32::EPSILON);
 }
+
+#[test]
+fn pure_rust_engine_scroll_offset_parity_across_rgba_png_and_set_of_mark() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(360, 180);
+    let mut html = String::from(
+        r#"<html><body><main><button id="top-btn" style="width: 140px; height: 40px;">Top Action</button>"#,
+    );
+    for i in 0..12 {
+        html.push_str(&format!(
+            "<p style=\"height: 40px;\">Spacer paragraph {i}</p>"
+        ));
+    }
+    html.push_str(
+        r#"<button id="bottom-btn" style="width: 160px; height: 40px;">Bottom Action</button></main></body></html>"#,
+    );
+    engine.load_html("https://scroll-parity.example/page", &html);
+
+    let graph_before = engine.extract_semantic_graph();
+    let hash_before = engine.semantic_root_hash();
+    let som_top = engine.capture_set_of_mark(360, 180);
+    assert!(
+        som_top.items.iter().any(|i| i.label == "Top Action"),
+        "top button should be visible before scrolling"
+    );
+    assert!(
+        !som_top.items.iter().any(|i| i.label == "Bottom Action"),
+        "bottom button should be off-screen before scrolling"
+    );
+
+    let bottom_raw_bounds = graph_before
+        .nodes
+        .values()
+        .find(|n| n.text == "Bottom Action")
+        .and_then(|n| n.bounds)
+        .expect("bottom button must have layout bounds");
+
+    let (_, _, rgba_top) = engine.render_viewport_rgba(true);
+    let png_top = engine
+        .render_viewport_png(true)
+        .expect("top PNG render should succeed");
+
+    // Scroll down until the bottom button enters the viewport.
+    let target_scroll_y = (bottom_raw_bounds.y - 40.0).max(1.0);
+    let (_, actual_scroll_y) = engine.scroll_by(0.0, target_scroll_y);
+    assert!(actual_scroll_y > 0.0, "scroll_y must be positive");
+
+    // Canonical SemanticGraph and Merkle root hash remain unchanged.
+    assert_eq!(engine.extract_semantic_graph(), graph_before);
+    assert_eq!(engine.semantic_root_hash(), hash_before);
+
+    // Set-of-Mark reflects the active scroll offset with exact translated Y coordinate.
+    let som_scrolled = engine.capture_set_of_mark(360, 180);
+    assert!(
+        !som_scrolled.items.iter().any(|i| i.label == "Top Action"),
+        "top button must scroll out of Set-of-Mark viewport"
+    );
+    let bottom_mark = som_scrolled
+        .items
+        .iter()
+        .find(|i| i.label == "Bottom Action")
+        .expect("bottom button must enter Set-of-Mark viewport after scrolling");
+    let expected_y = (bottom_raw_bounds.y - actual_scroll_y).max(0.0);
+    assert!(
+        (bottom_mark.bounds.y - expected_y).abs() < 0.01,
+        "scrolled Set-of-Mark Y ({}) must match raw_y - scroll_y ({expected_y})",
+        bottom_mark.bounds.y
+    );
+
+    // RGBA and PNG renders both reflect the scrolled viewport and match each other.
+    let (rw, rh, rgba_scrolled) = engine.render_viewport_rgba(true);
+    assert_eq!((rw, rh), (360, 180));
+    assert_ne!(
+        rgba_top, rgba_scrolled,
+        "scrolled RGBA frame must reflect scroll offset"
+    );
+
+    let png_scrolled = engine
+        .render_viewport_png(true)
+        .expect("scrolled PNG render should succeed");
+    assert_eq!((png_scrolled.width, png_scrolled.height), (360, 180));
+    assert_eq!(png_scrolled.som_marker_count, som_scrolled.items.len());
+    assert_ne!(
+        png_top.png_bytes, png_scrolled.png_bytes,
+        "scrolled PNG frame must reflect scroll offset"
+    );
+}

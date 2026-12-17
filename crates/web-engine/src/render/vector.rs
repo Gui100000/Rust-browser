@@ -12,13 +12,14 @@ use parley::fontique::{Collection, CollectionOptions, SourceCache};
 use parley::{FontContext, GenericFamily, Layout, LayoutContext, PositionedLayoutItem};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Rect, RoundedRect, Shape, Stroke};
-use vello_cpu::peniko::{Blob, ImageAlphaType};
+use vello_cpu::peniko::Blob;
 use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 
 use crate::backend::{SetOfMarkItem, SetOfMarkOverlay};
 use crate::dom::{CssTextAlign, DEFAULT_FONT_WEIGHT, NodeVisualStyle};
 use crate::layout::LayoutViewport;
 use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticGraph, SemanticNode};
+use crate::style_rules::{default_inner_padding, default_role_font_size, truncate_node_text};
 
 use super::role_palette;
 use super::vector_cache::BoundedLayoutCache;
@@ -36,13 +37,9 @@ const SOM_TINT_RGBA: [u8; 4] = [239, 68, 68, 36];
 /// Pure white ink for Set-of-Mark badge digits.
 const WHITE_RGBA: [u8; 4] = [255, 255, 255, 255];
 
-/// Maximum character count shaped per single semantic node to keep frame rendering bounded on
-/// extreme or adversarial documents.
-const MAX_NODE_TEXT_CHARS: usize = 512;
-
-/// Maximum viewport pixel area (`2048x2048` = 4 Mi pixels) for which a [`RenderContext`] is
-/// retained in thread-local scratch across frames. Larger one-off captures render normally without
-/// retaining oversized tile buffers indefinitely.
+/// Maximum viewport pixel area (`2048x2048` = 4 Mi pixels) for which a [`RenderContext`] and
+/// [`Pixmap`] are retained in thread-local scratch across frames. Larger one-off captures render
+/// normally without retaining oversized tile buffers indefinitely.
 const MAX_CACHED_RENDER_CONTEXT_PIXELS: u32 = 2048 * 2048;
 
 thread_local! {
@@ -56,11 +53,8 @@ struct GraphAnalysisScratch {
     id_to_idx: HashMap<NodeId, usize>,
     hidden: Vec<bool>,
     has_text: Vec<bool>,
-    is_phrasing: Vec<bool>,
     visit_state: Vec<u8>,
-    all_descendants_phrasing: Vec<bool>,
-    visible_text_count: Vec<u8>,
-    single_text_descendant: Vec<Option<usize>>,
+    has_visible_text_descendant: Vec<bool>,
     composed_inline: Vec<bool>,
     suppressed: Vec<bool>,
     dfs_stack: Vec<(usize, usize)>,
@@ -73,8 +67,9 @@ struct GraphAnalysisScratch {
 
 impl GraphAnalysisScratch {
     /// Runs a single cycle-safe O(N) iterative post-order pass over `graph` to precompute
-    /// per-node hidden state, visible text descendant flags, composed inline block eligibility,
-    /// and suppressed inline descendants without per-node `HashSet` allocations or child clones.
+    /// per-node hidden state, visible text descendant flags, composed inline block eligibility
+    /// (from [`NodeVisualStyle::composed_inline_block`]), and suppressed inline descendants
+    /// without per-node `HashSet` allocations or child clones.
     fn analyze<'a>(&mut self, graph: &'a SemanticGraph, nodes: &mut Vec<&'a SemanticNode>) {
         nodes.clear();
         nodes.extend(graph.nodes.values());
@@ -86,28 +81,33 @@ impl GraphAnalysisScratch {
         }
         self.hidden.clear();
         self.has_text.clear();
-        self.is_phrasing.clear();
+        self.composed_inline.clear();
+        self.worklist.clear();
         for (idx, &node) in nodes.iter().enumerate() {
             self.id_to_idx.insert(node.id, idx);
-            self.hidden.push(node.is_hidden());
-            self.has_text.push(!node.text.trim().is_empty());
-            self.is_phrasing.push(is_phrasing_child_role(&node.role));
+            let is_hidden = node.is_hidden();
+            let has_text = !node.text.trim().is_empty();
+            self.hidden.push(is_hidden);
+            self.has_text.push(has_text);
+            let is_composed = !is_hidden
+                && !node.children.is_empty()
+                && has_text
+                && graph
+                    .visual_style(node.id)
+                    .is_some_and(|v| v.composed_inline_block);
+            self.composed_inline.push(is_composed);
+            if is_composed {
+                self.worklist.push(idx);
+            }
         }
 
         self.visit_state.clear();
         self.visit_state.resize(n, 0);
-        self.all_descendants_phrasing.clear();
-        self.all_descendants_phrasing.resize(n, true);
-        self.visible_text_count.clear();
-        self.visible_text_count.resize(n, 0);
-        self.single_text_descendant.clear();
-        self.single_text_descendant.resize(n, None);
-        self.composed_inline.clear();
-        self.composed_inline.resize(n, false);
+        self.has_visible_text_descendant.clear();
+        self.has_visible_text_descendant.resize(n, false);
         self.suppressed.clear();
         self.suppressed.resize(n, false);
         self.dfs_stack.clear();
-        self.worklist.clear();
 
         for start in 0..n {
             if self.visit_state[start] != 0 || self.hidden[start] {
@@ -134,9 +134,7 @@ impl GraphAnalysisScratch {
                 self.dfs_stack.pop();
                 self.visit_state[u] = 2;
 
-                let mut all_phrasing = true;
-                let mut text_count = 0u8;
-                let mut single_text = None;
+                let mut has_text_desc = false;
                 for &child_id in &nodes[u].children {
                     let Some(&c) = self.id_to_idx.get(&child_id) else {
                         continue;
@@ -144,45 +142,14 @@ impl GraphAnalysisScratch {
                     if c == u || self.hidden[c] {
                         continue;
                     }
-                    if self.visit_state[c] == 2 {
-                        all_phrasing &= self.is_phrasing[c] && self.all_descendants_phrasing[c];
-                        if self.has_text[c] {
-                            merge_text_descendant(&mut text_count, &mut single_text, 1, Some(c));
-                        }
-                        merge_text_descendant(
-                            &mut text_count,
-                            &mut single_text,
-                            self.visible_text_count[c],
-                            self.single_text_descendant[c],
-                        );
-                    } else {
-                        // Back-edge in a cyclic synthetic graph: account for direct child only.
-                        all_phrasing &= self.is_phrasing[c];
-                        if self.has_text[c] {
-                            merge_text_descendant(&mut text_count, &mut single_text, 1, Some(c));
-                        }
+                    if self.has_text[c]
+                        || (self.visit_state[c] == 2 && self.has_visible_text_descendant[c])
+                    {
+                        has_text_desc = true;
+                        break;
                     }
                 }
-
-                self.all_descendants_phrasing[u] = all_phrasing;
-                self.visible_text_count[u] = text_count;
-                self.single_text_descendant[u] = single_text;
-
-                let is_composed = is_text_bearing_block_role(&nodes[u].role)
-                    && !nodes[u].children.is_empty()
-                    && self.has_text[u]
-                    && all_phrasing
-                    && match text_count {
-                        0 => false,
-                        1 => single_text.is_some_and(|only_idx| {
-                            nodes[only_idx].text.trim() != nodes[u].text.trim()
-                        }),
-                        _ => true,
-                    };
-                if is_composed {
-                    self.composed_inline[u] = true;
-                    self.worklist.push(u);
-                }
+                self.has_visible_text_descendant[u] = has_text_desc;
             }
         }
 
@@ -260,6 +227,7 @@ struct VectorRenderScratch {
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
     render_ctx: Option<RenderContext>,
+    pixmap: Option<Pixmap>,
     resources: Resources,
     glyph_buf: Vec<Glyph>,
     bold_glyph_buf: Vec<Glyph>,
@@ -273,6 +241,7 @@ impl VectorRenderScratch {
             font_cx: create_embedded_font_context(),
             layout_cx: LayoutContext::new(),
             render_ctx: None,
+            pixmap: None,
             resources: Resources::new(),
             glyph_buf: Vec::new(),
             bold_glyph_buf: Vec::new(),
@@ -296,31 +265,76 @@ impl VectorRenderScratch {
             self.render_ctx = Some(ctx);
         }
     }
+
+    fn take_or_create_pixmap(&mut self, width: u16, height: u16) -> Pixmap {
+        match self.pixmap.take() {
+            Some(mut pixmap) if pixmap.width() == width && pixmap.height() == height => {
+                pixmap.data_as_u8_slice_mut().fill(0);
+                pixmap.set_may_have_transparency(true);
+                pixmap
+            }
+            _ => Pixmap::new(width, height),
+        }
+    }
+
+    fn restore_pixmap(&mut self, pixmap: Pixmap) {
+        if u32::from(pixmap.width()) * u32::from(pixmap.height())
+            <= MAX_CACHED_RENDER_CONTEXT_PIXELS
+        {
+            self.pixmap = Some(pixmap);
+        }
+    }
 }
 
 /// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer using
-/// Pure-Rust `vello_cpu` anti-aliased vector shapes and `parley` shaped text.
+/// Pure-Rust `vello_cpu` anti-aliased vector shapes and `parley` shaped text, translating node
+/// bounds by `(scroll_x, scroll_y, viewport_zoom)` directly without cloning `graph`.
 pub(super) fn rasterize_rgba_vector(
     max_dimension: u32,
     graph: &SemanticGraph,
     som: Option<&SetOfMarkOverlay>,
     viewport: LayoutViewport,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
 ) -> (u32, u32, Vec<u8>, usize) {
     VECTOR_RENDER_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
-            rasterize_rgba_vector_with_scratch(max_dimension, graph, som, viewport, &mut scratch)
+            rasterize_rgba_vector_with_scratch(
+                max_dimension,
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+                &mut scratch,
+            )
         } else {
             let mut fallback = VectorRenderScratch::new();
-            rasterize_rgba_vector_with_scratch(max_dimension, graph, som, viewport, &mut fallback)
+            rasterize_rgba_vector_with_scratch(
+                max_dimension,
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+                &mut fallback,
+            )
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_rgba_vector_with_scratch(
     max_dimension: u32,
     graph: &SemanticGraph,
     som: Option<&SetOfMarkOverlay>,
     viewport: LayoutViewport,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
     scratch: &mut VectorRenderScratch,
 ) -> (u32, u32, Vec<u8>, usize) {
     let sanitized = viewport.sanitized();
@@ -330,6 +344,13 @@ fn rasterize_rgba_vector_with_scratch(
     let height_u16 = u16::try_from(height).unwrap_or(u16::MAX);
     let viewport_w = f64::from(width_u16);
     let viewport_h = f64::from(height_u16);
+    let sx = if scroll_x.is_finite() { scroll_x } else { 0.0 };
+    let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+    let zoom = if viewport_zoom.is_finite() && viewport_zoom > 0.0 {
+        viewport_zoom
+    } else {
+        1.0
+    };
 
     let mut ctx = scratch.take_or_create_render_ctx(width_u16, height_u16);
 
@@ -347,8 +368,14 @@ fn rasterize_rgba_vector_with_scratch(
         if scratch.graph_analysis.suppressed[idx] || scratch.graph_analysis.hidden[idx] {
             continue;
         }
-        let Some(bounds) = node.bounds else {
+        let Some(raw_bounds) = node.bounds else {
             continue;
+        };
+        let bounds = BoundingBox {
+            x: raw_bounds.x * zoom - sx,
+            y: raw_bounds.y * zoom - sy,
+            width: raw_bounds.width * zoom,
+            height: raw_bounds.height * zoom,
         };
         let Some(rect) = sanitize_bounds(bounds, viewport_w, viewport_h) else {
             continue;
@@ -391,9 +418,13 @@ fn rasterize_rgba_vector_with_scratch(
     }
 
     ctx.flush();
-    let mut pixmap = Pixmap::new(width_u16, height_u16);
+    let mut pixmap = scratch.take_or_create_pixmap(width_u16, height_u16);
     ctx.render(&mut pixmap, &mut scratch.resources);
-    let rgba = pixmap.take_rgba8(ImageAlphaType::Alpha);
+    let mut rgba = pixmap.data_as_u8_slice().to_vec();
+    if pixmap.may_have_transparency() {
+        unpremultiply_rgba8_in_place(&mut rgba);
+    }
+    scratch.restore_pixmap(pixmap);
     scratch.restore_render_ctx(ctx);
 
     (
@@ -429,25 +460,24 @@ fn create_embedded_font_context() -> FontContext {
     }
 }
 
-/// Combines visible text descendant counts (`0`, `1`, or `2` = `>= 2`) during post-order DP.
-#[inline]
-fn merge_text_descendant(
-    acc_count: &mut u8,
-    acc_single: &mut Option<usize>,
-    add_count: u8,
-    add_single: Option<usize>,
-) {
-    if add_count == 0 {
-        return;
-    }
-    if *acc_count == 0 {
-        *acc_count = add_count;
-        *acc_single = add_single;
-    } else if *acc_count == 1 && add_count == 1 && *acc_single == add_single {
-        // Same descendant reached through a duplicate child edge; keep count at 1.
-    } else {
-        *acc_count = 2;
-        *acc_single = None;
+/// Converts premultiplied RGBA8 pixels to straight-alpha RGBA8 in place.
+fn unpremultiply_rgba8_in_place(rgba: &mut [u8]) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let a = pixel[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        } else {
+            let alpha = u16::from(a);
+            for channel in &mut pixel[..3] {
+                let unpremul = (u16::from(*channel) * 255 + alpha / 2) / alpha;
+                *channel = unpremul.min(255) as u8;
+            }
+        }
     }
 }
 
@@ -487,16 +517,6 @@ fn sanitize_bounds(bounds: BoundingBox, viewport_w: f64, viewport_h: f64) -> Opt
     (x1 > x0 && y1 > y0).then_some(Rect::new(x0, y0, x1, y1))
 }
 
-const fn role_base_font_size(role: &AriaRole) -> f32 {
-    match role {
-        AriaRole::Heading => 20.0,
-        AriaRole::CodeBlock => 12.5,
-        AriaRole::Button | AriaRole::Tab | AriaRole::Link => 13.5,
-        AriaRole::TextBox | AriaRole::ComboBox => 13.0,
-        _ => 14.0,
-    }
-}
-
 const fn role_text_color(role: &AriaRole) -> [u8; 4] {
     match role {
         AriaRole::Heading => [15, 23, 42, 255],
@@ -520,30 +540,6 @@ const fn role_has_default_box_paint(role: &AriaRole) -> bool {
             | AriaRole::CodeBlock
             | AriaRole::Dialog
             | AriaRole::Alert
-    )
-}
-
-const fn role_inner_padding(role: &AriaRole) -> (f64, f64) {
-    match role {
-        AriaRole::Button | AriaRole::Tab => (10.0, 6.0),
-        AriaRole::TextBox | AriaRole::ComboBox => (8.0, 6.0),
-        AriaRole::CodeBlock => (12.0, 8.0),
-        AriaRole::Dialog | AriaRole::Alert => (10.0, 8.0),
-        _ => (2.0, 2.0),
-    }
-}
-
-const fn is_text_bearing_block_role(role: &AriaRole) -> bool {
-    matches!(
-        role,
-        AriaRole::Paragraph | AriaRole::ListItem | AriaRole::Heading | AriaRole::Cell
-    )
-}
-
-const fn is_phrasing_child_role(role: &AriaRole) -> bool {
-    matches!(
-        role,
-        AriaRole::Generic | AriaRole::Link | AriaRole::CodeBlock
     )
 }
 
@@ -573,7 +569,7 @@ fn select_node_display_text<'a>(
     }
     if node.role == AriaRole::CodeBlock
         || node.children.is_empty()
-        || analysis.visible_text_count[idx] == 0
+        || !analysis.has_visible_text_descendant[idx]
     {
         return Some(node.text.as_str());
     }
@@ -584,15 +580,6 @@ fn select_node_display_text<'a>(
         None
     } else {
         Some(node.text.as_str())
-    }
-}
-
-/// Truncates `text` cleanly at a UTF-8 character boundary to at most `MAX_NODE_TEXT_CHARS`.
-fn truncate_display_text(text: &str) -> &str {
-    let trimmed = text.trim();
-    match trimmed.char_indices().nth(MAX_NODE_TEXT_CHARS) {
-        Some((byte_idx, _)) => &trimmed[..byte_idx],
-        None => trimmed,
     }
 }
 
@@ -750,7 +737,7 @@ fn draw_semantic_node_vector(
         return;
     };
 
-    let display_text = truncate_display_text(raw_text);
+    let display_text = truncate_node_text(raw_text);
     if display_text.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
         return;
     }
@@ -761,14 +748,14 @@ fn draw_semantic_node_vector(
     } else {
         0.0
     };
-    let (role_pad_x, role_pad_y) = role_inner_padding(&node.role);
-    let pad_x = (css_pad.max(role_pad_x) + border_inset).min(rect.width() * 0.35);
-    let pad_y = (css_pad.max(role_pad_y) + border_inset).min(rect.height() * 0.35);
+    let (role_pad_x, role_pad_y) = default_inner_padding(&node.role);
+    let pad_x = (css_pad.max(f64::from(role_pad_x)) + border_inset).min(rect.width() * 0.35);
+    let pad_y = (css_pad.max(f64::from(role_pad_y)) + border_inset).min(rect.height() * 0.35);
     let inner_w = (rect.width() - pad_x * 2.0).max(1.0) as f32;
     let base_font_size = visual
         .font_size
         .filter(|fs| fs.is_finite() && *fs > 0.0)
-        .unwrap_or_else(|| role_base_font_size(&node.role));
+        .unwrap_or_else(|| default_role_font_size(&node.role));
     let font_size = (base_font_size * viewport.font_scale).clamp(6.0, 256.0);
     let text_color = apply_opacity(
         visual.color.unwrap_or_else(|| role_text_color(&node.role)),
@@ -884,6 +871,14 @@ pub(super) fn test_scratch_stats() -> (Option<(u16, u16)>, usize) {
         let scratch = cell.borrow();
         let dims = scratch.render_ctx.as_ref().map(|c| (c.width(), c.height()));
         (dims, scratch.layout_cache.len())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn test_pixmap_dims() -> Option<(u16, u16)> {
+    VECTOR_RENDER_SCRATCH.with(|cell| {
+        let scratch = cell.borrow();
+        scratch.pixmap.as_ref().map(|p| (p.width(), p.height()))
     })
 }
 

@@ -616,17 +616,50 @@ fn build_set_of_mark_overlay(
     viewport_width: u32,
     viewport_height: u32,
 ) -> SetOfMarkOverlay {
+    build_set_of_mark_overlay_with_scroll(graph, viewport_width, viewport_height, 0.0, 0.0, 1.0)
+}
+
+pub(super) fn build_set_of_mark_overlay_with_scroll(
+    graph: &SemanticGraph,
+    viewport_width: u32,
+    viewport_height: u32,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
+) -> SetOfMarkOverlay {
     let mut items = Vec::new();
     let mut mark_id = 1;
     let vw = viewport_width as f32;
     let vh = viewport_height as f32;
+    let sx = if scroll_x.is_finite() { scroll_x } else { 0.0 };
+    let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+    let zoom = if viewport_zoom.is_finite() && viewport_zoom > 0.0 {
+        viewport_zoom
+    } else {
+        1.0
+    };
 
     for node in graph.nodes.values() {
         if !node.role.is_interactive() || node.is_hidden() {
             continue;
         }
-        let Some(bounds) = node.bounds else {
+        let Some(raw_bounds) = node.bounds else {
             continue;
+        };
+        if !raw_bounds.x.is_finite()
+            || !raw_bounds.y.is_finite()
+            || !raw_bounds.width.is_finite()
+            || !raw_bounds.height.is_finite()
+            || raw_bounds.width <= 0.0
+            || raw_bounds.height <= 0.0
+        {
+            continue;
+        }
+        let bounds = BoundingBox {
+            x: raw_bounds.x * zoom - sx,
+            y: raw_bounds.y * zoom - sy,
+            width: raw_bounds.width * zoom,
+            height: raw_bounds.height * zoom,
         };
         if !bounds.x.is_finite()
             || !bounds.y.is_finite()
@@ -701,24 +734,4 @@ pub(super) fn compute_max_scroll_offset_with_zoom(
         (max_right - viewport_width as f32).max(0.0),
         (max_bottom - viewport_height as f32).max(0.0),
     )
-}
-
-/// Returns a cloned [`SemanticGraph`] whose node bounding boxes are scaled by `viewport_zoom`
-/// and translated by `(-scroll_x, -scroll_y)` for viewport rasterization.
-pub(super) fn transform_graph_for_viewport(
-    graph: &SemanticGraph,
-    scroll_x: f32,
-    scroll_y: f32,
-    viewport_zoom: f32,
-) -> SemanticGraph {
-    let mut transformed = graph.clone();
-    for node in transformed.nodes.values_mut() {
-        if let Some(bbox) = node.bounds.as_mut() {
-            bbox.x = bbox.x * viewport_zoom - scroll_x;
-            bbox.y = bbox.y * viewport_zoom - scroll_y;
-            bbox.width *= viewport_zoom;
-            bbox.height *= viewport_zoom;
-        }
-    }
-    transformed
 }

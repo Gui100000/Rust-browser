@@ -400,35 +400,10 @@ pub(super) fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
         "span" | "a" | "em" | "i" | "small" | "label" | "abbr" | "sub" | "sup" => {
             style.display = CssDisplay::Inline;
         }
-        "h1" => {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             style.display = CssDisplay::Block;
             style.font_weight = 700;
-            style.font_size = Some(28.0);
-        }
-        "h2" => {
-            style.display = CssDisplay::Block;
-            style.font_weight = 700;
-            style.font_size = Some(22.0);
-        }
-        "h3" => {
-            style.display = CssDisplay::Block;
-            style.font_weight = 700;
-            style.font_size = Some(18.0);
-        }
-        "h4" => {
-            style.display = CssDisplay::Block;
-            style.font_weight = 700;
-            style.font_size = Some(16.0);
-        }
-        "h5" => {
-            style.display = CssDisplay::Block;
-            style.font_weight = 700;
-            style.font_size = Some(14.0);
-        }
-        "h6" => {
-            style.display = CssDisplay::Block;
-            style.font_weight = 700;
-            style.font_size = Some(13.0);
+            style.font_size = crate::style_rules::heading_ua_font_size(&el.tag_name);
         }
         "th" => {
             style.display = CssDisplay::Block;

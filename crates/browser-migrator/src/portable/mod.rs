@@ -10,6 +10,7 @@ mod types;
 mod tests;
 
 use browser_core::config::validate_safe_url;
+use browser_core::redact_url_query_secrets;
 
 use self::crypto::{ZeroizingString, decrypt_envelope_to_json, encrypt_plaintext_json};
 
@@ -90,7 +91,41 @@ pub struct JsonPortableMigrator;
 
 impl PortableMigrator for JsonPortableMigrator {
     fn export_bundle(&self, bundle: &PortableMigrationBundle) -> Result<String, MigrationError> {
-        Ok(serde_json::to_string_pretty(bundle)?)
+        let mut sanitized = bundle.clone();
+
+        validate_safe_url(&sanitized.settings.config.default_homepage).map_err(|err| {
+            MigrationError::Validation(format!("disallowed default_homepage URL: {err}"))
+        })?;
+        sanitized.settings.config.default_homepage =
+            redact_url_query_secrets(&sanitized.settings.config.default_homepage);
+
+        for (index, bookmark) in sanitized.bookmarks.iter_mut().enumerate() {
+            validate_safe_url(&bookmark.url).map_err(|err| {
+                MigrationError::Validation(format!(
+                    "disallowed bookmark URL at index {index}: {err}"
+                ))
+            })?;
+            bookmark.url = redact_url_query_secrets(&bookmark.url);
+        }
+
+        for (index, entry) in sanitized.history.iter_mut().enumerate() {
+            validate_safe_url(&entry.url).map_err(|err| {
+                MigrationError::Validation(format!(
+                    "disallowed history URL at index {index}: {err}"
+                ))
+            })?;
+            entry.url = redact_url_query_secrets(&entry.url);
+        }
+
+        let encoded = serde_json::to_string_pretty(&sanitized)?;
+        if encoded.len() > MAX_PORTABLE_BUNDLE_BYTES {
+            return Err(MigrationError::PayloadTooLarge {
+                actual_bytes: encoded.len(),
+                max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+            });
+        }
+
+        Ok(encoded)
     }
 
     fn import_bundle(&self, encoded: &str) -> Result<PortableMigrationBundle, MigrationError> {

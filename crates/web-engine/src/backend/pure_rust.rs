@@ -1028,6 +1028,20 @@ impl WebEngineBackend for PureRustWebEngine {
         )
     }
 
+    fn viewport_metrics(&self) -> LayoutViewport {
+        Self::viewport_metrics(self)
+    }
+
+    fn may_block_on_navigate(&self, url: &str) -> bool {
+        let trimmed = url.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+            return true;
+        }
+        self.http_fetcher.is_some()
+            && ((trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+                || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")))
+    }
+
     fn semantic_root_hash(&self) -> u64 {
         self.graph.merkle_root_hash()
     }

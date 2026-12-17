@@ -484,28 +484,28 @@ impl BoaJsRuntime {
     }
 
     /// Creates a new Pure-Rust [`BoaJsRuntime`] with custom [`JsExecutionLimits`].
+    ///
+    /// The background `"boa-js-worker"` OS thread and `boa_engine::Context` are initialized lazily
+    /// on the first [`JsRuntime::eval`] or [`JsRuntime::eval_with_journal`] call so idle tabs
+    /// consume zero extra OS threads or JavaScript heap memory.
     #[must_use]
     pub fn with_limits(limits: JsExecutionLimits) -> Self {
         let clamped = limits.clamped();
-        #[cfg(test)]
-        let worker_alive = Arc::new(AtomicBool::new(true));
-
-        let handle = spawn_worker(
-            clamped,
-            #[cfg(test)]
-            Arc::clone(&worker_alive),
-        );
-        #[cfg(test)]
-        if handle.is_none() {
-            worker_alive.store(false, Ordering::SeqCst);
-        }
-
         Self {
             limits: clamped,
-            worker: Mutex::new(handle),
+            worker: Mutex::new(None),
             #[cfg(test)]
-            worker_alive,
+            worker_alive: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Returns `true` when the lazily spawned `"boa-js-worker"` thread is currently active.
+    #[must_use]
+    pub fn is_worker_running(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Returns the active [`JsExecutionLimits`] enforced by this runtime.
@@ -528,11 +528,16 @@ impl BoaJsRuntime {
         if guard.is_none() {
             #[cfg(test)]
             self.worker_alive.store(true, Ordering::SeqCst);
-            *guard = spawn_worker(
+            let handle = spawn_worker(
                 self.limits,
                 #[cfg(test)]
                 Arc::clone(&self.worker_alive),
             );
+            #[cfg(test)]
+            if handle.is_none() {
+                self.worker_alive.store(false, Ordering::SeqCst);
+            }
+            *guard = handle;
         }
 
         let Some(worker) = guard.as_ref() else {
@@ -644,6 +649,9 @@ impl JsRuntime for BoaJsRuntime {
     }
 
     fn reset(&mut self) {
+        if !self.is_worker_running() {
+            return;
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .send_command(WorkerCommand::Reset { reply: reply_tx })

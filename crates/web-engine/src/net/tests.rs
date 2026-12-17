@@ -2347,3 +2347,105 @@ fn fetch_remote_document_cancellable_skips_robots_txt_when_cancelled_after_docum
         "robots.txt must not be fetched after cancellation"
     );
 }
+
+#[cfg(feature = "net")]
+#[test]
+fn pure_rust_http_fetcher_caches_tls_client_config_and_invalidates_on_override() {
+    use std::sync::Arc;
+
+    use super::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
+
+    let fetcher = PureRustHttpFetcher::new();
+    let cfg1 = fetcher.tls_client_config().expect("initial TLS config");
+    let cfg2 = fetcher.tls_client_config().expect("cached TLS config");
+    assert!(
+        Arc::ptr_eq(&cfg1, &cfg2),
+        "repeated tls_client_config() calls must reuse the same cached Arc<ClientConfig>"
+    );
+
+    // Concurrent calls across redirect hops or tabs must also observe the exact same Arc pointer.
+    let shared = Arc::new(fetcher);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                scope.spawn(move || shared.tls_client_config().expect("concurrent TLS config"))
+            })
+            .collect();
+        for handle in handles {
+            let cfg = handle.join().expect("thread should not panic");
+            assert!(Arc::ptr_eq(&cfg1, &cfg));
+        }
+    });
+
+    // Reconfiguring the crypto provider must invalidate the cached Arc<ClientConfig>.
+    let rebuilt_fetcher =
+        PureRustHttpFetcher::new().with_tls_crypto_provider(default_pure_rust_crypto_provider());
+    let cfg3 = rebuilt_fetcher
+        .tls_client_config()
+        .expect("rebuilt TLS config");
+    let cfg4 = rebuilt_fetcher
+        .tls_client_config()
+        .expect("cached rebuilt TLS config");
+    assert!(!Arc::ptr_eq(&cfg1, &cfg3));
+    assert!(Arc::ptr_eq(&cfg3, &cfg4));
+
+    // Injecting an explicit ClientConfig override must also take precedence and return ptr_eq.
+    let custom =
+        build_pure_rust_tls_config(default_pure_rust_crypto_provider()).expect("custom TLS config");
+    let overridden = PureRustHttpFetcher::new().with_tls_client_config(Arc::clone(&custom));
+    let got = overridden
+        .tls_client_config()
+        .expect("overridden TLS config");
+    assert!(Arc::ptr_eq(&custom, &got));
+}
+
+#[test]
+fn codec_write_request_chunked_and_identity_decode_avoid_extra_body_copies() {
+    use std::borrow::Cow;
+    use std::io::Cursor;
+
+    use super::codec::{decode_content_encoding_cow, read_http1_response, write_http1_request};
+    use super::url_util::ParsedHttpUrl;
+    use super::{DEFAULT_USER_AGENT, HttpMethod};
+
+    // 1. write_http1_request writes headers + body without mutating/copying body slice.
+    let parsed = ParsedHttpUrl::parse("http://example.org/upload").expect("valid URL");
+    let mut wire = Vec::new();
+    let payload = b"zero-copy-request-payload";
+    write_http1_request(
+        &mut wire,
+        HttpMethod::Post,
+        &parsed,
+        DEFAULT_USER_AGENT,
+        &BTreeMap::new(),
+        Some(payload),
+        1024,
+    )
+    .expect("write_http1_request should succeed");
+    let wire_str = String::from_utf8(wire).expect("valid UTF-8 request");
+    assert!(wire_str.starts_with("POST /upload HTTP/1.1\r\n"));
+    assert!(wire_str.contains("Content-Length: 25\r\n"));
+    assert!(wire_str.ends_with("\r\n\r\nzero-copy-request-payload"));
+
+    // 2. decode_content_encoding_cow borrows input without allocating for `identity`.
+    let raw = b"plain-identity-body";
+    let decoded = decode_content_encoding_cow(raw, "identity", "http://example.org/id", 1024)
+        .expect("identity decode should succeed");
+    assert!(
+        matches!(decoded, Cow::Borrowed(slice) if std::ptr::eq(slice.as_ptr(), raw.as_ptr())),
+        "identity decoding must borrow without copying"
+    );
+
+    // 3. read_http1_response decodes chunked + identity response cleanly.
+    let raw_response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: identity\r\n\r\n5\r\nHello\r\n7\r\n, world\r\n0\r\n\r\n";
+    let (head, body) = read_http1_response(
+        Cursor::new(&raw_response[..]),
+        HttpMethod::Get,
+        "http://example.org/chunked",
+        &HttpFetchLimits::default(),
+    )
+    .expect("chunked identity response should parse");
+    assert_eq!(head.status_code, 200);
+    assert_eq!(body, b"Hello, world");
+}

@@ -1,5 +1,7 @@
 //! Segmented Action Log viewer, error-analysis badge, and JSON/NDJSON export/import UI models.
 
+use std::collections::HashSet;
+
 use browser_core::{
     ActionActorSegment, ActionLogAnalysisReport, ActionLogAnalyzer, ActionLogFileFormat,
     ActionLogFilter, ActionLogFinding, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
@@ -81,6 +83,13 @@ pub struct ActionLogViewerModel {
     /// BCP 47 language tag for assistive technologies (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
+    /// Monotonic store revision reflected by [`Self::entries`].
+    #[serde(default)]
+    synced_revision: u64,
+    /// Monotonic revision incremented whenever [`Self::last_export_payload`] or
+    /// [`Self::last_export_format`] changes.
+    #[serde(default)]
+    export_revision: u64,
 }
 
 impl Default for ActionLogViewerModel {
@@ -98,17 +107,50 @@ impl Default for ActionLogViewerModel {
             last_export_payload: None,
             last_export_format: None,
             lang: default_ui_language(),
+            synced_revision: 0,
+            export_revision: 0,
         }
     }
 }
 
 impl ActionLogViewerModel {
+    /// Returns the store revision currently reflected by [`Self::entries`].
+    #[must_use]
+    pub const fn synced_revision(&self) -> u64 {
+        self.synced_revision
+    }
+
+    /// Returns the monotonic revision of [`Self::last_export_payload`] and
+    /// [`Self::last_export_format`].
+    #[must_use]
+    pub const fn export_revision(&self) -> u64 {
+        self.export_revision
+    }
+
     /// Replaces the displayed entries and immediately refreshes [`Self::analysis_report`].
     pub fn sync_entries(&mut self, entries: Vec<BrowserActionLogEntry>) {
         self.entries = entries;
-        self.selected_entry_ids
-            .retain(|id| self.entries.iter().any(|entry| entry.entry_id == *id));
+        if !self.selected_entry_ids.is_empty() {
+            let retained_ids: HashSet<u64> =
+                self.entries.iter().map(|entry| entry.entry_id).collect();
+            self.selected_entry_ids
+                .retain(|id| retained_ids.contains(id));
+        }
         self.analysis_report = Some(ActionLogAnalyzer::new().analyze(&self.entries));
+    }
+
+    /// Replaces the displayed entries and refreshes [`Self::analysis_report`] when `revision`
+    /// differs from [`Self::synced_revision`] or no analysis report has been computed yet.
+    pub fn sync_entries_with_revision(
+        &mut self,
+        revision: u64,
+        entries: Vec<BrowserActionLogEntry>,
+    ) {
+        if revision == self.synced_revision && self.analysis_report.is_some() {
+            return;
+        }
+        self.synced_revision = revision;
+        self.sync_entries(entries);
     }
 
     /// Toggles visibility for `segment` and returns its new enabled state.
@@ -283,12 +325,28 @@ impl ActionLogViewerModel {
     pub fn record_export(&mut self, format: ActionLogFileFormat, payload: impl Into<String>) {
         self.last_export_format = Some(format);
         self.last_export_payload = Some(payload.into());
+        self.export_revision = self.export_revision.saturating_add(1);
     }
 
     /// Clears any retained export payload preview from the viewer model.
     pub fn clear_last_export(&mut self) {
-        self.last_export_format = None;
-        self.last_export_payload = None;
+        if self.last_export_format.is_some() || self.last_export_payload.is_some() {
+            self.last_export_format = None;
+            self.last_export_payload = None;
+            self.export_revision = self.export_revision.saturating_add(1);
+        }
+    }
+
+    /// Synchronizes [`Self::last_export_payload`] and [`Self::last_export_format`] from `source`
+    /// when its export revision differs from this model's.
+    pub fn sync_export_from(&mut self, source: &Self) {
+        if self.export_revision == source.export_revision {
+            return;
+        }
+        self.last_export_payload
+            .clone_from(&source.last_export_payload);
+        self.last_export_format = source.last_export_format;
+        self.export_revision = source.export_revision;
     }
 
     /// Builds a JSON or NDJSON import command with the given `payload` and [`ImportMode`].
@@ -382,5 +440,119 @@ mod tests {
             }
         );
         assert_eq!(viewer.clear_all_command(), ActionLogCommand::ClearAll);
+    }
+
+    #[test]
+    fn revision_gated_sync_export_revision_serde_compat_and_selection_pruning() {
+        let store = BrowserActionLogStore::new();
+        let e1 = store.record(BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "navigate",
+            "Opened page 1",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        ));
+        let e2 = store.record(BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "click",
+            "Clicked button",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        ));
+
+        let mut viewer = ActionLogViewerModel::default();
+        assert_eq!(viewer.synced_revision(), 0);
+        assert_eq!(viewer.export_revision(), 0);
+
+        // Initial revision-gated sync populates entries and analysis_report.
+        let (rev, entries) = store
+            .snapshot_if_changed(viewer.synced_revision())
+            .expect("initial snapshot");
+        viewer.sync_entries_with_revision(rev, entries);
+        assert_eq!(viewer.synced_revision(), rev);
+        assert_eq!(viewer.entries.len(), 2);
+        assert!(viewer.analysis_report.is_some());
+
+        // Calling sync_entries_with_revision with the same revision skips replacing entries.
+        viewer.sync_entries_with_revision(rev, Vec::new());
+        assert_eq!(
+            viewer.entries.len(),
+            2,
+            "unchanged revision with existing analysis_report must skip work"
+        );
+
+        // Selection pruning retains existing IDs and drops removed IDs in O(N + S).
+        viewer.toggle_select_entry(e1.entry_id);
+        viewer.toggle_select_entry(e2.entry_id);
+        assert_eq!(viewer.selected_entry_ids, vec![e1.entry_id, e2.entry_id]);
+        store.delete_by_ids(&[e1.entry_id]);
+        let (rev2, entries2) = store
+            .snapshot_if_changed(viewer.synced_revision())
+            .expect("post-delete snapshot");
+        viewer.sync_entries_with_revision(rev2, entries2);
+        assert_eq!(viewer.selected_entry_ids, vec![e2.entry_id]);
+
+        // Export revision increments on record_export / clear_last_export and syncs via sync_export_from.
+        let mut dst = ActionLogViewerModel::default();
+        viewer.clear_last_export();
+        assert_eq!(
+            viewer.export_revision(),
+            0,
+            "no-op clear must not bump revision"
+        );
+        viewer.record_export(ActionLogFileFormat::Json, "{\"entries\":[]}");
+        assert_eq!(viewer.export_revision(), 1);
+        dst.sync_export_from(&viewer);
+        assert_eq!(dst.export_revision(), 1);
+        assert_eq!(dst.last_export_format, Some(ActionLogFileFormat::Json));
+        assert_eq!(dst.last_export_payload.as_deref(), Some("{\"entries\":[]}"));
+
+        viewer.clear_last_export();
+        assert_eq!(viewer.export_revision(), 2);
+        dst.sync_export_from(&viewer);
+        assert_eq!(dst.export_revision(), 2);
+        assert!(dst.last_export_payload.is_none());
+        assert!(dst.last_export_format.is_none());
+
+        // Backward-compatible deserialization when revision fields are absent.
+        struct LegacyMapAccess(u8);
+        impl<'de> serde::de::MapAccess<'de> for LegacyMapAccess {
+            type Error = serde::de::value::Error;
+
+            fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+            where
+                K: serde::de::DeserializeSeed<'de>,
+            {
+                let key = match self.0 {
+                    0 => "entries",
+                    1 => "show_human",
+                    2 => "show_ai_agent",
+                    3 => "show_non_agentic_llm",
+                    _ => return Ok(None),
+                };
+                self.0 += 1;
+                seed.deserialize(serde::de::value::StrDeserializer::new(key))
+                    .map(Some)
+            }
+
+            fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+            where
+                V: serde::de::DeserializeSeed<'de>,
+            {
+                match self.0 {
+                    1 => seed.deserialize(serde::de::value::SeqDeserializer::new(
+                        std::iter::empty::<serde::de::value::BoolDeserializer<Self::Error>>(),
+                    )),
+                    2..=4 => seed.deserialize(serde::de::value::BoolDeserializer::new(true)),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let deserialized = ActionLogViewerModel::deserialize(
+            serde::de::value::MapAccessDeserializer::new(LegacyMapAccess(0)),
+        )
+        .expect("legacy serialized model without revision fields must deserialize cleanly");
+        assert_eq!(deserialized.synced_revision(), 0);
+        assert_eq!(deserialized.export_revision(), 0);
     }
 }

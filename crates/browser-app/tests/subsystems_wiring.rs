@@ -545,6 +545,7 @@ fn segmented_action_log_filtering_analysis_deletion_and_export_import() {
         1
     );
 
+    app.sync_action_log_viewer();
     let viewer = app.ui().action_log_viewer();
     assert_eq!(viewer.segment_count(ActionActorSegment::Human), 1);
     assert_eq!(viewer.segment_count(ActionActorSegment::AiAgent), 1);
@@ -594,6 +595,7 @@ fn segmented_action_log_filtering_analysis_deletion_and_export_import() {
     assert_eq!(app.action_log_store().len(), 1);
     assert_eq!(app.clear_all_action_logs(), 1);
     assert!(app.action_log_store().is_empty());
+    app.sync_action_log_viewer();
     assert!(app.ui().action_log_viewer().entries.is_empty());
 
     // Compliance AuditSink must still retain erasure audit entries after clear_all.
@@ -613,6 +615,7 @@ fn segmented_action_log_filtering_analysis_deletion_and_export_import() {
         }
         other => panic!("expected Imported, got {other:?}"),
     }
+    app.sync_action_log_viewer();
     assert_eq!(app.ui().action_log_viewer().entries.len(), 3);
     assert_eq!(e_llm.segment, ActionActorSegment::NonAgenticLlm);
 

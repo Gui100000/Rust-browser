@@ -49,6 +49,7 @@ struct ActionLogStoreState {
     entries: VecDeque<BrowserActionLogEntry>,
     max_entries: usize,
     next_entry_id: u64,
+    revision: u64,
 }
 
 /// Thread-safe, bounded ring-buffer store for segmented browser action logs.
@@ -113,6 +114,7 @@ impl BrowserActionLogStore {
                 entries: VecDeque::with_capacity(max_entries.min(DEFAULT_ACTION_LOG_CAPACITY)),
                 max_entries,
                 next_entry_id: 1,
+                revision: 0,
             }),
         }
     }
@@ -142,6 +144,17 @@ impl BrowserActionLogStore {
         self.len() == 0
     }
 
+    /// Returns the monotonic revision counter for this store.
+    ///
+    /// Starts at `0` and increments on every state-changing mutation.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revision
+    }
+
     /// Records a [`BrowserActionLogEntry`] after redacting all sensitive fields.
     ///
     /// Assigns a monotonic `entry_id` when `entry.entry_id == 0`. Returns the stored,
@@ -165,6 +178,7 @@ impl BrowserActionLogStore {
             }
             guard.entries.push_back(safe_entry.clone());
         }
+        guard.revision = guard.revision.saturating_add(1);
 
         safe_entry
     }
@@ -192,6 +206,7 @@ impl BrowserActionLogStore {
             }
             guard.entries.push_back(safe_entry);
         }
+        guard.revision = guard.revision.saturating_add(1);
     }
 
     /// Looks up a single entry by its `entry_id`.
@@ -210,6 +225,23 @@ impl BrowserActionLogStore {
     pub fn snapshot(&self) -> Vec<BrowserActionLogEntry> {
         let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         guard.entries.iter().cloned().collect()
+    }
+
+    /// Returns the current revision and a point-in-time snapshot of all retained entries
+    /// if the store revision differs from `last_revision`.
+    ///
+    /// Returns `None` in O(1) time without cloning entries when `last_revision` matches
+    /// the current revision.
+    #[must_use]
+    pub fn snapshot_if_changed(
+        &self,
+        last_revision: u64,
+    ) -> Option<(u64, Vec<BrowserActionLogEntry>)> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        if guard.revision == last_revision {
+            return None;
+        }
+        Some((guard.revision, guard.entries.iter().cloned().collect()))
     }
 
     /// Queries entries matching `filter`, applying `offset` and `limit` pagination.
@@ -279,7 +311,11 @@ impl BrowserActionLogStore {
         guard
             .entries
             .retain(|entry| !id_set.contains(&entry.entry_id));
-        before - guard.entries.len()
+        let removed = before - guard.entries.len();
+        if removed > 0 {
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        removed
     }
 
     /// Deletes all entries matching `filter` (ignoring pagination `offset` and `limit`).
@@ -289,7 +325,11 @@ impl BrowserActionLogStore {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let before = guard.entries.len();
         guard.entries.retain(|entry| !filter.matches(entry));
-        before - guard.entries.len()
+        let removed = before - guard.entries.len();
+        if removed > 0 {
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        removed
     }
 
     /// Deletes all retained entries without resetting the monotonic `entry_id` counter.
@@ -299,6 +339,9 @@ impl BrowserActionLogStore {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let removed = guard.entries.len();
         guard.entries.clear();
+        if removed > 0 {
+            guard.revision = guard.revision.saturating_add(1);
+        }
         removed
     }
 
@@ -548,10 +591,119 @@ impl BrowserActionLogStore {
             guard.entries.push_back(safe);
         }
 
+        if imported_count > 0 || replaced_count > 0 {
+            guard.revision = guard.revision.saturating_add(1);
+        }
+
         ImportReport {
             imported_count,
             replaced_count,
             evicted_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    use crate::action_log::{ActionActorSegment, ActionOutcome, ActionSeverity};
+
+    fn sample_entry(segment: ActionActorSegment, action: &str) -> BrowserActionLogEntry {
+        BrowserActionLogEntry::new(
+            segment,
+            action,
+            format!("Executed {action}"),
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+    }
+
+    #[test]
+    fn revision_starts_at_zero_increments_on_mutations_and_ignores_noops() {
+        let store = BrowserActionLogStore::with_capacity(16);
+        assert_eq!(store.revision(), 0);
+        assert!(store.snapshot_if_changed(0).is_none());
+
+        // No-op mutations on empty store must not increment revision.
+        assert_eq!(store.delete_by_ids(&[]), 0);
+        assert_eq!(store.delete_by_ids(&[999]), 0);
+        assert_eq!(store.delete_by_filter(&ActionLogFilter::all()), 0);
+        assert_eq!(store.clear_all(), 0);
+        assert_eq!(store.revision(), 0);
+
+        // record and record_discard strictly increment revision.
+        let e1 = store.record(sample_entry(ActionActorSegment::Human, "navigate"));
+        assert_eq!(store.revision(), 1);
+        store.record_discard(sample_entry(ActionActorSegment::AiAgent, "click"));
+        assert_eq!(store.revision(), 2);
+
+        let (rev, entries) = store
+            .snapshot_if_changed(0)
+            .expect("revision 2 differs from 0");
+        assert_eq!(rev, 2);
+        assert_eq!(entries.len(), 2);
+        assert!(store.snapshot_if_changed(2).is_none());
+
+        // Non-matching deletes do not increment revision.
+        assert_eq!(store.delete_by_ids(&[999]), 0);
+        assert_eq!(
+            store.delete_by_filter(
+                &ActionLogFilter::all().with_segment(ActionActorSegment::NonAgenticLlm)
+            ),
+            0
+        );
+        assert_eq!(store.revision(), 2);
+
+        // Matching delete_by_ids increments revision.
+        assert_eq!(store.delete_by_ids(&[e1.entry_id]), 1);
+        assert_eq!(store.revision(), 3);
+
+        // Matching delete_by_filter increments revision.
+        assert_eq!(
+            store.delete_by_filter(
+                &ActionLogFilter::all().with_segment(ActionActorSegment::AiAgent)
+            ),
+            1
+        );
+        assert_eq!(store.revision(), 4);
+
+        // clear_all on empty store is a no-op; on non-empty store increments revision.
+        assert_eq!(store.clear_all(), 0);
+        assert_eq!(store.revision(), 4);
+        store.record_discard(sample_entry(ActionActorSegment::Human, "reload"));
+        assert_eq!(store.revision(), 5);
+        assert_eq!(store.clear_all(), 1);
+        assert_eq!(store.revision(), 6);
+
+        // Empty append/replace on empty store is a no-op; non-empty import increments revision.
+        let empty_ndjson_report = store
+            .import_ndjson("", ImportMode::Append)
+            .expect("empty NDJSON append");
+        assert_eq!(empty_ndjson_report.imported_count, 0);
+        assert_eq!(store.revision(), 6);
+
+        let empty_replace_report = store
+            .import_ndjson("", ImportMode::Replace)
+            .expect("empty NDJSON replace on empty store");
+        assert_eq!(empty_replace_report.replaced_count, 0);
+        assert_eq!(store.revision(), 6);
+
+        store.record_discard(sample_entry(ActionActorSegment::Human, "export"));
+        assert_eq!(store.revision(), 7);
+        let exported = store
+            .export_ndjson(&ActionLogFilter::all())
+            .expect("export NDJSON");
+        let append_report = store
+            .import_ndjson(&exported, ImportMode::Append)
+            .expect("import NDJSON");
+        assert_eq!(append_report.imported_count, 1);
+        assert_eq!(store.revision(), 8);
+
+        // Empty Replace on non-empty store clears entries and increments revision.
+        let replace_clear = store
+            .import_ndjson("", ImportMode::Replace)
+            .expect("empty Replace clears store");
+        assert_eq!(replace_clear.replaced_count, 2);
+        assert_eq!(store.revision(), 9);
     }
 }

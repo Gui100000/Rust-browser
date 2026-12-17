@@ -800,10 +800,7 @@ fn cli_automatic_and_manual_rollback_restore_binary_and_migrated_profile_snapsho
         let restored_audit = browser_core::RedbAuditSink::open(&audit_path)
             .expect("restored audit.redb must open cleanly");
         assert_eq!(
-            restored_audit
-                .try_snapshot()
-                .expect("audit snapshot")
-                .len(),
+            restored_audit.try_snapshot().expect("audit snapshot").len(),
             1
         );
     }
@@ -874,10 +871,7 @@ fn cli_automatic_and_manual_rollback_restore_binary_and_migrated_profile_snapsho
         let restored_audit = browser_core::RedbAuditSink::open(&audit_path)
             .expect("manually restored audit.redb must open cleanly");
         assert_eq!(
-            restored_audit
-                .try_snapshot()
-                .expect("audit snapshot")
-                .len(),
+            restored_audit.try_snapshot().expect("audit snapshot").len(),
             1
         );
     }

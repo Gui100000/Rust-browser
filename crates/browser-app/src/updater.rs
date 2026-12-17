@@ -2409,14 +2409,23 @@ mod tests {
         fs::write(&exe_path, b"new-v0.2.0").expect("write new exe");
         fs::write(&backup_exe, b"old-v0.1.0").expect("write old exe");
         fs::write(&config_path, b"schema_version = 2\n").expect("write migrated config");
-        fs::write(browser_core::backup_path_for(&config_path), b"schema_version = 1\n")
-            .expect("write config bak");
+        fs::write(
+            browser_core::backup_path_for(&config_path),
+            b"schema_version = 1\n",
+        )
+        .expect("write config bak");
         fs::write(&tabs_path, b"migrated-tabs-v2").expect("write migrated tabs");
-        fs::write(browser_core::backup_path_for(&tabs_path), b"pre-upgrade-tabs-v1")
-            .expect("write tabs bak");
+        fs::write(
+            browser_core::backup_path_for(&tabs_path),
+            b"pre-upgrade-tabs-v1",
+        )
+        .expect("write tabs bak");
         fs::write(&audit_path, b"migrated-audit-v2").expect("write migrated audit");
-        fs::write(browser_core::backup_path_for(&audit_path), b"pre-upgrade-audit-v1")
-            .expect("write audit bak");
+        fs::write(
+            browser_core::backup_path_for(&audit_path),
+            b"pre-upgrade-audit-v1",
+        )
+        .expect("write audit bak");
 
         write_pending_upgrade_marker(
             &marker_path,
@@ -2520,7 +2529,8 @@ mod tests {
 
     #[cfg(feature = "updater")]
     #[test]
-    fn migrated_backup_validation_rejects_traversal_non_sibling_and_symlinks_without_deleting_bak() {
+    fn migrated_backup_validation_rejects_traversal_non_sibling_and_symlinks_without_deleting_bak()
+    {
         let dir = std::env::temp_dir().join(format!(
             "rust-browser-updater-backup-validation-{}",
             std::process::id()
@@ -2560,7 +2570,10 @@ mod tests {
                 backup_path: sym_bak,
             };
             assert!(restore_migrated_state_backups(&[pair]).is_err());
-            assert_eq!(fs::read(&sym_target).expect("target untouched"), b"stay-untouched");
+            assert_eq!(
+                fs::read(&sym_target).expect("target untouched"),
+                b"stay-untouched"
+            );
             assert_eq!(fs::read(&backup).expect("bak untouched"), b"original-bak");
         }
 

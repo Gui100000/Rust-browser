@@ -279,7 +279,8 @@ mod tests {
         use crate::audit::{ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord};
         use crate::taint::TrustLevel;
 
-        const AUDIT_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("audit_sink_meta");
+        const AUDIT_META_TABLE: TableDefinition<&str, u64> =
+            TableDefinition::new("audit_sink_meta");
         const AUDIT_RECORDS_TABLE: TableDefinition<u64, &str> =
             TableDefinition::new("audit_sink_records");
         let mut rec = AuditRecord::new(
@@ -360,11 +361,12 @@ mod tests {
         assert!(backup_path_for(&tabs_path).exists());
 
         // Reopening already-migrated v1 stores produces no new migration backups.
-        let (reopen_res, second_backups) = capture_migration_backups(|| -> Result<(), CoreError> {
-            let _audit = RedbAuditSink::open(&audit_path)?;
-            let _tabs = RedbTabManager::open(&tabs_path, "default")?;
-            Ok(())
-        });
+        let (reopen_res, second_backups) =
+            capture_migration_backups(|| -> Result<(), CoreError> {
+                let _audit = RedbAuditSink::open(&audit_path)?;
+                let _tabs = RedbTabManager::open(&tabs_path, "default")?;
+                Ok(())
+            });
         reopen_res.expect("v1 stores should reopen cleanly");
         assert!(second_backups.is_empty());
 

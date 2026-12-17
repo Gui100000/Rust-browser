@@ -11,7 +11,7 @@ use std::fmt;
 use std::io::Read;
 use std::str::FromStr;
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 pub use semver::Version as UpdateVersion;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,11 @@ pub const MAX_UPDATE_MANIFEST_BYTES: usize = 256 * 1024;
 
 /// Maximum permitted byte length for a raw `update-manifest.json.sig` envelope (16 KiB).
 pub const MAX_UPDATE_SIGNATURE_BYTES: usize = 16 * 1024;
+
+/// Maximum permitted validity window from `now_utc_ms` to `expires_at_utc_ms` (365 days).
+///
+/// Prevents freeze attacks via unbounded far-future expiration deadlines (such as `u64::MAX`).
+pub const MAX_UPDATE_MANIFEST_VALIDITY_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 
 /// Pinned Ed25519 public key entry identified by `key_id` for zero-downtime key rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +325,36 @@ pub fn verify_manifest_signature(
         })
 }
 
+/// Signs raw `manifest_bytes` with a 32-byte Ed25519 secret key seed, returning the lowercase hex
+/// verifying key alongside the detached [`UpdateSignatureEnvelope`].
+pub fn sign_manifest_bytes(
+    signing_key_seed: &[u8; 32],
+    key_id: &str,
+    manifest_bytes: &[u8],
+) -> Result<(String, UpdateSignatureEnvelope), CoreError> {
+    if key_id.trim().is_empty() {
+        return Err(CoreError::ConfigError(
+            "update key_id must not be empty".to_owned(),
+        ));
+    }
+    if manifest_bytes.is_empty() {
+        return Err(CoreError::ConfigError(
+            "update manifest payload must not be empty".to_owned(),
+        ));
+    }
+    let signing = SigningKey::from_bytes(signing_key_seed);
+    let verifying_hex = encode_hex_lower(signing.verifying_key().as_bytes());
+    let _ = parse_verifying_key_hex(&verifying_hex)?;
+    let signature = signing.sign(manifest_bytes);
+    Ok((
+        verifying_hex,
+        UpdateSignatureEnvelope {
+            key_id: key_id.to_owned(),
+            signature_hex: encode_hex_lower(&signature.to_bytes()),
+        },
+    ))
+}
+
 /// Verifies the detached signature, parses `update-manifest.json`, enforces monotonic `semver`
 /// anti-downgrade, expiration, channel, and HTTPS-only [`NavigationPolicy`] checks, and returns
 /// an [`UpdateCheckOutcome`] for `target_triple`.
@@ -392,6 +427,12 @@ pub fn parse_and_verify_manifest(
         )));
     }
 
+    if expires_at.saturating_sub(now_utc_ms) > MAX_UPDATE_MANIFEST_VALIDITY_MS {
+        return Err(CoreError::ConfigError(format!(
+            "update manifest validity window exceeds maximum allowed {MAX_UPDATE_MANIFEST_VALIDITY_MS} ms (expires_at={expires_at}, now={now_utc_ms})"
+        )));
+    }
+
     let installed = Version::parse(current_version.trim()).map_err(|err| {
         CoreError::ConfigError(format!(
             "invalid installed semver '{current_version}': {err}"
@@ -403,6 +444,12 @@ pub fn parse_and_verify_manifest(
             manifest.version
         ))
     })?;
+
+    if expected_channel == UpdateChannel::Stable && !candidate.pre.is_empty() {
+        return Err(CoreError::ConfigError(format!(
+            "prerelease version '{candidate}' is forbidden on the stable update channel"
+        )));
+    }
 
     if candidate < installed {
         return Err(CoreError::ConfigError(format!(
@@ -448,6 +495,14 @@ pub fn parse_and_verify_manifest(
     }
 
     validate_https_update_url(&artifact.url)?;
+
+    let archive_format = artifact.archive_format.trim().to_ascii_lowercase();
+    if !matches!(archive_format.as_str(), "bin" | "bin.gz") {
+        return Err(CoreError::ConfigError(format!(
+            "unsupported update artifact archive_format '{}'; expected 'bin' or 'bin.gz'",
+            artifact.archive_format
+        )));
+    }
 
     if artifact.size_bytes == 0 {
         return Err(CoreError::ConfigError(
@@ -584,7 +639,7 @@ mod tests {
             channel: UpdateChannel::Stable,
             version: version.to_owned(),
             published_at_utc: "2026-12-15T00:00:00Z".to_owned(),
-            expires_at_utc_ms: Some(2_000_000_000_000),
+            expires_at_utc_ms: Some(1_807_776_000_000),
             min_supported_version: Some("0.1.0".to_owned()),
             artifacts,
         };
@@ -919,7 +974,7 @@ mod tests {
         assert!(err.to_string().contains("expires_at_utc_ms"));
 
         // 3. Zero current timestamp (now_utc_ms == 0) must fail closed even for a valid future manifest.
-        let valid_manifest = build_manifest_with_expiry(Some(2_000_000_000_000));
+        let valid_manifest = build_manifest_with_expiry(Some(1_807_776_000_000));
         let valid_sig = sign_manifest(&valid_manifest, "key-v1", &k1);
         let err = parse_and_verify_manifest(
             &valid_manifest,
@@ -932,5 +987,124 @@ mod tests {
         )
         .expect_err("now_utc_ms == 0 must fail closed");
         assert!(err.to_string().contains("non-zero"));
+
+        // 4. Unbounded far-future expiration deadlines must fail closed.
+        let now = 1_800_000_000_000_u64;
+        for too_far in [now + MAX_UPDATE_MANIFEST_VALIDITY_MS + 1, u64::MAX] {
+            let far_manifest = build_manifest_with_expiry(Some(too_far));
+            let far_sig = sign_manifest(&far_manifest, "key-v1", &k1);
+            let err = parse_and_verify_manifest(
+                &far_manifest,
+                &far_sig,
+                &ring,
+                UpdateChannel::Stable,
+                "0.1.0",
+                "x86_64-unknown-linux-gnu",
+                now,
+            )
+            .expect_err("unbounded validity window must fail closed");
+            assert!(err.to_string().contains("validity window"));
+        }
+    }
+
+    #[test]
+    fn rejects_prerelease_on_stable_and_validates_archive_format() {
+        let (k1, k1_hex) = test_keypair(41);
+        let ring = UpdateKeyRing::from_hex_keys([("key-v1", k1_hex)]).expect("ring");
+        let payload = b"channel-and-format-payload";
+        let url = "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/browser-app";
+        let now = 1_800_000_000_000_u64;
+
+        let build_manifest =
+            |channel: UpdateChannel, version: &str, archive_format: &str| -> Vec<u8> {
+                let mut artifacts = BTreeMap::new();
+                artifacts.insert(
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                    UpdateTargetArtifact {
+                        target: "x86_64-unknown-linux-gnu".to_owned(),
+                        url: url.to_owned(),
+                        sha256: sha256_hex(payload),
+                        size_bytes: payload.len() as u64,
+                        archive_format: archive_format.to_owned(),
+                    },
+                );
+                serde_json::to_vec(&UpdateManifest {
+                    schema_version: UPDATE_MANIFEST_SCHEMA_VERSION,
+                    channel,
+                    version: version.to_owned(),
+                    published_at_utc: "2026-12-15T00:00:00Z".to_owned(),
+                    expires_at_utc_ms: Some(now + 90 * 24 * 60 * 60 * 1000),
+                    min_supported_version: Some("0.1.0".to_owned()),
+                    artifacts,
+                })
+                .expect("serialize manifest")
+            };
+
+        // 1. Prerelease version on Stable channel must fail closed.
+        let pre_on_stable = build_manifest(UpdateChannel::Stable, "0.2.0-rc.1", "bin");
+        let pre_on_stable_sig = sign_manifest(&pre_on_stable, "key-v1", &k1);
+        let err = parse_and_verify_manifest(
+            &pre_on_stable,
+            &pre_on_stable_sig,
+            &ring,
+            UpdateChannel::Stable,
+            "0.1.0",
+            "x86_64-unknown-linux-gnu",
+            now,
+        )
+        .expect_err("prerelease version on Stable channel must fail closed");
+        assert!(err.to_string().contains("prerelease"));
+
+        // 2. Prerelease version on Prerelease channel is permitted (with bin.gz).
+        let pre_on_pre = build_manifest(UpdateChannel::Prerelease, "0.2.0-rc.1", "bin.gz");
+        let pre_on_pre_sig = sign_manifest(&pre_on_pre, "key-v1", &k1);
+        let ok = parse_and_verify_manifest(
+            &pre_on_pre,
+            &pre_on_pre_sig,
+            &ring,
+            UpdateChannel::Prerelease,
+            "0.1.0",
+            "x86_64-unknown-linux-gnu",
+            now,
+        )
+        .expect("prerelease version on Prerelease channel should succeed");
+        assert!(matches!(ok, UpdateCheckOutcome::UpdateAvailable(_)));
+
+        // 3. Archive container formats and empty archive_format must fail closed.
+        for bad_fmt in ["tar.gz", "zip", "apk", "", "   ", "tgz", "exe"] {
+            let bad_manifest = build_manifest(UpdateChannel::Stable, "0.2.0", bad_fmt);
+            let bad_sig = sign_manifest(&bad_manifest, "key-v1", &k1);
+            let err = parse_and_verify_manifest(
+                &bad_manifest,
+                &bad_sig,
+                &ring,
+                UpdateChannel::Stable,
+                "0.1.0",
+                "x86_64-unknown-linux-gnu",
+                now,
+            )
+            .expect_err("unsupported archive_format must fail closed");
+            assert!(
+                err.to_string().contains("archive_format"),
+                "unexpected error for '{bad_fmt}': {err}"
+            );
+        }
+
+        // 4. Both `bin` and `bin.gz` are accepted on Stable.
+        for ok_fmt in ["bin", "bin.gz", "BIN.GZ"] {
+            let ok_manifest = build_manifest(UpdateChannel::Stable, "0.2.0", ok_fmt);
+            let ok_sig = sign_manifest(&ok_manifest, "key-v1", &k1);
+            let ok = parse_and_verify_manifest(
+                &ok_manifest,
+                &ok_sig,
+                &ring,
+                UpdateChannel::Stable,
+                "0.1.0",
+                "x86_64-unknown-linux-gnu",
+                now,
+            )
+            .expect("bin and bin.gz should succeed");
+            assert!(matches!(ok, UpdateCheckOutcome::UpdateAvailable(_)));
+        }
     }
 }

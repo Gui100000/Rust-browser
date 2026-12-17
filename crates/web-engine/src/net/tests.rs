@@ -1427,14 +1427,42 @@ fn policy_block_https_downgrades_and_allowed_schemes_control_fetcher_redirects()
         );
     }
 
-    // HTTPS-only policy rejects initial plaintext http:// requests with DisallowedScheme,
-    // even when allow_loopback_for_tests is enabled.
+    // HTTPS-only policy via `with_https_only(true)` rejects initial plaintext http:// requests
+    // AND every HTTPS -> HTTP redirect status code (301/302/303/307/308) before opening a socket,
+    // even if `block_https_downgrades` is false or `allowed_schemes` still contains `"http"`.
+    let https_only_policy = EngineNavigationPolicy::default().with_https_only(true);
+    assert!(https_only_policy.https_only);
+    assert!(!EngineNavigationPolicy::default().https_only);
+    assert!(EngineNavigationPolicy::default().is_scheme_allowed("http"));
+    assert!(!https_only_policy.is_scheme_allowed("http"));
+    assert!(https_only_policy.is_scheme_allowed("https"));
+    assert!(
+        https_only_policy
+            .validate_url("http://example.org/plain")
+            .is_err()
+    );
+    assert!(
+        https_only_policy
+            .validate_url("https://example.org/secure")
+            .is_ok()
+    );
+
     let https_only_fetcher = PureRustHttpFetcher::new()
         .with_allow_loopback_for_tests(true)
         .with_navigation_policy(EngineNavigationPolicy {
-            allowed_schemes: vec!["https".to_owned()],
-            ..EngineNavigationPolicy::default()
+            block_https_downgrades: false,
+            ..EngineNavigationPolicy::default().with_https_only(true)
         });
+    for status in [301u16, 302, 303, 307, 308] {
+        let err = https_only_fetcher
+            .validate_redirect_hop(&https_src, &http_dst, status, false)
+            .expect_err("https_only=true must reject HTTPS -> HTTP redirect");
+        assert!(
+            matches!(err, HttpFetchError::DisallowedScheme { .. }),
+            "expected DisallowedScheme for status {status}, got {err:?}"
+        );
+        assert!(!err.to_string().contains("DST"));
+    }
     for url in [
         "http://example.org/plain?token=SECRET",
         "http://127.0.0.1:8080/local?token=SECRET",

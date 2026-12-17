@@ -48,6 +48,9 @@ pub struct EngineNavigationPolicy {
     /// Blocks `https://` to `http://` downgrade redirects fail-closed (default: `true`).
     #[serde(default = "default_true")]
     pub block_https_downgrades: bool,
+    /// Enforces strict HTTPS-only network URLs and redirects when `true` (default: `false`).
+    #[serde(default)]
+    pub https_only: bool,
     /// Optional explicit allowlisted local directories for `file://` navigation (empty by default).
     #[serde(default)]
     pub allowed_file_roots: Vec<PathBuf>,
@@ -60,6 +63,7 @@ impl Default for EngineNavigationPolicy {
             allow_about_blank: true,
             block_private_networks: true,
             block_https_downgrades: true,
+            https_only: false,
             allowed_file_roots: Vec::new(),
         }
     }
@@ -82,11 +86,21 @@ impl EngineNavigationPolicy {
         self
     }
 
+    /// Configures strict HTTPS-only navigation and redirect enforcement (default: `false`).
+    #[must_use]
+    pub const fn with_https_only(mut self, https_only: bool) -> Self {
+        self.https_only = https_only;
+        self
+    }
+
     /// Returns `true` if `scheme` is an external network scheme (`http` or `https`) permitted by
-    /// [`Self::allowed_schemes`].
+    /// [`Self::allowed_schemes`] and [`Self::https_only`].
     #[must_use]
     pub fn is_scheme_allowed(&self, scheme: &str) -> bool {
         let lower = scheme.to_ascii_lowercase();
+        if self.https_only && lower != "https" {
+            return false;
+        }
         (lower == "http" || lower == "https")
             && self
                 .allowed_schemes
@@ -147,6 +161,10 @@ impl EngineNavigationPolicy {
 
         if scheme == "file" {
             return self.validate_file_url(after_scheme);
+        }
+
+        if self.https_only && scheme == "http" {
+            return Err(Self::blocked("HTTP URLs are blocked by HTTPS-only policy"));
         }
 
         if !self.is_scheme_allowed(&scheme) {

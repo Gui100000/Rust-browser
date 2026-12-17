@@ -44,6 +44,7 @@ pub(crate) fn to_engine_navigation_policy(
         allow_about_blank: policy.allow_about_blank,
         block_private_networks: policy.block_private_networks,
         block_https_downgrades: policy.block_https_downgrades,
+        https_only: false,
         allowed_file_roots: policy.allowed_file_roots.clone(),
     }
 }

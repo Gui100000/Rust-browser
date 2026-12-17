@@ -1,0 +1,146 @@
+name: Post-Merge Orchestrator
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.merge_commit_sha || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  detect-changes:
+    name: Detect Post-Merge Changed Paths
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.merged_by.login == 'github-actions[bot]' &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      merge_sha: ${{ steps.changes.outputs.merge_sha }}
+      run_repo_metadata_sync: ${{ steps.changes.outputs.run_repo_metadata_sync }}
+      run_devcontainer_ci: ${{ steps.changes.outputs.run_devcontainer_ci }}
+    steps:
+      - name: Checkout merge commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Classify changed files on merge commit
+        id: changes
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const mergeSha = pr?.merge_commit_sha || "";
+            if (!mergeSha) {
+              core.setFailed("Merged pull request payload is missing merge_commit_sha.");
+              return;
+            }
+
+            const files = await github.paginate(
+              github.rest.pulls.listFiles,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              }
+            );
+
+            const paths = files.map((f) => f.filename);
+            const repoMetadataPaths = new Set([
+              ".github/repo-metadata.json",
+              ".github/social-preview.png",
+              ".github/social-preview.svg",
+              ".github/workflows/repo-metadata-sync.yml",
+            ]);
+
+            const runRepoMetadataSync = paths.some((p) => repoMetadataPaths.has(p));
+            const runDevcontainerCi = paths.some(
+              (p) =>
+                p.startsWith(".devcontainer/") ||
+                p === "rust-toolchain.toml" ||
+                p === ".github/workflows/devcontainer-ci.yml"
+            );
+
+            core.setOutput("merge_sha", mergeSha);
+            core.setOutput("run_repo_metadata_sync", String(runRepoMetadataSync));
+            core.setOutput("run_devcontainer_ci", String(runDevcontainerCi));
+
+            core.info(
+              `PR #${pr.number} auto-merged by ${pr.merged_by?.login} at ${mergeSha} ` +
+                `(${paths.length} files; repo-metadata-sync=${runRepoMetadataSync}, devcontainer-ci=${runDevcontainerCi}).`
+            );
+
+  alignment-audit:
+    name: Post-Merge Alignment Audit
+    needs: detect-changes
+    if: needs.detect-changes.outputs.merge_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/alignment-audit.yml
+    with:
+      ref: ${{ needs.detect-changes.outputs.merge_sha }}
+
+  docs:
+    name: Post-Merge Docs CI
+    needs: detect-changes
+    if: needs.detect-changes.outputs.merge_sha != ''
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+    with:
+      ref: ${{ needs.detect-changes.outputs.merge_sha }}
+
+  ci:
+    name: Post-Merge CI
+    needs: detect-changes
+    if: needs.detect-changes.outputs.merge_sha != ''
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+      statuses: write
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.detect-changes.outputs.merge_sha }}
+
+  repo-metadata-sync:
+    name: Post-Merge Repo Metadata Sync
+    needs: detect-changes
+    if: >-
+      needs.detect-changes.outputs.merge_sha != '' &&
+      needs.detect-changes.outputs.run_repo_metadata_sync == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/repo-metadata-sync.yml
+    with:
+      ref: ${{ needs.detect-changes.outputs.merge_sha }}
+    secrets: inherit
+
+  devcontainer-ci:
+    name: Post-Merge DevContainer CI
+    needs: detect-changes
+    if: >-
+      needs.detect-changes.outputs.merge_sha != '' &&
+      needs.detect-changes.outputs.run_devcontainer_ci == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/devcontainer-ci.yml
+    with:
+      ref: ${{ needs.detect-changes.outputs.merge_sha }}

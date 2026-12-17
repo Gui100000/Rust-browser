@@ -7,7 +7,15 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Optional Git ref or commit SHA to check out"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -38,6 +46,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -58,6 +68,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Setup pinned Rust toolchain with clippy
         uses: ./.github/actions/setup-rust
@@ -145,6 +157,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Setup pinned Rust toolchain with clippy
         uses: ./.github/actions/setup-rust
@@ -172,6 +186,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Setup pinned Rust toolchain with rustfmt and clippy
         uses: ./.github/actions/setup-rust
@@ -197,6 +213,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -232,6 +250,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Setup pinned Rust toolchain with mobile & ARM64 targets
         uses: ./.github/actions/setup-rust
@@ -265,6 +285,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -286,6 +308,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Run cargo-audit
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
@@ -299,6 +323,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -324,6 +350,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6

@@ -3,15 +3,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{current_utc_timestamp_ms, redact_sensitive_text};
 use crate::browsing::redact_url_query_secrets;
 use crate::error::CoreError;
 use crate::persistence::{
-    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, backup_store_file, migrate_redb_store,
-    open_or_create_redb_database, validate_store_path,
+    MAX_PERSISTED_JSON_BYTES, MAX_PERSISTED_TAB_ROWS, SCHEMA_VERSION_KEY, backup_store_file,
+    migrate_redb_store, open_or_create_redb_database, validate_store_path,
 };
 use crate::tab::{
     ClearBrowsingDataScope, DEFAULT_MAX_TAB_HISTORY_ENTRIES, ErasureReceipt, SessionId,
@@ -421,20 +421,53 @@ impl RedbTabManager {
                         }
                         drop(meta_table);
 
+                        {
+                            let tabs_table = write_txn.open_table(TABS_TABLE).map_err(|err| {
+                                CoreError::ConfigError(format!(
+                                    "failed to open tabs table during migration: {err}"
+                                ))
+                            })?;
+                            let tab_count = tabs_table.len().map_err(|err| {
+                                CoreError::ConfigError(format!(
+                                    "failed to count persisted tabs during migration: {err}"
+                                ))
+                            })?;
+                            if tab_count > MAX_PERSISTED_TAB_ROWS as u64 {
+                                return Err(CoreError::ConfigError(format!(
+                                    "persisted tab count ({tab_count}) exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                                )));
+                            }
+                        }
+
                         let mut history_table =
                             write_txn.open_table(HISTORY_TABLE).map_err(|err| {
                                 CoreError::ConfigError(format!(
                                     "failed to open history table during migration: {err}"
                                 ))
                             })?;
-                        let existing_history: Vec<(u64, String)> = history_table
-                            .iter()
-                            .map_err(|err| {
+                        let history_count = history_table.len().map_err(|err| {
+                            CoreError::ConfigError(format!(
+                                "failed to count persisted history rows during migration: {err}"
+                            ))
+                        })?;
+                        if history_count > MAX_PERSISTED_TAB_ROWS as u64 {
+                            return Err(CoreError::ConfigError(format!(
+                                "persisted history row count ({history_count}) exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                            )));
+                        }
+                        let mut existing_history = Vec::new();
+                        {
+                            let iter = history_table.iter().map_err(|err| {
                                 CoreError::ConfigError(format!(
                                     "failed to iterate history during migration: {err}"
                                 ))
-                            })?
-                            .map(|entry| {
+                            })?;
+                            for entry in iter {
+                                if existing_history.len() >= MAX_PERSISTED_TAB_ROWS {
+                                    return Err(CoreError::ConfigError(format!(
+                                        "persisted history row count exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                                    )));
+                                }
                                 let (k, v) = entry.map_err(|err| {
                                     CoreError::ConfigError(format!(
                                         "failed to read history row during migration: {err}"
@@ -462,9 +495,9 @@ impl RedbTabManager {
                                         k.value()
                                     ))
                                 })?;
-                                Ok((k.value(), encoded))
-                            })
-                            .collect::<Result<Vec<_>, CoreError>>()?;
+                                existing_history.push((k.value(), encoded));
+                            }
+                        }
                         for (tab_key, encoded) in existing_history {
                             history_table
                                 .insert(tab_key, encoded.as_str())
@@ -540,10 +573,23 @@ impl RedbTabManager {
             let mut needs_scrub = false;
             let mut tabs = BTreeMap::new();
             if let Ok(tabs_table) = read_txn.open_table(TABS_TABLE) {
+                let row_count = tabs_table.len().map_err(|err| {
+                    CoreError::ConfigError(format!("failed to count persisted tabs: {err}"))
+                })?;
+                if row_count > MAX_PERSISTED_TAB_ROWS as u64 {
+                    return Err(CoreError::ConfigError(format!(
+                        "persisted tab count ({row_count}) exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                    )));
+                }
                 let iter = tabs_table.iter().map_err(|err| {
                     CoreError::ConfigError(format!("failed to iterate persisted tabs: {err}"))
                 })?;
                 for entry in iter {
+                    if tabs.len() >= MAX_PERSISTED_TAB_ROWS {
+                        return Err(CoreError::ConfigError(format!(
+                            "persisted tab count exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                        )));
+                    }
                     let (key, value) = entry.map_err(|err| {
                         CoreError::ConfigError(format!("failed to read persisted tab row: {err}"))
                     })?;
@@ -565,10 +611,23 @@ impl RedbTabManager {
 
             let mut history = BTreeMap::new();
             if let Ok(history_table) = read_txn.open_table(HISTORY_TABLE) {
+                let row_count = history_table.len().map_err(|err| {
+                    CoreError::ConfigError(format!("failed to count persisted history rows: {err}"))
+                })?;
+                if row_count > MAX_PERSISTED_TAB_ROWS as u64 {
+                    return Err(CoreError::ConfigError(format!(
+                        "persisted history row count ({row_count}) exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                    )));
+                }
                 let iter = history_table.iter().map_err(|err| {
                     CoreError::ConfigError(format!("failed to iterate persisted history: {err}"))
                 })?;
                 for entry in iter {
+                    if history.len() >= MAX_PERSISTED_TAB_ROWS {
+                        return Err(CoreError::ConfigError(format!(
+                            "persisted history row count exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                        )));
+                    }
                     let (key, value) = entry.map_err(|err| {
                         CoreError::ConfigError(format!(
                             "failed to read persisted history row: {err}"
@@ -744,6 +803,18 @@ impl RedbTabManager {
         tabs: &BTreeMap<TabId, TabSummary>,
         history: &BTreeMap<TabId, PersistedHistoryStack>,
     ) -> Result<(), CoreError> {
+        if tabs.len() > MAX_PERSISTED_TAB_ROWS {
+            return Err(CoreError::ConfigError(format!(
+                "persisted tab count ({}) exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})",
+                tabs.len()
+            )));
+        }
+        if history.len() > MAX_PERSISTED_TAB_ROWS {
+            return Err(CoreError::ConfigError(format!(
+                "persisted history row count ({}) exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})",
+                history.len()
+            )));
+        }
         let encoded_meta = serde_json::to_string(meta).map_err(|err| {
             CoreError::ConfigError(format!("failed to encode tab session metadata: {err}"))
         })?;
@@ -848,6 +919,11 @@ impl RedbTabManager {
         parent_id: Option<TabId>,
         initial_url: impl Into<String>,
     ) -> Result<TabId, CoreError> {
+        if self.tabs.len() >= MAX_PERSISTED_TAB_ROWS {
+            return Err(CoreError::ConfigError(format!(
+                "open tab count reached maximum allowed limit ({MAX_PERSISTED_TAB_ROWS})"
+            )));
+        }
         let raw_url = initial_url.into();
         let validated = self.navigation_policy.validate_url(&raw_url)?;
         let url = validated.into_inner();
@@ -1714,5 +1790,153 @@ mod tests {
         drop(reopened);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tab_store_enforces_max_persisted_tab_rows_on_open_migration_and_insert() {
+        let over_cap = (MAX_PERSISTED_TAB_ROWS + 1) as u64;
+
+        // 1. Over-cap TABS_TABLE fails closed on open.
+        let tabs_cap_path = temp_db_path("tabs-row-cap");
+        let _ = std::fs::remove_file(&tabs_cap_path);
+        {
+            let db = Database::create(&tabs_cap_path).expect("create db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta");
+                let ver = TAB_STORE_SCHEMA_VERSION.to_string();
+                meta.insert(SCHEMA_VERSION_KEY, ver.as_str()).expect("ver");
+                let meta_json = format!(
+                    r#"{{"schema_version":1,"base_session_id":"cap-sess","session_generation":0,"session_id":"cap-sess","next_id":{},"active_tab_id":1,"max_history_per_tab":64}}"#,
+                    over_cap + 1
+                );
+                meta.insert(META_STATE_KEY, meta_json.as_str())
+                    .expect("meta");
+                let mut tabs = write_txn.open_table(TABS_TABLE).expect("tabs");
+                for id in 1..=over_cap {
+                    let row = format!(
+                        r#"{{"id":{id},"url":"https://example.org/{id}","title":"T{id}","state":"ready","active":false}}"#
+                    );
+                    tabs.insert(id, row.as_str()).expect("insert tab");
+                }
+            }
+            write_txn.commit().expect("commit");
+        }
+        let err = RedbTabManager::open(&tabs_cap_path, "ignored")
+            .expect_err("open must fail closed above MAX_PERSISTED_TAB_ROWS tabs");
+        assert!(matches!(err, CoreError::ConfigError(_)));
+        assert!(err.to_string().contains("maximum allowed rows"));
+        let _ = std::fs::remove_file(&tabs_cap_path);
+
+        // 2. Over-cap HISTORY_TABLE fails closed on open.
+        let hist_cap_path = temp_db_path("hist-row-cap");
+        let _ = std::fs::remove_file(&hist_cap_path);
+        {
+            let db = Database::create(&hist_cap_path).expect("create db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta");
+                let ver = TAB_STORE_SCHEMA_VERSION.to_string();
+                meta.insert(SCHEMA_VERSION_KEY, ver.as_str()).expect("ver");
+                let meta_json = format!(
+                    r#"{{"schema_version":1,"base_session_id":"cap-sess","session_generation":0,"session_id":"cap-sess","next_id":{},"active_tab_id":null,"max_history_per_tab":64}}"#,
+                    over_cap + 1
+                );
+                meta.insert(META_STATE_KEY, meta_json.as_str())
+                    .expect("meta");
+                let mut history = write_txn.open_table(HISTORY_TABLE).expect("history");
+                for id in 1..=over_cap {
+                    let row = r#"{"schema_version":1,"entries":[],"current_index":0}"#;
+                    history.insert(id, row).expect("insert history");
+                }
+            }
+            write_txn.commit().expect("commit");
+        }
+        let err = RedbTabManager::open(&hist_cap_path, "ignored")
+            .expect_err("open must fail closed above MAX_PERSISTED_TAB_ROWS history rows");
+        assert!(matches!(err, CoreError::ConfigError(_)));
+        assert!(err.to_string().contains("maximum allowed rows"));
+        let _ = std::fs::remove_file(&hist_cap_path);
+
+        // 3. Over-cap v0 migration fails closed.
+        let v0_cap_path = temp_db_path("v0-row-cap");
+        let v0_backup = crate::config_store::backup_path_for(&v0_cap_path);
+        let _ = std::fs::remove_file(&v0_cap_path);
+        let _ = std::fs::remove_file(&v0_backup);
+        {
+            let db = Database::create(&v0_cap_path).expect("create v0 db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta");
+                let meta_json = format!(
+                    r#"{{"base_session_id":"v0-cap","session_generation":0,"session_id":"v0-cap","next_id":{},"active_tab_id":null,"max_history_per_tab":64}}"#,
+                    over_cap + 1
+                );
+                meta.insert(META_STATE_KEY, meta_json.as_str())
+                    .expect("meta");
+                let mut history = write_txn.open_table(HISTORY_TABLE).expect("history");
+                for id in 1..=over_cap {
+                    let row = r#"{"entries":[],"current_index":0}"#;
+                    history.insert(id, row).expect("insert v0 history");
+                }
+            }
+            write_txn.commit().expect("commit v0");
+        }
+        let err = RedbTabManager::open(&v0_cap_path, "ignored")
+            .expect_err("v0 migration must fail closed above MAX_PERSISTED_TAB_ROWS");
+        assert!(matches!(err, CoreError::ConfigError(_)));
+        assert!(err.to_string().contains("maximum allowed rows"));
+        let _ = std::fs::remove_file(&v0_cap_path);
+        let _ = std::fs::remove_file(&v0_backup);
+
+        // 4. At-cap store opens cleanly, rejects insert_tab, and allows insert after closing one tab.
+        let at_cap_path = temp_db_path("at-cap-insert");
+        let _ = std::fs::remove_file(&at_cap_path);
+        let cap = MAX_PERSISTED_TAB_ROWS as u64;
+        {
+            let db = Database::create(&at_cap_path).expect("create at-cap db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta");
+                let ver = TAB_STORE_SCHEMA_VERSION.to_string();
+                meta.insert(SCHEMA_VERSION_KEY, ver.as_str()).expect("ver");
+                let meta_json = format!(
+                    r#"{{"schema_version":1,"base_session_id":"at-cap","session_generation":0,"session_id":"at-cap","next_id":{},"active_tab_id":1,"max_history_per_tab":64}}"#,
+                    cap + 1
+                );
+                meta.insert(META_STATE_KEY, meta_json.as_str())
+                    .expect("meta");
+                let mut tabs = write_txn.open_table(TABS_TABLE).expect("tabs");
+                let mut history = write_txn.open_table(HISTORY_TABLE).expect("history");
+                for id in 1..=cap {
+                    let tab_row = format!(
+                        r#"{{"id":{id},"url":"https://example.org/{id}","title":"T{id}","state":"ready","active":{}}}"#,
+                        id == 1
+                    );
+                    tabs.insert(id, tab_row.as_str()).expect("insert tab");
+                    let hist_row = r#"{"schema_version":1,"entries":[],"current_index":0}"#;
+                    history.insert(id, hist_row).expect("insert history");
+                }
+            }
+            write_txn.commit().expect("commit at-cap");
+        }
+
+        let mut mgr = RedbTabManager::open(&at_cap_path, "ignored").expect("open at-cap store");
+        assert_eq!(mgr.list_tabs().len(), MAX_PERSISTED_TAB_ROWS);
+        let err = mgr
+            .create_tab("https://example.org/overflow")
+            .expect_err("create_tab must fail closed at MAX_PERSISTED_TAB_ROWS");
+        assert!(matches!(err, CoreError::ConfigError(_)));
+        assert!(err.to_string().contains("maximum allowed limit"));
+
+        mgr.close_tab(TabId(1)).expect("close one tab");
+        let new_id = mgr
+            .create_tab("https://example.org/replacement")
+            .expect("create_tab succeeds below cap");
+        assert_eq!(new_id, TabId(cap + 1));
+        assert_eq!(mgr.list_tabs().len(), MAX_PERSISTED_TAB_ROWS);
+
+        drop(mgr);
+        let _ = std::fs::remove_file(&at_cap_path);
     }
 }

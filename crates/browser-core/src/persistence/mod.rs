@@ -25,6 +25,12 @@ pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// Maximum permitted byte length for a single serialized JSON value stored in `redb`.
 pub const MAX_PERSISTED_JSON_BYTES: usize = 1024 * 1024;
 
+/// Maximum number of persisted audit rows loaded or migrated from `redb` in a single operation.
+pub const MAX_PERSISTED_AUDIT_ROWS: usize = 65_536;
+
+/// Maximum number of persisted tab or history rows loaded, migrated, or stored in `redb`.
+pub const MAX_PERSISTED_TAB_ROWS: usize = 4_096;
+
 /// Opens or creates a `redb` [`Database`] at `path` with owner-only (`0600`) Unix permissions.
 ///
 /// Delegates file opening and descriptor-level permission hardening to

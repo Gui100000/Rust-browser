@@ -1,0 +1,536 @@
+//! Process-isolated Pure-Rust JavaScript runtime (`SubprocessJsRuntime`) and worker stdio loop.
+
+use std::fmt;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::boa_worker::{BoaContextEngine, BoaJsRuntime};
+use super::protocol::{
+    MAX_IPC_FRAME_BYTES, WorkerRequest, WorkerResponse, read_frame, write_frame,
+};
+use super::{JsExecutionLimits, JsPageContext, JsRuntime, validate_script};
+use crate::backend::{EngineError, MutationJournal};
+
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Configuration for launching a process-isolated [`SubprocessJsRuntime`] worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubprocessJsWorkerConfig {
+    /// Path to the worker executable (for example `browser-app`).
+    pub worker_executable: PathBuf,
+    /// Arguments passed to the worker executable (defaults to `["--js-worker"]`).
+    pub worker_args: Vec<String>,
+    /// Deterministic execution limits enforced by both host watchdog and worker VM.
+    pub limits: JsExecutionLimits,
+}
+
+impl SubprocessJsWorkerConfig {
+    /// Creates a new [`SubprocessJsWorkerConfig`] targeting `worker_executable` with `--js-worker`.
+    #[must_use]
+    pub fn new(worker_executable: PathBuf, limits: JsExecutionLimits) -> Self {
+        Self {
+            worker_executable,
+            worker_args: vec!["--js-worker".to_owned()],
+            limits: limits.clamped(),
+        }
+    }
+}
+
+/// Runs the Pure-Rust `boa_engine` worker loop over arbitrary `reader` and `writer` streams.
+///
+/// Exchanges length-prefixed `serde_json` `WorkerRequest` and `WorkerResponse` frames until
+/// `WorkerRequest::Shutdown` or clean `EOF` is received.
+pub fn run_js_worker_loop<R: Read, W: Write>(reader: R, writer: W) -> io::Result<()> {
+    let mut reader = BufReader::new(reader);
+    let mut writer = BufWriter::new(writer);
+    let mut engine: Option<BoaContextEngine> = None;
+
+    while let Some(request) = read_frame::<_, WorkerRequest>(&mut reader, MAX_IPC_FRAME_BYTES)? {
+        match request {
+            WorkerRequest::Init { limits } => match BoaContextEngine::new(limits) {
+                Ok(fresh) => {
+                    engine = Some(fresh);
+                    write_frame(&mut writer, &WorkerResponse::Ack, MAX_IPC_FRAME_BYTES)?;
+                }
+                Err(err) => {
+                    write_frame(
+                        &mut writer,
+                        &WorkerResponse::Error {
+                            message: err.to_string(),
+                        },
+                        MAX_IPC_FRAME_BYTES,
+                    )?;
+                }
+            },
+            WorkerRequest::Eval { script, page } => {
+                let eng = match engine.as_mut() {
+                    Some(existing) => existing,
+                    None => match BoaContextEngine::new(JsExecutionLimits::default()) {
+                        Ok(fresh) => engine.insert(fresh),
+                        Err(err) => {
+                            write_frame(
+                                &mut writer,
+                                &WorkerResponse::Error {
+                                    message: err.to_string(),
+                                },
+                                MAX_IPC_FRAME_BYTES,
+                            )?;
+                            continue;
+                        }
+                    },
+                };
+                let response = match eng.eval(&script, &page) {
+                    Ok(output) => WorkerResponse::EvalResult { output },
+                    Err(err) => WorkerResponse::Error {
+                        message: err.to_string(),
+                    },
+                };
+                write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
+            }
+            WorkerRequest::EvalWithJournal { script, page } => {
+                let eng = match engine.as_mut() {
+                    Some(existing) => existing,
+                    None => match BoaContextEngine::new(JsExecutionLimits::default()) {
+                        Ok(fresh) => engine.insert(fresh),
+                        Err(err) => {
+                            write_frame(
+                                &mut writer,
+                                &WorkerResponse::Error {
+                                    message: err.to_string(),
+                                },
+                                MAX_IPC_FRAME_BYTES,
+                            )?;
+                            continue;
+                        }
+                    },
+                };
+                let response = match eng.eval_with_mutations(&script, &page) {
+                    Ok((output, mutations)) => {
+                        WorkerResponse::EvalWithJournalResult { output, mutations }
+                    }
+                    Err(err) => WorkerResponse::Error {
+                        message: err.to_string(),
+                    },
+                };
+                write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
+            }
+            WorkerRequest::Reset => {
+                let response = match engine.as_mut() {
+                    Some(existing) => match existing.reset() {
+                        Ok(()) => WorkerResponse::Ack,
+                        Err(err) => WorkerResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    None => WorkerResponse::Ack,
+                };
+                write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
+            }
+            WorkerRequest::Shutdown => {
+                let _ = write_frame(&mut writer, &WorkerResponse::Ack, MAX_IPC_FRAME_BYTES);
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Runs the Pure-Rust `boa_engine` worker loop over process `stdin` and `stdout`.
+pub fn run_js_worker_stdio() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_js_worker_loop(stdin.lock(), stdout.lock())
+}
+
+struct ActiveWorker {
+    child: Child,
+    stdin: BufWriter<ChildStdin>,
+    response_rx: Receiver<io::Result<Option<WorkerResponse>>>,
+    reader_thread: Option<JoinHandle<()>>,
+}
+
+impl ActiveWorker {
+    fn terminate(mut self) {
+        drop(self.stdin);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Process-isolated Pure-Rust JavaScript runtime executing `boa_engine` in a child worker process.
+///
+/// Communicates over length-prefixed `serde_json` frames on `stdin`/`stdout`, enforces wall-clock
+/// timeouts and Linux `/proc/<pid>/status` resident memory limits from the host watchdog, strips
+/// host environment variables via `Command::env_clear()`, and lazily respawns a clean worker after
+/// any crash, OOM kill, timeout, or IPC framing error.
+pub struct SubprocessJsRuntime {
+    config: SubprocessJsWorkerConfig,
+    worker: Mutex<Option<ActiveWorker>>,
+}
+
+impl fmt::Debug for SubprocessJsRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active = self
+            .worker
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        f.debug_struct("SubprocessJsRuntime")
+            .field("config", &self.config)
+            .field("worker_active", &active)
+            .finish()
+    }
+}
+
+impl SubprocessJsRuntime {
+    /// Creates a new [`SubprocessJsRuntime`] with the given [`SubprocessJsWorkerConfig`].
+    ///
+    /// The child worker process is spawned lazily on the first evaluation or reset call.
+    #[must_use]
+    pub fn new(mut config: SubprocessJsWorkerConfig) -> Self {
+        config.limits = config.limits.clamped();
+        Self {
+            config,
+            worker: Mutex::new(None),
+        }
+    }
+
+    /// Creates a [`SubprocessJsRuntime`] for an explicit worker executable, arguments, and limits.
+    #[must_use]
+    pub fn with_worker_command<I, S>(
+        worker_executable: PathBuf,
+        worker_args: I,
+        limits: JsExecutionLimits,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::new(SubprocessJsWorkerConfig {
+            worker_executable,
+            worker_args: worker_args.into_iter().map(Into::into).collect(),
+            limits: limits.clamped(),
+        })
+    }
+
+    /// Creates a [`SubprocessJsRuntime`] when running on desktop with a valid worker executable,
+    /// or automatically falls back to the hardened in-process [`BoaJsRuntime`] on mobile targets
+    /// (`Android`/`iOS`) or environments without an available worker binary.
+    #[must_use]
+    pub fn new_or_fallback(
+        worker_executable: Option<PathBuf>,
+        limits: JsExecutionLimits,
+    ) -> Box<dyn JsRuntime> {
+        let clamped = limits.clamped();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = worker_executable;
+            Box::new(BoaJsRuntime::with_limits(clamped))
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if let Some(exe) = worker_executable.filter(|p| p.is_file()) {
+                Box::new(Self::new(SubprocessJsWorkerConfig::new(exe, clamped)))
+            } else {
+                Box::new(BoaJsRuntime::with_limits(clamped))
+            }
+        }
+    }
+
+    /// Returns the active [`JsExecutionLimits`] enforced by this runtime.
+    #[must_use]
+    pub const fn limits(&self) -> JsExecutionLimits {
+        self.config.limits
+    }
+
+    /// Returns the PID of the currently active child worker process, if one is running.
+    #[must_use]
+    pub fn active_worker_pid(&self) -> Option<u32> {
+        self.worker
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|w| w.child.id()))
+    }
+
+    fn spawn_child(&self) -> Result<ActiveWorker, EngineError> {
+        let mut cmd = Command::new(&self.config.worker_executable);
+        cmd.args(&self.config.worker_args)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            for key in ["SYSTEMROOT", "WINDIR"] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            EngineError::ScriptError(format!(
+                "failed to spawn JS worker '{}': {err}",
+                self.config.worker_executable.display()
+            ))
+        })?;
+
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(EngineError::ScriptError(
+                "JS worker stdin pipe unavailable".to_owned(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(EngineError::ScriptError(
+                "JS worker stdout pipe unavailable".to_owned(),
+            ));
+        };
+
+        let (response_tx, response_rx) =
+            mpsc::sync_channel::<io::Result<Option<WorkerResponse>>>(1);
+        let reader_thread = thread::Builder::new()
+            .name("js-worker-ipc-reader".to_owned())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let frame = read_frame::<_, WorkerResponse>(&mut reader, MAX_IPC_FRAME_BYTES);
+                    let should_stop = match &frame {
+                        Ok(Some(_)) => false,
+                        Ok(None) | Err(_) => true,
+                    };
+                    if response_tx.send(frame).is_err() || should_stop {
+                        break;
+                    }
+                }
+            })
+            .map_err(|err| {
+                let _ = child.kill();
+                let _ = child.wait();
+                EngineError::ScriptError(format!("failed to spawn JS worker reader thread: {err}"))
+            })?;
+
+        let mut active = ActiveWorker {
+            child,
+            stdin: BufWriter::new(stdin),
+            response_rx,
+            reader_thread: Some(reader_thread),
+        };
+
+        let init_req = WorkerRequest::Init {
+            limits: self.config.limits,
+        };
+        match self.exchange_on_worker(&mut active, &init_req) {
+            Ok(WorkerResponse::Ack) => Ok(active),
+            Ok(WorkerResponse::Error { message }) => {
+                active.terminate();
+                Err(EngineError::ScriptError(format!(
+                    "JS worker initialization failed: {message}"
+                )))
+            }
+            Ok(_) => {
+                active.terminate();
+                Err(EngineError::ScriptError(
+                    "JS worker returned unexpected initialization response".to_owned(),
+                ))
+            }
+            Err(err) => {
+                active.terminate();
+                Err(err)
+            }
+        }
+    }
+
+    fn exchange_on_worker(
+        &self,
+        worker: &mut ActiveWorker,
+        request: &WorkerRequest,
+    ) -> Result<WorkerResponse, EngineError> {
+        if let Err(err) = write_frame(&mut worker.stdin, request, MAX_IPC_FRAME_BYTES) {
+            return Err(EngineError::ScriptError(format!(
+                "JS worker IPC write failed: {err}"
+            )));
+        }
+
+        let deadline =
+            Instant::now() + Duration::from_millis(self.config.limits.execution_timeout_ms);
+        let pid = worker.child.id();
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(EngineError::ScriptError(format!(
+                    "JavaScript worker timed out after {} ms",
+                    self.config.limits.execution_timeout_ms
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_slice = remaining.min(WATCHDOG_POLL_INTERVAL);
+
+            match worker.response_rx.recv_timeout(wait_slice) {
+                Ok(Ok(Some(response))) => return Ok(response),
+                Ok(Ok(None)) => {
+                    return Err(EngineError::ScriptError(
+                        "JavaScript worker process exited unexpectedly".to_owned(),
+                    ));
+                }
+                Ok(Err(err)) => {
+                    return Err(EngineError::ScriptError(format!(
+                        "JavaScript worker IPC framing error: {err}"
+                    )));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(EngineError::ScriptError(
+                        "JavaScript worker process disconnected".to_owned(),
+                    ));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(rss_bytes) = read_process_rss_bytes(pid)
+                        && rss_bytes > self.config.limits.max_heap_bytes
+                    {
+                        return Err(EngineError::ScriptError(format!(
+                            "JavaScript worker exceeded memory limit ({rss_bytes} bytes > {} bytes)",
+                            self.config.limits.max_heap_bytes
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_request(&self, request: &WorkerRequest) -> Result<WorkerResponse, EngineError> {
+        let mut guard = self.worker.lock().map_err(|_| {
+            EngineError::ScriptError("JavaScript subprocess worker mutex poisoned".to_owned())
+        })?;
+
+        if guard.is_none() {
+            *guard = Some(self.spawn_child()?);
+        }
+
+        let Some(active) = guard.as_mut() else {
+            return Err(EngineError::ScriptError(
+                "JavaScript worker process unavailable".to_owned(),
+            ));
+        };
+
+        let result = self.exchange_on_worker(active, request);
+        if result.is_err()
+            && let Some(dead) = guard.take()
+        {
+            dead.terminate();
+        }
+        result
+    }
+}
+
+impl Drop for SubprocessJsRuntime {
+    fn drop(&mut self) {
+        let mut guard = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = guard.take() {
+            active.terminate();
+        }
+    }
+}
+
+impl JsRuntime for SubprocessJsRuntime {
+    fn eval(&mut self, script: &str, page: &JsPageContext) -> Result<String, EngineError> {
+        validate_script(script, self.config.limits)?;
+
+        let response = self.send_request(&WorkerRequest::Eval {
+            script: script.to_owned(),
+            page: page.clone(),
+        })?;
+
+        match response {
+            WorkerResponse::EvalResult { output } => Ok(output),
+            WorkerResponse::Error { message } => Err(EngineError::ScriptError(message)),
+            _ => {
+                if let Ok(mut guard) = self.worker.lock()
+                    && let Some(dead) = guard.take()
+                {
+                    dead.terminate();
+                }
+                Err(EngineError::ScriptError(
+                    "JavaScript worker returned unexpected response for Eval".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn eval_with_journal(
+        &mut self,
+        script: &str,
+        page: &JsPageContext,
+        journal: &mut dyn MutationJournal,
+    ) -> Result<String, EngineError> {
+        validate_script(script, self.config.limits)?;
+
+        let response = self.send_request(&WorkerRequest::EvalWithJournal {
+            script: script.to_owned(),
+            page: page.clone(),
+        })?;
+
+        match response {
+            WorkerResponse::EvalWithJournalResult { output, mutations } => {
+                for mutation in mutations {
+                    journal.record(mutation);
+                }
+                Ok(output)
+            }
+            WorkerResponse::Error { message } => Err(EngineError::ScriptError(message)),
+            _ => {
+                if let Ok(mut guard) = self.worker.lock()
+                    && let Some(dead) = guard.take()
+                {
+                    dead.terminate();
+                }
+                Err(EngineError::ScriptError(
+                    "JavaScript worker returned unexpected response for EvalWithJournal".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        let _ = self.send_request(&WorkerRequest::Reset);
+    }
+}
+
+/// Parses `VmRSS:` in bytes from Linux `/proc/<pid>/status` content.
+pub(super) fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<usize> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb_str = rest.split_whitespace().next()?;
+            let kb = kb_str.parse::<usize>().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_rss_bytes(pid: u32) -> Option<usize> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_proc_status_vm_rss_bytes(&status)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_process_rss_bytes(_pid: u32) -> Option<usize> {
+    None
+}

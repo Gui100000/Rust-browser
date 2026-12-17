@@ -178,6 +178,7 @@ fn feature_js_boa_runtime_evaluates_and_enforces_limits() {
         stack_size_limit: 256,
         backtrace_limit: 8,
         max_script_bytes: 128,
+        ..JsExecutionLimits::default()
     });
     let ctx = JsPageContext {
         url: "https://app.example.org".to_owned(),
@@ -373,6 +374,7 @@ fn fuzz_boa_js_runtime_adversarial_scripts_no_panics() {
         stack_size_limit: 256,
         backtrace_limit: 8,
         max_script_bytes: 256,
+        ..JsExecutionLimits::default()
     });
     let fragments = [
         "1 + 2",

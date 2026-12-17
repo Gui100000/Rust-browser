@@ -58,6 +58,7 @@ Options:
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
   --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787)
   --remote-debugging-port <PORT>     Serve loopback CDP discovery & WebSocket on 127.0.0.1:<PORT> (1..=65535)
+  --js-worker                        Run the isolated Pure-Rust boa_engine JS worker loop over stdin/stdout
   --terminal-workdir <PATH>          Opt-in desktop HITL terminal allowlisted working directory (requires desktop-profiles)
   --check-update                     Check for a signed update manifest on the selected channel (requires updater,net)
   --apply-update                     Download, verify, stage, and atomically apply a signed desktop update (requires updater,net)
@@ -249,6 +250,7 @@ struct CliOptions {
     mcp_framing: JsonRpcFraming,
     mcp_http: Option<SocketAddr>,
     remote_debugging_port: Option<u16>,
+    js_worker: bool,
     terminal_workdir: Option<PathBuf>,
 }
 
@@ -273,6 +275,7 @@ impl CliOptions {
         let mut mcp_framing = JsonRpcFraming::AutoDetect;
         let mut mcp_http: Option<SocketAddr> = None;
         let mut remote_debugging_port: Option<u16> = None;
+        let mut js_worker = false;
         let mut terminal_workdir: Option<PathBuf> = None;
 
         let mut iter = args.into_iter();
@@ -319,6 +322,7 @@ impl CliOptions {
                 "--apply-update" => apply_update = true,
                 "--rollback-update" => rollback_update = true,
                 "--mcp-stdio" => mcp_stdio = true,
+                "--js-worker" => js_worker = true,
                 "--profile-dir" => {
                     let Some(next) = iter.next() else {
                         return Err(
@@ -388,6 +392,13 @@ impl CliOptions {
             );
         }
 
+        if js_worker && (mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some()) {
+            return Err(
+                "--js-worker cannot be combined with --mcp-stdio, --mcp-http, or --remote-debugging-port"
+                    .to_owned(),
+            );
+        }
+
         if mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some() {
             mode = ExecutionMode::Headless;
             mode_explicit = true;
@@ -409,6 +420,7 @@ impl CliOptions {
             mcp_framing,
             mcp_http,
             remote_debugging_port,
+            js_worker,
             terminal_workdir,
         })
     }
@@ -639,6 +651,28 @@ fn main() -> ExitCode {
     if options.show_version {
         println!("{}", updater::format_version_banner());
         return ExitCode::SUCCESS;
+    }
+
+    if options.js_worker {
+        #[cfg(all(feature = "js", not(any(target_os = "android", target_os = "ios"))))]
+        {
+            return match web_engine::js::run_js_worker_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("Rust-browser JS worker error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+
+        #[cfg(not(all(feature = "js", not(any(target_os = "android", target_os = "ios")))))]
+        {
+            eprintln!(
+                "Rust-browser JS worker mode is unavailable because the `js` feature is disabled or this host target is mobile."
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     if options.rollback_update {
@@ -961,9 +995,20 @@ mod tests {
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: None,
                 remote_debugging_port: None,
+                js_worker: false,
                 terminal_workdir: None,
             })
         );
+    }
+
+    #[test]
+    fn cli_options_parse_js_worker_flag_and_reject_transport_conflicts() {
+        let parsed = CliOptions::from_args(["--js-worker"]).expect("--js-worker should parse");
+        assert!(parsed.js_worker);
+        assert!(CLI_USAGE.contains("--js-worker"));
+        assert!(CliOptions::from_args(["--js-worker", "--mcp-stdio"]).is_err());
+        assert!(CliOptions::from_args(["--js-worker", "--mcp-http", "127.0.0.1:8787"]).is_err());
+        assert!(CliOptions::from_args(["--js-worker", "--remote-debugging-port", "9222"]).is_err());
     }
 
     #[test]
@@ -1068,6 +1113,7 @@ mod tests {
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: None,
                 remote_debugging_port: None,
+                js_worker: false,
                 terminal_workdir: None,
             })
         );
@@ -1092,6 +1138,7 @@ mod tests {
                 mcp_framing: JsonRpcFraming::NewlineDelimited,
                 mcp_http: None,
                 remote_debugging_port: None,
+                js_worker: false,
                 terminal_workdir: None,
             })
         );
@@ -1116,6 +1163,7 @@ mod tests {
                 mcp_framing: JsonRpcFraming::ContentLength,
                 mcp_http: None,
                 remote_debugging_port: None,
+                js_worker: false,
                 terminal_workdir: None,
             })
         );
@@ -1192,6 +1240,7 @@ mod tests {
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: Some("127.0.0.1:8787".parse().expect("valid loopback addr")),
                 remote_debugging_port: Some(9222),
+                js_worker: false,
                 terminal_workdir: None,
             })
         );

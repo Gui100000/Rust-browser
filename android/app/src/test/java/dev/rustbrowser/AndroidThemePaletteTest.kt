@@ -1,0 +1,181 @@
+package dev.rustbrowser
+
+import android.content.res.Configuration
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.pow
+
+class AndroidThemePaletteTest {
+
+    private fun srgbChannelToLinear(channel: Int): Double {
+        val normalized = (channel and 0xFF) / 255.0
+        return if (normalized <= 0.04045) {
+            normalized / 12.92
+        } else {
+            ((normalized + 0.055) / 1.055).pow(2.4)
+        }
+    }
+
+    private fun relativeLuminance(argb: Int): Double {
+        val r = srgbChannelToLinear((argb shr 16) and 0xFF)
+        val g = srgbChannelToLinear((argb shr 8) and 0xFF)
+        val b = srgbChannelToLinear(argb and 0xFF)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    private fun contrastRatio(a: Int, b: Int): Double {
+        val la = relativeLuminance(a)
+        val lb = relativeLuminance(b)
+        val lighter = maxOf(la, lb)
+        val darker = minOf(la, lb)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    @Test
+    fun nightModeDetectionHandlesAllUiModeStates() {
+        assertTrue(isNightModeUiMode(Configuration.UI_MODE_NIGHT_YES))
+        assertTrue(
+            isNightModeUiMode(
+                Configuration.UI_MODE_TYPE_NORMAL or Configuration.UI_MODE_NIGHT_YES
+            )
+        )
+        assertFalse(isNightModeUiMode(Configuration.UI_MODE_NIGHT_NO))
+        assertFalse(isNightModeUiMode(Configuration.UI_MODE_NIGHT_UNDEFINED))
+    }
+
+    @Test
+    fun chromePaletteDistinguishesLightDarkAndAiMode() {
+        val light = AndroidChromePalette.forNightMode(false)
+        val dark = AndroidChromePalette.forNightMode(true)
+
+        assertFalse(light.isDark)
+        assertTrue(dark.isDark)
+        assertTrue(light.useLightStatusBarIcons)
+        assertTrue(light.useLightNavBarIcons)
+        assertFalse(dark.useLightStatusBarIcons)
+        assertFalse(dark.useLightNavBarIcons)
+
+        // Human chrome surfaces switch cleanly between light and dark.
+        assertNotEquals(light.rootSurface, dark.rootSurface)
+        assertNotEquals(light.humanTopBg, dark.humanTopBg)
+        assertNotEquals(light.humanOmniboxBg, dark.humanOmniboxBg)
+        assertNotEquals(light.bottomBarBg, dark.bottomBarBg)
+        assertNotEquals(light.navPillBg, dark.navPillBg)
+
+        // AI-mode indigo styling remains visually distinct from Human mode in both themes.
+        assertNotEquals(light.humanTopBg, light.aiTopBg)
+        assertNotEquals(dark.humanTopBg, dark.aiTopBg)
+        assertNotEquals(dark.humanOmniboxBg, dark.aiOmniboxBg)
+        assertNotEquals(dark.humanAccent, dark.aiAccent)
+        assertEquals(light.aiTopBg, dark.aiTopBg)
+        assertEquals(light.aiAccent, dark.aiAccent)
+    }
+
+    @Test
+    fun chromePalettesMeetWcagAaContrastThresholds() {
+        for (palette in listOf(AndroidChromePalette.LIGHT, AndroidChromePalette.DARK)) {
+            val tag = if (palette.isDark) "dark" else "light"
+
+            // Normal text >= 4.5:1
+            assertTrue(
+                "$tag: inkPrimary on humanOmniboxBg",
+                contrastRatio(palette.inkPrimary, palette.humanOmniboxBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: inkMuted on humanOmniboxBg",
+                contrastRatio(palette.inkMuted, palette.humanOmniboxBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: inkPrimary on navPillBg",
+                contrastRatio(palette.inkPrimary, palette.navPillBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: humanOnAccent on humanAccent",
+                contrastRatio(palette.humanOnAccent, palette.humanAccent) >= 4.5
+            )
+            assertTrue(
+                "$tag: aiOnAccent on aiAccent",
+                contrastRatio(palette.aiOnAccent, palette.aiAccent) >= 4.5
+            )
+            assertTrue(
+                "$tag: white text on aiOmniboxBg",
+                contrastRatio(0xFFFFFFFF.toInt(), palette.aiOmniboxBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: aiHintText on aiOmniboxBg",
+                contrastRatio(palette.aiHintText, palette.aiOmniboxBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: white text on crimsonStopBg",
+                contrastRatio(0xFFFFFFFF.toInt(), palette.crimsonStopBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: statusInfoText on statusInfoBg",
+                contrastRatio(palette.statusInfoText, palette.statusInfoBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: statusErrorText on statusErrorBg",
+                contrastRatio(palette.statusErrorText, palette.statusErrorBg) >= 4.5
+            )
+
+            // UI borders & non-text controls >= 3.0:1
+            assertTrue(
+                "$tag: humanBorder on humanTopBg",
+                contrastRatio(palette.humanBorder, palette.humanTopBg) >= 3.0
+            )
+            assertTrue(
+                "$tag: humanBorder on humanOmniboxBg",
+                contrastRatio(palette.humanBorder, palette.humanOmniboxBg) >= 3.0
+            )
+            assertTrue(
+                "$tag: navPillBorder on navPillBg",
+                contrastRatio(palette.navPillBorder, palette.navPillBg) >= 3.0
+            )
+            assertTrue(
+                "$tag: aiOmniboxBorder on aiTopBg",
+                contrastRatio(palette.aiOmniboxBorder, palette.aiTopBg) >= 3.0
+            )
+        }
+    }
+
+    @Test
+    fun viewportOverlayPalettesDistinguishLightAndDarkAndMeetWcagAa() {
+        val light = ViewportOverlayPalette.forNightMode(false)
+        val dark = ViewportOverlayPalette.forNightMode(true)
+
+        assertNotEquals(light.canvasBg, dark.canvasBg)
+        assertNotEquals(light.emptyBg, dark.emptyBg)
+        assertNotEquals(light.cardBg, dark.cardBg)
+        assertNotEquals(light.headerText, dark.headerText)
+
+        for ((tag, palette) in listOf("light" to light, "dark" to dark)) {
+            assertTrue(
+                "$tag: headerText on cardBg",
+                contrastRatio(palette.headerText, palette.cardBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: errorHeaderText on cardBg",
+                contrastRatio(palette.errorHeaderText, palette.cardBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: bodyText on cardBg",
+                contrastRatio(palette.bodyText, palette.cardBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: cardBorder on cardBg",
+                contrastRatio(palette.cardBorder, palette.cardBg) >= 3.0
+            )
+            assertTrue(
+                "$tag: loadingBar on canvasBg",
+                contrastRatio(palette.loadingBar, palette.canvasBg) >= 3.0
+            )
+            assertTrue(
+                "$tag: focusOutline on canvasBg",
+                contrastRatio(palette.focusOutline, palette.canvasBg) >= 3.0
+            )
+        }
+    }
+}

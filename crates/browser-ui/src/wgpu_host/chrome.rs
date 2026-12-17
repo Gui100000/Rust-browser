@@ -27,26 +27,8 @@ use crate::wgpu_host::media_and_metadata::{
     render_media_editor_drawer, render_metadata_inspector_drawer,
 };
 use crate::wgpu_host::tab_context::render_tab_context_drawer;
+use crate::wgpu_host::theme::ChromePalette;
 use crate::wgpu_host::viewport::ViewportSurfaceBinding;
-
-/// Surface container low background (`#f2f3ff`) from the approved desktop design system.
-const COLOR_SURFACE_CONTAINER_LOW: egui::Color32 = egui::Color32::from_rgb(0xf2, 0xf3, 0xff);
-/// Surface container background (`#eaedff`) for address bar and segmented controls.
-const COLOR_SURFACE_CONTAINER: egui::Color32 = egui::Color32::from_rgb(0xea, 0xed, 0xff);
-/// Primary brand indigo (`#3525cd`).
-const COLOR_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0x35, 0x25, 0xcd);
-/// Crimson Emergency Stop fill (`#bb0112`).
-const COLOR_EMERGENCY_CRIMSON: egui::Color32 = egui::Color32::from_rgb(0xbb, 0x01, 0x12);
-/// Primary text on light surfaces (`#131b2e`).
-const COLOR_ON_SURFACE: egui::Color32 = egui::Color32::from_rgb(0x13, 0x1b, 0x2e);
-/// Muted secondary text (`#464555`).
-const COLOR_ON_SURFACE_VARIANT: egui::Color32 = egui::Color32::from_rgb(0x46, 0x45, 0x55);
-/// Subtle outline border (`#c7c4d8`).
-const COLOR_OUTLINE_VARIANT: egui::Color32 = egui::Color32::from_rgb(0xc7, 0xc4, 0xd8);
-/// Soft compatibility warning banner fill.
-const COLOR_NOTICE_BG: egui::Color32 = egui::Color32::from_rgb(0xff, 0xf4, 0xe5);
-/// Warning banner border color.
-const COLOR_NOTICE_BORDER: egui::Color32 = egui::Color32::from_rgb(0xb4, 0x53, 0x09);
 
 /// Minimum WCAG 2.2 SC 2.5.8 target size in logical pixels.
 const MIN_TARGET_PX: f32 = 24.0;
@@ -109,62 +91,36 @@ pub struct ChromeRenderResult {
     pub chrome_bounds: BTreeMap<accesskit::NodeId, ViewportBounds>,
 }
 
-/// Applies the approved Stitch desktop light (or high-contrast) theme and `font_scale` to `ctx`.
-pub fn apply_desktop_theme(ctx: &egui::Context, shell: &HeadlessUiShell) {
-    let settings = shell.settings();
-    let mut visuals = if settings.high_contrast_mode {
-        let mut hc = egui::Visuals::light();
-        hc.panel_fill = egui::Color32::WHITE;
-        hc.window_fill = egui::Color32::WHITE;
-        hc.override_text_color = Some(egui::Color32::BLACK);
-        hc.selection.bg_fill = egui::Color32::BLACK;
-        hc.selection.stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
-        hc.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.5, egui::Color32::BLACK);
-        hc.widgets.inactive.bg_stroke = egui::Stroke::new(1.5, egui::Color32::BLACK);
-        hc
-    } else {
-        let mut light = egui::Visuals::light();
-        light.panel_fill = COLOR_SURFACE_CONTAINER_LOW;
-        light.window_fill = egui::Color32::WHITE;
-        light.extreme_bg_color = COLOR_SURFACE_CONTAINER;
-        light.override_text_color = Some(COLOR_ON_SURFACE);
-        light.selection.bg_fill = COLOR_PRIMARY;
-        light.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-        light.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, COLOR_OUTLINE_VARIANT);
-        light
-    };
-    visuals.window_corner_radius = egui::CornerRadius::same(8);
-    ctx.set_visuals(visuals);
-    ctx.set_zoom_factor(settings.sanitized_font_scale());
+/// Applies the resolved semantic light, dark, or high-contrast [`ChromePalette`] and
+/// `font_scale` to `ctx`, returning the applied palette.
+pub fn apply_desktop_theme(ctx: &egui::Context, shell: &HeadlessUiShell) -> ChromePalette {
+    let palette = ChromePalette::for_shell(shell);
+    ctx.set_visuals(palette.to_egui_visuals());
+    ctx.set_zoom_factor(shell.settings().sanitized_font_scale());
+    palette
 }
 
 /// Returns high-contrast button text whose color never collides with `selection.bg_fill`.
 pub(crate) fn selectable_button_text(
     label: impl Into<String>,
     selected: bool,
-    high_contrast: bool,
+    palette: &ChromePalette,
 ) -> egui::RichText {
     let color = if selected {
-        egui::Color32::WHITE
-    } else if high_contrast {
-        egui::Color32::BLACK
+        palette.on_primary
     } else {
-        COLOR_ON_SURFACE
+        palette.on_surface
     };
     egui::RichText::new(label).color(color)
 }
 
-fn muted_selectable_text(label: &str, selected: bool, high_contrast: bool) -> egui::RichText {
+fn muted_selectable_text(label: &str, selected: bool, palette: &ChromePalette) -> egui::RichText {
     if selected {
         egui::RichText::new(label)
-            .color(egui::Color32::WHITE)
+            .color(palette.on_primary)
             .strong()
     } else {
-        egui::RichText::new(label).color(if high_contrast {
-            egui::Color32::BLACK
-        } else {
-            COLOR_ON_SURFACE_VARIANT
-        })
+        egui::RichText::new(label).color(palette.on_surface_variant)
     }
 }
 
@@ -179,7 +135,7 @@ pub fn render_desktop_chrome(
     viewport_binding: Option<ViewportSurfaceBinding>,
     drawer_state: &mut ChromeDrawerInputState,
 ) -> ChromeRenderResult {
-    apply_desktop_theme(ui.ctx(), shell);
+    let palette = apply_desktop_theme(ui.ctx(), shell);
 
     let mut result = ChromeRenderResult {
         compatibility_notice_count: shell.compatibility_notices().len(),
@@ -199,11 +155,18 @@ pub fn render_desktop_chrome(
     egui::Panel::top("rust_browser_top_bar")
         .frame(
             egui::Frame::side_top_panel(ui.style())
-                .fill(COLOR_SURFACE_CONTAINER_LOW)
+                .fill(palette.surface_container_low)
                 .inner_margin(egui::Margin::symmetric(10, 6)),
         )
         .show(ui, |ui| {
-            render_top_nav_bar(ui, shell, drawer_state, &mut result, keyboard_moved_focus);
+            render_top_nav_bar(
+                ui,
+                shell,
+                &palette,
+                drawer_state,
+                &mut result,
+                keyboard_moved_focus,
+            );
         });
 
     // 2. Non-blocking CompatibilityNotice banners (never steal keyboard focus)
@@ -211,8 +174,8 @@ pub fn render_desktop_chrome(
         egui::Panel::top("rust_browser_compatibility_notices")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
-                    .fill(COLOR_NOTICE_BG)
-                    .stroke(egui::Stroke::new(1.0, COLOR_NOTICE_BORDER))
+                    .fill(palette.notice_bg)
+                    .stroke(egui::Stroke::new(1.0, palette.notice_border))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ui, |ui| {
@@ -230,11 +193,11 @@ pub fn render_desktop_chrome(
     let status_panel = egui::Panel::bottom("rust_browser_status_bar")
         .frame(
             egui::Frame::side_top_panel(ui.style())
-                .fill(COLOR_SURFACE_CONTAINER_LOW)
+                .fill(palette.surface_container_low)
                 .inner_margin(egui::Margin::symmetric(12, 4)),
         )
         .show(ui, |ui| {
-            render_status_bar(ui, shell, attachment, viewport_binding);
+            render_status_bar(ui, shell, &palette, attachment, viewport_binding);
         });
     record_chrome_bounds(
         ui,
@@ -252,11 +215,11 @@ pub fn render_desktop_chrome(
             .max_size(360.0)
             .frame(
                 egui::Frame::side_top_panel(ui.style())
-                    .fill(COLOR_SURFACE_CONTAINER_LOW)
+                    .fill(palette.surface_container_low)
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(ui, |ui| {
-                render_tab_tree_sidebar(ui, shell, &mut result);
+                render_tab_tree_sidebar(ui, shell, &palette, &mut result);
             });
         record_chrome_bounds(
             ui,
@@ -283,7 +246,7 @@ pub fn render_desktop_chrome(
             .max_size(440.0)
             .frame(
                 egui::Frame::side_top_panel(ui.style())
-                    .fill(COLOR_SURFACE_CONTAINER_LOW)
+                    .fill(palette.surface_container_low)
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| {
@@ -321,11 +284,11 @@ pub fn render_desktop_chrome(
         }
     }
 
-    // 6. Central Elevated White Web Content Viewport
+    // 6. Central Web Content Viewport
     egui::CentralPanel::default()
         .frame(
             egui::Frame::central_panel(ui.style())
-                .fill(egui::Color32::WHITE)
+                .fill(palette.viewport_bg)
                 .inner_margin(egui::Margin::same(0)),
         )
         .show(ui, |ui| {
@@ -345,7 +308,7 @@ pub fn render_desktop_chrome(
     // 7. Blocking SafetyPromptModel Modal Overlay (Granular Pre-Auth / Taint / Handoff)
     if shell.active_safety_prompt().is_some() {
         result.safety_prompt_visible = true;
-        render_safety_prompt_modal(ui.ctx(), shell, &mut result);
+        render_safety_prompt_modal(ui.ctx(), shell, &palette, &mut result);
     }
 
     if keyboard_moved_focus {
@@ -358,6 +321,7 @@ pub fn render_desktop_chrome(
 fn render_top_nav_bar(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
+    palette: &ChromePalette,
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
     keyboard_moved_focus: bool,
@@ -366,7 +330,6 @@ fn render_top_nav_bar(
         ui.strong("Rust-browser");
         ui.add_space(4.0);
 
-        let high_contrast = shell.settings().high_contrast_mode;
         let nav = shell.navigation_state();
         let back_resp = ui
             .add_enabled(
@@ -428,9 +391,9 @@ fn render_top_nav_bar(
         };
         ui.colored_label(
             if shell.url_bar().is_secure {
-                COLOR_PRIMARY
+                palette.primary_accent
             } else {
-                COLOR_ON_SURFACE_VARIANT
+                palette.on_surface_variant
             },
             lock_text,
         );
@@ -490,7 +453,7 @@ fn render_top_nav_bar(
                 };
                 if ui
                     .add(
-                        egui::Button::new(selectable_button_text(label, is_open, high_contrast))
+                        egui::Button::new(selectable_button_text(label, is_open, palette))
                             .selected(is_open)
                             .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
                     )
@@ -524,7 +487,7 @@ fn render_top_nav_bar(
             );
             if ui
                 .add(
-                    egui::Button::new(selectable_button_text("Ctx", ctx_open, high_contrast))
+                    egui::Button::new(selectable_button_text("Ctx", ctx_open, palette))
                         .selected(ctx_open)
                         .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
                 )
@@ -556,13 +519,9 @@ fn render_top_nav_bar(
                     && shell.active_drawer() == Some(drawer);
                 if ui
                     .add(
-                        egui::Button::new(selectable_button_text(
-                            short_label,
-                            is_open,
-                            high_contrast,
-                        ))
-                        .selected(is_open)
-                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                        egui::Button::new(selectable_button_text(short_label, is_open, palette))
+                            .selected(is_open)
+                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
                     )
                     .on_hover_text(drawer.accessible_name())
                     .clicked()
@@ -584,10 +543,10 @@ fn render_top_nav_bar(
             // Crimson Emergency Stop button
             let stop_btn = egui::Button::new(
                 egui::RichText::new("Emergency Stop")
-                    .color(egui::Color32::WHITE)
+                    .color(palette.on_emergency)
                     .strong(),
             )
-            .fill(COLOR_EMERGENCY_CRIMSON)
+            .fill(palette.emergency_crimson)
             .min_size(egui::vec2(MIN_TARGET_PX, 28.0));
             let stop_resp = ui
                 .add(stop_btn)
@@ -620,7 +579,7 @@ fn render_top_nav_bar(
             ] {
                 let is_active = !is_waiting && active_mode == mode;
                 let mut resp = ui.add(
-                    egui::Button::new(muted_selectable_text(label, is_active, high_contrast))
+                    egui::Button::new(muted_selectable_text(label, is_active, palette))
                         .selected(is_active)
                         .min_size(egui::vec2(MIN_TARGET_PX, 26.0)),
                 );
@@ -648,6 +607,7 @@ fn render_top_nav_bar(
 fn render_tab_tree_sidebar(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
+    palette: &ChromePalette,
     result: &mut ChromeRenderResult,
 ) {
     let total_tabs = shell.tab_tree().nodes.len();
@@ -667,7 +627,6 @@ fn render_tab_tree_sidebar(
         .map(|n| (n.tab_id, n.title.clone(), n.depth, n.active))
         .collect();
 
-    let high_contrast = shell.settings().high_contrast_mode;
     let mut close_tab_id: Option<TabId> = None;
     let scroll_height = (ui.available_height() - 40.0).max(40.0);
     egui::ScrollArea::vertical()
@@ -683,7 +642,7 @@ fn render_tab_tree_sidebar(
                         title
                     };
                     let tab_width = (ui.available_width() - MIN_TARGET_PX - 8.0).max(40.0);
-                    let label = muted_selectable_text(&display_title, active, high_contrast);
+                    let label = muted_selectable_text(&display_title, active, palette);
                     let tab_resp = ui
                         .add_sized(
                             [tab_width, MIN_TARGET_PX],
@@ -774,6 +733,7 @@ fn render_central_viewport(
 fn render_safety_prompt_modal(
     ctx: &egui::Context,
     shell: &mut HeadlessUiShell,
+    palette: &ChromePalette,
     result: &mut ChromeRenderResult,
 ) {
     let Some(prompt) = shell.active_safety_prompt().cloned() else {
@@ -823,10 +783,7 @@ fn render_safety_prompt_modal(
                     ui.label(format!("Origin: {}", details.origin));
                     ui.label(format!("Action: {}", details.action_kind));
                     if let Some(taint) = &details.taint_source {
-                        ui.colored_label(
-                            COLOR_EMERGENCY_CRIMSON,
-                            format!("Taint provenance: {taint}"),
-                        );
+                        ui.colored_label(palette.error_text, format!("Taint provenance: {taint}"));
                     }
                     for reason in &details.risk_reasons {
                         ui.weak(format!("- {reason}"));
@@ -857,7 +814,7 @@ fn render_safety_prompt_modal(
                 updated_human_draft = Some(human_draft.clone());
             }
             if is_over_limit {
-                ui.colored_label(COLOR_EMERGENCY_CRIMSON, &counter_label);
+                ui.colored_label(palette.error_text, &counter_label);
             } else {
                 ui.weak(&counter_label);
             }
@@ -868,10 +825,10 @@ fn render_safety_prompt_modal(
                     let btn = if action.is_default_safe {
                         egui::Button::new(
                             egui::RichText::new(&action.label)
-                                .color(egui::Color32::WHITE)
+                                .color(palette.on_emergency)
                                 .strong(),
                         )
-                        .fill(COLOR_EMERGENCY_CRIMSON)
+                        .fill(palette.emergency_crimson)
                         .min_size(egui::vec2(MIN_TARGET_PX, 28.0))
                     } else {
                         egui::Button::new(&action.label).min_size(egui::vec2(MIN_TARGET_PX, 28.0))
@@ -946,6 +903,7 @@ fn render_safety_prompt_modal(
 fn render_status_bar(
     ui: &mut egui::Ui,
     shell: &HeadlessUiShell,
+    palette: &ChromePalette,
     attachment: SurfaceAttachmentState,
     viewport_binding: Option<ViewportSurfaceBinding>,
 ) {
@@ -954,12 +912,12 @@ fn render_status_bar(
             (
                 SurfaceAttachmentState::Attached { .. },
                 Some(ViewportSurfaceBinding::CpuFallback { .. }),
-            ) => (COLOR_NOTICE_BORDER, "CPU Fallback Surface Attached"),
+            ) => (palette.notice_border, "CPU Fallback Surface Attached"),
             (SurfaceAttachmentState::Attached { .. }, _) => {
-                (COLOR_PRIMARY, "Zero-Copy GPU Surface Attached")
+                (palette.primary_accent, "Zero-Copy GPU Surface Attached")
             }
             (SurfaceAttachmentState::Detached, _) => {
-                (COLOR_ON_SURFACE_VARIANT, "Surface Detached (Headless)")
+                (palette.on_surface_variant, "Surface Detached (Headless)")
             }
         };
         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());

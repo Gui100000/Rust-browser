@@ -261,6 +261,10 @@ impl CdpServer {
                             let prev = active_connections.fetch_add(1, Ordering::SeqCst);
                             if prev >= max_conns {
                                 active_connections.fetch_sub(1, Ordering::SeqCst);
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(
+                                    config.write_timeout.min(Duration::from_millis(200)),
+                                ));
                                 let _ = write_http_response(
                                     &mut stream,
                                     503,
@@ -269,6 +273,7 @@ impl CdpServer {
                                     "application/json",
                                     br#"{"error":"too many concurrent CDP connections"}"#,
                                 );
+                                close_http_gracefully(&mut stream);
                                 continue;
                             }
                             let orch = Arc::clone(&orchestrator);
@@ -334,6 +339,7 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 br#"{"error":"HTTP request exceeded cumulative read deadline"}"#,
             );
+            close_http_gracefully(&mut stream);
             return;
         }
         Err(HttpReadError::HeadersTooLarge) => {
@@ -345,6 +351,7 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 br#"{"error":"HTTP headers too large"}"#,
             );
+            close_http_gracefully(&mut stream);
             return;
         }
         Err(_) => {
@@ -356,6 +363,7 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 br#"{"error":"malformed HTTP request"}"#,
             );
+            close_http_gracefully(&mut stream);
             return;
         }
     };
@@ -374,6 +382,7 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
             "application/json",
             br#"{"error":"origin or host header rejected by loopback DNS-rebinding policy"}"#,
         );
+        close_http_gracefully(&mut stream);
         return;
     }
 
@@ -386,12 +395,19 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
             "application/json",
             br#"{"error":"only GET is supported on CDP discovery and WebSocket endpoints"}"#,
         );
+        close_http_gracefully(&mut stream);
         return;
     }
 
     match req.path.as_str() {
-        "/json/version" => handle_json_version(&mut stream, local_addr),
-        "/json/list" | "/json" => handle_json_list(&mut stream, local_addr, &orchestrator),
+        "/json/version" => {
+            handle_json_version(&mut stream, local_addr);
+            close_http_gracefully(&mut stream);
+        }
+        "/json/list" | "/json" => {
+            handle_json_list(&mut stream, local_addr, &orchestrator);
+            close_http_gracefully(&mut stream);
+        }
         "/devtools/browser" => {
             handle_ws_upgrade(&mut stream, &req, None, &orchestrator, &shutdown, &config);
         }
@@ -417,6 +433,7 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
                                 "application/json",
                                 br#"{"error":"unknown tab_id in /devtools/page/{tab_id}"}"#,
                             );
+                            close_http_gracefully(&mut stream);
                             return;
                         }
                         handle_ws_upgrade(
@@ -437,6 +454,7 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
                             "application/json",
                             br#"{"error":"invalid tab_id in /devtools/page/{tab_id}"}"#,
                         );
+                        close_http_gracefully(&mut stream);
                     }
                 }
             } else {
@@ -448,7 +466,23 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
                     "application/json",
                     br#"{"error":"unknown CDP endpoint"}"#,
                 );
+                close_http_gracefully(&mut stream);
             }
+        }
+    }
+}
+
+fn close_http_gracefully(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    // Drain a small bounded amount of already-buffered client bytes so closing
+    // the socket does not emit a TCP RST (notably on Windows Winsock) that can
+    // discard an unread HTTP response in the client's receive buffer.
+    let _ = stream.set_nonblocking(true);
+    let mut drain_buf = [0u8; 1024];
+    for _ in 0..4 {
+        match stream.read(&mut drain_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
     }
 }
@@ -555,6 +589,7 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
             "application/json",
             br#"{"error":"missing or malformed Sec-WebSocket-Key header"}"#,
         );
+        close_http_gracefully(stream);
         return;
     };
 
@@ -567,6 +602,7 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
             "application/json",
             br#"{"error":"invalid RFC 6455 WebSocket upgrade headers"}"#,
         );
+        close_http_gracefully(stream);
         return;
     }
 
@@ -581,11 +617,19 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
     let max_frame_bytes = config.effective_max_frame_bytes();
     let max_trust = config.effective_max_trust_level();
     let idle_timeout = config.effective_ws_idle_timeout();
-    let poll_slice = idle_timeout.min(Duration::from_millis(200));
-    let _ = stream.set_read_timeout(Some(poll_slice));
     let mut last_activity = Instant::now();
 
     while !shutdown.load(Ordering::SeqCst) {
+        let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
+        if remaining.is_zero() {
+            close_ws_gracefully(stream, 1001);
+            break;
+        }
+        let poll_slice = remaining
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(poll_slice));
+
         match read_client_message(stream, max_frame_bytes) {
             Ok(frame) => {
                 last_activity = Instant::now();

@@ -18,8 +18,8 @@
 pub mod http_codec;
 pub mod session;
 
-use std::io::{self, ErrorKind};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -271,6 +271,10 @@ impl StreamableHttpServer {
                             let prev = active_connections.fetch_add(1, Ordering::SeqCst);
                             if prev >= max_conns {
                                 active_connections.fetch_sub(1, Ordering::SeqCst);
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(
+                                    config.write_timeout.min(Duration::from_millis(200)),
+                                ));
                                 let _ = write_http_response(
                                     &mut stream,
                                     503,
@@ -279,6 +283,7 @@ impl StreamableHttpServer {
                                     "application/json",
                                     br#"{"error":"too many concurrent connections"}"#,
                                 );
+                                close_http_gracefully(&mut stream);
                                 continue;
                             }
                             let orch = Arc::clone(&orchestrator);
@@ -348,6 +353,7 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 br#"{"error":"HTTP request exceeded cumulative read deadline"}"#,
             );
+            close_http_gracefully(&mut stream);
             return;
         }
         Err(HttpReadError::BodyTooLarge { max_bytes }) => {
@@ -363,6 +369,7 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 body.as_bytes(),
             );
+            close_http_gracefully(&mut stream);
             return;
         }
         Err(HttpReadError::HeadersTooLarge) => {
@@ -374,6 +381,7 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 br#"{"error":"HTTP headers exceed maximum allowed size"}"#,
             );
+            close_http_gracefully(&mut stream);
             return;
         }
         Err(HttpReadError::UnsupportedTransferEncoding) => {
@@ -385,6 +393,7 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 br#"{"error":"chunked transfer encoding is not supported; send Content-Length"}"#,
             );
+            close_http_gracefully(&mut stream);
             return;
         }
         Err(HttpReadError::MalformedRequest(msg)) => {
@@ -397,6 +406,7 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 body.as_bytes(),
             );
+            close_http_gracefully(&mut stream);
             return;
         }
         Err(HttpReadError::Io(_)) => return,
@@ -416,6 +426,7 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
             "application/json",
             br#"{"error":"origin or host header rejected by loopback DNS-rebinding policy"}"#,
         );
+        close_http_gracefully(&mut stream);
         return;
     }
 
@@ -428,11 +439,15 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
             "application/json",
             br#"{"error":"not found; use /mcp"}"#,
         );
+        close_http_gracefully(&mut stream);
         return;
     }
 
     match req.method.as_str() {
-        "POST" => handle_post_mcp(&mut stream, &req, &orchestrator, &sessions, &config),
+        "POST" => {
+            handle_post_mcp(&mut stream, &req, &orchestrator, &sessions, &config);
+            close_http_gracefully(&mut stream);
+        }
         "GET" => handle_get_mcp_sse(
             &mut stream,
             &req,
@@ -441,7 +456,10 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
             &shutdown,
             &config,
         ),
-        "DELETE" => handle_delete_mcp(&mut stream, &req, &sessions),
+        "DELETE" => {
+            handle_delete_mcp(&mut stream, &req, &sessions);
+            close_http_gracefully(&mut stream);
+        }
         _ => {
             let _ = write_http_response(
                 &mut stream,
@@ -454,6 +472,22 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
                 "application/json",
                 br#"{"error":"method not allowed"}"#,
             );
+            close_http_gracefully(&mut stream);
+        }
+    }
+}
+
+fn close_http_gracefully(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    // Drain a small bounded amount of already-buffered client bytes so closing
+    // the socket does not emit a TCP RST (notably on Windows Winsock) that can
+    // discard an unread HTTP response in the client's receive buffer.
+    let _ = stream.set_nonblocking(true);
+    let mut drain_buf = [0u8; 1024];
+    for _ in 0..4 {
+        match stream.read(&mut drain_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
     }
 }
@@ -648,7 +682,7 @@ fn is_tcp_peer_closed(stream: &TcpStream) -> bool {
     let closed = match stream.peek(&mut peek_buf) {
         Ok(0) => true,
         Ok(_) => false,
-        Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => false,
         Err(_) => true,
     };
     let _ = stream.set_nonblocking(false);
@@ -677,6 +711,7 @@ fn handle_get_mcp_sse<E: WebEngineBackend>(
             "application/json",
             br#"{"error":"missing Mcp-Session-Id header"}"#,
         );
+        close_http_gracefully(stream);
         return;
     };
 
@@ -693,6 +728,7 @@ fn handle_get_mcp_sse<E: WebEngineBackend>(
             "application/json",
             br#"{"error":"unknown or terminated Mcp-Session-Id"}"#,
         );
+        close_http_gracefully(stream);
         return;
     }
 

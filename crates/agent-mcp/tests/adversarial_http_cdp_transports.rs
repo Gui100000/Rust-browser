@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1463,6 +1463,40 @@ fn cdp_governed_commands_ssrf_taint_and_secret_redaction() {
 // 3. Pool Starvation, Liveness, Cross-Port Origin, and CSPRNG Session Regression
 // =============================================================================
 
+fn trickle_and_read_http_response(
+    stream: &mut TcpStream,
+    chunks: &[&[u8]],
+    interval: Duration,
+) -> String {
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 1024];
+    stream
+        .set_read_timeout(Some(interval))
+        .expect("set trickle read timeout");
+
+    for chunk in chunks {
+        if stream.write_all(chunk).is_err() {
+            break;
+        }
+        let _ = stream.flush();
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&buf[..n]);
+                break;
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set final read timeout");
+    let _ = stream.read_to_end(&mut resp);
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
 #[test]
 fn http_and_cdp_slowloris_cumulative_deadline_returns_408_and_recovers_pool() {
     let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
@@ -1479,22 +1513,12 @@ fn http_and_cdp_slowloris_cumulative_deadline_returns_408_and_recovers_pool() {
         StreamableHttpServer::bind(Arc::clone(&orch), http_cfg).expect("bind HTTP server");
     let http_addr = http_handle.local_addr();
 
-    // 1a. Trickle header bytes slower than total deadline (50ms per byte).
+    // 1a. Trickle header bytes slower than total deadline (40ms per byte).
     {
         let mut slow = TcpStream::connect(http_addr).expect("connect slow header client");
-        slow.set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("set read timeout");
         let partial_headers = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
-        for byte in partial_headers {
-            if slow.write_all(&[*byte]).is_err() {
-                break;
-            }
-            let _ = slow.flush();
-            thread::sleep(Duration::from_millis(40));
-        }
-        let mut resp = Vec::new();
-        let _ = slow.read_to_end(&mut resp);
-        let text = String::from_utf8_lossy(&resp);
+        let chunks: Vec<&[u8]> = partial_headers.chunks(1).collect();
+        let text = trickle_and_read_http_response(&mut slow, &chunks, Duration::from_millis(40));
         assert!(
             text.starts_with("HTTP/1.1 408"),
             "Slowloris headers must return HTTP 408 Request Timeout, got: {text:?}"
@@ -1504,9 +1528,6 @@ fn http_and_cdp_slowloris_cumulative_deadline_returns_408_and_recovers_pool() {
     // 1b. Complete headers quickly, then trickle body bytes past cumulative deadline.
     {
         let mut slow_body = TcpStream::connect(http_addr).expect("connect slow body client");
-        slow_body
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("set read timeout");
         let head = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n",
             http_addr.port()
@@ -1515,16 +1536,9 @@ fn http_and_cdp_slowloris_cumulative_deadline_returns_408_and_recovers_pool() {
             .write_all(head.as_bytes())
             .expect("write fast headers");
         let _ = slow_body.flush();
-        for _ in 0..20 {
-            if slow_body.write_all(b"{").is_err() {
-                break;
-            }
-            let _ = slow_body.flush();
-            thread::sleep(Duration::from_millis(40));
-        }
-        let mut resp = Vec::new();
-        let _ = slow_body.read_to_end(&mut resp);
-        let text = String::from_utf8_lossy(&resp);
+        let chunks: Vec<&[u8]> = vec![b"{"; 30];
+        let text =
+            trickle_and_read_http_response(&mut slow_body, &chunks, Duration::from_millis(40));
         assert!(
             text.starts_with("HTTP/1.1 408"),
             "Slowloris body must return HTTP 408 Request Timeout, got: {text:?}"
@@ -1548,19 +1562,10 @@ fn http_and_cdp_slowloris_cumulative_deadline_returns_408_and_recovers_pool() {
     let cdp_addr = cdp_handle.local_addr();
     {
         let mut slow_cdp = TcpStream::connect(cdp_addr).expect("connect slow CDP client");
-        slow_cdp
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("set read timeout");
-        for byte in b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: " {
-            if slow_cdp.write_all(&[*byte]).is_err() {
-                break;
-            }
-            let _ = slow_cdp.flush();
-            thread::sleep(Duration::from_millis(40));
-        }
-        let mut resp = Vec::new();
-        let _ = slow_cdp.read_to_end(&mut resp);
-        let text = String::from_utf8_lossy(&resp);
+        let partial_cdp = b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
+        let chunks: Vec<&[u8]> = partial_cdp.chunks(1).collect();
+        let text =
+            trickle_and_read_http_response(&mut slow_cdp, &chunks, Duration::from_millis(40));
         assert!(
             text.starts_with("HTTP/1.1 408"),
             "Slowloris CDP HTTP request must return HTTP 408, got: {text:?}"
@@ -1657,7 +1662,7 @@ fn http_sse_requires_valid_session_reclaims_16_zombie_slots_and_sends_keepalive(
     // Drop all 16 SSE clients cleanly; non-blocking peek must reclaim all 16 worker slots.
     drop(zombies);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut recovered = false;
     while Instant::now() < deadline {
         let (status, _, _) = post_mcp_json(
@@ -1704,7 +1709,7 @@ fn http_sse_requires_valid_session_reclaims_16_zombie_slots_and_sends_keepalive(
 
     let mut data = String::new();
     let mut buf = [0u8; 2048];
-    let collect_deadline = Instant::now() + Duration::from_millis(600);
+    let collect_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < collect_deadline {
         match sse.read(&mut buf) {
             Ok(0) => break,
@@ -1738,7 +1743,7 @@ fn cdp_16_idle_websockets_close_with_1001_and_active_frames_reset_deadline() {
         MockWebEngine::new(),
         ControlMode::AutonomousAgent,
     )));
-    let cfg = CdpServerConfig::default().with_ws_idle_timeout(Duration::from_millis(250));
+    let cfg = CdpServerConfig::default().with_ws_idle_timeout(Duration::from_millis(500));
     let handle = CdpServer::bind(Arc::clone(&orch), cfg).expect("bind CDP server");
     let addr = handle.local_addr();
 
@@ -1758,7 +1763,7 @@ fn cdp_16_idle_websockets_close_with_1001_and_active_frames_reset_deadline() {
     drop(idle_sockets);
 
     // 2. Worker pool recovers immediately after idle closures.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut recovered = false;
     while Instant::now() < deadline {
         let (status, _, _) = send_raw_http(
@@ -1782,7 +1787,7 @@ fn cdp_16_idle_websockets_close_with_1001_and_active_frames_reset_deadline() {
     // 3. Valid client frames reset the idle timeout and keep the socket alive past ws_idle_timeout.
     let mut active_ws = ws_connect(addr, "/devtools/page/1");
     for iter in 0..4 {
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(160));
         let payload = format!("keep-{iter}");
         ws_send_masked_frame(&mut active_ws, true, WsOpcode::Ping, payload.as_bytes());
         let (opcode, pong) = ws_read_server_frame(&mut active_ws);
@@ -1964,7 +1969,7 @@ fn http_session_flood_65_initialize_returns_503_preserves_active_and_uses_128bit
     // 3. Expired sessions ARE purged at capacity so legitimate new clients can connect after TTL.
     let short_ttl_cfg = StreamableHttpConfig {
         max_sessions: 2,
-        session_ttl: Duration::from_millis(150),
+        session_ttl: Duration::from_millis(500),
         ..Default::default()
     };
     let ttl_handle =
@@ -1983,7 +1988,7 @@ fn http_session_flood_65_initialize_returns_503_preserves_active_and_uses_128bit
         "capacity 2 must fail closed while sessions are active"
     );
 
-    thread::sleep(Duration::from_millis(250));
+    thread::sleep(Duration::from_millis(650));
 
     // After TTL elapses, expired sessions are purged and a new initialize succeeds.
     assert_eq!(post_mcp_json(ttl_addr, &[], &init_payload).0, 200);

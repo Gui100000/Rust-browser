@@ -108,9 +108,30 @@ jobs:
                       errors.append(
                           f"`onCreateCommand` in {config_path} must reference pinned Rust toolchain {pinned_rust!r}."
                       )
+                  install_segments = [
+                      seg.strip()
+                      for seg in re.split(r"&&|\|\||;|\(|\)", on_create)
+                      if "cargo install" in seg
+                  ]
                   for tool in ("cargo-deny", "cargo-audit"):
-                      if tool not in on_create:
+                      tool_segments = [
+                          seg for seg in install_segments if re.search(rf"\b{re.escape(tool)}\b", seg)
+                      ]
+                      if not tool_segments:
                           errors.append(f"`onCreateCommand` in {config_path} must install Pure-Rust `{tool}`.")
+                      else:
+                          pinned_and_locked = any(
+                              re.search(r"(?:^|\s)--locked(?:\s|$)", seg)
+                              and re.search(
+                                  r"(?:^|\s)--version(?:=|\s+)\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?(?:\s|$)",
+                                  seg,
+                              )
+                              for seg in tool_segments
+                          )
+                          if not pinned_and_locked:
+                              errors.append(
+                                  f"`onCreateCommand` in {config_path} must pin `{tool}` with explicit `--version <semver>` and `--locked`."
+                              )
 
               # 3. Verify hostRequirements
               host_req = cfg.get("hostRequirements")
@@ -139,6 +160,26 @@ jobs:
                   errors.append(
                       "`updateContentCommand` must warm dependencies (`cargo fetch --locked`) and build `tools/repo-tool`."
                   )
+              update_segments = [
+                  seg.strip()
+                  for seg in re.split(r"&&|\|\||;|\(|\)", update_cmd)
+                  if seg.strip()
+              ]
+              has_workspace_warmup = any(
+                  re.search(r"\bcargo\s+check\b", seg)
+                  and re.search(r"(?:^|\s)--workspace(?:\s|$)", seg)
+                  and re.search(r"(?:^|\s)--all-targets(?:\s|$)", seg)
+                  and re.search(r"(?:^|\s)--locked(?:\s|$)", seg)
+                  for seg in update_segments
+              )
+              if not has_workspace_warmup:
+                  errors.append(
+                      "`updateContentCommand` must warm the workspace with `cargo check --workspace --all-targets --locked`."
+                  )
+              if "--all-features" in update_cmd:
+                  errors.append(
+                      "`updateContentCommand` must warm default features only (omit `--all-features` to stay within 4 CPU / 8 GB RAM / 32 GB storage limits)."
+                  )
 
               # 7. Verify VS Code rust-analyzer + clippy configuration
               vscode = cfg.get("customizations", {}).get("vscode", {})
@@ -152,6 +193,14 @@ jobs:
                   errors.append("VS Code extensions must include `fill-labs.dependi` or `serayuzgur.crates`.")
               if settings.get("rust-analyzer.check.command") != "clippy":
                   errors.append("VS Code settings must set `rust-analyzer.check.command` to `clippy`.")
+              linked_projects = settings.get("rust-analyzer.linkedProjects")
+              required_manifests = ("Cargo.toml", "tools/repo-tool/Cargo.toml")
+              if not isinstance(linked_projects, list) or any(
+                  manifest not in linked_projects for manifest in required_manifests
+              ):
+                  errors.append(
+                      "VS Code settings must set `rust-analyzer.linkedProjects` to include `Cargo.toml` and `tools/repo-tool/Cargo.toml`."
+                  )
           elif cfg is not None:
               errors.append(f"{config_path} root value must be a JSON object.")
 

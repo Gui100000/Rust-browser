@@ -23,8 +23,9 @@ fn spawn_subprocess_runtime(limits: JsExecutionLimits) -> SubprocessJsRuntime {
 #[test]
 fn subprocess_worker_survives_exponential_memory_allocation_and_respawns_cleanly() {
     let limits = JsExecutionLimits {
+        loop_iteration_limit: 50_000_000,
         max_heap_bytes: 32 * 1024 * 1024,
-        execution_timeout_ms: 1_500,
+        execution_timeout_ms: 400,
         ..JsExecutionLimits::default()
     };
     let mut rt = spawn_subprocess_runtime(limits);
@@ -33,10 +34,12 @@ fn subprocess_worker_survives_exponential_memory_allocation_and_respawns_cleanly
     assert_eq!(rt.eval("1 + 1", &ctx).unwrap(), "2");
     let first_pid = rt.active_worker_pid().expect("worker should be running");
 
-    // Exponential string growth: 2^30 bytes (~1 GiB) triggers OOM watchdog or timeout in worker.
+    // Exponential string growth to 1 MiB followed by unbounded retention triggers the Linux
+    // `/proc/<pid>/status` RSS watchdog (32 MiB) or the wall-clock/OOM kill path on non-Linux
+    // hosts (Windows/macOS), reliably terminating and respawning the worker process.
     let err = rt
         .eval(
-            r#"let s = "a"; for (let i = 0; i < 30; i++) s += s; s.length"#,
+            r#"let s = "a"; for (let i = 0; i < 20; i++) s += s; let chunks = []; while (true) { chunks.push(s + chunks.length); }"#,
             &ctx,
         )
         .unwrap_err();
@@ -66,6 +69,11 @@ fn subprocess_worker_enforces_wall_clock_timeout_and_non_blocking_drop() {
     let mut rt = spawn_subprocess_runtime(limits);
     let ctx = JsPageContext::default();
 
+    // Warm up the worker first so the timeout measurement below excludes cold process
+    // startup latency (notably higher on Windows debug builds).
+    assert_eq!(rt.eval("1 + 1", &ctx).unwrap(), "2");
+    let first_pid = rt.active_worker_pid().expect("worker should be running");
+
     let start = Instant::now();
     let err = rt
         .eval(
@@ -86,11 +94,18 @@ fn subprocess_worker_enforces_wall_clock_timeout_and_non_blocking_drop() {
 
     // Lazy respawn succeeds cleanly after timeout kill.
     assert_eq!(rt.eval("21 * 2", &ctx).unwrap(), "42");
+    let second_pid = rt
+        .active_worker_pid()
+        .expect("worker should have respawned");
+    assert_ne!(
+        first_pid, second_pid,
+        "worker PID must change after timeout kill and respawn"
+    );
 
     let drop_start = Instant::now();
     drop(rt);
     assert!(
-        drop_start.elapsed() < Duration::from_secs(1),
+        drop_start.elapsed() < Duration::from_secs(2),
         "Drop must not hang"
     );
 }

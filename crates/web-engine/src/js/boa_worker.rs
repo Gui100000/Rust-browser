@@ -22,7 +22,7 @@ use crate::backend::{DomMutation, EngineError, MutationJournal};
 use crate::semantic::NodeId;
 
 const WORKER_CHANNEL_BOUND: usize = 16;
-const DROP_JOIN_GRACE_TIMEOUT: Duration = Duration::from_millis(250);
+const DROP_JOIN_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct PendingMutationQueue {
     entries: Vec<DomMutation>,

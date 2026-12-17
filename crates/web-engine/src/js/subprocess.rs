@@ -17,6 +17,15 @@ use super::{JsExecutionLimits, JsPageContext, JsRuntime, validate_script};
 use crate::backend::{EngineError, MutationJournal};
 
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const WORKER_STARTUP_TIMEOUT_FLOOR_MS: u64 = 5_000;
+
+pub(super) const fn worker_startup_timeout_ms(execution_timeout_ms: u64) -> u64 {
+    if execution_timeout_ms > WORKER_STARTUP_TIMEOUT_FLOOR_MS {
+        execution_timeout_ms
+    } else {
+        WORKER_STARTUP_TIMEOUT_FLOOR_MS
+    }
+}
 
 /// Configuration for launching a process-isolated [`SubprocessJsRuntime`] worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,7 +342,8 @@ impl SubprocessJsRuntime {
         let init_req = WorkerRequest::Init {
             limits: self.config.limits,
         };
-        match self.exchange_on_worker(&mut active, &init_req) {
+        let init_timeout_ms = worker_startup_timeout_ms(self.config.limits.execution_timeout_ms);
+        match self.exchange_on_worker(&mut active, &init_req, init_timeout_ms) {
             Ok(WorkerResponse::Ack) => Ok(active),
             Ok(WorkerResponse::Error { message }) => {
                 active.terminate();
@@ -358,6 +368,7 @@ impl SubprocessJsRuntime {
         &self,
         worker: &mut ActiveWorker,
         request: &WorkerRequest,
+        timeout_ms: u64,
     ) -> Result<WorkerResponse, EngineError> {
         if let Err(err) = write_frame(&mut worker.stdin, request, MAX_IPC_FRAME_BYTES) {
             return Err(EngineError::ScriptError(format!(
@@ -365,16 +376,14 @@ impl SubprocessJsRuntime {
             )));
         }
 
-        let deadline =
-            Instant::now() + Duration::from_millis(self.config.limits.execution_timeout_ms);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let pid = worker.child.id();
 
         loop {
             let now = Instant::now();
             if now >= deadline {
                 return Err(EngineError::ScriptError(format!(
-                    "JavaScript worker timed out after {} ms",
-                    self.config.limits.execution_timeout_ms
+                    "JavaScript worker timed out after {timeout_ms} ms"
                 )));
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -426,7 +435,8 @@ impl SubprocessJsRuntime {
             ));
         };
 
-        let result = self.exchange_on_worker(active, request);
+        let result =
+            self.exchange_on_worker(active, request, self.config.limits.execution_timeout_ms);
         if result.is_err()
             && let Some(dead) = guard.take()
         {
@@ -513,6 +523,7 @@ impl JsRuntime for SubprocessJsRuntime {
 }
 
 /// Parses `VmRSS:` in bytes from Linux `/proc/<pid>/status` content.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<usize> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {

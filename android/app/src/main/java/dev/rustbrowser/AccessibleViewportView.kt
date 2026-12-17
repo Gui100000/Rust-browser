@@ -19,6 +19,8 @@ import android.view.accessibility.AccessibilityNodeProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -34,6 +36,7 @@ import kotlin.math.roundToInt
 class AccessibleViewportView(
     context: Context,
     private val bridge: BrowserFfiBridge,
+    private val ffiExecutor: ExecutorService,
     private val onActionDispatched: (outcomeJson: String?) -> Unit,
     private val onViewportScrolled: (deltaYDp: Float) -> Unit = {},
     private val onViewportResized: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> }
@@ -89,6 +92,16 @@ class AccessibleViewportView(
     private var downY: Float = 0f
     private var lastTouchY: Float = 0f
     private var isDraggingScroll: Boolean = false
+    private var pendingScrollDeltaYDp: Float = 0f
+    private var scrollFlushScheduled: Boolean = false
+    private val scrollFlushRunnable = Runnable {
+        scrollFlushScheduled = false
+        val delta = pendingScrollDeltaYDp
+        pendingScrollDeltaYDp = 0f
+        if (delta != 0f && delta.isFinite()) {
+            onViewportScrolled(delta)
+        }
+    }
 
     private val destRect = Rect()
     private val cardRect = RectF()
@@ -611,18 +624,27 @@ class AccessibleViewportView(
         val expectedBytes = validatedRgbaByteCount(frame.width, frame.height, frame.rgbaBytes.size)
             ?: return
         val existing = renderedBitmap
-        val target = if (existing != null && !existing.isRecycled &&
-            existing.width == frame.width && existing.height == frame.height
-        ) {
-            existing
-        } else {
-            existing?.recycle()
-            Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
-        }
         val buffer = ByteBuffer.wrap(frame.rgbaBytes, 0, expectedBytes)
         buffer.rewind()
-        target.copyPixelsFromBuffer(buffer)
-        renderedBitmap = target
+        if (existing != null && !existing.isRecycled &&
+            existing.width == frame.width && existing.height == frame.height
+        ) {
+            existing.copyPixelsFromBuffer(buffer)
+        } else {
+            val replacement = try {
+                Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+            } catch (_: OutOfMemoryError) {
+                return
+            }
+            try {
+                replacement.copyPixelsFromBuffer(buffer)
+            } catch (_: Throwable) {
+                replacement.recycle()
+                return
+            }
+            renderedBitmap = replacement
+            existing?.recycle()
+        }
         overlayErrorMessage = null
         invalidate()
     }
@@ -644,6 +666,9 @@ class AccessibleViewportView(
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(scrollFlushRunnable)
+        scrollFlushScheduled = false
+        pendingScrollDeltaYDp = 0f
         renderedBitmap?.recycle()
         renderedBitmap = null
         super.onDetachedFromWindow()
@@ -666,8 +691,12 @@ class AccessibleViewportView(
                 if (isDraggingScroll) {
                     val deltaYPx = lastTouchY - event.y
                     if (abs(deltaYPx) >= 1f) {
-                        onViewportScrolled(deltaYPx / density)
+                        pendingScrollDeltaYDp += deltaYPx / density
                         lastTouchY = event.y
+                        if (!scrollFlushScheduled) {
+                            scrollFlushScheduled = true
+                            postOnAnimation(scrollFlushRunnable)
+                        }
                     }
                 }
             }
@@ -676,7 +705,9 @@ class AccessibleViewportView(
                 if (!isDraggingScroll) {
                     val tapX = event.x / density
                     val tapY = event.y / density
-                    bridge.dispatchTouchTap(tapX, tapY, 0)
+                    dispatchOnFfiThread {
+                        bridge.dispatchTouchTap(tapX, tapY, 0)
+                    }
                     performClick()
                 }
                 isDraggingScroll = false
@@ -811,6 +842,34 @@ class AccessibleViewportView(
         parent?.requestSendAccessibilityEvent(this, event)
     }
 
+    private fun dispatchOnFfiThread(block: () -> Unit): Boolean {
+        if (ffiExecutor.isShutdown) return false
+        return try {
+            ffiExecutor.execute(block)
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
+
+    private fun dispatchAccessibilityActionAsync(
+        targetNodeId: Long,
+        action: Int,
+        value: String? = null
+    ): Boolean {
+        if (!bridge.isInitialized) return false
+        return dispatchOnFfiThread {
+            val outcome = bridge.dispatchAccessibilityAction(
+                targetNodeId = targetNodeId,
+                action = action,
+                value = value
+            )
+            post {
+                onActionDispatched(outcome)
+            }
+        }
+    }
+
     private inner class ViewportAccessibilityNodeProvider : AccessibilityNodeProvider() {
 
         override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
@@ -915,13 +974,12 @@ class AccessibleViewportView(
             return when (action) {
                 AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> {
                     accessibilityFocusedVirtualId = virtualViewId
-                    val outcome = bridge.dispatchAccessibilityAction(
+                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
+                    invalidate()
+                    dispatchAccessibilityActionAsync(
                         targetNodeId = node.ffiNodeId,
                         action = BrowserFfiBridge.A11Y_ACTION_FOCUS
                     )
-                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
-                    invalidate()
-                    onActionDispatched(outcome)
                     true
                 }
                 AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> {
@@ -939,53 +997,43 @@ class AccessibleViewportView(
                 }
                 AccessibilityNodeInfo.ACTION_FOCUS -> {
                     inputFocusedVirtualId = virtualViewId
-                    val outcome = bridge.dispatchAccessibilityAction(
+                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_FOCUSED)
+                    invalidate()
+                    dispatchAccessibilityActionAsync(
                         targetNodeId = node.ffiNodeId,
                         action = BrowserFfiBridge.A11Y_ACTION_FOCUS
                     )
-                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_FOCUSED)
-                    invalidate()
-                    onActionDispatched(outcome)
-                    outcome != null
                 }
                 AccessibilityNodeInfo.ACTION_CLICK -> {
-                    val outcome = bridge.dispatchAccessibilityAction(
+                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
+                    dispatchAccessibilityActionAsync(
                         targetNodeId = node.ffiNodeId,
                         action = BrowserFfiBridge.A11Y_ACTION_CLICK
                     )
-                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
-                    onActionDispatched(outcome)
-                    outcome != null
                 }
                 AccessibilityNodeInfo.ACTION_SET_TEXT -> {
                     val newText = arguments
                         ?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)
                         ?.toString()
                         ?: ""
-                    val outcome = bridge.dispatchAccessibilityAction(
+                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED)
+                    dispatchAccessibilityActionAsync(
                         targetNodeId = node.ffiNodeId,
                         action = BrowserFfiBridge.A11Y_ACTION_SET_VALUE,
                         value = newText
                     )
-                    sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED)
-                    onActionDispatched(outcome)
-                    outcome != null
                 }
                 AccessibilityNodeInfo.ACTION_EXPAND -> {
-                    val outcome = bridge.dispatchAccessibilityAction(
+                    dispatchAccessibilityActionAsync(
                         targetNodeId = node.ffiNodeId,
                         action = BrowserFfiBridge.A11Y_ACTION_EXPAND
                     )
-                    onActionDispatched(outcome)
-                    outcome != null
                 }
                 AccessibilityNodeInfo.ACTION_COLLAPSE -> {
-                    val outcome = bridge.dispatchAccessibilityAction(
+                    dispatchAccessibilityActionAsync(
                         targetNodeId = node.ffiNodeId,
                         action = BrowserFfiBridge.A11Y_ACTION_COLLAPSE
                     )
-                    onActionDispatched(outcome)
-                    outcome != null
                 }
                 else -> false
             }

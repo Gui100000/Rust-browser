@@ -158,6 +158,8 @@ pub struct RedbTabManager {
     history: BTreeMap<TabId, PersistedHistoryStack>,
     max_history_per_tab: usize,
     navigation_policy: NavigationPolicy,
+    #[cfg(test)]
+    delta_write_txns: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for RedbTabManager {
@@ -689,6 +691,8 @@ impl RedbTabManager {
                 history,
                 max_history_per_tab: meta.max_history_per_tab.max(1),
                 navigation_policy: NavigationPolicy::default(),
+                #[cfg(test)]
+                delta_write_txns: std::sync::atomic::AtomicU64::new(0),
             };
             if needs_scrub {
                 manager.persist_full_state(
@@ -712,6 +716,8 @@ impl RedbTabManager {
                 history: BTreeMap::new(),
                 max_history_per_tab: DEFAULT_MAX_TAB_HISTORY_ENTRIES,
                 navigation_policy: NavigationPolicy::default(),
+                #[cfg(test)]
+                delta_write_txns: std::sync::atomic::AtomicU64::new(0),
             };
             manager.persist_full_state(&manager.current_meta(), &manager.tabs, &manager.history)?;
             Ok(manager)
@@ -838,6 +844,10 @@ impl RedbTabManager {
             }
             encoded_history.push((id.0, json));
         }
+
+        #[cfg(test)]
+        self.delta_write_txns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let version_str = TAB_STORE_SCHEMA_VERSION.to_string();
         let write_txn = self.db.begin_write().map_err(|err| {
@@ -2207,17 +2217,26 @@ mod tests {
                 .create_tab("https://example.org/four")
                 .expect("create t4");
 
-            // No-op activate_tab on already-active tab t4 must not touch disk.
-            let bytes_before_noop = std::fs::read(&path).expect("read db before noop");
+            // No-op activate_tab on already-active tab t4 must skip persist_delta entirely.
+            let commits_before_noop = mgr.delta_write_txns.load(Ordering::Relaxed);
+            assert!(
+                commits_before_noop > 0,
+                "prior tab mutations must have committed via persist_delta"
+            );
             mgr.activate_tab(t4).expect("noop activate t4");
-            let bytes_after_noop = std::fs::read(&path).expect("read db after noop");
             assert_eq!(
-                bytes_before_noop, bytes_after_noop,
-                "activating already-active tab must skip redb write transaction"
+                mgr.delta_write_txns.load(Ordering::Relaxed),
+                commits_before_noop,
+                "activating already-active tab must skip persist_delta write transaction"
             );
 
             // Switch active tab to t1, update URL, navigate, go_back, go_forward, expand, state.
             mgr.activate_tab(t1).expect("activate t1");
+            assert_eq!(
+                mgr.delta_write_txns.load(Ordering::Relaxed),
+                commits_before_noop + 1,
+                "switching active tab must commit a single persist_delta write transaction"
+            );
             mgr.update_tab_url(t1, "https://example.org/one-updated")
                 .expect("update_tab_url t1");
             mgr.navigate_tab(t1, "https://example.org/one-step2")

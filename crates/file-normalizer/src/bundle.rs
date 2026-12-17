@@ -2,7 +2,6 @@
 //! manifest serialization helpers.
 
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -498,38 +497,74 @@ impl NormalizedBundle {
         output_dir: &Path,
         manifests: &FourChannelManifests,
     ) -> io::Result<FourChannelBundleDir> {
+        browser_core::validate_output_dir_path(output_dir, "bundle output directory")?;
+
         let images_dir = output_dir.join("images");
         let video_dir = output_dir.join("video");
         let audio_dir = output_dir.join("audio");
-
-        fs::create_dir_all(&images_dir)?;
-        fs::create_dir_all(&video_dir)?;
-        fs::create_dir_all(&audio_dir)?;
 
         let content_md_path = output_dir.join("content.md");
         let images_manifest_path = output_dir.join("images_manifest.json");
         let video_manifest_path = output_dir.join("video_manifest.json");
         let audio_manifest_path = output_dir.join("audio_manifest.json");
+        let rights_target_path = self
+            .rights_metadata
+            .as_ref()
+            .map(|_| output_dir.join("rights_manifest.json"));
 
-        fs::write(&content_md_path, &self.markdown)?;
-        fs::write(
+        // Pre-validate all subdirectories and output files before creating any directory.
+        browser_core::validate_output_dir_path(&images_dir, "bundle images directory")?;
+        browser_core::validate_output_dir_path(&video_dir, "bundle video directory")?;
+        browser_core::validate_output_dir_path(&audio_dir, "bundle audio directory")?;
+        browser_core::validate_output_file_path(&content_md_path, "bundle content file")?;
+        browser_core::validate_output_file_path(&images_manifest_path, "bundle images manifest")?;
+        browser_core::validate_output_file_path(&video_manifest_path, "bundle video manifest")?;
+        browser_core::validate_output_file_path(&audio_manifest_path, "bundle audio manifest")?;
+        if let Some(path) = &rights_target_path {
+            browser_core::validate_output_file_path(path, "bundle rights manifest")?;
+        }
+
+        browser_core::ensure_safe_output_dir(output_dir, "bundle output directory")?;
+        browser_core::ensure_safe_output_dir(&images_dir, "bundle images directory")?;
+        browser_core::ensure_safe_output_dir(&video_dir, "bundle video directory")?;
+        browser_core::ensure_safe_output_dir(&audio_dir, "bundle audio directory")?;
+        browser_core::validate_output_dir_path(output_dir, "bundle output directory")?;
+
+        browser_core::write_safe_output_file(
+            &content_md_path,
+            self.markdown.as_bytes(),
+            "bundle content file",
+        )?;
+        browser_core::write_safe_output_file(
             &images_manifest_path,
-            serde_json::to_string_pretty(&manifests.images).map_err(io::Error::other)?,
+            serde_json::to_string_pretty(&manifests.images)
+                .map_err(io::Error::other)?
+                .as_bytes(),
+            "bundle images manifest",
         )?;
-        fs::write(
+        browser_core::write_safe_output_file(
             &video_manifest_path,
-            serde_json::to_string_pretty(&manifests.videos).map_err(io::Error::other)?,
+            serde_json::to_string_pretty(&manifests.videos)
+                .map_err(io::Error::other)?
+                .as_bytes(),
+            "bundle video manifest",
         )?;
-        fs::write(
+        browser_core::write_safe_output_file(
             &audio_manifest_path,
-            serde_json::to_string_pretty(&manifests.audios).map_err(io::Error::other)?,
+            serde_json::to_string_pretty(&manifests.audios)
+                .map_err(io::Error::other)?
+                .as_bytes(),
+            "bundle audio manifest",
         )?;
 
         let rights_manifest_path = if let Some(rights) = &self.rights_metadata {
             let path = output_dir.join("rights_manifest.json");
-            fs::write(
+            browser_core::write_safe_output_file(
                 &path,
-                serde_json::to_string_pretty(rights).map_err(io::Error::other)?,
+                serde_json::to_string_pretty(rights)
+                    .map_err(io::Error::other)?
+                    .as_bytes(),
+                "bundle rights manifest",
             )?;
             Some(path)
         } else {
@@ -564,11 +599,23 @@ pub fn write_video_manifests_json(
     output_dir: &Path,
     manifests: &[crate::video::VideoManifest],
 ) -> io::Result<PathBuf> {
+    browser_core::validate_output_dir_path(output_dir, "video manifest output directory")?;
     let video_dir = output_dir.join("video");
-    fs::create_dir_all(&video_dir)?;
     let video_manifest_path = output_dir.join("video_manifest.json");
+
+    browser_core::validate_output_dir_path(&video_dir, "video manifest subdirectory")?;
+    browser_core::validate_output_file_path(&video_manifest_path, "video manifest file")?;
+
+    browser_core::ensure_safe_output_dir(output_dir, "video manifest output directory")?;
+    browser_core::ensure_safe_output_dir(&video_dir, "video manifest subdirectory")?;
+    browser_core::validate_output_dir_path(output_dir, "video manifest output directory")?;
+
     let json = serialize_video_manifests_json(manifests).map_err(io::Error::other)?;
-    fs::write(&video_manifest_path, json)?;
+    browser_core::write_safe_output_file(
+        &video_manifest_path,
+        json.as_bytes(),
+        "video manifest file",
+    )?;
     Ok(video_manifest_path)
 }
 
@@ -620,5 +667,139 @@ mod tests {
         bundle.rights_metadata = None;
         let projected_none = bundle.project(ChannelSelection::llm_compact());
         assert_eq!(projected_none.rights_metadata, None);
+    }
+
+    fn sample_bundle() -> NormalizedBundle {
+        NormalizedBundle {
+            trust: TrustLevel::UntrustedWebContent,
+            provenance: "https://example.org/doc".to_owned(),
+            raw: RawChannel {
+                source_uri: "https://example.org/doc".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                content: "hello".to_owned(),
+            },
+            markdown: "# Hello\n".to_owned(),
+            semantic_graph: SemanticGraph::new("https://example.org/doc", "doc"),
+            code_blocks: Vec::new(),
+            images: Vec::new(),
+            videos: Vec::new(),
+            audios: Vec::new(),
+            rights_metadata: None,
+        }
+    }
+
+    #[test]
+    fn bundle_writers_reject_empty_nul_and_traversal_paths() {
+        let bundle = sample_bundle();
+        let fc = FourChannelBundle {
+            manifests: bundle.default_manifests(),
+            bundle: bundle.clone(),
+        };
+
+        for bad in [
+            Path::new(""),
+            Path::new("bad\0dir"),
+            Path::new("nested/../escape"),
+            Path::new("../escape"),
+        ] {
+            assert!(
+                bundle.write_four_channel_dir(bad).is_err(),
+                "write_four_channel_dir must reject {:?}",
+                bad
+            );
+            assert!(
+                bundle
+                    .write_four_channel_dir_with_manifests(bad, &fc.manifests)
+                    .is_err(),
+                "write_four_channel_dir_with_manifests must reject {:?}",
+                bad
+            );
+            assert!(
+                fc.write_to_dir(bad).is_err(),
+                "FourChannelBundle::write_to_dir must reject {:?}",
+                bad
+            );
+            assert!(
+                write_video_manifests_json(bad, &[]).is_err(),
+                "write_video_manifests_json must reject {:?}",
+                bad
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_writers_reject_symlinks_on_output_dir_subdirs_and_files() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rust-browser-bundle-guard-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+
+        let bundle = sample_bundle();
+        let fc = FourChannelBundle {
+            manifests: bundle.default_manifests(),
+            bundle: bundle.clone(),
+        };
+
+        // 1. Symlink output_dir and symlink parent dir
+        let real_target = root.join("real_target");
+        fs::create_dir_all(&real_target).expect("create real_target");
+        let dir_link = root.join("dir_link");
+        symlink(&real_target, &dir_link).expect("create dir_link");
+
+        assert!(bundle.write_four_channel_dir(&dir_link).is_err());
+        assert!(fc.write_to_dir(&dir_link.join("nested")).is_err());
+        assert!(write_video_manifests_json(&dir_link, &[]).is_err());
+        assert!(write_video_manifests_json(&dir_link.join("nested"), &[]).is_err());
+        assert!(!real_target.join("content.md").exists());
+        assert!(!real_target.join("video_manifest.json").exists());
+
+        // 2. Symlink child subdirectory (`video`)
+        let sub_case = root.join("sub_case");
+        fs::create_dir_all(&sub_case).expect("create sub_case");
+        let outside_dir = root.join("outside_dir");
+        fs::create_dir_all(&outside_dir).expect("create outside_dir");
+        symlink(&outside_dir, sub_case.join("video")).expect("create video subdir symlink");
+
+        assert!(bundle.write_four_channel_dir(&sub_case).is_err());
+        assert!(write_video_manifests_json(&sub_case, &[]).is_err());
+        assert!(!sub_case.join("images").exists());
+        assert!(!sub_case.join("content.md").exists());
+
+        // 3. Symlink child target file (`content.md` and `video_manifest.json`)
+        let file_case = root.join("file_case");
+        fs::create_dir_all(&file_case).expect("create file_case");
+        let decoy = root.join("decoy.txt");
+        fs::write(&decoy, b"untouched").expect("write decoy");
+        symlink(&decoy, file_case.join("content.md")).expect("create content.md symlink");
+
+        assert!(fc.write_to_dir(&file_case).is_err());
+        assert_eq!(
+            fs::read(&decoy).expect("read decoy"),
+            b"untouched",
+            "symlinked content.md target must not be overwritten"
+        );
+
+        let video_file_case = root.join("video_file_case");
+        fs::create_dir_all(&video_file_case).expect("create video_file_case");
+        symlink(&decoy, video_file_case.join("video_manifest.json"))
+            .expect("create video_manifest.json symlink");
+
+        assert!(write_video_manifests_json(&video_file_case, &[]).is_err());
+        assert_eq!(
+            fs::read(&decoy).expect("read decoy"),
+            b"untouched",
+            "symlinked video_manifest.json target must not be overwritten"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

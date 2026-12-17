@@ -6,7 +6,7 @@
 
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use redb::{Database, WriteTransaction};
 
@@ -159,50 +159,17 @@ where
 /// Fails closed on empty paths, NUL bytes, `..` parent-directory traversal
 /// components, symbolic links, directories, and existing 0-byte empty/truncated files.
 pub(crate) fn validate_store_path(path: &Path) -> Result<(), CoreError> {
-    if path.as_os_str().is_empty() {
-        return Err(CoreError::ConfigError(
-            "persistence store path must not be empty".to_owned(),
-        ));
-    }
-    if path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(CoreError::ConfigError(
-            "persistence store path must not contain NUL bytes".to_owned(),
-        ));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(CoreError::ConfigError(
-            "persistence store path must not contain '..' traversal components".to_owned(),
-        ));
-    }
+    crate::path_guard::validate_output_file_path(path, "persistence store")
+        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
 
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::ConfigError(
-                    "persistence store path must not be a symbolic link".to_owned(),
-                ));
-            }
-            if meta.is_dir() {
-                return Err(CoreError::ConfigError(
-                    "persistence store path must not be a directory".to_owned(),
-                ));
-            }
-            if meta.len() == 0 {
-                return Err(CoreError::ConfigError(
-                    "persistence store file is empty or truncated".to_owned(),
-                ));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(CoreError::ConfigError(format!(
-                "failed to inspect persistence store path: {err}"
-            )));
-        }
+        Ok(meta) if meta.len() == 0 => Err(CoreError::ConfigError(
+            "persistence store file is empty or truncated".to_owned(),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::ConfigError(format!(
+            "failed to inspect persistence store path: {err}"
+        ))),
     }
-
-    Ok(())
 }

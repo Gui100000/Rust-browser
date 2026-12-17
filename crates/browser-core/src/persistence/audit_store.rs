@@ -1102,15 +1102,15 @@ mod tests {
 
         let serialized = serde_json::to_string(saved).expect("serialize fallback");
         assert!(serialized.len() <= MAX_PERSISTED_JSON_BYTES);
-        for secret in [
-            "sk-secret-summary-123",
-            "sk-secret-outcome-456",
-            "sk-secret-agent-789",
-            "sk-secret-corr-000",
+        for (label, canary) in [
+            ("summary", "sk-secret-summary-123"),
+            ("outcome", "sk-secret-outcome-456"),
+            ("agent", "sk-secret-agent-789"),
+            ("correlation_id", "sk-secret-corr-000"),
         ] {
             assert!(
-                !serialized.contains(secret),
-                "fallback record must not leak {secret}"
+                !serialized.contains(canary),
+                "fallback record must not leak {label} canary"
             );
         }
 

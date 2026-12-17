@@ -23,7 +23,9 @@ use super::jsonrpc_resources::{
     parse_subscribe_uri, parse_subscription_filter, parse_tools_call_params, parse_unsubscribe_id,
     redact_json_value,
 };
-use super::{AgentError, AsyncMcpServerInterface, ClientCapabilities, McpServerInterface};
+use super::{
+    AgentError, AsyncMcpServerInterface, ClientCapabilities, McpServerInterface, McpToolOutcome,
+};
 
 /// Canonical MCP protocol version negotiated by [`McpJsonRpcDispatcher`].
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -271,6 +273,14 @@ impl JsonRpcResponse {
     #[must_use]
     pub fn ok(id: JsonRpcId, mut result: Value) -> Self {
         redact_json_value(&mut result);
+        Self::ok_pre_redacted(id, result)
+    }
+
+    /// Creates a successful JSON-RPC 2.0 response whose `result` has already been
+    /// structurally redacted before string serialization (e.g. `resources/read` or
+    /// `legacy_dual_text_content` `tools/call` envelopes).
+    #[must_use]
+    pub(crate) fn ok_pre_redacted(id: JsonRpcId, result: Value) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
             id,
@@ -541,9 +551,10 @@ impl McpJsonRpcDispatcher {
             "tools/call" => {
                 match parse_tools_call_params(req.params.as_ref(), self.max_trust_level) {
                     Ok(call) => match server.call_tool_v2(call) {
-                        Ok(outcome) => JsonRpcResponse::ok(
+                        Ok(outcome) => encode_tool_outcome_response(
                             id,
-                            encode_tool_outcome(&outcome, self.legacy_dual_text_content),
+                            &outcome,
+                            self.legacy_dual_text_content,
                         ),
                         Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
                     },
@@ -559,7 +570,7 @@ impl McpJsonRpcDispatcher {
             ),
             "resources/read" => match parse_read_resource_uri(req.params.as_ref()) {
                 Ok(uri) => match server.read_resource(&uri) {
-                    Ok(content) => JsonRpcResponse::ok(id, content),
+                    Ok(content) => JsonRpcResponse::ok_pre_redacted(id, content),
                     Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
                 },
                 Err(err) => JsonRpcResponse::err(id, err),
@@ -642,9 +653,10 @@ impl McpJsonRpcDispatcher {
                 "tools/call" => {
                     match parse_tools_call_params(req.params.as_ref(), self.max_trust_level) {
                         Ok(call) => match orchestrator.call_tool_v2(call).await {
-                            Ok(outcome) => JsonRpcResponse::ok(
+                            Ok(outcome) => encode_tool_outcome_response(
                                 id,
-                                encode_tool_outcome(&outcome, self.legacy_dual_text_content),
+                                &outcome,
+                                self.legacy_dual_text_content,
                             ),
                             Err(err) => {
                                 JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err))
@@ -663,7 +675,7 @@ impl McpJsonRpcDispatcher {
                 ),
                 "resources/read" => match parse_read_resource_uri(req.params.as_ref()) {
                     Ok(uri) => match orchestrator.read_mcp_resource(&uri).await {
-                        Ok(content) => JsonRpcResponse::ok(id, content),
+                        Ok(content) => JsonRpcResponse::ok_pre_redacted(id, content),
                         Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
                     },
                     Err(err) => JsonRpcResponse::err(id, err),
@@ -877,4 +889,17 @@ fn parse_initialize_params(params: Option<&Value>) -> Result<ClientCapabilities,
         supports_input_required,
         supports_subscriptions_listen,
     })
+}
+
+fn encode_tool_outcome_response(
+    id: JsonRpcId,
+    outcome: &McpToolOutcome,
+    legacy_dual_text_content: bool,
+) -> JsonRpcResponse {
+    let encoded = encode_tool_outcome(outcome, legacy_dual_text_content);
+    if legacy_dual_text_content && matches!(outcome, McpToolOutcome::Complete(_)) {
+        JsonRpcResponse::ok_pre_redacted(id, encoded)
+    } else {
+        JsonRpcResponse::ok(id, encoded)
+    }
 }

@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::serialization::push_entry_json;
-use crate::audit::{MAX_DEBUG_SUMMARY_CHARS, current_utc_timestamp_ms, redact_sensitive_text_cow};
+use crate::audit::{
+    MAX_DEBUG_SUMMARY_CHARS, current_utc_timestamp_ms, find_token_value_end,
+    redact_sensitive_text_cow,
+};
 use crate::taint::TrustLevel;
 
 /// Current schema version for JSON export/import bundles.
@@ -351,11 +354,13 @@ fn redact_extra_sensitive_assignments_cow(input: &str) -> Cow<'_, str> {
         if at_word_boundary
             && let Some((prefix_len, value_end)) = match_extra_key_value(rest, EXTRA_SENSITIVE_KEYS)
         {
-            let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
-            out.push_str(&input[copied_up_to..i + prefix_len]);
-            out.push_str(REDACTED_MARKER);
+            if &rest[prefix_len..value_end] != REDACTED_MARKER {
+                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                out.push_str(&input[copied_up_to..i + prefix_len]);
+                out.push_str(REDACTED_MARKER);
+                copied_up_to = i + value_end;
+            }
             i += value_end;
-            copied_up_to = i;
             continue;
         }
 
@@ -471,43 +476,13 @@ fn match_extra_key_value(rest: &str, keys: &[&str]) -> Option<(usize, usize)> {
             }
         }
         let value_slice = &rest[value_start..];
-        let value_len = find_assignment_value_end(value_slice);
+        let value_len = find_token_value_end(value_slice, false);
         if value_len == 0 {
             return None;
         }
         return Some((value_start, value_start + value_len));
     }
     None
-}
-
-fn find_assignment_value_end(slice: &str) -> usize {
-    if let Some(first) = slice.chars().next()
-        && (first == '"' || first == '\'')
-    {
-        let mut idx = first.len_utf8();
-        let mut escaped = false;
-        for ch in slice[idx..].chars() {
-            idx += ch.len_utf8();
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == first {
-                break;
-            }
-        }
-        return idx;
-    }
-
-    slice
-        .find(|ch: char| {
-            ch.is_whitespace() || matches!(ch, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')
-        })
-        .unwrap_or(slice.len())
 }
 
 fn match_prefixed_secret(rest: &str, prefixes: &[&str]) -> Option<usize> {

@@ -678,6 +678,17 @@ fn attach_redb_stores_with_retry(
     Ok((app, false))
 }
 
+#[cfg(feature = "updater")]
+fn complete_healthy_startup(current_exe: Option<&Path>, pending_upgrade_exe: Option<&Path>) {
+    if let Some(exe_path) = pending_upgrade_exe {
+        if let Err(err) = updater::complete_upgrade_boot_check(exe_path) {
+            eprintln!("Rust-browser notice: failed to clear pending-upgrade state: {err}");
+        }
+    } else if let Some(exe_path) = current_exe {
+        updater::cleanup_stale_rollback_temp_files(exe_path);
+    }
+}
+
 fn main() -> ExitCode {
     let options = match CliOptions::from_args(env::args().skip(1)) {
         Ok(opts) => opts,
@@ -686,7 +697,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    run_with_options(options, env::current_exe().ok())
+}
 
+fn run_with_options(options: CliOptions, current_exe: Option<PathBuf>) -> ExitCode {
     if options.show_help {
         println!("{CLI_USAGE}");
         return ExitCode::SUCCESS;
@@ -748,46 +762,10 @@ fn main() -> ExitCode {
         };
     }
 
-    #[cfg(feature = "updater")]
-    let pending_upgrade_exe: Option<PathBuf> = match env::current_exe() {
-        Ok(exe_path) => match updater::begin_upgrade_boot_check(&exe_path) {
-            Ok(updater::UpgradeBootStatus::None) => None,
-            Ok(updater::UpgradeBootStatus::PendingVerification(_)) => Some(exe_path),
-            Ok(updater::UpgradeBootStatus::RolledBack {
-                failed_version,
-                previous_version,
-            }) => {
-                eprintln!(
-                    "Rust-browser detected a failed startup after upgrading to {failed_version} and automatically restored the previous version ({previous_version}). Please relaunch browser-app."
-                );
-                return ExitCode::FAILURE;
-            }
-            Err(err) => {
-                eprintln!("Rust-browser upgrade recovery error: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        Err(_) => None,
-    };
-
-    #[cfg(feature = "updater")]
-    let rollback_if_upgrade_pending = |exe: &Option<PathBuf>| {
-        if let Some(exe_path) = exe {
-            match updater::rollback_update_at(exe_path) {
-                Ok(msg) => eprintln!("Rust-browser automatic upgrade rollback: {msg}"),
-                Err(rb_err) => {
-                    eprintln!("Rust-browser automatic upgrade rollback failed: {rb_err}");
-                }
-            }
-        }
-    };
-
     let explicit_profile = options.profile_dir.is_some();
     let profile_dir = match resolve_profile_dir(options.profile_dir.as_deref()) {
         Ok(dir) => Some(dir),
         Err(err) if explicit_profile => {
-            #[cfg(feature = "updater")]
-            rollback_if_upgrade_pending(&pending_upgrade_exe);
             eprintln!("Rust-browser CLI error: {err}");
             return ExitCode::FAILURE;
         }
@@ -818,8 +796,6 @@ fn main() -> ExitCode {
                 report.config
             }
             Err(err) => {
-                #[cfg(feature = "updater")]
-                rollback_if_upgrade_pending(&pending_upgrade_exe);
                 eprintln!(
                     "Rust-browser config error for '{}': {err}",
                     config_path.display()
@@ -849,8 +825,6 @@ fn main() -> ExitCode {
     ) {
         Ok(configured) => configured,
         Err(err) => {
-            #[cfg(feature = "updater")]
-            rollback_if_upgrade_pending(&pending_upgrade_exe);
             eprintln!("Rust-browser profile error: {err}");
             return ExitCode::FAILURE;
         }
@@ -858,8 +832,6 @@ fn main() -> ExitCode {
     let mut app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
         Ok(configured) => configured,
         Err(err) => {
-            #[cfg(feature = "updater")]
-            rollback_if_upgrade_pending(&pending_upgrade_exe);
             eprintln!("Rust-browser CLI error: {err}");
             return ExitCode::FAILURE;
         }
@@ -867,11 +839,31 @@ fn main() -> ExitCode {
     let summary = app.status_summary();
 
     #[cfg(feature = "updater")]
-    if let Some(ref exe_path) = pending_upgrade_exe
-        && let Err(err) = updater::complete_upgrade_boot_check(exe_path)
-    {
-        eprintln!("Rust-browser notice: failed to clear pending-upgrade state: {err}");
-    }
+    let pending_upgrade_exe: Option<PathBuf> = if options.dry_run {
+        None
+    } else if let Some(ref exe_path) = current_exe {
+        match updater::begin_upgrade_boot_check(exe_path) {
+            Ok(updater::UpgradeBootStatus::None) => None,
+            Ok(updater::UpgradeBootStatus::PendingVerification(_)) => Some(exe_path.clone()),
+            Ok(updater::UpgradeBootStatus::RolledBack {
+                failed_version,
+                previous_version,
+            }) => {
+                eprintln!(
+                    "Rust-browser detected a failed startup after upgrading to {failed_version} and automatically restored the previous version ({previous_version}). Please relaunch browser-app."
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("Rust-browser upgrade recovery error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "updater"))]
+    let _ = &current_exe;
 
     if options.mcp_stdio {
         eprintln!(
@@ -891,6 +883,8 @@ fn main() -> ExitCode {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let transport_config = default_mcp_stdio_config(options.mcp_framing);
+        #[cfg(feature = "updater")]
+        complete_healthy_startup(current_exe.as_deref(), pending_upgrade_exe.as_deref());
         return match app.serve_mcp_stdio(stdin.lock(), stdout.lock(), transport_config) {
             Ok(stats) => {
                 eprintln!(
@@ -971,6 +965,9 @@ fn main() -> ExitCode {
             }
         };
 
+        #[cfg(feature = "updater")]
+        complete_healthy_startup(current_exe.as_deref(), pending_upgrade_exe.as_deref());
+
         loop {
             thread::sleep(Duration::from_secs(60));
         }
@@ -1004,11 +1001,30 @@ fn main() -> ExitCode {
         not(any(target_os = "android", target_os = "ios"))
     ))]
     if config.execution_mode == ExecutionMode::Gui {
+        #[cfg(feature = "updater")]
+        let on_boot_ready: Option<Box<dyn FnOnce()>> = if options.dry_run {
+            None
+        } else {
+            let exe_for_cleanup = current_exe;
+            let pending_for_check = pending_upgrade_exe;
+            Some(Box::new(move || {
+                complete_healthy_startup(exe_for_cleanup.as_deref(), pending_for_check.as_deref());
+            }))
+        };
+        #[cfg(not(feature = "updater"))]
+        let on_boot_ready: Option<Box<dyn FnOnce()>> = None;
+
         return browser_app::desktop_host::run_desktop_gui(
             &mut app,
             initial_viewport,
             options.dry_run,
+            on_boot_ready,
         );
+    }
+
+    #[cfg(feature = "updater")]
+    if !options.dry_run {
+        complete_healthy_startup(current_exe.as_deref(), pending_upgrade_exe.as_deref());
     }
 
     ExitCode::SUCCESS
@@ -1533,5 +1549,249 @@ mod tests {
         desktop_host::sync_shell_from_app(&app, &mut live_shell);
         assert!(app.ui().active_safety_prompt().is_none());
         assert!(live_shell.active_safety_prompt().is_none());
+    }
+
+    #[cfg(feature = "updater")]
+    fn setup_pending_upgrade_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let dir = env::temp_dir().join(format!(
+            "rust-browser-main-upgrade-lifecycle-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+
+        let exe_path = dir.join("browser-app");
+        let backup_path = updater::rollback_backup_path(&exe_path);
+        let marker_path = updater::pending_upgrade_marker_path(&exe_path);
+        std::fs::write(&exe_path, b"new-v0.2.0").expect("write new exe");
+        std::fs::write(&backup_path, b"old-v0.1.0").expect("write backup exe");
+        let marker = updater::PendingUpgradeMarker {
+            new_version: "0.2.0".to_owned(),
+            previous_version: "0.1.0".to_owned(),
+            boot_attempts: 0,
+        };
+        std::fs::write(
+            &marker_path,
+            serde_json::to_vec_pretty(&marker).expect("serialize marker"),
+        )
+        .expect("write pending marker");
+        (dir, exe_path, backup_path, marker_path)
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn dry_run_skips_upgrade_boot_check_and_leaves_marker_untouched() {
+        let (dir, exe_path, backup_path, marker_path) = setup_pending_upgrade_fixture("dry-run");
+        let profile_dir = dir.join("profile");
+        let stale_tmp = dir.join(".rollback-tmp.42.0");
+        std::fs::write(&stale_tmp, b"stale").expect("write stale tmp");
+
+        for args in [
+            vec![
+                "--headless".to_owned(),
+                "--dry-run".to_owned(),
+                "--profile-dir".to_owned(),
+                profile_dir.display().to_string(),
+            ],
+            vec![
+                "--mcp-stdio".to_owned(),
+                "--dry-run".to_owned(),
+                "--profile-dir".to_owned(),
+                profile_dir.display().to_string(),
+            ],
+            vec![
+                "--mcp-http".to_owned(),
+                "127.0.0.1:8787".to_owned(),
+                "--dry-run".to_owned(),
+                "--profile-dir".to_owned(),
+                profile_dir.display().to_string(),
+            ],
+        ] {
+            let opts = CliOptions::from_args(args).expect("parse dry-run args");
+            let code = run_with_options(opts, Some(exe_path.clone()));
+            assert_eq!(code, ExitCode::SUCCESS);
+
+            let marker: updater::PendingUpgradeMarker =
+                serde_json::from_slice(&std::fs::read(&marker_path).expect("marker still exists"))
+                    .expect("parse marker");
+            assert_eq!(
+                marker.boot_attempts, 0,
+                "--dry-run must not consume boot_attempts"
+            );
+            assert_eq!(std::fs::read(&exe_path).expect("exe intact"), b"new-v0.2.0");
+            assert_eq!(
+                std::fs::read(&backup_path).expect("backup intact"),
+                b"old-v0.1.0"
+            );
+            assert!(
+                stale_tmp.exists(),
+                "--dry-run must not mutate stale temp files"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn cli_and_config_errors_never_trigger_automatic_rollback_or_consume_boot_check() {
+        let (dir, exe_path, backup_path, marker_path) =
+            setup_pending_upgrade_fixture("input-errors");
+
+        // 1. Invalid `--profile-dir` (child path under an existing regular file so `resolve_profile_dir` fails).
+        let file_as_profile = dir.join("not-a-directory");
+        std::fs::write(&file_as_profile, b"file").expect("write blocker file");
+        let nested_under_file = file_as_profile.join("subprofile");
+        let bad_profile_opts = CliOptions::from_args([
+            "--headless",
+            "--profile-dir",
+            &nested_under_file.display().to_string(),
+        ])
+        .expect("parse args");
+        assert_eq!(
+            run_with_options(bad_profile_opts, Some(exe_path.clone())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            std::fs::read(&exe_path).expect("exe not rolled back"),
+            b"new-v0.2.0"
+        );
+        assert!(backup_path.exists());
+        let marker: updater::PendingUpgradeMarker =
+            serde_json::from_slice(&std::fs::read(&marker_path).expect("marker intact"))
+                .expect("parse marker");
+        assert_eq!(marker.boot_attempts, 0);
+
+        // 2. Malformed `config.toml` inside a valid profile directory.
+        let broken_profile = dir.join("broken-config-profile");
+        std::fs::create_dir_all(&broken_profile).expect("create broken profile dir");
+        std::fs::write(
+            broken_profile.join("config.toml"),
+            b"this is = [not valid toml",
+        )
+        .expect("write malformed config");
+        let bad_config_opts = CliOptions::from_args([
+            "--headless",
+            "--profile-dir",
+            &broken_profile.display().to_string(),
+        ])
+        .expect("parse args");
+        assert_eq!(
+            run_with_options(bad_config_opts, Some(exe_path.clone())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            std::fs::read(&exe_path).expect("exe not rolled back"),
+            b"new-v0.2.0"
+        );
+        assert!(backup_path.exists());
+        let marker: updater::PendingUpgradeMarker =
+            serde_json::from_slice(&std::fs::read(&marker_path).expect("marker intact"))
+                .expect("parse marker");
+        assert_eq!(marker.boot_attempts, 0);
+
+        // 3. Invalid `--terminal-workdir` (nonexistent directory).
+        let valid_profile = dir.join("valid-profile");
+        let missing_workdir = dir.join("does-not-exist-workdir");
+        let bad_workdir_opts = CliOptions::from_args([
+            "--headless",
+            "--profile-dir",
+            &valid_profile.display().to_string(),
+            "--terminal-workdir",
+            &missing_workdir.display().to_string(),
+        ])
+        .expect("parse args");
+        assert_eq!(
+            run_with_options(bad_workdir_opts, Some(exe_path.clone())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            std::fs::read(&exe_path).expect("exe not rolled back"),
+            b"new-v0.2.0"
+        );
+        assert!(backup_path.exists());
+        let marker: updater::PendingUpgradeMarker =
+            serde_json::from_slice(&std::fs::read(&marker_path).expect("marker intact"))
+                .expect("parse marker");
+        assert_eq!(marker.boot_attempts, 0);
+
+        // 4. Subsequent healthy headless launch completes boot check while preserving `<exe>.old`.
+        let stale_tmp = dir.join(".rollback-tmp.777.0");
+        std::fs::write(&stale_tmp, b"stale").expect("write stale tmp");
+        let healthy_opts = CliOptions::from_args([
+            "--headless",
+            "--profile-dir",
+            &valid_profile.display().to_string(),
+        ])
+        .expect("parse healthy args");
+        assert_eq!(
+            run_with_options(healthy_opts, Some(exe_path.clone())),
+            ExitCode::SUCCESS
+        );
+        assert!(!marker_path.exists(), "pending marker must be cleared");
+        assert!(
+            backup_path.exists(),
+            "<exe>.old must remain available for manual --rollback-update"
+        );
+        assert!(!stale_tmp.exists(), "stale .rollback-tmp.* must be cleaned");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn failed_live_transport_startup_leaves_pending_marker_for_next_launch_rollback() {
+        let (dir, exe_path, backup_path, marker_path) =
+            setup_pending_upgrade_fixture("transport-fail");
+        let profile_dir = dir.join("profile");
+
+        // Occupy a loopback TCP port so `start_live_transports` fails to bind.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let occupied_addr = occupied.local_addr().expect("local addr");
+
+        let transport_opts = CliOptions::from_args([
+            "--mcp-http",
+            &occupied_addr.to_string(),
+            "--profile-dir",
+            &profile_dir.display().to_string(),
+        ])
+        .expect("parse transport args");
+        assert_eq!(
+            run_with_options(transport_opts, Some(exe_path.clone())),
+            ExitCode::FAILURE
+        );
+
+        // Pending marker must still be present with `boot_attempts == 1`.
+        let marker: updater::PendingUpgradeMarker = serde_json::from_slice(
+            &std::fs::read(&marker_path).expect("pending marker must remain active"),
+        )
+        .expect("parse marker");
+        assert_eq!(marker.boot_attempts, 1);
+        assert_eq!(
+            std::fs::read(&exe_path).expect("new exe still present until next boot"),
+            b"new-v0.2.0"
+        );
+        assert!(backup_path.exists());
+
+        // Next launch detects `boot_attempts >= 1` and automatically restores `<exe>.old`.
+        let recovery_opts = CliOptions::from_args([
+            "--headless",
+            "--profile-dir",
+            &profile_dir.display().to_string(),
+        ])
+        .expect("parse recovery args");
+        assert_eq!(
+            run_with_options(recovery_opts, Some(exe_path.clone())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            std::fs::read(&exe_path).expect("previous exe restored"),
+            b"old-v0.1.0"
+        );
+        assert!(!marker_path.exists());
+        assert!(!backup_path.exists());
+
+        drop(occupied);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

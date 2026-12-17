@@ -11,11 +11,16 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 
 | Job ID | Display Name (Status Check) | What It Verifies |
 | --- | --- | --- |
-| `check-and-test` | `Workspace Check & Test` | `cargo check --workspace`, `cargo test --workspace`, `cargo test -p web-engine --features adblock` |
-| `clippy` | `Clippy Lint` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `cross-device` | `Cross-Device Portable Checks` | `--no-default-features` check & test for `browser-migrator`, `web-engine`, `file-normalizer`, `agent-mcp`, and `browser-app`, plus `cargo tree --no-default-features` dependency graph assertions |
-| `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check licenses bans sources` via `EmbarkStudios/cargo-deny-action@v2` |
+| `workspace-matrix` | `Workspace Check & Test (${{ matrix.os }})` | `cargo check --workspace` and `cargo test --workspace` on `ubuntu-latest`, `macos-latest`, and `windows-latest` |
+| `no-default-features-matrix` | `Minimal Build (${{ matrix.crate }} --no-default-features)` | `cargo check`, `cargo test`, and `cargo clippy -D warnings` with `--no-default-features` across all 9 workspace crates |
+| `single-feature-matrix` | `Feature Matrix (${{ matrix.crate }} / ${{ matrix.feature }})` | Isolated `--no-default-features --features <feature>` check, test, and clippy across every opt-in workspace feature and key combinations |
+| `all-features-and-clippy` | `Workspace All-Features Test & Clippy` | `cargo fmt --all -- --check`, workspace clippy (default and `--all-features`), and `cargo test --workspace --all-features` |
+| `minimal-dependency-graph` | `Verify Minimal Dependency Graphs (--no-default-features)` | Asserts no optional engine or desktop crates leak into `--no-default-features` `cargo tree` graphs |
+| `mobile-and-arm64-check` | `Mobile & ARM64 Cross-Check (${{ matrix.target }})` | Cross-compiles `browser-app` and `browser-app-ffi` across 8 Android, iOS, ARM64 Linux/Windows, and macOS targets |
+| `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check advisories licenses bans sources` via `taiki-e/install-action@cargo-deny` |
 | `cargo-audit` | `Cargo Audit (Security Advisories)` | RustSec advisory scan via `rustsec/audit-check@v2` |
+| `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `generate-licenses --check`, `check-docs-sync`, and `audit-repo-state --self-test` |
+| `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds only when all 9 upstream CI jobs report `success` |
 
 ### 2. `pr-automation.yml` — PR Labeling, Hygiene & Auto-Merge
 Triggers on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `ready_for_review`).
@@ -169,9 +174,5 @@ Under **Settings -> Branches -> Add branch protection rule** (or **Rulesets**) f
 
 - Enable **Require a pull request before merging**.
 - Enable **Require status checks to pass before merging** and **Require branches to be up to date before merging**.
-- Select the following required status checks from `ci.yml`:
-  - `Workspace Check & Test`
-  - `Clippy Lint`
-  - `Cross-Device Portable Checks`
-  - `Cargo Deny (Licenses & Pure-Rust Bans)`
-  - `Cargo Audit (Security Advisories)`
+- Select the following required status check from `ci.yml`:
+  - `CI Required Gate`

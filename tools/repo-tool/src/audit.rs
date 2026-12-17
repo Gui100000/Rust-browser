@@ -778,6 +778,315 @@ fn check_ci_manifest_parity(repo_root: &Path) -> Vec<String> {
         }
     }
 
+    // 3. Cross-workflow CI gate & required status check parity
+    let pr_auto_path = repo_root.join(".github/workflows/pr-automation.yml");
+    let docs_path = repo_root.join("docs/github-automation.md");
+    let pr_auto_text = match fs::read_to_string(&pr_auto_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            errors.push(format!(
+                "CI parity drift: PR automation workflow not found at {}",
+                pr_auto_path.display()
+            ));
+            None
+        }
+    };
+    let docs_text = match fs::read_to_string(&docs_path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            errors.push(format!(
+                "CI parity drift: GitHub automation guide not found at {}",
+                docs_path.display()
+            ));
+            None
+        }
+    };
+    errors.extend(check_ci_cross_workflow_parity(
+        &ci_text,
+        pr_auto_text.as_deref(),
+        docs_text.as_deref(),
+    ));
+
+    errors
+}
+
+fn strip_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    let without_comment = match trimmed.find(" #") {
+        Some(idx) => trimmed[..idx].trim_end(),
+        None => trimmed,
+    };
+    without_comment.to_string()
+}
+
+fn parse_ci_jobs(ci_text: &str) -> BTreeMap<String, String> {
+    let mut jobs = BTreeMap::new();
+    let mut in_jobs = false;
+    let mut current_job: Option<String> = None;
+
+    for raw_line in ci_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if !in_jobs {
+            if line == "jobs:" || line.starts_with("jobs: ") || line.starts_with("jobs:#") {
+                in_jobs = true;
+            }
+            continue;
+        }
+        if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+            break;
+        }
+        if is_top_level_job_header(line) {
+            if let Some((job_id, _)) = line["  ".len()..].split_once(':') {
+                let id = job_id.to_string();
+                jobs.entry(id.clone()).or_insert_with(|| id.clone());
+                current_job = Some(id);
+            }
+            continue;
+        }
+        if let Some(ref job_id) = current_job
+            && let Some(raw_name) = line.strip_prefix("    name:")
+        {
+            let display_name = strip_yaml_scalar(raw_name);
+            if !display_name.is_empty() {
+                jobs.insert(job_id.clone(), display_name);
+            }
+        }
+    }
+
+    jobs
+}
+
+fn extract_job_needs(job_block: &str) -> BTreeSet<String> {
+    let mut needs = BTreeSet::new();
+    let lines: Vec<&str> = job_block.lines().collect();
+    let mut idx = 0;
+
+    while idx < lines.len() {
+        let line = lines[idx].trim_end_matches('\r');
+        if let Some(after_needs) = line.strip_prefix("    needs:") {
+            let inline = after_needs.trim();
+            if inline.starts_with('[') {
+                let inner = inline.trim_start_matches('[').trim_end_matches(']');
+                for part in inner.split(',') {
+                    let id = strip_yaml_scalar(part);
+                    if !id.is_empty() {
+                        needs.insert(id);
+                    }
+                }
+            } else if !inline.is_empty() && !inline.starts_with('#') {
+                let id = strip_yaml_scalar(inline);
+                if !id.is_empty() {
+                    needs.insert(id);
+                }
+            } else {
+                let mut sub = idx + 1;
+                while sub < lines.len() {
+                    let sub_line = lines[sub].trim_end_matches('\r');
+                    let trimmed = sub_line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        sub += 1;
+                        continue;
+                    }
+                    let indent = sub_line.len() - sub_line.trim_start_matches(' ').len();
+                    if indent <= 4 {
+                        break;
+                    }
+                    if let Some(item) = trimmed.strip_prefix("- ") {
+                        let id = strip_yaml_scalar(item);
+                        if !id.is_empty() {
+                            needs.insert(id);
+                        }
+                    }
+                    sub += 1;
+                }
+                idx = sub;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    needs
+}
+
+fn extract_pr_automation_required_checks(pr_auto_text: &str) -> Option<Vec<String>> {
+    let start_pos = pr_auto_text.find("def required_checks:")?;
+    let after_def = &pr_auto_text[start_pos + "def required_checks:".len()..];
+    let bracket_start = after_def.find('[')?;
+    let after_open = &after_def[bracket_start + 1..];
+    let bracket_end = after_open.find(']')?;
+    let list_body = &after_open[..bracket_end];
+
+    let mut checks = Vec::new();
+    let mut chars = list_body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            let mut val = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        val.push(escaped);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    val.push(c);
+                }
+            }
+            if !val.is_empty() {
+                checks.push(val);
+            }
+        }
+    }
+    Some(checks)
+}
+
+fn extract_docs_recommended_checks(docs_text: &str) -> Option<Vec<String>> {
+    let mut in_section = false;
+    let mut collecting = false;
+    let mut checks = Vec::new();
+
+    for raw_line in docs_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if !in_section {
+            if trimmed.starts_with("## Recommended Branch Protection") {
+                in_section = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            break;
+        }
+        if !collecting {
+            if trimmed.to_lowercase().contains("required status check") {
+                collecting = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !checks.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if !line.starts_with("  ") {
+            break;
+        }
+        let bullet_body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .unwrap_or(trimmed);
+        if let Some(first_tick) = bullet_body.find('`')
+            && let Some(end_offset) = bullet_body[first_tick + 1..].find('`')
+        {
+            let name = bullet_body[first_tick + 1..first_tick + 1 + end_offset].trim();
+            if !name.is_empty() {
+                checks.push(name.to_string());
+            }
+        }
+    }
+
+    if in_section && collecting {
+        Some(checks)
+    } else {
+        None
+    }
+}
+
+fn check_ci_cross_workflow_parity(
+    ci_text: &str,
+    pr_auto_text: Option<&str>,
+    docs_text: Option<&str>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let ci_jobs = parse_ci_jobs(ci_text);
+    let active_display_names: BTreeSet<String> = ci_jobs.values().cloned().collect();
+
+    // 3a. ci-required-gate job must cover every other job ID in ci.yml under `needs`
+    match extract_ci_job_block(ci_text, "ci-required-gate") {
+        None => errors.push(
+            "CI parity drift: `.github/workflows/ci.yml` is missing aggregator job `ci-required-gate`"
+                .into(),
+        ),
+        Some(gate_block) => {
+            let gate_needs = extract_job_needs(&gate_block);
+            let expected_needs: BTreeSet<String> = ci_jobs
+                .keys()
+                .filter(|id| id.as_str() != "ci-required-gate")
+                .cloned()
+                .collect();
+            let missing_needs: Vec<&String> = expected_needs.difference(&gate_needs).collect();
+            if !missing_needs.is_empty() {
+                errors.push(format!(
+                    "CI parity drift: `.github/workflows/ci.yml` `ci-required-gate` `needs` is missing job(s): {missing_needs:?}"
+                ));
+            }
+            let unknown_needs: Vec<&String> = gate_needs.difference(&expected_needs).collect();
+            if !unknown_needs.is_empty() {
+                errors.push(format!(
+                    "CI parity drift: `.github/workflows/ci.yml` `ci-required-gate` `needs` references unknown job(s): {unknown_needs:?}"
+                ));
+            }
+        }
+    }
+
+    // 3b. pr-automation.yml `required_checks` must match active display names in ci.yml
+    if let Some(pr_text) = pr_auto_text {
+        match extract_pr_automation_required_checks(pr_text) {
+            None => errors.push(
+                "CI parity drift: could not parse `def required_checks` in `.github/workflows/pr-automation.yml`"
+                    .into(),
+            ),
+            Some(checks) if checks.is_empty() => errors.push(
+                "CI parity drift: `.github/workflows/pr-automation.yml` `required_checks` must not be empty"
+                    .into(),
+            ),
+            Some(checks) => {
+                let stale: Vec<String> = checks
+                    .into_iter()
+                    .filter(|c| !active_display_names.contains(c))
+                    .collect();
+                if !stale.is_empty() {
+                    errors.push(format!(
+                        "CI parity drift: `.github/workflows/pr-automation.yml` `required_checks` references check(s) not emitted by `.github/workflows/ci.yml`: {stale:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3c. docs/github-automation.md recommended branch protection checks must match active display names in ci.yml
+    if let Some(doc_text) = docs_text {
+        match extract_docs_recommended_checks(doc_text) {
+            None => errors.push(
+                "CI parity drift: could not parse recommended required status checks in `docs/github-automation.md`"
+                    .into(),
+            ),
+            Some(checks) if checks.is_empty() => errors.push(
+                "CI parity drift: `docs/github-automation.md` recommended branch protection check list must not be empty"
+                    .into(),
+            ),
+            Some(checks) => {
+                let stale: Vec<String> = checks
+                    .into_iter()
+                    .filter(|c| !active_display_names.contains(c))
+                    .collect();
+                if !stale.is_empty() {
+                    errors.push(format!(
+                        "CI parity drift: `docs/github-automation.md` recommended branch protection checks reference check(s) not emitted by `.github/workflows/ci.yml`: {stale:?}"
+                    ));
+                }
+            }
+        }
+    }
+
     errors
 }
 
@@ -1575,4 +1884,134 @@ pub fn validate_repo_state(
     }
 
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_CI_YML: &str = r#"name: CI
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  workspace-matrix:
+    name: Workspace Check & Test (${{ matrix.os }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check workspace
+        run: cargo check --workspace
+
+  cargo-deny:
+    name: Cargo Deny (Licenses & Pure-Rust Bans)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run cargo-deny
+        run: cargo deny check
+
+  ci-required-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - workspace-matrix
+      - cargo-deny
+    steps:
+      - name: Verify all CI jobs succeeded
+        run: echo ok
+"#;
+
+    const SAMPLE_PR_AUTOMATION_YML: &str = r#"name: PR Automation
+jobs:
+  auto-merge:
+    name: Auto-Merge Readiness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable auto-merge
+        run: |
+          ci_ready="$(printf '%s' "$check_runs_json" | jq -r '
+            def required_checks: [
+              "CI Required Gate"
+            ];
+            "true"
+          ')"
+"#;
+
+    const SAMPLE_DOCS_MD: &str = r#"# GitHub Actions Guide
+
+## Recommended Branch Protection (`main`)
+
+Under **Settings -> Branches -> Add branch protection rule** for `main`:
+
+- Enable **Require status checks to pass before merging**.
+- Select the following required status check from `ci.yml`:
+  - `CI Required Gate`
+"#;
+
+    #[test]
+    fn ci_cross_workflow_parity_passes_when_aligned() {
+        let errors = check_ci_cross_workflow_parity(
+            SAMPLE_CI_YML,
+            Some(SAMPLE_PR_AUTOMATION_YML),
+            Some(SAMPLE_DOCS_MD),
+        );
+        assert!(
+            errors.is_empty(),
+            "expected valid parity without errors, got: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ci_cross_workflow_parity_detects_missing_gate_needs() {
+        let missing_needs_ci = SAMPLE_CI_YML.replace("      - cargo-deny\n", "");
+        let errors = check_ci_cross_workflow_parity(
+            &missing_needs_ci,
+            Some(SAMPLE_PR_AUTOMATION_YML),
+            Some(SAMPLE_DOCS_MD),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("ci-required-gate") && e.contains("cargo-deny")),
+            "expected missing `needs` error for cargo-deny, got: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ci_cross_workflow_parity_detects_stale_pr_automation_check() {
+        let stale_pr_auto =
+            SAMPLE_PR_AUTOMATION_YML.replace("\"CI Required Gate\"", "\"Clippy Lint\"");
+        let errors = check_ci_cross_workflow_parity(
+            SAMPLE_CI_YML,
+            Some(&stale_pr_auto),
+            Some(SAMPLE_DOCS_MD),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("pr-automation.yml") && e.contains("Clippy Lint")),
+            "expected stale pr-automation.yml check error, got: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ci_cross_workflow_parity_detects_stale_docs_check() {
+        let stale_docs =
+            SAMPLE_DOCS_MD.replace("`CI Required Gate`", "`Cross-Device Portable Checks`");
+        let errors = check_ci_cross_workflow_parity(
+            SAMPLE_CI_YML,
+            Some(SAMPLE_PR_AUTOMATION_YML),
+            Some(&stale_docs),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("docs/github-automation.md")
+                    && e.contains("Cross-Device Portable Checks")),
+            "expected stale docs/github-automation.md check error, got: {errors:?}"
+        );
+    }
 }

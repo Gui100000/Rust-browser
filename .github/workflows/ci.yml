@@ -326,3 +326,55 @@ jobs:
 
       - name: Run repository state and CI manifest parity self-test
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
+
+  ci-required-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - workspace-matrix
+      - no-default-features-matrix
+      - single-feature-matrix
+      - all-features-and-clippy
+      - minimal-dependency-graph
+      - mobile-and-arm64-check
+      - cargo-deny
+      - cargo-audit
+      - compliance-and-licenses
+    steps:
+      - name: Verify all CI jobs succeeded
+        env:
+          RESULT_WORKSPACE_MATRIX: ${{ needs.workspace-matrix.result }}
+          RESULT_NO_DEFAULT_FEATURES_MATRIX: ${{ needs.no-default-features-matrix.result }}
+          RESULT_SINGLE_FEATURE_MATRIX: ${{ needs.single-feature-matrix.result }}
+          RESULT_ALL_FEATURES_AND_CLIPPY: ${{ needs.all-features-and-clippy.result }}
+          RESULT_MINIMAL_DEPENDENCY_GRAPH: ${{ needs.minimal-dependency-graph.result }}
+          RESULT_MOBILE_AND_ARM64_CHECK: ${{ needs.mobile-and-arm64-check.result }}
+          RESULT_CARGO_DENY: ${{ needs.cargo-deny.result }}
+          RESULT_CARGO_AUDIT: ${{ needs.cargo-audit.result }}
+          RESULT_COMPLIANCE_AND_LICENSES: ${{ needs.compliance-and-licenses.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in \
+            "workspace-matrix:${RESULT_WORKSPACE_MATRIX}" \
+            "no-default-features-matrix:${RESULT_NO_DEFAULT_FEATURES_MATRIX}" \
+            "single-feature-matrix:${RESULT_SINGLE_FEATURE_MATRIX}" \
+            "all-features-and-clippy:${RESULT_ALL_FEATURES_AND_CLIPPY}" \
+            "minimal-dependency-graph:${RESULT_MINIMAL_DEPENDENCY_GRAPH}" \
+            "mobile-and-arm64-check:${RESULT_MOBILE_AND_ARM64_CHECK}" \
+            "cargo-deny:${RESULT_CARGO_DENY}" \
+            "cargo-audit:${RESULT_CARGO_AUDIT}" \
+            "compliance-and-licenses:${RESULT_COMPLIANCE_AND_LICENSES}"; do
+            job="${entry%%:*}"
+            result="${entry#*:}"
+            echo "CI job ${job}: ${result}"
+            if [ "${result}" != "success" ]; then
+              echo "::error::Required CI job '${job}' did not succeed (result: ${result})."
+              failed=1
+            fi
+          done
+          if [ "${failed}" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All 9 required CI jobs succeeded."

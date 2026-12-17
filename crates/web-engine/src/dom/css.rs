@@ -496,18 +496,146 @@ pub(super) fn apply_css_declaration(
         "flex-direction" => {
             style.flex_direction_row = !val.to_ascii_lowercase().starts_with("column");
         }
-        "padding" => {
-            if let Some(first) = split_css_value_tokens(val).into_iter().next()
-                && let Some(px) = parse_css_length_px(first, parent_font_size_px, root_font_size_px)
+        "position" => {
+            if let Some(pos) = super::CssPosition::parse(val) {
+                style.position = pos;
+            }
+        }
+        "top" => {
+            if val.eq_ignore_ascii_case("auto") {
+                style.top_px = None;
+            } else if let Some(px) =
+                parse_css_length_px(val, parent_font_size_px, root_font_size_px)
             {
-                style.padding_px = px;
+                style.top_px = Some(px);
+            }
+        }
+        "right" => {
+            if val.eq_ignore_ascii_case("auto") {
+                style.right_px = None;
+            } else if let Some(px) =
+                parse_css_length_px(val, parent_font_size_px, root_font_size_px)
+            {
+                style.right_px = Some(px);
+            }
+        }
+        "bottom" => {
+            if val.eq_ignore_ascii_case("auto") {
+                style.bottom_px = None;
+            } else if let Some(px) =
+                parse_css_length_px(val, parent_font_size_px, root_font_size_px)
+            {
+                style.bottom_px = Some(px);
+            }
+        }
+        "left" => {
+            if val.eq_ignore_ascii_case("auto") {
+                style.left_px = None;
+            } else if let Some(px) =
+                parse_css_length_px(val, parent_font_size_px, root_font_size_px)
+            {
+                style.left_px = Some(px);
+            }
+        }
+        "gap" => {
+            let tokens = split_css_value_tokens(val);
+            if let Some(first) = tokens.first()
+                && let Some(row_px) =
+                    parse_css_length_px(first, parent_font_size_px, root_font_size_px)
+            {
+                style.gap_px = row_px;
+                style.row_gap_px = Some(row_px);
+                if let Some(second) = tokens.get(1)
+                    && let Some(col_px) =
+                        parse_css_length_px(second, parent_font_size_px, root_font_size_px)
+                {
+                    style.column_gap_px = Some(col_px);
+                } else {
+                    style.column_gap_px = Some(row_px);
+                }
+            }
+        }
+        "row-gap" | "grid-row-gap" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.row_gap_px = Some(px);
+            }
+        }
+        "column-gap" | "grid-column-gap" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.column_gap_px = Some(px);
+            }
+        }
+        "grid-template-columns" => {
+            if val.eq_ignore_ascii_case("none") {
+                style.grid_template_columns = None;
+            } else if !val.is_empty() {
+                style.grid_template_columns = Some(val.to_owned());
+            }
+        }
+        "padding" => {
+            let parsed: Vec<f32> = split_css_value_tokens(val)
+                .into_iter()
+                .filter_map(|t| parse_css_length_px(t, parent_font_size_px, root_font_size_px))
+                .collect();
+            if let Some((top, right, bottom, left)) = expand_box_shorthand(&parsed) {
+                style.padding_px = top;
+                style.padding_top_px = Some(top);
+                style.padding_right_px = Some(right);
+                style.padding_bottom_px = Some(bottom);
+                style.padding_left_px = Some(left);
+            }
+        }
+        "padding-top" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.padding_top_px = Some(px);
+            }
+        }
+        "padding-right" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.padding_right_px = Some(px);
+            }
+        }
+        "padding-bottom" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.padding_bottom_px = Some(px);
+            }
+        }
+        "padding-left" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.padding_left_px = Some(px);
             }
         }
         "margin" => {
-            if let Some(first) = split_css_value_tokens(val).into_iter().next()
-                && let Some(px) = parse_css_length_px(first, parent_font_size_px, root_font_size_px)
-            {
-                style.margin_px = px;
+            let parsed: Vec<f32> = split_css_value_tokens(val)
+                .into_iter()
+                .filter_map(|t| parse_css_length_px(t, parent_font_size_px, root_font_size_px))
+                .collect();
+            if let Some((top, right, bottom, left)) = expand_box_shorthand(&parsed) {
+                style.margin_px = top;
+                style.margin_top_px = Some(top);
+                style.margin_right_px = Some(right);
+                style.margin_bottom_px = Some(bottom);
+                style.margin_left_px = Some(left);
+            }
+        }
+        "margin-top" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.margin_top_px = Some(px);
+            }
+        }
+        "margin-right" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.margin_right_px = Some(px);
+            }
+        }
+        "margin-bottom" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.margin_bottom_px = Some(px);
+            }
+        }
+        "margin-left" => {
+            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+                style.margin_left_px = Some(px);
             }
         }
         "color" => {
@@ -580,6 +708,16 @@ pub(super) fn apply_css_declaration(
             }
         }
         _ => {}
+    }
+}
+
+fn expand_box_shorthand(values: &[f32]) -> Option<(f32, f32, f32, f32)> {
+    match values {
+        [all] => Some((*all, *all, *all, *all)),
+        [vert, horiz] => Some((*vert, *horiz, *vert, *horiz)),
+        [top, horiz, bottom] => Some((*top, *horiz, *bottom, *horiz)),
+        [top, right, bottom, left, ..] => Some((*top, *right, *bottom, *left)),
+        [] => None,
     }
 }
 

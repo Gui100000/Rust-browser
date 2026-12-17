@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 
 use super::url_util::ParsedHttpUrl;
-use super::{HttpFetchError, HttpFetchLimits, HttpMethod};
+use super::{DEFAULT_ACCEPT_LANGUAGE, HttpFetchError, HttpFetchLimits, HttpMethod};
 
 /// Raw parsed HTTP/1.1 response head (status code, backwards-compatible map, and wire-ordered
 /// raw headers preserving duplicates such as multiple `Set-Cookie` headers).
@@ -79,6 +79,7 @@ pub(crate) fn write_http1_request<W: Write>(
 
     let mut has_user_agent = false;
     let mut has_accept = false;
+    let mut has_accept_language = false;
     let mut has_accept_encoding = false;
     let mut has_connection = false;
 
@@ -106,6 +107,8 @@ pub(crate) fn write_http1_request<W: Write>(
             has_user_agent = true;
         } else if lower == "accept" {
             has_accept = true;
+        } else if lower == "accept-language" {
+            has_accept_language = true;
         } else if lower == "accept-encoding" {
             has_accept_encoding = true;
         } else if lower == "connection" {
@@ -131,8 +134,14 @@ pub(crate) fn write_http1_request<W: Write>(
         request_buf.push_str("\r\n");
     }
     if !has_accept {
-        request_buf
-            .push_str("Accept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8\r\n");
+        request_buf.push_str(
+            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n",
+        );
+    }
+    if !has_accept_language {
+        request_buf.push_str("Accept-Language: ");
+        request_buf.push_str(DEFAULT_ACCEPT_LANGUAGE);
+        request_buf.push_str("\r\n");
     }
     if !has_accept_encoding {
         #[cfg(feature = "net")]
@@ -513,10 +522,19 @@ fn read_eof_bounded<R: Read>(
     let mut body = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let n = reader.read(&mut chunk).map_err(|err| HttpFetchError::Io {
-            redacted_url: redacted_url.to_owned(),
-            reason: format!("failed reading HTTP response body: {err}"),
-        })?;
+        let n = match reader.read(&mut chunk) {
+            Ok(n) => n,
+            // Many real-world HTTPS servers close the TCP connection without sending a TLS
+            // `close_notify` alert, which `rustls` surfaces as `UnexpectedEof`. When response
+            // bytes have already been received in a close-delimited body, treat this as EOF.
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && !body.is_empty() => 0,
+            Err(err) => {
+                return Err(HttpFetchError::Io {
+                    redacted_url: redacted_url.to_owned(),
+                    reason: format!("failed reading HTTP response body: {err}"),
+                });
+            }
+        };
         if n == 0 {
             break;
         }
@@ -536,12 +554,28 @@ fn read_chunked_body<R: BufRead>(
     redacted_url: &str,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, HttpFetchError> {
+    const MAX_CHUNK_SIZE_LINE_BYTES: usize = 8 * 1024;
+    const MAX_TRAILER_BYTES: usize = 64 * 1024;
+
     let mut body = Vec::new();
-    let mut meta_bytes = 0usize;
-    let max_chunk_meta = 64 * 1024;
+    let max_chunks = max_body_bytes.max(1024);
+    let mut chunk_count = 0usize;
 
     loop {
-        let size_line = read_bounded_line(reader, max_chunk_meta, &mut meta_bytes, redacted_url)?;
+        chunk_count += 1;
+        if chunk_count > max_chunks {
+            return Err(HttpFetchError::ProtocolError {
+                redacted_url: redacted_url.to_owned(),
+                reason: "chunked transfer-encoding exceeded maximum chunk count".to_owned(),
+            });
+        }
+        let mut line_bytes = 0usize;
+        let size_line = read_bounded_line(
+            reader,
+            MAX_CHUNK_SIZE_LINE_BYTES,
+            &mut line_bytes,
+            redacted_url,
+        )?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_size =
             usize::from_str_radix(size_hex, 16).map_err(|_| HttpFetchError::ProtocolError {
@@ -550,12 +584,27 @@ fn read_chunked_body<R: BufRead>(
             })?;
 
         if chunk_size == 0 {
-            // Consume optional trailer lines until empty line.
+            // Consume optional trailer lines until empty line. If the server closes the socket
+            // (or TLS without `close_notify`) immediately after `0\r\n`, the chunked payload is
+            // already complete so treat EOF here as clean termination.
+            let mut trailer_bytes = 0usize;
             loop {
-                let trailer =
-                    read_bounded_line(reader, max_chunk_meta, &mut meta_bytes, redacted_url)?;
-                if trailer.is_empty() {
-                    break;
+                match read_bounded_line(reader, MAX_TRAILER_BYTES, &mut trailer_bytes, redacted_url)
+                {
+                    Ok(trailer) if trailer.is_empty() => break,
+                    Ok(_) => {}
+                    Err(HttpFetchError::ProtocolError { ref reason, .. })
+                        if reason.contains("unexpected EOF") =>
+                    {
+                        break;
+                    }
+                    Err(HttpFetchError::Io { ref reason, .. })
+                        if reason.contains("unexpected end of file")
+                            || reason.contains("UnexpectedEof") =>
+                    {
+                        break;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             break;
@@ -616,7 +665,7 @@ pub(crate) fn decode_content_encoding_cow<'a>(
                     max_body_bytes,
                 )?);
             }
-            "deflate" => {
+            "deflate" | "x-deflate" => {
                 current = Cow::Owned(decompress_deflate_bounded(
                     &current,
                     redacted_url,

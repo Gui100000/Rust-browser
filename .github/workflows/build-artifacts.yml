@@ -27,8 +27,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,6 +40,7 @@ jobs:
   desktop-artifacts:
     name: Desktop Binary (${{ matrix.artifact_name }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -185,6 +186,7 @@ jobs:
   mobile-ffi-android:
     name: Mobile C-ABI FFI (Android ARM64 & Linux Host)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -254,6 +256,7 @@ jobs:
   mobile-ffi-ios:
     name: Mobile C-ABI FFI (iOS ARM64 & macOS Host)
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -301,6 +304,7 @@ jobs:
       - mobile-ffi-android
       - mobile-ffi-ios
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Download staged mobile FFI artifacts
         uses: actions/download-artifact@v8
@@ -364,6 +368,7 @@ jobs:
     name: Android APK (arm64-v8a)
     needs: mobile-ffi-android
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

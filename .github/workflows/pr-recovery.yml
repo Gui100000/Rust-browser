@@ -26,10 +26,15 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
 jobs:
   recover:
     name: Execute PR Recovery Action
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check whether label already exists
         id: check-label

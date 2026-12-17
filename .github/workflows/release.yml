@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_ABOUT_VERSION: "0.9.3"
@@ -60,6 +64,7 @@ jobs:
             ffi_static_lib: browser_app_ffi.lib
             ffi_dynamic_lib: browser_app_ffi.dll
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -345,6 +350,7 @@ jobs:
   mobile-ffi-android:
     name: Build Mobile FFI (aarch64-linux-android)
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -573,6 +579,7 @@ jobs:
   mobile-ffi-ios:
     name: Build Mobile FFI (aarch64-apple-ios)
     runs-on: macos-latest
+    timeout-minutes: 50
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -769,6 +776,7 @@ jobs:
     name: Build Android APK (arm64-v8a)
     needs: mobile-ffi-android
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -937,6 +945,7 @@ jobs:
       - mobile-ffi-ios
       - android-apk
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

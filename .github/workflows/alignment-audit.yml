@@ -20,6 +20,7 @@ jobs:
   alignment-audit:
     name: Manifest & Documentation Alignment Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository (full history for freshness check)
         uses: actions/checkout@v7
@@ -311,13 +312,46 @@ jobs:
           # Combined-feature CI coverage checks
           ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
           for required_snippet in (
-              "feature: updater,net",
-              "feature: net,vector-render,layout",
+              "browser-app updater,net",
+              "browser-app-ffi net,vector-render,layout",
               "--features net,vector-render,layout --target \"$TARGET\"",
           ):
               if required_snippet not in ci_text:
                   errors.append(
                       f".github/workflows/ci.yml: missing required combined-feature check `{required_snippet}`."
+                  )
+
+          # Explicit timeout-minutes check across all workflow jobs
+          job_header_re = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
+          timeout_re = re.compile(r"^    timeout-minutes:\s*(\d+)\s*(?:#.*)?$")
+          for wf in workflow_files:
+              lines = wf.read_text(encoding="utf-8").splitlines()
+              in_jobs = False
+              current_job = None
+              current_has_timeout = False
+              for raw_line in lines:
+                  if not in_jobs:
+                      if raw_line == "jobs:" or raw_line.startswith("jobs: ") or raw_line.startswith("jobs:#"):
+                          in_jobs = True
+                      continue
+                  if raw_line and not raw_line.startswith(" ") and not raw_line.startswith("#"):
+                      break
+                  jm = job_header_re.match(raw_line)
+                  if jm:
+                      if current_job is not None and not current_has_timeout:
+                          errors.append(
+                              f"{wf}: job `{current_job}` is missing an explicit `timeout-minutes` bound."
+                          )
+                      current_job = jm.group(1)
+                      current_has_timeout = False
+                      continue
+                  if current_job is not None:
+                      tm = timeout_re.match(raw_line)
+                      if tm and int(tm.group(1)) > 0:
+                          current_has_timeout = True
+              if current_job is not None and not current_has_timeout:
+                  errors.append(
+                      f"{wf}: job `{current_job}` is missing an explicit `timeout-minutes` bound."
                   )
 
           # Prerelease explicit-ref cache poisoning guardrail

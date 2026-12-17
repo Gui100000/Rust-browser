@@ -9,8 +9,8 @@ use browser_core::action_log::{
     ActionActorSegment, ActionLogFileFormat, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
 };
 use browser_core::{
-    BookmarkId, ControlMode, DownloadId, ExecutionMode, HandoffState, HistoryEntryId, TabManager,
-    TabState, TrustLevel, ViewportSize, redact_sensitive_text,
+    BookmarkId, ControlMode, CoreError, DownloadId, ExecutionMode, HandoffState, HistoryEntryId,
+    TabManager, TabState, TrustLevel, ViewportSize, redact_sensitive_text,
 };
 use browser_ui::{
     AiInspectorCommand, BrowserControlCommand, ChromeRenderAction, DesktopLoopCallbackEvent,
@@ -78,6 +78,9 @@ pub fn drain_bridge_commands(app: &mut BrowserApp, host: &mut WgpuEguiUiHost) ->
     applied
 }
 
+const DESKTOP_NAVIGATION_FAILED_STATUS: &str =
+    "Unable to load page. Check your connection or select Reload.";
+
 /// Records a redacted desktop GUI action error in [`BrowserApp::action_log_store`] and returns
 /// the user-facing redacted status message for live-region / status-bar announcement.
 fn record_redacted_desktop_error(
@@ -87,12 +90,17 @@ fn record_redacted_desktop_error(
 ) -> String {
     let redacted = redact_sensitive_text(raw_error.trim());
     let summary = format!("Desktop action '{action_kind}' failed: {redacted}");
+    record_desktop_error_log_entry(app, action_kind, summary.clone());
+    summary
+}
+
+fn record_desktop_error_log_entry(app: &mut BrowserApp, action_kind: &str, summary: String) {
     let session_id = app.tabs().session_id().0.clone();
     let active_tab_id = app.tabs().active_tab().map(|tab| tab.id.0);
     let mut entry = BrowserActionLogEntry::new(
         ActionActorSegment::Human,
         action_kind,
-        summary.clone(),
+        summary,
         ActionSeverity::Error,
         ActionOutcome::Failed,
     )
@@ -104,7 +112,20 @@ fn record_redacted_desktop_error(
         entry = entry.with_tab_id(tab_id);
     }
     app.record_action_log(entry);
-    summary
+}
+
+fn record_desktop_core_error(app: &mut BrowserApp, action_kind: &str, err: &CoreError) -> String {
+    if matches!(err, CoreError::NavigationFailed(_)) {
+        let redacted = redact_sensitive_text(err.to_string().trim());
+        record_desktop_error_log_entry(
+            app,
+            action_kind,
+            format!("{DESKTOP_NAVIGATION_FAILED_STATUS} ({redacted})"),
+        );
+        DESKTOP_NAVIGATION_FAILED_STATUS.to_owned()
+    } else {
+        record_redacted_desktop_error(app, action_kind, &err.to_string())
+    }
 }
 
 /// Processes a single rendered desktop chrome frame:
@@ -219,10 +240,13 @@ fn drain_live_shell_commands(
                         | BrowserControlCommand::CloseTab(_)
                 );
                 if let Err(err) = app.handle_browser_control_command(control_cmd) {
-                    errors.push(record_redacted_desktop_error(
+                    if refreshes_page && matches!(err, CoreError::NavigationFailed(_)) {
+                        *needs_viewport_frame_refresh = true;
+                    }
+                    errors.push(record_desktop_core_error(
                         app,
                         "desktop.browser_control",
-                        &err.to_string(),
+                        &err,
                     ));
                 } else if refreshes_page {
                     *needs_viewport_frame_refresh = true;
@@ -430,12 +454,9 @@ fn dispatch_core_ui_command(
         }
         UiCommand::SelectTab { tab_id } => {
             if let Err(err) = app.activate_tab(tab_id) {
-                errors.push(record_redacted_desktop_error(
-                    app,
-                    "desktop.select_tab",
-                    &err.to_string(),
-                ));
-                false
+                let should_repaint = matches!(err, CoreError::NavigationFailed(_));
+                errors.push(record_desktop_core_error(app, "desktop.select_tab", &err));
+                should_repaint
             } else {
                 true
             }
@@ -493,12 +514,9 @@ fn apply_chrome_action_collecting_errors(
     match action {
         ChromeRenderAction::SelectTab(tab_id) => {
             if let Err(err) = app.activate_tab(*tab_id) {
-                errors.push(record_redacted_desktop_error(
-                    app,
-                    "desktop.select_tab",
-                    &err.to_string(),
-                ));
-                false
+                let should_repaint = matches!(err, CoreError::NavigationFailed(_));
+                errors.push(record_desktop_core_error(app, "desktop.select_tab", &err));
+                should_repaint
             } else {
                 true
             }

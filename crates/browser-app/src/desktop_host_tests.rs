@@ -1224,3 +1224,259 @@ fn desktop_scroll_viewport_action_resyncs_viewport_accessibility_on_app_and_live
         "expected viewport_bounds.y to shift by -150.0 (before={before_y}, after={after_y})"
     );
 }
+
+#[test]
+fn desktop_navigation_failures_paint_about_error_and_announce_plain_language_while_policy_blocks_do_not()
+ {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use browser_ui::UiCommand;
+    use web_engine::{
+        HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
+        WebEngineBackend,
+    };
+
+    #[derive(Clone)]
+    enum RouteOutcome {
+        Html { final_url: String, body: String },
+        Err(HttpFetchError),
+    }
+
+    struct ToggleFetcher {
+        routes: Mutex<BTreeMap<String, RouteOutcome>>,
+    }
+
+    impl ToggleFetcher {
+        fn new() -> Self {
+            Self {
+                routes: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn set_html(&self, url: &str, final_url: &str, body: &str) {
+            self.routes.lock().expect("routes").insert(
+                url.to_owned(),
+                RouteOutcome::Html {
+                    final_url: final_url.to_owned(),
+                    body: body.to_owned(),
+                },
+            );
+        }
+
+        fn set_error(&self, url: &str, err: HttpFetchError) {
+            self.routes
+                .lock()
+                .expect("routes")
+                .insert(url.to_owned(), RouteOutcome::Err(err));
+        }
+    }
+
+    impl HttpFetcher for ToggleFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            let outcome = self
+                .routes
+                .lock()
+                .expect("routes")
+                .get(&request.url)
+                .cloned()
+                .unwrap_or_else(|| {
+                    RouteOutcome::Err(HttpFetchError::DnsResolutionFailed {
+                        redacted_url: request.url.clone(),
+                        reason: "dns lookup failed".to_owned(),
+                    })
+                });
+            match outcome {
+                RouteOutcome::Html { final_url, body } => Ok(HttpResponse {
+                    metadata: HttpResponseMetadata {
+                        final_url,
+                        status_code: 200,
+                        content_type: Some("text/html; charset=utf-8".to_owned()),
+                        content_language: None,
+                        x_robots_tag: None,
+                        tdm_reservation: None,
+                        tdm_policy: None,
+                        headers: BTreeMap::new(),
+                        raw_headers: Vec::new(),
+                    },
+                    body: body.into_bytes(),
+                }),
+                RouteOutcome::Err(err) => Err(err),
+            }
+        }
+    }
+
+    let fetcher = Arc::new(ToggleFetcher::new());
+    fetcher.set_html(
+        "https://alpha.example/one",
+        "https://alpha.example/one",
+        "<html><head><title>Alpha</title></head><body><h1>Alpha</h1></body></html>",
+    );
+    fetcher.set_html(
+        "https://alpha.example/two",
+        "https://alpha.example/two",
+        "<html><head><title>Beta</title></head><body><h1>Beta</h1></body></html>",
+    );
+    fetcher.set_html(
+        "https://tab2.example/home",
+        "https://tab2.example/home",
+        "<html><head><title>Tab Two</title></head><body><h1>Tab Two</h1></body></html>",
+    );
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+    let proxy = WgpuHostProxy::recording();
+
+    // Seed history: alpha/one -> alpha/two.
+    let _ = live_shell.navigate_to_url("https://alpha.example/one");
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    let _ = live_shell.navigate_to_url("https://alpha.example/two");
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    let _ = proxy.drain_recorded_frames();
+
+    // 1. Omnibox DNS failure paints about:error and publishes plain-language announcement.
+    fetcher.set_error(
+        "https://offline.example/secret?token=leaked_secret_42",
+        HttpFetchError::DnsResolutionFailed {
+            redacted_url: "https://offline.example/secret".to_owned(),
+            reason: "NXDOMAIN".to_owned(),
+        },
+    );
+    let _ = live_shell.navigate_to_url("https://offline.example/secret?token=leaked_secret_42");
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    assert_eq!(app.web_engine().current_url(), "about:error");
+    assert_eq!(
+        proxy.drain_recorded_frames().len(),
+        1,
+        "omnibox NavigationFailed must emit a viewport frame for about:error"
+    );
+    let omnibox_msg = live_shell.latest_announcement().message.clone();
+    assert!(
+        omnibox_msg.contains("Unable to load page"),
+        "expected plain-language announcement, got: {omnibox_msg}"
+    );
+    assert!(
+        !omnibox_msg.contains("Desktop action 'desktop.browser_control' failed:")
+            && !omnibox_msg.contains("leaked_secret_42")
+            && !omnibox_msg.contains("NXDOMAIN"),
+        "announcement must not contain raw desktop prefix or engine internals: {omnibox_msg}"
+    );
+
+    // 2. Navigate back failure paints about:error.
+    fetcher.set_error(
+        "https://alpha.example/one",
+        HttpFetchError::DnsResolutionFailed {
+            redacted_url: "https://alpha.example/one".to_owned(),
+            reason: "offline".to_owned(),
+        },
+    );
+    let _ = live_shell.navigate_back();
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    assert_eq!(app.web_engine().current_url(), "about:error");
+    assert_eq!(
+        proxy.drain_recorded_frames().len(),
+        1,
+        "NavigateBack NavigationFailed must repaint about:error"
+    );
+
+    // 2b. Restore alpha/one, navigate back successfully, then break alpha/two and verify NavigateForward paints about:error.
+    fetcher.set_html(
+        "https://alpha.example/one",
+        "https://alpha.example/one",
+        "<html><head><title>Alpha</title></head><body><h1>Alpha</h1></body></html>",
+    );
+    let _ = live_shell.navigate_back();
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    let _ = proxy.drain_recorded_frames();
+
+    fetcher.set_error(
+        "https://alpha.example/two",
+        HttpFetchError::DnsResolutionFailed {
+            redacted_url: "https://alpha.example/two".to_owned(),
+            reason: "offline".to_owned(),
+        },
+    );
+    let _ = live_shell.navigate_forward();
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    assert_eq!(app.web_engine().current_url(), "about:error");
+    assert_eq!(
+        proxy.drain_recorded_frames().len(),
+        1,
+        "NavigateForward NavigationFailed must repaint about:error"
+    );
+
+    // 3. Reload failure paints about:error.
+    fetcher.set_error(
+        "https://alpha.example/one",
+        HttpFetchError::DnsResolutionFailed {
+            redacted_url: "https://alpha.example/one".to_owned(),
+            reason: "offline".to_owned(),
+        },
+    );
+    let _ = live_shell.reload_page();
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    assert_eq!(app.web_engine().current_url(), "about:error");
+    assert_eq!(
+        proxy.drain_recorded_frames().len(),
+        1,
+        "ReloadPage NavigationFailed must repaint about:error"
+    );
+
+    // 4. Open second tab (healthy), then break tab1 and verify SelectTab via UiCommand and ChromeRenderAction repaint about:error.
+    let tab1_id = app.tabs().active_tab().expect("tab1").id;
+    let tab2_id = app
+        .open_tab("https://tab2.example/home")
+        .expect("open healthy tab2");
+    assert_ne!(tab1_id, tab2_id);
+    sync_shell_from_app(&app, &mut live_shell);
+    let _ = proxy.drain_recorded_frames();
+
+    live_shell.push_shell_command(ShellActionCommand::Core(UiCommand::SelectTab {
+        tab_id: tab1_id,
+    }));
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    assert_eq!(app.web_engine().current_url(), "about:error");
+    assert_eq!(
+        proxy.drain_recorded_frames().len(),
+        1,
+        "UiCommand::SelectTab NavigationFailed must repaint about:error"
+    );
+    assert!(
+        !live_shell
+            .latest_announcement()
+            .message
+            .contains("Desktop action 'desktop.select_tab' failed:")
+    );
+
+    // Restore healthy tab2 then test ChromeRenderAction::SelectTab failure.
+    app.activate_tab(tab2_id).expect("restore tab2");
+    let _ = proxy.drain_recorded_frames();
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::SelectTab(tab1_id)],
+        Some(&proxy),
+    );
+    assert_eq!(app.web_engine().current_url(), "about:error");
+    assert_eq!(
+        proxy.drain_recorded_frames().len(),
+        1,
+        "ChromeRenderAction::SelectTab NavigationFailed must repaint about:error"
+    );
+
+    // 5. Policy block (SSRF loopback) does NOT repaint about:error and keeps tab2 visible.
+    app.activate_tab(tab2_id).expect("restore tab2");
+    let _ = proxy.drain_recorded_frames();
+    let _ = live_shell.navigate_to_url("http://127.0.0.1/internal");
+    process_desktop_frame(&mut app, &mut live_shell, &[], Some(&proxy));
+    assert_eq!(
+        app.web_engine().current_url(),
+        "https://tab2.example/home",
+        "policy block must leave previous page loaded"
+    );
+    assert_eq!(
+        proxy.drain_recorded_frames().len(),
+        0,
+        "policy block must not emit a viewport repaint frame"
+    );
+}

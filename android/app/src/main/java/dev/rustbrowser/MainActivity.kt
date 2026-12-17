@@ -613,7 +613,9 @@ class MainActivity : Activity() {
 
         runOnFfiThread {
             val status = bridge.submitOmniboxUrl(rawUrl)
-            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+            val shouldPaintFrame = status == BrowserFfiBridge.FFI_OK ||
+                status == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+            val frame = if (shouldPaintFrame) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
                 null
@@ -621,26 +623,56 @@ class MainActivity : Activity() {
             val uiSnapshot = captureUiSnapshot()
 
             postToUi {
-                if (status == BrowserFfiBridge.FFI_OK) {
-                    viewportSurface.setOverlayState(loading = false, errorMessage = null)
-                    viewportSurface.updateBitmapFrame(frame)
-                    applyUiSnapshot(
-                        uiSnapshot,
-                        eventMessage = null,
-                        showBanner = false,
-                        isError = false,
-                        syncUrlBar = true
-                    )
-                } else {
-                    val errText = "Navigation blocked: ${BrowserFfiBridge.statusName(status)}"
-                    viewportSurface.setOverlayState(loading = false, errorMessage = errText)
-                    applyUiSnapshot(
-                        uiSnapshot,
-                        eventMessage = errText,
-                        showBanner = true,
-                        isError = true,
-                        syncUrlBar = true
-                    )
+                when (status) {
+                    BrowserFfiBridge.FFI_OK -> {
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        viewportSurface.updateBitmapFrame(frame)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = null,
+                            showBanner = false,
+                            isError = false,
+                            syncUrlBar = true
+                        )
+                    }
+                    BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED -> {
+                        val errText = "Unable to load page. Check your connection or select Reload."
+                        if (frame != null) {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                            viewportSurface.updateBitmapFrame(frame)
+                        } else {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = errText)
+                        }
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                    BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED -> {
+                        val errText = "Navigation blocked: ${BrowserFfiBridge.statusName(status)}"
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                    else -> {
+                        val errText = "Unable to load page (${BrowserFfiBridge.statusName(status)})"
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
                 }
             }
         }
@@ -652,7 +684,9 @@ class MainActivity : Activity() {
 
         runOnFfiThread {
             val status = if (forward) bridge.goForward() else bridge.goBack()
-            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+            val shouldPaintFrame = status == BrowserFfiBridge.FFI_OK ||
+                status == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+            val frame = if (shouldPaintFrame) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
                 null
@@ -660,26 +694,56 @@ class MainActivity : Activity() {
             val uiSnapshot = captureUiSnapshot()
 
             postToUi {
-                if (status == BrowserFfiBridge.FFI_OK) {
-                    viewportSurface.setOverlayState(loading = false, errorMessage = null)
-                    viewportSurface.updateBitmapFrame(frame)
-                    applyUiSnapshot(
-                        uiSnapshot,
-                        eventMessage = null,
-                        showBanner = false,
-                        isError = false,
-                        syncUrlBar = true
-                    )
-                } else {
-                    val errText = "Navigation failed: ${BrowserFfiBridge.statusName(status)}"
-                    viewportSurface.setOverlayState(loading = false, errorMessage = errText)
-                    applyUiSnapshot(
-                        uiSnapshot,
-                        eventMessage = errText,
-                        showBanner = true,
-                        isError = true,
-                        syncUrlBar = true
-                    )
+                when (status) {
+                    BrowserFfiBridge.FFI_OK -> {
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        viewportSurface.updateBitmapFrame(frame)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = null,
+                            showBanner = false,
+                            isError = false,
+                            syncUrlBar = true
+                        )
+                    }
+                    BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED -> {
+                        val errText = "Unable to load page. Check your connection or select Reload."
+                        if (frame != null) {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                            viewportSurface.updateBitmapFrame(frame)
+                        } else {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = errText)
+                        }
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                    BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED -> {
+                        val errText = "Navigation blocked: ${BrowserFfiBridge.statusName(status)}"
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                    else -> {
+                        val errText = "Navigation failed: ${BrowserFfiBridge.statusName(status)}"
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
                 }
             }
         }
@@ -691,7 +755,9 @@ class MainActivity : Activity() {
 
         runOnFfiThread {
             val status = bridge.reloadActiveTab()
-            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+            val shouldPaintFrame = status == BrowserFfiBridge.FFI_OK ||
+                status == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+            val frame = if (shouldPaintFrame) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
                 null
@@ -699,26 +765,56 @@ class MainActivity : Activity() {
             val uiSnapshot = captureUiSnapshot()
 
             postToUi {
-                if (status == BrowserFfiBridge.FFI_OK) {
-                    viewportSurface.setOverlayState(loading = false, errorMessage = null)
-                    viewportSurface.updateBitmapFrame(frame)
-                    applyUiSnapshot(
-                        uiSnapshot,
-                        eventMessage = null,
-                        showBanner = false,
-                        isError = false,
-                        syncUrlBar = true
-                    )
-                } else {
-                    val errText = "Reload failed: ${BrowserFfiBridge.statusName(status)}"
-                    viewportSurface.setOverlayState(loading = false, errorMessage = errText)
-                    applyUiSnapshot(
-                        uiSnapshot,
-                        eventMessage = errText,
-                        showBanner = true,
-                        isError = true,
-                        syncUrlBar = true
-                    )
+                when (status) {
+                    BrowserFfiBridge.FFI_OK -> {
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        viewportSurface.updateBitmapFrame(frame)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = null,
+                            showBanner = false,
+                            isError = false,
+                            syncUrlBar = true
+                        )
+                    }
+                    BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED -> {
+                        val errText = "Unable to load page. Check your connection or select Reload."
+                        if (frame != null) {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                            viewportSurface.updateBitmapFrame(frame)
+                        } else {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = errText)
+                        }
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                    BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED -> {
+                        val errText = "Navigation blocked: ${BrowserFfiBridge.statusName(status)}"
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                    else -> {
+                        val errText = "Reload failed: ${BrowserFfiBridge.statusName(status)}"
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
                 }
             }
         }

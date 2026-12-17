@@ -169,6 +169,8 @@ pub enum FfiStatus {
     SerializationError = 6,
     /// A core domain operation returned another error.
     InternalError = 7,
+    /// Navigation failed due to a non-policy transport, DNS, TLS, or rendering error (`about:error` loaded).
+    NavigationFailed = 8,
     /// A Rust panic was caught at the FFI boundary.
     Panic = 255,
 }
@@ -359,6 +361,7 @@ pub(crate) fn encode_handoff_mode(state: HandoffState) -> (u32, &'static str) {
 pub(crate) fn map_core_error(err: &CoreError) -> FfiStatus {
     match err {
         CoreError::NavigationBlocked(_) => FfiStatus::NavigationBlocked,
+        CoreError::NavigationFailed(_) => FfiStatus::NavigationFailed,
         CoreError::TabNotFound(_) => FfiStatus::TabNotFound,
         CoreError::ConfigError(_) => FfiStatus::InvalidArgument,
         _ => FfiStatus::InternalError,

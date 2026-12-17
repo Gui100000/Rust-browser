@@ -486,6 +486,10 @@ fn c_header_declares_all_exported_symbols_and_constants() {
             i64::from(FfiStatus::InternalError as i32),
         ),
         (
+            "BROWSER_APP_FFI_ERR_NAVIGATION_FAILED",
+            i64::from(FfiStatus::NavigationFailed as i32),
+        ),
+        (
             "BROWSER_APP_FFI_ERR_PANIC",
             i64::from(FfiStatus::Panic as i32),
         ),

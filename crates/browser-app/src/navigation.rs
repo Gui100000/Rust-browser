@@ -22,14 +22,61 @@ pub(crate) fn escape_html_text(input: &str) -> String {
     out
 }
 
-pub(crate) fn build_navigation_error_html(url: &str, reason: &str) -> String {
+fn classify_navigation_failure_explanation(reason: &str) -> &'static str {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("dns") || lower.contains("resolution") || lower.contains("resolve") {
+        "The site's address could not be found."
+    } else if lower.contains("tls") || lower.contains("certificate") || lower.contains("handshake")
+    {
+        if lower.contains("web-engine/net") || lower.contains("feature") {
+            "Secure network requests are unavailable in this build."
+        } else {
+            "A secure connection to this site could not be established."
+        }
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "The site took too long to respond."
+    } else if lower.contains("redirect loop")
+        || lower.contains("too many redirects")
+        || lower.contains("invalid redirect")
+    {
+        "The site redirected too many times and could not be loaded."
+    } else if lower.contains("exceeded limit")
+        || lower.contains("too large")
+        || lower.contains("header limit")
+    {
+        "The page response was too large to display safely."
+    } else if lower.contains("decompression") || lower.contains("protocol error") {
+        "The site sent a response that could not be read."
+    } else if lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("network i/o")
+        || lower.contains("unreachable")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+    {
+        "The connection to the site was interrupted or refused."
+    } else {
+        "The page could not be reached right now."
+    }
+}
+
+/// Builds a sanitized, plain-language HTML document for `about:error` navigation failures.
+///
+/// Redacts sensitive URL/reason fragments and HTML-escapes all dynamic text so credentials,
+/// raw engine prefixes, and untrusted markup never leak into the rendered error page.
+#[must_use]
+pub fn build_navigation_error_html(url: &str, reason: &str) -> String {
     let safe_url = escape_html_text(&redact_sensitive_text(url));
-    let safe_reason = escape_html_text(&redact_sensitive_text(reason));
+    let redacted_reason = redact_sensitive_text(reason);
+    let safe_explanation =
+        escape_html_text(classify_navigation_failure_explanation(&redacted_reason));
     format!(
         "<html><head><title>Unable to load page</title></head><body>\
          <main><h1>Unable to load page</h1>\
+         <p>{safe_explanation}</p>\
          <p>{safe_url}</p>\
-         <p>{safe_reason}</p></main></body></html>"
+         <p>Check your internet connection and web address, then select Reload to try again.</p>\
+         </main></body></html>"
     )
 }
 
@@ -630,5 +677,58 @@ mod tests {
             app.ui().viewport_accessibility().is_none(),
             "pure Headless mode must not mount viewport_accessibility during open_tab"
         );
+    }
+
+    #[test]
+    fn build_navigation_error_html_uses_plain_language_redaction_and_recovery_guidance() {
+        let dns_html = super::build_navigation_error_html(
+            "https://offline.example/page?token=super_secret_999&<script>alert(1)</script>",
+            "navigation failed for https://offline.example/page: DNS resolution failed: NXDOMAIN <img src=x>",
+        );
+        assert!(dns_html.contains("<title>Unable to load page</title>"));
+        assert!(dns_html.contains("<h1>Unable to load page</h1>"));
+        assert!(dns_html.contains("The site&#39;s address could not be found."));
+        assert!(dns_html.contains(
+            "Check your internet connection and web address, then select Reload to try again."
+        ));
+        assert!(!dns_html.contains("super_secret_999"));
+        assert!(!dns_html.contains("<script>"));
+        assert!(!dns_html.contains("navigation failed for"));
+        assert!(!dns_html.contains("DNS resolution failed"));
+        assert!(!dns_html.contains("NXDOMAIN"));
+
+        let tls_html = super::build_navigation_error_html(
+            "https://badcert.example",
+            "TLS error (https://badcert.example): invalid peer certificate",
+        );
+        assert!(tls_html.contains("A secure connection to this site could not be established."));
+        assert!(!tls_html.contains("TLS error"));
+
+        let timeout_html = super::build_navigation_error_html(
+            "https://slow.example",
+            "network I/O error (https://slow.example): operation timed out",
+        );
+        assert!(timeout_html.contains("The site took too long to respond."));
+        assert!(!timeout_html.contains("network I/O error"));
+
+        let conn_html = super::build_navigation_error_html(
+            "https://down.example",
+            "network I/O error (https://down.example): connection refused",
+        );
+        assert!(conn_html.contains("The connection to the site was interrupted or refused."));
+
+        let redirect_html = super::build_navigation_error_html(
+            "https://loop.example",
+            "redirect loop detected (https://loop.example)",
+        );
+        assert!(
+            redirect_html.contains("The site redirected too many times and could not be loaded.")
+        );
+
+        let fallback_html = super::build_navigation_error_html(
+            "https://weird.example",
+            "unexpected transport failure",
+        );
+        assert!(fallback_html.contains("The page could not be reached right now."));
     }
 }

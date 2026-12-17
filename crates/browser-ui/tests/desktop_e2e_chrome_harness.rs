@@ -1,0 +1,333 @@
+//! Real end-to-end Desktop (Windows + Linux) UI chrome & layout geometry harness for `browser-ui`.
+//!
+//! - Portable tests run under `--no-default-features`, default features, `--features accesskit`,
+//!   and `--features gui-wgpu`, verifying non-overlapping responsive desktop chrome geometry,
+//!   >10-tab lifecycle, keyboard focus landmarks, and `Headless <-> Gui` hot-swap cycles.
+//! - `#[cfg(feature = "gui-wgpu")]` tests drive real `WgpuEguiUiHost::render_chrome_frame` across
+//!   desktop viewports (`1024x768`, `1280x800`, `1920x1080`) with `AccessKitBridge` attached,
+//!   auditing all live widget bounding boxes for overlaps and WCAG 2.2 minimum target sizes.
+
+#![forbid(unsafe_code)]
+
+use browser_core::{
+    ControlMode, ExecutionMode, HandoffState, InMemoryTabManager, TabManager, ViewportSize,
+};
+use browser_ui::{
+    ChromeFocusTarget, FrameSurfaceUpdate, GraphicsStackProfile, HeadlessStubUiHost,
+    HeadlessUiShell, HostBridgeState, InputEvent, InputOutcome, LayoutMode, Rect, ResponsiveLayout,
+    SafeAreaInsets, UiCommand, UiHost,
+};
+
+fn rect_overlap_area(a: Rect, b: Rect) -> u64 {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = a.x.saturating_add(a.width).min(b.x.saturating_add(b.width));
+    let y2 =
+        a.y.saturating_add(a.height)
+            .min(b.y.saturating_add(b.height));
+    if x2 > x1 && y2 > y1 {
+        u64::from(x2 - x1) * u64::from(y2 - y1)
+    } else {
+        0
+    }
+}
+
+#[test]
+fn desktop_responsive_layout_geometry_is_non_overlapping_across_viewports() {
+    let viewports = [
+        (1024, 768, 1.0_f32),
+        (1280, 800, 1.0_f32),
+        (1440, 900, 1.5_f32),
+        (1920, 1080, 1.0_f32),
+        (2560, 1440, 2.0_f32),
+    ];
+
+    for (w, h, scale) in viewports {
+        let viewport = ViewportSize::new(w, h, scale);
+        let layout = ResponsiveLayout::from_viewport(viewport, SafeAreaInsets::default());
+        assert_eq!(layout.mode, LayoutMode::DesktopMultiPane);
+        assert!(layout.show_tab_sidebar);
+
+        // Top chrome bar, tab sidebar, and central web viewport must never overlap each other.
+        assert_eq!(
+            rect_overlap_area(layout.chrome_bar_rect, layout.web_viewport_rect),
+            0,
+            "chrome_bar_rect must not overlap web_viewport_rect at {w}x{h}"
+        );
+        assert_eq!(
+            rect_overlap_area(layout.tab_sidebar_rect, layout.web_viewport_rect),
+            0,
+            "tab_sidebar_rect must not overlap web_viewport_rect at {w}x{h}"
+        );
+        assert_eq!(
+            rect_overlap_area(layout.chrome_bar_rect, layout.tab_sidebar_rect),
+            0,
+            "chrome_bar_rect must not overlap tab_sidebar_rect at {w}x{h}"
+        );
+
+        // All interactive top-bar controls must meet WCAG 2.2 SC 2.5.8 minimum 24px target size
+        // and must not overlap each other.
+        let top_controls = [
+            ("back", layout.back_button_rect),
+            ("forward", layout.forward_button_rect),
+            ("reload_stop", layout.reload_stop_button_rect),
+            ("new_tab", layout.new_tab_button_rect),
+            ("address_bar", layout.address_bar_rect),
+            ("handoff_switch", layout.handoff_switch_rect),
+            ("emergency_stop", layout.emergency_stop_rect),
+            ("settings", layout.settings_button_rect),
+        ];
+
+        for (name, rect) in top_controls {
+            assert!(
+                rect.width >= 24 && rect.height >= 24,
+                "control '{name}' at {w}x{h} violates 24px minimum target size: {rect:?}"
+            );
+        }
+
+        for i in 0..top_controls.len() {
+            for j in (i + 1)..top_controls.len() {
+                let (name_a, rect_a) = top_controls[i];
+                let (name_b, rect_b) = top_controls[j];
+                assert_eq!(
+                    rect_overlap_area(rect_a, rect_b),
+                    0,
+                    "top-bar controls '{name_a}' and '{name_b}' overlap at {w}x{h}: {rect_a:?} vs {rect_b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_shell_multi_tab_over_ten_tabs_keyboard_navigation_and_hot_swap() {
+    let viewport = ViewportSize::new(1280, 800, 1.0);
+    let mut tabs = InMemoryTabManager::new("desktop-e2e-ui");
+    let mut tab_ids = Vec::new();
+    for idx in 1..=12 {
+        let id = tabs
+            .create_tab(format!("https://example.org/page-{idx}"))
+            .expect("create tab");
+        tab_ids.push(id);
+    }
+
+    let mut shell = HeadlessUiShell::new(
+        viewport,
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.sync_tabs(&tabs.list_tabs());
+    assert_eq!(shell.tab_tree().nodes.len(), 12);
+    assert_eq!(shell.url_bar().value, "https://example.org/page-12");
+
+    // Keyboard focus cycling & Emergency Stop hotkey.
+    assert_eq!(
+        shell.handle_input_command(InputEvent::KeyboardShortcut {
+            combo: "Ctrl+L".to_owned(),
+        }),
+        InputOutcome::Command(UiCommand::FocusUrlBar)
+    );
+    assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+    assert_eq!(
+        shell.handle_input_command(InputEvent::EmergencyStopHotkey),
+        InputOutcome::Command(UiCommand::EmergencyStop)
+    );
+    assert!(shell.emergency_stop_triggered());
+
+    // HostBridge + StubUiHost hot-swap + CPU RGBA frame presentation.
+    let mut bridge = HostBridgeState::new(GraphicsStackProfile::UnifiedWgpu30Egui);
+    let mut host = HeadlessStubUiHost::with_profile(GraphicsStackProfile::UnifiedWgpu30Egui);
+    bridge
+        .request_mode_transition(ExecutionMode::Gui, viewport)
+        .expect("enqueue Gui attach");
+    for cmd in bridge.drain_commands() {
+        if let Some(ev) = host.apply_command(cmd).expect("apply attach") {
+            bridge.apply_event(ev);
+        }
+    }
+    assert!(host.attachment_state().is_attached());
+
+    let rgba = vec![0x42_u8; 8 * 8 * 4];
+    let frame = FrameSurfaceUpdate::cpu_rgba(viewport, 8, 8, &rgba, Vec::new(), Some(1));
+    host.present_frame(&frame)
+        .expect("present CPU RGBA frame on desktop host");
+    assert_eq!(host.presented_frames(), 1);
+    assert_eq!(host.event_loop_generation(), 1);
+}
+
+#[cfg(feature = "gui-wgpu")]
+mod gui_wgpu_e2e {
+    use browser_core::{ControlMode, HandoffState, InMemoryTabManager, TabManager, ViewportSize};
+    use browser_ui::{
+        AccessKitBridge, ChromeRenderAction, DesktopAccessKitAdapter, HeadlessUiShell,
+        RecordingAccessKitSink, UiHostCommand, ViewportBounds, WgpuEguiUiHost, WgpuHostConfig,
+    };
+
+    fn bounds_intersection_area(a: ViewportBounds, b: ViewportBounds) -> f32 {
+        let x1 = a.x.max(b.x);
+        let y1 = a.y.max(b.y);
+        let x2 = (a.x + a.width).min(b.x + b.width);
+        let y2 = (a.y + a.height).min(b.y + b.height);
+        let iw = x2 - x1;
+        let ih = y2 - y1;
+        if iw > 0.0 && ih > 0.0 { iw * ih } else { 0.0 }
+    }
+
+    #[test]
+    fn gui_wgpu_chrome_bounds_have_zero_widget_or_viewport_overlaps_across_desktop_viewports() {
+        let viewports = [(1024, 768), (1280, 800), (1920, 1080)];
+
+        for (w, h) in viewports {
+            let vp = ViewportSize::new(w, h, 1.0);
+            let mut tabs = InMemoryTabManager::new("gui-wgpu-e2e");
+            for idx in 1..=11 {
+                let _ = tabs.create_tab(format!("https://example.org/tab-{idx}"));
+            }
+
+            let mut shell = HeadlessUiShell::new(
+                vp,
+                HandoffState::Active {
+                    mode: ControlMode::HumanGui,
+                },
+            );
+            shell.sync_tabs(&tabs.list_tabs());
+
+            let mut adapter = DesktopAccessKitAdapter::new();
+            let _ = adapter
+                .attach_accessibility_adapter(&mut shell, Box::new(RecordingAccessKitSink::new()));
+
+            let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
+                initial_viewport: vp,
+                ..WgpuHostConfig::default()
+            });
+            let _ = host
+                .apply_command(UiHostCommand::AttachSurface {
+                    viewport: vp,
+                    stack: browser_ui::GraphicsStackProfile::UnifiedWgpu30Egui,
+                })
+                .expect("attach surface");
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w as f32, h as f32),
+                )),
+                ..Default::default()
+            };
+            let (mut output, result) = host.render_chrome_frame(&mut shell, raw_input);
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+
+            let vp_bounds = result
+                .chrome_bounds
+                .get(&AccessKitBridge::WEB_VIEWPORT_NODE_ID)
+                .copied()
+                .expect("WEB_VIEWPORT_NODE_ID bounds must be recorded");
+            assert!(vp_bounds.width > 200.0 && vp_bounds.height > 200.0);
+
+            let chrome_widgets = [
+                ("tab_tree", AccessKitBridge::TAB_TREE_NODE_ID),
+                ("status_bar", AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID),
+                ("back_btn", AccessKitBridge::BACK_BUTTON_NODE_ID),
+                ("forward_btn", AccessKitBridge::FORWARD_BUTTON_NODE_ID),
+                ("reload_btn", AccessKitBridge::RELOAD_STOP_BUTTON_NODE_ID),
+                ("url_bar", AccessKitBridge::URL_BAR_NODE_ID),
+            ];
+
+            let mut recorded = Vec::new();
+            for (name, id) in chrome_widgets {
+                let bounds = result
+                    .chrome_bounds
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| panic!("missing chrome_bounds for {name} at {w}x{h}"));
+                assert!(
+                    bounds.width >= 24.0 && bounds.height >= 24.0,
+                    "chrome widget '{name}' at {w}x{h} smaller than 24px: {bounds:?}"
+                );
+                let vp_overlap = bounds_intersection_area(bounds, vp_bounds);
+                assert!(
+                    vp_overlap < 1.0,
+                    "chrome widget '{name}' overlaps web viewport at {w}x{h} by {vp_overlap:.1}px^2"
+                );
+                recorded.push((name, bounds));
+            }
+
+            for i in 0..recorded.len() {
+                for j in (i + 1)..recorded.len() {
+                    let (na, ba) = recorded[i];
+                    let (nb, bb) = recorded[j];
+                    let overlap = bounds_intersection_area(ba, bb);
+                    assert!(
+                        overlap < 1.0,
+                        "chrome widgets '{na}' and '{nb}' overlap at {w}x{h} by {overlap:.1}px^2"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gui_wgpu_interactive_pointer_scroll_and_keyboard_flows() {
+        let vp = ViewportSize::new(1280, 800, 1.0);
+        let mut shell = HeadlessUiShell::new(
+            vp,
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+        );
+        let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
+            initial_viewport: vp,
+            ..WgpuHostConfig::default()
+        });
+        let _ = host
+            .apply_command(UiHostCommand::AttachSurface {
+                viewport: vp,
+                stack: browser_ui::GraphicsStackProfile::UnifiedWgpu30Egui,
+            })
+            .expect("attach surface");
+
+        let (mut out1, res1) = host.render_chrome_frame(
+            &mut shell,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+        );
+        out1.textures_delta.clear();
+        let vp_rect = res1.viewport_rect_points.expect("viewport rect computed");
+        let center = egui::pos2(vp_rect[0] + vp_rect[2] * 0.5, vp_rect[1] + vp_rect[3] * 0.5);
+
+        let (mut out2, res2) = host.render_chrome_frame(
+            &mut shell,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -120.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Trackpad,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(
+            res2.actions
+                .iter()
+                .any(|a| matches!(a, ChromeRenderAction::ScrollViewport { .. })),
+            "mouse wheel over central viewport must emit ScrollViewport action"
+        );
+    }
+}

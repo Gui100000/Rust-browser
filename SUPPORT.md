@@ -24,7 +24,7 @@ Before opening an issue or question, check our core documentation:
 | **Security vulnerabilities** | **Do NOT open a public issue.** Follow [`SECURITY.md`](./SECURITY.md) and submit a report via [GitHub Private Vulnerability Reporting](https://github.com/Gui100000/Rust-browser/security/advisories/new). |
 | **Bugs & regressions** | Open a structured [Bug Report](https://github.com/Gui100000/Rust-browser/issues/new?template=bug_report.yml) specifying the affected crate, platform/form factor, and minimal reproduction steps. |
 | **Feature & architecture proposals** | Open a structured [Feature Request](https://github.com/Gui100000/Rust-browser/issues/new?template=feature_request.yml) noting Pure-Rust (`deny.toml`) and cross-device considerations. |
-| **General questions, usage help & design Q&A** | Search existing [issues](https://github.com/Gui100000/Rust-browser/issues) or [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions) (if enabled), or review crate-level `README.md` guides under `crates/*/README.md`. |
+| **General questions, usage help & design Q&A** | Search existing [issues](https://github.com/Gui100000/Rust-browser/issues) or ask in [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions), or review crate-level `README.md` guides under `crates/*/README.md`. |
 | **Privacy & accessibility inquiries** | Review [`PRIVACY.md`](./PRIVACY.md) and [`ACCESSIBILITY.md`](./ACCESSIBILITY.md) before opening a non-security issue. |
 
 ---

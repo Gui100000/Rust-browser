@@ -65,21 +65,18 @@ jobs:
       actions: read
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}
-      target_ref: ${{ steps.gate.outputs.target_ref }}
     steps:
-      - name: Checkout target ref for preflight diff
+      - name: Checkout main for preflight diff
         if: github.event_name == 'workflow_call' || github.event_name == 'workflow_run'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || 'refs/heads/main' }}
+          ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
 
       - name: Evaluate watched paths and main SHA advancement
         id: gate
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        env:
-          INPUT_REF: ${{ inputs.ref }}
         with:
           script: |
             const { execFileSync } = require("child_process");
@@ -91,7 +88,6 @@ jobs:
               eventName === "workflow_dispatch"
             ) {
               core.setOutput("should_run", "true");
-              core.setOutput("target_ref", "");
               core.info(`Event '${eventName}' bypasses preflight SHA/path gate; proceeding.`);
               return;
             }
@@ -200,7 +196,6 @@ jobs:
 
             if (lastSyncedSha && lastSyncedSha === currentSha) {
               core.setOutput("should_run", "false");
-              core.setOutput("target_ref", currentSha);
               core.info(
                 `Target commit ${currentSha} is already synced (last synced: ${lastSyncedSha}); skipping validate and sync.`
               );
@@ -229,7 +224,6 @@ jobs:
             const shouldRun = matched.length > 0;
 
             core.setOutput("should_run", String(shouldRun));
-            core.setOutput("target_ref", currentSha);
             core.info(
               `Preflight (${eventName}) target=${currentSha} base=${baseSha || "<root>"} ` +
                 `changed=${changedFiles.length} matched=${matched.length} should_run=${shouldRun}` +
@@ -248,7 +242,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.preflight.outputs.target_ref }}
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'workflow_call') && 'refs/heads/main' || '' }}
 
       - name: Validate .github/labels.yml and .github/milestones.yml
         run: |
@@ -607,7 +601,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.preflight.outputs.target_ref }}
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'workflow_call') && 'refs/heads/main' || '' }}
 
       - name: Serialize manifests to JSON for github-script
         run: |

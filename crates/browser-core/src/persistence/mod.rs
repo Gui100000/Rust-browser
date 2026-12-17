@@ -4,6 +4,7 @@
 //! and `--no-default-features` mobile/headless dependency graphs free of disk
 //! storage crates.
 
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -23,6 +24,49 @@ pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// Maximum permitted byte length for a single serialized JSON value stored in `redb`.
 pub const MAX_PERSISTED_JSON_BYTES: usize = 1024 * 1024;
+
+/// Opens or creates a `redb` [`Database`] at `path` with owner-only (`0600`) Unix permissions.
+///
+/// On Unix, newly created files receive mode `0600` atomically at creation time via
+/// `OpenOptionsExt::mode`, and existing files are tightened via `File::set_permissions` on the
+/// already-open file descriptor to avoid path-based TOCTOU races.
+pub(crate) fn open_or_create_redb_database(
+    path: &Path,
+    store_label: &str,
+) -> Result<Database, CoreError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+
+    let file = options.open(path).map_err(|err| {
+        CoreError::ConfigError(format!(
+            "failed to open {store_label} file '{}': {err}",
+            path.display()
+        ))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| {
+                CoreError::ConfigError(format!(
+                    "failed to restrict permissions on {store_label} '{}': {err}",
+                    path.display()
+                ))
+            })?;
+    }
+
+    let backend = redb::backends::FileBackend::new(file);
+
+    redb::Builder::new()
+        .create_with_backend(backend)
+        .map_err(|err| CoreError::ConfigError(format!("failed to open {store_label}: {err}")))
+}
 
 /// Creates a verified atomic `.bak` snapshot of `path` before running an in-place schema upgrade.
 pub(crate) fn backup_store_file(path: &Path) -> Result<PathBuf, CoreError> {

@@ -87,16 +87,19 @@ fn desktop_navigation_and_tab_actions_persist_across_sync() {
 
 #[test]
 fn desktop_settings_update_persists_all_fields_and_propagates_wcag_media_preferences() {
+    use web_engine::WebEngineBackend as _;
+
     let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    assert!(!app.web_engine().adblock_enabled());
 
     let updated = GranularSettingsModel {
         font_scale: 1.5,
         prefers_reduced_motion: true,
         high_contrast_mode: true,
         autonomy_level: AgentAutonomyLevel::Autonomous,
-        adblock_enabled: false,
-        strict_taint_firewall: false,
-        zero_token_sleep_enabled: false,
+        adblock_enabled: true,
+        strict_taint_firewall: true,
+        zero_token_sleep_enabled: true,
         ..GranularSettingsModel::default()
     };
 
@@ -111,6 +114,7 @@ fn desktop_settings_update_persists_all_fields_and_propagates_wcag_media_prefere
 
     assert_eq!(app.ui().settings(), &updated);
     assert_eq!(live_shell.settings(), &updated);
+    assert!(app.web_engine().adblock_enabled());
     assert_eq!(
         app.web_engine().media_query_context().prefers_contrast,
         PreferredContrast::More
@@ -122,9 +126,75 @@ fn desktop_settings_update_persists_all_fields_and_propagates_wcag_media_prefere
         PreferredReducedMotion::Reduce
     );
 
+    // Disabling adblock propagates live back to PureRustWebEngine.
+    let mut disabled = updated.clone();
+    disabled.adblock_enabled = false;
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::UpdateSettings(Box::new(
+            disabled.clone(),
+        ))],
+        None,
+    );
+    assert!(!app.web_engine().adblock_enabled());
+    assert_eq!(live_shell.settings(), &disabled);
+
     // Repeated sync must NOT revert settings
     sync_shell_from_app(&app, &mut live_shell);
-    assert_eq!(live_shell.settings(), &updated);
+    assert_eq!(live_shell.settings(), &disabled);
+}
+
+#[test]
+fn desktop_settings_update_rejects_disabling_safety_invariants_without_mutating_state() {
+    use web_engine::WebEngineBackend as _;
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let initial_settings = app.settings().clone();
+    assert!(!app.web_engine().adblock_enabled());
+
+    for (strict_taint_firewall, zero_token_sleep_enabled) in [(false, true), (true, false)] {
+        let mut invalid = initial_settings.clone();
+        invalid.adblock_enabled = true;
+        invalid.strict_taint_firewall = strict_taint_firewall;
+        invalid.zero_token_sleep_enabled = zero_token_sleep_enabled;
+        // Simulate a stale/tampered UI shell before the desktop frame processes the action.
+        live_shell.update_settings(invalid.clone());
+
+        process_desktop_frame(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::UpdateSettings(Box::new(invalid))],
+            None,
+        );
+
+        // Authoritative state and live web engine must remain untouched, and live_shell must revert.
+        assert_eq!(app.settings(), &initial_settings);
+        assert_eq!(live_shell.settings(), &initial_settings);
+        assert!(app.config().privacy.strict_taint_firewall);
+        assert!(app.config().agent.zero_token_sleep_enabled);
+        assert!(!app.web_engine().adblock_enabled());
+
+        let entries = app.action_log_store().snapshot();
+        let error_entry = entries
+            .iter()
+            .rev()
+            .find(|entry| entry.action_kind == "desktop.update_settings")
+            .expect("expected desktop.update_settings rejection entry in action log");
+        assert_eq!(error_entry.severity, ActionSeverity::Error);
+        assert_eq!(error_entry.outcome, ActionOutcome::Failed);
+        assert!(
+            error_entry.summary.contains("rejected by security policy"),
+            "expected security policy rejection summary, got: {}",
+            error_entry.summary
+        );
+
+        let announcement = &live_shell.latest_announcement().message;
+        assert!(
+            announcement.contains("rejected by security policy"),
+            "expected security policy rejection status announcement, got: {announcement}"
+        );
+    }
 }
 
 #[test]
@@ -1011,6 +1081,9 @@ fn desktop_update_settings_persists_all_fields_to_config_toml_and_reloads() {
         config_path.is_file(),
         "UpdateSettings must create missing parent directory and write config.toml"
     );
+    assert!(!web_engine::WebEngineBackend::adblock_enabled(
+        app.web_engine()
+    ));
     let raw_toml = fs::read_to_string(&config_path).expect("read persisted config.toml");
     assert!(raw_toml.contains("schema_version = 1"));
 

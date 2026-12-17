@@ -184,7 +184,8 @@ fn toggling_accessibility_and_color_scheme_recascades_active_page_immediately() 
     let mut settings = app.settings().clone();
     settings.high_contrast_mode = false;
     settings.prefers_reduced_motion = false;
-    app.update_settings(settings);
+    app.update_settings(settings)
+        .expect("valid accessibility settings update should succeed");
 
     let cleared_a11y_ctx = app.media_query_context();
     assert_eq!(

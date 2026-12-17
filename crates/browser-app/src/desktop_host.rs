@@ -636,7 +636,17 @@ fn apply_chrome_action_collecting_errors(
             false
         }
         ChromeRenderAction::UpdateSettings(settings) => {
-            if let Err(err) = app.update_settings_persisted((**settings).clone()) {
+            let mut candidate = app.config().clone();
+            settings.apply_to_config(&mut candidate);
+            if let Err(err) = candidate.validate() {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.update_settings",
+                    &format!("Settings update rejected by security policy ({err})"),
+                ));
+                return false;
+            }
+            if let Err(err) = app.update_settings((**settings).clone()) {
                 errors.push(record_redacted_desktop_error(
                     app,
                     "desktop.update_settings",

@@ -41,22 +41,36 @@ impl BrowserApp {
         Ok(())
     }
 
-    /// Updates UI settings, synchronizes them back onto [`browser_core::BrowserConfig`],
-    /// [`HeadlessUiShell`], and [`PureRustWebEngine`], and atomically persists `config.toml`
-    /// when a config path is attached via [`Self::with_config_path`].
+    /// Updates UI settings, validates fail-closed [`browser_core::BrowserConfig`] invariants
+    /// before mutating state, synchronizes them back onto [`browser_core::BrowserConfig`],
+    /// [`HeadlessUiShell`], and [`PureRustWebEngine`] (including live `adblock_enabled` toggling),
+    /// and atomically persists `config.toml` when a config path is attached via
+    /// [`Self::with_config_path`].
+    ///
+    /// Changing `font_scale` immediately recomputes [`Self::layout`] (`LayoutScaleMetrics`) and
+    /// forwards the sanitized zoom factor to [`PureRustWebEngine::set_viewport_metrics`] without
+    /// requiring a separate [`Self::handle_viewport_resize`] call. Changing `high_contrast_mode` or
+    /// `prefers_reduced_motion` immediately propagates [`PreferredContrast`] and
+    /// [`PreferredReducedMotion`] (preserving the current [`PreferredColorScheme`]) to
+    /// [`PureRustWebEngine::set_media_preferences`] so active `@media` rules recascade.
     ///
     /// # Errors
-    /// Returns [`CoreError`] if persisting `config.toml` fails after applying the in-memory
-    /// settings update.
-    pub fn update_settings_persisted(
-        &mut self,
-        settings: GranularSettingsModel,
-    ) -> Result<(), CoreError> {
-        settings.apply_to_config(&mut self.config);
+    /// Returns [`CoreError`] if candidate [`browser_core::BrowserConfig::validate`] fails (leaving
+    /// in-memory state untouched) or if persisting `config.toml` fails after applying the validated
+    /// in-memory settings update.
+    pub fn update_settings(&mut self, settings: GranularSettingsModel) -> Result<(), CoreError> {
+        let mut candidate = self.config.clone();
+        settings.apply_to_config(&mut candidate);
+        candidate.validate()?;
+
+        self.config = candidate;
         self.orchestrator
             .set_taint_firewall(DefaultTaintFirewall::new(
                 self.config.privacy.strict_taint_firewall,
             ));
+        self.orchestrator
+            .engine_mut()
+            .set_adblock_enabled(self.config.privacy.adblock_enabled);
         self.ui.update_settings(settings);
         self.orchestrator
             .set_device_form_factor(self.ui.layout().form_factor);
@@ -67,18 +81,16 @@ impl BrowserApp {
         self.persist_config()
     }
 
-    /// Updates UI settings and synchronizes them back onto [`browser_core::BrowserConfig`],
-    /// [`HeadlessUiShell`], and [`PureRustWebEngine`], persisting `config.toml` when a config
-    /// path is attached via [`Self::with_config_path`].
+    /// Alias for [`Self::update_settings`] retained for callers that explicitly emphasize atomic
+    /// `config.toml` persistence.
     ///
-    /// Changing `font_scale` immediately recomputes [`Self::layout`] (`LayoutScaleMetrics`) and
-    /// forwards the sanitized zoom factor to [`PureRustWebEngine::set_viewport_metrics`] without
-    /// requiring a separate [`Self::handle_viewport_resize`] call. Changing `high_contrast_mode` or
-    /// `prefers_reduced_motion` immediately propagates [`PreferredContrast`] and
-    /// [`PreferredReducedMotion`] (preserving the current [`PreferredColorScheme`]) to
-    /// [`PureRustWebEngine::set_media_preferences`] so active `@media` rules recascade.
-    pub fn update_settings(&mut self, settings: GranularSettingsModel) {
-        let _ = self.update_settings_persisted(settings);
+    /// # Errors
+    /// Returns [`CoreError`] if config validation fails or if persisting `config.toml` fails.
+    pub fn update_settings_persisted(
+        &mut self,
+        settings: GranularSettingsModel,
+    ) -> Result<(), CoreError> {
+        self.update_settings(settings)
     }
 
     /// Updates [`AccessibilityConfig`] directly, synchronizing [`HeadlessUiShell`], viewport font

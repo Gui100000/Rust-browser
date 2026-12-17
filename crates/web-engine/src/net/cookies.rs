@@ -236,15 +236,13 @@ impl CookieJar {
         // Remove expired entries first.
         guard.cookies.retain(|c| !c.is_expired(now_epoch_secs));
 
-        // RFC 6265bis: non-HTTPS responses must not overwrite or expire an existing `Secure`
-        // cookie with matching `(name, domain, path)`.
+        // RFC 6265bis §5.7: non-HTTPS responses must not overwrite, expire, or shadow an existing
+        // `Secure` cookie with the same name and overlapping domain/path scope.
         if url.scheme != HttpScheme::Https
-            && guard.cookies.iter().any(|c| {
-                c.secure
-                    && c.name == cookie.name
-                    && c.domain == cookie.domain
-                    && c.path == cookie.path
-            })
+            && guard
+                .cookies
+                .iter()
+                .any(|c| c.secure && c.name == cookie.name && scopes_overlap(c, &cookie))
         {
             return;
         }
@@ -364,23 +362,27 @@ fn parse_set_cookie(
         match attr_name.as_str() {
             "domain" => {
                 if let Some(raw_dom) = attr_val {
-                    let normalized = raw_dom.trim_start_matches('.').to_ascii_lowercase();
-                    if normalized.is_empty() {
+                    if raw_dom.is_empty() {
                         continue;
                     }
-                    // Reject single-label domains (e.g. `com`), IP literals, and common
-                    // multi-label public suffixes (e.g. `co.uk`, `github.io`) as Domain attributes.
-                    if !normalized.contains('.')
-                        || normalized.parse::<IpAddr>().is_ok()
-                        || is_common_public_suffix(&normalized)
+                    let normalized = raw_dom.trim_start_matches('.').to_ascii_lowercase();
+                    let trimmed = normalized.trim_end_matches('.');
+                    // Reject trailing-dot domains (e.g. `com.`, `co.uk.`), single-label domains
+                    // (e.g. `com`), IP literals, and common multi-label public suffixes
+                    // (e.g. `co.uk`, `github.io`) as Domain attributes.
+                    if normalized.ends_with('.')
+                        || trimmed.is_empty()
+                        || !trimmed.contains('.')
+                        || trimmed.parse::<IpAddr>().is_ok()
+                        || is_common_public_suffix(trimmed)
                     {
                         return None;
                     }
                     // Request host must domain-match the specified Domain attribute.
-                    if !domain_matches(&url.host, &normalized, false) {
+                    if !domain_matches(&url.host, trimmed, false) {
                         return None;
                     }
-                    domain = normalized;
+                    domain = trimmed.to_owned();
                     host_only = false;
                 }
             }
@@ -641,15 +643,35 @@ fn default_cookie_path(request_target: &str) -> String {
 /// RFC 6265 §5.1.3 domain-matching algorithm.
 fn domain_matches(request_host: &str, cookie_domain: &str, host_only: bool) -> bool {
     let host = request_host.to_ascii_lowercase();
-    if host == cookie_domain {
+    let domain = cookie_domain.to_ascii_lowercase();
+    if host == domain {
         return true;
     }
     if host_only || host.parse::<IpAddr>().is_ok() {
         return false;
     }
-    host.ends_with(cookie_domain)
-        && host.len() > cookie_domain.len()
-        && host.as_bytes()[host.len() - cookie_domain.len() - 1] == b'.'
+    let trimmed_domain = domain.trim_end_matches('.');
+    if domain.ends_with('.')
+        || trimmed_domain.is_empty()
+        || !trimmed_domain.contains('.')
+        || trimmed_domain.parse::<IpAddr>().is_ok()
+        || is_common_public_suffix(trimmed_domain)
+    {
+        return false;
+    }
+    host.ends_with(&domain)
+        && host.len() > domain.len()
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
+/// Returns `true` when two cookies' domain and path scopes overlap in either direction
+/// so that a request could match both cookies (RFC 6265bis §5.7).
+fn scopes_overlap(existing: &StoredCookie, incoming: &StoredCookie) -> bool {
+    let domains_overlap = domain_matches(&existing.domain, &incoming.domain, incoming.host_only)
+        || domain_matches(&incoming.domain, &existing.domain, existing.host_only);
+    let paths_overlap = path_matches(&existing.path, &incoming.path)
+        || path_matches(&incoming.path, &existing.path);
+    domains_overlap && paths_overlap
 }
 
 /// RFC 6265 §5.1.4 path-matching algorithm.

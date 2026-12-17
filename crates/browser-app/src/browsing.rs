@@ -66,40 +66,174 @@ fn is_known_uri_scheme(prefix: &str) -> bool {
     )
 }
 
-/// Normalizes omnibox input by prepending `https://` to bare domains/hosts (such as `google.com`,
-/// `example.com/path`, or `example.com:8443/api`) while preserving explicit schemes (`https://`,
-/// `http://`, `about:`, `file:`, `javascript:`, `data:`, etc.) so [`browser_core::NavigationPolicy`]
-/// continues to enforce all scheme and SSRF security rules.
+/// Default search query URL prefix used when the user enters a non-URL search term in the omnibox.
+pub(crate) const DEFAULT_OMNIBOX_SEARCH_PREFIX: &str = "https://www.google.com/search?q=";
+
+/// Percent-encodes UTF-8 bytes for an RFC 3986 query parameter value.
+fn percent_encode_query_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
+/// Splits an authority token (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`) into `(host, port)`,
+/// returning `None` if a colon is followed by an invalid port or bracketed IPv6 syntax is malformed.
+fn split_authority_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty() {
+        return None;
+    }
+    if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let host = &authority[..=close];
+        let rest = &authority[close + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, Some(port_str.parse::<u16>().ok()?)));
+    }
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, Some(port_str.parse::<u16>().ok()?)));
+    }
+    Some((authority, None))
+}
+
+/// Returns `true` when `host` is a syntactically valid explicit `domain.tld` hostname.
+fn is_explicit_domain_with_tld(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    let Some(tld) = labels.last() else {
+        return false;
+    };
+    let is_alpha_tld = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_punycode_tld = tld.len() >= 6 && tld[..4].eq_ignore_ascii_case("xn--");
+    is_alpha_tld || is_punycode_tld
+}
+
+/// Classifies a whitespace-free authority (before `/`, `?`, `#`) as a direct navigation target,
+/// returning the default scheme (`"http"` for `localhost`/IPs, `"https"` for `domain.tld`) or
+/// `None` when the input should be treated as a search query.
+fn classify_direct_authority_scheme(authority: &str) -> Option<&'static str> {
+    let (host, _port) = split_authority_host_and_port(authority)?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some("http");
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Some("http");
+    }
+    if host.starts_with('[')
+        && host.ends_with(']')
+        && host[1..host.len() - 1]
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok()
+    {
+        return Some("http");
+    }
+    if is_explicit_domain_with_tld(host) {
+        return Some("https");
+    }
+    None
+}
+
+/// Normalizes omnibox input into a navigable URL:
+///
+/// - Preserves explicit schemes (`https://`, `http://`, `about:`, `file:`, `javascript:`, `data:`,
+///   etc.) and empty/control-character inputs verbatim so [`browser_core::NavigationPolicy`]
+///   continues to enforce all scheme and SSRF security rules.
+/// - Prepends `http://` to bare `localhost` and IPv4/IPv6 hosts (e.g., `localhost:8080`,
+///   `127.0.0.1/admin`, `[::1]`) and `https://` to explicit `domain.tld` hosts (e.g., `google.com`,
+///   `example.com/path`, `example.com:8443/api`).
+/// - Routes non-URL queries (single words like `google` or `wikipedia`, or multi-word search
+///   terms) to a percent-encoded search URL (`https://www.google.com/search?q=...`).
 pub(crate) fn normalize_omnibox_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return trimmed.to_owned();
     }
 
-    let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
-    let prefix = &trimmed[..authority_end];
-    if let Some((before_colon, after_colon)) = prefix.split_once(':') {
-        let rest_after_colon = &trimmed[before_colon.len() + 1..];
-        if rest_after_colon.starts_with("//") || is_known_uri_scheme(before_colon) {
-            return trimmed.to_owned();
+    // Preserve dangerous/known explicit schemes even when followed by whitespace (e.g. "javascript: alert(1)").
+    if let Some((before_colon, _)) = trimmed.split_once(':')
+        && !before_colon.chars().any(char::is_whitespace)
+        && is_known_uri_scheme(before_colon)
+    {
+        return trimmed.to_owned();
+    }
+
+    if !trimmed.chars().any(char::is_whitespace) {
+        let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+        let prefix = &trimmed[..authority_end];
+        if !prefix.starts_with('[')
+            && let Some((before_colon, after_colon)) = prefix.split_once(':')
+        {
+            let rest_after_colon = &trimmed[before_colon.len() + 1..];
+            if rest_after_colon.starts_with("//") || is_known_uri_scheme(before_colon) {
+                return trimmed.to_owned();
+            }
+            let valid_scheme_chars = !before_colon.is_empty()
+                && before_colon
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                && before_colon
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'));
+            let is_port = !after_colon.is_empty()
+                && after_colon.bytes().all(|b| b.is_ascii_digit())
+                && after_colon.parse::<u16>().is_ok();
+            if valid_scheme_chars && !is_port {
+                return trimmed.to_owned();
+            }
         }
-        let valid_scheme_chars = !before_colon.is_empty()
-            && before_colon
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic)
-            && before_colon
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'));
-        let is_port = !after_colon.is_empty()
-            && after_colon.bytes().all(|b| b.is_ascii_digit())
-            && after_colon.parse::<u16>().is_ok();
-        if valid_scheme_chars && !is_port {
-            return trimmed.to_owned();
+
+        if let Some(scheme) = classify_direct_authority_scheme(prefix) {
+            return format!("{scheme}://{trimmed}");
         }
     }
 
-    format!("https://{trimmed}")
+    format!(
+        "{DEFAULT_OMNIBOX_SEARCH_PREFIX}{}",
+        percent_encode_query_component(trimmed)
+    )
 }
 
 impl BrowserApp {
@@ -838,9 +972,10 @@ mod tests {
         assert_eq!(app.ui().history().entries.len(), 1);
         assert!(!app.ui().history().entries[0].url.contains("top_secret_99"));
 
-        // Policy-blocked SSRF and javascript: URLs must be rejected and leave active tab unchanged.
+        // Policy-blocked SSRF, control-char, and javascript: URLs must be rejected and leave active tab unchanged.
         for blocked in [
             "javascript:alert(1)",
+            "javascript: alert(1)",
             "data:text/html,<h1>x</h1>",
             "http://127.0.0.1/admin",
             "127.0.0.1/admin",
@@ -848,7 +983,7 @@ mod tests {
             "localhost:8080",
             "[::1]",
             "   ",
-            "not a url with spaces",
+            "https://example.org/bad\r\nheader",
         ] {
             assert!(
                 matches!(
@@ -891,6 +1026,28 @@ mod tests {
             app.submit_omnibox_url("about:blank")
                 .expect("about:blank preserved"),
             "about:blank"
+        );
+
+        // Single-word and multi-word non-URL queries resolve to percent-encoded Google Search URLs.
+        assert_eq!(
+            app.submit_omnibox_url("google")
+                .expect("single-word search query"),
+            "https://www.google.com/search?q=google"
+        );
+        assert_eq!(
+            app.submit_omnibox_url("wikipedia")
+                .expect("single-word wikipedia query"),
+            "https://www.google.com/search?q=wikipedia"
+        );
+        assert_eq!(
+            app.submit_omnibox_url("rust browser layout engine")
+                .expect("multi-word search query"),
+            "https://www.google.com/search?q=rust%20browser%20layout%20engine"
+        );
+        assert_eq!(
+            app.submit_omnibox_url("c++ & rust? #1")
+                .expect("special-character search query"),
+            "https://www.google.com/search?q=c%2B%2B%20%26%20rust%3F%20%231"
         );
     }
 

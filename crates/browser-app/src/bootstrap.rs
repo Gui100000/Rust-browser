@@ -36,6 +36,10 @@ use web_engine::{
     PureRustWebEngine,
 };
 
+/// Default startup homepage URL used for fresh online desktop launches when no explicit
+/// `default_homepage` is configured in `config.toml` and `--offline` is not set.
+pub const DEFAULT_DESKTOP_STARTUP_URL: &str = "https://www.google.com";
+
 /// Translates a [`browser_core::NavigationPolicy`] into the decoupled
 /// [`EngineNavigationPolicy`] enforced by [`PureRustWebEngine`] and
 /// [`web_engine::PureRustHttpFetcher`].

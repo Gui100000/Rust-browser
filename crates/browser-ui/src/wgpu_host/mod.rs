@@ -22,6 +22,8 @@ pub mod drawers;
 pub(crate) mod keyboard;
 /// Right-hand collapsible Post-Capture Media Editor and File Metadata Inspector drawers.
 pub(crate) mod media_and_metadata;
+/// Mode-aware visual differentiation for Human, AI Agent, and Headless Grounding chrome states.
+pub(crate) mod mode_chrome;
 /// Thread-safe [`WgpuHostProxy`] and single-use `winit 0.30` desktop event-loop runner.
 pub mod runner;
 /// Right-hand collapsible Dual/Secondary Per-Tab Context controls drawer.

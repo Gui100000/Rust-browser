@@ -44,6 +44,18 @@ pub struct ChromePalette {
     pub error_text: egui::Color32,
     /// Positive / sandbox-invariant status text rendered on chrome surfaces.
     pub status_positive: egui::Color32,
+    /// Tinted chrome / banner surface fill used when AI Agent mode is active.
+    pub agent_banner_bg: egui::Color32,
+    /// High-contrast accent color for AI Agent mode badges, borders, and status indicators.
+    pub agent_accent: egui::Color32,
+    /// Foreground text rendered on top of [`Self::agent_accent`].
+    pub agent_on_accent: egui::Color32,
+    /// Tinted chrome / banner surface fill used when Headless Grounding mode is active.
+    pub headless_banner_bg: egui::Color32,
+    /// High-contrast accent color for Headless Grounding badges, borders, and status indicators.
+    pub headless_accent: egui::Color32,
+    /// Foreground text rendered on top of [`Self::headless_accent`].
+    pub headless_on_accent: egui::Color32,
 }
 
 impl ChromePalette {
@@ -70,6 +82,12 @@ impl ChromePalette {
             notice_border: egui::Color32::from_rgb(0x9a, 0x45, 0x06),
             error_text: egui::Color32::from_rgb(0xb4, 0x23, 0x18),
             status_positive: egui::Color32::from_rgb(0x16, 0x65, 0x34),
+            agent_banner_bg: egui::Color32::from_rgb(0xee, 0xe8, 0xff),
+            agent_accent: egui::Color32::from_rgb(0x5b, 0x21, 0xb6),
+            agent_on_accent: egui::Color32::WHITE,
+            headless_banner_bg: egui::Color32::from_rgb(0xe6, 0xf4, 0xf1),
+            headless_accent: egui::Color32::from_rgb(0x0f, 0x5c, 0x5c),
+            headless_on_accent: egui::Color32::WHITE,
         }
     }
 
@@ -95,6 +113,12 @@ impl ChromePalette {
             notice_border: egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
             error_text: egui::Color32::from_rgb(0xfc, 0xa5, 0xa5),
             status_positive: egui::Color32::from_rgb(0x86, 0xef, 0xac),
+            agent_banner_bg: egui::Color32::from_rgb(0x1f, 0x1b, 0x3a),
+            agent_accent: egui::Color32::from_rgb(0xc4, 0xb5, 0xfd),
+            agent_on_accent: egui::Color32::from_rgb(0x11, 0x15, 0x20),
+            headless_banner_bg: egui::Color32::from_rgb(0x10, 0x28, 0x29),
+            headless_accent: egui::Color32::from_rgb(0x5e, 0xea, 0xd4),
+            headless_on_accent: egui::Color32::from_rgb(0x0a, 0x1a, 0x1b),
         }
     }
 
@@ -120,6 +144,12 @@ impl ChromePalette {
             notice_border: egui::Color32::BLACK,
             error_text: egui::Color32::from_rgb(0x99, 0x00, 0x00),
             status_positive: egui::Color32::from_rgb(0x00, 0x5a, 0x00),
+            agent_banner_bg: egui::Color32::WHITE,
+            agent_accent: egui::Color32::from_rgb(0x4c, 0x1d, 0x95),
+            agent_on_accent: egui::Color32::WHITE,
+            headless_banner_bg: egui::Color32::WHITE,
+            headless_accent: egui::Color32::from_rgb(0x00, 0x4d, 0x4d),
+            headless_on_accent: egui::Color32::WHITE,
         }
     }
 
@@ -145,6 +175,12 @@ impl ChromePalette {
             notice_border: egui::Color32::from_rgb(0xfa, 0xcc, 0x15),
             error_text: egui::Color32::from_rgb(0xfc, 0xa5, 0xa5),
             status_positive: egui::Color32::from_rgb(0x86, 0xef, 0xac),
+            agent_banner_bg: egui::Color32::BLACK,
+            agent_accent: egui::Color32::from_rgb(0xd8, 0xb4, 0xfe),
+            agent_on_accent: egui::Color32::BLACK,
+            headless_banner_bg: egui::Color32::BLACK,
+            headless_accent: egui::Color32::from_rgb(0x5e, 0xea, 0xd4),
+            headless_on_accent: egui::Color32::BLACK,
         }
     }
 
@@ -296,6 +332,46 @@ mod tests {
                     "status_positive / surface_container_low",
                     p.status_positive,
                     p.surface_container_low,
+                ),
+                (
+                    "on_surface / agent_banner_bg",
+                    p.on_surface,
+                    p.agent_banner_bg,
+                ),
+                (
+                    "agent_accent / agent_banner_bg",
+                    p.agent_accent,
+                    p.agent_banner_bg,
+                ),
+                (
+                    "agent_accent / surface_container_low",
+                    p.agent_accent,
+                    p.surface_container_low,
+                ),
+                (
+                    "agent_on_accent / agent_accent",
+                    p.agent_on_accent,
+                    p.agent_accent,
+                ),
+                (
+                    "on_surface / headless_banner_bg",
+                    p.on_surface,
+                    p.headless_banner_bg,
+                ),
+                (
+                    "headless_accent / headless_banner_bg",
+                    p.headless_accent,
+                    p.headless_banner_bg,
+                ),
+                (
+                    "headless_accent / surface_container_low",
+                    p.headless_accent,
+                    p.surface_container_low,
+                ),
+                (
+                    "headless_on_accent / headless_accent",
+                    p.headless_on_accent,
+                    p.headless_accent,
                 ),
             ];
             for (pair_name, fg, bg) in text_pairs {

@@ -116,10 +116,11 @@ fn disallowed_origin_and_oversized_frame_are_rejected() {
         assert_eq!(status, 403, "origin {evil_origin} must be rejected");
     }
 
-    // Valid loopback Origin succeeds.
+    // Valid exact-port loopback Origin succeeds.
+    let valid_origin = format!("http://127.0.0.1:{}", addr.port());
     let (status, headers, body) = post_mcp(
         addr,
-        &[("Origin", "http://127.0.0.1:8080")],
+        &[("Origin", valid_origin.as_str())],
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
     );
     assert_eq!(status, 200);

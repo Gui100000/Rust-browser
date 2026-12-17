@@ -90,8 +90,20 @@ pub fn extract_semantic_graph_from_dom(
     doc: &DomDocument,
     bounds: &LayoutBoundsMap,
 ) -> SemanticGraph {
+    extract_semantic_graph_with_dom_map(url, doc, bounds).0
+}
+
+/// Extracts a compact [`SemanticGraph`] together with the exact [`NodeId`] -> [`DomNodeId`]
+/// mapping for every extracted node in `doc`.
+#[must_use]
+pub fn extract_semantic_graph_with_dom_map(
+    url: &str,
+    doc: &DomDocument,
+    bounds: &LayoutBoundsMap,
+) -> (SemanticGraph, BTreeMap<NodeId, DomNodeId>) {
     let title = doc.title().unwrap_or_else(|| format!("Page: {url}"));
     let mut graph = SemanticGraph::new(url, title);
+    let mut dom_map = BTreeMap::new();
     let acc_index = AccNameIndex::build(doc);
 
     let root_dom_id = doc.body_or_root();
@@ -103,6 +115,7 @@ pub fn extract_semantic_graph_from_dom(
         bounds,
         &mut next_id,
         &mut graph,
+        &mut dom_map,
     );
     graph.root_id = roots.first().copied();
     if let Some(root_id) = graph.root_id
@@ -123,7 +136,7 @@ pub fn extract_semantic_graph_from_dom(
         .find(|n| n.aria_states().focused)
         .map(|n| n.id);
     graph.rebuild_hash_cache();
-    graph
+    (graph, dom_map)
 }
 
 fn html_document_lang(doc: &DomDocument) -> Option<&str> {
@@ -162,6 +175,7 @@ fn extract_subtree(
     bounds: &LayoutBoundsMap,
     next_id: &mut u64,
     graph: &mut SemanticGraph,
+    dom_map: &mut BTreeMap<NodeId, DomNodeId>,
 ) -> Vec<NodeId> {
     enum ExtractFrame {
         Enter {
@@ -275,6 +289,7 @@ fn extract_subtree(
                     children: child_ids,
                     bounds: bounds.get(&dom_id).copied(),
                 });
+                dom_map.insert(my_id, dom_id);
                 if let Some(dom_node) = doc.node(dom_id) {
                     graph.set_visual_style(my_id, dom_node.computed_style.visual_style());
                 }
@@ -303,6 +318,7 @@ fn extract_subtree(
                         children: child_ids,
                         bounds: bounds.get(&dom_id).copied(),
                     });
+                    dom_map.insert(my_id, dom_id);
                     graph.set_visual_style(my_id, dom_node.computed_style.visual_style());
                     graph.set_direct_text(my_id, direct_text);
                     if let Some(parent_children) = accum.last_mut() {

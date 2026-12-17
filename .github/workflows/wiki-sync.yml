@@ -29,6 +29,12 @@ on:
       - "SUPPORT.md"
       - ".github/workflows/wiki-sync.yml"
       - ".github/actions/stage-wiki/**"
+  workflow_run:
+    workflows:
+      - "CI"
+      - "PR Automation"
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -41,12 +47,18 @@ concurrency:
 jobs:
   validate:
     name: Validate & Stage GitHub Wiki Pages
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || '' }}
 
       - name: Verify mapped core docs and build Wiki staging directory
         uses: ./.github/actions/stage-wiki
@@ -56,13 +68,20 @@ jobs:
   sync:
     name: Sync Staged Docs to GitHub Wiki
     needs: validate
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || '' }}
 
       - name: Build Wiki staging directory
         uses: ./.github/actions/stage-wiki

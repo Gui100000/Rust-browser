@@ -613,6 +613,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                                 poster: poster.clone(),
                                                 duration_secs: None,
                                                 keyframes,
+                                                diagnostics: Vec::new(),
                                             });
                                         }
                                         if ctx.include_media_manifests {

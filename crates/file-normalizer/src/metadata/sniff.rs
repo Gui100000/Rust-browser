@@ -263,7 +263,7 @@ fn inspect_external(
         "bmp" => MediaProperties::Image(inspect_bmp(bytes)),
         "svg" => MediaProperties::Image(inspect_svg(bytes, config)),
         "mp4" | "m4v" | "webm" | "mkv" | "mov" => {
-            MediaProperties::Video(inspect_external_video(bytes, ext))
+            MediaProperties::Video(inspect_external_video(bytes, ext, warnings))
         }
         "flac" => MediaProperties::Audio(inspect_flac(bytes)),
         "ogg" | "mp3" => MediaProperties::Audio(AudioMetadata {
@@ -278,7 +278,7 @@ fn inspect_external(
                 "ogg".to_owned()
             }),
         }),
-        "pdf" => MediaProperties::Document(inspect_pdf(bytes, config)),
+        "pdf" => MediaProperties::Document(inspect_pdf(bytes, config, warnings)),
         "docx" => {
             let zip_info = inspect_zip(bytes, "docx", warnings);
             MediaProperties::Document(DocumentMetadata {
@@ -640,13 +640,28 @@ fn inspect_pfs1(bytes: &[u8], warnings: &mut Vec<String>) -> VideoMetadata {
     meta
 }
 
-fn inspect_external_video(bytes: &[u8], ext: &str) -> VideoMetadata {
+fn inspect_external_video(bytes: &[u8], ext: &str, warnings: &mut Vec<String>) -> VideoMetadata {
     let manifest = inspect_video_container(
         &format!("file://inspected.{ext}"),
         None,
         bytes,
         &VideoExtractionLimits::default(),
     );
+    for diag in &manifest.diagnostics {
+        if let Some(codec) = &diag.codec {
+            warnings.push(format!(
+                "video diagnostic [{}] ({codec}): {}",
+                diag.code.as_str(),
+                diag.message
+            ));
+        } else {
+            warnings.push(format!(
+                "video diagnostic [{}]: {}",
+                diag.code.as_str(),
+                diag.message
+            ));
+        }
+    }
     VideoMetadata {
         width: manifest.width,
         height: manifest.height,
@@ -799,7 +814,14 @@ fn inspect_text_document(
     }
 }
 
-fn inspect_pdf(bytes: &[u8], config: MetadataInspectionConfig) -> DocumentMetadata {
+fn inspect_pdf(
+    bytes: &[u8],
+    config: MetadataInspectionConfig,
+    warnings: &mut Vec<String>,
+) -> DocumentMetadata {
+    if crate::diagnostics::has_pdf_encrypt_dictionary(bytes, config.max_embedded_scan_bytes) {
+        warnings.push(crate::diagnostics::PDF_ENCRYPTED_WARNING.to_owned());
+    }
     let scan = &bytes[..bytes.len().min(config.max_embedded_scan_bytes)];
     let mut page_count = 0u32;
     let needle = b"/Type";

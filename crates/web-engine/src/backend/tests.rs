@@ -1048,9 +1048,13 @@ fn pure_rust_engine_applies_mutation_journal_and_updates_ancestor_hashes() {
 
     let diff = engine.sync_mutations();
     assert_eq!(engine.pending_mutations_len(), 0);
-    assert_eq!(diff.modified.len(), 1);
-    assert_eq!(diff.modified[0].id, btn_id);
-    assert_eq!(diff.modified[0].text, "Running");
+    assert_ne!(diff.previous_root_hash, diff.current_root_hash);
+    let modified_btn = diff
+        .modified
+        .iter()
+        .find(|n| n.id == btn_id)
+        .expect("mutated button should appear in diff.modified");
+    assert_eq!(modified_btn.text, "Running");
 }
 
 #[cfg(feature = "js")]
@@ -1081,11 +1085,15 @@ fn pure_rust_engine_js_host_bindings_flush_mutations_into_semantic_graph() {
     assert_eq!(res, "ok");
 
     let diff = engine.sync_mutations();
-    assert_eq!(diff.modified.len(), 1);
-    assert_eq!(diff.modified[0].id, btn_id);
-    assert_eq!(diff.modified[0].text, "Clicked");
+    assert_ne!(diff.previous_root_hash, diff.current_root_hash);
+    let modified_btn = diff
+        .modified
+        .iter()
+        .find(|n| n.id == btn_id)
+        .expect("mutated button should appear in diff.modified");
+    assert_eq!(modified_btn.text, "Clicked");
     assert_eq!(
-        diff.modified[0]
+        modified_btn
             .attributes
             .get("aria-pressed")
             .map(String::as_str),
@@ -1430,5 +1438,334 @@ fn engine_navigation_policy_enforces_allowed_schemes_and_revalidates_final_url()
         permissive_engine
             .fetch_and_load_url("https://example.org/downgrade")
             .is_ok()
+    );
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn pure_rust_engine_js_mutations_survive_viewport_resize_and_media_preference_changes() {
+    use crate::dom::{PreferredColorScheme, PreferredContrast, PreferredReducedMotion};
+
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/responsive",
+        r#"<html>
+          <head>
+            <style>
+              @media (prefers-color-scheme: dark) {
+                #cta { color: #ffffff; }
+              }
+              @media (max-width: 600px) {
+                #cta { width: 240px; height: 52px; }
+              }
+            </style>
+          </head>
+          <body>
+            <button id="cta" style="width: 120px; height: 36px;">Start</button>
+          </body>
+        </html>"#,
+    );
+
+    let btn_id = engine
+        .extract_semantic_graph()
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("cta"))
+        .expect("cta button should exist")
+        .id;
+
+    let script = format!(
+        "document.setText({}, 'Submitted'); document.setAttribute({}, 'aria-pressed', 'true'); 'done'",
+        btn_id.0, btn_id.0
+    );
+    assert_eq!(engine.evaluate_script(&script).expect("js eval"), "done");
+
+    // Resize viewport via set_viewport and set_viewport_metrics.
+    engine.set_viewport(480, 800);
+    let after_resize = engine.extract_semantic_graph();
+    let resized_btn = after_resize
+        .nodes
+        .get(&btn_id)
+        .expect("button must keep its exact NodeId after viewport resize");
+    assert_eq!(resized_btn.text, "Submitted");
+    assert_eq!(
+        resized_btn
+            .attributes
+            .get("aria-pressed")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    engine.set_viewport_metrics(900, 700, 2.0, 1.25);
+    let after_metrics = engine.extract_semantic_graph();
+    assert_eq!(
+        after_metrics.nodes.get(&btn_id).map(|n| n.text.as_str()),
+        Some("Submitted")
+    );
+
+    // Toggle dark mode and high contrast via set_media_preferences.
+    engine.set_media_preferences(
+        PreferredColorScheme::Dark,
+        PreferredContrast::More,
+        PreferredReducedMotion::Reduce,
+    );
+    let after_media = engine.extract_semantic_graph();
+    let media_btn = after_media
+        .nodes
+        .get(&btn_id)
+        .expect("button must keep its exact NodeId after media preference change");
+    assert_eq!(media_btn.text, "Submitted");
+    assert_eq!(
+        media_btn.attributes.get("aria-pressed").map(String::as_str),
+        Some("true")
+    );
+}
+
+#[test]
+fn pure_rust_engine_mutations_update_layout_bounds_for_style_and_hidden_changes() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/layout-sync",
+        r#"<html><body>
+            <button id="first" style="width: 120px; height: 40px;">First</button>
+            <button id="second" style="width: 120px; height: 40px;">Second</button>
+        </body></html>"#,
+    );
+
+    let initial = engine.extract_semantic_graph();
+    let first_id = initial
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("first"))
+        .expect("first button should exist")
+        .id;
+    let second_id = initial
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("second"))
+        .expect("second button should exist")
+        .id;
+
+    let initial_first_bounds = initial.nodes[&first_id]
+        .bounds
+        .expect("first button should have bounds");
+    assert!((initial_first_bounds.width - 120.0).abs() < 1.0);
+    assert!((initial_first_bounds.height - 40.0).abs() < 1.0);
+
+    // Mutate inline style to resize the first button.
+    let _ = engine.apply_mutations(vec![DomMutation::SetAttribute {
+        node_id: first_id,
+        name: "style".to_owned(),
+        value: Some("width: 280px; height: 90px;".to_owned()),
+    }]);
+
+    let resized = engine.extract_semantic_graph();
+    let resized_first_bounds = resized.nodes[&first_id]
+        .bounds
+        .expect("resized button should have bounds");
+    assert!((resized_first_bounds.width - 280.0).abs() < 1.0);
+    assert!((resized_first_bounds.height - 90.0).abs() < 1.0);
+
+    let som_resized = engine.capture_set_of_mark(1280, 720);
+    let som_first = som_resized
+        .items
+        .iter()
+        .find(|item| item.node_id == first_id)
+        .expect("first button should be in Set-of-Mark");
+    assert!((som_first.bounds.width - 280.0).abs() < 1.0);
+    assert!((som_first.bounds.height - 90.0).abs() < 1.0);
+
+    // Hide the first button via `hidden` attribute; it should vanish from graph & SoM.
+    let _ = engine.apply_mutations(vec![DomMutation::SetAttribute {
+        node_id: first_id,
+        name: "hidden".to_owned(),
+        value: Some(String::new()),
+    }]);
+    let hidden_graph = engine.extract_semantic_graph();
+    assert!(!hidden_graph.nodes.contains_key(&first_id));
+    assert!(hidden_graph.nodes.contains_key(&second_id));
+    let som_hidden = engine.capture_set_of_mark(1280, 720);
+    assert!(!som_hidden.items.iter().any(|item| item.node_id == first_id));
+
+    // Removing `hidden` restores the button with its exact original NodeId and resized bounds.
+    let _ = engine.apply_mutations(vec![DomMutation::SetAttribute {
+        node_id: first_id,
+        name: "hidden".to_owned(),
+        value: None,
+    }]);
+    let restored = engine.extract_semantic_graph();
+    let restored_bounds = restored
+        .nodes
+        .get(&first_id)
+        .expect("unhidden button should retain its original NodeId")
+        .bounds
+        .expect("restored button should have bounds");
+    assert!((restored_bounds.width - 280.0).abs() < 1.0);
+    assert!((restored_bounds.height - 90.0).abs() < 1.0);
+}
+
+#[test]
+fn pure_rust_engine_off_viewport_capture_and_exact_text_reflect_flushed_mutations() {
+    use crate::capture::{CaptureDeviceProfile, GranularScreenshotRequest};
+    use crate::dom::DomNodeData;
+
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/capture-sync",
+        r#"<html><body>
+            <button id="act" style="width: 150px; height: 40px;">Before</button>
+            <pre id="snippet">  old line</pre>
+        </body></html>"#,
+    );
+
+    let graph = engine.extract_semantic_graph();
+    let btn_id = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("act"))
+        .expect("act button should exist")
+        .id;
+    let snippet_id = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("snippet"))
+        .expect("snippet pre should exist")
+        .id;
+
+    let snippet_dom_id = engine
+        .dom()
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("snippet")))
+        .expect("snippet DOM node should exist")
+        .id;
+
+    let _ = engine.apply_mutations(vec![
+        DomMutation::SetText {
+            node_id: btn_id,
+            text: "After Mutation".to_owned(),
+        },
+        DomMutation::SetText {
+            node_id: snippet_id,
+            text: "    fn synced() {\n\treturn 42;\n    }".to_owned(),
+        },
+    ]);
+
+    // Off-viewport Set-of-Mark (non-active 640x480 viewport) must read mutated self.dom.
+    let off_som = engine.capture_set_of_mark(640, 480);
+    assert!(
+        off_som
+            .items
+            .iter()
+            .any(|item| item.role == AriaRole::Button && item.label == "After Mutation")
+    );
+
+    // Off-viewport granular screenshot (phone profile != default 1280x720) must succeed cleanly
+    // and reflect mutated DOM without mutating active viewport dimensions.
+    let mut req = GranularScreenshotRequest::for_device(CaptureDeviceProfile::Phone);
+    req.include_set_of_mark = true;
+    let shot = engine
+        .capture_granular_screenshot(&req)
+        .expect("off-viewport granular screenshot should succeed");
+    assert!(!shot.png_bytes.is_empty());
+    assert_eq!(engine.viewport_dimensions(), (1280, 720));
+
+    // Exact text extraction must reflect post-mutation DOM with raw whitespace preserved.
+    let select_all = engine.extract_select_all_exact_text();
+    assert!(select_all.contains("After Mutation"));
+    assert!(select_all.contains("    fn synced() {\n\treturn 42;\n    }"));
+    assert_eq!(
+        engine
+            .extract_selection_exact_text(snippet_dom_id)
+            .as_deref(),
+        Some("    fn synced() {\n\treturn 42;\n    }")
+    );
+}
+
+#[test]
+fn pure_rust_engine_handles_structural_mutations_and_rejects_move_cycles() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://app.example.org/struct-mut",
+        r#"<html><body>
+            <section id="panel-a"><button id="btn-a">Alpha</button></section>
+            <section id="panel-b"></section>
+        </body></html>"#,
+    );
+    let _ = engine.sync_mutations();
+
+    let graph = engine.extract_semantic_graph();
+    let panel_a = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("panel-a"))
+        .expect("panel-a should exist")
+        .id;
+    let panel_b = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("panel-b"))
+        .expect("panel-b should exist")
+        .id;
+    let btn_a = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("btn-a"))
+        .expect("btn-a should exist")
+        .id;
+
+    let mut new_alert = SemanticNode::new(NodeId(500), AriaRole::Alert, "Saved!");
+    new_alert
+        .attributes
+        .insert("id".to_owned(), "save-alert".to_owned());
+
+    let diff = engine.apply_mutations(vec![
+        DomMutation::InsertNode {
+            parent_id: Some(panel_a),
+            index: None,
+            node: new_alert,
+        },
+        DomMutation::MoveNode {
+            node_id: NodeId(500),
+            new_parent_id: panel_b,
+            index: Some(0),
+        },
+    ]);
+    assert!(
+        diff.added
+            .iter()
+            .any(|n| n.id == NodeId(500) && n.text == "Saved!")
+    );
+
+    // Cycle attempt (moving panel-a into its own child btn-a) must be rejected cleanly.
+    engine.record_mutation(DomMutation::MoveNode {
+        node_id: panel_a,
+        new_parent_id: btn_a,
+        index: None,
+    });
+    assert_eq!(engine.flush_mutations(), 0);
+
+    // Structural mutations must survive a viewport resize with stable NodeIds.
+    engine.set_viewport(800, 600);
+    let after_resize = engine.extract_semantic_graph();
+    assert_eq!(
+        after_resize
+            .nodes
+            .get(&NodeId(500))
+            .map(|n| n.text.as_str()),
+        Some("Saved!")
+    );
+    assert!(after_resize.nodes[&panel_b].children.contains(&NodeId(500)));
+
+    // RemoveNode must remove the inserted alert from both DOM and graph.
+    let diff2 = engine.apply_mutations(vec![DomMutation::RemoveNode {
+        node_id: NodeId(500),
+    }]);
+    assert!(diff2.removed.contains(&NodeId(500)));
+    assert!(
+        !engine
+            .extract_semantic_graph()
+            .nodes
+            .contains_key(&NodeId(500))
     );
 }

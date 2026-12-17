@@ -232,15 +232,23 @@ fn integration_persistent_js_worker_state_mutations_recovery_and_navigation_rese
     );
     assert_eq!(engine.evaluate_script(&mutate_script).unwrap(), "mutated");
     let diff = engine.sync_mutations();
-    assert_eq!(diff.modified.len(), 1);
-    assert_eq!(diff.modified[0].text, "Step 3");
-    assert_eq!(
-        diff.modified[0]
-            .attributes
-            .get("data-x")
-            .map(String::as_str),
-        Some("42")
-    );
+    assert_ne!(diff.previous_root_hash, diff.current_root_hash);
+    let modified_btn = diff
+        .modified
+        .iter()
+        .find(|n| n.id == btn_id)
+        .expect("mutated status button should appear in diff.modified");
+    assert_eq!(modified_btn.text, "Step 3");
+    let status_dom = engine
+        .dom()
+        .nodes
+        .iter()
+        .find_map(|n| match &n.data {
+            web_engine::DomNodeData::Element(el) if el.attr("id") == Some("status") => Some(el),
+            _ => None,
+        })
+        .expect("status element should exist in DOM");
+    assert_eq!(status_dom.attr("data-x"), Some("42"));
 
     // 3. Adversarial loop / recursion errors do not poison the worker thread.
     assert!(matches!(

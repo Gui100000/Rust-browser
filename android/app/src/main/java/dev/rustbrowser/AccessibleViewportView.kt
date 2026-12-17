@@ -83,6 +83,10 @@ class AccessibleViewportView(
     private var viewportTitle: String = "Browser viewport"
     private var displayUrl: String = ""
     private var displayHandoff: String = ""
+    private var viewportScrollX: Float = 0f
+    private var viewportScrollY: Float = 0f
+    private var viewportMaxScrollX: Float = 0f
+    private var viewportMaxScrollY: Float = 0f
 
     private var renderedBitmap: Bitmap? = null
     private var isLoadingPage: Boolean = false
@@ -187,6 +191,10 @@ class AccessibleViewportView(
         rootVirtualIds.clear()
         ffiIdToVirtualId.clear()
         nextVirtualId = 1
+        viewportScrollX = 0f
+        viewportScrollY = 0f
+        viewportMaxScrollX = 0f
+        viewportMaxScrollY = 0f
 
         if (snapshotJson.isNullOrBlank()) {
             viewportTitle = "Browser viewport"
@@ -239,6 +247,13 @@ class AccessibleViewportView(
         invalidate()
         return virtualNodes.size
     }
+
+    /**
+     * Refreshes the virtual accessibility tree from a newly fetched `AccessibilitySnapshot` JSON
+     * while preserving the currently displayed URL and handoff summary (used after viewport scrolls).
+     */
+    fun refreshAccessibilitySnapshot(snapshotJson: String?): Int =
+        updateFromSnapshot(snapshotJson, displayUrl, displayHandoff)
 
     /**
      * Dispatches a deduplicated live-region announcement from a parsed `latest_announcement` JSON
@@ -342,6 +357,10 @@ class AccessibleViewportView(
     private fun projectViewportSubtree(subtree: JSONObject) {
         val title = subtree.optString("title", "").trim()
         viewportTitle = if (title.isNotEmpty()) title else "Web viewport"
+        viewportScrollX = sanitizeNonNegativeFloat(subtree.optDouble("scroll_x", 0.0).toFloat())
+        viewportScrollY = sanitizeNonNegativeFloat(subtree.optDouble("scroll_y", 0.0).toFloat())
+        viewportMaxScrollX = sanitizeNonNegativeFloat(subtree.optDouble("max_scroll_x", 0.0).toFloat())
+        viewportMaxScrollY = sanitizeNonNegativeFloat(subtree.optDouble("max_scroll_y", 0.0).toFloat())
 
         val nodesObj = subtree.optJSONObject("nodes") ?: return
         val rootIds = subtree.optJSONArray("root_ids") ?: JSONArray()
@@ -402,7 +421,9 @@ class AccessibleViewportView(
             null
         }
 
-        val boundsObj = raw.optJSONObject("window_bounds") ?: raw.optJSONObject("viewport_bounds")
+        // Prefer viewport-relative `viewport_bounds` over chrome-offset `window_bounds` because
+        // `computeNodeBoundsInScreen` adds this view's own `getLocationOnScreen` offset once.
+        val boundsObj = raw.optJSONObject("viewport_bounds") ?: raw.optJSONObject("window_bounds")
         val logicalBounds = boundsObj?.let {
             LogicalBounds(
                 x = it.optDouble("x", 0.0).toFloat(),
@@ -572,11 +593,16 @@ class AccessibleViewportView(
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val bounds = node.logicalBounds
         if (bounds != null && (bounds.width > 0f || bounds.height > 0f)) {
-            val left = screenLoc[0] + (bounds.x * density).roundToInt()
-            val top = screenLoc[1] + (bounds.y * density).roundToInt()
-            val right = left + (bounds.width * density).roundToInt().coerceAtLeast(1)
-            val bottom = top + (bounds.height * density).roundToInt().coerceAtLeast(1)
-            return Rect(left, top, right, bottom)
+            val px = computeScreenBoundsPx(
+                screenLoc[0],
+                screenLoc[1],
+                density,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height
+            )
+            return Rect(px[0], px[1], px[2], px[3])
         }
 
         // Deterministic fallback bounds inside this viewport view so TalkBack explore-by-touch
@@ -827,6 +853,24 @@ class AccessibleViewportView(
         parent?.requestSendAccessibilityEvent(this, event)
     }
 
+    private fun sendHostScrollEvent() {
+        val manager = accessibilityManager ?: return
+        if (!manager.isEnabled) return
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_SCROLLED).apply {
+            packageName = context.packageName
+            className = this@AccessibleViewportView.javaClass.name
+            setSource(this@AccessibleViewportView)
+            scrollX = (viewportScrollX * density).roundToInt()
+            scrollY = (viewportScrollY * density).roundToInt()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                maxScrollX = (viewportMaxScrollX * density).roundToInt()
+                maxScrollY = (viewportMaxScrollY * density).roundToInt()
+            }
+        }
+        parent?.requestSendAccessibilityEvent(this, event)
+    }
+
     private fun sendVirtualEvent(virtualViewId: Int, eventType: Int) {
         val manager = accessibilityManager ?: return
         if (!manager.isEnabled) return
@@ -881,6 +925,19 @@ class AccessibleViewportView(
                 info.contentDescription = viewportTitle
                 info.isEnabled = true
                 info.isFocusable = true
+                val scrollCaps = computeScrollCapabilities(
+                    viewportScrollX,
+                    viewportScrollY,
+                    viewportMaxScrollX,
+                    viewportMaxScrollY
+                )
+                info.isScrollable = scrollCaps.isScrollable
+                if (scrollCaps.canScrollForward) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+                }
+                if (scrollCaps.canScrollBackward) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                }
                 for (childId in rootVirtualIds) {
                     info.addChild(this@AccessibleViewportView, childId)
                 }
@@ -953,6 +1010,9 @@ class AccessibleViewportView(
             if (node.expanded == true && !node.disabled) {
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_COLLAPSE)
             }
+            if (!node.disabled && node.ffiNodeId >= VIEWPORT_NODE_ID_BASE) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN)
+            }
 
             for (childId in node.childVirtualIds) {
                 info.addChild(this@AccessibleViewportView, childId)
@@ -962,7 +1022,35 @@ class AccessibleViewportView(
 
         override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean {
             if (virtualViewId == HOST_VIEW_ID) {
-                return performAccessibilityAction(action, arguments)
+                val scrollCaps = computeScrollCapabilities(
+                    viewportScrollX,
+                    viewportScrollY,
+                    viewportMaxScrollX,
+                    viewportMaxScrollY
+                )
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                val pageStepDp = computePageStepDp(height, density)
+                return when (action) {
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> {
+                        if (!scrollCaps.canScrollForward) {
+                            false
+                        } else {
+                            onViewportScrolled(pageStepDp)
+                            sendHostScrollEvent()
+                            true
+                        }
+                    }
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> {
+                        if (!scrollCaps.canScrollBackward) {
+                            false
+                        } else {
+                            onViewportScrolled(-pageStepDp)
+                            sendHostScrollEvent()
+                            true
+                        }
+                    }
+                    else -> performAccessibilityAction(action, arguments)
+                }
             }
             val node = virtualNodes[virtualViewId] ?: return false
             if (node.disabled && action != AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS &&
@@ -1035,6 +1123,13 @@ class AccessibleViewportView(
                         action = BrowserFfiBridge.A11Y_ACTION_COLLAPSE
                     )
                 }
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id -> {
+                    sendHostScrollEvent()
+                    dispatchAccessibilityActionAsync(
+                        targetNodeId = node.ffiNodeId,
+                        action = BrowserFfiBridge.A11Y_ACTION_SCROLL_INTO_VIEW
+                    )
+                }
                 else -> false
             }
         }
@@ -1077,6 +1172,63 @@ class AccessibleViewportView(
         private const val SAFETY_PROMPT_ACTION_BASE = 1_000L
         private const val TAB_NODE_BASE = 1_000_000L
         private const val VIEWPORT_NODE_ID_BASE = 1L shl 32
+
+        internal data class ScrollCapabilities(
+            val isScrollable: Boolean,
+            val canScrollForward: Boolean,
+            val canScrollBackward: Boolean
+        )
+
+        internal fun sanitizeNonNegativeFloat(value: Float): Float =
+            if (value.isFinite() && value >= 0f) value else 0f
+
+        internal fun selectPreferredBounds(
+            viewportBounds: FloatArray?,
+            windowBounds: FloatArray?
+        ): FloatArray? = viewportBounds ?: windowBounds
+
+        internal fun computeScreenBoundsPx(
+            screenX: Int,
+            screenY: Int,
+            density: Float,
+            x: Float,
+            y: Float,
+            width: Float,
+            height: Float
+        ): IntArray {
+            val safeDensity = if (density.isFinite() && density >= 1f) density else 1f
+            val left = screenX + (x * safeDensity).roundToInt()
+            val top = screenY + (y * safeDensity).roundToInt()
+            val right = left + (width * safeDensity).roundToInt().coerceAtLeast(1)
+            val bottom = top + (height * safeDensity).roundToInt().coerceAtLeast(1)
+            return intArrayOf(left, top, right, bottom)
+        }
+
+        internal fun computeScrollCapabilities(
+            scrollX: Float,
+            scrollY: Float,
+            maxScrollX: Float,
+            maxScrollY: Float
+        ): ScrollCapabilities {
+            val sx = sanitizeNonNegativeFloat(scrollX)
+            val sy = sanitizeNonNegativeFloat(scrollY)
+            val maxX = sanitizeNonNegativeFloat(maxScrollX)
+            val maxY = sanitizeNonNegativeFloat(maxScrollY)
+            val isScrollable = maxX > 0f || maxY > 0f
+            val canScrollForward = sy < maxY || sx < maxX
+            val canScrollBackward = sy > 0f || sx > 0f
+            return ScrollCapabilities(
+                isScrollable = isScrollable,
+                canScrollForward = canScrollForward,
+                canScrollBackward = canScrollBackward
+            )
+        }
+
+        internal fun computePageStepDp(viewHeightPx: Int, density: Float): Float {
+            val safeDensity = if (density.isFinite() && density >= 1f) density else 1f
+            val heightDp = if (viewHeightPx > 0) viewHeightPx / safeDensity else 0f
+            return (heightDp * 0.8f).coerceAtLeast(160f)
+        }
 
         internal fun validatedRgbaByteCount(width: Int, height: Int, availableBytes: Int): Int? {
             if (width <= 0 || height <= 0 || availableBytes < 0) {

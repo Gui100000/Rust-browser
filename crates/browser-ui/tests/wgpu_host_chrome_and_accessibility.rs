@@ -1256,6 +1256,7 @@ mod gui_wgpu_tests {
             viewport_rect: None,
             scale_factor: 1.0,
             lang: "en-US".to_owned(),
+            ..Default::default()
         };
         shell.mount_viewport_accessibility(subtree);
 

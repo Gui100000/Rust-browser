@@ -335,6 +335,18 @@ pub struct ViewportAccessibilitySubtree {
     /// Display scale factor active when [`ViewportAccessibilityNode::window_bounds`] were computed.
     #[serde(default = "default_scale_factor")]
     pub scale_factor: f32,
+    /// Current horizontal scroll offset in logical CSS pixels.
+    #[serde(default)]
+    pub scroll_x: f32,
+    /// Current vertical scroll offset in logical CSS pixels.
+    #[serde(default)]
+    pub scroll_y: f32,
+    /// Maximum horizontal scroll offset in logical CSS pixels.
+    #[serde(default)]
+    pub max_scroll_x: f32,
+    /// Maximum vertical scroll offset in logical CSS pixels.
+    #[serde(default)]
+    pub max_scroll_y: f32,
     /// BCP 47 language tag for the viewport subtree.
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
@@ -351,18 +363,60 @@ impl Default for ViewportAccessibilitySubtree {
             focused_node_id: None,
             viewport_rect: None,
             scale_factor: 1.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            max_scroll_x: 0.0,
+            max_scroll_y: 0.0,
             lang: default_ui_language(),
         }
     }
 }
 
 impl ViewportAccessibilitySubtree {
+    /// Returns `true` when the document overflows the viewport along either axis.
+    #[must_use]
+    pub fn is_scrollable(&self) -> bool {
+        self.max_scroll_x > 0.0 || self.max_scroll_y > 0.0
+    }
+
     /// Recomputes window-coordinate bounding boxes for all nodes in this subtree from their
-    /// `viewport_bounds` using `layout.web_viewport_rect` and `layout.scale_metrics.scale_factor`.
+    /// `viewport_bounds` using `layout.web_viewport_rect` and `layout.scale_metrics.scale_factor`,
+    /// re-clamping stored scroll offsets when viewport dimensions change.
     pub fn translate_bounds(&mut self, layout: &ResponsiveLayout) {
+        let prev_rect = self.viewport_rect;
+        let prev_scroll_x = sanitize_finite(self.scroll_x).max(0.0);
+        let prev_scroll_y = sanitize_finite(self.scroll_y).max(0.0);
+        let mut max_scroll_x = sanitize_finite(self.max_scroll_x).max(0.0);
+        let mut max_scroll_y = sanitize_finite(self.max_scroll_y).max(0.0);
+
+        if let Some(old_rect) = prev_rect
+            && (old_rect.width != layout.web_viewport_rect.width
+                || old_rect.height != layout.web_viewport_rect.height)
+        {
+            let doc_width = old_rect.width as f32 + max_scroll_x;
+            let doc_height = old_rect.height as f32 + max_scroll_y;
+            max_scroll_x = (doc_width - layout.web_viewport_rect.width as f32).max(0.0);
+            max_scroll_y = (doc_height - layout.web_viewport_rect.height as f32).max(0.0);
+        }
+
+        let clamped_scroll_x = prev_scroll_x.min(max_scroll_x);
+        let clamped_scroll_y = prev_scroll_y.min(max_scroll_y);
+        let shift_x = prev_scroll_x - clamped_scroll_x;
+        let shift_y = prev_scroll_y - clamped_scroll_y;
+
+        self.max_scroll_x = max_scroll_x;
+        self.max_scroll_y = max_scroll_y;
+        self.scroll_x = clamped_scroll_x;
+        self.scroll_y = clamped_scroll_y;
         self.viewport_rect = Some(layout.web_viewport_rect);
         self.scale_factor = sanitize_finite(layout.scale_metrics.scale_factor).max(1.0);
         for node in self.nodes.values_mut() {
+            if let Some(bounds) = node.viewport_bounds.as_mut()
+                && (shift_x.abs() > f32::EPSILON || shift_y.abs() > f32::EPSILON)
+            {
+                bounds.x = sanitize_finite(bounds.x + shift_x);
+                bounds.y = sanitize_finite(bounds.y + shift_y);
+            }
             node.window_bounds = node
                 .viewport_bounds
                 .map(|bounds| bounds.translate_to_window(layout));

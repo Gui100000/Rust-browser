@@ -482,6 +482,7 @@ pub unsafe extern "C" fn browser_app_render_viewport_rgba(
                 current_metrics.scale_factor,
                 current_metrics.font_scale,
             );
+            handle_ref.app.sync_viewport_accessibility();
         }
 
         let (rendered_w, rendered_h, rgba) =
@@ -568,6 +569,7 @@ pub unsafe extern "C" fn browser_app_scroll_viewport(
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
         let (scroll_x, scroll_y) = handle_ref.app.web_engine_mut().scroll_by(delta_x, delta_y);
+        handle_ref.app.sync_viewport_accessibility();
 
         if !out_scroll_x.is_null() {
             // SAFETY: `out_scroll_x` was verified non-null and writable.

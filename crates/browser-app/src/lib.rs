@@ -102,6 +102,7 @@ use web_engine::{CookieJar, PureRustWebEngine};
 
 pub use accessibility_bridge::{
     map_aria_role_to_viewport_role, project_semantic_graph_to_viewport_subtree,
+    project_semantic_graph_to_viewport_subtree_with_scroll,
 };
 pub use action_log::ActionLogCommandOutcome;
 pub use agent_mcp::{AgentError, TabContextInspection, decode_base64_bounded, encode_base64};

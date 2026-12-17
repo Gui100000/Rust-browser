@@ -48,7 +48,7 @@ impl BrowserApp {
             || self.ui.viewport_accessibility().is_some()
     }
 
-    fn sync_viewport_accessibility_if_needed(&mut self) {
+    pub(crate) fn sync_viewport_accessibility_if_needed(&mut self) {
         if self.should_sync_viewport_accessibility() {
             self.sync_viewport_accessibility();
         }

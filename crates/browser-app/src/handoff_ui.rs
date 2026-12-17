@@ -91,6 +91,7 @@ impl BrowserApp {
         self.ui.update_settings(updated_settings);
         self.sync_web_engine_viewport_metrics();
         self.sync_web_engine_accessibility_media_preferences();
+        self.sync_viewport_accessibility_after_layout_or_media_change();
     }
 
     /// Returns the active [`MediaQueryContext`] synchronized with the live [`PureRustWebEngine`].
@@ -109,6 +110,7 @@ impl BrowserApp {
             current.prefers_contrast,
             current.prefers_reduced_motion,
         );
+        self.sync_viewport_accessibility_after_layout_or_media_change();
     }
 
     /// Updates all three WCAG 2.2 user media preferences (`prefers-color-scheme`,
@@ -136,6 +138,7 @@ impl BrowserApp {
             let updated_settings = GranularSettingsModel::from_config(&self.config);
             self.ui.update_settings(updated_settings);
         }
+        self.sync_viewport_accessibility_after_layout_or_media_change();
     }
 
     /// Forwards a UI [`InputEvent`] to [`HeadlessUiShell`], applies any returned
@@ -511,6 +514,7 @@ impl BrowserApp {
         self.orchestrator
             .set_sandbox_policy(self.sandbox_execution_policy());
         self.sync_web_engine_viewport_metrics();
+        self.sync_viewport_accessibility_after_layout_or_media_change();
         if self.config.execution_mode == ExecutionMode::Gui {
             let _ = self
                 .host_bridge
@@ -518,5 +522,16 @@ impl BrowserApp {
                     viewport: updated_layout.viewport,
                 });
         }
+    }
+
+    fn sync_viewport_accessibility_after_layout_or_media_change(&mut self) {
+        let engine_url = self.orchestrator.engine().current_url();
+        if let Some(mounted) = self.ui.viewport_accessibility()
+            && engine_url == "about:blank"
+            && mounted.url != "about:blank"
+        {
+            return;
+        }
+        self.sync_viewport_accessibility_if_needed();
     }
 }

@@ -23,7 +23,7 @@ mod url_util;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,10 @@ pub struct HttpRequest {
     /// Optional additional request headers.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Lowercase header names explicitly marked by the caller as sensitive credentials
+    /// to be stripped and zeroized on cross-origin redirects.
+    #[serde(default)]
+    pub sensitive_headers: BTreeSet<String>,
     /// Optional bounded request body bytes.
     #[serde(default)]
     pub body: Option<Vec<u8>>,
@@ -119,6 +123,7 @@ impl HttpRequest {
             method: HttpMethod::Get,
             url: url.into(),
             headers: BTreeMap::new(),
+            sensitive_headers: BTreeSet::new(),
             body: None,
         }
     }
@@ -130,6 +135,7 @@ impl HttpRequest {
             method: HttpMethod::Head,
             url: url.into(),
             headers: BTreeMap::new(),
+            sensitive_headers: BTreeSet::new(),
             body: None,
         }
     }
@@ -147,6 +153,7 @@ impl HttpRequest {
             method: HttpMethod::Post,
             url: url.into(),
             headers,
+            sensitive_headers: BTreeSet::new(),
             body: Some(body.into()),
         }
     }
@@ -164,6 +171,7 @@ impl HttpRequest {
             method: HttpMethod::Put,
             url: url.into(),
             headers,
+            sensitive_headers: BTreeSet::new(),
             body: Some(body.into()),
         }
     }
@@ -175,6 +183,7 @@ impl HttpRequest {
             method: HttpMethod::Delete,
             url: url.into(),
             headers: BTreeMap::new(),
+            sensitive_headers: BTreeSet::new(),
             body: None,
         }
     }
@@ -184,6 +193,27 @@ impl HttpRequest {
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name.into(), value.into());
         self
+    }
+
+    /// Inserts a sensitive request header (such as an API key or auth token), marks its name for
+    /// cross-origin redirect stripping and memory zeroization, and returns `self`.
+    #[must_use]
+    pub fn with_sensitive_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let header_name = name.into();
+        self.sensitive_headers
+            .insert(header_name.to_ascii_lowercase());
+        self.headers.insert(header_name, value.into());
+        self
+    }
+
+    /// Marks `name` (case-insensitively) as a sensitive credential header to be stripped and
+    /// zeroized on cross-origin redirects.
+    pub fn mark_header_sensitive(&mut self, name: &str) {
+        self.sensitive_headers.insert(name.to_ascii_lowercase());
     }
 
     /// Attaches a request body payload and returns `self`.

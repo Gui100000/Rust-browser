@@ -1628,3 +1628,185 @@ fn policy_block_https_downgrades_and_allowed_schemes_control_fetcher_redirects()
         assert!(!err.to_string().contains("SECRET"));
     }
 }
+
+#[test]
+fn strip_sensitive_headers_strips_api_keys_tokens_and_caller_marked_headers_case_insensitively() {
+    use std::collections::BTreeSet;
+
+    use super::client::{KNOWN_SENSITIVE_HEADERS, strip_sensitive_headers};
+
+    assert!(
+        KNOWN_SENSITIVE_HEADERS.windows(2).all(|w| w[0] < w[1]),
+        "KNOWN_SENSITIVE_HEADERS must be strictly sorted and deduplicated"
+    );
+
+    let mut headers = BTreeMap::from([
+        (
+            "Authorization".to_owned(),
+            "Bearer inert-canary-bearer".to_owned(),
+        ),
+        ("CoOkIe".to_owned(), "sid=inert-canary-cookie".to_owned()),
+        (
+            "Proxy-Authorization".to_owned(),
+            "Basic inert-canary-proxy".to_owned(),
+        ),
+        (
+            "X-Api-Key".to_owned(),
+            "inert-canary-x-api-key-1".to_owned(),
+        ),
+        (
+            "x-api-key".to_owned(),
+            "inert-canary-x-api-key-2".to_owned(),
+        ),
+        (
+            "X-API-KEY".to_owned(),
+            "inert-canary-x-api-key-3".to_owned(),
+        ),
+        ("API-Key".to_owned(), "inert-canary-api-key".to_owned()),
+        (
+            "X-Goog-Api-Key".to_owned(),
+            "inert-canary-goog-key".to_owned(),
+        ),
+        (
+            "X-Auth-Token".to_owned(),
+            "inert-canary-auth-token".to_owned(),
+        ),
+        (
+            "X-Access-Token".to_owned(),
+            "inert-canary-access-token".to_owned(),
+        ),
+        (
+            "X-Api-Token".to_owned(),
+            "inert-canary-api-token".to_owned(),
+        ),
+        (
+            "X-Csrf-Token".to_owned(),
+            "inert-canary-csrf-token".to_owned(),
+        ),
+        (
+            "X-Xsrf-Token".to_owned(),
+            "inert-canary-xsrf-token".to_owned(),
+        ),
+        (
+            "X-Custom-Provider-Secret".to_owned(),
+            "inert-canary-custom".to_owned(),
+        ),
+        // Explicitly marked sensitive by caller even though User-Agent is normally allowlisted.
+        ("User-Agent".to_owned(), "inert-custom-ua-token".to_owned()),
+        ("Accept".to_owned(), "application/json".to_owned()),
+        ("Accept-Language".to_owned(), "en-US".to_owned()),
+    ]);
+    let sensitive = BTreeSet::from([
+        "X-Custom-Provider-Secret".to_owned(),
+        "user-agent".to_owned(),
+    ]);
+
+    strip_sensitive_headers(&mut headers, &sensitive);
+
+    assert_eq!(headers.len(), 2, "remaining headers: {headers:?}");
+    assert_eq!(
+        headers.get("Accept").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        headers.get("Accept-Language").map(String::as_str),
+        Some("en-US")
+    );
+}
+
+#[test]
+fn cross_origin_302_and_307_redirects_strip_api_keys_and_custom_headers_while_preserving_accept() {
+    let (origin_b, handle_b) = spawn_mock_server(2, |req| {
+        let out = req.to_owned();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
+            out.len()
+        )
+        .into_bytes()
+    });
+
+    let origin_b_for_a = origin_b.clone();
+    let (origin_a, handle_a) = spawn_mock_server(4, move |req| {
+        let first_line = req.lines().next().unwrap_or("");
+        if first_line.starts_with("POST /r302 ") {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {origin_b_for_a}/sink302\r\nContent-Length: 0\r\n\r\n"
+            )
+            .into_bytes()
+        } else if first_line.starts_with("POST /r307 ") {
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {origin_b_for_a}/sink307\r\nContent-Length: 0\r\n\r\n"
+            )
+            .into_bytes()
+        } else if first_line.starts_with("GET /same-origin ") {
+            b"HTTP/1.1 302 Found\r\nLocation: /same-dest\r\nContent-Length: 0\r\n\r\n".to_vec()
+        } else {
+            let out = req.to_owned();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
+                out.len()
+            )
+            .into_bytes()
+        }
+    });
+
+    let fetcher = PureRustHttpFetcher::new()
+        .with_allow_loopback_for_tests(true)
+        .with_allow_cross_origin_body_redirects(true);
+
+    for path in ["/r302", "/r307"] {
+        let req = HttpRequest::post(
+            format!("{origin_a}{path}"),
+            "application/json",
+            b"{}".to_vec(),
+        )
+        .with_header("Accept", "application/json")
+        .with_header("Authorization", "Bearer inert-canary-bearer-456")
+        .with_header("x-api-key", "inert-canary-api-key-123")
+        .with_header("API-Key", "inert-canary-api-key-alt")
+        .with_header("X-Goog-Api-Key", "inert-canary-goog-key-789")
+        .with_sensitive_header("X-Custom-Auth", "inert-canary-custom-999");
+
+        let resp = fetcher
+            .fetch(&req)
+            .unwrap_or_else(|err| panic!("cross-origin {path} redirect should succeed: {err}"));
+        let wire = resp.body_text_lossy();
+        let lower = wire.to_ascii_lowercase();
+
+        for forbidden in [
+            "authorization:",
+            "x-api-key:",
+            "api-key:",
+            "x-goog-api-key:",
+            "x-custom-auth:",
+            "inert-canary-bearer-456",
+            "inert-canary-api-key-123",
+            "inert-canary-api-key-alt",
+            "inert-canary-goog-key-789",
+            "inert-canary-custom-999",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "{path} cross-origin redirect leaked `{forbidden}`:\n{wire}"
+            );
+        }
+        assert!(
+            lower.contains("accept: application/json"),
+            "{path} cross-origin redirect must preserve Accept header:\n{wire}"
+        );
+    }
+
+    // Same-origin redirects must continue preserving credentials and Accept.
+    let same_origin_req = HttpRequest::get(format!("{origin_a}/same-origin"))
+        .with_header("Accept", "application/json")
+        .with_sensitive_header("x-api-key", "inert-same-origin-key");
+    let same_resp = fetcher
+        .fetch(&same_origin_req)
+        .expect("same-origin redirect should succeed");
+    let same_wire = same_resp.body_text_lossy();
+    assert!(same_wire.contains("inert-same-origin-key"));
+    assert!(same_wire.contains("Accept: application/json"));
+
+    handle_a.join().expect("server A finished");
+    handle_b.join().expect("server B finished");
+}

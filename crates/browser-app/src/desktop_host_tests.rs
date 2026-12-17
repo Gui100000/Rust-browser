@@ -21,7 +21,7 @@ use browser_ui::{
 };
 use web_engine::{PreferredContrast, PreferredReducedMotion};
 
-use crate::desktop_host::{process_desktop_frame, sync_shell_from_app};
+use crate::desktop_host::{prepare_desktop_live_shell, process_desktop_frame, sync_shell_from_app};
 use crate::{AppHostTarget, BrowserApp};
 
 fn make_desktop_app_and_shell() -> (BrowserApp, HeadlessUiShell) {
@@ -1094,8 +1094,6 @@ fn desktop_gui_startup_and_process_frame_mount_and_update_viewport_accessibility
 
     use web_engine::InMemoryHttpFetcher;
 
-    use crate::desktop_host::prepare_desktop_live_shell;
-
     let fetcher = InMemoryHttpFetcher::new()
         .with_html(
             "https://start.example/home",
@@ -1198,7 +1196,7 @@ fn desktop_scroll_viewport_action_resyncs_viewport_accessibility_on_app_and_live
         .y;
 
     // Negative delta_y wheel event scrolls down (scroll_by(-delta_x, -delta_y)).
-    let outcome = process_desktop_frame(
+    process_desktop_frame(
         &mut app,
         &mut live_shell,
         &[ChromeRenderAction::ScrollViewport {
@@ -1207,7 +1205,12 @@ fn desktop_scroll_viewport_action_resyncs_viewport_accessibility_on_app_and_live
         }],
         None,
     );
-    assert!(outcome.viewport_changed);
+    assert!((app.web_engine().scroll_offset().1 - 150.0).abs() < 0.01);
+    let app_subtree = app
+        .ui()
+        .viewport_accessibility()
+        .expect("updated viewport subtree on app after scroll");
+    assert!((app_subtree.scroll_y - 150.0).abs() < 0.01);
     let after_subtree = live_shell
         .viewport_accessibility()
         .expect("updated viewport subtree after scroll");

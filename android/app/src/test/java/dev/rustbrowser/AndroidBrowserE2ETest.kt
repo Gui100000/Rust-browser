@@ -8,9 +8,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
+import android.view.inputmethod.EditorInfo
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -20,9 +20,7 @@ import java.io.File
  * End-to-end Android UI, Screenshot, Bounding-Box Overlap & Interactive Tap/Navigation test suite
  * driving the real [MainActivity] across Phone & Tablet form factors in Portrait & Landscape.
  *
- * All non-ignored tests pass 100% on `main` today. Currently-failing Priority #3 real-device bugs
- * are encoded as clearly documented `@Ignore("Priority #3 bug: ...")` reproducer tests so Priority
- * #3 PRs can un-ignore and fix them one by one.
+ * All Priority #3 Android E2E tests are active and passing on `main`.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -149,6 +147,53 @@ class AndroidBrowserE2ETest {
 
             val report = harness.auditLayout(captureBitmap = true)
             assertTrue("Omnibox flow layout audit failed:\n${report.formatViolations()}", report.passed)
+        }
+    }
+
+    @Test
+    fun omniboxRoutesMultiWordSearchAndBlocksDangerousSchemesFailClosed() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            // Multi-word search query with special characters via IME_ACTION_SEARCH
+            harness.activity.urlInput.requestFocus()
+            harness.activity.urlInput.setText("rust browser & android")
+            harness.activity.urlInput.onEditorAction(EditorInfo.IME_ACTION_SEARCH)
+            harness.settleAndLayout()
+
+            assertTrue(
+                "Raw multi-word query must be forwarded to bridge.submitOmniboxUrl",
+                harness.bridge.submittedOmniboxInputs.contains("rust browser & android")
+            )
+            assertEquals(
+                "https://www.google.com/search?q=rust%20browser%20%26%20android",
+                harness.activity.activeTabUrlForTesting
+            )
+            assertEquals(
+                "https://www.google.com/search?q=rust%20browser%20%26%20android",
+                harness.activity.urlInput.text.toString()
+            )
+
+            // Bare domain.tld normalizes to https://
+            harness.enterUrlAndSubmit("example.com/docs", useImeGo = false)
+            assertEquals("https://example.com/docs", harness.activity.activeTabUrlForTesting)
+
+            // Fail-closed blocked schemes must NOT navigate or rewrite to Google search
+            for (blocked in listOf(
+                "javascript:alert(1)",
+                "data:text/html,<h1>blocked</h1>",
+                "file:///etc/passwd"
+            )) {
+                harness.enterUrlAndSubmit(blocked, useImeGo = true)
+                assertEquals(
+                    "Blocked scheme '$blocked' must not change active tab URL",
+                    "https://example.com/docs",
+                    harness.activity.activeTabUrlForTesting
+                )
+                assertEquals(View.VISIBLE, harness.activity.statusBanner.visibility)
+                assertEquals(
+                    "This address was blocked for your safety.",
+                    harness.activity.statusBanner.text.toString()
+                )
+            }
         }
     }
 
@@ -323,7 +368,6 @@ class AndroidBrowserE2ETest {
         }
     }
 
-    @Ignore("Priority #3 bug: handleViewportTap passes syncUrlBar=false so tapping a webpage link leaves stale URL in focused urlInput")
     @Test
     fun priority3Repro_tappingWebpageLinkShouldSyncUrlBarEvenWhenOmniboxHasFocus() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
@@ -449,7 +493,6 @@ class AndroidBrowserE2ETest {
         }
     }
 
-    @Ignore("Priority #3 bug: closeActiveTab() does not reset or resync viewport zoom state when closing a zoomed tab")
     @Test
     fun priority3Repro_closingZoomedTabShouldResetOrResyncZoomToRemainingTab() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->

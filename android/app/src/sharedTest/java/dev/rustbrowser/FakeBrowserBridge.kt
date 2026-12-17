@@ -126,6 +126,12 @@ internal class FakeBrowserBridge : BrowserBridge {
     override fun openTab(url: String): Long = synchronized(lock) {
         if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER.toLong()
         val normalized = normalizeOmniboxInput(url)
+        if (normalized.isEmpty() || normalized.any { it.isISOControl() }) {
+            return -BrowserFfiBridge.FFI_ERR_INVALID_ARGUMENT.toLong()
+        }
+        if (isBlockedOmniboxScheme(normalized)) {
+            return -BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED.toLong()
+        }
         val id = nextTabId++
         tabs.add(
             TabRecord(
@@ -142,6 +148,12 @@ internal class FakeBrowserBridge : BrowserBridge {
     override fun navigateTab(tabId: Long, url: String): Int = synchronized(lock) {
         val tab = tabs.firstOrNull { it.id == tabId } ?: return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
         val normalized = normalizeOmniboxInput(url)
+        if (normalized.isEmpty() || normalized.any { it.isISOControl() }) {
+            return BrowserFfiBridge.FFI_ERR_INVALID_ARGUMENT
+        }
+        if (isBlockedOmniboxScheme(normalized)) {
+            return BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED
+        }
         while (tab.history.size > tab.historyIndex + 1) {
             tab.history.removeAt(tab.history.lastIndex)
         }
@@ -186,6 +198,12 @@ internal class FakeBrowserBridge : BrowserBridge {
         if (!initialized) return BrowserFfiBridge.FFI_ERR_NULL_POINTER
         submittedOmniboxInputs.add(rawUrl)
         val normalized = normalizeOmniboxInput(rawUrl)
+        if (normalized.isEmpty() || normalized.any { it.isISOControl() }) {
+            return BrowserFfiBridge.FFI_ERR_INVALID_ARGUMENT
+        }
+        if (isBlockedOmniboxScheme(normalized)) {
+            return BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED
+        }
         val active = activeTabLocked()
         if (active == null) {
             val id = nextTabId++
@@ -429,26 +447,11 @@ internal class FakeBrowserBridge : BrowserBridge {
 
     companion object {
         /**
-         * Normalizes exact URLs (`https://...`, `domain.tld`) vs bare search queries (`google`,
-         * `wikipedia`) into canonical URLs, matching the browser's omnibox contract.
+         * Normalizes exact URLs (`https://...`, `domain.tld`, `localhost:8080`) vs bare/multi-word
+         * search queries (`google`, `wikipedia`) into canonical URLs while preserving blocked
+         * schemes verbatim, matching Rust `BrowserApp::normalize_omnibox_url`.
          */
-        fun normalizeOmniboxInput(raw: String): String {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return "about:blank"
-            if (trimmed.startsWith("http://", ignoreCase = true) ||
-                trimmed.startsWith("https://", ignoreCase = true) ||
-                trimmed.startsWith("about:", ignoreCase = true)
-            ) {
-                return trimmed
-            }
-            val looksLikeHost = !trimmed.contains(' ') && trimmed.contains('.')
-            return if (looksLikeHost) {
-                "https://$trimmed"
-            } else {
-                val encoded = trimmed.replace(" ", "+")
-                "https://www.google.com/search?q=$encoded"
-            }
-        }
+        fun normalizeOmniboxInput(raw: String): String = normalizeOmniboxUrl(raw)
 
         private fun titleForUrl(url: String): String = when {
             url.contains("example.com") -> "Example Domain"

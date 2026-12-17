@@ -340,7 +340,10 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dpToPx(14), dpToPx(8), dpToPx(14), dpToPx(8))
             setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                if (actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_SEARCH
+                ) {
                     navigateToOmniboxUrl()
                     true
                 } else {
@@ -520,7 +523,7 @@ class MainActivity : Activity() {
                 val density = resources.displayMetrics.density.coerceAtLeast(1f)
                 viewportWidthDp = (widthPx / density).roundToInt().coerceAtLeast(160)
                 viewportHeightDp = (heightPx / density).roundToInt().coerceAtLeast(160)
-                scheduleViewportRefresh(null, showBanner = false)
+                scheduleViewportRefresh(null, showBanner = false, preserveExistingBanner = true)
             }
         )
         rootLayout.addView(
@@ -1229,9 +1232,17 @@ class MainActivity : Activity() {
     }
 
     private fun resetViewportZoomState() {
-        currentViewportZoom = 1.0f
+        syncViewportZoomState(1.0f)
+    }
+
+    private fun syncViewportZoomState(zoomFactor: Float) {
+        val clamped = AccessibleViewportView.clampViewportZoom(zoomFactor)
+        synchronized(viewportMotionLock) {
+            pendingZoomFactor = null
+        }
+        currentViewportZoom = clamped
         if (::viewportSurface.isInitialized) {
-            viewportSurface.setViewportZoom(1.0f)
+            viewportSurface.setViewportZoom(clamped)
         }
     }
 
@@ -1374,12 +1385,18 @@ class MainActivity : Activity() {
 
     private fun handleViewportTap(xDp: Float, yDp: Float) {
         if (!xDp.isFinite() || !yDp.isFinite()) return
+        val previousUrl = activeTabUrl
         runOnFfiThread {
             val outcomeJson = bridge.dispatchTouchTap(xDp, yDp, 0)
             val announcement = AccessibleViewportView.parseLiveAnnouncementFromOutcomeJson(outcomeJson)
             val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             val uiSnapshot = captureUiSnapshot()
+            val urlChanged = uiSnapshot.activeTabUrl.isNotEmpty() &&
+                uiSnapshot.activeTabUrl != previousUrl
             postToUi {
+                if (urlChanged || urlInput.hasFocus()) {
+                    hideSoftKeyboard()
+                }
                 viewportSurface.announceLiveRegion(announcement)
                 if (frame != null) {
                     viewportSurface.updateBitmapFrame(frame)
@@ -1389,13 +1406,17 @@ class MainActivity : Activity() {
                     eventMessage = null,
                     showBanner = false,
                     isError = false,
-                    syncUrlBar = false
+                    syncUrlBar = urlChanged
                 )
             }
         }
     }
 
-    private fun scheduleViewportRefresh(eventMessage: String?, showBanner: Boolean) {
+    private fun scheduleViewportRefresh(
+        eventMessage: String?,
+        showBanner: Boolean,
+        preserveExistingBanner: Boolean = false
+    ) {
         val geometry = captureViewportGeometry()
         runOnFfiThread {
             applyViewportGeometry(geometry)
@@ -1405,7 +1426,13 @@ class MainActivity : Activity() {
                 if (frame != null) {
                     viewportSurface.updateBitmapFrame(frame)
                 }
-                applyUiSnapshot(uiSnapshot, eventMessage = eventMessage, showBanner = showBanner, isError = false)
+                applyUiSnapshot(
+                    uiSnapshot,
+                    eventMessage = eventMessage,
+                    showBanner = showBanner,
+                    isError = false,
+                    preserveExistingBanner = preserveExistingBanner
+                )
             }
         }
     }
@@ -1552,6 +1579,7 @@ class MainActivity : Activity() {
             val uiSnapshot = captureUiSnapshot()
             postToUi {
                 if (status == BrowserFfiBridge.FFI_OK) {
+                    syncViewportZoomState(uiSnapshot.activeTabZoom)
                     viewportSurface.updateBitmapFrame(frame)
                 }
                 applyUiSnapshot(
@@ -1569,6 +1597,7 @@ class MainActivity : Activity() {
         val tabCount: Long,
         val activeTabId: Long,
         val activeTabUrl: String,
+        val activeTabZoom: Float,
         val canGoBack: Boolean,
         val canGoForward: Boolean,
         val isLoading: Boolean,
@@ -1584,6 +1613,7 @@ class MainActivity : Activity() {
         var count = 0L
         var resolvedActiveTabId = -1L
         var resolvedActiveUrl = ""
+        var resolvedActiveZoom = 1.0f
         var canGoBack = false
         var canGoForward = false
         var isLoading = false
@@ -1618,6 +1648,11 @@ class MainActivity : Activity() {
                 if (active != null) {
                     resolvedActiveTabId = active.optLong("id", -1L)
                     resolvedActiveUrl = active.optString("url", "")
+                    if (active.has("zoom")) {
+                        resolvedActiveZoom = AccessibleViewportView.clampViewportZoom(
+                            active.optDouble("zoom", 1.0).toFloat()
+                        )
+                    }
                 }
 
                 val handoffObj = root.optJSONObject("handoff")
@@ -1654,6 +1689,7 @@ class MainActivity : Activity() {
             tabCount = count,
             activeTabId = resolvedActiveTabId,
             activeTabUrl = resolvedActiveUrl,
+            activeTabZoom = resolvedActiveZoom,
             canGoBack = canGoBack,
             canGoForward = canGoForward,
             isLoading = isLoading,
@@ -1671,7 +1707,8 @@ class MainActivity : Activity() {
         eventMessage: String?,
         showBanner: Boolean,
         isError: Boolean,
-        syncUrlBar: Boolean = false
+        syncUrlBar: Boolean = false,
+        preserveExistingBanner: Boolean = false
     ) {
         activeTabId = snapshot.activeTabId
         activeTabUrl = snapshot.activeTabUrl
@@ -1706,7 +1743,7 @@ class MainActivity : Activity() {
 
         if (showBanner && !eventMessage.isNullOrBlank()) {
             showStatusBanner(eventMessage, isError = isError)
-        } else if (!isError) {
+        } else if (!isError && !preserveExistingBanner) {
             hideStatusBanner()
         }
 

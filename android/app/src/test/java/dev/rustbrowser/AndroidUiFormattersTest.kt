@@ -200,4 +200,66 @@ class AndroidUiFormattersTest {
         assertEquals("Open tab switcher, 1 open tab", formatTabCounterContentDescription(1L))
         assertEquals("Open tab switcher, 25 open tabs", formatTabCounterContentDescription(25L))
     }
+
+    @Test
+    fun normalizeOmniboxUrlRoutesSearchQueriesAndPreservesDirectUrlsAndBlockedSchemes() {
+        // Single-word and multi-word search queries route to RFC 3986 percent-encoded Google Search.
+        assertEquals(
+            "https://www.google.com/search?q=google",
+            normalizeOmniboxUrl("google")
+        )
+        assertEquals(
+            "https://www.google.com/search?q=wikipedia",
+            normalizeOmniboxUrl("  wikipedia  ")
+        )
+        assertEquals(
+            "https://www.google.com/search?q=rust%20browser%20android",
+            normalizeOmniboxUrl("rust browser android")
+        )
+        assertEquals(
+            "https://www.google.com/search?q=c%2B%2B%20%26%20rust%20100%25",
+            normalizeOmniboxUrl("c++ & rust 100%")
+        )
+        // Malformed dots or numeric-only TLDs route to search rather than invalid bare hosts.
+        assertEquals(
+            "https://www.google.com/search?q=foo..bar",
+            normalizeOmniboxUrl("foo..bar")
+        )
+        assertEquals(
+            "https://www.google.com/search?q=version.1",
+            normalizeOmniboxUrl("version.1")
+        )
+
+        // Direct URLs and explicit domain.tld / localhost / IP authorities.
+        assertEquals("https://rust-lang.org/learn", normalizeOmniboxUrl("https://rust-lang.org/learn"))
+        assertEquals("http://example.com/path", normalizeOmniboxUrl("http://example.com/path"))
+        assertEquals("about:blank", normalizeOmniboxUrl("about:blank"))
+        assertEquals("https://example.com", normalizeOmniboxUrl("example.com"))
+        assertEquals("https://sub.example.org:8443/api?q=1", normalizeOmniboxUrl("sub.example.org:8443/api?q=1"))
+        assertEquals("http://localhost:8080/health", normalizeOmniboxUrl("localhost:8080/health"))
+        assertEquals("http://127.0.0.1/status", normalizeOmniboxUrl("127.0.0.1/status"))
+        assertEquals("http://[::1]:8080", normalizeOmniboxUrl("[::1]:8080"))
+
+        // Fail-closed blocked schemes are preserved verbatim (never rewritten to Google search).
+        val blockedInputs = listOf(
+            "javascript:alert(1)",
+            "javascript: alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "file:///etc/passwd",
+            "vbscript:msgbox(1)"
+        )
+        for (blocked in blockedInputs) {
+            assertEquals(blocked, normalizeOmniboxUrl(blocked))
+            assertTrue("Expected $blocked to be classified as blocked scheme", isBlockedOmniboxScheme(blocked))
+        }
+
+        // Allowed schemes are not classified as blocked.
+        assertFalse(isBlockedOmniboxScheme("https://www.google.com/search?q=rust"))
+        assertFalse(isBlockedOmniboxScheme("http://localhost:8080"))
+        assertFalse(isBlockedOmniboxScheme("about:blank"))
+
+        // Empty and control-character inputs stay verbatim for fail-closed validation.
+        assertEquals("", normalizeOmniboxUrl("   "))
+        assertEquals("foo\nbar", normalizeOmniboxUrl("foo\nbar"))
+    }
 }

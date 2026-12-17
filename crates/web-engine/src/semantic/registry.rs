@@ -17,6 +17,7 @@ use super::{NodeId, SemanticGraph};
 pub struct NodeIdRegistry {
     next_id: u64,
     dom_to_semantic: BTreeMap<DomNodeId, NodeId>,
+    semantic_to_dom: BTreeMap<NodeId, DomNodeId>,
     by_html_id: BTreeMap<String, NodeId>,
     by_test_id: BTreeMap<String, NodeId>,
     by_exact_signature: BTreeMap<(Option<NodeId>, &'static str, String, usize), NodeId>,
@@ -42,20 +43,81 @@ impl NodeIdRegistry {
         reg
     }
 
+    /// Seeds a [`NodeIdRegistry`] from an existing [`SemanticGraph`] and its exact
+    /// [`NodeId`] -> [`DomNodeId`] extraction map.
+    #[must_use]
+    pub fn from_graph_with_dom_map(
+        graph: &SemanticGraph,
+        extracted_to_dom: &BTreeMap<NodeId, DomNodeId>,
+    ) -> Self {
+        let mut reg = Self::from_graph(graph);
+        for (&node_id, &dom_id) in extracted_to_dom {
+            reg.bind_dom_node_to_id(dom_id, node_id);
+        }
+        reg
+    }
+
     /// Binds a [`DomNodeId`] handle to a persistent [`NodeId`], allocating a new monotonic ID if unseen.
     pub fn bind_dom_node(&mut self, dom_id: DomNodeId) -> NodeId {
         if let Some(&existing) = self.dom_to_semantic.get(&dom_id) {
             return existing;
         }
         let assigned = self.allocate_id();
-        self.dom_to_semantic.insert(dom_id, assigned);
+        self.bind_dom_node_to_id(dom_id, assigned);
         assigned
+    }
+
+    /// Explicitly binds a [`DomNodeId`] and [`NodeId`] bidirectionally, cleaning up any stale
+    /// prior association on either side and advancing the monotonic allocator past `node_id`.
+    pub fn bind_dom_node_to_id(&mut self, dom_id: DomNodeId, node_id: NodeId) {
+        if let Some(prev_semantic) = self.dom_to_semantic.insert(dom_id, node_id)
+            && prev_semantic != node_id
+        {
+            self.semantic_to_dom.remove(&prev_semantic);
+        }
+        if let Some(prev_dom) = self.semantic_to_dom.insert(node_id, dom_id)
+            && prev_dom != dom_id
+        {
+            self.dom_to_semantic.remove(&prev_dom);
+        }
+        if node_id.0 >= self.next_id {
+            self.next_id = node_id.0.saturating_add(1);
+        }
+    }
+
+    /// Removes any bidirectional binding associated with `dom_id`, returning its prior [`NodeId`].
+    pub fn unbind_dom_node(&mut self, dom_id: DomNodeId) -> Option<NodeId> {
+        let semantic_id = self.dom_to_semantic.remove(&dom_id)?;
+        self.semantic_to_dom.remove(&semantic_id);
+        Some(semantic_id)
+    }
+
+    /// Removes any bidirectional binding associated with `node_id`, returning its prior [`DomNodeId`].
+    pub fn unbind_semantic_node(&mut self, node_id: NodeId) -> Option<DomNodeId> {
+        let dom_id = self.semantic_to_dom.remove(&node_id)?;
+        self.dom_to_semantic.remove(&dom_id);
+        Some(dom_id)
+    }
+
+    /// Clears all `DomNodeId <-> NodeId` bindings while retaining semantic reconciliation indices.
+    ///
+    /// Call this before reconciling a freshly parsed [`crate::dom::DomDocument`] on a same-URL
+    /// reload where arena indices may have shifted.
+    pub fn clear_dom_bindings(&mut self) {
+        self.dom_to_semantic.clear();
+        self.semantic_to_dom.clear();
     }
 
     /// Returns the persistent [`NodeId`] bound to `dom_id`, if any.
     #[must_use]
     pub fn lookup_dom_node(&self, dom_id: DomNodeId) -> Option<NodeId> {
         self.dom_to_semantic.get(&dom_id).copied()
+    }
+
+    /// Returns the [`DomNodeId`] bound to `node_id`, if any.
+    #[must_use]
+    pub fn lookup_semantic_node(&self, node_id: NodeId) -> Option<DomNodeId> {
+        self.semantic_to_dom.get(&node_id).copied()
     }
 
     fn allocate_id(&mut self) -> NodeId {
@@ -118,12 +180,29 @@ impl NodeIdRegistry {
     /// returning a remapped graph with stable [`NodeId`] values and updating this registry.
     #[must_use]
     pub fn reconcile_graph(&mut self, extracted: &SemanticGraph) -> SemanticGraph {
+        let empty_dom_map = BTreeMap::new();
+        self.reconcile_graph_with_dom_map(extracted, &empty_dom_map)
+    }
+
+    /// Reconciles a freshly extracted [`SemanticGraph`] together with its [`NodeId`] -> [`DomNodeId`]
+    /// map, matching existing [`DomNodeId`] bindings first so mutated, reparented, or unhidden DOM
+    /// nodes always retain their original [`NodeId`].
+    #[must_use]
+    pub fn reconcile_graph_with_dom_map(
+        &mut self,
+        extracted: &SemanticGraph,
+        extracted_to_dom: &BTreeMap<NodeId, DomNodeId>,
+    ) -> SemanticGraph {
         if self.by_html_id.is_empty()
             && self.by_test_id.is_empty()
             && self.by_exact_signature.is_empty()
             && self.by_positional_signature.is_empty()
+            && self.dom_to_semantic.is_empty()
         {
             self.index_graph(extracted);
+            for (&node_id, &dom_id) in extracted_to_dom {
+                self.bind_dom_node_to_id(dom_id, node_id);
+            }
             return extracted.clone();
         }
 
@@ -174,8 +253,23 @@ impl NodeIdRegistry {
         let mut mapping: BTreeMap<NodeId, NodeId> = BTreeMap::new();
         let mut claimed: HashSet<NodeId> = HashSet::with_capacity(extracted.nodes.len());
 
+        // Pass 0: Exact DomNodeId match for in-place mutations and layout/media recomputes.
+        if !extracted_to_dom.is_empty() && !self.dom_to_semantic.is_empty() {
+            for &old_id in &ordered_ids {
+                if let Some(&dom_id) = extracted_to_dom.get(&old_id)
+                    && let Some(&prev_id) = self.dom_to_semantic.get(&dom_id)
+                    && claimed.insert(prev_id)
+                {
+                    mapping.insert(old_id, prev_id);
+                }
+            }
+        }
+
         // Pass 1: Match by stable HTML `id`.
         for &old_id in &ordered_ids {
+            if mapping.contains_key(&old_id) {
+                continue;
+            }
             if let Some(node) = extracted.nodes.get(&old_id)
                 && let Some(html_id) = node.attributes.get("id").filter(|s| !s.trim().is_empty())
                 && let Some(&prev_id) = self.by_html_id.get(html_id)
@@ -277,7 +371,9 @@ impl NodeIdRegistry {
             .and_then(|id| mapping.get(&id).copied());
 
         for (&old_id, node) in &extracted.nodes {
-            let new_id = mapping[&old_id];
+            let Some(&new_id) = mapping.get(&old_id) else {
+                continue;
+            };
             let mut remapped = node.clone();
             remapped.id = new_id;
             remapped.children = node
@@ -288,6 +384,9 @@ impl NodeIdRegistry {
             reconciled.nodes.insert(new_id, remapped);
             if let Some(&style) = extracted.visual_style(old_id) {
                 reconciled.set_visual_style(new_id, style);
+            }
+            if let Some(&dom_id) = extracted_to_dom.get(&old_id) {
+                self.bind_dom_node_to_id(dom_id, new_id);
             }
         }
         reconciled.rebuild_hash_cache();

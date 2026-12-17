@@ -5,6 +5,7 @@
 
 mod css;
 mod media;
+mod mutation;
 mod parser;
 mod style;
 mod values;
@@ -26,6 +27,7 @@ pub use self::media::{
     MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation, MediaQueryContext,
     PreferredColorScheme, PreferredContrast, PreferredReducedMotion, evaluate_media_query_list,
 };
+pub use self::mutation::{apply_dom_mutation, apply_dom_mutations};
 pub use self::style::{
     ComputedStyle, CssDisplay, CssRule, CssTextAlign, CssWhiteSpace, DEFAULT_FONT_WEIGHT,
     DEFAULT_OPACITY, NodeVisualStyle,

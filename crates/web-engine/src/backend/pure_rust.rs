@@ -6,7 +6,7 @@ use crate::capture::{
 use crate::diagnostics::{CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity};
 use crate::dom::{
     DEFAULT_ROOT_FONT_SIZE_PX, DomDocument, MediaOrientation, MediaQueryContext,
-    PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, apply_dom_mutations,
 };
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
@@ -17,6 +17,7 @@ use crate::recorder::{
 use crate::render::{CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderedFrame, ScreenshotRenderer};
 use crate::semantic::{
     NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_from_dom,
+    extract_semantic_graph_with_dom_map,
 };
 use crate::translation::{
     AgentTranslationOverride, TranslatedPageResult, TranslationAudience,
@@ -103,8 +104,8 @@ impl PureRustWebEngine {
             &media_query_context,
         );
         let bounds = compute_layout_with_scale(&dom, viewport);
-        let graph = extract_semantic_graph_from_dom("about:blank", &dom, &bounds);
-        let node_id_registry = NodeIdRegistry::from_graph(&graph);
+        let (graph, dom_map) = extract_semantic_graph_with_dom_map("about:blank", &dom, &bounds);
+        let node_id_registry = NodeIdRegistry::from_graph_with_dom_map(&graph, &dom_map);
 
         #[cfg(feature = "wasmi")]
         let wasm_runtime: Box<dyn WasmRuntime> = Box::new(WasmiRuntime::new());
@@ -447,8 +448,11 @@ impl PureRustWebEngine {
         self.dom
             .compute_styles_with_media(&self.media_query_context);
         let bounds = compute_layout_with_scale(&self.dom, self.viewport_metrics());
-        let extracted = extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
-        self.graph = self.node_id_registry.reconcile_graph(&extracted);
+        let (extracted, dom_map) =
+            extract_semantic_graph_with_dom_map(&self.url, &self.dom, &bounds);
+        self.graph = self
+            .node_id_registry
+            .reconcile_graph_with_dom_map(&extracted, &dom_map);
         self.dom_revision = self.dom_revision.wrapping_add(1);
     }
 
@@ -489,11 +493,13 @@ impl PureRustWebEngine {
         let dom = DomDocument::parse_html_with_media(html, &self.media_query_context);
         let diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
         let bounds = compute_layout_with_scale(&dom, self.viewport_metrics());
-        let extracted = extract_semantic_graph_from_dom(url, &dom, &bounds);
+        let (extracted, dom_map) = extract_semantic_graph_with_dom_map(url, &dom, &bounds);
         let graph = if same_url {
-            self.node_id_registry.reconcile_graph(&extracted)
+            self.node_id_registry.clear_dom_bindings();
+            self.node_id_registry
+                .reconcile_graph_with_dom_map(&extracted, &dom_map)
         } else {
-            self.node_id_registry = NodeIdRegistry::from_graph(&extracted);
+            self.node_id_registry = NodeIdRegistry::from_graph_with_dom_map(&extracted, &dom_map);
             extracted
         };
 
@@ -508,15 +514,16 @@ impl PureRustWebEngine {
     }
 
     /// Flushes all pending [`DomMutation`] entries from the internal [`InMemoryMutationJournal`]
-    /// into the active [`SemanticGraph`] and recomputes dirty ancestor Merkle hashes.
+    /// into the active [`DomDocument`] and eagerly recomputes CSS styles, layout bounds, and the
+    /// reconciled [`SemanticGraph`] once per non-empty batch.
     pub fn flush_mutations(&mut self) -> usize {
         let pending = self.mutation_journal.drain();
         if pending.is_empty() {
             return 0;
         }
-        let applied = self.graph.apply_mutations(&pending);
+        let applied = apply_dom_mutations(&mut self.dom, &mut self.node_id_registry, &pending);
         if applied > 0 {
-            self.dom_revision = self.dom_revision.wrapping_add(1);
+            self.recompute_styles_layout_and_graph();
         }
         applied
     }

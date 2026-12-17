@@ -22,7 +22,7 @@ pub use self::aria::{
     VolatilityFilter,
 };
 pub use self::diff::SemanticDiff;
-pub use self::extract::extract_semantic_graph_from_dom;
+pub use self::extract::{extract_semantic_graph_from_dom, extract_semantic_graph_with_dom_map};
 pub use self::registry::NodeIdRegistry;
 
 /// Filter & token-budget policy for extracting compact LLM-ready views of a [`SemanticGraph`].

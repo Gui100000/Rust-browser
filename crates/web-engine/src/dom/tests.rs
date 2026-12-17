@@ -690,3 +690,203 @@ fn clamp_css_delimiter_nesting_bounds_deep_delimiters_and_preserves_strings_comm
     let decls = parse_css_declarations(&escaped_utf8);
     assert!(decls.iter().any(|(k, v)| k == "color" && v == "#abcdef"));
 }
+
+#[test]
+fn apply_dom_mutations_handles_all_five_variants_and_preserves_raw_whitespace() {
+    use crate::backend::DomMutation;
+    use crate::layout::LayoutBoundsMap;
+    use crate::semantic::{
+        AriaRole, NodeId, NodeIdRegistry, SemanticNode, extract_semantic_graph_with_dom_map,
+    };
+
+    let mut doc = DomDocument::parse_html(
+        r#"<html><body><main id="root-main"><pre id="code">old</pre><section id="target"></section></main></body></html>"#,
+    );
+    let (graph, dom_map) =
+        extract_semantic_graph_with_dom_map("https://example.org", &doc, &LayoutBoundsMap::new());
+    let mut registry = NodeIdRegistry::from_graph_with_dom_map(&graph, &dom_map);
+
+    let main_id = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("root-main"))
+        .expect("main should exist")
+        .id;
+    let code_id = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("code"))
+        .expect("code should exist")
+        .id;
+    let target_id = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("target"))
+        .expect("target should exist")
+        .id;
+
+    let mut inserted = SemanticNode::new(NodeId(100), AriaRole::Button, "Launch");
+    inserted
+        .attributes
+        .insert("id".to_owned(), "launch-btn".to_owned());
+
+    let applied = apply_dom_mutations(
+        &mut doc,
+        &mut registry,
+        &[
+            DomMutation::SetText {
+                node_id: code_id,
+                text: "    fn main() {\n\tprintln!(\"hi\");\n    }".to_owned(),
+            },
+            DomMutation::SetAttribute {
+                node_id: code_id,
+                name: "ARIA-LABEL".to_owned(),
+                value: Some("Snippet".to_owned()),
+            },
+            DomMutation::InsertNode {
+                parent_id: Some(main_id),
+                index: Some(0),
+                node: inserted,
+            },
+            DomMutation::MoveNode {
+                node_id: NodeId(100),
+                new_parent_id: target_id,
+                index: Some(0),
+            },
+        ],
+    );
+    assert_eq!(applied, 4);
+
+    let code_dom_id = registry
+        .lookup_semantic_node(code_id)
+        .expect("code dom binding should exist");
+    assert_eq!(
+        doc.select_subtree_exact_text(code_dom_id).as_deref(),
+        Some("    fn main() {\n\tprintln!(\"hi\");\n    }")
+    );
+    let Some(DomNodeData::Element(code_el)) = doc.node(code_dom_id).map(|n| &n.data) else {
+        panic!("expected element node for code");
+    };
+    assert_eq!(code_el.attr("aria-label"), Some("Snippet"));
+
+    let inserted_dom_id = registry
+        .lookup_semantic_node(NodeId(100))
+        .expect("inserted node should be bound");
+    let target_dom_id = registry
+        .lookup_semantic_node(target_id)
+        .expect("target dom binding should exist");
+    assert_eq!(
+        doc.node(inserted_dom_id).and_then(|n| n.parent),
+        Some(target_dom_id)
+    );
+    assert_eq!(
+        doc.node(target_dom_id).and_then(|n| n.children.first()),
+        Some(&inserted_dom_id)
+    );
+
+    // RemoveNode detaches the subtree and unbinds its NodeId.
+    assert!(apply_dom_mutation(
+        &mut doc,
+        &mut registry,
+        &DomMutation::RemoveNode {
+            node_id: NodeId(100),
+        },
+    ));
+    assert!(registry.lookup_semantic_node(NodeId(100)).is_none());
+    assert!(registry.lookup_dom_node(inserted_dom_id).is_none());
+    assert!(
+        !doc.node(target_dom_id)
+            .expect("target exists")
+            .children
+            .contains(&inserted_dom_id)
+    );
+}
+
+#[test]
+fn apply_dom_mutation_rejects_move_cycles_and_enforces_max_dom_depth() {
+    use crate::backend::DomMutation;
+    use crate::layout::LayoutBoundsMap;
+    use crate::semantic::{
+        AriaRole, NodeId, NodeIdRegistry, SemanticNode, extract_semantic_graph_with_dom_map,
+    };
+
+    let mut doc = DomDocument::parse_html(
+        r#"<html><body><section id="outer"><section id="inner"><button id="leaf">Leaf</button></section></section></body></html>"#,
+    );
+    let (graph, dom_map) =
+        extract_semantic_graph_with_dom_map("https://example.org", &doc, &LayoutBoundsMap::new());
+    let mut registry = NodeIdRegistry::from_graph_with_dom_map(&graph, &dom_map);
+
+    let outer_id = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("outer"))
+        .expect("outer should exist")
+        .id;
+    let inner_id = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("inner"))
+        .expect("inner should exist")
+        .id;
+    let leaf_id = graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("leaf"))
+        .expect("leaf should exist")
+        .id;
+
+    // Self-move and ancestor-into-descendant cycles must be rejected.
+    assert!(!apply_dom_mutation(
+        &mut doc,
+        &mut registry,
+        &DomMutation::MoveNode {
+            node_id: outer_id,
+            new_parent_id: outer_id,
+            index: None,
+        },
+    ));
+    assert!(!apply_dom_mutation(
+        &mut doc,
+        &mut registry,
+        &DomMutation::MoveNode {
+            node_id: outer_id,
+            new_parent_id: inner_id,
+            index: None,
+        },
+    ));
+    assert!(!apply_dom_mutation(
+        &mut doc,
+        &mut registry,
+        &DomMutation::MoveNode {
+            node_id: outer_id,
+            new_parent_id: leaf_id,
+            index: None,
+        },
+    ));
+
+    // Inserting past MAX_DOM_DEPTH must fail cleanly without panicking.
+    let mut parent = leaf_id;
+    let mut rejected_at_depth_limit = false;
+    for offset in 0..=(MAX_DOM_DEPTH + 4) {
+        let child_id = NodeId(1000 + offset as u64);
+        let ok = apply_dom_mutation(
+            &mut doc,
+            &mut registry,
+            &DomMutation::InsertNode {
+                parent_id: Some(parent),
+                index: None,
+                node: SemanticNode::new(child_id, AriaRole::Region, ""),
+            },
+        );
+        if !ok {
+            rejected_at_depth_limit = true;
+            break;
+        }
+        parent = child_id;
+    }
+    assert!(
+        rejected_at_depth_limit,
+        "InsertNode must reject insertions once MAX_DOM_DEPTH is reached"
+    );
+}

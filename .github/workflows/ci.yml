@@ -215,9 +215,17 @@ jobs:
           fi
 
   mobile-and-arm64-check:
-    name: Mobile & ARM64 Cross-Check (All 8 Targets)
+    name: Mobile & ARM64 Cross-Check (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: aarch64-apple-ios
+            targets: aarch64-apple-ios
+          - group: android-and-other-targets
+            targets: aarch64-linux-android, armv7-linux-androideabi, aarch64-apple-ios-sim, x86_64-apple-ios, aarch64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-apple-darwin
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -225,20 +233,17 @@ jobs:
       - name: Setup pinned Rust toolchain with mobile & ARM64 targets
         uses: ./.github/actions/setup-rust
         with:
-          targets: aarch64-linux-android, armv7-linux-androideabi, aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios, aarch64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-apple-darwin
+          targets: ${{ matrix.targets }}
 
-      - name: Cross-check browser-app and browser-app-ffi across all 8 targets
+      - name: Cross-check browser-app and browser-app-ffi (${{ matrix.group }})
+        env:
+          TARGET_LIST: ${{ matrix.targets }}
         run: |
           set -euo pipefail
-          for TARGET in \
-            aarch64-linux-android \
-            armv7-linux-androideabi \
-            aarch64-apple-ios \
-            aarch64-apple-ios-sim \
-            x86_64-apple-ios \
-            aarch64-unknown-linux-gnu \
-            aarch64-pc-windows-msvc \
-            x86_64-apple-darwin; do
+          IFS=',' read -ra TARGETS <<< "${TARGET_LIST}"
+          for RAW_TARGET in "${TARGETS[@]}"; do
+            TARGET="${RAW_TARGET// /}"
+            [ -z "${TARGET}" ] && continue
             echo "::group::Cross-check ${TARGET}"
             cargo check -p browser-app -p browser-app-ffi --no-default-features --target "$TARGET"
             if [ "$TARGET" = "aarch64-linux-android" ]; then

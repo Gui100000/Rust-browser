@@ -185,4 +185,19 @@ class AndroidUiFormattersTest {
             standard.minWidthDp() >= 48f
         )
     }
+
+    @Test
+    fun tabCounterLabelFormatsSingleMultiDigitAnd99PlusWithoutTruncation() {
+        assertEquals("Tabs (0)", formatTabCounterLabel(-3L))
+        assertEquals("Tabs (1)", formatTabCounterLabel(1L))
+        assertEquals("Tabs (10)", formatTabCounterLabel(10L))
+        assertEquals("Tabs (11)", formatTabCounterLabel(11L))
+        assertEquals("Tabs (25)", formatTabCounterLabel(25L))
+        assertEquals("Tabs (99)", formatTabCounterLabel(99L))
+        assertEquals("Tabs (99+)", formatTabCounterLabel(100L))
+        assertEquals("Tabs (99+)", formatTabCounterLabel(250L))
+
+        assertEquals("Open tab switcher, 1 open tab", formatTabCounterContentDescription(1L))
+        assertEquals("Open tab switcher, 25 open tabs", formatTabCounterContentDescription(25L))
+    }
 }

@@ -13,12 +13,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{EngineError, WebEngineError};
-use crate::net::{HttpFetcher, HttpRequest, redact_url_for_error};
+use crate::net::{HttpFetcher, HttpRequest, HttpScheme, ParsedHttpUrl, redact_url_for_error};
 
 use super::json_codec::{JsonValue, parse_json, push_json_string};
 use super::language::{detect_language_heuristic, resolve_source_language};
@@ -680,19 +681,28 @@ impl PageTranslator for FallbackPageTranslator {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn validate_endpoint_scheme(endpoint_url: &str, allow_http: bool) -> Result<(), WebEngineError> {
-    let trimmed = endpoint_url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Ok(());
+    let redacted = redact_url_for_error(endpoint_url);
+    let parsed = ParsedHttpUrl::parse(endpoint_url).map_err(|_| {
+        EngineError::TranslationError(format!(
+            "translation provider endpoint must be a valid https:// URL ({redacted})"
+        ))
+    })?;
+
+    match parsed.scheme {
+        HttpScheme::Https => Ok(()),
+        HttpScheme::Http if allow_http && is_loopback_host(&parsed.host) => Ok(()),
+        HttpScheme::Http if allow_http => Err(EngineError::TranslationError(format!(
+            "translation provider http:// endpoint is only allowed for loopback hosts; use https:// ({redacted})"
+        ))),
+        HttpScheme::Http => Err(EngineError::TranslationError(format!(
+            "translation provider endpoint must use https:// ({redacted})"
+        ))),
     }
-    if allow_http && lower.starts_with("http://") {
-        return Ok(());
-    }
-    Err(EngineError::TranslationError(format!(
-        "translation provider endpoint must use https:// ({})",
-        redact_url_for_error(trimmed)
-    )))
 }
 
 fn execute_authenticated_json_post(

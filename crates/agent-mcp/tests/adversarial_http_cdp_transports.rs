@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agent_mcp::cdp_server::{WsOpcode, compute_websocket_accept};
+use agent_mcp::cdp_server::{DEFAULT_MAX_WS_FRAGMENTS, WsOpcode, compute_websocket_accept};
 use agent_mcp::http_transport::{MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADERS};
 use agent_mcp::{
     CDP_PROTOCOL_VERSION, CdpServer, CdpServerConfig, CdpServerError, HttpTransportError,
@@ -1234,6 +1234,169 @@ fn cdp_rfc6455_framing_security_unmasked_oversized_and_control_frames() {
         assert_eq!(resp["result"]["protocolVersion"], CDP_PROTOCOL_VERSION);
 
         ws_send_masked_frame(&mut ws, true, WsOpcode::Close, &1000u16.to_be_bytes());
+        assert_eq!(ws_read_close_code(&mut ws), 1000);
+    }
+}
+
+#[test]
+fn cdp_ws_stateful_reader_mid_frame_delays_interleaved_controls_and_floods() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+    let handle = CdpServer::bind(
+        Arc::clone(&orch),
+        CdpServerConfig::default().with_max_frame_bytes(1024),
+    )
+    .expect("bind loopback CDP");
+    let addr = handle.local_addr();
+
+    // Helper to encode a masked client frame into raw bytes without sending.
+    let encode_masked = |fin: bool, opcode: WsOpcode, payload: &[u8]| -> Vec<u8> {
+        let mask = [0x37, 0xFA, 0x21, 0x3D];
+        let mut frame = Vec::new();
+        frame.push((if fin { 0x80 } else { 0x00 }) | opcode.as_byte());
+        frame.push(0x80 | (payload.len() as u8));
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        frame
+    };
+
+    // 1. Mid-frame delays exceeding the 200ms poll slice must NOT desync the connection.
+    {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        let cmd = br#"{"id":101,"method":"Browser.getVersion"}"#;
+        let wire = encode_masked(true, WsOpcode::Text, cmd);
+
+        // Send only 1 byte of the 2-byte header, sleep > 200ms, then 4 more bytes (splitting mask),
+        // sleep > 200ms, then the rest of the frame.
+        ws.write_all(&wire[..1]).expect("write first header byte");
+        ws.flush().expect("flush first byte");
+        thread::sleep(Duration::from_millis(260));
+
+        ws.write_all(&wire[1..5]).expect("write partial mask bytes");
+        ws.flush().expect("flush partial mask");
+        thread::sleep(Duration::from_millis(260));
+
+        ws.write_all(&wire[5..]).expect("write remaining payload");
+        ws.flush().expect("flush remaining payload");
+
+        let (opcode, payload) = ws_read_server_frame(&mut ws);
+        assert_eq!(opcode, WsOpcode::Text.as_byte());
+        let resp: Value = serde_json::from_slice(&payload).expect("valid JSON response");
+        assert_eq!(resp["id"], 101);
+        assert_eq!(resp["result"]["protocolVersion"], CDP_PROTOCOL_VERSION);
+
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Close, &1000u16.to_be_bytes());
+        assert_eq!(ws_read_close_code(&mut ws), 1000);
+    }
+
+    // 2. Interleaved Ping/Pong control frames + timeout during a fragmented Text message must
+    //    echo Pong and preserve all in-flight fragments until the final Continuation arrives.
+    {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        ws_send_masked_frame(&mut ws, false, WsOpcode::Text, br#"{"id":102,"#);
+        thread::sleep(Duration::from_millis(250));
+
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Ping, b"mid-frag-ping");
+        let (pong_op, pong_payload) = ws_read_server_frame(&mut ws);
+        assert_eq!(pong_op, WsOpcode::Pong.as_byte());
+        assert_eq!(pong_payload, b"mid-frag-ping");
+
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Pong, b"unsolicited-mid-frag");
+        ws_send_masked_frame(
+            &mut ws,
+            true,
+            WsOpcode::Continuation,
+            br#""method":"Browser.getVersion"}"#,
+        );
+
+        let (opcode, payload) = ws_read_server_frame(&mut ws);
+        assert_eq!(opcode, WsOpcode::Text.as_byte());
+        let resp: Value = serde_json::from_slice(&payload).expect("valid JSON response");
+        assert_eq!(resp["id"], 102);
+        assert_eq!(resp["result"]["protocolVersion"], CDP_PROTOCOL_VERSION);
+
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Close, &[]);
+        assert_eq!(ws_read_close_code(&mut ws), 1000);
+    }
+
+    // 3. Zero-byte continuation flood exceeding DEFAULT_MAX_WS_FRAGMENTS closes with 1009.
+    {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        ws_send_masked_frame(&mut ws, false, WsOpcode::Text, b"");
+        for _ in 0..DEFAULT_MAX_WS_FRAGMENTS {
+            ws_send_masked_frame(&mut ws, false, WsOpcode::Continuation, b"");
+        }
+        assert_eq!(ws_read_close_code(&mut ws), 1009);
+    }
+}
+
+#[test]
+fn cdp_ws_rfc6455_utf8_and_close_payload_validation() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+    let handle =
+        CdpServer::bind(Arc::clone(&orch), CdpServerConfig::default()).expect("bind loopback CDP");
+    let addr = handle.local_addr();
+
+    // 1. Invalid UTF-8 in a single Text frame must close with 1007 (Invalid frame payload data).
+    {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Text, &[0xFF, 0xFE, 0xFD]);
+        assert_eq!(ws_read_close_code(&mut ws), 1007);
+    }
+
+    // 2. Invalid UTF-8 split across fragmented Text + Continuation must also close with 1007.
+    {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        ws_send_masked_frame(&mut ws, false, WsOpcode::Text, b"{\"id\":");
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Continuation, &[0xC3, 0x28]);
+        assert_eq!(ws_read_close_code(&mut ws), 1007);
+    }
+
+    // 3. 1-byte Close payload violates RFC 6455 Section 5.5.1 -> Close 1002.
+    {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Close, &[0x03]);
+        assert_eq!(ws_read_close_code(&mut ws), 1002);
+    }
+
+    // 4. Forbidden wire Close status codes (<1000, 1004, 1005, 1006, 1012..=1015) -> Close 1002.
+    for forbidden_code in [0u16, 999, 1004, 1005, 1006, 1012, 1013, 1014, 1015, 5000] {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        ws_send_masked_frame(
+            &mut ws,
+            true,
+            WsOpcode::Close,
+            &forbidden_code.to_be_bytes(),
+        );
+        assert_eq!(
+            ws_read_close_code(&mut ws),
+            1002,
+            "forbidden Close code {forbidden_code} must be rejected with 1002"
+        );
+    }
+
+    // 5. Valid Close code with invalid UTF-8 reason -> Close 1007.
+    {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        let mut payload = 1000u16.to_be_bytes().to_vec();
+        payload.extend_from_slice(&[0xFF, 0x80]);
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Close, &payload);
+        assert_eq!(ws_read_close_code(&mut ws), 1007);
+    }
+
+    // 6. Valid Close code with valid UTF-8 reason -> Close 1000.
+    {
+        let mut ws = ws_connect(addr, "/devtools/page/1");
+        let mut payload = 1000u16.to_be_bytes().to_vec();
+        payload.extend_from_slice(b"normal shutdown");
+        ws_send_masked_frame(&mut ws, true, WsOpcode::Close, &payload);
         assert_eq!(ws_read_close_code(&mut ws), 1000);
     }
 }

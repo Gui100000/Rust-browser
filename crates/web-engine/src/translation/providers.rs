@@ -723,6 +723,7 @@ fn execute_authenticated_json_post(
     if let Some(provider) = credentials {
         provider.with_auth_header(&mut |name, value| {
             request.headers.insert(name.to_owned(), value.to_owned());
+            request.mark_header_sensitive(name);
             injected_auth_key = Some(name.to_owned());
         })?;
     }

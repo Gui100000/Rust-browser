@@ -434,3 +434,227 @@ fn allow_http_for_local_endpoint_permits_loopback_hosts_only() {
         );
     }
 }
+
+#[test]
+fn authenticated_translation_requests_mark_injected_auth_header_sensitive() {
+    let llm_response_json = r#"{
+        "content": [{
+            "type": "text",
+            "text": "[{\"id\": 1, \"text\": \"Welcome to the browser\"}, {\"id\": 3, \"text\": \"Sign in\"}]"
+        }]
+    }"#;
+    let recorder = Arc::new(RecordingHttpFetcher::new(200, llm_response_json));
+    let translator = ByokLlmPageTranslator::new(
+        recorder.clone(),
+        ByokLlmTranslatorConfig::anthropic_compatible(
+            "https://api.anthropic.com/v1/messages",
+            "claude-3-5-haiku-latest",
+        ),
+    )
+    .with_credentials(Arc::new(CallbackCredentialProvider::new(|| {
+        Ok((
+            "X-Custom-Provider-Key".to_owned(),
+            ZeroizingSecret::new("inert-callback-secret-001".to_owned()),
+        ))
+    })));
+
+    translator
+        .translate_batch(
+            &sample_segments(),
+            Some("it"),
+            &TranslationTargetLanguage::english(),
+        )
+        .expect("translation should succeed");
+
+    let reqs = recorder.captured_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0].sensitive_headers.contains("x-custom-provider-key"),
+        "custom callback auth header must be marked sensitive: {:?}",
+        reqs[0].sensitive_headers
+    );
+
+    let deepl_resp = r#"{"translations":[{"text":"Welcome to the browser"},{"text":"Sign in"}]}"#;
+    let deepl_recorder = Arc::new(RecordingHttpFetcher::new(200, deepl_resp));
+    let deepl = HttpTranslationApiProvider::new(
+        deepl_recorder.clone(),
+        HttpTranslationApiConfig::deepl("https://api-free.deepl.com/v2/translate"),
+    )
+    .with_credentials(Arc::new(ZeroizingHeaderCredential::header(
+        "X-Api-Key",
+        "inert-header-secret-002",
+    )));
+
+    deepl
+        .translate_batch(
+            &sample_segments(),
+            Some("it"),
+            &TranslationTargetLanguage::english(),
+        )
+        .expect("DeepL translation should succeed");
+
+    let deepl_reqs = deepl_recorder.captured_requests();
+    assert_eq!(deepl_reqs.len(), 1);
+    assert!(
+        deepl_reqs[0].sensitive_headers.contains("x-api-key"),
+        "ZeroizingHeaderCredential::header must mark header sensitive: {:?}",
+        deepl_reqs[0].sensitive_headers
+    );
+}
+
+#[test]
+fn byok_llm_cross_origin_302_and_307_redirects_never_leak_x_api_key_or_custom_headers() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::net::PureRustHttpFetcher;
+
+    // Server 2 (cross-origin sink on a distinct loopback port) captures raw redirected requests.
+    let sink_listener = TcpListener::bind("127.0.0.1:0").expect("bind sink listener");
+    let sink_port = sink_listener.local_addr().expect("sink local_addr").port();
+    let captured_sink_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_capture_clone = Arc::clone(&captured_sink_requests);
+
+    let sink_handle = thread::spawn(move || {
+        let resp_body = r#"{"content":[{"type":"text","text":"[{\"id\":1,\"text\":\"Welcome\"},{\"id\":3,\"text\":\"Sign in\"}]"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = sink_listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            sink_capture_clone
+                .lock()
+                .expect("lock sink captures")
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    // Server 1 issues 307 (twice) and 302 (once) cross-origin redirects to Server 2.
+    let origin1_listener = TcpListener::bind("127.0.0.1:0").expect("bind origin1 listener");
+    let origin1_port = origin1_listener
+        .local_addr()
+        .expect("origin1 local_addr")
+        .port();
+    let origin1_handle = thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = origin1_listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let status = if req_text.starts_with("POST /v1/messages-302 ") {
+                "302 Found"
+            } else {
+                "307 Temporary Redirect"
+            };
+            let redirect_resp = format!(
+                "HTTP/1.1 {status}\r\nLocation: http://127.0.0.1:{sink_port}/sink\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(redirect_resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    // 1. Default PureRustHttpFetcher fails closed on cross-origin 307 POST with body before connecting.
+    let mut cfg_307 = ByokLlmTranslatorConfig::anthropic_compatible(
+        format!("http://127.0.0.1:{origin1_port}/v1/messages"),
+        "claude-3-5-haiku-latest",
+    );
+    cfg_307.allow_http_for_local_endpoint = true;
+    let default_fetcher = Arc::new(PureRustHttpFetcher::new().with_allow_loopback_for_tests(true));
+    let creds_x_api_key = Arc::new(ZeroizingHeaderCredential::header(
+        "x-api-key",
+        "inert-canary-api-key-123",
+    ));
+    let translator_default = ByokLlmPageTranslator::new(default_fetcher, cfg_307.clone())
+        .with_credentials(creds_x_api_key.clone());
+    assert!(
+        translator_default
+            .translate_batch(
+                &sample_segments(),
+                Some("it"),
+                &TranslationTargetLanguage::english(),
+            )
+            .is_err(),
+        "default fetcher must reject cross-origin 307 POST with body"
+    );
+    assert!(
+        captured_sink_requests
+            .lock()
+            .expect("lock sink captures")
+            .is_empty(),
+        "default fetcher must not connect to sink on cross-origin 307"
+    );
+
+    // 2. Even when cross-origin 307 body redirects are explicitly opted in, x-api-key is stripped.
+    let opted_in_fetcher = Arc::new(
+        PureRustHttpFetcher::new()
+            .with_allow_loopback_for_tests(true)
+            .with_allow_cross_origin_body_redirects(true),
+    );
+    let translator_307 =
+        ByokLlmPageTranslator::new(opted_in_fetcher, cfg_307).with_credentials(creds_x_api_key);
+    let _ = translator_307.translate_batch(
+        &sample_segments(),
+        Some("it"),
+        &TranslationTargetLanguage::english(),
+    );
+
+    // 3. Cross-origin 302 redirect with CallbackCredentialProvider custom header strips custom header.
+    let mut cfg_302 = ByokLlmTranslatorConfig::anthropic_compatible(
+        format!("http://127.0.0.1:{origin1_port}/v1/messages-302"),
+        "claude-3-5-haiku-latest",
+    );
+    cfg_302.allow_http_for_local_endpoint = true;
+    let fetcher_302 = Arc::new(PureRustHttpFetcher::new().with_allow_loopback_for_tests(true));
+    let custom_creds = Arc::new(CallbackCredentialProvider::new(|| {
+        Ok((
+            "X-Custom-Llm-Key".to_owned(),
+            ZeroizingSecret::new("inert-canary-custom-789".to_owned()),
+        ))
+    }));
+    let translator_302 =
+        ByokLlmPageTranslator::new(fetcher_302, cfg_302).with_credentials(custom_creds);
+    let _ = translator_302.translate_batch(
+        &sample_segments(),
+        Some("it"),
+        &TranslationTargetLanguage::english(),
+    );
+
+    origin1_handle.join().expect("origin1 thread finished");
+    sink_handle.join().expect("sink thread finished");
+
+    let captured = captured_sink_requests.lock().expect("lock sink captures");
+    assert_eq!(captured.len(), 2, "expected 2 redirected requests at sink");
+    for (idx, raw) in captured.iter().enumerate() {
+        let lower = raw.to_ascii_lowercase();
+        for forbidden in [
+            "x-api-key:",
+            "inert-canary-api-key-123",
+            "x-custom-llm-key:",
+            "inert-canary-custom-789",
+            "authorization:",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "sink request #{idx} leaked `{forbidden}`:\n{raw}"
+            );
+        }
+        assert!(
+            lower.contains("accept: application/json"),
+            "sink request #{idx} must preserve Accept header:\n{raw}"
+        );
+    }
+}

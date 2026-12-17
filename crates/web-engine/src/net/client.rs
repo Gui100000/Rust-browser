@@ -1,6 +1,6 @@
 //! SSRF- and DNS-rebinding-hardened 100% Pure-Rust HTTP/1.1 & HTTPS client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
@@ -528,9 +528,10 @@ impl HttpFetcher for PureRustHttpFetcher {
                     });
                 }
 
-                // Strip non-allowlisted headers on cross-origin redirects.
+                // Strip sensitive and non-allowlisted headers on cross-origin redirects,
+                // zeroizing removed header values in memory.
                 if !current.same_origin(&next) {
-                    strip_sensitive_headers(&mut headers);
+                    strip_sensitive_headers(&mut headers, &request.sensitive_headers);
                     is_cross_site = true;
                 }
 
@@ -575,10 +576,27 @@ const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-/// Safe request headers permitted to survive a cross-origin redirect.
+/// Known credential, API key, and token header names (strictly sorted lowercase) that must
+/// always be stripped and zeroized on cross-origin redirects.
+pub(super) const KNOWN_SENSITIVE_HEADERS: &[&str] = &[
+    "api-key",
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-access-token",
+    "x-api-key",
+    "x-api-token",
+    "x-auth-token",
+    "x-csrf-token",
+    "x-goog-api-key",
+    "x-xsrf-token",
+];
+
+/// Safe request headers permitted to survive a cross-origin redirect unless explicitly marked
+/// sensitive by the caller.
 ///
-/// All other headers (including `Authorization`, `Cookie`, `Proxy-Authorization`, and custom
-/// application headers such as `X-API-Key` or `X-CSRF-Token`) are stripped fail-closed.
+/// All other headers (including [`KNOWN_SENSITIVE_HEADERS`] and any custom application headers)
+/// are stripped fail-closed and zeroized in memory.
 const SAFE_CROSS_ORIGIN_REDIRECT_HEADERS: &[&str] = &[
     "accept",
     "accept-encoding",
@@ -592,13 +610,39 @@ const SAFE_CROSS_ORIGIN_REDIRECT_HEADERS: &[&str] = &[
     "user-agent",
 ];
 
-fn strip_sensitive_headers(headers: &mut BTreeMap<String, String>) {
-    headers.retain(|k, _| {
-        let lower = k.to_ascii_lowercase();
-        SAFE_CROSS_ORIGIN_REDIRECT_HEADERS
-            .binary_search(&lower.as_str())
-            .is_ok()
-    });
+fn zeroize_header_value(value: String) {
+    let mut bytes = value.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&mut bytes);
+}
+
+pub(super) fn strip_sensitive_headers(
+    headers: &mut BTreeMap<String, String>,
+    sensitive_headers: &BTreeSet<String>,
+) {
+    let keys_to_remove: Vec<String> = headers
+        .keys()
+        .filter(|k| {
+            let lower = k.to_ascii_lowercase();
+            let is_known_sensitive = KNOWN_SENSITIVE_HEADERS
+                .binary_search(&lower.as_str())
+                .is_ok();
+            let is_caller_sensitive = sensitive_headers
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&lower));
+            let is_allowlisted = SAFE_CROSS_ORIGIN_REDIRECT_HEADERS
+                .binary_search(&lower.as_str())
+                .is_ok();
+            is_known_sensitive || is_caller_sensitive || !is_allowlisted
+        })
+        .cloned()
+        .collect();
+
+    for key in keys_to_remove {
+        if let Some(value) = headers.remove(&key) {
+            zeroize_header_value(value);
+        }
+    }
 }
 
 fn strip_body_headers(headers: &mut BTreeMap<String, String>) {

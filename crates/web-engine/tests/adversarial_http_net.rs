@@ -435,6 +435,7 @@ fn cross_origin_307_and_308_body_redirects_fail_closed_without_connecting_to_sec
                 ("Content-Type".to_owned(), "application/json".to_owned()),
                 ("X-API-Key".to_owned(), "NEVER_REPLAY_KEY".to_owned()),
             ]),
+            sensitive_headers: std::collections::BTreeSet::new(),
             body: Some(b"{\"password\":\"hunter2\"}".to_vec()),
         };
         let err = fetcher
@@ -1019,6 +1020,7 @@ fn deterministic_splitmix64_malformed_http_response_fuzz_never_panics() {
             },
             url: format!("{base_url}/fuzz-{idx}?secret=FUZZ_SECRET_{idx}"),
             headers: BTreeMap::new(),
+            sensitive_headers: std::collections::BTreeSet::new(),
             body: None,
         };
         if let Err(err) = fetcher.fetch(&req) {
@@ -1217,6 +1219,7 @@ mod net_tls_adversarial_tests {
                 method,
                 url: format!("https://127.0.0.1:{tls_port}/hop-{idx}"),
                 headers: BTreeMap::from([("X-Secret-Token".to_owned(), "HEADER_LEAK".to_owned())]),
+                sensitive_headers: std::collections::BTreeSet::new(),
                 body: matches!(method, HttpMethod::Post | HttpMethod::Put)
                     .then(|| b"sensitive-body".to_vec()),
             };

@@ -170,6 +170,21 @@ pub unsafe extern "C" fn browser_app_navigate_tab(
             Err(ref err) => return map_core_error(err),
         };
 
+        let is_active_tab = handle_ref
+            .app
+            .tabs()
+            .active_tab()
+            .is_some_and(|tab| tab.id == target_id);
+        if !is_active_tab {
+            return match handle_ref
+                .app
+                .navigate_tab(target_id, validated.into_inner())
+            {
+                Ok(_) => FfiStatus::Ok,
+                Err(ref err) => map_core_error(err),
+            };
+        }
+
         let committed_url = match handle_ref
             .app
             .orchestrator_mut()
@@ -223,20 +238,23 @@ pub unsafe extern "C" fn browser_app_switch_tab(handle: *mut BrowserAppHandle, t
         let target_id = TabId(tab_id);
         match handle_ref.app.activate_tab_with_engine_result(target_id) {
             Ok(engine_result) => {
-                if let Err(err) = engine_result
-                    && !err.is_policy_block()
-                    && let Some(url) = handle_ref
+                if let Err(err) = engine_result {
+                    if err.is_policy_block() {
+                        return FfiStatus::NavigationBlocked;
+                    }
+                    if let Some(url) = handle_ref
                         .app
                         .tabs()
                         .get_tab(target_id)
                         .map(|tab| tab.url.clone())
-                {
-                    let err_msg = err.to_string();
-                    let error_html = build_network_error_html(&url, &err_msg);
-                    handle_ref
-                        .app
-                        .web_engine_mut()
-                        .load_html("about:error", &error_html);
+                    {
+                        let err_msg = err.to_string();
+                        let error_html = build_network_error_html(&url, &err_msg);
+                        handle_ref
+                            .app
+                            .web_engine_mut()
+                            .load_html("about:error", &error_html);
+                    }
                 }
                 handle_ref.app.sync_viewport_accessibility();
                 FfiStatus::Ok
@@ -503,7 +521,10 @@ mod tests {
 
     use super::*;
     use crate::types::BrowserAppHandle;
-    use crate::{BROWSER_APP_ORIENTATION_PORTRAIT, browser_app_destroy, browser_app_string_free};
+    use crate::{
+        BROWSER_APP_ORIENTATION_PORTRAIT, browser_app_accessibility_snapshot_json,
+        browser_app_destroy, browser_app_string_free,
+    };
 
     #[derive(Clone)]
     enum RouteOutcome {
@@ -606,6 +627,202 @@ mod tests {
             FfiStatus::Ok as i32
         );
         serde_json::from_str(&text).expect("valid json")
+    }
+
+    fn read_accessibility_snapshot_json(handle: *const BrowserAppHandle) -> serde_json::Value {
+        let mut out_json: *mut c_char = ptr::null_mut();
+        let status = unsafe { browser_app_accessibility_snapshot_json(handle, &mut out_json) };
+        assert_eq!(status, FfiStatus::Ok as i32);
+        assert!(!out_json.is_null());
+        let text = unsafe { CStr::from_ptr(out_json) }
+            .to_str()
+            .expect("utf-8 json")
+            .to_owned();
+        assert_eq!(
+            unsafe { browser_app_string_free(out_json) },
+            FfiStatus::Ok as i32
+        );
+        serde_json::from_str(&text).expect("valid json")
+    }
+
+    #[test]
+    fn inactive_tab_navigation_preserves_active_viewport_until_switch() {
+        let fetcher = Arc::new(MockFfiFetcher::new());
+        fetcher.set_html(
+            "https://example.com",
+            "https://example.com",
+            "<html><head><title>Safe Active</title></head><body><h1>Safe Active</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://other.example",
+            "https://other.example",
+            "<html><head><title>Other Tab</title></head><body><h1>Other Tab</h1></body></html>",
+        );
+        fetcher.set_html(
+            "http://attacker.example",
+            "http://attacker.example",
+            "<html><head><title>Attacker Page</title></head><body><h1>Attacker Page</h1></body></html>",
+        );
+
+        let handle = make_handle_with_fetcher(
+            BrowserConfig::default(),
+            Arc::clone(&fetcher) as Arc<dyn HttpFetcher>,
+        );
+
+        let url1 = CString::new("https://example.com").expect("cstr");
+        let mut tab1_id: u64 = 0;
+        assert_eq!(
+            unsafe { browser_app_open_tab(handle, url1.as_ptr(), &mut tab1_id) },
+            FfiStatus::Ok as i32
+        );
+
+        let url2 = CString::new("https://other.example").expect("cstr");
+        let mut tab2_id: u64 = 0;
+        assert_eq!(
+            unsafe { browser_app_open_tab(handle, url2.as_ptr(), &mut tab2_id) },
+            FfiStatus::Ok as i32
+        );
+
+        assert_eq!(
+            unsafe { browser_app_switch_tab(handle, tab1_id) },
+            FfiStatus::Ok as i32
+        );
+
+        // Navigate the inactive background tab (tab2).
+        let attacker_url = CString::new("http://attacker.example").expect("cstr");
+        assert_eq!(
+            unsafe { browser_app_navigate_tab(handle, tab2_id, attacker_url.as_ptr()) },
+            FfiStatus::Ok as i32
+        );
+
+        // Active tab, URL bar, shared web engine, and accessibility snapshot must remain on tab1.
+        let active_after_bg_nav = read_active_tab_json(handle);
+        assert_eq!(active_after_bg_nav["active_tab"]["id"], tab1_id);
+        assert_eq!(
+            active_after_bg_nav["active_tab"]["url"],
+            "https://example.com"
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.ui().url_bar().value.as_str() },
+            "https://example.com"
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.web_engine().current_url() },
+            "https://example.com"
+        );
+        let snap_after_bg_nav = read_accessibility_snapshot_json(handle);
+        assert_eq!(
+            snap_after_bg_nav["viewport_subtree"]["url"],
+            "https://example.com"
+        );
+        let viewport_subtree_str = snap_after_bg_nav["viewport_subtree"].to_string();
+        assert!(
+            !viewport_subtree_str.contains("http://attacker.example")
+                && !viewport_subtree_str.contains("Attacker Page"),
+            "inactive tab navigation must not overwrite active viewport accessibility snapshot"
+        );
+
+        // Inactive tab's stored URL must be updated in TabManager.
+        assert_eq!(
+            unsafe {
+                (&*handle)
+                    .app
+                    .tabs()
+                    .get_tab(TabId(tab2_id))
+                    .map(|tab| tab.url.as_str())
+            },
+            Some("http://attacker.example")
+        );
+
+        // Switching to tab2 later loads its updated URL into the engine and viewport snapshot.
+        assert_eq!(
+            unsafe { browser_app_switch_tab(handle, tab2_id) },
+            FfiStatus::Ok as i32
+        );
+        let active_after_switch = read_active_tab_json(handle);
+        assert_eq!(active_after_switch["active_tab"]["id"], tab2_id);
+        assert_eq!(
+            active_after_switch["active_tab"]["url"],
+            "http://attacker.example"
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.web_engine().current_url() },
+            "http://attacker.example"
+        );
+        let snap_after_switch = read_accessibility_snapshot_json(handle);
+        assert_eq!(
+            snap_after_switch["viewport_subtree"]["url"],
+            "http://attacker.example"
+        );
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn policy_blocked_switch_tab_returns_navigation_blocked_and_preserves_previous_tab() {
+        let fetcher = Arc::new(MockFfiFetcher::new());
+        fetcher.set_html(
+            "https://example.com/account",
+            "https://example.com/account",
+            "<html><head><title>Account</title></head><body><h1>Account</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://attacker.example/login",
+            "https://attacker.example/login",
+            "<html><head><title>Login</title></head><body><h1>Login</h1></body></html>",
+        );
+
+        let handle = make_handle_with_fetcher(
+            BrowserConfig::default(),
+            Arc::clone(&fetcher) as Arc<dyn HttpFetcher>,
+        );
+
+        let url1 = CString::new("https://example.com/account").expect("cstr");
+        let mut tab1_id: u64 = 0;
+        assert_eq!(
+            unsafe { browser_app_open_tab(handle, url1.as_ptr(), &mut tab1_id) },
+            FfiStatus::Ok as i32
+        );
+
+        let url2 = CString::new("https://attacker.example/login").expect("cstr");
+        let mut tab2_id: u64 = 0;
+        assert_eq!(
+            unsafe { browser_app_open_tab(handle, url2.as_ptr(), &mut tab2_id) },
+            FfiStatus::Ok as i32
+        );
+
+        // Now tab1's route starts returning an HTTPS-to-HTTP downgrade redirect.
+        fetcher.set_html(
+            "https://example.com/account",
+            "http://example.com/insecure",
+            "<html><head><title>Insecure</title></head><body><h1>Insecure</h1></body></html>",
+        );
+
+        let status = unsafe { browser_app_switch_tab(handle, tab1_id) };
+        assert_eq!(status, FfiStatus::NavigationBlocked as i32);
+
+        // Active tab, URL bar, web engine, and accessibility snapshot must all stay on tab2.
+        let active_json = read_active_tab_json(handle);
+        assert_eq!(active_json["active_tab"]["id"], tab2_id);
+        assert_eq!(
+            active_json["active_tab"]["url"],
+            "https://attacker.example/login"
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.ui().url_bar().value.as_str() },
+            "https://attacker.example/login"
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.web_engine().current_url() },
+            "https://attacker.example/login"
+        );
+        let snap = read_accessibility_snapshot_json(handle);
+        assert_eq!(
+            snap["viewport_subtree"]["url"],
+            "https://attacker.example/login"
+        );
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }
 
     #[test]

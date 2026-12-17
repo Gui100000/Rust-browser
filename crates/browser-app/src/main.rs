@@ -697,10 +697,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    run_with_options(options, env::current_exe().ok())
+    run_with_options(options, env::current_exe().ok(), None)
 }
 
-fn run_with_options(options: CliOptions, current_exe: Option<PathBuf>) -> ExitCode {
+fn run_with_options(
+    options: CliOptions,
+    current_exe: Option<PathBuf>,
+    default_profile_override: Option<PathBuf>,
+) -> ExitCode {
     if options.show_help {
         println!("{CLI_USAGE}");
         return ExitCode::SUCCESS;
@@ -763,7 +767,14 @@ fn run_with_options(options: CliOptions, current_exe: Option<PathBuf>) -> ExitCo
     }
 
     let explicit_profile = options.profile_dir.is_some();
-    let profile_dir = match resolve_profile_dir(options.profile_dir.as_deref()) {
+    let resolved_profile = if let Some(explicit) = options.profile_dir.as_deref() {
+        resolve_profile_dir(Some(explicit))
+    } else if let Some(default_override) = default_profile_override {
+        validate_profile_dir_path(&default_override).map(|()| default_override)
+    } else {
+        resolve_profile_dir(None)
+    };
+    let profile_dir = match resolved_profile {
         Ok(dir) => Some(dir),
         Err(err) if explicit_profile => {
             eprintln!("Rust-browser CLI error: {err}");
@@ -1587,28 +1598,16 @@ mod tests {
         std::fs::write(&stale_tmp, b"stale").expect("write stale tmp");
 
         for args in [
-            vec![
-                "--headless".to_owned(),
-                "--dry-run".to_owned(),
-                "--profile-dir".to_owned(),
-                profile_dir.display().to_string(),
-            ],
-            vec![
-                "--mcp-stdio".to_owned(),
-                "--dry-run".to_owned(),
-                "--profile-dir".to_owned(),
-                profile_dir.display().to_string(),
-            ],
+            vec!["--headless".to_owned(), "--dry-run".to_owned()],
+            vec!["--mcp-stdio".to_owned(), "--dry-run".to_owned()],
             vec![
                 "--mcp-http".to_owned(),
                 "127.0.0.1:8787".to_owned(),
                 "--dry-run".to_owned(),
-                "--profile-dir".to_owned(),
-                profile_dir.display().to_string(),
             ],
         ] {
             let opts = CliOptions::from_args(args).expect("parse dry-run args");
-            let code = run_with_options(opts, Some(exe_path.clone()));
+            let code = run_with_options(opts, Some(exe_path.clone()), Some(profile_dir.clone()));
             assert_eq!(code, ExitCode::SUCCESS);
 
             let marker: updater::PendingUpgradeMarker =
@@ -1649,7 +1648,7 @@ mod tests {
         ])
         .expect("parse args");
         assert_eq!(
-            run_with_options(bad_profile_opts, Some(exe_path.clone())),
+            run_with_options(bad_profile_opts, Some(exe_path.clone()), None),
             ExitCode::FAILURE
         );
         assert_eq!(
@@ -1677,7 +1676,7 @@ mod tests {
         ])
         .expect("parse args");
         assert_eq!(
-            run_with_options(bad_config_opts, Some(exe_path.clone())),
+            run_with_options(bad_config_opts, Some(exe_path.clone()), None),
             ExitCode::FAILURE
         );
         assert_eq!(
@@ -1695,14 +1694,16 @@ mod tests {
         let missing_workdir = dir.join("does-not-exist-workdir");
         let bad_workdir_opts = CliOptions::from_args([
             "--headless",
-            "--profile-dir",
-            &valid_profile.display().to_string(),
             "--terminal-workdir",
             &missing_workdir.display().to_string(),
         ])
         .expect("parse args");
         assert_eq!(
-            run_with_options(bad_workdir_opts, Some(exe_path.clone())),
+            run_with_options(
+                bad_workdir_opts,
+                Some(exe_path.clone()),
+                Some(valid_profile.clone()),
+            ),
             ExitCode::FAILURE
         );
         assert_eq!(
@@ -1718,14 +1719,13 @@ mod tests {
         // 4. Subsequent healthy headless launch completes boot check while preserving `<exe>.old`.
         let stale_tmp = dir.join(".rollback-tmp.777.0");
         std::fs::write(&stale_tmp, b"stale").expect("write stale tmp");
-        let healthy_opts = CliOptions::from_args([
-            "--headless",
-            "--profile-dir",
-            &valid_profile.display().to_string(),
-        ])
-        .expect("parse healthy args");
+        let healthy_opts = CliOptions::from_args(["--headless"]).expect("parse healthy args");
         assert_eq!(
-            run_with_options(healthy_opts, Some(exe_path.clone())),
+            run_with_options(
+                healthy_opts,
+                Some(exe_path.clone()),
+                Some(valid_profile.clone()),
+            ),
             ExitCode::SUCCESS
         );
         assert!(!marker_path.exists(), "pending marker must be cleared");
@@ -1749,15 +1749,14 @@ mod tests {
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let occupied_addr = occupied.local_addr().expect("local addr");
 
-        let transport_opts = CliOptions::from_args([
-            "--mcp-http",
-            &occupied_addr.to_string(),
-            "--profile-dir",
-            &profile_dir.display().to_string(),
-        ])
-        .expect("parse transport args");
+        let transport_opts = CliOptions::from_args(["--mcp-http", &occupied_addr.to_string()])
+            .expect("parse transport args");
         assert_eq!(
-            run_with_options(transport_opts, Some(exe_path.clone())),
+            run_with_options(
+                transport_opts,
+                Some(exe_path.clone()),
+                Some(profile_dir.clone()),
+            ),
             ExitCode::FAILURE
         );
 
@@ -1774,14 +1773,13 @@ mod tests {
         assert!(backup_path.exists());
 
         // Next launch detects `boot_attempts >= 1` and automatically restores `<exe>.old`.
-        let recovery_opts = CliOptions::from_args([
-            "--headless",
-            "--profile-dir",
-            &profile_dir.display().to_string(),
-        ])
-        .expect("parse recovery args");
+        let recovery_opts = CliOptions::from_args(["--headless"]).expect("parse recovery args");
         assert_eq!(
-            run_with_options(recovery_opts, Some(exe_path.clone())),
+            run_with_options(
+                recovery_opts,
+                Some(exe_path.clone()),
+                Some(profile_dir.clone()),
+            ),
             ExitCode::FAILURE
         );
         assert_eq!(

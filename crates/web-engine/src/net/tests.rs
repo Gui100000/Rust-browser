@@ -2131,10 +2131,53 @@ fn cancellable_stream_unblocks_stalled_read_via_poll_slice_without_shutdown() {
     let _ = server.join();
 
     let err = result.expect_err("poll-slice cancellation must fail stalled read");
-    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
     assert!(
         elapsed < Duration::from_millis(200),
         "poll-slice cancellation should unblock stalled read in <200ms without shutdown(), took {elapsed:?}"
+    );
+}
+
+#[test]
+fn cancellable_stream_write_all_and_read_exact_abort_immediately_on_cancel() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    use super::FetchCancellation;
+    use super::client::CancellableTcpStream;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local_addr");
+    let client = TcpStream::connect(addr).expect("connect to loopback listener");
+    let (_server_stream, _) = listener.accept().expect("accept loopback connection");
+
+    let cancellation = FetchCancellation::new();
+    cancellation.cancel();
+
+    let mut wrapped = CancellableTcpStream::new(
+        client,
+        Some(&cancellation),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+
+    let started = Instant::now();
+    let write_err = wrapped
+        .write_all(b"GET / HTTP/1.1\r\n\r\n")
+        .expect_err("write_all on cancelled stream must fail immediately without retrying");
+    assert_eq!(write_err.kind(), std::io::ErrorKind::ConnectionAborted);
+
+    let mut buf = [0u8; 16];
+    let read_err = wrapped
+        .read_exact(&mut buf)
+        .expect_err("read_exact on cancelled stream must fail immediately without retrying");
+    assert_eq!(read_err.kind(), std::io::ErrorKind::ConnectionAborted);
+
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "cancelled write_all/read_exact must return immediately, took {:?}",
+        started.elapsed()
     );
 }
 

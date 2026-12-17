@@ -107,8 +107,13 @@ const CANCELLATION_POLL_SLICE: Duration = Duration::from_millis(25);
 /// sub-millisecond remaining budgets never become `0` (which Winsock treats as infinite).
 const MIN_POLL_SLICE: Duration = Duration::from_millis(1);
 
+/// Builds the I/O error returned by [`CancellableTcpStream`] when cancellation is observed.
+///
+/// Must NEVER use [`io::ErrorKind::Interrupted`]: Rust's `std::io` helpers (`Write::write_all`,
+/// `Read::read_exact`, `Read::read_to_end`, `BufRead::read_until`) automatically retry
+/// `Interrupted` in an unbounded loop, which would spin at 100% CPU forever on cancellation.
 fn cancelled_io_error() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "HTTP request cancelled")
+    io::Error::new(io::ErrorKind::ConnectionAborted, "HTTP request cancelled")
 }
 
 /// Cooperative cancellation & deadline wrapper around [`TcpStream`].

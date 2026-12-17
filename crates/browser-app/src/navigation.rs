@@ -240,7 +240,10 @@ impl BrowserApp {
             .get_tab(id)
             .map(|tab| tab.url.clone())
             .ok_or(CoreError::TabNotFound(id))?;
-        let final_url = match self.sync_engine_to_url(&url) {
+        let _ = self.tabs.set_tab_loading(id, true);
+        let nav_result = self.sync_engine_to_url(&url);
+        let _ = self.tabs.set_tab_loading(id, false);
+        let final_url = match nav_result {
             Ok(final_url) => final_url,
             Err(err) => {
                 self.ui.sync_tabs(&self.tabs.list_tabs());
@@ -349,6 +352,217 @@ impl BrowserApp {
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn can_offload_network_url(&self, url: &str) -> bool {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || !self.has_http_fetcher() || self.http_fetcher().is_none() {
+            return false;
+        }
+        (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+            || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn begin_tab_loading(&mut self, id: TabId) {
+        let _ = self.tabs.set_tab_loading(id, true);
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn clear_tab_loading(&mut self, id: TabId) {
+        let _ = self.tabs.set_tab_loading(id, false);
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn clear_all_tabs_loading(&mut self) {
+        for tab in self.tabs.list_tabs() {
+            if tab.state == browser_core::TabState::Loading {
+                let _ = self.tabs.set_tab_loading(tab.id, false);
+            }
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn apply_background_navigation_error(
+        &mut self,
+        tab_id: TabId,
+        requested_url: &str,
+        engine_err: &EngineError,
+    ) -> CoreError {
+        let _ = self.tabs.set_tab_loading(tab_id, false);
+        let core_err = map_engine_error(engine_err);
+        if matches!(core_err, CoreError::NavigationFailed(_)) {
+            let error_html = build_navigation_error_html(requested_url, &engine_err.to_string());
+            self.orchestrator
+                .engine_mut()
+                .load_html("about:error", &error_html);
+            self.sync_viewport_accessibility_if_needed();
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        core_err
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn commit_background_page(
+        &mut self,
+        tab_id: TabId,
+        requested_url: &str,
+        html: &str,
+        page_metadata: web_engine::FetchedPageMetadata,
+    ) -> Result<String, CoreError> {
+        match self
+            .orchestrator
+            .engine_mut()
+            .commit_fetched_page(requested_url, html, page_metadata)
+        {
+            Ok(_) => {
+                let final_url = self.orchestrator.engine().current_url().to_owned();
+                self.sync_viewport_accessibility_if_needed();
+                Ok(if final_url.is_empty() {
+                    requested_url.to_owned()
+                } else {
+                    final_url
+                })
+            }
+            Err(engine_err) => {
+                Err(self.apply_background_navigation_error(tab_id, requested_url, &engine_err))
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn finish_background_navigate_to_url(
+        &mut self,
+        tab_id: TabId,
+        final_url: &str,
+    ) -> Result<(), CoreError> {
+        let _ = self.tabs.set_tab_loading(tab_id, false);
+        self.tabs.navigate_tab(tab_id, final_url)?;
+        let title = self
+            .tabs
+            .get_tab(tab_id)
+            .map(|tab| tab.title.clone())
+            .unwrap_or_default();
+        let _ = self
+            .browsing_history
+            .record_visit(final_url, title, Some(tab_id));
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
+        self.sync_history_drawer();
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn finish_background_go_back(
+        &mut self,
+        tab_id: TabId,
+        requested_url: &str,
+        final_url: &str,
+    ) -> Result<(), CoreError> {
+        let _ = self.tabs.set_tab_loading(tab_id, false);
+        let _ = self.tabs.go_back(tab_id)?;
+        if final_url != requested_url {
+            let _ = self.tabs.update_tab_url(tab_id, final_url);
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn finish_background_go_forward(
+        &mut self,
+        tab_id: TabId,
+        requested_url: &str,
+        final_url: &str,
+    ) -> Result<(), CoreError> {
+        let _ = self.tabs.set_tab_loading(tab_id, false);
+        let _ = self.tabs.go_forward(tab_id)?;
+        if final_url != requested_url {
+            let _ = self.tabs.update_tab_url(tab_id, final_url);
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn finish_background_reload(&mut self, tab_id: TabId, final_url: &str) {
+        let _ = self.tabs.set_tab_loading(tab_id, false);
+        if self
+            .tabs
+            .get_tab(tab_id)
+            .is_some_and(|tab| tab.url != final_url)
+        {
+            let _ = self.tabs.update_tab_url(tab_id, final_url);
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn finish_background_select_tab(
+        &mut self,
+        tab_id: TabId,
+        requested_url: &str,
+        final_url: &str,
+    ) -> Result<(), CoreError> {
+        let _ = self.tabs.set_tab_loading(tab_id, false);
+        self.tabs.activate_tab(tab_id)?;
+        let _ = self.orchestrator.set_active_tab(tab_id);
+        if !final_url.is_empty() && final_url != requested_url {
+            let _ = self.tabs.update_tab_url(tab_id, final_url);
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
+        self.sync_viewport_accessibility_if_needed();
         Ok(())
     }
 }

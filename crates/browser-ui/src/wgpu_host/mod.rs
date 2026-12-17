@@ -267,6 +267,8 @@ pub enum WgpuHostEvent {
     PresentCpuRgbaFrame(CpuRgbaFramePayload),
     /// OS assistive-technology event emitted by `accesskit_winit::Adapter`.
     AccessKit(accesskit_winit::Event),
+    /// Lightweight wakeup signaling that a background worker completed work for the main thread.
+    AppWakeup,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

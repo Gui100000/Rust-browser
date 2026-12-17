@@ -2243,7 +2243,7 @@ mod background_navigation_tests {
 
         let _ = proxy.drain_recorded_frames();
         gate_attacker.release();
-        std::thread::sleep(Duration::from_millis(20));
+        wait_for_wakeup(&proxy);
         handle_desktop_loop_event_with_coordinator(
             &mut app,
             &mut live_shell,
@@ -2429,15 +2429,22 @@ mod background_navigation_tests {
         );
 
         gate_tab3.release();
-        wait_for_wakeup(&proxy);
-        handle_desktop_loop_event_with_coordinator(
-            &mut app,
-            &mut live_shell,
-            DesktopLoopCallbackEvent::BackgroundWakeup,
-            &proxy,
-            &mut boot_cb,
-            Some(&mut coordinator),
-        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.tabs().active_tab().map(|t| t.id) != Some(tab3_id) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for SelectTab(tab3) background navigation to commit"
+            );
+            wait_for_wakeup(&proxy);
+            handle_desktop_loop_event_with_coordinator(
+                &mut app,
+                &mut live_shell,
+                DesktopLoopCallbackEvent::BackgroundWakeup,
+                &proxy,
+                &mut boot_cb,
+                Some(&mut coordinator),
+            );
+        }
         assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab3_id));
         assert_eq!(app.web_engine().current_url(), "https://tab3.example/fast");
 

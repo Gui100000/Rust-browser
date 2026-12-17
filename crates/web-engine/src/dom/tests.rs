@@ -890,3 +890,84 @@ fn apply_dom_mutation_rejects_move_cycles_and_enforces_max_dom_depth() {
         "InsertNode must reject insertions once MAX_DOM_DEPTH is reached"
     );
 }
+
+#[test]
+fn exact_copy_emits_block_boundaries_inside_preformatted_ancestors_without_trailing_pre_newline() {
+    let html = concat!(
+        "<!DOCTYPE html><html><body>",
+        "<div id=\"colab\" style=\"white-space: pre-wrap\">",
+        "<div>def f():</div>",
+        "<div>    <span>return</span> <span>42</span></div>",
+        "</div>",
+        "<table id=\"tbl\" style=\"white-space: pre\">",
+        "<tr><td>  row1</td></tr>",
+        "<tr><td>\trow2</td></tr>",
+        "</table>",
+        "<pre id=\"single-pre\">  fn a() {}\n    fn b() {}</pre>",
+        "<code id=\"single-code\">  let x = 1;</code>",
+        "</body></html>"
+    );
+    let doc = DomDocument::parse_html(html);
+
+    let find_id = |attr_id: &str| {
+        doc.nodes
+            .iter()
+            .find_map(|n| match &n.data {
+                DomNodeData::Element(el) if el.attr("id") == Some(attr_id) => Some(n.id),
+                _ => None,
+            })
+            .expect("node id should exist")
+    };
+
+    let colab_id = find_id("colab");
+    let tbl_id = find_id("tbl");
+    let pre_id = find_id("single-pre");
+    let code_id = find_id("single-code");
+
+    // Block-level descendants (`div`, `tr`) inside `white-space: pre-wrap` / `pre` emit line
+    // boundaries while inline `<span>` children stay on the same line.
+    assert_eq!(
+        doc.select_subtree_exact_text(colab_id).as_deref(),
+        Some("def f():\n    return 42\n")
+    );
+    assert_eq!(
+        doc.select_subtree_exact_text(tbl_id).as_deref(),
+        Some("  row1\n\trow2\n")
+    );
+
+    // Single-node `<pre>` and `<code>` subtree selections do not append a spurious trailing `\n`.
+    assert_eq!(
+        doc.select_subtree_exact_text(pre_id).as_deref(),
+        Some("  fn a() {}\n    fn b() {}")
+    );
+    assert_eq!(
+        doc.select_subtree_exact_text(code_id).as_deref(),
+        Some("  let x = 1;")
+    );
+
+    // Full-page select-all preserves the same line boundaries across nested preformatted blocks.
+    let all = doc.select_all_exact_text();
+    assert!(all.contains("def f():\n    return 42\n"));
+    assert!(all.contains("  row1\n\trow2\n"));
+    assert!(all.contains("  fn a() {}\n    fn b() {}"));
+}
+
+#[test]
+fn collect_visible_text_treats_br_elements_as_newlines() {
+    let doc = DomDocument::parse_html(
+        "<html><body><code id=\"c\">def f():<br>    return 1<br></code></body></html>",
+    );
+    let code_id = doc
+        .nodes
+        .iter()
+        .find_map(|n| match &n.data {
+            DomNodeData::Element(el) if el.attr("id") == Some("c") => Some(n.id),
+            _ => None,
+        })
+        .expect("code node should exist");
+
+    assert_eq!(
+        doc.collect_visible_text(code_id),
+        "def f():\n    return 1\n"
+    );
+}

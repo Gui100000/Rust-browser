@@ -329,6 +329,68 @@ jobs:
       - name: Run repository state and CI manifest parity self-test
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
 
+  android-tests:
+    name: Android JNI & Kotlin Unit Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Run Android JNI C sanitizer tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_bin="${RUNNER_TEMP:-/tmp}/browser_jni_test"
+          cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I"${JAVA_HOME}/include" \
+            -I"${JAVA_HOME}/include/linux" \
+            -Icrates/browser-app-ffi/include \
+            android/app/src/main/cpp/browser_jni.c \
+            android/app/src/test/cpp/browser_jni_test.c \
+            -o "${test_bin}"
+          "${test_bin}"
+          rm -f "${test_bin}"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          validate-wrappers: true
+
+      - name: Ensure Android SDK 35 is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="${sdk_root}"
+          export ANDROID_SDK_ROOT="${sdk_root}"
+          echo "ANDROID_HOME=${sdk_root}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${sdk_root}" >> "$GITHUB_ENV"
+
+          sdkmanager_bin="$(command -v sdkmanager || ls "${sdk_root}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -n "${sdkmanager_bin}" ] && [ -x "${sdkmanager_bin}" ]; then
+            yes | "${sdkmanager_bin}" --sdk_root="${sdk_root}" --licenses >/dev/null || true
+            missing_pkgs=()
+            [ -d "${sdk_root}/platforms/android-35" ] || missing_pkgs+=("platforms;android-35")
+            [ -d "${sdk_root}/build-tools/35.0.0" ] || missing_pkgs+=("build-tools;35.0.0")
+            if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+              echo "Installing missing Android SDK packages: ${missing_pkgs[*]}"
+              "${sdkmanager_bin}" --sdk_root="${sdk_root}" "${missing_pkgs[@]}"
+            fi
+          fi
+
+      - name: Run Android Kotlin JUnit tests
+        shell: bash
+        working-directory: android
+        run: ./gradlew --no-daemon --max-workers=2 testDebugUnitTest
+
   ci-required-gate:
     name: CI Required Gate
     runs-on: ubuntu-latest
@@ -343,6 +405,7 @@ jobs:
       - cargo-deny
       - cargo-audit
       - compliance-and-licenses
+      - android-tests
     steps:
       - name: Verify all CI jobs succeeded
         env:
@@ -355,6 +418,7 @@ jobs:
           RESULT_CARGO_DENY: ${{ needs.cargo-deny.result }}
           RESULT_CARGO_AUDIT: ${{ needs.cargo-audit.result }}
           RESULT_COMPLIANCE_AND_LICENSES: ${{ needs.compliance-and-licenses.result }}
+          RESULT_ANDROID_TESTS: ${{ needs.android-tests.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -367,7 +431,8 @@ jobs:
             "mobile-and-arm64-check:${RESULT_MOBILE_AND_ARM64_CHECK}" \
             "cargo-deny:${RESULT_CARGO_DENY}" \
             "cargo-audit:${RESULT_CARGO_AUDIT}" \
-            "compliance-and-licenses:${RESULT_COMPLIANCE_AND_LICENSES}"; do
+            "compliance-and-licenses:${RESULT_COMPLIANCE_AND_LICENSES}" \
+            "android-tests:${RESULT_ANDROID_TESTS}"; do
             job="${entry%%:*}"
             result="${entry#*:}"
             echo "CI job ${job}: ${result}"
@@ -379,4 +444,4 @@ jobs:
           if [ "${failed}" -ne 0 ]; then
             exit 1
           fi
-          echo "All 9 required CI jobs succeeded."
+          echo "All 10 required CI jobs succeeded."

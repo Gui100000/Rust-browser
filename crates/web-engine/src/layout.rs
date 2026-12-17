@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "layout")]
 use crate::dom::CssDisplay;
-use crate::dom::{ComputedStyle, DomDocument, DomNodeData, DomNodeId, MAX_DOM_DEPTH};
+use crate::dom::{ComputedStyle, CssPosition, DomDocument, DomNodeData, DomNodeId, MAX_DOM_DEPTH};
 use crate::semantic::{AriaRole, BoundingBox};
 use crate::style_rules::{
     default_inner_padding, is_mixed_inline_text_block, resolve_element_base_font_size,
@@ -87,14 +87,47 @@ fn advance_cursor_y(cursor_y: f32, delta: f32) -> f32 {
     (f64::from(cursor_y) + f64::from(delta)).clamp(0.0, f64::from(f32::MAX)) as f32
 }
 
-/// Snaps all coordinates of a [`BoundingBox`] to the physical pixel grid defined by `scale_factor`.
+/// Adds a non-negative `extent` to `origin` in `f64` and clamps to finite `f32` coordinates.
+#[must_use]
+fn add_finite_coord(origin: f32, extent: f32) -> f32 {
+    if !origin.is_finite() {
+        return 0.0;
+    }
+    let safe_ext = if extent.is_finite() && extent > 0.0 {
+        extent
+    } else {
+        0.0
+    };
+    (f64::from(origin) + f64::from(safe_ext)).clamp(f64::from(-f32::MAX), f64::from(f32::MAX))
+        as f32
+}
+
+/// Snaps all edges of a [`BoundingBox`] (`left`, `top`, `right`, `bottom`) to the physical pixel
+/// grid defined by `scale_factor` and derives `width`/`height` from the snapped edges.
+///
+/// Edge-based snapping guarantees that adjacent non-overlapping siblings (`a.y + a.height <= b.y`)
+/// never produce `1px` seam overlaps from independent `y` and `height` rounding.
 #[must_use]
 fn snap_bounding_box(bbox: BoundingBox, scale_factor: f32) -> BoundingBox {
+    let left = snap_to_pixel_grid(bbox.x, scale_factor);
+    let top = snap_to_pixel_grid(bbox.y, scale_factor);
+    let right = snap_to_pixel_grid(add_finite_coord(bbox.x, bbox.width), scale_factor);
+    let bottom = snap_to_pixel_grid(add_finite_coord(bbox.y, bbox.height), scale_factor);
+    let mut width = (right - left).max(0.0);
+    let mut height = (bottom - top).max(0.0);
+    // Guard against 1-ULP IEEE-754 `f32` rounding overshoot at non-power-of-two scale factors
+    // (such as `3.0x` on mobile viewports) so `x + width <= right` and `y + height <= bottom`.
+    if width > 0.0 && left + width > right {
+        width = width.next_down().max(0.0);
+    }
+    if height > 0.0 && top + height > bottom {
+        height = height.next_down().max(0.0);
+    }
     BoundingBox {
-        x: snap_to_pixel_grid(bbox.x, scale_factor),
-        y: snap_to_pixel_grid(bbox.y, scale_factor),
-        width: snap_to_pixel_grid(bbox.width, scale_factor).max(0.0),
-        height: snap_to_pixel_grid(bbox.height, scale_factor).max(0.0),
+        x: left,
+        y: top,
+        width,
+        height,
     }
 }
 
@@ -257,16 +290,10 @@ fn estimate_wrapped_lines(text: &str, max_line_width: f32, char_width: f32) -> f
 /// available width, shared between `compute_taffy_layout` and `compute_fallback_layout`.
 #[must_use]
 fn compute_available_widths(cs: &ComputedStyle, parent_avail_w: f32) -> (f32, f32) {
-    let margin_h = if cs.margin_px.is_finite() && cs.margin_px > 0.0 {
-        cs.margin_px * 2.0
-    } else {
-        0.0
-    };
-    let pad_h = if cs.padding_px.is_finite() && cs.padding_px > 0.0 {
-        cs.padding_px * 2.0
-    } else {
-        0.0
-    };
+    let (_, margin_r, _, margin_l) = cs.effective_margin_sides();
+    let (_, pad_r, _, pad_l) = cs.effective_padding_sides();
+    let margin_h = margin_l + margin_r;
+    let pad_h = pad_l + pad_r;
     let node_avail_w = cs
         .width_px
         .filter(|w| w.is_finite() && *w > 0.0)
@@ -275,6 +302,94 @@ fn compute_available_widths(cs: &ComputedStyle, parent_avail_w: f32) -> (f32, f3
         });
     let child_avail_w = (node_avail_w - pad_h).max(24.0);
     (node_avail_w, child_avail_w)
+}
+
+/// Minimum readable column width in logical CSS pixels used to responsively collapse dense
+/// multi-column CSS grids on narrow mobile viewports so cards and badges do not collide.
+#[cfg(feature = "layout")]
+const MIN_RESPONSIVE_GRID_COLUMN_PX: f32 = 180.0;
+
+/// Parses a CSS `grid-template-columns` declaration into `(requested_columns, min_track_px)`.
+#[cfg(feature = "layout")]
+#[must_use]
+fn parse_grid_template_columns_count(spec: Option<&str>) -> (usize, Option<f32>) {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (1, None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("repeat(")
+        && let Some(inner) = rest.strip_suffix(')')
+        && let Some((count_part, track_part)) = inner.split_once(',')
+    {
+        let count_trimmed = count_part.trim();
+        let min_px = parse_minmax_min_px(track_part.trim());
+        if let Ok(n) = count_trimmed.parse::<usize>() {
+            return (n.clamp(1, 24), min_px);
+        }
+        if matches!(count_trimmed, "auto-fill" | "auto-fit") {
+            return (24, min_px);
+        }
+    }
+    // Count top-level whitespace-separated track tokens (without splitting inside parentheses).
+    let mut tracks = 0usize;
+    let mut depth = 0usize;
+    let mut in_token = false;
+    for b in lower.bytes() {
+        match b {
+            b'(' => {
+                if !in_token {
+                    tracks += 1;
+                    in_token = true;
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+            }
+            b if b.is_ascii_whitespace() && depth == 0 => {
+                in_token = false;
+            }
+            _ => {
+                if !in_token {
+                    tracks += 1;
+                    in_token = true;
+                }
+            }
+        }
+    }
+    (tracks.clamp(1, 24), None)
+}
+
+#[cfg(feature = "layout")]
+#[must_use]
+fn parse_minmax_min_px(track: &str) -> Option<f32> {
+    let inner = track.strip_prefix("minmax(")?.strip_suffix(')')?;
+    let (min_part, _) = inner.split_once(',')?;
+    let px = min_part
+        .trim()
+        .strip_suffix("px")?
+        .trim()
+        .parse::<f32>()
+        .ok()?;
+    (px.is_finite() && px > 0.0).then_some(px)
+}
+
+/// Resolves the effective CSS Grid column count for `inner_width` so desktop/tablet viewports
+/// preserve multi-column grids while narrow phone viewports gracefully collapse columns.
+#[cfg(feature = "layout")]
+#[must_use]
+fn resolve_responsive_grid_columns(cs: &ComputedStyle, inner_width: f32, font_scale: f32) -> usize {
+    let (requested, explicit_min_px) =
+        parse_grid_template_columns_count(cs.grid_template_columns.as_deref());
+    if requested <= 1 {
+        return 1;
+    }
+    let col_gap = cs.effective_column_gap();
+    let min_col = explicit_min_px
+        .unwrap_or(MIN_RESPONSIVE_GRID_COLUMN_PX * font_scale)
+        .max(120.0);
+    let max_fitting = (((inner_width + col_gap) / (min_col + col_gap)).floor() as usize).max(1);
+    requested.min(max_fitting).max(1)
 }
 
 fn intrinsic_size(
@@ -287,22 +402,20 @@ fn intrinsic_size(
         return (0.0, 0.0);
     };
     let style = &node.computed_style;
-    let css_pad = if style.padding_px.is_finite() && style.padding_px > 0.0 {
-        style.padding_px
-    } else {
-        0.0
-    };
+    let (pad_t, pad_r, pad_b, pad_l) = style.effective_padding_sides();
+    let css_pad_v = (pad_t + pad_b) * 0.5;
     let (tag, role) = match &node.data {
         DomNodeData::Element(el) => (el.tag_name.as_str(), Some(AriaRole::from_html_element(el))),
         _ => ("", None),
     };
     let (default_pad_x, default_pad_y) = role.as_ref().map_or((2.0, 2.0), default_inner_padding);
-    let pad_x = css_pad.max(default_pad_x) * 2.0;
-    let pad_y = css_pad.max(default_pad_y) * 2.0;
+    let pad_x = pad_l.max(default_pad_x) + pad_r.max(default_pad_x);
+    let pad_y = pad_t.max(default_pad_y) + pad_b.max(default_pad_y);
     let font_size =
         (resolve_element_base_font_size(style, tag, role.as_ref()) * font_scale).clamp(6.0, 256.0);
     let char_width = font_size * if style.font_weight >= 600 { 0.60 } else { 0.56 };
     let line_height = font_size * 1.4;
+    let is_out_of_flow = matches!(style.position, CssPosition::Absolute | CssPosition::Fixed);
 
     let default_w = style
         .width_px
@@ -331,6 +444,17 @@ fn intrinsic_size(
                 "input" | "select" => (220.0 * font_scale).min(max_width),
                 "textarea" => (320.0 * font_scale).min(max_width),
                 "img" => parse_img_dimension(el.attr("width"), 160.0).min(max_width),
+                _ if is_out_of_flow => {
+                    // Shrink-to-fit width for out-of-flow positioned badges/overlays so they do
+                    // not span 100% of their containing block and collide with in-flow headings.
+                    let chars = doc
+                        .collect_visible_text(node_id)
+                        .trim()
+                        .chars()
+                        .count()
+                        .max(1) as f32;
+                    (chars * char_width + pad_x + (8.0 * font_scale)).min(max_width)
+                }
                 _ => max_width,
             },
             _ => max_width,
@@ -369,10 +493,10 @@ fn intrinsic_size(
                         .max(WCAG_MIN_CONTROL_HEIGHT_PX)
                 }
                 "input" | "select" => (line_height + pad_y + (4.0 * font_scale))
-                    .max(36.0 * font_scale + css_pad * 2.0)
+                    .max(36.0 * font_scale + css_pad_v * 2.0)
                     .max(WCAG_MIN_CONTROL_HEIGHT_PX),
                 "textarea" => (line_height + pad_y + (4.0 * font_scale))
-                    .max(96.0 * font_scale + css_pad * 2.0)
+                    .max(96.0 * font_scale + css_pad_v * 2.0)
                     .max(WCAG_MIN_CONTROL_HEIGHT_PX),
                 "a" => {
                     let text = doc.collect_visible_text(node_id);
@@ -432,6 +556,9 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
     taffy.disable_rounding();
     let mut dom_to_taffy: Vec<Option<taffy::NodeId>> = vec![None; doc.nodes.len()];
     let mut avail_widths: Vec<f32> = vec![viewport_width; doc.nodes.len()];
+    let mut grid_columns: Vec<usize> = vec![1; doc.nodes.len()];
+    let mut grid_item_widths: Vec<Option<f32>> = vec![None; doc.nodes.len()];
+    let mut abs_top_clearance: Vec<f32> = vec![0.0; doc.nodes.len()];
     let mut mixed_inline_blocks: Vec<bool> = vec![false; doc.nodes.len()];
 
     let body_id = doc.body_or_root();
@@ -459,10 +586,70 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
             continue;
         }
 
-        let (node_avail_w, child_avail_w) =
+        let (node_avail_w, mut child_avail_w) =
             compute_available_widths(&node.computed_style, parent_avail_w);
         if let Some(slot) = avail_widths.get_mut(dom_id) {
             *slot = node_avail_w;
+        }
+
+        let mut assigned_grid_col_width: Option<f32> = None;
+        if node.computed_style.display == CssDisplay::Grid {
+            let cols = resolve_responsive_grid_columns(
+                &node.computed_style,
+                child_avail_w,
+                viewport.font_scale,
+            );
+            if let Some(slot) = grid_columns.get_mut(dom_id) {
+                *slot = cols;
+            }
+            if cols > 1 {
+                let col_gap = node.computed_style.effective_column_gap();
+                let total_gap = col_gap * ((cols - 1) as f32);
+                let col_w = ((child_avail_w - total_gap) / (cols as f32)).max(24.0);
+                child_avail_w = col_w;
+                assigned_grid_col_width = Some(col_w);
+            }
+        }
+
+        // If this container has both out-of-flow top-positioned badges (e.g. `position: absolute;
+        // top: 4px; right: 4px;`) and in-flow children, reserve top clearance when the badge's
+        // vertical band intersects the container's top padding so long headings/paragraphs never
+        // collide with corner badges on either desktop or phone viewports.
+        let (pad_t, _, _, _) = node.computed_style.effective_padding_sides();
+        let mut required_top_clearance = 0.0_f32;
+        let mut has_in_flow_child = false;
+        for &cid in &node.children {
+            let Some(cnode) = doc.node(cid) else {
+                continue;
+            };
+            if cnode.computed_style.is_hidden() || !matches!(cnode.data, DomNodeData::Element(_)) {
+                continue;
+            }
+            if matches!(
+                cnode.computed_style.position,
+                CssPosition::Absolute | CssPosition::Fixed
+            ) {
+                if let Some(top_px) = cnode.computed_style.top_px {
+                    let (_, badge_h) = intrinsic_size(doc, cid, child_avail_w, viewport.font_scale);
+                    let badge_bottom = top_px + badge_h + 4.0;
+                    if badge_bottom > pad_t {
+                        required_top_clearance = required_top_clearance.max(badge_bottom);
+                    }
+                }
+            } else {
+                has_in_flow_child = true;
+                if let Some(col_w) = assigned_grid_col_width
+                    && let Some(slot) = grid_item_widths.get_mut(cid)
+                {
+                    *slot = Some(col_w);
+                }
+            }
+        }
+        if has_in_flow_child
+            && required_top_clearance > pad_t
+            && let Some(slot) = abs_top_clearance.get_mut(dom_id)
+        {
+            *slot = required_top_clearance;
         }
 
         let is_mixed_block = is_mixed_inline_text_block(doc, dom_id);
@@ -494,7 +681,16 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
         }
 
         let cs = &node.computed_style;
+        let (pad_t, pad_r, pad_b, pad_l) = cs.effective_padding_sides();
+        let effective_pad_t = pad_t.max(abs_top_clearance.get(dom_id).copied().unwrap_or(0.0));
+        let (margin_t, margin_r, margin_b, margin_l) = cs.effective_margin_sides();
+        let row_gap = cs.effective_row_gap();
+        let col_gap = cs.effective_column_gap();
+        let is_multi_col_grid =
+            cs.display == CssDisplay::Grid && grid_columns.get(dom_id).copied().unwrap_or(1) > 1;
+
         let flex_direction = match cs.display {
+            CssDisplay::Grid if is_multi_col_grid => FlexDirection::Row,
             CssDisplay::Flex if cs.flex_direction_row => FlexDirection::Row,
             CssDisplay::Inline | CssDisplay::InlineBlock => FlexDirection::Row,
             _ => FlexDirection::Column,
@@ -504,19 +700,58 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
         } else {
             FlexWrap::NoWrap
         };
+        let taffy_position = match cs.position {
+            CssPosition::Absolute | CssPosition::Fixed => Position::Absolute,
+            CssPosition::Static | CssPosition::Relative | CssPosition::Sticky => Position::Relative,
+        };
+        let inset = if taffy_position == Position::Absolute {
+            Rect {
+                left: cs
+                    .left_px
+                    .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length),
+                right: cs
+                    .right_px
+                    .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length),
+                top: cs
+                    .top_px
+                    .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length),
+                bottom: cs
+                    .bottom_px
+                    .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length),
+            }
+        } else {
+            Rect::auto()
+        };
+
         let mut style = Style {
             display: match cs.display {
                 CssDisplay::None => Display::None,
-                CssDisplay::Flex => Display::Flex,
                 _ => Display::Flex,
             },
+            position: taffy_position,
+            inset,
             flex_direction,
             flex_wrap,
             flex_shrink: 0.0,
-            padding: Rect::length(cs.padding_px),
-            margin: Rect::length(cs.margin_px),
+            gap: Size {
+                width: LengthPercentage::length(col_gap),
+                height: LengthPercentage::length(row_gap),
+            },
+            padding: Rect {
+                top: LengthPercentage::length(effective_pad_t),
+                right: LengthPercentage::length(pad_r),
+                bottom: LengthPercentage::length(pad_b),
+                left: LengthPercentage::length(pad_l),
+            },
+            margin: Rect {
+                top: LengthPercentageAuto::length(margin_t),
+                right: LengthPercentageAuto::length(margin_r),
+                bottom: LengthPercentageAuto::length(margin_b),
+                left: LengthPercentageAuto::length(margin_l),
+            },
             ..Default::default()
         };
+
         let node_avail_w = avail_widths.get(dom_id).copied().unwrap_or(viewport_width);
         if flex_direction == FlexDirection::Row && cs.width_px.is_none() {
             style.max_size.width = LengthPercentageAuto::length(node_avail_w);
@@ -524,13 +759,16 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
 
         if child_taffy_ids.is_empty() {
             let (w, h) = intrinsic_size(doc, dom_id, node_avail_w, viewport.font_scale);
+            let final_w = grid_item_widths.get(dom_id).copied().flatten().unwrap_or(w);
             style.size = Size {
-                width: Dimension::length(w),
+                width: Dimension::length(final_w),
                 height: Dimension::length(h),
             };
         } else {
             if let Some(w) = cs.width_px.filter(|w| w.is_finite() && *w >= 0.0) {
                 style.size.width = Dimension::length(w.min(MAX_LAYOUT_DIMENSION_PX));
+            } else if let Some(col_w) = grid_item_widths.get(dom_id).copied().flatten() {
+                style.size.width = Dimension::length(col_w);
             }
             if let Some(h) = cs.height_px.filter(|h| h.is_finite() && *h >= 0.0) {
                 style.size.height = Dimension::length(h.min(MAX_LAYOUT_DIMENSION_PX));
@@ -1272,5 +1510,109 @@ mod tests {
         );
         assert_eq!(advance_cursor_y(100.0, f32::INFINITY), 100.0);
         assert_eq!(advance_cursor_y(100.0, f32::NAN), 100.0);
+    }
+
+    #[test]
+    fn edge_based_snap_bounding_box_prevents_1px_sibling_overlaps_across_scales() {
+        for scale in [1.0_f32, 1.5, 2.0, 3.0] {
+            let mut y = 10.3_f32;
+            let mut snapped_boxes = Vec::new();
+            for i in 0..24 {
+                let h = 19.4 + (i % 5) as f32 * 0.13;
+                let bbox = snap_bounding_box(
+                    BoundingBox {
+                        x: 12.4,
+                        y,
+                        width: 300.6,
+                        height: h,
+                    },
+                    scale,
+                );
+                snapped_boxes.push(bbox);
+                y += h;
+            }
+
+            for pair in snapped_boxes.windows(2) {
+                let prev = pair[0];
+                let next = pair[1];
+                assert!(
+                    prev.y + prev.height <= next.y,
+                    "edge-snapped siblings overlapped at scale {scale}: prev={prev:?} (bottom={}) > next={next:?}",
+                    prev.y + prev.height
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn responsive_css_grid_and_absolute_badges_layout_across_desktop_and_phone() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+<style>
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; padding: 12px; }
+  .tile { position: relative; padding: 12px; }
+  .badge { position: absolute; top: 4px; right: 4px; }
+</style>
+</head>
+<body>
+  <section class="grid">
+    <article id="t1" class="tile"><span id="b1" class="badge">LIVE</span><h3 id="h1">Tile One</h3></article>
+    <article id="t2" class="tile"><span id="b2" class="badge">HD</span><h3 id="h2">Tile Two</h3></article>
+    <article id="t3" class="tile"><span id="b3" class="badge">4K</span><h3 id="h3">Tile Three</h3></article>
+  </section>
+</body>
+</html>"#;
+        let doc = crate::dom::DomDocument::parse_html(html);
+
+        let find_id = |id: &str| {
+            doc.nodes
+                .iter()
+                .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(id)))
+                .expect("element id must exist")
+                .id
+        };
+
+        // Desktop: 3 columns side-by-side horizontally when the `layout` feature is enabled,
+        // or clean non-overlapping vertical stacking in the minimal fallback layout.
+        let desktop_bounds = compute_layout(&doc, 1280, 800);
+        let t1 = desktop_bounds[&find_id("t1")];
+        let t2 = desktop_bounds[&find_id("t2")];
+        let t3 = desktop_bounds[&find_id("t3")];
+        #[cfg(feature = "layout")]
+        {
+            assert!(
+                (t1.y - t2.y).abs() <= 1.0 && (t2.y - t3.y).abs() <= 1.0,
+                "Desktop 3-column grid should place tiles on the same row: t1={t1:?}, t2={t2:?}, t3={t3:?}"
+            );
+            assert!(
+                t1.x + t1.width <= t2.x && t2.x + t2.width <= t3.x,
+                "Desktop 3-column grid tiles must not horizontally overlap: t1={t1:?}, t2={t2:?}, t3={t3:?}"
+            );
+        }
+        #[cfg(not(feature = "layout"))]
+        {
+            assert!(
+                t1.y + t1.height <= t2.y && t2.y + t2.height <= t3.y,
+                "Fallback layout tiles must stack cleanly without overlap: t1={t1:?}, t2={t2:?}, t3={t3:?}"
+            );
+        }
+
+        let b1 = desktop_bounds[&find_id("b1")];
+        let h1 = desktop_bounds[&find_id("h1")];
+        assert!(
+            b1.y + b1.height <= h1.y || b1.x + b1.width <= h1.x || h1.x + h1.width <= b1.x,
+            "Absolute badge must not overlap tile heading on Desktop: badge={b1:?}, heading={h1:?}"
+        );
+
+        // Phone: collapses cleanly to 1 column without vertical overlaps.
+        let phone_bounds = compute_layout_with_scale(&doc, LayoutViewport::new(390, 844, 3.0, 1.0));
+        let pt1 = phone_bounds[&find_id("t1")];
+        let pt2 = phone_bounds[&find_id("t2")];
+        let pt3 = phone_bounds[&find_id("t3")];
+        assert!(
+            pt1.y + pt1.height <= pt2.y && pt2.y + pt2.height <= pt3.y,
+            "Phone collapsed grid tiles must stack cleanly without overlap: pt1={pt1:?}, pt2={pt2:?}, pt3={pt3:?}"
+        );
     }
 }

@@ -41,8 +41,8 @@ pub use self::tls::{build_pure_rust_tls_config, default_pure_rust_crypto_provide
 pub use self::url_util::redact_url_for_error;
 pub(crate) use self::url_util::{HttpScheme, ParsedHttpUrl};
 
-/// Default maximum number of HTTP redirects followed per request (`5`).
-pub const DEFAULT_MAX_REDIRECTS: usize = 5;
+/// Default maximum number of HTTP redirects followed per request (`10`).
+pub const DEFAULT_MAX_REDIRECTS: usize = 10;
 
 /// Default maximum HTTP response body size in bytes (`10 MiB`), applied to both raw wire bytes
 /// and decompressed gzip/deflate payloads.
@@ -67,7 +67,14 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default `User-Agent` header advertised by [`PureRustHttpFetcher`].
-pub const DEFAULT_USER_AGENT: &str = "RustBrowser/0.1 (Pure-Rust)";
+///
+/// Uses a modern standards-compatible browser token while retaining the `RustBrowser/0.1`
+/// product identifier so complex modern sites (YouTube, Google, Wikipedia) serve full HTML
+/// instead of legacy-client interstitials or bot-rejection errors.
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 RustBrowser/0.1";
+
+/// Default `Accept-Language` header advertised by [`PureRustHttpFetcher`] when not overridden.
+pub const DEFAULT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
 /// Supported HTTP request methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

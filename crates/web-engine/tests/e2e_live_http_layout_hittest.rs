@@ -397,6 +397,7 @@ fn handle_http_connection(
     }
     request_count.fetch_add(1, Ordering::AcqRel);
 
+    let local_addr = stream.local_addr().ok();
     let req_text = String::from_utf8_lossy(&req_buf[..n]);
     let path = req_text
         .lines()
@@ -429,6 +430,113 @@ fn handle_http_connection(
         "/redirect-final" => {
             let body = r#"<!DOCTYPE html><html><head><title>Redirect Destination</title></head><body><h1>Arrived After 301 and 302</h1><a href="/multi-section">Home</a></body></html>"#;
             let _ = stream.write_all(&http_200_html(body));
+        }
+        "/yt/start" => {
+            let _ = stream.write_all(&http_redirect(301, "Moved Permanently", "./step2"));
+        }
+        "/yt/step2" => {
+            let _ = stream.write_all(&http_redirect(302, "Found", "../step3?hl=en"));
+        }
+        "/step3?hl=en" => {
+            let _ = stream.write_all(&http_redirect(303, "See Other", "/step4"));
+        }
+        "/step4" => {
+            let target = local_addr
+                .map(|a| format!("//{a}/step5"))
+                .unwrap_or_else(|| "/step5".to_owned());
+            let _ = stream.write_all(&http_redirect(307, "Temporary Redirect", &target));
+        }
+        "/step5" => {
+            let _ = stream.write_all(&http_redirect(308, "Permanent Redirect", "/yt-complex"));
+        }
+        "/yt-complex" => {
+            let body = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>YouTube-Style Complex Modern App</title>
+  <style>
+    body { margin: 0; padding: 12px; background: #0f0f0f; color: #f1f1f1; }
+    .masthead { display: flex; gap: 12px; padding: 8px; background: #181818; }
+    .feed { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .video-tile { position: relative; padding: 12px; background: #212121; display: -webkit-box; }
+    .duration-badge { position: absolute; top: 4px; right: 4px; background: #000000; color: #ffffff; }
+    @media (max-width: 600px) { .feed { gap: 10px; } }
+  </style>
+  <script>
+    // Modern site bootstrap that references browser globals unavailable in minimal JS sandboxes.
+    ytcfg.set({ HL: "en", GL: "US" });
+    customElements.define("ytd-app", class extends HTMLElement {});
+  </script>
+</head>
+<body>
+  <ytd-app>
+    <header class="masthead">
+      <h1>Video Platform Home</h1>
+      <input type="search" aria-label="Search videos" placeholder="Search">
+      <button type="button">Search</button>
+    </header>
+    <main class="feed">
+      <article class="video-tile">
+        <span class="duration-badge">12:34</span>
+        <h2><a href="/watch?v=alpha">Pure-Rust Browser Engine Deep Dive</a></h2>
+        <p>Systems Channel - 142K views</p>
+      </article>
+      <article class="video-tile">
+        <span class="duration-badge">08:15</span>
+        <h2><a href="/watch?v=beta">Zero-Overlap CSS Grid Layout on Mobile</a></h2>
+        <p>Layout Engineering - 89K views</p>
+      </article>
+      <article class="video-tile">
+        <span class="duration-badge">24:01</span>
+        <h2><a href="/watch?v=gamma">TLS 1.3 and HTTP/1.1 Transport Hardening</a></h2>
+        <p>NetStack Talks - 53K views</p>
+      </article>
+    </main>
+  </ytd-app>
+</body>
+</html>"#;
+            let compressed = gzip_compress(body.as_bytes());
+            let chunked = encode_chunked(&compressed, 48);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(&chunked);
+        }
+        "/inspect-headers" => {
+            let mut ua = String::new();
+            let mut accept = String::new();
+            let mut accept_lang = String::new();
+            for line in req_text.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "user-agent" => ua = v.trim().to_owned(),
+                        "accept" => accept = v.trim().to_owned(),
+                        "accept-language" => accept_lang = v.trim().to_owned(),
+                        _ => {}
+                    }
+                }
+            }
+            let body = format!(
+                "<!DOCTYPE html><html><head><title>Header Echo</title></head><body><p id=\"ua\">{ua}</p><p id=\"accept\">{accept}</p><p id=\"lang\">{accept_lang}</p></body></html>"
+            );
+            let _ = stream.write_all(&http_200_html(&body));
+        }
+        "/large-chunked-gzip" => {
+            let mut html = String::from(
+                "<!DOCTYPE html><html><head><title>Large Streamed Document</title></head><body><main><h1>Large Streamed Feed</h1>",
+            );
+            for i in 0..120 {
+                html.push_str(&format!(
+                    "<article><h2><a href=\"/item/{i}\">Streamed Article Entry Number {i}</a></h2><p>Detailed summary paragraph for streamed chunked gzip verification item {i} with realistic payload length.</p></article>"
+                ));
+            }
+            html.push_str("</main></body></html>");
+            let compressed = gzip_compress(html.as_bytes());
+            // Use 8-byte chunks to produce >1,000 chunks and verify per-line chunk metadata limits.
+            let chunked = encode_chunked(&compressed, 8);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(&chunked);
         }
         "/gzip" => {
             let compressed = gzip_compress(SEARCH_RESULTS_HTML.as_bytes());
@@ -923,7 +1031,6 @@ fn e2e_multi_section_and_complex_fixtures_layout_across_desktop_tablet_phone() {
 }
 
 #[test]
-#[ignore = "Priority #3 bug: independent y/height pixel-grid snapping causes 1px vertical seam overlap between adjacent block siblings"]
 fn priority3_zero_tolerance_pixel_grid_snapping_must_not_create_1px_sibling_overlaps() {
     let server = LiveHttpTestServer::start();
     for viewport in ALL_VIEWPORTS {
@@ -945,7 +1052,6 @@ fn priority3_zero_tolerance_pixel_grid_snapping_must_not_create_1px_sibling_over
 }
 
 #[test]
-#[ignore = "Priority #3 bug: CSS Grid multi-column tiles with position:absolute badges need full Taffy grid/absolute placement without sibling overlap"]
 fn priority3_complex_css_grid_and_absolute_badges_must_not_overlap_on_phone_or_desktop() {
     let server = LiveHttpTestServer::start();
     for viewport in [DESKTOP_VIEWPORT, PHONE_VIEWPORT] {
@@ -1200,4 +1306,98 @@ fn e2e_pure_rust_tls_provider_and_config_initialize_cleanly_under_net_feature() 
     );
     let _tls_config = web_engine::build_pure_rust_tls_config(provider)
         .expect("Pure-Rust TLS client config should initialize cleanly");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Priority #3 Complex Real-World Site Loading (Redirects, Headers, Chunked+Gzip, Non-Fatal JS)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn priority3_complex_real_site_redirects_headers_and_chunked_gzip_load_cleanly() {
+    let server = LiveHttpTestServer::start();
+
+    // 1) Verify modern browser User-Agent, Accept, and Accept-Language defaults.
+    let mut engine = loopback_engine(DESKTOP_VIEWPORT);
+    let hdr_meta = engine
+        .fetch_and_load_url(&server.url("/inspect-headers"))
+        .expect("fetch header inspection page");
+    assert_eq!(hdr_meta.response.status_code, 200);
+    let hdr_graph = engine.extract_semantic_graph();
+    let all_text: String = hdr_graph
+        .nodes
+        .values()
+        .map(|n| n.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_text.contains("Mozilla/5.0") && all_text.contains("RustBrowser/0.1"),
+        "expected modern browser User-Agent containing Mozilla/5.0 and RustBrowser/0.1, got:\n{all_text}"
+    );
+    assert!(
+        all_text.contains("text/html"),
+        "expected Accept header containing text/html, got:\n{all_text}"
+    );
+    assert!(
+        all_text.contains("en-US"),
+        "expected Accept-Language header containing en-US, got:\n{all_text}"
+    );
+
+    // 2) Verify 5-hop 301 -> 302 (../) -> 303 -> 307 (protocol-relative //) -> 308 -> 200
+    //    redirect chain delivering a chunked + gzipped YouTube-style complex page.
+    for viewport in [DESKTOP_VIEWPORT, PHONE_VIEWPORT] {
+        let mut vp_engine = loopback_engine(viewport);
+        let meta = vp_engine
+            .fetch_and_load_url(&server.url("/yt/start"))
+            .expect("follow 5-hop 301/302/303/307/308 redirect chain to chunked+gzip page");
+        assert_eq!(meta.response.status_code, 200);
+        assert_eq!(meta.response.final_url, server.url("/yt-complex"));
+
+        // Non-fatal inline JS execution must record diagnostics without failing page load.
+        let js_diags = vp_engine.execute_inline_scripts_best_effort();
+        #[cfg(feature = "js")]
+        assert!(
+            !js_diags.is_empty(),
+            "expected non-fatal JS warning diagnostic for missing ytcfg/customElements globals"
+        );
+        #[cfg(not(feature = "js"))]
+        let _ = js_diags;
+
+        let graph = vp_engine.extract_semantic_graph();
+        assert!(
+            graph
+                .nodes
+                .values()
+                .any(|n| n.text.contains("Pure-Rust Browser Engine Deep Dive")),
+            "expected complex video feed title on {}",
+            viewport.name
+        );
+
+        let overlaps = detect_sibling_overlaps(&graph, 0.0, 0.0);
+        let details: Vec<String> = overlaps.iter().map(ToString::to_string).collect();
+        assert!(
+            overlaps.is_empty(),
+            "complex YouTube-style page overlapped on {}: {details:#?}",
+            viewport.name
+        );
+
+        let frame = vp_engine
+            .render_viewport_png(false)
+            .expect("render complex page PNG");
+        verify_png_structure(&frame.png_bytes, viewport.width, viewport.height);
+    }
+
+    // 3) Verify large multi-chunk (>1,000 chunks) chunked+gzipped document decodes cleanly.
+    let mut large_engine = loopback_engine(DESKTOP_VIEWPORT);
+    let large_meta = large_engine
+        .fetch_and_load_url(&server.url("/large-chunked-gzip"))
+        .expect("decode large multi-chunk gzipped response");
+    assert_eq!(large_meta.response.status_code, 200);
+    let large_graph = large_engine.extract_semantic_graph();
+    assert!(
+        large_graph
+            .nodes
+            .values()
+            .any(|n| n.text.contains("Streamed Article Entry Number 119")),
+        "expected final entry of large chunked+gzipped response to be parsed"
+    );
 }

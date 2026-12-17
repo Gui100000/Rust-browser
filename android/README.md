@@ -25,6 +25,45 @@ Minimal, installable Android host shell (`dev.rustbrowser`) packaged over the Pu
 
    Output APK: `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Testing
+
+Both Android unit test suites run locally without an emulator or Android device, and both execute automatically before APK assembly in [`.github/workflows/build-artifacts.yml`](../.github/workflows/build-artifacts.yml) and [`.github/workflows/prerelease-windows-android.yml`](../.github/workflows/prerelease-windows-android.yml).
+
+### Kotlin JUnit 4 Unit Tests
+
+Run the JVM unit tests under `android/app/src/test/java/dev/rustbrowser/` (including `AccessibleViewportViewTest.kt`, `AndroidUiFormattersTest.kt`, `BackNavigationAndTapTest.kt`, and `UiSnapshotRevisionTrackerTest.kt`):
+
+```bash
+cd android && ./gradlew --no-daemon testDebugUnitTest
+```
+
+### Host C99 JNI Unit Tests (`browser_jni_test.c`)
+
+`android/app/src/test/cpp/browser_jni_test.c` exercises `android/app/src/main/cpp/browser_jni.c` against a mock `JNIEnv` and stubbed FFI symbols.
+
+**Option A — Direct host `cc` compilation** (requires a JDK with `JAVA_HOME` set; use `"${JAVA_HOME}/include/darwin"` instead of `"${JAVA_HOME}/include/linux"` on macOS):
+
+```bash
+cc -std=c99 -Wall -Wextra -Werror \
+  -I"${JAVA_HOME}/include" \
+  -I"${JAVA_HOME}/include/linux" \
+  -Icrates/browser-app-ffi/include \
+  android/app/src/main/cpp/browser_jni.c \
+  android/app/src/test/cpp/browser_jni_test.c \
+  -o /tmp/browser_jni_test
+/tmp/browser_jni_test
+```
+
+To match the sanitizer check run in CI, add `-fsanitize=address,undefined` to the `cc` command.
+
+**Option B — Opt-in host CMake target** (`BROWSER_JNI_BUILD_HOST_TESTS=ON`, which defaults to `OFF` for Android NDK APK builds):
+
+```bash
+cmake -S android/app/src/main/cpp -B /tmp/browser-jni-test-build -DBROWSER_JNI_BUILD_HOST_TESTS=ON
+cmake --build /tmp/browser-jni-test-build
+ctest --test-dir /tmp/browser-jni-test-build --output-on-failure
+```
+
 ## Release Signing & Monotonic Upgrades
 
 `android/app/build.gradle.kts` supports optional v2/v3 release signing driven by either environment variables (`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) or Gradle properties (`-PandroidKeystorePath`, `-PandroidKeystorePassword`, `-PandroidKeyAlias`, `-PandroidKeyPassword`):

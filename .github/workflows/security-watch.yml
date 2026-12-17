@@ -20,6 +20,7 @@ jobs:
   cargo-deny:
     name: Scheduled Cargo Deny (Advisories, Licenses & Pure-Rust Bans)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -40,6 +41,7 @@ jobs:
   cargo-audit:
     name: Scheduled Cargo Audit (Security Advisories)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       issues: write

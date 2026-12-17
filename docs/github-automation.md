@@ -12,15 +12,16 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 | Job ID | Display Name (Status Check) | What It Verifies |
 | --- | --- | --- |
 | `workspace-matrix` | `Workspace Check & Test (${{ matrix.os }})` | `cargo check --workspace` and `cargo test --workspace` on `ubuntu-latest`, `macos-latest`, and `windows-latest` |
-| `no-default-features-matrix` | `Minimal Build (${{ matrix.crate }} --no-default-features)` | `cargo check`, `cargo test`, and `cargo clippy -D warnings` with `--no-default-features` across all 9 workspace crates |
-| `single-feature-matrix` | `Feature Matrix (${{ matrix.crate }} / ${{ matrix.feature }})` | Isolated `--no-default-features --features <feature>` check, test, and clippy across every opt-in workspace feature and key combinations |
+| `no-default-features-matrix` | `Minimal Build (All 9 Crates --no-default-features)` | Batched `cargo check`, `cargo test`, and `cargo clippy -D warnings` with `--no-default-features` across all 9 workspace crates |
+| `single-feature-matrix` | `Feature Matrix (${{ matrix.group }})` | Batched isolated `--no-default-features --features <feature>` check, test, and clippy across 4 logical crate groups covering every opt-in workspace feature and key combinations |
 | `all-features-and-clippy` | `Workspace All-Features Test & Clippy` | `cargo fmt --all -- --check`, workspace clippy (default and `--all-features`), and `cargo test --workspace --all-features` |
 | `minimal-dependency-graph` | `Verify Minimal Dependency Graphs (--no-default-features)` | Asserts no optional engine or desktop crates leak into `--no-default-features` `cargo tree` graphs |
-| `mobile-and-arm64-check` | `Mobile & ARM64 Cross-Check (${{ matrix.target }})` | Cross-compiles `browser-app` and `browser-app-ffi` across 8 Android, iOS, ARM64 Linux/Windows, and macOS targets |
+| `mobile-and-arm64-check` | `Mobile & ARM64 Cross-Check (All 8 Targets)` | Batched cross-compilation check of `browser-app` and `browser-app-ffi` across all 8 Android, iOS, ARM64 Linux/Windows, and macOS targets |
 | `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check advisories licenses bans sources` via `taiki-e/install-action@cargo-deny` |
 | `cargo-audit` | `Cargo Audit (Security Advisories)` | RustSec advisory scan via `rustsec/audit-check@v2` |
 | `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `generate-licenses --check`, `check-docs-sync`, and `audit-repo-state --self-test` |
-| `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds only when all 9 upstream CI jobs report `success` |
+| `android-tests` | `Android JNI & Kotlin Unit Tests` | Runs Android JNI C sanitizer tests and Gradle Kotlin JUnit tests |
+| `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds only when all 10 upstream CI jobs report `success` |
 
 ### 2. `pr-automation.yml` — PR Labeling, Hygiene & Auto-Merge
 Triggers on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `ready_for_review`).
@@ -123,6 +124,9 @@ Triggers on `issues` (`opened`, `edited`, `reopened`) with per-issue concurrency
 - **Triage & Priority Guard:** On `opened` and `reopened` issues, applies `needs-triage` unless a priority (`priority:critical`, `priority:high`, `priority:medium`, `priority:low`) or terminal (`duplicate`, `invalid`, `wontfix`) label is already assigned.
 - **Structured Issue Form Parsing:** Parses `### <Heading>` form sections (ignoring fenced code blocks and `_No response_` placeholders) from the four templates in `.github/ISSUE_TEMPLATE/` to idempotently apply crate (`browser-core`..`browser-app-ffi`, `ci`, `docs`, `mobile`), platform (`platform:windows`, `platform:android`, `platform:macos`, `platform:linux`, `platform:ios`), and category (`bug`, `enhancement`, `compatibility`, `regression`, `security`) labels.
 - **Title-Only Fallback & Manifest Parity:** When no recognized Issue Form headings are present, applies a bounded title-only fallback (also covering `accessibility`, `docs`, and `ci`) while ignoring raw `issue.body` text to avoid false positives from logs. Every literal label referenced in `issue-triage.yml` is cross-checked against `.github/labels.yml` by `labels-and-milestones.yml`.
+
+### 13. `cancel-closed-pr-runs.yml` — Automatic Closed-PR Run Cancellation
+Triggers on `pull_request` (`closed`) with least-privilege `permissions: { actions: write }` and `timeout-minutes: 10`. Uses `actions/github-script@v9` to cancel any still-queued, waiting, or in-progress PR workflow runs for the closed or merged PR's number, head SHA, or same-repo non-`main` branch so superseded runs never starve the runner pool.
 
 ---
 

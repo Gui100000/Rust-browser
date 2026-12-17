@@ -879,11 +879,7 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
     if let Ok(original_ci) = fs::read_to_string(&ci_file) {
         let normalized_ci = original_ci.replace("\r\n", "\n");
         // 8a. Missing opt-in feature
-        let ci_missing_feat = normalized_ci.replacen(
-            "          - crate: web-engine\n            feature: net\n",
-            "",
-            1,
-        );
+        let ci_missing_feat = normalized_ci.replacen("              web-engine net\n", "", 1);
         let _ = fs::write(&ci_file, ci_missing_feat);
         let feat_errors = validate_repo_state(
             &ci_repo,
@@ -903,7 +899,11 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
         }
 
         // 8b. Missing crate in minimal-dependency-graph loop
-        let ci_missing_pkg = original_ci.replacen("browser-ui ", "", 1);
+        let ci_missing_pkg = original_ci.replacen(
+            "media-describer browser-ui browser-app",
+            "media-describer browser-app",
+            1,
+        );
         let _ = fs::write(&ci_file, ci_missing_pkg);
         let pkg_errors = validate_repo_state(
             &ci_repo,

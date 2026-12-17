@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::audit_spec::{run_self_test, scan_spec_file};
+use crate::io_cancel_lint::check_cancellable_io_interrupted;
 use crate::json::{JsonValue, parse_json};
 use crate::toml_parser::{TomlValue, parse_toml};
 
@@ -679,7 +680,7 @@ fn check_ci_manifest_parity(repo_root: &Path) -> Vec<String> {
     let (opt_in_features, crates_with_optional_third_party, optional_third_party_crates) =
         collect_workspace_feature_and_optional_dep_metadata(repo_root);
 
-    // 1. single-feature-matrix parity
+    // 1. single-feature-matrix parity (supports both batched `pairs: |` and legacy `- crate:`/`feature:` entries)
     match extract_ci_job_block(&ci_text, "single-feature-matrix") {
         None => errors.push(
             "CI parity drift: `.github/workflows/ci.yml` is missing job `single-feature-matrix`"
@@ -700,6 +701,35 @@ fn check_ci_manifest_parity(repo_root: &Path) -> Vec<String> {
                         ci_matrix_pairs.insert((c.to_string(), f.to_string()));
                     }
                 }
+            }
+            let mut idx = 0;
+            while idx < lines.len() {
+                let raw_line = lines[idx].trim_end_matches('\r');
+                let trimmed = raw_line.trim();
+                if trimmed.starts_with("pairs:") && trimmed.contains('|') {
+                    let base_indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+                    idx += 1;
+                    while idx < lines.len() {
+                        let sub = lines[idx].trim_end_matches('\r');
+                        let sub_trimmed = sub.trim();
+                        if sub_trimmed.is_empty() {
+                            idx += 1;
+                            continue;
+                        }
+                        let sub_indent = sub.len() - sub.trim_start_matches(' ').len();
+                        if sub_indent <= base_indent {
+                            break;
+                        }
+                        let mut parts = sub_trimmed.split_whitespace();
+                        if let (Some(c), Some(f), None) = (parts.next(), parts.next(), parts.next())
+                        {
+                            ci_matrix_pairs.insert((c.to_string(), f.to_string()));
+                        }
+                        idx += 1;
+                    }
+                    continue;
+                }
+                idx += 1;
             }
             let missing_features: Vec<String> = opt_in_features
                 .difference(&ci_matrix_pairs)
@@ -1553,6 +1583,7 @@ pub fn validate_repo_state(
             errors.extend(check_ci_manifest_parity(repo_root));
             errors.extend(check_workspace_dependency_inheritance(repo_root));
             errors.extend(check_agent_mcp_transport_contract(repo_root));
+            errors.extend(check_cancellable_io_interrupted(repo_root));
         }
     }
 

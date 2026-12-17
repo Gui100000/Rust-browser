@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,6 +27,7 @@ jobs:
   workspace-matrix:
     name: Workspace Check & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -48,21 +49,9 @@ jobs:
         run: cargo test --workspace
 
   no-default-features-matrix:
-    name: Minimal Build (${{ matrix.crate }} --no-default-features)
+    name: Minimal Build (All 9 Crates --no-default-features)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        crate:
-          - browser-core
-          - web-engine
-          - file-normalizer
-          - agent-mcp
-          - browser-migrator
-          - media-describer
-          - browser-ui
-          - browser-app
-          - browser-app-ffi
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -72,103 +61,84 @@ jobs:
         with:
           components: clippy
 
-      - name: Check, test, and lint ${{ matrix.crate }} (--no-default-features)
+      - name: Check, test, and lint all 9 workspace crates (--no-default-features)
         run: |
-          cargo check -p ${{ matrix.crate }} --no-default-features
-          cargo test -p ${{ matrix.crate }} --no-default-features
-          cargo clippy -p ${{ matrix.crate }} --no-default-features --all-targets -- -D warnings
+          set -euo pipefail
+          for crate in \
+            browser-core \
+            web-engine \
+            file-normalizer \
+            agent-mcp \
+            browser-migrator \
+            media-describer \
+            browser-ui \
+            browser-app \
+            browser-app-ffi; do
+            echo "::group::${crate} (--no-default-features)"
+            cargo check -p "${crate}" --no-default-features
+            cargo test -p "${crate}" --no-default-features
+            cargo clippy -p "${crate}" --no-default-features --all-targets -- -D warnings
+            echo "::endgroup::"
+          done
 
   single-feature-matrix:
-    name: Feature Matrix (${{ matrix.crate }} / ${{ matrix.feature }})
+    name: Feature Matrix (${{ matrix.group }})
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
-          - crate: browser-core
-            feature: persistence
-          - crate: browser-core
-            feature: desktop-keyring
-          - crate: browser-core
-            feature: updater
-          - crate: web-engine
-            feature: js
-          - crate: web-engine
-            feature: layout
-          - crate: web-engine
-            feature: wasmi
-          - crate: web-engine
-            feature: vector-render
-          - crate: web-engine
-            feature: net
-          - crate: web-engine
-            feature: adblock
-          - crate: file-normalizer
-            feature: documents
-          - crate: file-normalizer
-            feature: pdf
-          - crate: file-normalizer
-            feature: search
-          - crate: file-normalizer
-            feature: ocr
-          - crate: file-normalizer
-            feature: media
-          - crate: agent-mcp
-            feature: wasmi
-          - crate: browser-migrator
-            feature: desktop-profiles
-          - crate: media-describer
-            feature: ocr
-          - crate: media-describer
-            feature: candle
-          - crate: browser-ui
-            feature: accesskit
-          - crate: browser-ui
-            feature: gui-wgpu
-          - crate: browser-app
-            feature: desktop-profiles
-          - crate: browser-app
-            feature: wasmi
-          - crate: browser-app
-            feature: adblock
-          - crate: browser-app
-            feature: accesskit
-          - crate: browser-app
-            feature: gui-wgpu
-          - crate: browser-app
-            feature: vector-render
-          - crate: browser-app
-            feature: net
-          - crate: browser-app
-            feature: persistence
-          - crate: browser-app
-            feature: desktop-keyring
-          - crate: browser-app
-            feature: media
-          - crate: browser-app
-            feature: updater
-          - crate: browser-app
-            feature: updater,net
-          - crate: browser-app-ffi
-            feature: desktop-profiles
-          - crate: browser-app-ffi
-            feature: net
-          - crate: browser-app-ffi
-            feature: vector-render
-          - crate: browser-app-ffi
-            feature: layout
-          - crate: browser-app-ffi
-            feature: net,vector-render,layout
-          - crate: browser-app-ffi
-            feature: js
-          - crate: browser-app-ffi
-            feature: persistence
-          - crate: browser-app-ffi
-            feature: adblock
-          - crate: browser-app-ffi
-            feature: wasmi
-          - crate: browser-app-ffi
-            feature: updater
+          - group: core-and-engine
+            pairs: |
+              browser-core persistence
+              browser-core desktop-keyring
+              browser-core updater
+              web-engine js
+              web-engine layout
+              web-engine wasmi
+              web-engine vector-render
+              web-engine net
+              web-engine adblock
+          - group: normalizer-and-support
+            pairs: |
+              file-normalizer documents
+              file-normalizer pdf
+              file-normalizer search
+              file-normalizer ocr
+              file-normalizer media
+              agent-mcp wasmi
+              browser-migrator desktop-profiles
+              media-describer ocr
+              media-describer candle
+              browser-ui accesskit
+              browser-ui gui-wgpu
+          - group: browser-app
+            pairs: |
+              browser-app desktop-profiles
+              browser-app wasmi
+              browser-app adblock
+              browser-app accesskit
+              browser-app gui-wgpu
+              browser-app vector-render
+              browser-app net
+              browser-app persistence
+              browser-app desktop-keyring
+              browser-app media
+              browser-app updater
+              browser-app updater,net
+          - group: browser-app-ffi
+            pairs: |
+              browser-app-ffi desktop-profiles
+              browser-app-ffi net
+              browser-app-ffi vector-render
+              browser-app-ffi layout
+              browser-app-ffi net,vector-render,layout
+              browser-app-ffi js
+              browser-app-ffi persistence
+              browser-app-ffi adblock
+              browser-app-ffi wasmi
+              browser-app-ffi updater
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -178,15 +148,24 @@ jobs:
         with:
           components: clippy
 
-      - name: Check, test, and lint ${{ matrix.crate }} (--features ${{ matrix.feature }})
+      - name: Check, test, and lint ${{ matrix.group }} feature matrix
+        env:
+          FEATURE_PAIRS: ${{ matrix.pairs }}
         run: |
-          cargo check -p ${{ matrix.crate }} --no-default-features --features ${{ matrix.feature }}
-          cargo test -p ${{ matrix.crate }} --no-default-features --features ${{ matrix.feature }}
-          cargo clippy -p ${{ matrix.crate }} --no-default-features --features ${{ matrix.feature }} --all-targets -- -D warnings
+          set -euo pipefail
+          while read -r crate feature; do
+            [ -z "${crate}" ] && continue
+            echo "::group::${crate} (--no-default-features --features ${feature})"
+            cargo check -p "${crate}" --no-default-features --features "${feature}"
+            cargo test -p "${crate}" --no-default-features --features "${feature}"
+            cargo clippy -p "${crate}" --no-default-features --features "${feature}" --all-targets -- -D warnings
+            echo "::endgroup::"
+          done <<< "${FEATURE_PAIRS}"
 
   all-features-and-clippy:
     name: Workspace All-Features Test & Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -211,6 +190,7 @@ jobs:
   minimal-dependency-graph:
     name: Verify Minimal Dependency Graphs (--no-default-features)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -235,49 +215,45 @@ jobs:
           fi
 
   mobile-and-arm64-check:
-    name: Mobile & ARM64 Cross-Check (${{ matrix.target }})
+    name: Mobile & ARM64 Cross-Check (All 8 Targets)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - aarch64-linux-android
-          - armv7-linux-androideabi
-          - aarch64-apple-ios
-          - aarch64-apple-ios-sim
-          - x86_64-apple-ios
-          - aarch64-unknown-linux-gnu
-          - aarch64-pc-windows-msvc
-          - x86_64-apple-darwin
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup pinned Rust toolchain
+      - name: Setup pinned Rust toolchain with mobile & ARM64 targets
         uses: ./.github/actions/setup-rust
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-linux-android, armv7-linux-androideabi, aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios, aarch64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-apple-darwin
 
-      - name: Check browser-app and browser-app-ffi (--no-default-features)
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo check -p browser-app -p browser-app-ffi --no-default-features --target "$TARGET"
-
-      - name: Check Android ARM64 browser-app-ffi (net,vector-render,layout)
-        if: matrix.target == 'aarch64-linux-android'
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo check -p browser-app-ffi --no-default-features --features net,vector-render,layout --target "$TARGET"
-
-      - name: Check browser-app-ffi with live mobile features
-        if: matrix.target == 'aarch64-linux-android' || matrix.target == 'aarch64-apple-ios'
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target "$TARGET"
+      - name: Cross-check browser-app and browser-app-ffi across all 8 targets
+        run: |
+          set -euo pipefail
+          for TARGET in \
+            aarch64-linux-android \
+            armv7-linux-androideabi \
+            aarch64-apple-ios \
+            aarch64-apple-ios-sim \
+            x86_64-apple-ios \
+            aarch64-unknown-linux-gnu \
+            aarch64-pc-windows-msvc \
+            x86_64-apple-darwin; do
+            echo "::group::Cross-check ${TARGET}"
+            cargo check -p browser-app -p browser-app-ffi --no-default-features --target "$TARGET"
+            if [ "$TARGET" = "aarch64-linux-android" ]; then
+              cargo check -p browser-app-ffi --no-default-features --features net,vector-render,layout --target "$TARGET"
+            fi
+            if [ "$TARGET" = "aarch64-linux-android" ] || [ "$TARGET" = "aarch64-apple-ios" ]; then
+              cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target "$TARGET"
+            fi
+            echo "::endgroup::"
+          done
 
   cargo-deny:
     name: Cargo Deny (Licenses & Pure-Rust Bans)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -298,6 +274,7 @@ jobs:
   cargo-audit:
     name: Cargo Audit (Security Advisories)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -310,6 +287,7 @@ jobs:
   compliance-and-licenses:
     name: Compliance Docs, License Notices & PrivacyConfig Sync
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -332,6 +310,7 @@ jobs:
   android-tests:
     name: Android JNI & Kotlin Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -394,6 +373,7 @@ jobs:
   ci-required-gate:
     name: CI Required Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: always()
     needs:
       - workspace-matrix

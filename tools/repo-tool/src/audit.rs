@@ -2288,6 +2288,7 @@ fn check_workflow_job_timeouts(rel_path: &str, text: &str, errors: &mut Vec<Stri
     let mut in_jobs = false;
     let mut current_job: Option<&str> = None;
     let mut current_has_timeout = false;
+    let mut current_is_reusable_caller = false;
 
     for raw in text.lines() {
         let raw_line = raw.trim_end_matches('\r');
@@ -2306,6 +2307,7 @@ fn check_workflow_job_timeouts(rel_path: &str, text: &str, errors: &mut Vec<Stri
         if let Some(job_name) = parse_job_header_key(raw_line) {
             if let Some(prev_job) = current_job
                 && !current_has_timeout
+                && !current_is_reusable_caller
             {
                 errors.push(format!(
                     "{rel_path}: job `{prev_job}` is missing an explicit `timeout-minutes` bound."
@@ -2313,15 +2315,21 @@ fn check_workflow_job_timeouts(rel_path: &str, text: &str, errors: &mut Vec<Stri
             }
             current_job = Some(job_name);
             current_has_timeout = false;
+            current_is_reusable_caller = false;
             continue;
         }
-        if current_job.is_some() && parse_positive_timeout_minutes(raw_line).is_some() {
-            current_has_timeout = true;
+        if current_job.is_some() {
+            if parse_positive_timeout_minutes(raw_line).is_some() {
+                current_has_timeout = true;
+            } else if raw_line.starts_with("    uses:") {
+                current_is_reusable_caller = true;
+            }
         }
     }
 
     if let Some(prev_job) = current_job
         && !current_has_timeout
+        && !current_is_reusable_caller
     {
         errors.push(format!(
             "{rel_path}: job `{prev_job}` is missing an explicit `timeout-minutes` bound."
@@ -2960,6 +2968,21 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
                     && e.contains("unbounded-job")
                     && e.contains("timeout-minutes")),
             "expected missing timeout-minutes error, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_hygiene_allows_reusable_workflow_caller_without_job_timeout() {
+        let (root, _guard) = make_synthetic_workflow_repo("reusable_caller");
+        let _ = fs::write(
+            root.join(".github/workflows/orchestrator.yml"),
+            "name: Orchestrator\njobs:\n  detect:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n  call-ci:\n    needs: detect\n    uses: ./.github/workflows/ci.yml\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report.errors.is_empty(),
+            "expected reusable workflow caller job to pass hygiene audit without job-level timeout-minutes, got: {:?}",
             report.errors
         );
     }

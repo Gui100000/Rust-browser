@@ -18,6 +18,12 @@ on:
       - ".github/social-preview.svg"
       - ".github/workflows/repo-metadata-sync.yml"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Optional Git ref or commit SHA to check out"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -34,6 +40,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Validate .github/repo-metadata.json and social preview assets
         run: |
@@ -179,12 +187,14 @@ jobs:
   sync:
     name: Sync GitHub Repository Metadata
     needs: validate
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Sync description, homepage, and topics via GitHub API
         env:

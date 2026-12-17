@@ -16,6 +16,12 @@ on:
       - "rust-toolchain.toml"
       - ".github/workflows/devcontainer-ci.yml"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Optional Git ref or commit SHA to check out"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -34,6 +40,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Validate .devcontainer/devcontainer.json parity and Pure-Rust compliance
         run: |

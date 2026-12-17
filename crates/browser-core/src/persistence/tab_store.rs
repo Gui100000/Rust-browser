@@ -6,7 +6,8 @@ use std::path::Path;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::audit::current_utc_timestamp_ms;
+use crate::audit::{current_utc_timestamp_ms, redact_sensitive_text};
+use crate::browsing::redact_url_query_secrets;
 use crate::error::CoreError;
 use crate::persistence::{
     MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, backup_store_file, migrate_redb_store,
@@ -54,7 +55,7 @@ impl Default for PersistedSessionMeta {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedHistoryStack {
     #[serde(default)]
@@ -168,6 +169,84 @@ impl std::fmt::Debug for RedbTabManager {
             .field("max_history_per_tab", &self.max_history_per_tab)
             .finish_non_exhaustive()
     }
+}
+
+fn redact_free_text(text: &str) -> String {
+    if !text.contains("[REDACTED]") {
+        return redact_sensitive_text(text);
+    }
+    text.split("[REDACTED]")
+        .map(redact_sensitive_text)
+        .collect::<Vec<_>>()
+        .join("[REDACTED]")
+}
+
+fn redact_embedded_urls(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+
+    while let Some(rel_scheme) = text[cursor..].find("://") {
+        let scheme_sep = cursor + rel_scheme;
+        let mut url_start = scheme_sep;
+        while url_start > cursor {
+            let b = bytes[url_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                url_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let after_scheme = scheme_sep + 3;
+        let remainder = &text[after_scheme..];
+        let url_end_rel = remainder
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | '>' | ',' | ';'))
+            .unwrap_or(remainder.len());
+        let url_end = after_scheme + url_end_rel;
+
+        output.push_str(&text[cursor..url_start]);
+        output.push_str(&redact_url_query_secrets(&text[url_start..url_end]));
+        cursor = url_end;
+    }
+
+    output.push_str(&text[cursor..]);
+    output
+}
+
+fn redact_persisted_url(url: &str) -> String {
+    redact_free_text(&redact_url_query_secrets(url))
+}
+
+fn redact_persisted_text(text: &str) -> String {
+    redact_free_text(&redact_embedded_urls(text))
+}
+
+fn redact_tab_summary(tab: &TabSummary) -> TabSummary {
+    let mut redacted = tab.clone();
+    redacted.url = redact_persisted_url(&tab.url);
+    redacted.title = if tab.title == tab.url {
+        redacted.url.clone()
+    } else {
+        redact_persisted_text(&tab.title)
+    };
+    if let TabState::Error(ref message) = tab.state {
+        redacted.state = TabState::Error(redact_persisted_text(message));
+    }
+    redacted
+}
+
+fn redact_history_stack(stack: &PersistedHistoryStack) -> PersistedHistoryStack {
+    let mut redacted = stack.clone();
+    for entry in &mut redacted.entries {
+        let raw_url = entry.url.clone();
+        entry.url = redact_persisted_url(&raw_url);
+        entry.title = if entry.title == raw_url {
+            entry.url.clone()
+        } else {
+            redact_persisted_text(&entry.title)
+        };
+    }
+    redacted
 }
 
 fn read_tab_schema_version(read_txn: &redb::ReadTransaction) -> Result<Option<u32>, CoreError> {
@@ -460,6 +539,7 @@ impl RedbTabManager {
         };
 
         if let Some(meta) = existing_meta {
+            let mut needs_scrub = false;
             let mut tabs = BTreeMap::new();
             if let Ok(tabs_table) = read_txn.open_table(TABS_TABLE) {
                 let iter = tabs_table.iter().map_err(|err| {
@@ -477,7 +557,11 @@ impl RedbTabManager {
                     let tab: TabSummary = serde_json::from_str(value.value()).map_err(|err| {
                         CoreError::ConfigError(format!("failed to decode persisted tab: {err}"))
                     })?;
-                    tabs.insert(TabId(key.value()), tab);
+                    let sanitized = redact_tab_summary(&tab);
+                    if sanitized != tab {
+                        needs_scrub = true;
+                    }
+                    tabs.insert(TabId(key.value()), sanitized);
                 }
             }
 
@@ -508,13 +592,17 @@ impl RedbTabManager {
                     } else if stack.current_index >= stack.entries.len() {
                         stack.current_index = stack.entries.len() - 1;
                     }
-                    history.insert(TabId(key.value()), stack);
+                    let sanitized = redact_history_stack(&stack);
+                    if sanitized != stack {
+                        needs_scrub = true;
+                    }
+                    history.insert(TabId(key.value()), sanitized);
                 }
             }
 
             drop(read_txn);
 
-            Ok(Self {
+            let manager = Self {
                 db,
                 base_session_id: meta.base_session_id,
                 session_generation: meta.session_generation,
@@ -525,7 +613,15 @@ impl RedbTabManager {
                 history,
                 max_history_per_tab: meta.max_history_per_tab.max(1),
                 navigation_policy: NavigationPolicy::default(),
-            })
+            };
+            if needs_scrub {
+                manager.persist_full_state(
+                    &manager.current_meta(),
+                    &manager.tabs,
+                    &manager.history,
+                )?;
+            }
+            Ok(manager)
         } else {
             drop(read_txn);
             let base_session_id = default_session_id.into();
@@ -660,7 +756,8 @@ impl RedbTabManager {
         }
         let mut encoded_tabs = Vec::with_capacity(tabs.len());
         for (id, tab) in tabs {
-            let json = serde_json::to_string(tab).map_err(|err| {
+            let redacted = redact_tab_summary(tab);
+            let json = serde_json::to_string(&redacted).map_err(|err| {
                 CoreError::ConfigError(format!("failed to encode tab {}: {err}", id.0))
             })?;
             if json.len() > MAX_PERSISTED_JSON_BYTES {
@@ -672,7 +769,8 @@ impl RedbTabManager {
         }
         let mut encoded_history = Vec::with_capacity(history.len());
         for (id, stack) in history {
-            let json = serde_json::to_string(stack).map_err(|err| {
+            let redacted = redact_history_stack(stack);
+            let json = serde_json::to_string(&redacted).map_err(|err| {
                 CoreError::ConfigError(format!("failed to encode history {}: {err}", id.0))
             })?;
             if json.len() > MAX_PERSISTED_JSON_BYTES {
@@ -1324,6 +1422,254 @@ mod tests {
         assert!(err.to_string().contains(".bak"));
         assert!(!backup.exists(), "future rejection must not create .bak");
         assert_eq!(std::fs::read(&path).expect("read bytes after"), before);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    type RawTableRows = Vec<(u64, String)>;
+
+    fn dump_raw_table_json(path: &Path) -> (RawTableRows, RawTableRows) {
+        let ro_db = redb::ReadOnlyDatabase::open(path).expect("open read-only db");
+        let read_txn = ro_db.begin_read().expect("begin read");
+        let tabs = read_txn
+            .open_table(TABS_TABLE)
+            .expect("open tabs table")
+            .iter()
+            .expect("iter tabs")
+            .map(|entry| {
+                let (k, v) = entry.expect("tab row");
+                (k.value(), v.value().to_owned())
+            })
+            .collect();
+        let history = read_txn
+            .open_table(HISTORY_TABLE)
+            .expect("open history table")
+            .iter()
+            .expect("iter history")
+            .map(|entry| {
+                let (k, v) = entry.expect("history row");
+                (k.value(), v.value().to_owned())
+            })
+            .collect();
+        drop(read_txn);
+        let _ = ro_db.close();
+        (tabs, history)
+    }
+
+    #[test]
+    fn persisted_tabs_and_history_redact_url_and_error_secrets_while_keeping_session_live() {
+        let path = temp_db_path("redact-secrets");
+        let _ = std::fs::remove_file(&path);
+
+        let oauth_url = "https://app.example.org/oauth/callback?code=oauth_code_9f8e7d&page=2&lang=en#section-1";
+        let magic_link_url = "https://app.example.org/login?token=magic_tok_abc123&next=/dashboard";
+        let signed_url = "https://cdn.example.org/report.pdf?sig=signed_val_111&signature=sig_val_222&expires=1900000000";
+        let fragment_bearer_url = "https://app.example.org/session#access_token=frag_access_555&bearer=frag_bearer_666&view=compact";
+        let error_msg = "Navigation failed for https://app.example.org/cb?code=err_oauth_777&page=4 (Authorization: Bearer err_jwt_888)";
+
+        let (t1, t2) = {
+            let mut mgr = RedbTabManager::open(&path, "sess-redact").expect("open tab manager");
+            let t1 = mgr.create_tab(oauth_url).expect("create oauth tab");
+            mgr.navigate_tab(t1, magic_link_url)
+                .expect("navigate magic link");
+            mgr.navigate_tab(t1, signed_url)
+                .expect("navigate signed url");
+            mgr.set_tab_state(t1, TabState::Error(error_msg.to_owned()))
+                .expect("set error state");
+
+            let t2 = mgr
+                .create_tab(fragment_bearer_url)
+                .expect("create fragment bearer tab");
+
+            // Active in-memory session preserves full URLs (matching InMemoryTabManager).
+            assert_eq!(mgr.get_tab(t1).map(|t| t.url.as_str()), Some(signed_url));
+            assert_eq!(
+                mgr.get_tab(t2).map(|t| t.url.as_str()),
+                Some(fragment_bearer_url)
+            );
+            assert_eq!(
+                mgr.go_back(t1).expect("go back in active session"),
+                Some(magic_link_url.to_owned())
+            );
+            assert_eq!(
+                mgr.go_forward(t1).expect("go forward in active session"),
+                Some(signed_url.to_owned())
+            );
+
+            (t1, t2)
+        };
+
+        // Raw persisted tables on disk must never contain plaintext secrets.
+        let (raw_tabs, raw_history) = dump_raw_table_json(&path);
+        let all_persisted: String = raw_tabs
+            .iter()
+            .chain(raw_history.iter())
+            .map(|(_, json)| json.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for secret in [
+            "oauth_code_9f8e7d",
+            "magic_tok_abc123",
+            "signed_val_111",
+            "sig_val_222",
+            "frag_access_555",
+            "frag_bearer_666",
+            "err_oauth_777",
+            "err_jwt_888",
+        ] {
+            assert!(
+                !all_persisted.contains(secret),
+                "secret '{secret}' leaked into persisted redb tables"
+            );
+        }
+        assert!(all_persisted.contains("[REDACTED]"));
+        assert!(!all_persisted.contains("[REDACTED]]"));
+
+        // Non-sensitive query parameters and plain anchors remain intact on disk.
+        assert!(all_persisted.contains("page=2&lang=en#section-1"));
+        assert!(all_persisted.contains("next=/dashboard"));
+        assert!(all_persisted.contains("expires=1900000000"));
+        assert!(all_persisted.contains("view=compact"));
+
+        // Reopened session restores redacted URLs, titles, history, and error state.
+        let reopened = RedbTabManager::open(&path, "ignored").expect("reopen redacted store");
+        let restored_t1 = reopened.get_tab(t1).expect("tab 1 restored");
+        assert_eq!(
+            restored_t1.url,
+            "https://cdn.example.org/report.pdf?sig=[REDACTED]&signature=[REDACTED]&expires=1900000000"
+        );
+        assert_eq!(restored_t1.title, restored_t1.url);
+        assert_eq!(
+            restored_t1.state,
+            TabState::Error(
+                "Navigation failed for https://app.example.org/cb?code=[REDACTED]&page=4 (Authorization: [REDACTED]"
+                    .to_owned()
+            )
+        );
+
+        let snap_t1 = reopened
+            .tab_history_snapshot(t1)
+            .expect("tab 1 history restored");
+        assert_eq!(snap_t1.entries.len(), 3);
+        assert_eq!(
+            snap_t1.entries[0].url,
+            "https://app.example.org/oauth/callback?code=[REDACTED]&page=2&lang=en#section-1"
+        );
+        assert_eq!(snap_t1.entries[0].title, snap_t1.entries[0].url);
+        assert_eq!(
+            snap_t1.entries[1].url,
+            "https://app.example.org/login?token=[REDACTED]&next=/dashboard"
+        );
+        assert_eq!(snap_t1.entries[2].url, restored_t1.url);
+
+        let restored_t2 = reopened.get_tab(t2).expect("tab 2 restored");
+        assert_eq!(
+            restored_t2.url,
+            "https://app.example.org/session#access_token=[REDACTED]&bearer=[REDACTED]&view=compact"
+        );
+
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_unredacted_tab_store_is_scrubbed_on_open_without_bumping_schema_version() {
+        let path = temp_db_path("legacy-scrub");
+        let _ = std::fs::remove_file(&path);
+
+        // Seed a v1 tabs.redb directly with unredacted secrets in TABS_TABLE and HISTORY_TABLE.
+        {
+            let db = Database::create(&path).expect("create seeded db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta table");
+                let version = TAB_STORE_SCHEMA_VERSION.to_string();
+                meta.insert(SCHEMA_VERSION_KEY, version.as_str())
+                    .expect("insert schema version");
+                let meta_json = r#"{"schema_version":1,"base_session_id":"legacy-secret-sess","session_generation":0,"session_id":"legacy-secret-sess","next_id":2,"active_tab_id":1,"max_history_per_tab":64}"#;
+                meta.insert(META_STATE_KEY, meta_json).expect("insert meta");
+
+                let mut tabs = write_txn.open_table(TABS_TABLE).expect("tabs table");
+                let legacy_tab = r#"{"id":1,"url":"https://alice:hunter2@example.org/callback?code=legacy_oauth_111&page=3","title":"Callback https://example.org/login?token=legacy_title_tok_222","state":{"error":"Failed with Bearer legacy_err_jwt_333"},"active":true}"#;
+                tabs.insert(1_u64, legacy_tab).expect("insert legacy tab");
+
+                let mut history = write_txn.open_table(HISTORY_TABLE).expect("history table");
+                let legacy_history = r#"{"schema_version":1,"entries":[{"url":"https://cdn.example.org/doc?sig=legacy_sig_444&dl=1#access_token=legacy_frag_555","title":"https://cdn.example.org/doc?sig=legacy_sig_444&dl=1#access_token=legacy_frag_555","visited_at_ms":1000}],"current_index":0}"#;
+                history
+                    .insert(1_u64, legacy_history)
+                    .expect("insert legacy history");
+            }
+            write_txn.commit().expect("commit seeded db");
+        }
+
+        // Opening the legacy store must sanitize restored rows AND rewrite scrubbed rows to disk.
+        let reopened = RedbTabManager::open(&path, "ignored").expect("open and scrub legacy store");
+        assert_eq!(
+            reopened.schema_version().expect("schema version"),
+            TAB_STORE_SCHEMA_VERSION
+        );
+        let tab = reopened.get_tab(TabId(1)).expect("tab 1 restored");
+        assert_eq!(
+            tab.url,
+            "https://[REDACTED]@example.org/callback?code=[REDACTED]&page=3"
+        );
+        assert_eq!(
+            tab.title,
+            "Callback https://example.org/login?token=[REDACTED]"
+        );
+        assert_eq!(
+            tab.state,
+            TabState::Error("Failed with Bearer [REDACTED]".to_owned())
+        );
+
+        let snap = reopened
+            .tab_history_snapshot(TabId(1))
+            .expect("history restored");
+        assert_eq!(
+            snap.entries[0].url,
+            "https://cdn.example.org/doc?sig=[REDACTED]&dl=1#access_token=[REDACTED]"
+        );
+        assert_eq!(snap.entries[0].title, snap.entries[0].url);
+        drop(reopened);
+
+        // Inspect raw persisted tables directly after open to confirm disk was scrubbed.
+        let (raw_tabs, raw_history) = dump_raw_table_json(&path);
+        let all_persisted: String = raw_tabs
+            .iter()
+            .chain(raw_history.iter())
+            .map(|(_, json)| json.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for secret in [
+            "hunter2",
+            "legacy_oauth_111",
+            "legacy_title_tok_222",
+            "legacy_err_jwt_333",
+            "legacy_sig_444",
+            "legacy_frag_555",
+        ] {
+            assert!(
+                !all_persisted.contains(secret),
+                "legacy secret '{secret}' remained on disk after open"
+            );
+        }
+        assert!(all_persisted.contains("page=3"));
+        assert!(all_persisted.contains("dl=1"));
+        assert!(!all_persisted.contains("[REDACTED]]"));
+
+        // Reopening a second time must be idempotent (no double-bracket corruption).
+        let reopened_again = RedbTabManager::open(&path, "ignored").expect("reopen scrubbed store");
+        let tab_again = reopened_again.get_tab(TabId(1)).expect("tab 1 restored");
+        assert_eq!(
+            tab_again.url,
+            "https://[REDACTED]@example.org/callback?code=[REDACTED]&page=3"
+        );
+        assert_eq!(
+            tab_again.state,
+            TabState::Error("Failed with Bearer [REDACTED]".to_owned())
+        );
+        drop(reopened_again);
 
         let _ = std::fs::remove_file(&path);
     }

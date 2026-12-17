@@ -34,25 +34,212 @@ on:
   workflow_run:
     workflows:
       - "CI"
-      - "PR Automation"
     types:
       - completed
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Optional Git ref or commit SHA to check out"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'workflow_call' || github.event_name == 'workflow_run') && 'refs/heads/main' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate:
-    name: Validate Labels & Milestones Manifests
+  preflight:
+    name: Preflight Watched-Path & SHA Gate
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      target_ref: ${{ steps.gate.outputs.target_ref }}
+    steps:
+      - name: Checkout target ref for preflight diff
+        if: github.event_name == 'workflow_call' || github.event_name == 'workflow_run'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || 'refs/heads/main' }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Evaluate watched paths and main SHA advancement
+        id: gate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        with:
+          script: |
+            const { execFileSync } = require("child_process");
+
+            const eventName = context.eventName;
+            if (
+              eventName === "pull_request" ||
+              eventName === "push" ||
+              eventName === "workflow_dispatch"
+            ) {
+              core.setOutput("should_run", "true");
+              core.setOutput("target_ref", "");
+              core.info(`Event '${eventName}' bypasses preflight SHA/path gate; proceeding.`);
+              return;
+            }
+
+            const runGit = (args) =>
+              execFileSync("git", args, { encoding: "utf8" }).trim();
+
+            const isAncestor = (ancestor, descendant) => {
+              if (!ancestor || !descendant) return false;
+              try {
+                execFileSync("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
+                  stdio: "ignore",
+                });
+                return true;
+              } catch {
+                return false;
+              }
+            };
+
+            const currentSha = runGit(["rev-parse", "HEAD"]);
+            const watchedExact = new Set([
+              ".github/labels.yml",
+              ".github/milestones.yml",
+              ".github/prerelease-manifest.json",
+              ".github/labeler.yml",
+              ".github/release.yml",
+              ".github/dependabot.yml",
+              ".github/workflows/issue-triage.yml",
+              ".github/workflows/pr-automation.yml",
+              ".github/workflows/pr-recovery.yml",
+              ".github/workflows/labels-and-milestones.yml",
+            ]);
+            const isWatchedPath = (p) =>
+              watchedExact.has(p) ||
+              /^\.github\/ISSUE_TEMPLATE\/[^/]+\.yml$/.test(p);
+
+            let lastSyncedSha = "";
+            let latestSyncStartedAt = "";
+
+            const recordTimestamp = (ts) => {
+              if (ts && (!latestSyncStartedAt || ts > latestSyncStartedAt)) {
+                latestSyncStartedAt = ts;
+              }
+            };
+
+            try {
+              const runsResp = await github.rest.actions.listWorkflowRuns({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: "labels-and-milestones.yml",
+                status: "success",
+                per_page: 30,
+              });
+              for (const run of runsResp.data.workflow_runs || []) {
+                if (run.id === context.runId || run.event === "pull_request") {
+                  continue;
+                }
+                recordTimestamp(run.run_started_at || run.created_at);
+                if (
+                  !lastSyncedSha &&
+                  run.head_branch === "main" &&
+                  (run.event === "push" || run.event === "workflow_dispatch") &&
+                  isAncestor(run.head_sha, currentSha)
+                ) {
+                  lastSyncedSha = run.head_sha;
+                }
+                break;
+              }
+            } catch (err) {
+              core.warning(`Unable to query recent labels-and-milestones.yml runs: ${err.message}`);
+            }
+
+            if (eventName === "workflow_run") {
+              try {
+                const orchResp = await github.rest.actions.listWorkflowRuns({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  workflow_id: "post-merge-orchestrator.yml",
+                  status: "success",
+                  per_page: 10,
+                });
+                for (const run of orchResp.data.workflow_runs || []) {
+                  recordTimestamp(run.run_started_at || run.created_at);
+                  break;
+                }
+              } catch (err) {
+                core.warning(`Unable to query recent post-merge-orchestrator.yml runs: ${err.message}`);
+              }
+            }
+
+            if (!lastSyncedSha && latestSyncStartedAt) {
+              try {
+                const candidate = runGit([
+                  "rev-list",
+                  "-1",
+                  `--before=${latestSyncStartedAt}`,
+                  currentSha,
+                ]);
+                if (candidate && isAncestor(candidate, currentSha)) {
+                  lastSyncedSha = candidate;
+                }
+              } catch {
+                // Ignore if rev-list cannot resolve a prior commit.
+              }
+            }
+
+            if (lastSyncedSha && lastSyncedSha === currentSha) {
+              core.setOutput("should_run", "false");
+              core.setOutput("target_ref", currentSha);
+              core.info(
+                `Target commit ${currentSha} is already synced (last synced: ${lastSyncedSha}); skipping validate and sync.`
+              );
+              return;
+            }
+
+            let baseSha = lastSyncedSha;
+            if (!baseSha) {
+              try {
+                baseSha = runGit(["rev-parse", `${currentSha}~1`]);
+              } catch {
+                baseSha = "";
+              }
+            }
+
+            let changedFiles = [];
+            if (baseSha) {
+              const diffOut = runGit(["diff", "--name-only", `${baseSha}..${currentSha}`]);
+              changedFiles = diffOut ? diffOut.split(/\r?\n/).filter(Boolean) : [];
+            } else {
+              const showOut = runGit(["show", "--pretty=", "--name-only", currentSha]);
+              changedFiles = showOut ? showOut.split(/\r?\n/).filter(Boolean) : [];
+            }
+
+            const matched = changedFiles.filter(isWatchedPath);
+            const shouldRun = matched.length > 0;
+
+            core.setOutput("should_run", String(shouldRun));
+            core.setOutput("target_ref", currentSha);
+            core.info(
+              `Preflight (${eventName}) target=${currentSha} base=${baseSha || "<root>"} ` +
+                `changed=${changedFiles.length} matched=${matched.length} should_run=${shouldRun}` +
+                (matched.length > 0 ? ` (${matched.slice(0, 5).join(", ")})` : "")
+            );
+
+  validate:
+    name: Validate Labels & Milestones Manifests
+    needs: preflight
+    if: needs.preflight.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -61,7 +248,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || '' }}
+          ref: ${{ needs.preflight.outputs.target_ref }}
 
       - name: Validate .github/labels.yml and .github/milestones.yml
         run: |
@@ -400,13 +587,17 @@ jobs:
 
   sync:
     name: Sync Labels & Milestones to GitHub
-    needs: validate
+    needs:
+      - preflight
+      - validate
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      needs.preflight.outputs.should_run == 'true' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       github.event_name == 'workflow_dispatch' ||
+       github.event_name == 'workflow_call' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -416,7 +607,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || '' }}
+          ref: ${{ needs.preflight.outputs.target_ref }}
 
       - name: Serialize manifests to JSON for github-script
         run: |

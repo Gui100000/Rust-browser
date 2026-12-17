@@ -1,7 +1,9 @@
 //! Right-hand collapsible drawers and panels rendered in `egui 0.38` from [`HeadlessUiShell`]:
 //! Settings, Bookmarks, History, Downloads, Live AI Inspector & Rollback, and Segmented Action Log.
 
-use browser_core::{ActionActorSegment, ActionLogFileFormat, AgentAutonomyLevel, ImportMode};
+use browser_core::{
+    ActionActorSegment, ActionLogFileFormat, AgentAutonomyLevel, ImportMode, ThemePreference,
+};
 
 use crate::accessibility::{AccessKitBridge, ChromeFocusTarget};
 use crate::browsing::{BrowserDrawerKind, DownloadStatus};
@@ -9,6 +11,7 @@ use crate::shell::{HeadlessUiShell, UiShell};
 use crate::translation_ui::AgentTranslationOverrideMode;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
 use crate::wgpu_host::keyboard::{record_chrome_bounds, translation_language_egui_id};
+use crate::wgpu_host::theme::ChromePalette;
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
 const MIN_DRAWER_TARGET_PX: f32 = 24.0;
@@ -71,7 +74,33 @@ pub(crate) fn render_settings_drawer(
     ui.separator();
 
     let mut settings = shell.settings().clone();
+    let palette = ChromePalette::for_shell(shell);
     let mut changed = false;
+
+    // Theme selector (System, Light, Dark)
+    ui.label("Theme");
+    ui.horizontal_wrapped(|ui| {
+        for (pref, label) in [
+            (ThemePreference::System, "System"),
+            (ThemePreference::Light, "Light"),
+            (ThemePreference::Dark, "Dark"),
+        ] {
+            let is_selected = settings.theme_preference == pref;
+            if ui
+                .add(
+                    egui::Button::new(selectable_button_text(label, is_selected, &palette))
+                        .selected(is_selected)
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                )
+                .clicked()
+                && !is_selected
+            {
+                settings.theme_preference = pref;
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(8.0);
 
     // Font Scale (80% - 200%, matching Stitch mockup & WCAG 2.2 200% zoom reflow)
     ui.horizontal(|ui| {
@@ -184,7 +213,7 @@ pub(crate) fn render_translation_override_section(
             shell.translation_override().active_mode_badge()
         ));
 
-        let high_contrast = shell.settings().high_contrast_mode;
+        let palette = ChromePalette::for_shell(shell);
         ui.horizontal_wrapped(|ui| {
             let is_default = matches!(active_mode, AgentTranslationOverrideMode::DefaultEnglish);
             if ui
@@ -192,7 +221,7 @@ pub(crate) fn render_translation_override_section(
                     egui::Button::new(selectable_button_text(
                         "Default English (en)",
                         is_default,
-                        high_contrast,
+                        &palette,
                     ))
                     .selected(is_default)
                     .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
@@ -208,7 +237,7 @@ pub(crate) fn render_translation_override_section(
                     egui::Button::new(selectable_button_text(
                         "Original Language",
                         is_original,
-                        high_contrast,
+                        &palette,
                     ))
                     .selected(is_original)
                     .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
@@ -255,7 +284,7 @@ pub(crate) fn render_translation_override_section(
         });
 
         if let Some(err) = shell.translation_override().last_error.clone() {
-            ui.colored_label(egui::Color32::from_rgb(0xb4, 0x23, 0x18), err);
+            ui.colored_label(palette.error_text, err);
         }
     });
     record_chrome_bounds(
@@ -769,7 +798,8 @@ fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut Headl
     });
 
     if let Some(err) = shell.ai_inspector().last_moderation_error.clone() {
-        ui.colored_label(egui::Color32::from_rgb(0xb4, 0x23, 0x18), err);
+        let palette = ChromePalette::for_shell(shell);
+        ui.colored_label(palette.error_text, err);
     }
 }
 

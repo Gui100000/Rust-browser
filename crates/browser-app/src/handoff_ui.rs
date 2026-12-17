@@ -3,7 +3,7 @@
 
 use browser_core::{
     AccessibilityConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode, HandoffState,
-    TabManager, TabState, TrustLevel, ViewportSize,
+    TabManager, TabState, ThemePreference, TrustLevel, ViewportSize,
 };
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, HostBridgeState, InputEvent,
@@ -123,6 +123,24 @@ impl BrowserApp {
             current.prefers_reduced_motion,
         );
         self.sync_viewport_accessibility_after_layout_or_media_change();
+    }
+
+    /// Records the host OS dark-mode preference on [`HeadlessUiShell`] and propagates the
+    /// resolved [`PreferredColorScheme`] (honoring [`ThemePreference`] overrides) to the live
+    /// [`PureRustWebEngine`], immediately recascading active `@media (prefers-color-scheme)` rules.
+    pub fn set_system_color_scheme(&mut self, prefers_dark: bool) {
+        self.ui.set_system_prefers_dark(Some(prefers_dark));
+        let resolved = if self
+            .config
+            .accessibility
+            .theme_preference
+            .resolves_to_dark(Some(prefers_dark))
+        {
+            PreferredColorScheme::Dark
+        } else {
+            PreferredColorScheme::Light
+        };
+        self.set_color_scheme(resolved);
     }
 
     /// Updates all three WCAG 2.2 user media preferences (`prefers-color-scheme`,
@@ -496,6 +514,15 @@ impl BrowserApp {
             .engine()
             .media_query_context()
             .prefers_color_scheme;
+        let color_scheme = match self.config.accessibility.theme_preference {
+            ThemePreference::Light => PreferredColorScheme::Light,
+            ThemePreference::Dark => PreferredColorScheme::Dark,
+            ThemePreference::System => match self.ui.system_prefers_dark() {
+                Some(true) => PreferredColorScheme::Dark,
+                Some(false) => PreferredColorScheme::Light,
+                None => current_scheme,
+            },
+        };
         let contrast = if self.config.accessibility.high_contrast_mode {
             PreferredContrast::More
         } else {
@@ -507,7 +534,7 @@ impl BrowserApp {
             PreferredReducedMotion::NoPreference
         };
         self.orchestrator.engine_mut().set_media_preferences(
-            current_scheme,
+            color_scheme,
             contrast,
             reduced_motion,
         );

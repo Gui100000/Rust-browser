@@ -26,10 +26,11 @@ pub use adblock::AdblockContentBlocker;
 pub use adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
 pub use backend::{
     AsyncMockWebEngine, AsyncMockWebEngineFactory, AsyncPureRustWebEngine,
-    AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BoxFuture, DomMutation, EngineError,
-    EngineNavigationPolicy, InMemoryMutationJournal, MockWebEngine, MutationJournal,
-    PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay, SyncToAsyncEngine, WasmExecutionResult,
-    WebEngineBackend, WebEngineError, WebEngineFactory,
+    AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BlockingOffloadPool, BlockingSpawner,
+    BoxFuture, DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal,
+    MockWebEngine, MutationJournal, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay,
+    SyncToAsyncEngine, WasmExecutionResult, WebEngineBackend, WebEngineError, WebEngineFactory,
+    default_blocking_pool,
 };
 pub use capture::{
     AspectRatioPreset, CaptureCropSpec, CaptureDeviceProfile, CaptureError, CaptureQuality,

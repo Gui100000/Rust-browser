@@ -2151,4 +2151,112 @@ mod background_navigation_tests {
         assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab1_id));
         assert_eq!(app.web_engine().current_url(), "https://race.example/new");
     }
+
+    #[test]
+    fn desktop_loop_theme_changed_syncs_web_engine_media_query_and_honors_theme_preference_overrides()
+     {
+        use browser_core::ThemePreference;
+        use browser_ui::UiShell;
+        use web_engine::PreferredColorScheme;
+
+        use crate::desktop_host::{handle_desktop_loop_event, process_desktop_frame};
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        let proxy = WgpuHostProxy::recording();
+        let mut boot_cb: Option<Box<dyn FnOnce()>> = None;
+
+        // 1. Default System preference with no OS hint starts in Light mode.
+        assert_eq!(
+            app.media_query_context().prefers_color_scheme,
+            PreferredColorScheme::Light
+        );
+        assert_eq!(live_shell.system_prefers_dark(), None);
+        assert!(!live_shell.resolved_dark_mode());
+
+        // 2. OS theme changes to Dark -> updates media query, shell, and presents a refreshed frame.
+        handle_desktop_loop_event(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::ThemeChanged { prefers_dark: true },
+            &proxy,
+            &mut boot_cb,
+        );
+        assert_eq!(
+            app.media_query_context().prefers_color_scheme,
+            PreferredColorScheme::Dark
+        );
+        assert_eq!(live_shell.system_prefers_dark(), Some(true));
+        assert!(live_shell.resolved_dark_mode());
+        assert_eq!(
+            proxy.drain_recorded_frames().len(),
+            1,
+            "ThemeChanged must emit a refreshed RGBA viewport frame"
+        );
+
+        // 3. Explicit Light override wins over OS dark preference.
+        let mut light_settings = live_shell.settings().clone();
+        light_settings.theme_preference = ThemePreference::Light;
+        process_desktop_frame(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::UpdateSettings(Box::new(light_settings))],
+            Some(&proxy),
+        );
+        assert_eq!(
+            app.media_query_context().prefers_color_scheme,
+            PreferredColorScheme::Light
+        );
+        assert_eq!(live_shell.system_prefers_dark(), Some(true));
+        assert!(!live_shell.resolved_dark_mode());
+        assert_eq!(proxy.drain_recorded_frames().len(), 1);
+
+        // 4. Explicit Dark override wins even when OS switches to Light.
+        let mut dark_settings = live_shell.settings().clone();
+        dark_settings.theme_preference = ThemePreference::Dark;
+        process_desktop_frame(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::UpdateSettings(Box::new(dark_settings))],
+            Some(&proxy),
+        );
+        assert_eq!(
+            app.media_query_context().prefers_color_scheme,
+            PreferredColorScheme::Dark
+        );
+        let _ = proxy.drain_recorded_frames();
+
+        handle_desktop_loop_event(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::ThemeChanged {
+                prefers_dark: false,
+            },
+            &proxy,
+            &mut boot_cb,
+        );
+        assert_eq!(
+            app.media_query_context().prefers_color_scheme,
+            PreferredColorScheme::Dark
+        );
+        assert_eq!(live_shell.system_prefers_dark(), Some(false));
+        assert!(live_shell.resolved_dark_mode());
+        assert_eq!(proxy.drain_recorded_frames().len(), 1);
+
+        // 5. Returning to System follows the recorded OS Light preference.
+        let mut system_settings = live_shell.settings().clone();
+        system_settings.theme_preference = ThemePreference::System;
+        process_desktop_frame(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::UpdateSettings(Box::new(
+                system_settings,
+            ))],
+            Some(&proxy),
+        );
+        assert_eq!(
+            app.media_query_context().prefers_color_scheme,
+            PreferredColorScheme::Light
+        );
+        assert!(!live_shell.resolved_dark_mode());
+    }
 }

@@ -51,6 +51,11 @@ pub const MAX_DECOMPRESSED_UPDATE_BYTES: usize = 512 * 1024 * 1024;
 #[cfg(feature = "updater")]
 pub const PENDING_UPGRADE_MARKER_FILENAME: &str = ".browser-app.upgrade-pending.json";
 
+/// Sibling manifest filename preserving migrated profile backup metadata alongside `<exe>.old`
+/// after healthy startup so manual `--rollback-update` can also restore pre-upgrade profile files.
+#[cfg(feature = "updater")]
+pub const ROLLBACK_MANIFEST_FILENAME: &str = ".browser-app.rollback-manifest.json";
+
 /// Sibling filename prefix used for Windows-safe rename-aside temporary files during rollback.
 #[cfg(feature = "updater")]
 const ROLLBACK_TEMP_PREFIX: &str = ".rollback-tmp.";
@@ -421,6 +426,16 @@ pub struct BinarySwapReport {
     pub installed_bytes: u64,
 }
 
+/// A migrated profile state file and its sibling pre-upgrade `.bak` snapshot.
+#[cfg(feature = "updater")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MigratedStateBackup {
+    /// Path to the migrated profile file (for example, `config.toml`, `tabs.redb`, or `audit.redb`).
+    pub target_path: PathBuf,
+    /// Path to the sibling `.bak` snapshot created before migration.
+    pub backup_path: PathBuf,
+}
+
 /// Sibling marker persisted during an upgrade so startup can verify healthy boot or roll back.
 #[cfg(feature = "updater")]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -431,6 +446,23 @@ pub struct PendingUpgradeMarker {
     pub previous_version: String,
     /// Number of startup attempts observed since the upgrade was installed.
     pub boot_attempts: u32,
+    /// Migrated profile files and their pre-upgrade `.bak` snapshots recorded during startup.
+    #[serde(default)]
+    pub migrated_backups: Vec<MigratedStateBackup>,
+}
+
+/// Sibling manifest preserved alongside `<exe>.old` after healthy startup so manual
+/// `--rollback-update` can restore both the previous binary and migrated profile snapshots.
+#[cfg(feature = "updater")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RollbackManifest {
+    /// Semantic version of the newly installed binary.
+    pub new_version: String,
+    /// Semantic version of the previous binary preserved at `<exe>.old`.
+    pub previous_version: String,
+    /// Migrated profile files and their pre-upgrade `.bak` snapshots.
+    #[serde(default)]
+    pub migrated_backups: Vec<MigratedStateBackup>,
 }
 
 /// Outcome of inspecting the sibling pending-upgrade marker during startup.
@@ -441,12 +473,15 @@ pub enum UpgradeBootStatus {
     None,
     /// First boot after an upgrade; marker `boot_attempts` was incremented and awaits healthy boot.
     PendingVerification(PendingUpgradeMarker),
-    /// A prior boot failed before clearing the marker and `<exe>.old` was restored automatically.
+    /// A prior boot failed before clearing the marker and `<exe>.old` (plus any recorded profile
+    /// `.bak` snapshots) was restored automatically.
     RolledBack {
         /// Version that failed to complete healthy startup (if readable from the marker).
         failed_version: String,
         /// Previous version restored from `<exe>.old` (if readable from the marker).
         previous_version: String,
+        /// Profile state files restored from their pre-upgrade `.bak` snapshots.
+        restored_profile_files: Vec<PathBuf>,
     },
 }
 
@@ -472,6 +507,16 @@ pub fn pending_upgrade_marker_path(target_exe: &Path) -> PathBuf {
     }
 }
 
+/// Computes the sibling `.browser-app.rollback-manifest.json` path for `target_exe`.
+#[cfg(feature = "updater")]
+#[must_use]
+pub fn rollback_manifest_path(target_exe: &Path) -> PathBuf {
+    match target_exe.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(ROLLBACK_MANIFEST_FILENAME),
+        _ => PathBuf::from(ROLLBACK_MANIFEST_FILENAME),
+    }
+}
+
 #[cfg(feature = "updater")]
 fn write_pending_upgrade_marker(
     marker_path: &Path,
@@ -486,6 +531,187 @@ fn write_pending_upgrade_marker(
             marker_path.display()
         )
     })
+}
+
+#[cfg(feature = "updater")]
+fn write_rollback_manifest(
+    manifest_path: &Path,
+    manifest: &RollbackManifest,
+) -> Result<(), String> {
+    validate_swap_path(manifest_path, "rollback manifest")?;
+    let json = serde_json::to_vec_pretty(manifest)
+        .map_err(|err| format!("failed to serialize rollback manifest: {err}"))?;
+    browser_core::secure_fs::write_file_atomic(manifest_path, &json).map_err(|err| {
+        format!(
+            "failed to persist rollback manifest '{}': {err}",
+            manifest_path.display()
+        )
+    })
+}
+
+#[cfg(feature = "updater")]
+fn validate_migrated_backup_pair(record: &MigratedStateBackup) -> Result<(), String> {
+    validate_swap_path(&record.target_path, "migrated profile target")?;
+    validate_swap_path(&record.backup_path, "migrated profile backup")?;
+    browser_core::path_guard::validate_output_file_path(
+        &record.target_path,
+        "migrated profile target",
+    )
+    .map_err(|err| err.to_string())?;
+    browser_core::path_guard::validate_output_file_path(
+        &record.backup_path,
+        "migrated profile backup",
+    )
+    .map_err(|err| err.to_string())?;
+
+    let expected_backup = browser_core::backup_path_for(&record.target_path);
+    if record.backup_path != expected_backup {
+        return Err(format!(
+            "migrated profile backup '{}' does not match expected sibling backup path '{}'",
+            record.backup_path.display(),
+            expected_backup.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "updater")]
+fn restore_migrated_state_backups(backups: &[MigratedStateBackup]) -> Result<Vec<PathBuf>, String> {
+    for record in backups {
+        validate_migrated_backup_pair(record)?;
+        match fs::symlink_metadata(&record.backup_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "migrated profile backup '{}' must be a regular file",
+                        record.backup_path.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect migrated profile backup '{}': {err}",
+                    record.backup_path.display()
+                ));
+            }
+        }
+    }
+
+    let mut restored = Vec::new();
+    for record in backups {
+        match fs::symlink_metadata(&record.backup_path) {
+            Ok(_) => {
+                // Atomically copy `.bak` -> randomized sibling temp -> `sync_all` -> rename onto
+                // `target_path` so `.bak` is never overwritten or deleted even if a restore fails.
+                browser_core::secure_fs::create_atomic_backup(
+                    &record.backup_path,
+                    &record.target_path,
+                )
+                .map_err(|err| {
+                    format!(
+                        "failed to restore '{}' from '{}': {err}; pre-upgrade backup preserved intact",
+                        record.target_path.display(),
+                        record.backup_path.display()
+                    )
+                })?;
+                restored.push(record.target_path.clone());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect migrated profile backup '{}': {err}",
+                    record.backup_path.display()
+                ));
+            }
+        }
+    }
+    Ok(restored)
+}
+
+#[cfg(feature = "updater")]
+fn append_unique_backups(
+    dest: &mut Vec<MigratedStateBackup>,
+    additions: &[MigratedStateBackup],
+) -> bool {
+    let mut changed = false;
+    for item in additions {
+        if !dest.contains(item) {
+            dest.push(item.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Appends migrated profile `.bak` backup records to the active sibling pending-upgrade marker
+/// on disk so both automatic rollback and manual `--rollback-update` can restore them.
+#[cfg(feature = "updater")]
+pub fn record_migrated_state_backups(
+    target_exe: &Path,
+    backups: &[MigratedStateBackup],
+) -> Result<(), String> {
+    if backups.is_empty() {
+        return Ok(());
+    }
+    for record in backups {
+        validate_migrated_backup_pair(record)?;
+    }
+    let marker_path = pending_upgrade_marker_path(target_exe);
+    if !marker_path.exists() {
+        return Ok(());
+    }
+    validate_swap_path(&marker_path, "pending-upgrade marker")?;
+    let raw = fs::read(&marker_path).map_err(|err| {
+        format!(
+            "failed to read pending-upgrade marker '{}': {err}",
+            marker_path.display()
+        )
+    })?;
+    let mut marker: PendingUpgradeMarker = serde_json::from_slice(&raw).map_err(|err| {
+        format!(
+            "failed to parse pending-upgrade marker '{}': {err}",
+            marker_path.display()
+        )
+    })?;
+    if append_unique_backups(&mut marker.migrated_backups, backups) {
+        write_pending_upgrade_marker(&marker_path, &marker)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "updater")]
+fn collect_rollback_backups(target_exe: &Path) -> Result<Vec<MigratedStateBackup>, String> {
+    let mut backups = Vec::new();
+    let marker_path = pending_upgrade_marker_path(target_exe);
+    if marker_path.exists() {
+        validate_swap_path(&marker_path, "pending-upgrade marker")?;
+        if let Ok(raw) = fs::read(&marker_path)
+            && let Ok(marker) = serde_json::from_slice::<PendingUpgradeMarker>(&raw)
+        {
+            append_unique_backups(&mut backups, &marker.migrated_backups);
+        }
+    }
+
+    let manifest_path = rollback_manifest_path(target_exe);
+    if manifest_path.exists() {
+        validate_swap_path(&manifest_path, "rollback manifest")?;
+        let raw = fs::read(&manifest_path).map_err(|err| {
+            format!(
+                "failed to read rollback manifest '{}': {err}",
+                manifest_path.display()
+            )
+        })?;
+        let manifest: RollbackManifest = serde_json::from_slice(&raw).map_err(|err| {
+            format!(
+                "failed to parse rollback manifest '{}': {err}",
+                manifest_path.display()
+            )
+        })?;
+        append_unique_backups(&mut backups, &manifest.migrated_backups);
+    }
+
+    Ok(backups)
 }
 
 #[cfg(feature = "updater")]
@@ -802,10 +1028,15 @@ fn stage_and_swap_binary_with_limit(
         new_version: verified.version.to_string(),
         previous_version: APP_VERSION.to_owned(),
         boot_attempts: 0,
+        migrated_backups: Vec::new(),
     };
     if let Err(err) = write_pending_upgrade_marker(&marker_path, &marker) {
         let _ = fs::remove_file(&staged_path);
         return Err(err);
+    }
+    let manifest_path = rollback_manifest_path(target_exe);
+    if validate_swap_path(&manifest_path, "rollback manifest").is_ok() {
+        let _ = remove_file_if_exists(&manifest_path);
     }
 
     // 4. Remove any stale `.old` backup before moving the active binary aside.
@@ -980,8 +1211,9 @@ where
 /// - If a marker exists with `boot_attempts == 0`, increments `boot_attempts` to `1` on disk and
 ///   returns [`UpgradeBootStatus::PendingVerification`].
 /// - If a marker exists with `boot_attempts >= 1` (or cannot be parsed), assumes a prior launch
-///   crashed before completing healthy initialization, automatically restores `<exe>.old`, removes
-///   the marker, and returns [`UpgradeBootStatus::RolledBack`].
+///   crashed before completing healthy initialization, atomically restores any recorded pre-upgrade
+///   profile `.bak` snapshots, restores `<exe>.old`, removes the marker, and returns
+///   [`UpgradeBootStatus::RolledBack`].
 #[cfg(feature = "updater")]
 pub fn begin_upgrade_boot_check(target_exe: &Path) -> Result<UpgradeBootStatus, String> {
     let marker_path = pending_upgrade_marker_path(target_exe);
@@ -997,6 +1229,7 @@ pub fn begin_upgrade_boot_check(target_exe: &Path) -> Result<UpgradeBootStatus, 
         )
     })?;
 
+    let manifest_path = rollback_manifest_path(target_exe);
     match serde_json::from_slice::<PendingUpgradeMarker>(&raw) {
         Ok(mut marker) if marker.boot_attempts == 0 => {
             marker.boot_attempts = 1;
@@ -1004,36 +1237,76 @@ pub fn begin_upgrade_boot_check(target_exe: &Path) -> Result<UpgradeBootStatus, 
             Ok(UpgradeBootStatus::PendingVerification(marker))
         }
         Ok(marker) => {
+            let backup_exe = rollback_backup_path(target_exe);
+            validate_swap_path(target_exe, "target executable")?;
+            validate_swap_path(&backup_exe, "rollback backup")?;
+            if !backup_exe.exists() {
+                return Err(format!(
+                    "no rollback backup found at '{}'",
+                    backup_exe.display()
+                ));
+            }
+            let restored_profile_files = restore_migrated_state_backups(&marker.migrated_backups)?;
             rollback_binary_swap(target_exe)?;
             let _ = remove_file_if_exists(&marker_path);
+            let _ = remove_file_if_exists(&manifest_path);
             Ok(UpgradeBootStatus::RolledBack {
                 failed_version: marker.new_version,
                 previous_version: marker.previous_version,
+                restored_profile_files,
             })
         }
         Err(_) => {
             rollback_binary_swap(target_exe)?;
             let _ = remove_file_if_exists(&marker_path);
+            let _ = remove_file_if_exists(&manifest_path);
             Ok(UpgradeBootStatus::RolledBack {
                 failed_version: "unknown".to_owned(),
                 previous_version: "previous".to_owned(),
+                restored_profile_files: Vec::new(),
             })
         }
     }
 }
 
 /// Clears the pending-upgrade marker after healthy initialization while preserving
-/// `<target_exe>.old` so manual `--rollback-update` remains available, and cleans up any
-/// stale `.rollback-tmp.*` sibling files.
+/// `<target_exe>.old` and any recorded migrated profile backup manifest so manual
+/// `--rollback-update` remains available, and cleans up any stale `.rollback-tmp.*` sibling files.
 #[cfg(feature = "updater")]
 pub fn complete_upgrade_boot_check(target_exe: &Path) -> Result<(), String> {
     let marker_path = pending_upgrade_marker_path(target_exe);
+    let manifest_path = rollback_manifest_path(target_exe);
+
+    if marker_path.exists() {
+        validate_swap_path(&marker_path, "pending-upgrade marker")?;
+        if let Ok(raw) = fs::read(&marker_path)
+            && let Ok(marker) = serde_json::from_slice::<PendingUpgradeMarker>(&raw)
+        {
+            if marker.migrated_backups.is_empty() {
+                if validate_swap_path(&manifest_path, "rollback manifest").is_ok() {
+                    let _ = remove_file_if_exists(&manifest_path);
+                }
+            } else {
+                for record in &marker.migrated_backups {
+                    validate_migrated_backup_pair(record)?;
+                }
+                let manifest = RollbackManifest {
+                    new_version: marker.new_version,
+                    previous_version: marker.previous_version,
+                    migrated_backups: marker.migrated_backups,
+                };
+                write_rollback_manifest(&manifest_path, &manifest)?;
+            }
+        }
+    }
+
     remove_file_if_exists(&marker_path)?;
     cleanup_stale_rollback_temp_files(target_exe);
     Ok(())
 }
 
-/// Restores `<target_exe>.old` and removes the sibling pending-upgrade marker.
+/// Restores `<target_exe>.old` alongside any recorded migrated profile `.bak` snapshots, then
+/// removes the sibling pending-upgrade marker and rollback manifest.
 #[cfg(feature = "updater")]
 pub fn rollback_update_at(target_exe: &Path) -> Result<String, String> {
     if cfg!(any(target_os = "android", target_os = "ios")) {
@@ -1042,14 +1315,41 @@ pub fn rollback_update_at(target_exe: &Path) -> Result<String, String> {
                 .to_owned(),
         );
     }
+    validate_swap_path(target_exe, "target executable")?;
     let backup_exe = rollback_backup_path(target_exe);
+    validate_swap_path(&backup_exe, "rollback backup")?;
+    if !backup_exe.exists() {
+        return Err(format!(
+            "no rollback backup found at '{}'",
+            backup_exe.display()
+        ));
+    }
+
+    let migrated_backups = collect_rollback_backups(target_exe)?;
+    let restored_profile_files = restore_migrated_state_backups(&migrated_backups)?;
+
     rollback_binary_swap(target_exe)?;
     let marker_path = pending_upgrade_marker_path(target_exe);
     remove_file_if_exists(&marker_path)?;
-    Ok(format!(
-        "restored previous browser-app binary from '{}' and cleared any pending-upgrade marker",
-        backup_exe.display()
-    ))
+    let manifest_path = rollback_manifest_path(target_exe);
+    remove_file_if_exists(&manifest_path)?;
+
+    if restored_profile_files.is_empty() {
+        Ok(format!(
+            "restored previous browser-app binary from '{}' and cleared any pending-upgrade marker",
+            backup_exe.display()
+        ))
+    } else {
+        let restored_list = restored_profile_files
+            .iter()
+            .map(|path| format!("'{}'", path.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!(
+            "restored previous browser-app binary from '{}', restored pre-upgrade profile snapshots ({restored_list}), and cleared any pending-upgrade marker",
+            backup_exe.display()
+        ))
+    }
 }
 
 /// Entrypoint for `--rollback-update` CLI command.
@@ -1411,6 +1711,7 @@ mod tests {
             UpgradeBootStatus::RolledBack {
                 failed_version: "0.2.0".to_owned(),
                 previous_version: APP_VERSION.to_owned(),
+                restored_profile_files: Vec::new(),
             }
         );
         assert_eq!(fs::read(&exe_path).expect("v0.1.0 restored"), old_bytes);
@@ -2027,6 +2328,254 @@ mod tests {
             marker_mode, 0o600,
             "pending-upgrade marker must have 0o600 mode, got {marker_mode:o}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn legacy_pending_marker_without_migrated_backups_deserializes_and_rolls_back_exe() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-legacy-marker-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let exe_path = dir.join("browser-app");
+        let backup_exe = rollback_backup_path(&exe_path);
+        let marker_path = pending_upgrade_marker_path(&exe_path);
+        fs::write(&exe_path, b"new-v0.2.0").expect("write new exe");
+        fs::write(&backup_exe, b"old-v0.1.0").expect("write old exe");
+
+        // Legacy payload lacking `migrated_backups` must deserialize cleanly.
+        let legacy_json = r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":1}"#;
+        let parsed: PendingUpgradeMarker =
+            serde_json::from_str(legacy_json).expect("legacy marker JSON must deserialize");
+        assert!(parsed.migrated_backups.is_empty());
+        fs::write(&marker_path, legacy_json).expect("write legacy marker");
+
+        let status = begin_upgrade_boot_check(&exe_path).expect("legacy rollback should succeed");
+        assert_eq!(
+            status,
+            UpgradeBootStatus::RolledBack {
+                failed_version: "0.2.0".to_owned(),
+                previous_version: "0.1.0".to_owned(),
+                restored_profile_files: Vec::new(),
+            }
+        );
+        assert_eq!(fs::read(&exe_path).expect("restored exe"), b"old-v0.1.0");
+        assert!(!backup_exe.exists());
+        assert!(!marker_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn automatic_and_manual_rollback_restore_recorded_profile_backups_and_preserve_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-profile-rollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let profile_dir = dir.join("profile");
+        fs::create_dir_all(&profile_dir).expect("create profile dir");
+
+        let exe_path = dir.join("browser-app");
+        let backup_exe = rollback_backup_path(&exe_path);
+        let marker_path = pending_upgrade_marker_path(&exe_path);
+        let manifest_path = rollback_manifest_path(&exe_path);
+
+        let config_path = profile_dir.join("config.toml");
+        let tabs_path = profile_dir.join("tabs.redb");
+        let audit_path = profile_dir.join("audit.redb");
+        let backups = vec![
+            MigratedStateBackup {
+                target_path: config_path.clone(),
+                backup_path: browser_core::backup_path_for(&config_path),
+            },
+            MigratedStateBackup {
+                target_path: tabs_path.clone(),
+                backup_path: browser_core::backup_path_for(&tabs_path),
+            },
+            MigratedStateBackup {
+                target_path: audit_path.clone(),
+                backup_path: browser_core::backup_path_for(&audit_path),
+            },
+        ];
+
+        // 1. Automatic rollback after crash restores `<exe>.old` and all recorded `.bak` files.
+        fs::write(&exe_path, b"new-v0.2.0").expect("write new exe");
+        fs::write(&backup_exe, b"old-v0.1.0").expect("write old exe");
+        fs::write(&config_path, b"schema_version = 2\n").expect("write migrated config");
+        fs::write(
+            browser_core::backup_path_for(&config_path),
+            b"schema_version = 1\n",
+        )
+        .expect("write config bak");
+        fs::write(&tabs_path, b"migrated-tabs-v2").expect("write migrated tabs");
+        fs::write(
+            browser_core::backup_path_for(&tabs_path),
+            b"pre-upgrade-tabs-v1",
+        )
+        .expect("write tabs bak");
+        fs::write(&audit_path, b"migrated-audit-v2").expect("write migrated audit");
+        fs::write(
+            browser_core::backup_path_for(&audit_path),
+            b"pre-upgrade-audit-v1",
+        )
+        .expect("write audit bak");
+
+        write_pending_upgrade_marker(
+            &marker_path,
+            &PendingUpgradeMarker {
+                new_version: "0.2.0".to_owned(),
+                previous_version: "0.1.0".to_owned(),
+                boot_attempts: 0,
+                migrated_backups: Vec::new(),
+            },
+        )
+        .expect("write pending marker");
+
+        assert!(matches!(
+            begin_upgrade_boot_check(&exe_path).expect("first boot"),
+            UpgradeBootStatus::PendingVerification(m) if m.boot_attempts == 1
+        ));
+        record_migrated_state_backups(&exe_path, &backups).expect("record profile backups");
+        // Recording duplicates is idempotent.
+        record_migrated_state_backups(&exe_path, &backups).expect("dedup profile backups");
+
+        let status = begin_upgrade_boot_check(&exe_path).expect("automatic rollback");
+        assert_eq!(
+            status,
+            UpgradeBootStatus::RolledBack {
+                failed_version: "0.2.0".to_owned(),
+                previous_version: "0.1.0".to_owned(),
+                restored_profile_files: vec![
+                    config_path.clone(),
+                    tabs_path.clone(),
+                    audit_path.clone(),
+                ],
+            }
+        );
+        assert_eq!(fs::read(&exe_path).expect("restored exe"), b"old-v0.1.0");
+        assert_eq!(
+            fs::read(&config_path).expect("restored config"),
+            b"schema_version = 1\n"
+        );
+        assert_eq!(
+            fs::read(&tabs_path).expect("restored tabs"),
+            b"pre-upgrade-tabs-v1"
+        );
+        assert_eq!(
+            fs::read(&audit_path).expect("restored audit"),
+            b"pre-upgrade-audit-v1"
+        );
+        assert!(!marker_path.exists());
+        assert!(!backup_exe.exists());
+
+        // 2. Healthy boot preserves `.browser-app.rollback-manifest.json` alongside `<exe>.old`
+        //    so manual `--rollback-update` restores both binary and profile snapshots.
+        fs::write(&exe_path, b"new-v0.2.0").expect("write new exe");
+        fs::write(&backup_exe, b"old-v0.1.0").expect("write old exe");
+        fs::write(&config_path, b"schema_version = 2\n").expect("write migrated config");
+        fs::write(&tabs_path, b"migrated-tabs-v2").expect("write migrated tabs");
+        fs::write(&audit_path, b"migrated-audit-v2").expect("write migrated audit");
+        write_pending_upgrade_marker(
+            &marker_path,
+            &PendingUpgradeMarker {
+                new_version: "0.2.0".to_owned(),
+                previous_version: "0.1.0".to_owned(),
+                boot_attempts: 0,
+                migrated_backups: Vec::new(),
+            },
+        )
+        .expect("write pending marker");
+        let _ = begin_upgrade_boot_check(&exe_path).expect("boot check");
+        record_migrated_state_backups(&exe_path, &backups).expect("record backups");
+        complete_upgrade_boot_check(&exe_path).expect("complete healthy boot");
+
+        assert!(!marker_path.exists(), "pending marker must be cleared");
+        assert!(backup_exe.exists(), ".old binary must be preserved");
+        assert!(
+            manifest_path.exists(),
+            "rollback manifest must be preserved after healthy boot"
+        );
+
+        let msg = rollback_update_at(&exe_path).expect("manual rollback should restore all files");
+        assert!(msg.contains("restored previous browser-app binary"));
+        assert!(msg.contains("config.toml"));
+        assert!(msg.contains("tabs.redb"));
+        assert!(msg.contains("audit.redb"));
+        assert_eq!(fs::read(&exe_path).expect("restored exe"), b"old-v0.1.0");
+        assert_eq!(
+            fs::read(&config_path).expect("restored config"),
+            b"schema_version = 1\n"
+        );
+        assert_eq!(
+            fs::read(&tabs_path).expect("restored tabs"),
+            b"pre-upgrade-tabs-v1"
+        );
+        assert_eq!(
+            fs::read(&audit_path).expect("restored audit"),
+            b"pre-upgrade-audit-v1"
+        );
+        assert!(!manifest_path.exists());
+        assert!(!backup_exe.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn migrated_backup_validation_rejects_traversal_non_sibling_and_symlinks_without_deleting_bak()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-backup-validation-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let target = dir.join("config.toml");
+        let backup = browser_core::backup_path_for(&target);
+        fs::write(&target, b"migrated").expect("write target");
+        fs::write(&backup, b"original-bak").expect("write bak");
+
+        // 1. Traversal rejected.
+        let traversal = MigratedStateBackup {
+            target_path: dir.join("..").join("config.toml"),
+            backup_path: dir.join("..").join("config.toml.bak"),
+        };
+        assert!(validate_migrated_backup_pair(&traversal).is_err());
+
+        // 2. Non-sibling backup path rejected.
+        let wrong_sibling = MigratedStateBackup {
+            target_path: target.clone(),
+            backup_path: dir.join("other.bak"),
+        };
+        assert!(validate_migrated_backup_pair(&wrong_sibling).is_err());
+
+        // 3. Symlinked `.bak` rejected on Unix without modifying `.bak` or target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_target = dir.join("sym.toml");
+            let sym_bak = browser_core::backup_path_for(&sym_target);
+            fs::write(&sym_target, b"stay-untouched").expect("write sym target");
+            symlink(&backup, &sym_bak).expect("create symlink bak");
+            let pair = MigratedStateBackup {
+                target_path: sym_target.clone(),
+                backup_path: sym_bak,
+            };
+            assert!(restore_migrated_state_backups(&[pair]).is_err());
+            assert_eq!(
+                fs::read(&sym_target).expect("target untouched"),
+                b"stay-untouched"
+            );
+            assert_eq!(fs::read(&backup).expect("bak untouched"), b"original-bak");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

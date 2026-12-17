@@ -150,7 +150,7 @@ pub use safety_prompt::{
     PreAuthDecisionCommand, PreAuthDecisionWithMessage, PreAuthRiskDetails, SafetyPromptAction,
     SafetyPromptActionKind, SafetyPromptLayout, SafetyPromptModel, SafetyPromptSource,
 };
-pub use settings::{AgentAutonomyLevel, GranularSettingsModel};
+pub use settings::{AgentAutonomyLevel, GranularSettingsModel, ThemePreference};
 pub use shell::{CompatibilityNotice, HeadlessUiShell, UiShell};
 pub use tab_context_ui::{
     DUAL_ISOLATED_BADGE_LABEL, HITL_TERMINAL_GATE_INVARIANT_LABEL,

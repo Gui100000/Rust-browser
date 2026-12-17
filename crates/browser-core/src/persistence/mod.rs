@@ -4,6 +4,7 @@
 //! and `--no-default-features` mobile/headless dependency graphs free of disk
 //! storage crates.
 
+use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,100 @@ mod tab_store;
 
 pub use self::audit_store::{AUDIT_STORE_SCHEMA_VERSION, RedbAuditSink};
 pub use self::tab_store::{RedbTabManager, TAB_STORE_SCHEMA_VERSION};
+
+/// Pre-upgrade backup pair recorded when a `redb` store migrates its on-disk schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreMigrationBackup {
+    /// Path to the migrated `redb` store file (for example, `tabs.redb` or `audit.redb`).
+    pub target_path: PathBuf,
+    /// Path to the verified sibling `.bak` snapshot created prior to migration.
+    pub backup_path: PathBuf,
+}
+
+thread_local! {
+    static MIGRATION_BACKUP_STACK: RefCell<Vec<Vec<StoreMigrationBackup>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+struct MigrationBackupCaptureGuard {
+    active: bool,
+}
+
+impl MigrationBackupCaptureGuard {
+    fn enter() -> Self {
+        MIGRATION_BACKUP_STACK.with(|stack| {
+            stack.borrow_mut().push(Vec::new());
+        });
+        Self { active: true }
+    }
+
+    fn finish(mut self) -> Vec<StoreMigrationBackup> {
+        self.active = false;
+        MIGRATION_BACKUP_STACK.with(|stack| stack.borrow_mut().pop().unwrap_or_default())
+    }
+}
+
+impl Drop for MigrationBackupCaptureGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = MIGRATION_BACKUP_STACK.try_with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+fn record_migration_backup(target_path: &Path, backup_path: &Path) {
+    let record = StoreMigrationBackup {
+        target_path: target_path.to_path_buf(),
+        backup_path: backup_path.to_path_buf(),
+    };
+    MIGRATION_BACKUP_STACK.with(|stack| {
+        let mut frames = stack.borrow_mut();
+        for frame in frames.iter_mut() {
+            if !frame.contains(&record) {
+                frame.push(record.clone());
+            }
+        }
+    });
+}
+
+/// Runs `f` while collecting any pre-upgrade `.bak` snapshots created by `redb` store migrations
+/// on the current thread (such as [`RedbAuditSink::open`] and [`RedbTabManager::open`]).
+///
+/// Returns both the closure result and every [`StoreMigrationBackup`] committed before `f`
+/// returned (including partial migrations that committed before a subsequent store failed to open).
+pub fn capture_migration_backups<T>(f: impl FnOnce() -> T) -> (T, Vec<StoreMigrationBackup>) {
+    let guard = MigrationBackupCaptureGuard::enter();
+    let result = f();
+    let backups = guard.finish();
+    (result, backups)
+}
+
+impl RedbAuditSink {
+    /// Opens or creates a durable `redb` audit log database at `path` and returns any pre-upgrade
+    /// `.bak` snapshot created if an in-place schema migration occurred.
+    pub fn open_with_migration_backup(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, Option<PathBuf>), CoreError> {
+        let (res, backups) = capture_migration_backups(|| Self::open(path));
+        let sink = res?;
+        Ok((sink, backups.into_iter().next().map(|b| b.backup_path)))
+    }
+}
+
+impl RedbTabManager {
+    /// Opens or creates a durable `redb` tab store at `path` and returns any pre-upgrade `.bak`
+    /// snapshot created if an in-place schema migration occurred.
+    pub fn open_with_migration_backup(
+        path: impl AsRef<Path>,
+        default_session_id: impl Into<String>,
+    ) -> Result<(Self, Option<PathBuf>), CoreError> {
+        let (res, backups) = capture_migration_backups(|| Self::open(path, default_session_id));
+        let manager = res?;
+        Ok((manager, backups.into_iter().next().map(|b| b.backup_path)))
+    }
+}
 
 /// Metadata key storing the integer schema version inside `redb` metadata tables.
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -135,6 +230,8 @@ where
         ))
     })?;
 
+    record_migration_backup(path, &backup);
+
     Ok(Some(backup))
 }
 
@@ -155,5 +252,153 @@ pub(crate) fn validate_store_path(path: &Path) -> Result<(), CoreError> {
         Err(err) => Err(CoreError::ConfigError(format!(
             "failed to inspect persistence store path: {err}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redb::TableDefinition;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static MOD_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_store_dir(label: &str) -> PathBuf {
+        let seq = MOD_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-persistence-mod-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn seed_legacy_v0_audit_store(path: &Path) {
+        use crate::audit::{ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord};
+        use crate::taint::TrustLevel;
+
+        const AUDIT_META_TABLE: TableDefinition<&str, u64> =
+            TableDefinition::new("audit_sink_meta");
+        const AUDIT_RECORDS_TABLE: TableDefinition<u64, &str> =
+            TableDefinition::new("audit_sink_records");
+        let mut rec = AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::TrustedSystem,
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            "https://example.org",
+        );
+        rec.sequence = 1;
+        let mut value = serde_json::to_value(&rec).expect("serialize audit record");
+        value
+            .as_object_mut()
+            .expect("json object")
+            .remove("schema_version");
+        let legacy_rec = serde_json::to_string(&value).expect("encode legacy json");
+
+        let db = open_or_create_redb_database(path, "legacy audit seed").expect("create db");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = txn.open_table(AUDIT_META_TABLE).expect("open meta");
+            meta.insert("next_sequence", 2u64).expect("insert seq");
+            let mut recs = txn.open_table(AUDIT_RECORDS_TABLE).expect("open recs");
+            recs.insert(1u64, legacy_rec.as_str()).expect("insert rec");
+        }
+        txn.commit().expect("commit legacy audit");
+    }
+
+    fn seed_legacy_v0_tab_store(path: &Path) {
+        const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("tab_manager_meta");
+        const TABS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("tab_manager_tabs");
+        const HISTORY_TABLE: TableDefinition<u64, &str> =
+            TableDefinition::new("tab_manager_history");
+        let db = open_or_create_redb_database(path, "legacy tab seed").expect("create db");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = txn.open_table(META_TABLE).expect("open meta");
+            let state_json = r#"{"base_session_id":"legacy-sess","session_generation":0,"session_id":"legacy-sess","next_id":2,"active_tab_id":1,"max_history_per_tab":64}"#;
+            meta.insert("state", state_json).expect("insert state");
+            let mut tabs = txn.open_table(TABS_TABLE).expect("open tabs");
+            let tab_json = r#"{"id":1,"url":"https://legacy.example","title":"Legacy","state":"ready","active":true}"#;
+            tabs.insert(1u64, tab_json).expect("insert tab");
+            let mut history = txn.open_table(HISTORY_TABLE).expect("open history");
+            let hist_json = r#"{"entries":[{"url":"https://legacy.example","title":"Legacy","visited_at_ms":1700000000000}],"current_index":0}"#;
+            history.insert(1u64, hist_json).expect("insert history");
+        }
+        txn.commit().expect("commit legacy tabs");
+    }
+
+    #[test]
+    fn capture_migration_backups_records_migrated_audit_and_tab_stores() {
+        let dir = temp_store_dir("capture-both");
+        let audit_path = dir.join("audit.redb");
+        let tabs_path = dir.join("tabs.redb");
+        seed_legacy_v0_audit_store(&audit_path);
+        seed_legacy_v0_tab_store(&tabs_path);
+
+        let (open_res, backups) = capture_migration_backups(|| -> Result<(), CoreError> {
+            let _audit = RedbAuditSink::open(&audit_path)?;
+            let _tabs = RedbTabManager::open(&tabs_path, "default")?;
+            Ok(())
+        });
+        open_res.expect("both legacy stores should migrate cleanly");
+        assert_eq!(
+            backups,
+            vec![
+                StoreMigrationBackup {
+                    target_path: audit_path.clone(),
+                    backup_path: backup_path_for(&audit_path),
+                },
+                StoreMigrationBackup {
+                    target_path: tabs_path.clone(),
+                    backup_path: backup_path_for(&tabs_path),
+                },
+            ]
+        );
+        assert!(backup_path_for(&audit_path).exists());
+        assert!(backup_path_for(&tabs_path).exists());
+
+        // Reopening already-migrated v1 stores produces no new migration backups.
+        let (reopen_res, second_backups) =
+            capture_migration_backups(|| -> Result<(), CoreError> {
+                let _audit = RedbAuditSink::open(&audit_path)?;
+                let _tabs = RedbTabManager::open(&tabs_path, "default")?;
+                Ok(())
+            });
+        reopen_res.expect("v1 stores should reopen cleanly");
+        assert!(second_backups.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_migration_backup_surfaces_backup_paths_individually() {
+        let dir = temp_store_dir("open-individual");
+        let audit_path = dir.join("audit.redb");
+        let tabs_path = dir.join("tabs.redb");
+        seed_legacy_v0_audit_store(&audit_path);
+        seed_legacy_v0_tab_store(&tabs_path);
+
+        let (audit, audit_bak) = RedbAuditSink::open_with_migration_backup(&audit_path)
+            .expect("open_with_migration_backup should migrate audit store");
+        assert_eq!(audit_bak, Some(backup_path_for(&audit_path)));
+        drop(audit);
+
+        let (tabs, tabs_bak) = RedbTabManager::open_with_migration_backup(&tabs_path, "sess")
+            .expect("open_with_migration_backup should migrate tab store");
+        assert_eq!(tabs_bak, Some(backup_path_for(&tabs_path)));
+        drop(tabs);
+
+        let (_audit2, audit_bak2) = RedbAuditSink::open_with_migration_backup(&audit_path)
+            .expect("v1 audit store should reopen without backup");
+        assert_eq!(audit_bak2, None);
+
+        let (_tabs2, tabs_bak2) = RedbTabManager::open_with_migration_backup(&tabs_path, "sess")
+            .expect("v1 tab store should reopen without backup");
+        assert_eq!(tabs_bak2, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

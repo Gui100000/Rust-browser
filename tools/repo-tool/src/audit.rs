@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::audit_spec::{run_self_test, scan_spec_file};
+use crate::io_cancel_lint::check_cancellable_io_interrupted;
 use crate::json::{JsonValue, parse_json};
 use crate::toml_parser::{TomlValue, parse_toml};
 
@@ -679,7 +680,7 @@ fn check_ci_manifest_parity(repo_root: &Path) -> Vec<String> {
     let (opt_in_features, crates_with_optional_third_party, optional_third_party_crates) =
         collect_workspace_feature_and_optional_dep_metadata(repo_root);
 
-    // 1. single-feature-matrix parity
+    // 1. single-feature-matrix parity (supports both batched `pairs: |` and legacy `- crate:`/`feature:` entries)
     match extract_ci_job_block(&ci_text, "single-feature-matrix") {
         None => errors.push(
             "CI parity drift: `.github/workflows/ci.yml` is missing job `single-feature-matrix`"
@@ -700,6 +701,35 @@ fn check_ci_manifest_parity(repo_root: &Path) -> Vec<String> {
                         ci_matrix_pairs.insert((c.to_string(), f.to_string()));
                     }
                 }
+            }
+            let mut idx = 0;
+            while idx < lines.len() {
+                let raw_line = lines[idx].trim_end_matches('\r');
+                let trimmed = raw_line.trim();
+                if trimmed.starts_with("pairs:") && trimmed.contains('|') {
+                    let base_indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+                    idx += 1;
+                    while idx < lines.len() {
+                        let sub = lines[idx].trim_end_matches('\r');
+                        let sub_trimmed = sub.trim();
+                        if sub_trimmed.is_empty() {
+                            idx += 1;
+                            continue;
+                        }
+                        let sub_indent = sub.len() - sub.trim_start_matches(' ').len();
+                        if sub_indent <= base_indent {
+                            break;
+                        }
+                        let mut parts = sub_trimmed.split_whitespace();
+                        if let (Some(c), Some(f), None) = (parts.next(), parts.next(), parts.next())
+                        {
+                            ci_matrix_pairs.insert((c.to_string(), f.to_string()));
+                        }
+                        idx += 1;
+                    }
+                    continue;
+                }
+                idx += 1;
             }
             let missing_features: Vec<String> = opt_in_features
                 .difference(&ci_matrix_pairs)
@@ -1554,6 +1584,7 @@ pub fn validate_repo_state(
             errors.extend(audit_workflows(repo_root).errors);
             errors.extend(check_workspace_dependency_inheritance(repo_root));
             errors.extend(check_agent_mcp_transport_contract(repo_root));
+            errors.extend(check_cancellable_io_interrupted(repo_root));
         }
     }
 
@@ -2223,6 +2254,81 @@ fn parse_feature_set(raw: &str) -> BTreeSet<String> {
         .collect()
 }
 
+fn parse_job_header_key(raw_line: &str) -> Option<&str> {
+    let rest = raw_line.strip_prefix("  ")?;
+    if rest.starts_with(' ') {
+        return None;
+    }
+    let (key, after_colon) = rest.split_once(':')?;
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let trailing = after_colon.trim();
+    if trailing.is_empty() || trailing.starts_with('#') {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+fn parse_positive_timeout_minutes(raw_line: &str) -> Option<u32> {
+    let rest = raw_line.strip_prefix("    timeout-minutes:")?;
+    let val_part = rest.split('#').next().unwrap_or("").trim();
+    if val_part.is_empty() || !val_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    val_part.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn check_workflow_job_timeouts(rel_path: &str, text: &str, errors: &mut Vec<String>) {
+    let mut in_jobs = false;
+    let mut current_job: Option<&str> = None;
+    let mut current_has_timeout = false;
+
+    for raw in text.lines() {
+        let raw_line = raw.trim_end_matches('\r');
+        if !in_jobs {
+            if raw_line == "jobs:"
+                || raw_line.starts_with("jobs: ")
+                || raw_line.starts_with("jobs:#")
+            {
+                in_jobs = true;
+            }
+            continue;
+        }
+        if !raw_line.is_empty() && !raw_line.starts_with(' ') && !raw_line.starts_with('#') {
+            break;
+        }
+        if let Some(job_name) = parse_job_header_key(raw_line) {
+            if let Some(prev_job) = current_job
+                && !current_has_timeout
+            {
+                errors.push(format!(
+                    "{rel_path}: job `{prev_job}` is missing an explicit `timeout-minutes` bound."
+                ));
+            }
+            current_job = Some(job_name);
+            current_has_timeout = false;
+            continue;
+        }
+        if current_job.is_some() && parse_positive_timeout_minutes(raw_line).is_some() {
+            current_has_timeout = true;
+        }
+    }
+
+    if let Some(prev_job) = current_job
+        && !current_has_timeout
+    {
+        errors.push(format!(
+            "{rel_path}: job `{prev_job}` is missing an explicit `timeout-minutes` bound."
+        ));
+    }
+}
+
 pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
     let workflows_dir = repo_root.join(".github/workflows");
     let actions_dir = repo_root.join(".github/actions");
@@ -2281,6 +2387,8 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
                 ));
             }
         }
+
+        check_workflow_job_timeouts(&rel_path, &text, &mut errors);
 
         workflow_uses.insert(wf_name.clone(), uses_list);
         workflow_texts.insert(wf_name, text);
@@ -2515,8 +2623,8 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
     // Combined-feature CI coverage checks
     if let Some(ci_text) = workflow_texts.get("ci.yml") {
         for required_snippet in [
-            "feature: updater,net",
-            "feature: net,vector-render,layout",
+            "browser-app updater,net",
+            "browser-app-ffi net,vector-render,layout",
             "--features net,vector-render,layout --target \"$TARGET\"",
         ] {
             if !ci_text.contains(required_snippet) {
@@ -2710,23 +2818,23 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
 
         let _ = fs::write(
             root.join(".github/workflows/ci.yml"),
-            "name: CI\nenv:\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  test:\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3\n      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0\n      - run: |\n          # feature: updater,net\n          # feature: net,vector-render,layout\n          echo --features net,vector-render,layout --target \"$TARGET\"\n          uses: actions/checkout@v3\n",
+            "name: CI\nenv:\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  test:\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3\n      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0\n      - run: |\n          # browser-app updater,net\n          # browser-app-ffi net,vector-render,layout\n          echo --features net,vector-render,layout --target \"$TARGET\"\n          uses: actions/checkout@v3\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/release.yml"),
-            "name: Release\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: ./.github/actions/smoke-test-desktop\n",
+            "name: Release\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: ./.github/actions/smoke-test-desktop\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/build-artifacts.yml"),
-            "name: Build\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: ./.github/actions/smoke-test-desktop\n",
+            "name: Build\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: ./.github/actions/smoke-test-desktop\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/prerelease-windows-android.yml"),
-            "name: Prerelease\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n",
+            "name: Prerelease\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/codeql.yml"),
-            "name: CodeQL\njobs:\n  analyze:\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n      - uses: github/codeql-action/analyze@v4\n",
+            "name: CodeQL\njobs:\n  analyze:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n      - uses: github/codeql-action/analyze@v4\n",
         );
 
         let guard = TempDirCleanup(root.clone());
@@ -2832,6 +2940,26 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
                     && e.contains("unlisted third-party action")
                     && e.contains("unknown-org/unapproved-action")),
             "expected unlisted third-party action error, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_hygiene_rejects_job_missing_timeout_minutes() {
+        let (root, _guard) = make_synthetic_workflow_repo("missing_timeout");
+        let _ = fs::write(
+            root.join(".github/workflows/extra.yml"),
+            "name: Extra\njobs:\n  unbounded-job:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/extra.yml")
+                    && e.contains("unbounded-job")
+                    && e.contains("timeout-minutes")),
+            "expected missing timeout-minutes error, got: {:?}",
             report.errors
         );
     }

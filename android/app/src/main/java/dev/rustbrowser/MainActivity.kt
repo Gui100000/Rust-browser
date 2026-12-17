@@ -51,7 +51,8 @@ class MainActivity : Activity() {
     @Volatile
     private var activeTabUrl: String = ""
 
-    private val currentExecutionMode: Int = BrowserFfiBridge.MODE_GUI
+    @Volatile
+    private var currentExecutionMode: Int = BrowserFfiBridge.MODE_GUI
 
     private var safeTopPx: Int = 0
     private var safeRightPx: Int = 0
@@ -97,6 +98,14 @@ class MainActivity : Activity() {
     internal lateinit var goReloadButton: Button
         private set
     internal lateinit var statusBanner: TextView
+        private set
+    internal lateinit var agentModePanel: LinearLayout
+        private set
+    internal lateinit var agentModeStatusText: TextView
+        private set
+    internal lateinit var agentRefreshButton: Button
+        private set
+    internal lateinit var agentTakeControlButton: Button
         private set
     internal lateinit var viewportSurface: AccessibleViewportView
         private set
@@ -168,7 +177,7 @@ class MainActivity : Activity() {
 
         syncSystemMediaPreferences()
         reportViewportGeometry()
-        loadInitialStartupTab(DEFAULT_HOME_URL)
+        loadInitialStartupTab(resolveStartupUrl())
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -307,14 +316,17 @@ class MainActivity : Activity() {
 
         modeBadge = TextView(this).apply {
             text = "HUMAN"
-            contentDescription = "Current control mode: Human"
+            contentDescription = "Current control mode: Human. Tap to switch to AI Agent mode"
             textSize = 11f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
             minHeight = touchMinPx
             setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
-            isClickable = false
-            isFocusable = false
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                toggleControlMode()
+            }
         }
 
         urlInput = EditText(this).apply {
@@ -412,6 +424,81 @@ class MainActivity : Activity() {
             )
         )
 
+        // Dedicated AI Agent mode control & activity strip (visible only in AI Agent mode)
+        agentModePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
+            visibility = View.GONE
+        }
+        agentModeStatusText = TextView(this).apply {
+            text = "AI Agent Active • Headless"
+            contentDescription = "AI Agent automation status"
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            maxLines = 2
+            setTextColor(Color.WHITE)
+        }
+        agentRefreshButton = Button(this).apply {
+            text = "Refresh"
+            contentDescription = "Refresh AI Agent viewport snapshot"
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            isAllCaps = false
+            setSingleLine(true)
+            minHeight = dpToPx(36)
+            minWidth = dpToPx(60)
+            setPadding(dpToPx(10), 0, dpToPx(10), 0)
+            stateListAnimator = null
+            setOnClickListener {
+                scheduleViewportRefresh("AI Agent viewport refreshed", showBanner = false)
+            }
+        }
+        agentTakeControlButton = Button(this).apply {
+            text = "Human"
+            contentDescription = "Switch from AI Agent mode back to Human browsing mode"
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            isAllCaps = false
+            setSingleLine(true)
+            minHeight = dpToPx(36)
+            minWidth = dpToPx(60)
+            setPadding(dpToPx(10), 0, dpToPx(10), 0)
+            stateListAnimator = null
+            setOnClickListener {
+                setControlMode(enableAiMode = false)
+            }
+        }
+        agentModePanel.addView(
+            agentModeStatusText,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dpToPx(6)
+            }
+        )
+        agentModePanel.addView(
+            agentRefreshButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dpToPx(36)
+            ).apply {
+                marginEnd = dpToPx(6)
+            }
+        )
+        agentModePanel.addView(
+            agentTakeControlButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dpToPx(36)
+            )
+        )
+        rootLayout.addView(
+            agentModePanel,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
         // Full-bleed central RGBA bitmap + TalkBack accessibility viewport
         viewportSurface = AccessibleViewportView(
             context = this,
@@ -469,8 +556,15 @@ class MainActivity : Activity() {
         forwardButton = makeNavButton(">", "Navigate forward", touchMinPx) {
             performHistoryNavigation(forward = true)
         }
-        tabSwitcherButton = makeNavButton("Tabs (1)", "Open tab switcher", touchMinPx) {
+        tabSwitcherButton = makeNavButton(
+            formatTabCounterLabel(1L),
+            formatTabCounterContentDescription(1L),
+            touchMinPx
+        ) {
             showTabSwitcherDialog()
+        }.apply {
+            textSize = 11f
+            setPadding(dpToPx(2), 0, dpToPx(2), 0)
         }
         newTabButton = makeNavButton("+Tab", "Open a new browser tab", touchMinPx) {
             openNewTab(DEFAULT_HOME_URL)
@@ -491,9 +585,9 @@ class MainActivity : Activity() {
         val navItems = listOf(
             backButton to LinearLayout.LayoutParams(touchMinPx, touchMinPx),
             forwardButton to LinearLayout.LayoutParams(touchMinPx, touchMinPx),
-            tabSwitcherButton to LinearLayout.LayoutParams(0, touchMinPx, 1f),
-            newTabButton to LinearLayout.LayoutParams(0, touchMinPx, 1f),
-            emergencyStopButton to LinearLayout.LayoutParams(0, touchMinPx, 1f)
+            tabSwitcherButton to LinearLayout.LayoutParams(0, touchMinPx, 1.25f),
+            newTabButton to LinearLayout.LayoutParams(0, touchMinPx, 0.85f),
+            emergencyStopButton to LinearLayout.LayoutParams(0, touchMinPx, 0.90f)
         )
         navItems.forEachIndexed { idx, (btn, params) ->
             params.marginStart = if (idx == 0) 0 else itemGapPx
@@ -561,11 +655,13 @@ class MainActivity : Activity() {
         if (isAiMode) {
             topBar.setBackgroundColor(palette.aiTopBg)
             topDivider.setBackgroundColor(palette.aiAccent)
+            bottomDivider.setBackgroundColor(palette.aiAccent)
             modeBadge.text = "AI AGENT"
-            modeBadge.contentDescription = "Current control mode: AI Agent"
+            modeBadge.contentDescription = "Current control mode: AI Agent. Tap to switch to Human mode"
             modeBadge.setTextColor(palette.aiOnAccent)
             modeBadge.background = makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(16))
 
+            urlInput.hint = "Agent target URL or task"
             urlInput.setTextColor(Color.WHITE)
             urlInput.setHintTextColor(palette.aiHintText)
             urlInput.background =
@@ -574,15 +670,27 @@ class MainActivity : Activity() {
             goReloadButton.setTextColor(palette.aiOnAccent)
             goReloadButton.background =
                 makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(20))
+
+            agentModePanel.visibility = View.VISIBLE
+            agentModePanel.setBackgroundColor(palette.aiTopBg)
+            agentModeStatusText.setTextColor(Color.WHITE)
+            agentRefreshButton.setTextColor(Color.WHITE)
+            agentRefreshButton.background =
+                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(14))
+            agentTakeControlButton.setTextColor(palette.aiOnAccent)
+            agentTakeControlButton.background =
+                makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(14))
         } else {
             topBar.setBackgroundColor(palette.humanTopBg)
             topDivider.setBackgroundColor(palette.humanBorder)
+            bottomDivider.setBackgroundColor(palette.bottomDivider)
             modeBadge.text = "HUMAN"
-            modeBadge.contentDescription = "Current control mode: Human"
+            modeBadge.contentDescription = "Current control mode: Human. Tap to switch to AI Agent mode"
             modeBadge.setTextColor(palette.humanOnAccent)
             modeBadge.background =
                 makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(16))
 
+            urlInput.hint = "Search or enter URL"
             urlInput.setTextColor(palette.inkPrimary)
             urlInput.setHintTextColor(palette.inkMuted)
             urlInput.background =
@@ -591,6 +699,8 @@ class MainActivity : Activity() {
             goReloadButton.setTextColor(palette.humanOnAccent)
             goReloadButton.background =
                 makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(20))
+
+            agentModePanel.visibility = View.GONE
         }
 
         if (statusBanner.visibility == View.VISIBLE) {
@@ -792,8 +902,74 @@ class MainActivity : Activity() {
         urlInput.clearFocus()
     }
 
+    private fun resolveStartupUrl(): String {
+        val testOverride = testStartupUrlOverride?.trim()
+        if (!testOverride.isNullOrEmpty()) {
+            return testOverride
+        }
+        val intentExtra = intent?.getStringExtra(EXTRA_STARTUP_URL)?.trim()
+        if (!intentExtra.isNullOrEmpty()) {
+            return intentExtra
+        }
+        val intentData = intent?.dataString?.trim()
+        if (!intentData.isNullOrEmpty()) {
+            return intentData
+        }
+        return DEFAULT_HOME_URL
+    }
+
     private fun loadInitialStartupTab(url: String) {
         submitOmniboxInput(url)
+    }
+
+    private fun toggleControlMode() {
+        setControlMode(enableAiMode = !isAiModeActive)
+    }
+
+    private fun setControlMode(enableAiMode: Boolean) {
+        val targetMode = if (enableAiMode) {
+            BrowserFfiBridge.MODE_HEADLESS
+        } else {
+            BrowserFfiBridge.MODE_GUI
+        }
+        runOnFfiThread {
+            val status = bridge.hotSwapMode(targetMode)
+            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+                bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+            } else {
+                null
+            }
+            val uiSnapshot = captureUiSnapshot()
+            postToUi {
+                if (status == BrowserFfiBridge.FFI_OK) {
+                    currentExecutionMode = targetMode
+                    if (frame != null) {
+                        viewportSurface.updateBitmapFrame(frame)
+                    }
+                    applyModeChromeStyling(isAiMode = enableAiMode)
+                    val modeAnnouncement = if (enableAiMode) {
+                        "AI Agent mode enabled."
+                    } else {
+                        "Human browsing mode enabled."
+                    }
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = null,
+                        showBanner = false,
+                        isError = false
+                    )
+                    modeBadge.announceForAccessibility(modeAnnouncement)
+                } else {
+                    val errText = BrowserFfiBridge.userFacingMessage(status)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = errText,
+                        showBanner = true,
+                        isError = true
+                    )
+                }
+            }
+        }
     }
 
     private fun navigateToOmniboxUrl() {
@@ -1031,6 +1207,10 @@ class MainActivity : Activity() {
     private fun triggerEmergencyStop() {
         runOnFfiThread {
             val status = bridge.emergencyStop()
+            if (status == BrowserFfiBridge.FFI_OK) {
+                currentExecutionMode = BrowserFfiBridge.MODE_GUI
+                bridge.hotSwapMode(BrowserFfiBridge.MODE_GUI)
+            }
             val banner = formatEmergencyStopBanner(status)
             val uiSnapshot = captureUiSnapshot()
             postToUi {
@@ -1284,27 +1464,79 @@ class MainActivity : Activity() {
     private fun switchToTab(tabId: Long) {
         resetViewportZoomState()
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
+        hideStatusBanner()
         runOnFfiThread {
             val status = bridge.switchTab(tabId)
-            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+            val reloadStatus = if (status == BrowserFfiBridge.FFI_OK) {
+                bridge.reloadActiveTab()
+            } else {
+                status
+            }
+            val shouldPaintFrame = status == BrowserFfiBridge.FFI_OK && (
+                reloadStatus == BrowserFfiBridge.FFI_OK ||
+                    reloadStatus == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+                )
+            val frame = if (shouldPaintFrame) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
                 null
             }
             val uiSnapshot = captureUiSnapshot()
             postToUi {
-                if (status == BrowserFfiBridge.FFI_OK) {
-                    activeTabId = tabId
+                if (status != BrowserFfiBridge.FFI_OK) {
+                    val errText = BrowserFfiBridge.userFacingMessage(status)
                     viewportSurface.setOverlayState(loading = false, errorMessage = null)
-                    viewportSurface.updateBitmapFrame(frame)
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = errText,
+                        showBanner = true,
+                        isError = true,
+                        syncUrlBar = false
+                    )
+                    return@postToUi
                 }
-                applyUiSnapshot(
-                    uiSnapshot,
-                    eventMessage = null,
-                    showBanner = false,
-                    isError = false,
-                    syncUrlBar = status == BrowserFfiBridge.FFI_OK
-                )
+
+                activeTabId = tabId
+                when (reloadStatus) {
+                    BrowserFfiBridge.FFI_OK -> {
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        viewportSurface.updateBitmapFrame(frame)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = null,
+                            showBanner = false,
+                            isError = false,
+                            syncUrlBar = true
+                        )
+                    }
+                    BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED -> {
+                        val errText = BrowserFfiBridge.userFacingMessage(reloadStatus)
+                        if (frame != null) {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                            viewportSurface.updateBitmapFrame(frame)
+                        } else {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = errText)
+                        }
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                    else -> {
+                        val errText = BrowserFfiBridge.userFacingMessage(reloadStatus)
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                }
             }
         }
     }
@@ -1342,6 +1574,7 @@ class MainActivity : Activity() {
         val isLoading: Boolean,
         val handoffMode: Int,
         val handoffSummary: String,
+        val emergencyStopTriggered: Boolean,
         val a11yRevision: Long,
         val a11yUnchanged: Boolean,
         val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?
@@ -1356,6 +1589,7 @@ class MainActivity : Activity() {
         var isLoading = false
         var handoffMode = BrowserFfiBridge.HANDOFF_HUMAN
         var handoffSummary = "HUMAN"
+        var emergencyStopTriggered = false
         var reportedA11yRevision = 0L
         var a11yUnchanged = true
         var parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot? = null
@@ -1389,10 +1623,11 @@ class MainActivity : Activity() {
                 val handoffObj = root.optJSONObject("handoff")
                 if (handoffObj != null) {
                     handoffMode = handoffObj.optInt("mode_code", BrowserFfiBridge.HANDOFF_HUMAN)
+                    emergencyStopTriggered = handoffObj.optBoolean("emergency_stop_triggered", false)
                     handoffSummary = formatHandoffSummary(
                         mode = handoffObj.optString("mode", "human"),
                         statusBadge = handoffObj.optString("status_badge", ""),
-                        emergencyStopTriggered = handoffObj.optBoolean("emergency_stop_triggered", false)
+                        emergencyStopTriggered = emergencyStopTriggered
                     )
                 }
 
@@ -1424,6 +1659,7 @@ class MainActivity : Activity() {
             isLoading = isLoading,
             handoffMode = handoffMode,
             handoffSummary = handoffSummary,
+            emergencyStopTriggered = emergencyStopTriggered,
             a11yRevision = reportedA11yRevision,
             a11yUnchanged = a11yUnchanged,
             parsedA11ySnapshot = parsedA11ySnapshot
@@ -1443,9 +1679,17 @@ class MainActivity : Activity() {
             urlInput.setText(snapshot.activeTabUrl)
         }
 
-        tabSwitcherButton.text = "Tabs (${snapshot.tabCount})"
-        val isAiMode = snapshot.handoffMode == BrowserFfiBridge.HANDOFF_AI_AGENT
+        tabSwitcherButton.text = formatTabCounterLabel(snapshot.tabCount)
+        tabSwitcherButton.contentDescription = formatTabCounterContentDescription(snapshot.tabCount)
+        if (snapshot.emergencyStopTriggered) {
+            currentExecutionMode = BrowserFfiBridge.MODE_GUI
+        }
+        val isAiMode = snapshot.handoffMode == BrowserFfiBridge.HANDOFF_AI_AGENT ||
+            currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS
         applyModeChromeStyling(isAiMode = isAiMode)
+        if (isAiMode) {
+            agentModeStatusText.text = "AI Agent Active • Headless"
+        }
 
         backButton.isEnabled = snapshot.canGoBack
         forwardButton.isEnabled = snapshot.canGoForward
@@ -1501,7 +1745,11 @@ class MainActivity : Activity() {
     private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).roundToInt()
 
     companion object {
-        private const val DEFAULT_HOME_URL = "https://example.com"
+        private const val DEFAULT_HOME_URL = DEFAULT_ANDROID_HOME_URL
+        internal const val EXTRA_STARTUP_URL = "dev.rustbrowser.EXTRA_STARTUP_URL"
+
+        @Volatile
+        internal var testStartupUrlOverride: String? = null
 
         @Volatile
         internal var testBridgeFactory: (() -> BrowserBridge)? = null

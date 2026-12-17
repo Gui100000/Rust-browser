@@ -281,6 +281,7 @@ internal class AndroidBrowserE2EHarness private constructor(
             controller.pause().stop().destroy()
             shadowOf(Looper.getMainLooper()).idle()
         } finally {
+            MainActivity.testStartupUrlOverride = null
             MainActivity.testBridgeFactory = null
             MainActivity.testExecutorFactory = null
         }
@@ -319,7 +320,8 @@ internal class AndroidBrowserE2EHarness private constructor(
     companion object {
         fun launch(
             profile: DeviceProfile = DeviceProfile.PHONE_PORTRAIT,
-            bridge: FakeBrowserBridge = FakeBrowserBridge()
+            bridge: FakeBrowserBridge = FakeBrowserBridge(),
+            startupUrlOverride: String? = null
         ): AndroidBrowserE2EHarness {
             RuntimeEnvironment.setQualifiers(profile.qualifier)
             val app = RuntimeEnvironment.getApplication()
@@ -331,6 +333,7 @@ internal class AndroidBrowserE2EHarness private constructor(
             dm.heightPixels = profile.heightPx
             app.resources.configuration.orientation = profile.orientation
 
+            MainActivity.testStartupUrlOverride = startupUrlOverride
             MainActivity.testBridgeFactory = { bridge }
             MainActivity.testExecutorFactory = { DirectExecutorService() }
 

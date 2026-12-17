@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -469,8 +470,22 @@ class MainActivity : Activity() {
         forwardButton = makeNavButton(">", "Navigate forward", touchMinPx) {
             performHistoryNavigation(forward = true)
         }
-        tabSwitcherButton = makeNavButton("Tabs (1)", "Open tab switcher", touchMinPx) {
+        tabSwitcherButton = makeNavButton(
+            formatTabCounterLabel(1L),
+            formatTabCounterContentDescription(1L),
+            touchMinPx
+        ) {
             showTabSwitcherDialog()
+        }.apply {
+            setSingleLine(false)
+            maxLines = 1
+            ellipsize = null
+            setAutoSizeTextTypeUniformWithConfiguration(
+                8,
+                12,
+                1,
+                TypedValue.COMPLEX_UNIT_SP
+            )
         }
         newTabButton = makeNavButton("+Tab", "Open a new browser tab", touchMinPx) {
             openNewTab(DEFAULT_HOME_URL)
@@ -491,9 +506,9 @@ class MainActivity : Activity() {
         val navItems = listOf(
             backButton to LinearLayout.LayoutParams(touchMinPx, touchMinPx),
             forwardButton to LinearLayout.LayoutParams(touchMinPx, touchMinPx),
-            tabSwitcherButton to LinearLayout.LayoutParams(0, touchMinPx, 1f),
-            newTabButton to LinearLayout.LayoutParams(0, touchMinPx, 1f),
-            emergencyStopButton to LinearLayout.LayoutParams(0, touchMinPx, 1f)
+            tabSwitcherButton to LinearLayout.LayoutParams(0, touchMinPx, 1.2f),
+            newTabButton to LinearLayout.LayoutParams(0, touchMinPx, 0.85f),
+            emergencyStopButton to LinearLayout.LayoutParams(0, touchMinPx, 0.95f)
         )
         navItems.forEachIndexed { idx, (btn, params) ->
             params.marginStart = if (idx == 0) 0 else itemGapPx
@@ -1284,27 +1299,69 @@ class MainActivity : Activity() {
     private fun switchToTab(tabId: Long) {
         resetViewportZoomState()
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
+        hideStatusBanner()
         runOnFfiThread {
-            val status = bridge.switchTab(tabId)
-            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+            val switchStatus = bridge.switchTab(tabId)
+            val loadStatus = if (switchStatus == BrowserFfiBridge.FFI_OK) {
+                bridge.reloadActiveTab()
+            } else {
+                switchStatus
+            }
+            val shouldPaintFrame = switchStatus == BrowserFfiBridge.FFI_OK && (
+                loadStatus == BrowserFfiBridge.FFI_OK ||
+                    loadStatus == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+                )
+            val frame = if (shouldPaintFrame) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
                 null
             }
             val uiSnapshot = captureUiSnapshot()
             postToUi {
-                if (status == BrowserFfiBridge.FFI_OK) {
+                if (switchStatus == BrowserFfiBridge.FFI_OK) {
                     activeTabId = tabId
-                    viewportSurface.setOverlayState(loading = false, errorMessage = null)
-                    viewportSurface.updateBitmapFrame(frame)
                 }
-                applyUiSnapshot(
-                    uiSnapshot,
-                    eventMessage = null,
-                    showBanner = false,
-                    isError = false,
-                    syncUrlBar = status == BrowserFfiBridge.FFI_OK
-                )
+                when {
+                    switchStatus == BrowserFfiBridge.FFI_OK && loadStatus == BrowserFfiBridge.FFI_OK -> {
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        viewportSurface.updateBitmapFrame(frame)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = null,
+                            showBanner = false,
+                            isError = false,
+                            syncUrlBar = true
+                        )
+                    }
+                    switchStatus == BrowserFfiBridge.FFI_OK &&
+                        loadStatus == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED -> {
+                        val errText = BrowserFfiBridge.userFacingMessage(loadStatus)
+                        if (frame != null) {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                            viewportSurface.updateBitmapFrame(frame)
+                        } else {
+                            viewportSurface.setOverlayState(loading = false, errorMessage = errText)
+                        }
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = true
+                        )
+                    }
+                    else -> {
+                        val errText = BrowserFfiBridge.userFacingMessage(loadStatus)
+                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = switchStatus == BrowserFfiBridge.FFI_OK
+                        )
+                    }
+                }
             }
         }
     }
@@ -1443,7 +1500,8 @@ class MainActivity : Activity() {
             urlInput.setText(snapshot.activeTabUrl)
         }
 
-        tabSwitcherButton.text = "Tabs (${snapshot.tabCount})"
+        tabSwitcherButton.text = formatTabCounterLabel(snapshot.tabCount)
+        tabSwitcherButton.contentDescription = formatTabCounterContentDescription(snapshot.tabCount)
         val isAiMode = snapshot.handoffMode == BrowserFfiBridge.HANDOFF_AI_AGENT
         applyModeChromeStyling(isAiMode = isAiMode)
 
@@ -1501,7 +1559,7 @@ class MainActivity : Activity() {
     private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).roundToInt()
 
     companion object {
-        private const val DEFAULT_HOME_URL = "https://example.com"
+        internal const val DEFAULT_HOME_URL = "https://www.google.com"
 
         @Volatile
         internal var testBridgeFactory: (() -> BrowserBridge)? = null

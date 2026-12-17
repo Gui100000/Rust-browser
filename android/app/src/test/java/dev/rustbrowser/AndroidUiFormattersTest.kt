@@ -185,4 +185,19 @@ class AndroidUiFormattersTest {
             standard.minWidthDp() >= 48f
         )
     }
+
+    @Test
+    fun tabCounterLabelAndContentDescriptionDisplayFullCountsWithoutTruncation() {
+        assertEquals("Tabs (0)", formatTabCounterLabel(-5L))
+        assertEquals("Tabs (0)", formatTabCounterLabel(0L))
+        assertEquals("Tabs (1)", formatTabCounterLabel(1L))
+        assertEquals("Tabs (10)", formatTabCounterLabel(10L))
+        assertEquals("Tabs (12)", formatTabCounterLabel(12L))
+        assertEquals("Tabs (99)", formatTabCounterLabel(99L))
+
+        assertEquals("Open tab switcher, 0 open tabs", formatTabCounterContentDescription(-1L))
+        assertEquals("Open tab switcher, 1 open tab", formatTabCounterContentDescription(1L))
+        assertEquals("Open tab switcher, 12 open tabs", formatTabCounterContentDescription(12L))
+        assertEquals("Open tab switcher, 99 open tabs", formatTabCounterContentDescription(99L))
+    }
 }

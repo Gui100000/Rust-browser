@@ -84,6 +84,27 @@ internal fun formatEmergencyStopBanner(status: Int): EmergencyStopBanner =
     }
 
 /**
+ * Formats the bottom-bar tab counter button label (e.g. `"Tabs (1)"`, `"Tabs (12)"`, `"Tabs (99)"`),
+ * clamping negative counts to `0` so the numeric count is always rendered clearly.
+ */
+internal fun formatTabCounterLabel(tabCount: Long): String {
+    val safeCount = tabCount.coerceAtLeast(0L)
+    return "Tabs ($safeCount)"
+}
+
+/**
+ * Formats the accessibility content description for the bottom-bar tab counter button.
+ */
+internal fun formatTabCounterContentDescription(tabCount: Long): String {
+    val safeCount = tabCount.coerceAtLeast(0L)
+    return if (safeCount == 1L) {
+        "Open tab switcher, 1 open tab"
+    } else {
+        "Open tab switcher, $safeCount open tabs"
+    }
+}
+
+/**
  * Formats a tab switcher entry using the page [title] when meaningful, falling back to [url] or
  * `"Untitled tab"`, and marking the active tab with `" (Current)"` instead of numeric tab IDs.
  */

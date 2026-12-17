@@ -80,14 +80,13 @@ class AndroidBrowserE2ETest {
     @Test
     fun startupLoadsConfiguredDefaultUrlIntoOmniboxAndViewport() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
-            assertEquals("https://example.com", harness.activity.urlInput.text.toString())
-            assertEquals("https://example.com", harness.activity.activeTabUrlForTesting)
-            assertEquals(listOf("https://example.com"), harness.bridge.submittedOmniboxInputs.toList())
+            assertEquals("https://www.google.com", harness.activity.urlInput.text.toString())
+            assertEquals("https://www.google.com", harness.activity.activeTabUrlForTesting)
+            assertEquals(listOf("https://www.google.com"), harness.bridge.submittedOmniboxInputs.toList())
             assertEquals("Tabs (1)", harness.activity.tabSwitcherButton.text.toString())
         }
     }
 
-    @Ignore("Priority #3 bug: Startup DEFAULT_HOME_URL is https://example.com instead of https://www.google.com")
     @Test
     fun priority3Repro_startupDefaultUrlShouldBeGoogle() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
@@ -177,12 +176,15 @@ class AndroidBrowserE2ETest {
         }
     }
 
-    @Ignore("Priority #3 bug: Tab counter 'Tabs (10)'/'Tabs (25)' truncates to 'Tab (...)' on narrow 320dp portrait phones")
     @Test
     fun priority3Repro_tabCounterShouldNotTruncateOnNarrow320dpPhoneAt10To25Tabs() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.NARROW_PHONE_PORTRAIT).use { harness ->
-            for (targetTabs in listOf(1, 5, 10, 11, 25)) {
+            for (targetTabs in listOf(1, 5, 10, 11, 12, 15, 25, 99)) {
                 harness.openTabsUpTo(targetTabs)
+                assertEquals(
+                    "Tabs ($targetTabs)",
+                    harness.activity.tabSwitcherButton.text.toString()
+                )
                 val truncation = LayoutOverlapVerifier.checkTabCounterTruncation(
                     tabButton = harness.activity.tabSwitcherButton,
                     expectedTabCount = targetTabs
@@ -191,6 +193,70 @@ class AndroidBrowserE2ETest {
                     "Narrow 320dp phone truncated tab counter at $targetTabs tabs: $truncation",
                     truncation
                 )
+                val minTouchPx = (BOTTOM_BAR_MIN_TOUCH_DP * DeviceProfile.NARROW_PHONE_PORTRAIT.density).toInt()
+                val bottomButtons = listOf(
+                    harness.activity.backButton,
+                    harness.activity.forwardButton,
+                    harness.activity.tabSwitcherButton,
+                    harness.activity.newTabButton,
+                    harness.activity.emergencyStopButton
+                )
+                for (btn in bottomButtons) {
+                    assertTrue(
+                        "Button '${btn.text}' width ${btn.width}px must be >= ${minTouchPx}px (48dp) on 320dp phone",
+                        btn.width >= minTouchPx
+                    )
+                    assertTrue(
+                        "Button '${btn.text}' height ${btn.height}px must be >= ${minTouchPx}px (48dp) on 320dp phone",
+                        btn.height >= minTouchPx
+                    )
+                }
+            }
+            val report = harness.auditLayout(
+                captureBitmap = true,
+                screenshotOutFile = screenshotFile("tabs-99-${DeviceProfile.NARROW_PHONE_PORTRAIT.label}")
+            )
+            assertTrue(
+                "Layout audit failed at 99 tabs on narrow 320dp phone:\n${report.formatViolations()}",
+                report.passed
+            )
+        }
+    }
+
+    @Test
+    fun tabCounterWithTwelveAndNinetyNineTabsHasZeroOverlapAcrossPhoneAndTabletOrientations() {
+        val profiles = listOf(
+            DeviceProfile.PHONE_PORTRAIT,
+            DeviceProfile.PHONE_LANDSCAPE,
+            DeviceProfile.TABLET_PORTRAIT,
+            DeviceProfile.TABLET_LANDSCAPE
+        )
+        for (profile in profiles) {
+            AndroidBrowserE2EHarness.launch(profile).use { harness ->
+                for (targetTabs in listOf(12, 99)) {
+                    harness.openTabsUpTo(targetTabs)
+                    assertEquals("Tabs ($targetTabs)", harness.activity.tabSwitcherButton.text.toString())
+                    val truncation = LayoutOverlapVerifier.checkTabCounterTruncation(
+                        tabButton = harness.activity.tabSwitcherButton,
+                        expectedTabCount = targetTabs
+                    )
+                    assertNull(
+                        "Tab counter truncated at $targetTabs tabs on ${profile.label}: $truncation",
+                        truncation
+                    )
+                    val report = harness.auditLayout(
+                        captureBitmap = true,
+                        screenshotOutFile = if (targetTabs == 12) {
+                            screenshotFile("tabs-12-${profile.label}")
+                        } else {
+                            null
+                        }
+                    )
+                    assertTrue(
+                        "Layout audit failed at $targetTabs tabs on ${profile.label}:\n${report.formatViolations()}",
+                        report.passed
+                    )
+                }
             }
         }
     }
@@ -225,7 +291,6 @@ class AndroidBrowserE2ETest {
         }
     }
 
-    @Ignore("Priority #3 bug: Selecting a previous tab in tab switcher does not automatically trigger reload/refresh of stale tab content")
     @Test
     fun priority3Repro_selectingPreviousTabShouldAutomaticallyReloadActiveTab() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
@@ -237,9 +302,24 @@ class AndroidBrowserE2ETest {
             harness.bridge.reloadedTabIds.clear()
             harness.selectTabFromSwitcher(tabIndex = 0)
 
+            assertEquals(firstTabId, harness.activity.activeTabIdForTesting)
+            assertEquals("https://rust-lang.org", harness.activity.activeTabUrlForTesting)
+            assertEquals("https://rust-lang.org", harness.activity.urlInput.text.toString())
             assertTrue(
                 "Expected selecting previous tab $firstTabId to trigger automatic reloadActiveTab()",
                 harness.bridge.reloadedTabIds.contains(firstTabId)
+            )
+            assertTrue(
+                "Expected viewport surface to render switched tab bitmap frame",
+                harness.activity.viewportSurface.hasRenderedBitmapForTesting()
+            )
+            val report = harness.auditLayout(
+                captureBitmap = true,
+                screenshotOutFile = screenshotFile("tab-switch-autoload-${DeviceProfile.PHONE_PORTRAIT.label}")
+            )
+            assertTrue(
+                "Layout audit failed after tab switch auto-load:\n${report.formatViolations()}",
+                report.passed
             )
         }
     }

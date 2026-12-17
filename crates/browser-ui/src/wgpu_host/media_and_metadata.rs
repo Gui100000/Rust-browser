@@ -9,16 +9,13 @@ use crate::media_editor_ui::{
     MediaResizeModeOption, MediaZoomPreset,
 };
 use crate::metadata_inspector_ui::EXTENSION_MISMATCH_WARNING_BADGE;
-use crate::shell::{HeadlessUiShell, UiShell};
+use crate::shell::HeadlessUiShell;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
 use crate::wgpu_host::drawers::ChromeDrawerInputState;
+use crate::wgpu_host::theme::ChromePalette;
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
 const MIN_TARGET_PX: f32 = 24.0;
-/// Crimson alert color for spoofing warnings and validation errors.
-const COLOR_ALERT_CRIMSON: egui::Color32 = egui::Color32::from_rgb(0xb4, 0x23, 0x18);
-/// Success/status green accent.
-const COLOR_STATUS_GREEN: egui::Color32 = egui::Color32::from_rgb(0x16, 0x65, 0x34);
 
 /// Renders the Post-Capture Screenshot & Video Editor + Universal Export right-hand drawer.
 pub(crate) fn render_media_editor_drawer(
@@ -48,7 +45,7 @@ pub(crate) fn render_media_editor_drawer(
         return;
     };
 
-    let high_contrast = shell.settings().high_contrast_mode;
+    let palette = ChromePalette::for_shell(shell);
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong(format!("{}: {}", capture.kind.label(), capture.capture_id));
         ui.weak(format!(
@@ -91,7 +88,7 @@ pub(crate) fn render_media_editor_drawer(
                         egui::Button::new(selectable_button_text(
                             preset.label(),
                             is_selected,
-                            high_contrast,
+                            &palette,
                         ))
                         .selected(is_selected)
                         .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
@@ -118,7 +115,7 @@ pub(crate) fn render_media_editor_drawer(
                         egui::Button::new(selectable_button_text(
                             anchor.label(),
                             is_selected,
-                            high_contrast,
+                            &palette,
                         ))
                         .selected(is_selected)
                         .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
@@ -168,7 +165,7 @@ pub(crate) fn render_media_editor_drawer(
                         egui::Button::new(selectable_button_text(
                             mode.label(),
                             is_selected,
-                            high_contrast,
+                            &palette,
                         ))
                         .selected(is_selected)
                         .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
@@ -234,11 +231,11 @@ pub(crate) fn render_media_editor_drawer(
 
         if let Some(err) = shell.media_editor().validation_error.clone() {
             ui.add_space(6.0);
-            ui.colored_label(COLOR_ALERT_CRIMSON, err);
+            ui.colored_label(palette.error_text, err);
         }
         if let Some(status) = shell.media_editor().last_export_status.clone() {
             ui.add_space(6.0);
-            ui.colored_label(COLOR_STATUS_GREEN, status);
+            ui.colored_label(palette.status_positive, status);
         }
     });
 }
@@ -292,9 +289,10 @@ pub(crate) fn render_metadata_inspector_drawer(
         }
     });
 
+    let palette = ChromePalette::for_shell(shell);
     if let Some(err) = shell.metadata_inspector().last_error.clone() {
         ui.add_space(4.0);
-        ui.colored_label(COLOR_ALERT_CRIMSON, err);
+        ui.colored_label(palette.error_text, err);
     }
 
     ui.add_space(6.0);
@@ -302,7 +300,7 @@ pub(crate) fn render_metadata_inspector_drawer(
         if let Some(active) = shell.metadata_inspector().active_file.clone() {
             if active.extension_mismatch {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.colored_label(COLOR_ALERT_CRIMSON, EXTENSION_MISMATCH_WARNING_BADGE);
+                    ui.colored_label(palette.error_text, EXTENSION_MISMATCH_WARNING_BADGE);
                 });
                 ui.add_space(4.0);
             }
@@ -338,7 +336,7 @@ pub(crate) fn render_metadata_inspector_drawer(
                         ui.strong(format!("[{}] {}:", entry.source, entry.key));
                         ui.label(&entry.value);
                         if entry.redacted {
-                            ui.colored_label(COLOR_ALERT_CRIMSON, "(redacted)");
+                            ui.colored_label(palette.error_text, "(redacted)");
                         }
                     });
                 }

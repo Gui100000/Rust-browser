@@ -199,6 +199,7 @@ pub struct HeadlessUiShell {
     handoff_switch: HandoffSwitchState,
     handoff_workspace: HandoffWorkspaceSummaryModel,
     settings: GranularSettingsModel,
+    system_prefers_dark: Option<bool>,
     emergency_stop_triggered: bool,
     announcement_sequence: u64,
     latest_announcement: StatusAnnouncement,
@@ -238,6 +239,7 @@ impl fmt::Debug for HeadlessUiShell {
             .field("handoff_switch", &self.handoff_switch)
             .field("handoff_workspace", &self.handoff_workspace)
             .field("settings", &self.settings)
+            .field("system_prefers_dark", &self.system_prefers_dark)
             .field("emergency_stop_triggered", &self.emergency_stop_triggered)
             .field("announcement_sequence", &self.announcement_sequence)
             .field("latest_announcement", &self.latest_announcement)
@@ -279,6 +281,7 @@ impl Clone for HeadlessUiShell {
             handoff_switch: self.handoff_switch.clone(),
             handoff_workspace: self.handoff_workspace.clone(),
             settings: self.settings.clone(),
+            system_prefers_dark: self.system_prefers_dark,
             emergency_stop_triggered: self.emergency_stop_triggered,
             announcement_sequence: self.announcement_sequence,
             latest_announcement: self.latest_announcement.clone(),

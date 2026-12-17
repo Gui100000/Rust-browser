@@ -10,15 +10,10 @@ use crate::tab_context_ui::{
     TERMINAL_SANDBOX_INVARIANT_LABEL,
 };
 use crate::wgpu_host::chrome::ChromeRenderResult;
+use crate::wgpu_host::theme::ChromePalette;
 
 /// Minimum WCAG 2.2 SC 2.5.8 target size in logical pixels.
 const MIN_TARGET_PX: f32 = 24.0;
-/// Primary brand indigo (`#3525cd`).
-const COLOR_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0x35, 0x25, 0xcd);
-/// Crimson alert/risk accent (`#bb0112`).
-const COLOR_RISK_CRIMSON: egui::Color32 = egui::Color32::from_rgb(0xbb, 0x01, 0x12);
-/// Security invariant green (`#166534`).
-const COLOR_SANDBOX_GREEN: egui::Color32 = egui::Color32::from_rgb(0x16, 0x65, 0x34);
 
 /// Renders the Dual/Secondary Per-Tab Context controls drawer driven from [`HeadlessUiShell`].
 pub(crate) fn render_tab_context_drawer(
@@ -40,11 +35,12 @@ pub(crate) fn render_tab_context_drawer(
     });
     ui.separator();
 
+    let palette = ChromePalette::for_shell(shell);
     let mode = shell.tab_context_panel().active_mode();
     let mode_badge = shell.tab_context_panel().active_mode_badge();
     let mode_color = match mode {
-        TabContextMode::DualIsolated => COLOR_PRIMARY,
-        TabContextMode::UnifiedShared => COLOR_RISK_CRIMSON,
+        TabContextMode::DualIsolated => palette.primary_accent,
+        TabContextMode::UnifiedShared => palette.error_text,
     };
 
     // 1. Mode badge + Un-bypassable Terminal Sandbox & HITL Gate invariant banner.
@@ -54,14 +50,14 @@ pub(crate) fn render_tab_context_drawer(
             ui.colored_label(mode_color, mode_badge);
         });
         ui.add_space(4.0);
-        ui.colored_label(COLOR_SANDBOX_GREEN, SANDBOX_AND_HITL_INVARIANT_BADGE);
+        ui.colored_label(palette.status_positive, SANDBOX_AND_HITL_INVARIANT_BADGE);
         ui.weak(TERMINAL_SANDBOX_INVARIANT_LABEL);
         ui.weak(HITL_TERMINAL_GATE_INVARIANT_LABEL);
     });
 
     if let Some(err) = shell.tab_context_panel().last_error.clone() {
         ui.add_space(4.0);
-        ui.colored_label(COLOR_RISK_CRIMSON, format!("Error: {err}"));
+        ui.colored_label(palette.error_text, format!("Error: {err}"));
     }
 
     let Some(active_tab_id) = shell.tab_context_panel().active_tab_id else {

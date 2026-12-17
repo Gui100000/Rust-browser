@@ -168,6 +168,8 @@ cargo deny check licenses bans sources
 cargo audit
 ```
 
+For Android shell changes (`android/`), also run the Kotlin JUnit (`./gradlew --no-daemon testDebugUnitTest`) and host C99 JNI unit tests (`browser_jni_test.c`) documented in [`android/README.md`](./android/README.md#testing).
+
 ---
 
 ## 6. Human-Centric Quality Standards

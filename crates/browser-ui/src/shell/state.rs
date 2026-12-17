@@ -105,6 +105,7 @@ impl HeadlessUiShell {
             handoff_switch,
             handoff_workspace,
             settings,
+            system_prefers_dark: None,
             emergency_stop_triggered: false,
             announcement_sequence: 1,
             latest_announcement,
@@ -143,6 +144,28 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn is_accessibility_attached(&self) -> bool {
         self.accessibility_attached
+    }
+
+    /// Returns the most recent host operating system dark-mode hint (`Some(true)` for dark,
+    /// `Some(false)` for light, or `None` when unknown/headless).
+    #[must_use]
+    pub const fn system_prefers_dark(&self) -> Option<bool> {
+        self.system_prefers_dark
+    }
+
+    /// Records the host operating system dark-mode hint used when
+    /// [`browser_core::ThemePreference::System`] is active.
+    pub fn set_system_prefers_dark(&mut self, prefers_dark: Option<bool>) {
+        self.system_prefers_dark = prefers_dark;
+    }
+
+    /// Resolves whether dark mode is currently active given [`GranularSettingsModel::theme_preference`]
+    /// and [`Self::system_prefers_dark`].
+    #[must_use]
+    pub const fn resolved_dark_mode(&self) -> bool {
+        self.settings
+            .theme_preference
+            .resolves_to_dark(self.system_prefers_dark)
     }
 
     /// Moves keyboard focus explicitly to `target`, synchronizing URL-bar and viewport focus

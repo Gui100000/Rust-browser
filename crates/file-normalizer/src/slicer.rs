@@ -9,6 +9,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{CodeBlock, CodeSourceStyle};
+use crate::normalizer::{
+    FenceDelimiter, is_closing_fence, parse_opening_fence, sanitize_fence_lang,
+};
 
 /// A structural Markdown chunk produced and ranked by [`Bm25Slicer`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,7 +110,7 @@ impl Bm25Slicer {
         let mut para_buf = String::new();
         let mut para_start = 0usize;
 
-        let mut in_fence = false;
+        let mut open_fence: Option<FenceDelimiter> = None;
         let mut fence_lang: Option<String> = None;
         let mut fence_raw = String::new();
         let mut fence_code_lines: Vec<String> = Vec::new();
@@ -146,9 +149,8 @@ impl Bm25Slicer {
                 .strip_suffix('\r')
                 .unwrap_or_else(|| raw_segment.strip_suffix('\n').unwrap_or(raw_segment));
 
-            let trimmed_start = line.trim_start();
-            if let Some(rest) = trimmed_start.strip_prefix("```") {
-                if in_fence {
+            if let Some(fence) = open_fence {
+                if is_closing_fence(line, fence) {
                     if !fence_raw.is_empty() {
                         fence_raw.push('\n');
                     }
@@ -173,31 +175,29 @@ impl Bm25Slicer {
                         }),
                         score: 0.0,
                     });
-                    in_fence = false;
+                    open_fence = None;
                 } else {
-                    flush_prose(&mut chunks, &mut para_buf, para_start, &current_heading);
-                    let lang = rest.trim();
-                    fence_lang = if lang.is_empty() {
-                        None
-                    } else {
-                        Some(lang.to_owned())
-                    };
-                    fence_start = line_start;
-                    fence_raw.clear();
+                    // Preserve exact leading spaces and tabs without trimming.
+                    fence_raw.push('\n');
                     fence_raw.push_str(line);
-                    fence_code_lines.clear();
-                    in_fence = true;
+                    fence_code_lines.push(line.to_owned());
                 }
                 continue;
             }
 
-            if in_fence {
-                // Preserve exact leading spaces and tabs without trimming.
-                fence_raw.push('\n');
+            if let Some((fence, info)) = parse_opening_fence(line) {
+                flush_prose(&mut chunks, &mut para_buf, para_start, &current_heading);
+                let lang = sanitize_fence_lang(info);
+                fence_lang = if lang.is_empty() { None } else { Some(lang) };
+                fence_start = line_start;
+                fence_raw.clear();
                 fence_raw.push_str(line);
-                fence_code_lines.push(line.to_owned());
+                fence_code_lines.clear();
+                open_fence = Some(fence);
                 continue;
             }
+
+            let trimmed_start = line.trim_start();
 
             if is_markdown_heading(trimmed_start) {
                 flush_prose(&mut chunks, &mut para_buf, para_start, &current_heading);
@@ -225,7 +225,7 @@ impl Bm25Slicer {
             para_buf.push_str(line);
         }
 
-        if in_fence && !fence_raw.is_empty() {
+        if open_fence.is_some() && !fence_raw.is_empty() {
             let content = std::mem::take(&mut fence_raw);
             let byte_len = content.len();
             let code_content = fence_code_lines.join("\n");
@@ -721,5 +721,102 @@ GPU rendering schedules layout at 120Hz with zero FFI overhead.
             !json.contains("code_block"),
             "compact SlicedChunk JSON must omit code_block key"
         );
+    }
+
+    #[test]
+    fn split_chunks_keeps_four_backtick_nested_fence_atomic_with_clean_metadata() {
+        let md = "\
+# Real Section
+
+````markdown
+    let keep_indent = true;
+```
+# Not A Heading
+    indented_after_inner_fence();
+````not-a-closing-fence
+````
+
+Trailing prose under real section.
+";
+        let slicer = Bm25Slicer::new();
+        let chunks = slicer.split_chunks(md);
+
+        let code_chunks: Vec<_> = chunks.iter().filter(|c| c.code_block.is_some()).collect();
+        assert_eq!(
+            code_chunks.len(),
+            1,
+            "4-backtick block with nested triple backticks must stay one atomic chunk"
+        );
+        let code_chunk = code_chunks[0];
+        assert_eq!(code_chunk.heading.as_deref(), Some("Real Section"));
+        assert_eq!(
+            &md[code_chunk.byte_start..code_chunk.byte_start + code_chunk.byte_len],
+            code_chunk.content
+        );
+
+        let code_block = code_chunk.code_block.as_ref().expect("expected CodeBlock");
+        assert_eq!(code_block.language.as_deref(), Some("markdown"));
+        assert!(code_block.indentation_preserved);
+        assert_eq!(
+            code_block.content,
+            "    let keep_indent = true;\n```\n# Not A Heading\n    indented_after_inner_fence();\n````not-a-closing-fence"
+        );
+
+        let trailing = chunks
+            .iter()
+            .find(|c| c.code_block.is_none() && c.content.contains("Trailing prose"))
+            .expect("expected trailing prose chunk");
+        assert_eq!(trailing.heading.as_deref(), Some("Real Section"));
+    }
+
+    #[test]
+    fn split_chunks_handles_tilde_fences_and_rejects_closing_lines_with_trailing_text() {
+        let md = "\
+# Tilde Samples
+
+~~~rust
+fn alpha() {
+    println!(\"tilde3\");
+}
+~~~trailing-ignored
+~~~
+
+~~~~python
+def beta():
+\treturn \"tilde4\"
+~~~
+~~~~still-inside
+~~~~
+";
+        let slicer = Bm25Slicer::new();
+        let chunks = slicer.split_chunks(md);
+
+        let code_chunks: Vec<_> = chunks.iter().filter(|c| c.code_block.is_some()).collect();
+        assert_eq!(
+            code_chunks.len(),
+            2,
+            "expected two atomic tilde code chunks"
+        );
+
+        let first = code_chunks[0];
+        assert_eq!(
+            &md[first.byte_start..first.byte_start + first.byte_len],
+            first.content
+        );
+        let first_block = first.code_block.as_ref().expect("first code block");
+        assert_eq!(first_block.language.as_deref(), Some("rust"));
+        assert!(first_block.content.contains("    println!(\"tilde3\");"));
+        assert!(first_block.content.contains("~~~trailing-ignored"));
+
+        let second = code_chunks[1];
+        assert_eq!(
+            &md[second.byte_start..second.byte_start + second.byte_len],
+            second.content
+        );
+        let second_block = second.code_block.as_ref().expect("second code block");
+        assert_eq!(second_block.language.as_deref(), Some("python"));
+        assert!(second_block.content.contains("\treturn \"tilde4\""));
+        assert!(second_block.content.contains("~~~"));
+        assert!(second_block.content.contains("~~~~still-inside"));
     }
 }

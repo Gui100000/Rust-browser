@@ -723,6 +723,45 @@ fn run_with_options(
         };
     }
 
+    #[cfg(feature = "updater")]
+    let pending_upgrade_exe: Option<PathBuf> = if options.dry_run {
+        None
+    } else if let Some(ref exe_path) = current_exe {
+        match updater::begin_upgrade_boot_check(exe_path) {
+            Ok(updater::UpgradeBootStatus::None) => None,
+            Ok(updater::UpgradeBootStatus::PendingVerification(_)) => Some(exe_path.clone()),
+            Ok(updater::UpgradeBootStatus::RolledBack {
+                failed_version,
+                previous_version,
+                restored_profile_files,
+            }) => {
+                if restored_profile_files.is_empty() {
+                    eprintln!(
+                        "Rust-browser detected a failed startup after upgrading to {failed_version} and automatically restored the previous version ({previous_version}). Please relaunch browser-app."
+                    );
+                } else {
+                    let restored_list = restored_profile_files
+                        .iter()
+                        .map(|path| format!("'{}'", path.display()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    eprintln!(
+                        "Rust-browser detected a failed startup after upgrading to {failed_version} and automatically restored the previous version ({previous_version}) along with pre-upgrade profile snapshots ({restored_list}). Please relaunch browser-app."
+                    );
+                }
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("Rust-browser upgrade recovery error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "updater"))]
+    let _ = &current_exe;
+
     let explicit_profile = options.profile_dir.is_some();
     let resolved_profile = if let Some(explicit) = options.profile_dir.as_deref() {
         resolve_profile_dir(Some(explicit))
@@ -760,6 +799,20 @@ fn run_with_options(
                         report.config.schema_version,
                         backup.display()
                     );
+                    #[cfg(feature = "updater")]
+                    if let Some(ref exe_path) = pending_upgrade_exe {
+                        let record = updater::MigratedStateBackup {
+                            target_path: config_path.clone(),
+                            backup_path: backup.clone(),
+                        };
+                        if let Err(err) =
+                            updater::record_migrated_state_backups(exe_path, &[record])
+                        {
+                            eprintln!(
+                                "Rust-browser warning: failed to record migrated config backup in pending-upgrade marker: {err}"
+                            );
+                        }
+                    }
                 }
                 report.config
             }
@@ -785,12 +838,36 @@ fn run_with_options(
         app = app.with_config_path(path);
     }
     let app = configure_http_fetcher(app, options.offline);
-    let app = match configure_desktop_subsystems(
-        app,
-        &config,
-        profile_dir.as_deref(),
-        explicit_profile,
-    ) {
+    #[cfg(feature = "persistence")]
+    let (configured_subsystems, migrated_store_backups) =
+        browser_core::persistence::capture_migration_backups(|| {
+            configure_desktop_subsystems(app, &config, profile_dir.as_deref(), explicit_profile)
+        });
+    #[cfg(not(feature = "persistence"))]
+    let configured_subsystems =
+        configure_desktop_subsystems(app, &config, profile_dir.as_deref(), explicit_profile);
+
+    #[cfg(all(feature = "updater", feature = "persistence"))]
+    if let Some(ref exe_path) = pending_upgrade_exe
+        && !migrated_store_backups.is_empty()
+    {
+        let records: Vec<updater::MigratedStateBackup> = migrated_store_backups
+            .into_iter()
+            .map(|item| updater::MigratedStateBackup {
+                target_path: item.target_path,
+                backup_path: item.backup_path,
+            })
+            .collect();
+        if let Err(err) = updater::record_migrated_state_backups(exe_path, &records) {
+            eprintln!(
+                "Rust-browser warning: failed to record migrated profile store backups in pending-upgrade marker: {err}"
+            );
+        }
+    }
+    #[cfg(all(not(feature = "updater"), feature = "persistence"))]
+    let _ = migrated_store_backups;
+
+    let app = match configured_subsystems {
         Ok(configured) => configured,
         Err(err) => {
             eprintln!("Rust-browser profile error: {err}");
@@ -805,33 +882,6 @@ fn run_with_options(
         }
     };
     let summary = app.status_summary();
-
-    #[cfg(feature = "updater")]
-    let pending_upgrade_exe: Option<PathBuf> = if options.dry_run {
-        None
-    } else if let Some(ref exe_path) = current_exe {
-        match updater::begin_upgrade_boot_check(exe_path) {
-            Ok(updater::UpgradeBootStatus::None) => None,
-            Ok(updater::UpgradeBootStatus::PendingVerification(_)) => Some(exe_path.clone()),
-            Ok(updater::UpgradeBootStatus::RolledBack {
-                failed_version,
-                previous_version,
-            }) => {
-                eprintln!(
-                    "Rust-browser detected a failed startup after upgrading to {failed_version} and automatically restored the previous version ({previous_version}). Please relaunch browser-app."
-                );
-                return ExitCode::FAILURE;
-            }
-            Err(err) => {
-                eprintln!("Rust-browser upgrade recovery error: {err}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-    #[cfg(not(feature = "updater"))]
-    let _ = &current_exe;
 
     if options.mcp_stdio {
         eprintln!(
@@ -1537,6 +1587,7 @@ mod tests {
             new_version: "0.2.0".to_owned(),
             previous_version: "0.1.0".to_owned(),
             boot_attempts: 0,
+            migrated_backups: Vec::new(),
         };
         std::fs::write(
             &marker_path,
@@ -1590,11 +1641,28 @@ mod tests {
 
     #[cfg(feature = "updater")]
     #[test]
-    fn cli_and_config_errors_never_trigger_automatic_rollback_or_consume_boot_check() {
+    fn early_profile_and_config_failures_increment_boot_attempts_and_trigger_next_launch_rollback()
+    {
+        // 1. Non-boot commands (`--help`, `--version`) must not consume `boot_attempts`.
         let (dir, exe_path, backup_path, marker_path) =
-            setup_pending_upgrade_fixture("input-errors");
+            setup_pending_upgrade_fixture("early-boot-check");
+        for flag in ["--help", "--version"] {
+            let opts = CliOptions::from_args([flag]).expect("parse non-boot flag");
+            assert_eq!(
+                run_with_options(opts, Some(exe_path.clone()), None),
+                ExitCode::SUCCESS
+            );
+            let marker: updater::PendingUpgradeMarker =
+                serde_json::from_slice(&std::fs::read(&marker_path).expect("marker intact"))
+                    .expect("parse marker");
+            assert_eq!(
+                marker.boot_attempts, 0,
+                "{flag} must not consume boot_attempts"
+            );
+        }
 
-        // 1. Invalid `--profile-dir` (child path under an existing regular file so `resolve_profile_dir` fails).
+        // 2. Early failure in `resolve_profile_dir` (child under regular file) increments
+        //    `boot_attempts` to 1, and the next launch automatically rolls back `<exe>.old`.
         let file_as_profile = dir.join("not-a-directory");
         std::fs::write(&file_as_profile, b"file").expect("write blocker file");
         let nested_under_file = file_as_profile.join("subprofile");
@@ -1608,18 +1676,39 @@ mod tests {
             run_with_options(bad_profile_opts, Some(exe_path.clone()), None),
             ExitCode::FAILURE
         );
+        let marker: updater::PendingUpgradeMarker =
+            serde_json::from_slice(&std::fs::read(&marker_path).expect("marker persisted"))
+                .expect("parse marker");
         assert_eq!(
-            std::fs::read(&exe_path).expect("exe not rolled back"),
+            marker.boot_attempts, 1,
+            "early resolve_profile_dir failure must leave boot_attempts == 1"
+        );
+        assert_eq!(
+            std::fs::read(&exe_path).expect("new exe still present until recovery boot"),
             b"new-v0.2.0"
         );
-        assert!(backup_path.exists());
-        let marker: updater::PendingUpgradeMarker =
-            serde_json::from_slice(&std::fs::read(&marker_path).expect("marker intact"))
-                .expect("parse marker");
-        assert_eq!(marker.boot_attempts, 0);
 
-        // 2. Malformed `config.toml` inside a valid profile directory.
-        let broken_profile = dir.join("broken-config-profile");
+        let recovery_opts = CliOptions::from_args(["--headless"]).expect("parse recovery args");
+        let valid_profile = dir.join("valid-profile");
+        assert_eq!(
+            run_with_options(
+                recovery_opts,
+                Some(exe_path.clone()),
+                Some(valid_profile.clone()),
+            ),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            std::fs::read(&exe_path).expect("previous exe restored"),
+            b"old-v0.1.0"
+        );
+        assert!(!marker_path.exists());
+        assert!(!backup_path.exists());
+
+        // 3. Early failure in `BrowserConfig::load_or_migrate_file` (malformed `config.toml`)
+        //    also increments `boot_attempts` to 1 and triggers automatic rollback on next launch.
+        let (dir2, exe2, backup2, marker2) = setup_pending_upgrade_fixture("early-config-fail");
+        let broken_profile = dir2.join("broken-config-profile");
         std::fs::create_dir_all(&broken_profile).expect("create broken profile dir");
         std::fs::write(
             broken_profile.join("config.toml"),
@@ -1633,66 +1722,53 @@ mod tests {
         ])
         .expect("parse args");
         assert_eq!(
-            run_with_options(bad_config_opts, Some(exe_path.clone()), None),
+            run_with_options(bad_config_opts, Some(exe2.clone()), None),
             ExitCode::FAILURE
         );
-        assert_eq!(
-            std::fs::read(&exe_path).expect("exe not rolled back"),
-            b"new-v0.2.0"
-        );
-        assert!(backup_path.exists());
-        let marker: updater::PendingUpgradeMarker =
-            serde_json::from_slice(&std::fs::read(&marker_path).expect("marker intact"))
-                .expect("parse marker");
-        assert_eq!(marker.boot_attempts, 0);
+        let parsed2: updater::PendingUpgradeMarker =
+            serde_json::from_slice(&std::fs::read(&marker2).expect("marker2 persisted"))
+                .expect("parse marker2");
+        assert_eq!(parsed2.boot_attempts, 1);
 
-        // 3. Invalid `--terminal-workdir` (nonexistent directory).
-        let valid_profile = dir.join("valid-profile");
-        let missing_workdir = dir.join("does-not-exist-workdir");
-        let bad_workdir_opts = CliOptions::from_args([
-            "--headless",
-            "--terminal-workdir",
-            &missing_workdir.display().to_string(),
-        ])
-        .expect("parse args");
+        let recovery2 = CliOptions::from_args(["--headless"]).expect("parse recovery args");
         assert_eq!(
             run_with_options(
-                bad_workdir_opts,
-                Some(exe_path.clone()),
-                Some(valid_profile.clone()),
+                recovery2,
+                Some(exe2.clone()),
+                Some(dir2.join("valid-profile")),
             ),
             ExitCode::FAILURE
         );
         assert_eq!(
-            std::fs::read(&exe_path).expect("exe not rolled back"),
-            b"new-v0.2.0"
+            std::fs::read(&exe2).expect("previous exe2 restored"),
+            b"old-v0.1.0"
         );
-        assert!(backup_path.exists());
-        let marker: updater::PendingUpgradeMarker =
-            serde_json::from_slice(&std::fs::read(&marker_path).expect("marker intact"))
-                .expect("parse marker");
-        assert_eq!(marker.boot_attempts, 0);
+        assert!(!marker2.exists());
+        assert!(!backup2.exists());
 
         // 4. Subsequent healthy headless launch completes boot check while preserving `<exe>.old`.
-        let stale_tmp = dir.join(".rollback-tmp.777.0");
+        let (dir3, exe3, backup3, marker3) = setup_pending_upgrade_fixture("healthy-complete");
+        let stale_tmp = dir3.join(".rollback-tmp.777.0");
         std::fs::write(&stale_tmp, b"stale").expect("write stale tmp");
         let healthy_opts = CliOptions::from_args(["--headless"]).expect("parse healthy args");
         assert_eq!(
             run_with_options(
                 healthy_opts,
-                Some(exe_path.clone()),
-                Some(valid_profile.clone()),
+                Some(exe3.clone()),
+                Some(dir3.join("valid-profile")),
             ),
             ExitCode::SUCCESS
         );
-        assert!(!marker_path.exists(), "pending marker must be cleared");
+        assert!(!marker3.exists(), "pending marker must be cleared");
         assert!(
-            backup_path.exists(),
+            backup3.exists(),
             "<exe>.old must remain available for manual --rollback-update"
         );
         assert!(!stale_tmp.exists(), "stale .rollback-tmp.* must be cleaned");
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 
     #[cfg(feature = "updater")]

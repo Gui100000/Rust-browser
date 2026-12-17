@@ -23,6 +23,12 @@ on:
       - ".github/dependabot.yml"
       - ".github/ISSUE_TEMPLATE/*.yml"
       - ".github/workflows/labels-and-milestones.yml"
+  workflow_run:
+    workflows:
+      - "CI"
+      - "PR Automation"
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -35,12 +41,18 @@ concurrency:
 jobs:
   validate:
     name: Validate Labels & Milestones Manifests
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || '' }}
 
       - name: Validate .github/labels.yml and .github/milestones.yml
         run: |
@@ -224,7 +236,12 @@ jobs:
   sync:
     name: Sync Labels & Milestones to GitHub
     needs: validate
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -232,6 +249,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || '' }}
 
       - name: Serialize manifests to JSON for github-script
         run: |

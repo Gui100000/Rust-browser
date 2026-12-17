@@ -1508,7 +1508,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        for secret in [
+        for (idx, fixture) in [
             "oauth_code_9f8e7d",
             "magic_tok_abc123",
             "signed_val_111",
@@ -1517,10 +1517,13 @@ mod tests {
             "frag_bearer_666",
             "err_oauth_777",
             "err_jwt_888",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
-                !all_persisted.contains(secret),
-                "secret '{secret}' leaked into persisted redb tables"
+                !all_persisted.contains(fixture),
+                "test fixture #{idx} leaked into persisted redb tables"
             );
         }
         assert!(all_persisted.contains("[REDACTED]"));
@@ -1641,17 +1644,20 @@ mod tests {
             .map(|(_, json)| json.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        for secret in [
+        for (idx, fixture) in [
             "hunter2",
             "legacy_oauth_111",
             "legacy_title_tok_222",
             "legacy_err_jwt_333",
             "legacy_sig_444",
             "legacy_frag_555",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
-                !all_persisted.contains(secret),
-                "legacy secret '{secret}' remained on disk after open"
+                !all_persisted.contains(fixture),
+                "legacy test fixture #{idx} remained on disk after open"
             );
         }
         assert!(all_persisted.contains("page=3"));

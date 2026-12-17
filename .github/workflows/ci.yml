@@ -378,10 +378,21 @@ jobs:
         working-directory: android
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon --max-workers=2 testDebugUnitTest compileDebugAndroidTestKotlin || {
-            echo "::warning::Gradle test run failed (possibly transient Maven Central/Robolectric download); retrying once..."
-            ./gradlew --no-daemon --max-workers=2 testDebugUnitTest compileDebugAndroidTestKotlin
-          }
+          ./gradlew --no-daemon --max-workers=2 compileDebugAndroidTestKotlin
+          backoff_seconds=(15 30)
+          max_attempts=3
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --max-workers=2 testDebugUnitTest; then
+              break
+            fi
+            if [ "${attempt}" -eq "${max_attempts}" ]; then
+              echo "::error::Gradle testDebugUnitTest failed after ${max_attempts} attempts."
+              exit 1
+            fi
+            delay="${backoff_seconds[$((attempt - 1))]}"
+            echo "::warning::Gradle testDebugUnitTest failed on attempt ${attempt}/${max_attempts} (possibly transient Maven Central/Robolectric download); retrying in ${delay}s..."
+            sleep "${delay}"
+          done
 
   ci-required-gate:
     name: CI Required Gate

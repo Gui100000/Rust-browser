@@ -454,6 +454,7 @@ jobs:
           import os
           import pathlib
 
+          repo = os.environ["REPO"]
           version = os.environ["VERSION"]
           target_sha = os.environ["TARGET_SHA"]
           desktop_features = os.environ["DESKTOP_FEATURES"]
@@ -486,12 +487,44 @@ jobs:
           ### Signing Notice
 
           This is an **unsigned prerelease build**. Windows SmartScreen may display a warning on first launch — select **More info -> Run anyway** after verifying `SHA256SUMS.txt`.
+
+          ### Changelog
+
+          See [`CHANGELOG.md`](https://github.com/{repo}/blob/{target_sha}/CHANGELOG.md) for the curated project changelog, and the auto-generated summary below for changes since the previous Windows prerelease.
+
+          ### Linux & macOS
+
+          Prebuilt prerelease binaries are currently published for Windows x86_64 and Android ARM64. On Linux or macOS, build and run from source per [`README.md`](https://github.com/{repo}/blob/{target_sha}/README.md):
+          ```bash
+          cargo run -p browser-app
+          cargo run -p browser-app -- --gui
+          cargo run -p browser-app --features gui-wgpu -- --gui
+          ```
           """
 
           # Strip leading indentation from multiline literal
           lines = [line[10:] if line.startswith(" " * 10) else line for line in notes.splitlines()]
           pathlib.Path("notes.md").write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
           PY
+
+          PREV_TAG="$(gh release list --repo "$REPO" --exclude-drafts --limit 100 --json tagName \
+            --jq '[.[] | .tagName | select(startswith("v") and endswith("-windows"))][0] // empty' 2>/dev/null || true)"
+          create_args=(
+            "$TAG"
+            release-assets/*
+            --repo "$REPO"
+            --prerelease
+            --target "$TARGET_SHA"
+            --title "$TITLE"
+            --notes-file notes.md
+            --generate-notes
+          )
+          if [ -n "${PREV_TAG}" ] && [ "${PREV_TAG}" != "${TAG}" ]; then
+            echo "Using previous Windows prerelease tag ${PREV_TAG} as --notes-start-tag."
+            create_args+=(--notes-start-tag "$PREV_TAG")
+          else
+            echo "No prior Windows prerelease tag found; omitting --notes-start-tag."
+          fi
 
           max_attempts=3
           delay=10
@@ -501,12 +534,7 @@ jobs:
               if gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber; then
                 exit 0
               fi
-            elif gh release create "$TAG" release-assets/* \
-              --repo "$REPO" \
-              --prerelease \
-              --target "$TARGET_SHA" \
-              --title "$TITLE" \
-              --notes-file notes.md; then
+            elif gh release create "${create_args[@]}"; then
               exit 0
             fi
             if [ "${attempt}" -lt "${max_attempts}" ]; then
@@ -891,6 +919,7 @@ jobs:
           import os
           import pathlib
 
+          repo = os.environ["REPO"]
           version = os.environ["VERSION"]
           version_code = os.environ["ANDROID_VERSION_CODE"]
           target_sha = os.environ["TARGET_SHA"]
@@ -932,12 +961,40 @@ jobs:
               f"### Checksum Verification\n\n"
               f"Download `SHA256SUMS.txt` alongside your chosen `.apk` and verify integrity before installing:\n"
               f"```bash\n"
-              f"sha256sum -c SHA256SUMS.txt\n"
+              f"sha256sum --ignore-missing -c SHA256SUMS.txt\n"
+              f"```\n\n"
+              f"### Changelog\n\n"
+              f"See [`CHANGELOG.md`](https://github.com/{repo}/blob/{target_sha}/CHANGELOG.md) for the curated project changelog, and the auto-generated summary below for changes since the previous Android prerelease.\n\n"
+              f"### Linux & macOS\n\n"
+              f"Prebuilt prerelease binaries are currently published for Windows x86_64 and Android ARM64. On Linux or macOS, build and run from source per [`README.md`](https://github.com/{repo}/blob/{target_sha}/README.md):\n"
+              f"```bash\n"
+              f"cargo run -p browser-app\n"
+              f"cargo run -p browser-app -- --gui\n"
+              f"cargo run -p browser-app --features gui-wgpu -- --gui\n"
               f"```\n"
           )
 
           pathlib.Path("notes.md").write_text(notes, encoding="utf-8")
           PY
+
+          PREV_TAG="$(gh release list --repo "$REPO" --exclude-drafts --limit 100 --json tagName \
+            --jq '[.[] | .tagName | select(startswith("v") and endswith("-android"))][0] // empty' 2>/dev/null || true)"
+          create_args=(
+            "$TAG"
+            release-assets/*
+            --repo "$REPO"
+            --prerelease
+            --target "$TARGET_SHA"
+            --title "$TITLE"
+            --notes-file notes.md
+            --generate-notes
+          )
+          if [ -n "${PREV_TAG}" ] && [ "${PREV_TAG}" != "${TAG}" ]; then
+            echo "Using previous Android prerelease tag ${PREV_TAG} as --notes-start-tag."
+            create_args+=(--notes-start-tag "$PREV_TAG")
+          else
+            echo "No prior Android prerelease tag found; omitting --notes-start-tag."
+          fi
 
           max_attempts=3
           delay=10
@@ -947,12 +1004,7 @@ jobs:
               if gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber; then
                 exit 0
               fi
-            elif gh release create "$TAG" release-assets/* \
-              --repo "$REPO" \
-              --prerelease \
-              --target "$TARGET_SHA" \
-              --title "$TITLE" \
-              --notes-file notes.md; then
+            elif gh release create "${create_args[@]}"; then
               exit 0
             fi
             if [ "${attempt}" -lt "${max_attempts}" ]; then

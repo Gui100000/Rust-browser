@@ -3,6 +3,9 @@ contact_links:
   - name: Security Vulnerability Report (Private)
     url: https://github.com/Gui100000/Rust-browser/security/advisories/new
     about: Do not report security vulnerabilities publicly. See SECURITY.md and use GitHub Private Vulnerability Reporting.
+  - name: GitHub Discussions (Q&A & Ideas)
+    url: https://github.com/Gui100000/Rust-browser/discussions
+    about: Ask usage questions, discuss architecture ideas, and get contributor onboarding help in GitHub Discussions.
   - name: Support, Usage Questions & Documentation
     url: https://github.com/Gui100000/Rust-browser/blob/main/SUPPORT.md
     about: Read SUPPORT.md for documentation links, troubleshooting guidance, and Q&A routing.

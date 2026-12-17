@@ -12,13 +12,22 @@ use web_engine::{AriaLive, AriaRole, DomMutation, NodeId, SemanticGraph, WebEngi
 use crate::BrowserApp;
 
 impl BrowserApp {
-    /// Projects `graph` into a [`ViewportAccessibilitySubtree`] with window-coordinate bounds
-    /// translated for the active [`ResponsiveLayout`] and mounts it into
-    /// [`browser_ui::HeadlessUiShell`].
+    /// Projects `graph` into a [`ViewportAccessibilitySubtree`] with scrolled viewport-relative
+    /// and window-coordinate bounds translated for the active [`ResponsiveLayout`] and mounts it
+    /// into [`browser_ui::HeadlessUiShell`].
     pub fn mount_semantic_graph_accessibility(&mut self, graph: &SemanticGraph) {
         let layout = self.ui.layout();
         let lang = self.ui.settings().sanitized_ui_language();
-        let subtree = project_semantic_graph_to_viewport_subtree(graph, &layout, lang);
+        let engine = self.orchestrator.engine();
+        let scroll_offset = engine.scroll_offset();
+        let max_scroll = engine.max_scroll_offset();
+        let subtree = project_semantic_graph_to_viewport_subtree_with_scroll(
+            graph,
+            &layout,
+            lang,
+            scroll_offset,
+            max_scroll,
+        );
         self.ui.mount_viewport_accessibility(subtree);
     }
 
@@ -178,14 +187,28 @@ impl BrowserApp {
                 true
             }
             AccessibilityActionKind::ScrollIntoView => {
-                let exists = self
-                    .orchestrator
-                    .engine()
-                    .extract_semantic_graph()
-                    .nodes
-                    .contains_key(&NodeId(node_id));
-                if !exists {
-                    return false;
+                let target_bounds = {
+                    let graph = self.orchestrator.engine().extract_semantic_graph();
+                    let Some(node) = graph.nodes.get(&NodeId(node_id)) else {
+                        return false;
+                    };
+                    node.bounds
+                };
+                if let Some(bbox) = target_bounds {
+                    let engine = self.orchestrator.engine();
+                    let scroll_offset = engine.scroll_offset();
+                    let vp = engine.viewport_metrics();
+                    let (delta_x, delta_y) = compute_scroll_into_view_delta(
+                        bbox.x,
+                        bbox.y,
+                        bbox.width,
+                        bbox.height,
+                        scroll_offset,
+                        (vp.width as f32, vp.height as f32),
+                    );
+                    if delta_x.abs() > f32::EPSILON || delta_y.abs() > f32::EPSILON {
+                        let _ = self.orchestrator.engine_mut().scroll_by(delta_x, delta_y);
+                    }
                 }
                 self.sync_viewport_accessibility();
                 true
@@ -235,12 +258,38 @@ pub const fn map_aria_role_to_viewport_role(role: &AriaRole) -> ViewportNodeRole
 
 /// Projects a [`web_engine::SemanticGraph`] into a toolkit-agnostic
 /// [`ViewportAccessibilitySubtree`] with deterministic document-order keyboard focus traversal
-/// and window-coordinate bounding boxes translated through `layout`.
+/// and window-coordinate bounding boxes translated through `layout` at scroll offset `(0.0, 0.0)`.
 #[must_use]
 pub fn project_semantic_graph_to_viewport_subtree(
     graph: &SemanticGraph,
     layout: &ResponsiveLayout,
     lang: impl Into<String>,
+) -> ViewportAccessibilitySubtree {
+    let max_scroll = compute_graph_max_scroll(
+        graph,
+        layout.web_viewport_rect.width as f32,
+        layout.web_viewport_rect.height as f32,
+    );
+    project_semantic_graph_to_viewport_subtree_with_scroll(
+        graph,
+        layout,
+        lang,
+        (0.0, 0.0),
+        max_scroll,
+    )
+}
+
+/// Projects a [`web_engine::SemanticGraph`] (whose node bounds are in canonical unscrolled
+/// document coordinates) into a [`ViewportAccessibilitySubtree`], subtracting `scroll_offset`
+/// `(scroll_x, scroll_y)` when computing `viewport_bounds` and `window_bounds` and recording
+/// `max_scroll` `(max_scroll_x, max_scroll_y)` on the resulting subtree.
+#[must_use]
+pub fn project_semantic_graph_to_viewport_subtree_with_scroll(
+    graph: &SemanticGraph,
+    layout: &ResponsiveLayout,
+    lang: impl Into<String>,
+    scroll_offset: (f32, f32),
+    max_scroll: (f32, f32),
 ) -> ViewportAccessibilitySubtree {
     let fallback_lang = lang.into();
     let subtree_lang = graph
@@ -248,6 +297,11 @@ pub fn project_semantic_graph_to_viewport_subtree(
         .and_then(|root_id| graph.nodes.get(&root_id))
         .and_then(|root| non_empty_trimmed_attr(&root.attributes, "lang"))
         .map_or_else(|| fallback_lang.clone(), str::to_owned);
+
+    let max_scroll_x = sanitize_non_negative(max_scroll.0);
+    let max_scroll_y = sanitize_non_negative(max_scroll.1);
+    let scroll_x = sanitize_non_negative(scroll_offset.0).min(max_scroll_x);
+    let scroll_y = sanitize_non_negative(scroll_offset.1).min(max_scroll_y);
 
     let mut nodes = BTreeMap::new();
     let mut referenced_children = HashSet::new();
@@ -268,7 +322,7 @@ pub fn project_semantic_graph_to_viewport_subtree(
             };
         let viewport_bounds = semantic_node
             .bounds
-            .map(|b| ViewportBounds::new(b.x, b.y, b.width, b.height));
+            .map(|b| ViewportBounds::new(b.x - scroll_x, b.y - scroll_y, b.width, b.height));
         let window_bounds = viewport_bounds.map(|b| b.translate_to_window(layout));
         let children: Vec<u64> = semantic_node
             .children
@@ -358,10 +412,89 @@ pub fn project_semantic_graph_to_viewport_subtree(
         focused_node_id: graph.focused_id.map(|id| id.0),
         viewport_rect: Some(layout.web_viewport_rect),
         scale_factor: layout.scale_metrics.scale_factor,
+        scroll_x,
+        scroll_y,
+        max_scroll_x,
+        max_scroll_y,
         lang: subtree_lang,
     };
     subtree.translate_bounds(layout);
     subtree
+}
+
+fn sanitize_non_negative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn compute_graph_max_scroll(
+    graph: &SemanticGraph,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    let vp_w = sanitize_non_negative(viewport_width);
+    let vp_h = sanitize_non_negative(viewport_height);
+    let mut max_right = vp_w;
+    let mut max_bottom = vp_h;
+    for node in graph.nodes.values() {
+        if let Some(bbox) = node.bounds {
+            let right = bbox.x + bbox.width;
+            let bottom = bbox.y + bbox.height;
+            if right.is_finite() && right > max_right {
+                max_right = right;
+            }
+            if bottom.is_finite() && bottom > max_bottom {
+                max_bottom = bottom;
+            }
+        }
+    }
+    ((max_right - vp_w).max(0.0), (max_bottom - vp_h).max(0.0))
+}
+
+fn compute_scroll_into_view_delta(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    scroll_offset: (f32, f32),
+    viewport_size: (f32, f32),
+) -> (f32, f32) {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return (0.0, 0.0);
+    }
+    let scroll_x = sanitize_non_negative(scroll_offset.0);
+    let scroll_y = sanitize_non_negative(scroll_offset.1);
+    let vp_w = sanitize_non_negative(viewport_size.0);
+    let vp_h = sanitize_non_negative(viewport_size.1);
+    if vp_w <= 0.0 || vp_h <= 0.0 {
+        return (0.0, 0.0);
+    }
+
+    let node_left = x;
+    let node_right = x + width.max(0.0);
+    let node_top = y;
+    let node_bottom = y + height.max(0.0);
+
+    let delta_x = if node_left < scroll_x {
+        node_left - scroll_x
+    } else if node_right > scroll_x + vp_w {
+        (node_right - (scroll_x + vp_w)).min(node_left - scroll_x)
+    } else {
+        0.0
+    };
+
+    let delta_y = if node_top < scroll_y {
+        node_top - scroll_y
+    } else if node_bottom > scroll_y + vp_h {
+        (node_bottom - (scroll_y + vp_h)).min(node_top - scroll_y)
+    } else {
+        0.0
+    };
+
+    (delta_x, delta_y)
 }
 
 fn non_empty_trimmed_attr<'a>(attrs: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
@@ -623,5 +756,104 @@ mod tests {
             .map(|(_, n)| n)
             .expect("inline en-US link should be emitted to AccessKit");
         assert_eq!(help_link.language(), Some("en-US"));
+    }
+
+    #[test]
+    fn scrolled_projection_subtracts_scroll_offset_and_scroll_into_view_moves_offscreen_node() {
+        use browser_core::{BrowserConfig, ExecutionMode};
+        use browser_ui::AccessibilityActionKind;
+        use web_engine::{
+            PreferredColorScheme, PreferredContrast, PreferredReducedMotion, WebEngineBackend,
+        };
+
+        use crate::{AppHostTarget, BrowserApp};
+
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            config,
+            ViewportSize::new(800, 300, 1.0),
+        );
+
+        let mut html = String::from("<html><head><title>Long Doc</title></head><body><main>");
+        for i in 0..35 {
+            html.push_str(&format!("<p style=\"height: 40px;\">Line {i}</p>"));
+        }
+        html.push_str("<button id=\"bottom-btn\" style=\"height: 40px;\">Reach Bottom</button>");
+        html.push_str("</main></body></html>");
+
+        app.web_engine_mut()
+            .load_html("https://scroll.example/doc", &html);
+        app.sync_viewport_accessibility();
+
+        let canonical_graph = app.web_engine().extract_semantic_graph();
+        let bottom_btn = canonical_graph
+            .nodes
+            .values()
+            .find(|n| n.text.contains("Reach Bottom"))
+            .expect("bottom button must exist");
+        let canonical_bounds = bottom_btn.bounds.expect("bottom button must have bounds");
+        let initial_vp_h = app.web_engine().viewport_metrics().height as f32;
+        assert!(
+            canonical_bounds.y > initial_vp_h,
+            "bottom button should initially be below the visible viewport"
+        );
+
+        // Execute ScrollIntoView on the off-screen button.
+        assert!(app.execute_viewport_accessibility_action(
+            bottom_btn.id.0,
+            AccessibilityActionKind::ScrollIntoView,
+        ));
+        let (_, scroll_y) = app.web_engine().scroll_offset();
+        assert!(
+            scroll_y > 0.0,
+            "ScrollIntoView must scroll the viewport down (got scroll_y={scroll_y})"
+        );
+        // Canonical document coordinates remain unchanged.
+        assert_eq!(
+            app.web_engine().extract_semantic_graph().nodes[&bottom_btn.id].bounds,
+            Some(canonical_bounds)
+        );
+
+        let subtree = app
+            .ui()
+            .viewport_accessibility()
+            .expect("viewport subtree must be mounted");
+        assert!((subtree.scroll_y - scroll_y).abs() < 0.01);
+        assert!(subtree.max_scroll_y > 0.0);
+        let projected_btn = &subtree.nodes[&bottom_btn.id.0];
+        let vb = projected_btn
+            .viewport_bounds
+            .expect("projected viewport_bounds");
+        let wb = projected_btn
+            .window_bounds
+            .expect("projected window_bounds");
+        assert!((vb.y - (canonical_bounds.y - scroll_y)).abs() < 0.01);
+        assert!(
+            vb.y >= -0.01 && vb.y + vb.height <= initial_vp_h + 0.01,
+            "ScrollIntoView must bring node inside visible viewport (vb={vb:?}, vp_h={initial_vp_h})"
+        );
+        let expected_wb_y = app.layout().web_viewport_rect.y as f32 + vb.y;
+        assert!((wb.y - expected_wb_y).abs() < 0.01);
+
+        // Resizing the viewport to be taller than the document re-clamps scroll_y and resyncs.
+        app.handle_viewport_resize(ViewportSize::new(800, 4000, 1.0), SafeAreaInsets::default());
+        let resized_subtree = app
+            .ui()
+            .viewport_accessibility()
+            .expect("viewport subtree must stay mounted after resize");
+        assert_eq!(resized_subtree.scroll_y, 0.0);
+        assert_eq!(resized_subtree.max_scroll_y, 0.0);
+
+        // Updating media preferences keeps the subtree mounted and synced.
+        app.set_media_preferences(
+            PreferredColorScheme::Dark,
+            PreferredContrast::More,
+            PreferredReducedMotion::Reduce,
+        );
+        assert!(app.ui().viewport_accessibility().is_some());
     }
 }

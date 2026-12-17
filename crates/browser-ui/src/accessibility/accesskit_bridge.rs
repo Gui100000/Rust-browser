@@ -448,12 +448,33 @@ impl AccessKitBridge {
                 snapshot_lang
             };
             viewport_node.set_language(subtree_lang.clone());
-            if let Some(bounds) = chrome_bounds.and_then(|map| map.get(&Self::WEB_VIEWPORT_NODE_ID))
-            {
+            let physical_chrome_active = chrome_bounds.is_some_and(|map| !map.is_empty());
+            let physical_scale = if physical_chrome_active {
+                let raw = snapshot
+                    .layout
+                    .map_or(subtree.scale_factor, |l| l.scale_metrics.scale_factor);
+                super::sanitize_finite(raw).max(1.0)
+            } else {
+                1.0
+            };
+            let physical_viewport_origin =
+                chrome_bounds.and_then(|map| map.get(&Self::WEB_VIEWPORT_NODE_ID).copied());
+
+            if let Some(bounds) = physical_viewport_origin {
                 viewport_node.set_bounds(bounds.to_accesskit_rect());
             } else if let Some(rect) = subtree.viewport_rect {
-                viewport_node
-                    .set_bounds(ViewportBounds::from_layout_rect(rect).to_accesskit_rect());
+                let raw = ViewportBounds::from_layout_rect(rect);
+                let resolved = if physical_chrome_active {
+                    ViewportBounds::new(
+                        raw.x * physical_scale,
+                        raw.y * physical_scale,
+                        raw.width * physical_scale,
+                        raw.height * physical_scale,
+                    )
+                } else {
+                    raw
+                };
+                viewport_node.set_bounds(resolved.to_accesskit_rect());
             } else {
                 apply_node_bounds(
                     &mut viewport_node,
@@ -504,7 +525,31 @@ impl AccessKitBridge {
                     subtree_lang.clone()
                 };
                 ak_node.set_language(node_lang);
-                if let Some(bounds) = vp_node.window_bounds.or(vp_node.viewport_bounds) {
+                let resolved_bounds = if physical_chrome_active {
+                    match (
+                        physical_viewport_origin,
+                        vp_node.viewport_bounds,
+                        vp_node.window_bounds,
+                    ) {
+                        (Some(vp_origin), Some(vb), _) => Some(ViewportBounds::new(
+                            vp_origin.x + vb.x * physical_scale,
+                            vp_origin.y + vb.y * physical_scale,
+                            vb.width * physical_scale,
+                            vb.height * physical_scale,
+                        )),
+                        (None, Some(vb), _) => Some(vb.to_physical_window_bounds(&layout)),
+                        (_, None, Some(wb)) => Some(ViewportBounds::new(
+                            wb.x * physical_scale,
+                            wb.y * physical_scale,
+                            wb.width * physical_scale,
+                            wb.height * physical_scale,
+                        )),
+                        (_, None, None) => None,
+                    }
+                } else {
+                    vp_node.window_bounds.or(vp_node.viewport_bounds)
+                };
+                if let Some(bounds) = resolved_bounds {
                     ak_node.set_bounds(bounds.to_accesskit_rect());
                 }
                 if vp_node.disabled {

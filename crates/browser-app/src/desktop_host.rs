@@ -678,7 +678,12 @@ fn apply_chrome_action_collecting_errors(
                 .orchestrator_mut()
                 .engine_mut()
                 .scroll_by(-*delta_x, -*delta_y);
-            after != before
+            if after != before {
+                app.sync_viewport_accessibility();
+                true
+            } else {
+                false
+            }
         }
     }
 }

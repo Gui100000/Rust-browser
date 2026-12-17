@@ -945,6 +945,7 @@ fn sample_viewport_subtree() -> ViewportAccessibilitySubtree {
         viewport_rect: None,
         scale_factor: 1.0,
         lang: "en-US".to_owned(),
+        ..Default::default()
     }
 }
 

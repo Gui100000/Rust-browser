@@ -828,8 +828,10 @@ class MainActivity : Activity() {
             val status = bridge.scrollViewport(deltaY = deltaToApply, deltaX = 0f)
             if (status == BrowserFfiBridge.FFI_OK) {
                 val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+                val a11ySnapshot = bridge.accessibilitySnapshotJson()
                 postToUi {
                     viewportSurface.updateBitmapFrame(frame)
+                    viewportSurface.refreshAccessibilitySnapshot(a11ySnapshot)
                 }
             }
         }

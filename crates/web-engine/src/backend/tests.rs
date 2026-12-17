@@ -1769,3 +1769,41 @@ fn pure_rust_engine_handles_structural_mutations_and_rejects_move_cycles() {
             .contains_key(&NodeId(500))
     );
 }
+
+#[test]
+fn pure_rust_engine_scroll_preserves_canonical_semantic_graph_and_reclamps_on_resize() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(400, 200);
+    let mut html = String::from("<html><body><main>");
+    for i in 0..30 {
+        html.push_str(&format!(
+            "<p style=\"height: 40px;\">Scrollable row {i}</p>"
+        ));
+    }
+    html.push_str("<button id=\"tail\" style=\"height: 40px;\">Bottom Action</button>");
+    html.push_str("</main></body></html>");
+    engine.load_html("https://scroll.example/long", &html);
+
+    let before_graph = engine.extract_semantic_graph();
+    let before_hash = engine.semantic_root_hash();
+    let (max_x, max_y) = engine.max_scroll_offset();
+    assert!(
+        max_y > 200.0,
+        "tall document must expose positive max_scroll_y (got {max_y})"
+    );
+    assert!(max_x >= 0.0);
+
+    let (sx, sy) = engine.scroll_by(0.0, 250.0);
+    assert!((sx - 0.0).abs() < f32::EPSILON);
+    assert!((sy - 250.0).abs() < 0.01);
+
+    // Canonical SemanticGraph and Merkle root hash remain unchanged after scrolling.
+    assert_eq!(engine.extract_semantic_graph(), before_graph);
+    assert_eq!(engine.semantic_root_hash(), before_hash);
+
+    // Enlarging the viewport past the document height re-clamps scroll_y back to 0.0.
+    engine.set_viewport(400, 4000);
+    let (_, resized_max_y) = engine.max_scroll_offset();
+    assert_eq!(resized_max_y, 0.0);
+    assert_eq!(engine.scroll_offset(), (0.0, 0.0));
+}

@@ -90,12 +90,27 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, weekly `schedule`
 
 - **Production vs. Test Separation (`.github/codeql/codeql-config.yml`):** Scans 100% of production Rust (`crates/**/*.rs`, `tools/**/*.rs`), GitHub Actions (`.github/workflows/**`), and C/C++ (`android/app/src/main/cpp/**`, `crates/browser-app-ffi/include/**`) while excluding test-only fixtures (`**/tests/**`, `**/src/tests.rs`, `**/src/**/tests.rs`, `**/src/*_tests.rs`, `**/src/**/*_tests.rs`, `**/benches/**`) so adversarial security, invalid-pointer FFI, and cleartext-logging test harnesses do not flood Code Scanning with false positives.
 
+### 10. `labels-and-milestones.yml` — Labels and Milestones Sync
+Triggers on `pull_request` and `push` to `main` when `.github/labels.yml`, `.github/milestones.yml`, `.github/labeler.yml`, `.github/release.yml`, `.github/dependabot.yml`, `.github/ISSUE_TEMPLATE/*.yml`, or `.github/workflows/labels-and-milestones.yml` changes, manual `workflow_dispatch`, and guarded `workflow_run` (`completed`) for `"CI"` and `"PR Automation"`.
+
+- **Auto-Merge Handling (`workflow_run`):** Because `pr-automation.yml` merges PRs using `GITHUB_TOKEN`, GitHub Actions suppresses downstream `push` events on `main`. Listening to `"CI"` and `"PR Automation"` completions restores automated post-merge syncing with zero new secrets. Both `validate` and `sync` require `github.event.workflow_run.conclusion == 'success'` and `github.event.workflow_run.head_repository.full_name == github.repository`, so fork PRs and failed upstream runs never execute either job. On `workflow_run`, both jobs explicitly check out `refs/heads/main`.
+- **`validate` (`contents: read`):** Verifies `.github/labels.yml` (unique names, 6-char hex colors, <=100-char descriptions), cross-checks every label referenced by `.github/labeler.yml`, `.github/release.yml`, `.github/dependabot.yml`, and `.github/ISSUE_TEMPLATE/*.yml`, and validates `.github/milestones.yml` (`open`/`closed` states and descriptions).
+- **`sync` (`contents: read`, `issues: write`):** Runs on `push` to `main`, `workflow_dispatch`, or guarded same-repo `workflow_run` using only the built-in `GITHUB_TOKEN` (with `cancel-in-progress: false` on `main`). Compares desired manifests against live GitHub labels and milestones and performs zero write API calls when GitHub state already matches `main`.
+
+### 11. `wiki-sync.yml` — Automated GitHub Wiki Sync
+Triggers on `pull_request` and `push` to `main` when `docs/**`, root documentation files (`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PRIVACY.md`, `ACCESSIBILITY.md`, `SUPPORT.md`), `.github/workflows/wiki-sync.yml`, or `.github/actions/stage-wiki/**` changes, manual `workflow_dispatch`, and guarded `workflow_run` (`completed`) for `"CI"` and `"PR Automation"`.
+
+- **Auto-Merge Handling (`workflow_run`):** Uses the same guarded `workflow_run` pattern (`conclusion == 'success'` and `head_repository.full_name == github.repository`) and `refs/heads/main` checkout so documentation updates merged via `GITHUB_TOKEN` auto-merge sync to the GitHub Wiki automatically while blocking fork PRs and failed upstream runs.
+- **`validate` (`contents: read`):** Runs `./.github/actions/stage-wiki` to verify all mapped core docs exist, discover additional top-level `docs/*.md` guides, and stage Wiki pages plus `_Sidebar.md`.
+- **`sync` (`contents: write`):** Runs on `push` to `main`, `workflow_dispatch`, or guarded same-repo `workflow_run` using only `GITHUB_TOKEN` (with `cancel-in-progress: false` on `main`). Clones `${GITHUB_REPOSITORY}.wiki.git` (exiting cleanly with a `::notice::` if Wikis are not yet initialized), copies staged pages, and exits with zero commits or pushes when `git status --porcelain` is empty.
+
 ---
 
 ## Repository Hygiene & Community Health Files
 
 - **`.github/dependabot.yml`** — Weekly dependency update PRs (Mondays at 09:00 UTC) for `cargo` and `github-actions`, labeled with `dependencies` and `auto-merge`.
 - **`.github/labeler.yml`** — Path-to-label rules consumed by `actions/labeler@v7` across all 9 workspace crates plus `ci`, `docs`, and `dependencies`.
+- **`.github/labels.yml`** & **`.github/milestones.yml`** — Versioned label and release milestone manifests validated and idempotently synced by `labels-and-milestones.yml`.
 - **`.github/release.yml`** — Categorized release-note configuration for `gh release create --generate-notes` aligned with `.github/labeler.yml` labels.
 - **`.github/PULL_REQUEST_TEMPLATE.md`** — PR checklist covering 100% Pure Rust compliance, `deny.toml`, cross-device `--no-default-features` checks, and tests.
 - **`.github/ISSUE_TEMPLATE/config.yml`**, **`bug_report.yml`**, & **`feature_request.yml`** — Structured GitHub Issue Forms scoped to the 9-crate workspace with blank issues disabled and direct routing to private vulnerability reporting (`SECURITY.md`) and `SUPPORT.md`.

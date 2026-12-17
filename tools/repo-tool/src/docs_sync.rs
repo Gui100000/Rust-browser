@@ -11,12 +11,12 @@ use crate::audit::{
     ADR_0001_REL_PATH, extract_crate_count_mentions, extract_doc_crate_table_names,
     extract_milestone_pr_commit,
 };
+use crate::compliance_sync::{check_compliance_docs, check_markdown_readability};
+#[cfg(test)]
+use crate::compliance_sync::{count_pr_citations, is_badge_line};
 use crate::json::{JsonValue, parse_json};
 use crate::licenses;
 use crate::toml_parser::{TomlValue, parse_toml};
-
-const MAX_DOC_LINE_CHARS: usize = 500;
-const MAX_CORE_GUIDE_PR_CITATIONS: usize = 2;
 
 pub fn run_check_docs_sync(
     repo_root: &Path,
@@ -252,6 +252,7 @@ pub fn run_check_docs_sync(
     // -----------------------------------------------------------------------
     let expected_crate_count = actual_internal_deps.len();
     let expected_crate_names: Vec<String> = actual_internal_deps.keys().cloned().collect();
+    check_compliance_docs(repo_root, &expected_crate_names, &mut errors);
     check_repo_state_and_doc_counts(
         repo_root,
         &readme,
@@ -545,7 +546,7 @@ fn check_privacy_config_alignment(repo_root: &Path, errors: &mut Vec<String>) {
 
     if dnt_default != Some(false) {
         errors.push(format!(
-            "`PrivacyConfig::default().send_do_not_track` must be `false` while outbound HTTP transport is not wired, got `{dnt_default:?}`."
+            "`PrivacyConfig::default().send_do_not_track` must be `false` while `DNT: 1` header emission is not enabled by default (`net` is opt-in), got `{dnt_default:?}`."
         ));
     }
 }
@@ -857,85 +858,8 @@ fn check_doc_readability(repo_root: &Path, readme: &str, errors: &mut Vec<String
             continue;
         };
 
-        let mut in_code_fence = false;
-        for (idx, line) in doc_text.lines().enumerate() {
-            let line_no = idx + 1;
-            let stripped = line.trim();
-            if stripped.starts_with("```") || stripped.starts_with("~~~") {
-                in_code_fence = !in_code_fence;
-                continue;
-            }
-            if in_code_fence || is_badge_line(stripped) {
-                continue;
-            }
-            let char_len = line.chars().count();
-            if char_len > MAX_DOC_LINE_CHARS {
-                errors.push(format!(
-                    "`{doc_name}:{line_no}` exceeds max line length ({char_len} > {MAX_DOC_LINE_CHARS} chars); \
-                     keep core guides concise and move granular PR history to CHANGELOG.md."
-                ));
-            }
-        }
-
-        if enforce_pr_limit {
-            let pr_count = count_pr_citations(doc_text);
-            if pr_count > MAX_CORE_GUIDE_PR_CITATIONS {
-                errors.push(format!(
-                    "`{doc_name}` contains {pr_count} inline `PR #NNN` citations \
-                     (max allowed: {MAX_CORE_GUIDE_PR_CITATIONS}); move granular PR history to CHANGELOG.md."
-                ));
-            }
-        }
+        check_markdown_readability(doc_name, doc_text, enforce_pr_limit, errors);
     }
-}
-
-fn is_badge_line(stripped: &str) -> bool {
-    let Some(rest) = stripped.strip_prefix("[![") else {
-        return false;
-    };
-    let Some(mid) = rest.find("](") else {
-        return false;
-    };
-    let after_img = &rest[mid + 2..];
-    let Some(end_img) = after_img.find(")](") else {
-        return false;
-    };
-    let after_link = &after_img[end_img + 3..];
-    after_link.ends_with(')') && !after_link[..after_link.len() - 1].contains(')')
-}
-
-fn count_pr_citations(text: &str) -> usize {
-    let lower = text.to_lowercase();
-    let bytes = lower.as_bytes();
-    let mut count = 0;
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        if bytes[i] == b'p' && bytes[i + 1] == b'r' {
-            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if prev_ok {
-                let mut j = i + 2;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'#' {
-                    j += 1;
-                    let digit_start = j;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    let next_ok =
-                        j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
-                    if j > digit_start && next_ok {
-                        count += 1;
-                        i = j;
-                        continue;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    count
 }
 
 fn extract_macro_calls(source: &str, macro_name: &str) -> Vec<(usize, String)> {

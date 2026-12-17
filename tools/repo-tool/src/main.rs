@@ -8,6 +8,7 @@
 
 mod audit;
 mod audit_spec;
+mod compliance_sync;
 mod docs_sync;
 mod json;
 mod licenses;

@@ -25,6 +25,7 @@ use browser_ui::{
 use web_engine::net::FetchCancellation;
 use web_engine::{
     EngineError, EngineNavigationPolicy, FetchedPageMetadata, HttpFetcher, PureRustWebEngine,
+    WebEngineBackend,
 };
 
 use crate::browsing::normalize_omnibox_url;
@@ -1317,9 +1318,7 @@ fn apply_chrome_action_collecting_errors(
             dispatch_select_tab(app, *tab_id, host_proxy, nav_coordinator, errors)
         }
         ChromeRenderAction::RequestControlMode(mode) => {
-            if *mode == ControlMode::HeadlessGrounding {
-                app.hot_swap_mode(ExecutionMode::Headless);
-            } else if let HandoffState::WaitingForHuman { reason, .. } =
+            if let HandoffState::WaitingForHuman { reason, .. } =
                 app.orchestrator().handoff().state()
             {
                 if *mode == ControlMode::HumanGui {
@@ -1328,12 +1327,23 @@ fn apply_chrome_action_collecting_errors(
                 }
                 let handoff_state = app.orchestrator().handoff().state();
                 app.ui_mut().sync_handoff(handoff_state);
+                false
             } else {
+                // Keep the desktop window and open tabs alive when switching to HeadlessGrounding
+                // from the GUI chrome instead of detaching/destroying the OS window.
                 app.orchestrator_mut().switch_control_mode(*mode);
                 let handoff_state = app.orchestrator().handoff().state();
                 app.ui_mut().sync_handoff(handoff_state);
+                if *mode == ControlMode::HeadlessGrounding {
+                    app.ui_mut().announce_polite_status(
+                        "Headless Grounding active — window kept open with all tabs preserved. Select Return to Human Browsing or AI Agent Mode anytime."
+                            .to_owned(),
+                    );
+                    false
+                } else {
+                    true
+                }
             }
-            false
         }
         ChromeRenderAction::EmergencyStop => {
             if let Some(coord) = nav_coordinator {
@@ -1769,6 +1779,25 @@ pub(crate) fn handle_desktop_loop_event_with_coordinator(
                 if let Err(err) = proxy.send_command(command) {
                     eprintln!("Rust-browser initial host bridge command skipped: {err}");
                 }
+            }
+            if let Some(coordinator) = nav_coordinator
+                && app.web_engine().current_url() == "about:blank"
+                && let Some((active_id, url)) =
+                    app.tabs().active_tab().map(|tab| (tab.id, tab.url.clone()))
+                && app.can_offload_network_url(&url)
+                && matches!(
+                    try_dispatch_background_navigation(
+                        app,
+                        coordinator,
+                        active_id,
+                        BackgroundNavigationKind::NavigateToUrl,
+                        &url,
+                        Some(proxy),
+                    ),
+                    Ok(true)
+                )
+            {
+                sync_shell_from_app(app, shell);
             }
             if let Err(err) = send_active_page_frame(app, proxy) {
                 eprintln!("Rust-browser initial viewport frame skipped: {err}");

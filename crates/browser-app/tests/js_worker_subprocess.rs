@@ -24,7 +24,7 @@ fn spawn_subprocess_runtime(limits: JsExecutionLimits) -> SubprocessJsRuntime {
 fn subprocess_worker_survives_exponential_memory_allocation_and_respawns_cleanly() {
     let limits = JsExecutionLimits {
         loop_iteration_limit: 1_000_000_000,
-        max_heap_bytes: 32 * 1024 * 1024,
+        max_heap_bytes: JsExecutionLimits::DEFAULT_MAX_HEAP_BYTES,
         execution_timeout_ms: 350,
         ..JsExecutionLimits::default()
     };
@@ -35,7 +35,8 @@ fn subprocess_worker_survives_exponential_memory_allocation_and_respawns_cleanly
     let first_pid = rt.active_worker_pid().expect("worker should be running");
 
     // Exponential string growth to 256 KiB followed by unbounded retention triggers the Linux
-    // `/proc/<pid>/status` RSS watchdog (32 MiB) or the wall-clock/OOM kill path on non-Linux
+    // `/proc/<pid>/status` RSS watchdog (64 MiB default, giving headroom above the debug
+    // `--all-features` binary's ~32 MiB baseline RSS) or the wall-clock/OOM kill path on non-Linux
     // hosts (Windows/macOS), reliably terminating and respawning the worker process without
     // exhausting CI runner RAM.
     let err = rt

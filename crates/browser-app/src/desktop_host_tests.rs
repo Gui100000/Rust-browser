@@ -15,9 +15,8 @@ use browser_ui::{
     ActionLogCommand, AgentTranslationOverrideMode, AiInspectorCommand, BrowserControlCommand,
     ChatModerationAction, ChatModerationCommand, ChromeRenderAction, FileMetadataInspectorCommand,
     GranularSettingsModel, HeadlessUiShell, InputEvent, PostCaptureMediaEditCommand,
-    SafeAreaInsets, SafetyPromptActionKind, ShellActionCommand, SurfaceAttachmentState,
-    TabContextCommand, TranslationOverrideCommand, UiHost, UiHostCommand, UiShell, WgpuEguiUiHost,
-    WgpuHostProxy,
+    SafeAreaInsets, SafetyPromptActionKind, ShellActionCommand, TabContextCommand,
+    TranslationOverrideCommand, UiHost, UiHostCommand, UiShell, WgpuEguiUiHost, WgpuHostProxy,
 };
 use web_engine::{PreferredContrast, PreferredReducedMotion};
 
@@ -445,8 +444,13 @@ fn sync_shell_from_app_preserves_attached_accesskit_bridge() {
 }
 
 #[test]
-fn desktop_hot_swap_to_headless_drains_host_bridge_and_forwards_detach_surface_via_proxy() {
+fn desktop_headless_button_keeps_window_attached_preserves_tabs_and_allows_return_to_human() {
     let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let tab_id = app
+        .open_tab("https://www.rust-lang.org")
+        .expect("open second tab before switching to Headless");
+    let tab_count_before = app.tabs().list_tabs().len();
+
     // Simulate initial surface attachment completed before frame loop.
     let mut host = WgpuEguiUiHost::default();
     for cmd in app.drain_host_commands() {
@@ -471,16 +475,48 @@ fn desktop_hot_swap_to_headless_drains_host_bridge_and_forwards_detach_surface_v
         "process_desktop_frame must drain HostBridgeState commands continuously"
     );
     let forwarded = proxy.drain_recorded_commands();
-    assert_eq!(forwarded, vec![UiHostCommand::DetachSurface]);
-
-    for cmd in forwarded {
-        if let Ok(Some(ev)) = host.apply_command(cmd) {
-            app.process_host_event(ev);
-        }
-    }
-    assert_eq!(host.attachment_state(), SurfaceAttachmentState::Detached);
+    assert!(
+        !forwarded.contains(&UiHostCommand::DetachSurface),
+        "clicking Headless in desktop GUI must NOT emit DetachSurface or close the window: {forwarded:?}"
+    );
+    assert!(host.attachment_state().is_attached());
     assert_eq!(host.event_loop_generation(), 1);
-    assert_eq!(app.status_summary().execution_mode, ExecutionMode::Headless);
+    assert_eq!(app.status_summary().execution_mode, ExecutionMode::Gui);
+    assert_eq!(
+        app.orchestrator().handoff().state(),
+        HandoffState::Active {
+            mode: ControlMode::HeadlessGrounding,
+        }
+    );
+    assert_eq!(
+        live_shell.handoff_switch().active_mode,
+        ControlMode::HeadlessGrounding
+    );
+    assert_eq!(app.tabs().list_tabs().len(), tab_count_before);
+    assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab_id));
+
+    // Returning to Human browsing mode from Headless Grounding works cleanly in-window.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::RequestControlMode(
+            ControlMode::HumanGui,
+        )],
+        Some(&proxy),
+    );
+    assert!(host.attachment_state().is_attached());
+    assert_eq!(
+        app.orchestrator().handoff().state(),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        }
+    );
+    assert_eq!(
+        live_shell.handoff_switch().active_mode,
+        ControlMode::HumanGui
+    );
+    assert_eq!(app.tabs().list_tabs().len(), tab_count_before);
+    assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab_id));
 }
 
 #[test]

@@ -109,6 +109,7 @@ pub use agent_mcp::{AgentError, TabContextInspection, decode_base64_bounded, enc
 pub use ai_inspector::AiInspectorExecutionOutcome;
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
+pub use bootstrap::DEFAULT_DESKTOP_STARTUP_URL;
 pub use file_normalizer::{
     ConversionRoute, CropRect, DeviceClass, FileMetadataReport, FocalAnchor, FpsAdjustment,
     MAX_CONVERSION_INPUT_BYTES, MediaEditRequest, MediaEditResult, MediaFormat, MediaMetadata,

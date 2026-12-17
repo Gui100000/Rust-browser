@@ -161,7 +161,8 @@ mod gui_wgpu_e2e {
     use browser_core::{ControlMode, HandoffState, InMemoryTabManager, TabManager, ViewportSize};
     use browser_ui::{
         AccessKitBridge, ChromeRenderAction, DesktopAccessKitAdapter, HeadlessUiShell,
-        RecordingAccessKitSink, UiHostCommand, ViewportBounds, WgpuEguiUiHost, WgpuHostConfig,
+        RecordingAccessKitSink, UiHostCommand, UiShell, ViewportBounds, WgpuEguiUiHost,
+        WgpuHostConfig,
     };
 
     fn bounds_intersection_area(a: ViewportBounds, b: ViewportBounds) -> f32 {
@@ -329,5 +330,121 @@ mod gui_wgpu_e2e {
                 .any(|a| matches!(a, ChromeRenderAction::ScrollViewport { .. })),
             "mouse wheel over central viewport must emit ScrollViewport action"
         );
+    }
+
+    #[test]
+    fn gui_wgpu_human_vs_ai_agent_and_headless_modes_are_visually_distinct_and_non_overlapping() {
+        let viewports = [(1024, 768), (1280, 800), (1920, 1080)];
+
+        for (w, h) in viewports {
+            let vp = ViewportSize::new(w, h, 1.0);
+            let mut shell = HeadlessUiShell::new(
+                vp,
+                HandoffState::Active {
+                    mode: ControlMode::HumanGui,
+                },
+            );
+            let mut adapter = DesktopAccessKitAdapter::new();
+            let _ = adapter
+                .attach_accessibility_adapter(&mut shell, Box::new(RecordingAccessKitSink::new()));
+
+            let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
+                initial_viewport: vp,
+                ..WgpuHostConfig::default()
+            });
+            let _ = host
+                .apply_command(UiHostCommand::AttachSurface {
+                    viewport: vp,
+                    stack: browser_ui::GraphicsStackProfile::UnifiedWgpu30Egui,
+                })
+                .expect("attach surface");
+
+            let make_input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w as f32, h as f32),
+                )),
+                ..Default::default()
+            };
+
+            // 1. Human mode: clean chrome, no mode banner.
+            let (mut human_out, human_res) = host.render_chrome_frame(&mut shell, make_input());
+            human_out.textures_delta.clear();
+            assert!(
+                !human_res.active_mode_banner_visible,
+                "Human mode must not show AI/Headless mode banner at {w}x{h}"
+            );
+            let human_vp = human_res
+                .chrome_bounds
+                .get(&AccessKitBridge::WEB_VIEWPORT_NODE_ID)
+                .copied()
+                .expect("human viewport bounds");
+
+            // 2. AI Agent mode: visible distinct mode banner + shifted viewport + zero overlaps.
+            shell.sync_handoff(HandoffState::Active {
+                mode: ControlMode::AutonomousAgent,
+            });
+            let (mut agent_out, agent_res) = host.render_chrome_frame(&mut shell, make_input());
+            agent_out.textures_delta.clear();
+            assert!(
+                agent_res.active_mode_banner_visible,
+                "AI Agent mode must display dedicated mode banner at {w}x{h}"
+            );
+            let agent_vp = agent_res
+                .chrome_bounds
+                .get(&AccessKitBridge::WEB_VIEWPORT_NODE_ID)
+                .copied()
+                .expect("agent viewport bounds");
+            assert!(
+                agent_vp.y > human_vp.y,
+                "AI Agent mode banner must occupy dedicated top space above viewport at {w}x{h}"
+            );
+            assert_ne!(
+                human_out.shapes.len(),
+                agent_out.shapes.len(),
+                "AI Agent mode must render visually distinct chrome from Human mode at {w}x{h}"
+            );
+
+            // 3. Headless Grounding mode: visible distinct mode banner + zero overlaps.
+            shell.sync_handoff(HandoffState::Active {
+                mode: ControlMode::HeadlessGrounding,
+            });
+            let (mut headless_out, headless_res) =
+                host.render_chrome_frame(&mut shell, make_input());
+            headless_out.textures_delta.clear();
+            assert!(
+                headless_res.active_mode_banner_visible,
+                "Headless Grounding mode must display dedicated mode banner at {w}x{h}"
+            );
+            let headless_vp = headless_res
+                .chrome_bounds
+                .get(&AccessKitBridge::WEB_VIEWPORT_NODE_ID)
+                .copied()
+                .expect("headless viewport bounds");
+            assert!(
+                headless_vp.y > human_vp.y,
+                "Headless Grounding mode banner must occupy dedicated top space above viewport at {w}x{h}"
+            );
+
+            // Verify chrome widgets do not overlap the viewport in AI Agent or Headless modes.
+            for (mode_name, res, vp_bounds) in [
+                ("AutonomousAgent", &agent_res, agent_vp),
+                ("HeadlessGrounding", &headless_res, headless_vp),
+            ] {
+                for (name, id) in [
+                    ("tab_tree", AccessKitBridge::TAB_TREE_NODE_ID),
+                    ("status_bar", AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID),
+                    ("url_bar", AccessKitBridge::URL_BAR_NODE_ID),
+                ] {
+                    if let Some(bounds) = res.chrome_bounds.get(&id).copied() {
+                        let overlap = bounds_intersection_area(bounds, vp_bounds);
+                        assert!(
+                            overlap < 1.0,
+                            "{mode_name} chrome widget '{name}' overlaps viewport at {w}x{h} by {overlap:.1}px^2"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

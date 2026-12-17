@@ -26,6 +26,9 @@ use crate::wgpu_host::keyboard::{
 use crate::wgpu_host::media_and_metadata::{
     render_media_editor_drawer, render_metadata_inspector_drawer,
 };
+use crate::wgpu_host::mode_chrome::{
+    render_active_mode_banner, render_mode_status_pill, top_bar_frame, viewport_panel_frame,
+};
 use crate::wgpu_host::tab_context::render_tab_context_drawer;
 use crate::wgpu_host::theme::ChromePalette;
 use crate::wgpu_host::viewport::ViewportSurfaceBinding;
@@ -86,6 +89,8 @@ pub struct ChromeRenderResult {
     pub compatibility_notice_count: usize,
     /// Whether a right-hand drawer (Settings or utility drawer) was rendered.
     pub right_drawer_visible: bool,
+    /// Whether a dedicated AI Agent, Headless Grounding, or Waiting-for-Human mode banner was rendered.
+    pub active_mode_banner_visible: bool,
     /// Live physical-pixel chrome widget bounds captured for [`AccessKitBridge`] when
     /// accessibility is attached (empty when detached to avoid per-frame allocations).
     pub chrome_bounds: BTreeMap<accesskit::NodeId, ViewportBounds>,
@@ -153,11 +158,7 @@ pub fn render_desktop_chrome(
 
     // 1. Top Navigation Bar (URL/omnibox, Back/Forward/Reload-Stop, Handoff switch, Emergency Stop, Drawers)
     egui::Panel::top("rust_browser_top_bar")
-        .frame(
-            egui::Frame::side_top_panel(ui.style())
-                .fill(palette.surface_container_low)
-                .inner_margin(egui::Margin::symmetric(10, 6)),
-        )
+        .frame(top_bar_frame(ui, shell, &palette))
         .show(ui, |ui| {
             render_top_nav_bar(
                 ui,
@@ -168,6 +169,10 @@ pub fn render_desktop_chrome(
                 keyboard_moved_focus,
             );
         });
+
+    // 1b. Dedicated AI Agent / Headless Grounding / Waiting-for-Human mode banner
+    result.active_mode_banner_visible =
+        render_active_mode_banner(ui, shell, &palette, drawer_state, &mut result);
 
     // 2. Non-blocking CompatibilityNotice banners (never steal keyboard focus)
     if !shell.compatibility_notices().is_empty() {
@@ -286,11 +291,7 @@ pub fn render_desktop_chrome(
 
     // 6. Central Web Content Viewport
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::central_panel(ui.style())
-                .fill(palette.viewport_bg)
-                .inner_margin(egui::Margin::same(0)),
-        )
+        .frame(viewport_panel_frame(ui, shell, &palette))
         .show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
             result.viewport_rect_points =
@@ -572,10 +573,20 @@ fn render_top_nav_bar(
                 (
                     ControlMode::HeadlessGrounding,
                     "Headless",
-                    Some("Detach desktop window and continue in Headless Grounding mode"),
+                    Some(
+                        "Switch to Headless Grounding mode (keeps window open and preserves tabs)",
+                    ),
                 ),
-                (ControlMode::AutonomousAgent, "AI Agent Mode", None),
-                (ControlMode::HumanGui, "Human", None),
+                (
+                    ControlMode::AutonomousAgent,
+                    "AI Agent Mode",
+                    Some("Switch to AI Agent Mode with live agent controls and Emergency Stop"),
+                ),
+                (
+                    ControlMode::HumanGui,
+                    "Human",
+                    Some("Interactive Human browsing mode"),
+                ),
             ] {
                 let is_active = !is_waiting && active_mode == mode;
                 let mut resp = ui.add(
@@ -924,6 +935,8 @@ fn render_status_bar(
         ui.painter()
             .circle_filled(dot_rect.center(), 4.0, dot_color);
         ui.weak(surface_label);
+        ui.separator();
+        render_mode_status_pill(ui, shell, palette);
         ui.separator();
         ui.weak(format!(
             "AI Translation: {}",

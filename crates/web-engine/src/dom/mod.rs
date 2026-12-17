@@ -29,8 +29,8 @@ pub use self::media::{
 };
 pub use self::mutation::{apply_dom_mutation, apply_dom_mutations};
 pub use self::style::{
-    ComputedStyle, CssDisplay, CssRule, CssTextAlign, CssWhiteSpace, DEFAULT_FONT_WEIGHT,
-    DEFAULT_OPACITY, NodeVisualStyle,
+    ComputedStyle, CssDisplay, CssPosition, CssRule, CssTextAlign, CssWhiteSpace,
+    DEFAULT_FONT_WEIGHT, DEFAULT_OPACITY, NodeVisualStyle,
 };
 pub use self::values::{parse_css_color, parse_css_length_px, parse_font_weight, parse_opacity};
 
@@ -474,20 +474,11 @@ impl DomDocument {
                 visibility_hidden: parent_style.visibility_hidden,
                 white_space: parent_style.white_space,
                 font_family: parent_style.font_family.clone(),
-                width_px: None,
-                height_px: None,
-                flex_direction_row: true,
-                padding_px: 0.0,
-                margin_px: 0.0,
                 color: parent_style.color,
-                background_color: None,
-                border_color: None,
-                border_width: 0.0,
-                border_radius: 0.0,
                 font_size: parent_style.font_size,
                 font_weight: parent_style.font_weight,
                 text_align: parent_style.text_align,
-                opacity: DEFAULT_OPACITY,
+                ..ComputedStyle::default()
             };
             let mut next_root_font_size_px = root_font_size_px;
 

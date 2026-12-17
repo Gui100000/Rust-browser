@@ -4,7 +4,7 @@ use std::ffi::c_char;
 use std::ptr;
 
 use browser_core::{TabManager, ViewportSize};
-use browser_ui::{InputEvent, InputOutcome, SafeAreaInsets, UiCommand};
+use browser_ui::{InputEvent, InputOutcome, PointerButton, SafeAreaInsets, UiCommand};
 use serde_json::json;
 
 use crate::string_ffi::write_json_string;
@@ -12,6 +12,7 @@ use crate::types::{
     BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT, BrowserAppHandle,
     FfiStatus, decode_orientation, decode_pointer_button, decode_swipe_direction, run_ffi_boundary,
 };
+use crate::viewport_hit_test::dispatch_viewport_point_activation;
 
 fn validate_viewport_point(handle_ref: &BrowserAppHandle, x: f32, y: f32) -> Result<(), FfiStatus> {
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
@@ -194,9 +195,13 @@ pub unsafe extern "C" fn browser_app_dispatch_touch_tap(
             return status;
         }
 
-        let outcome = handle_ref
-            .app
-            .handle_input_command(InputEvent::TouchTap { x, y, finger_id });
+        let outcome = dispatch_viewport_point_activation(
+            handle_ref,
+            x,
+            y,
+            InputEvent::TouchTap { x, y, finger_id },
+            true,
+        );
         let tabs = handle_ref.app.tabs().list_tabs();
         handle_ref.app.ui_mut().sync_tabs(&tabs);
         handle_ref.bump_accessibility_revision();
@@ -313,13 +318,17 @@ pub unsafe extern "C" fn browser_app_dispatch_pointer_click(
             return status;
         }
 
-        let outcome = handle_ref
-            .app
-            .handle_input_command(InputEvent::PointerClick {
+        let outcome = dispatch_viewport_point_activation(
+            handle_ref,
+            x,
+            y,
+            InputEvent::PointerClick {
                 x,
                 y,
                 button: pointer_button,
-            });
+            },
+            pointer_button == PointerButton::Primary,
+        );
         let tabs = handle_ref.app.tabs().list_tabs();
         handle_ref.app.ui_mut().sync_tabs(&tabs);
         handle_ref.bump_accessibility_revision();

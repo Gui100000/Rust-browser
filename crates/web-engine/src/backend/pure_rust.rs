@@ -604,6 +604,44 @@ impl PureRustWebEngine {
         self.diagnostics = diagnostics;
     }
 
+    /// Executes inline `<script>` blocks from the currently loaded document in best-effort,
+    /// non-fatal mode: any runtime or syntax errors (such as missing modern browser globals on
+    /// complex sites like YouTube or Google) are captured as structured
+    /// [`CompatibilityDiagnostic`] warnings instead of aborting page load.
+    ///
+    /// Flushes any valid DOM mutations produced by succeeding scripts and returns the newly
+    /// recorded script error diagnostics (if any).
+    pub fn execute_inline_scripts_best_effort(&mut self) -> Vec<CompatibilityDiagnostic> {
+        let scripts = self.dom.scripts.clone();
+        if scripts.is_empty() {
+            return Vec::new();
+        }
+        let ctx = JsPageContext {
+            url: self.url.clone(),
+            title: self.graph.title.clone(),
+        };
+        let mut recorded = Vec::new();
+        for (idx, script) in scripts.iter().enumerate() {
+            if let Err(err) =
+                self.js_runtime
+                    .eval_with_journal(script, &ctx, &mut self.mutation_journal)
+            {
+                let diag = CompatibilityDiagnostic {
+                    category: crate::diagnostics::WebFeatureCategory::LegacyWebApi,
+                    severity: CompatibilitySeverity::Warning,
+                    feature: format!("inline-script[{}]", idx),
+                    message: format!(
+                        "Non-fatal inline script error ignored during page load: {err}"
+                    ),
+                };
+                push_diagnostic_dedup(&mut self.diagnostics, diag.clone());
+                recorded.push(diag);
+            }
+        }
+        let _ = self.flush_mutations();
+        recorded
+    }
+
     /// Flushes all pending [`DomMutation`] entries from the internal [`InMemoryMutationJournal`]
     /// into the active [`DomDocument`] and eagerly recomputes CSS styles, layout bounds, and the
     /// reconciled [`SemanticGraph`] once per non-empty batch.

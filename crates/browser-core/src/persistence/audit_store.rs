@@ -134,6 +134,8 @@ impl RedbAuditSink {
         };
 
         let mut db = open_or_create_redb_database(path, "redb audit store")?;
+        crate::secure_fs::harden_file_permissions(path, "redb audit store")
+            .map_err(|err| CoreError::ConfigError(err.to_string()))?;
 
         if needs_post_open_check {
             detected_version = {
@@ -150,6 +152,8 @@ impl RedbAuditSink {
                 drop(db);
                 pre_upgrade_backup = Some(backup_store_file(path)?);
                 db = open_or_create_redb_database(path, "redb audit store")?;
+                crate::secure_fs::harden_file_permissions(path, "redb audit store")
+                    .map_err(|err| CoreError::ConfigError(err.to_string()))?;
             }
         }
 

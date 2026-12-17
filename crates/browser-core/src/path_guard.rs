@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Returns the Pure-Rust target-matched `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
 #[cfg(unix)]
-const fn unix_o_nofollow_flag() -> i32 {
+pub(crate) const fn unix_o_nofollow_flag() -> i32 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         #[cfg(any(

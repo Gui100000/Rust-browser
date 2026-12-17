@@ -5,9 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 #[cfg(feature = "updater")]
-use std::fs::{self, File};
-#[cfg(feature = "updater")]
-use std::io::Write;
+use std::fs;
 #[cfg(feature = "updater")]
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "updater")]
@@ -482,21 +480,9 @@ fn write_pending_upgrade_marker(
     validate_swap_path(marker_path, "pending-upgrade marker")?;
     let json = serde_json::to_vec_pretty(marker)
         .map_err(|err| format!("failed to serialize pending-upgrade marker: {err}"))?;
-    let mut file = File::create(marker_path).map_err(|err| {
+    browser_core::secure_fs::write_file_atomic(marker_path, &json).map_err(|err| {
         format!(
-            "failed to create pending-upgrade marker '{}': {err}",
-            marker_path.display()
-        )
-    })?;
-    file.write_all(&json).map_err(|err| {
-        format!(
-            "failed to write pending-upgrade marker '{}': {err}",
-            marker_path.display()
-        )
-    })?;
-    file.sync_all().map_err(|err| {
-        format!(
-            "failed to sync pending-upgrade marker '{}': {err}",
+            "failed to persist pending-upgrade marker '{}': {err}",
             marker_path.display()
         )
     })
@@ -784,56 +770,32 @@ fn stage_and_swap_binary_with_limit(
     let marker_path = pending_upgrade_marker_path(target_exe);
     validate_swap_path(&marker_path, "pending-upgrade marker")?;
 
-    let file_name = target_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "target executable path must include a file name".to_owned())?;
-    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let staged_name = format!(".{file_name}.staged.{}.{seq}.tmp", std::process::id());
-    let staged_path = match target_exe.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(staged_name),
-        _ => PathBuf::from(staged_name),
+    // 2. Write and fsync the verified (and decompressed) executable to an exclusive randomized
+    // sibling staging file, applying Unix executable permissions directly on the open descriptor.
+    #[cfg(unix)]
+    let staged_perms = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let perms = match fs::metadata(target_exe) {
+            Ok(meta) => meta.permissions(),
+            Err(_) => fs::Permissions::from_mode(0o755),
+        };
+        Some(perms)
     };
-    validate_swap_path(&staged_path, "staged executable")?;
+    #[cfg(not(unix))]
+    let staged_perms = None;
 
-    // 2. Write and fsync the verified (and decompressed) executable to the sibling staging file.
-    let write_stage = (|| -> Result<(), String> {
-        let mut file = File::create(&staged_path).map_err(|err| {
-            format!(
-                "failed to create staged binary '{}': {err}",
-                staged_path.display()
-            )
-        })?;
-        file.write_all(&executable_bytes).map_err(|err| {
-            format!(
-                "failed to write staged binary '{}': {err}",
-                staged_path.display()
-            )
-        })?;
-        file.sync_all().map_err(|err| {
-            format!(
-                "failed to sync staged binary '{}': {err}",
-                staged_path.display()
-            )
-        })?;
-        drop(file);
-
-        // Preserve executable permissions on Unix platforms.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::metadata(target_exe)
-                .map(|m| m.permissions())
-                .unwrap_or_else(|_| fs::Permissions::from_mode(0o755));
-            let _ = fs::set_permissions(&staged_path, perms);
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = write_stage {
-        let _ = fs::remove_file(&staged_path);
-        return Err(err);
-    }
+    let staged_path = browser_core::secure_fs::write_staged_file(
+        target_exe,
+        "staged",
+        &executable_bytes,
+        staged_perms,
+    )
+    .map_err(|err| {
+        format!(
+            "failed to stage verified binary next to '{}': {err}",
+            target_exe.display()
+        )
+    })?;
 
     // 3. Persist the pending-upgrade marker before swapping binaries so a crash triggers rollback.
     let marker = PendingUpgradeMarker {
@@ -2006,6 +1968,64 @@ mod tests {
         assert_eq!(
             fs::read(rollback_backup_path(&exe_path)).expect("backup exe"),
             old_bytes
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(unix, feature = "updater"))]
+    #[test]
+    fn stage_and_swap_binary_preserves_unix_executable_mode_and_0600_marker() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-unix-perms-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let exe_path = dir.join("browser-app");
+        fs::write(&exe_path, b"old-bin-v0.1.0").expect("write old bin");
+        fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o750))
+            .expect("set 0o750 on target exe");
+
+        let new_bytes = b"new-bin-v0.2.0";
+        let verified = VerifiedUpdate {
+            version: browser_core::UpdateVersion::new(0, 2, 0),
+            channel: browser_core::UpdateChannel::Stable,
+            published_at_utc: "2026-12-16T00:00:00Z".to_owned(),
+            key_id: "test-key".to_owned(),
+            artifact: browser_core::UpdateTargetArtifact {
+                target: current_target_triple().to_owned(),
+                url: "https://example.org/browser-app.bin".to_owned(),
+                sha256: browser_core::sha256_hex(new_bytes),
+                size_bytes: new_bytes.len() as u64,
+                archive_format: "bin".to_owned(),
+            },
+        };
+
+        stage_and_swap_binary(&exe_path, new_bytes, &verified)
+            .expect("stage_and_swap_binary should succeed");
+
+        let new_mode = fs::symlink_metadata(&exe_path)
+            .expect("stat swapped exe")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            new_mode, 0o750,
+            "swapped executable must preserve 0o750 mode, got {new_mode:o}"
+        );
+
+        let marker_mode = fs::symlink_metadata(pending_upgrade_marker_path(&exe_path))
+            .expect("stat pending marker")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            marker_mode, 0o600,
+            "pending-upgrade marker must have 0o600 mode, got {marker_mode:o}"
         );
 
         let _ = fs::remove_dir_all(&dir);

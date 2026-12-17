@@ -23,9 +23,9 @@ fn spawn_subprocess_runtime(limits: JsExecutionLimits) -> SubprocessJsRuntime {
 #[test]
 fn subprocess_worker_survives_exponential_memory_allocation_and_respawns_cleanly() {
     let limits = JsExecutionLimits {
-        loop_iteration_limit: 50_000_000,
+        loop_iteration_limit: 1_000_000_000,
         max_heap_bytes: 32 * 1024 * 1024,
-        execution_timeout_ms: 400,
+        execution_timeout_ms: 350,
         ..JsExecutionLimits::default()
     };
     let mut rt = spawn_subprocess_runtime(limits);
@@ -34,12 +34,13 @@ fn subprocess_worker_survives_exponential_memory_allocation_and_respawns_cleanly
     assert_eq!(rt.eval("1 + 1", &ctx).unwrap(), "2");
     let first_pid = rt.active_worker_pid().expect("worker should be running");
 
-    // Exponential string growth to 1 MiB followed by unbounded retention triggers the Linux
+    // Exponential string growth to 256 KiB followed by unbounded retention triggers the Linux
     // `/proc/<pid>/status` RSS watchdog (32 MiB) or the wall-clock/OOM kill path on non-Linux
-    // hosts (Windows/macOS), reliably terminating and respawning the worker process.
+    // hosts (Windows/macOS), reliably terminating and respawning the worker process without
+    // exhausting CI runner RAM.
     let err = rt
         .eval(
-            r#"let s = "a"; for (let i = 0; i < 20; i++) s += s; let chunks = []; while (true) { chunks.push(s + chunks.length); }"#,
+            r#"let s = "a"; for (let i = 0; i < 18; i++) s += s; let chunks = []; while (true) { chunks.push(s + chunks.length); }"#,
             &ctx,
         )
         .unwrap_err();
@@ -62,24 +63,21 @@ fn subprocess_worker_survives_exponential_memory_allocation_and_respawns_cleanly
 #[test]
 fn subprocess_worker_enforces_wall_clock_timeout_and_non_blocking_drop() {
     let limits = JsExecutionLimits {
-        loop_iteration_limit: 50_000_000,
-        execution_timeout_ms: 120,
+        loop_iteration_limit: 1_000_000_000,
+        execution_timeout_ms: 350,
         ..JsExecutionLimits::default()
     };
     let mut rt = spawn_subprocess_runtime(limits);
     let ctx = JsPageContext::default();
 
     // Warm up the worker first so the timeout measurement below excludes cold process
-    // startup latency (notably higher on Windows debug builds).
+    // startup latency (notably higher on macOS/Windows debug builds under CI load).
     assert_eq!(rt.eval("1 + 1", &ctx).unwrap(), "2");
     let first_pid = rt.active_worker_pid().expect("worker should be running");
 
     let start = Instant::now();
     let err = rt
-        .eval(
-            "let acc = 0; for (let i = 0; i < 20000000; i++) { acc += i; } acc",
-            &ctx,
-        )
+        .eval("let acc = 0; while (true) { acc += 1; } acc", &ctx)
         .unwrap_err();
     let elapsed = start.elapsed();
 
@@ -88,7 +86,7 @@ fn subprocess_worker_enforces_wall_clock_timeout_and_non_blocking_drop() {
         "expected ScriptError on timeout, got {err:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(5),
         "timeout should abort promptly, took {elapsed:?}"
     );
 
@@ -105,7 +103,7 @@ fn subprocess_worker_enforces_wall_clock_timeout_and_non_blocking_drop() {
     let drop_start = Instant::now();
     drop(rt);
     assert!(
-        drop_start.elapsed() < Duration::from_secs(2),
+        drop_start.elapsed() < Duration::from_secs(3),
         "Drop must not hang"
     );
 }

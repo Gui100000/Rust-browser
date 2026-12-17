@@ -17,7 +17,7 @@ use super::{JsExecutionLimits, JsPageContext, JsRuntime, validate_script};
 use crate::backend::{EngineError, MutationJournal};
 
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(15);
-const WORKER_STARTUP_TIMEOUT_FLOOR_MS: u64 = 5_000;
+const WORKER_STARTUP_TIMEOUT_FLOOR_MS: u64 = 10_000;
 
 pub(super) const fn worker_startup_timeout_ms(execution_timeout_ms: u64) -> u64 {
     if execution_timeout_ms > WORKER_STARTUP_TIMEOUT_FLOOR_MS {
@@ -165,11 +165,20 @@ struct ActiveWorker {
 }
 
 impl ActiveWorker {
-    fn terminate(mut self) {
-        drop(self.stdin);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(handle) = self.reader_thread.take() {
+    fn terminate(self) {
+        let ActiveWorker {
+            mut child,
+            stdin,
+            response_rx,
+            reader_thread,
+        } = self;
+        // Drop stdin and response_rx before killing/joining so the reader thread cannot block
+        // on a full sync_channel(1) while waiting to deliver EOF or an error frame.
+        drop(stdin);
+        drop(response_rx);
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(handle) = reader_thread {
             let _ = handle.join();
         }
     }

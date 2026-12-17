@@ -687,10 +687,10 @@ fn proc_status_vm_rss_parser_extracts_bytes() {
 fn subprocess_startup_timeout_enforces_floor_and_preserves_larger_limits() {
     use super::subprocess::worker_startup_timeout_ms;
 
-    assert_eq!(worker_startup_timeout_ms(120), 5_000);
-    assert_eq!(worker_startup_timeout_ms(2_000), 5_000);
-    assert_eq!(worker_startup_timeout_ms(5_000), 5_000);
-    assert_eq!(worker_startup_timeout_ms(12_000), 12_000);
+    assert_eq!(worker_startup_timeout_ms(120), 10_000);
+    assert_eq!(worker_startup_timeout_ms(2_000), 10_000);
+    assert_eq!(worker_startup_timeout_ms(10_000), 10_000);
+    assert_eq!(worker_startup_timeout_ms(15_000), 15_000);
 }
 
 #[cfg(feature = "js")]

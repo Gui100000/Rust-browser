@@ -574,7 +574,12 @@ fn extract_rule_tags(findings: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history: bool) -> i32 {
+pub fn run_self_test(
+    repo_root: &Path,
+    manifest_path: &Path,
+    max_commit_lag: usize,
+    require_git_history: bool,
+) -> i32 {
     let mut failures: Vec<String> = Vec::new();
 
     // 1. Live repo-state.json & CI manifest parity validation must pass
@@ -582,7 +587,7 @@ pub fn run_self_test(repo_root: &Path, manifest_path: &Path, require_git_history
         repo_root,
         manifest_path,
         ValidateOptions {
-            max_commit_lag: crate::audit::DEFAULT_MAX_COMMIT_LAG,
+            max_commit_lag,
             require_git_history,
             check_milestone_lag: require_git_history,
         },
@@ -1233,7 +1238,15 @@ mod tests {
             .expect("repo root")
             .to_path_buf();
         let manifest_path = repo_root.join("repo-state.json");
-        assert_eq!(run_self_test(&repo_root, &manifest_path, false), 0);
+        assert_eq!(
+            run_self_test(
+                &repo_root,
+                &manifest_path,
+                crate::audit::DEFAULT_MAX_COMMIT_LAG,
+                false
+            ),
+            0
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 package dev.rustbrowser
 
 import android.graphics.drawable.ColorDrawable
+import android.view.View
 import dev.rustbrowser.AndroidBrowserE2EHarness.DeviceProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -80,14 +81,13 @@ class AndroidBrowserE2ETest {
     @Test
     fun startupLoadsConfiguredDefaultUrlIntoOmniboxAndViewport() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
-            assertEquals("https://example.com", harness.activity.urlInput.text.toString())
-            assertEquals("https://example.com", harness.activity.activeTabUrlForTesting)
-            assertEquals(listOf("https://example.com"), harness.bridge.submittedOmniboxInputs.toList())
+            assertEquals("https://www.google.com", harness.activity.urlInput.text.toString())
+            assertEquals("https://www.google.com", harness.activity.activeTabUrlForTesting)
+            assertEquals(listOf("https://www.google.com"), harness.bridge.submittedOmniboxInputs.toList())
             assertEquals("Tabs (1)", harness.activity.tabSwitcherButton.text.toString())
         }
     }
 
-    @Ignore("Priority #3 bug: Startup DEFAULT_HOME_URL is https://example.com instead of https://www.google.com")
     @Test
     fun priority3Repro_startupDefaultUrlShouldBeGoogle() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
@@ -97,6 +97,18 @@ class AndroidBrowserE2ETest {
                 harness.activity.urlInput.text.toString()
             )
             assertEquals("https://www.google.com", harness.activity.activeTabUrlForTesting)
+        }
+    }
+
+    @Test
+    fun startupPreservesExplicitOfflineOrTestUrlOverride() {
+        AndroidBrowserE2EHarness.launch(
+            profile = DeviceProfile.PHONE_PORTRAIT,
+            startupUrlOverride = "about:blank"
+        ).use { harness ->
+            assertEquals("about:blank", harness.activity.urlInput.text.toString())
+            assertEquals("about:blank", harness.activity.activeTabUrlForTesting)
+            assertEquals(listOf("about:blank"), harness.bridge.submittedOmniboxInputs.toList())
         }
     }
 
@@ -177,7 +189,6 @@ class AndroidBrowserE2ETest {
         }
     }
 
-    @Ignore("Priority #3 bug: Tab counter 'Tabs (10)'/'Tabs (25)' truncates to 'Tab (...)' on narrow 320dp portrait phones")
     @Test
     fun priority3Repro_tabCounterShouldNotTruncateOnNarrow320dpPhoneAt10To25Tabs() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.NARROW_PHONE_PORTRAIT).use { harness ->
@@ -192,6 +203,33 @@ class AndroidBrowserE2ETest {
                     truncation
                 )
             }
+            val report25 = harness.auditLayout(
+                captureBitmap = true,
+                screenshotOutFile = screenshotFile("tabs-25-${DeviceProfile.NARROW_PHONE_PORTRAIT.label}")
+            )
+            assertTrue(
+                "Narrow 320dp layout audit failed at 25 tabs:\n${report25.formatViolations()}",
+                report25.passed
+            )
+
+            // Verify 100 tabs renders readable "Tabs (99+)" without truncation on 320dp phone
+            harness.openTabsUpTo(100)
+            assertEquals("Tabs (99+)", harness.activity.tabSwitcherButton.text.toString())
+            val overflowTruncation = LayoutOverlapVerifier.checkTextViewTruncation(
+                tv = harness.activity.tabSwitcherButton
+            )
+            assertNull(
+                "Narrow 320dp phone truncated 99+ tab counter: $overflowTruncation",
+                overflowTruncation
+            )
+            val report99Plus = harness.auditLayout(
+                captureBitmap = true,
+                screenshotOutFile = screenshotFile("tabs-99plus-${DeviceProfile.NARROW_PHONE_PORTRAIT.label}")
+            )
+            assertTrue(
+                "Narrow 320dp layout audit failed at 100 (99+) tabs:\n${report99Plus.formatViolations()}",
+                report99Plus.passed
+            )
         }
     }
 
@@ -225,7 +263,6 @@ class AndroidBrowserE2ETest {
         }
     }
 
-    @Ignore("Priority #3 bug: Selecting a previous tab in tab switcher does not automatically trigger reload/refresh of stale tab content")
     @Test
     fun priority3Repro_selectingPreviousTabShouldAutomaticallyReloadActiveTab() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
@@ -241,6 +278,9 @@ class AndroidBrowserE2ETest {
                 "Expected selecting previous tab $firstTabId to trigger automatic reloadActiveTab()",
                 harness.bridge.reloadedTabIds.contains(firstTabId)
             )
+            assertEquals("https://rust-lang.org", harness.activity.activeTabUrlForTesting)
+            assertEquals("https://rust-lang.org", harness.activity.urlInput.text.toString())
+            assertTrue(harness.activity.viewportSurface.hasRenderedBitmapForTesting())
         }
     }
 
@@ -351,15 +391,36 @@ class AndroidBrowserE2ETest {
         }
     }
 
-    @Ignore("Priority #3 bug: modeBadge is non-clickable (isClickable=false) and has no UI toggle between Human and AI Agent mode")
     @Test
     fun priority3Repro_tappingModeBadgeShouldToggleHumanAndAiAgentMode() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
             assertFalse(harness.activity.isAiModeActive)
+            assertEquals(View.GONE, harness.activity.agentModePanel.visibility)
             assertTrue("modeBadge should be clickable to toggle modes", harness.activity.modeBadge.isClickable)
+
+            // Tap modeBadge -> enter AI Agent mode with distinct Agent panel & controls
             harness.tapModeBadge()
             assertTrue("Tapping modeBadge should switch to AI Agent mode", harness.activity.isAiModeActive)
             assertEquals("AI AGENT", harness.activity.modeBadge.text.toString())
+            assertEquals(View.VISIBLE, harness.activity.agentModePanel.visibility)
+            assertEquals(BrowserFfiBridge.MODE_HEADLESS, harness.bridge.currentExecutionMode)
+
+            val aiReport = harness.auditLayout(
+                captureBitmap = true,
+                screenshotOutFile = screenshotFile("ai-agent-toggle-${DeviceProfile.PHONE_PORTRAIT.label}")
+            )
+            assertTrue(
+                "AI Agent mode layout audit failed:\n${aiReport.formatViolations()}",
+                aiReport.passed
+            )
+
+            // Tap Human button inside Agent mode panel -> return to Human browsing mode
+            harness.activity.agentTakeControlButton.performClick()
+            harness.settleAndLayout()
+            assertFalse("Tapping Human button should return to Human mode", harness.activity.isAiModeActive)
+            assertEquals("HUMAN", harness.activity.modeBadge.text.toString())
+            assertEquals(View.GONE, harness.activity.agentModePanel.visibility)
+            assertEquals(BrowserFfiBridge.MODE_GUI, harness.bridge.currentExecutionMode)
         }
     }
 

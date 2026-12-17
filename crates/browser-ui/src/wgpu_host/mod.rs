@@ -87,6 +87,11 @@ pub struct WgpuHostConfig {
     pub prefer_vsync: bool,
     /// Graphics stack profile advertised by [`UiHost::graphics_profile`].
     pub graphics_profile: GraphicsStackProfile,
+    /// Preferred GPU power tier tried first when `WGPU_POWER_PREF` is not set.
+    pub power_preference: wgpu::PowerPreference,
+    /// Whether to fall back to a software rasterizer (such as WARP or Mesa `llvmpipe`) if no
+    /// compatible hardware GPU adapter is available.
+    pub allow_software_fallback: bool,
 }
 
 impl Default for WgpuHostConfig {
@@ -96,8 +101,134 @@ impl Default for WgpuHostConfig {
             initial_viewport: ViewportSize::new(1280, 800, 1.0),
             prefer_vsync: true,
             graphics_profile: GraphicsStackProfile::UnifiedWgpu30Egui,
+            power_preference: wgpu::PowerPreference::LowPower,
+            allow_software_fallback: true,
         }
     }
+}
+
+/// Planned `wgpu` adapter request candidate evaluated in priority order during desktop startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterCandidate {
+    /// Requested GPU power preference for this tier.
+    pub power_preference: wgpu::PowerPreference,
+    /// Whether to request a software/fallback adapter (such as Microsoft WARP or Mesa `llvmpipe`).
+    pub force_fallback_adapter: bool,
+}
+
+impl AdapterCandidate {
+    /// Returns a plain-language label describing this adapter candidate tier.
+    #[must_use]
+    pub const fn plain_language_label(self) -> &'static str {
+        if self.force_fallback_adapter {
+            "software fallback rasterizer"
+        } else {
+            match self.power_preference {
+                wgpu::PowerPreference::LowPower => "low-power hardware GPU",
+                wgpu::PowerPreference::HighPerformance => "high-performance hardware GPU",
+                wgpu::PowerPreference::None => "default hardware GPU",
+            }
+        }
+    }
+}
+
+/// Builds the ordered list of `wgpu` adapter candidates for `config` given an explicit optional
+/// `WGPU_POWER_PREF` override.
+///
+/// Order of candidates:
+/// 1. `env_power_preference` if provided, otherwise `config.power_preference`, with hardware
+///    rendering (`force_fallback_adapter: false`).
+/// 2. Alternate hardware preference(s) so discrete-only or integrated-only hosts still initialize.
+/// 3. Software fallback rasterizer (`force_fallback_adapter: true`) when
+///    `config.allow_software_fallback` is enabled.
+#[must_use]
+pub fn plan_adapter_candidates_with_env(
+    config: &WgpuHostConfig,
+    env_power_preference: Option<wgpu::PowerPreference>,
+) -> Vec<AdapterCandidate> {
+    let mut candidates = Vec::with_capacity(4);
+    let primary = env_power_preference.unwrap_or(config.power_preference);
+    candidates.push(AdapterCandidate {
+        power_preference: primary,
+        force_fallback_adapter: false,
+    });
+
+    let secondary_order: &[wgpu::PowerPreference] = match primary {
+        wgpu::PowerPreference::LowPower => &[wgpu::PowerPreference::HighPerformance],
+        wgpu::PowerPreference::HighPerformance => &[wgpu::PowerPreference::LowPower],
+        wgpu::PowerPreference::None => match config.power_preference {
+            wgpu::PowerPreference::HighPerformance => &[
+                wgpu::PowerPreference::HighPerformance,
+                wgpu::PowerPreference::LowPower,
+            ],
+            wgpu::PowerPreference::LowPower | wgpu::PowerPreference::None => &[
+                wgpu::PowerPreference::LowPower,
+                wgpu::PowerPreference::HighPerformance,
+            ],
+        },
+    };
+
+    for &pref in secondary_order {
+        if !candidates.iter().any(|candidate| {
+            !candidate.force_fallback_adapter && candidate.power_preference == pref
+        }) {
+            candidates.push(AdapterCandidate {
+                power_preference: pref,
+                force_fallback_adapter: false,
+            });
+        }
+    }
+
+    if config.allow_software_fallback {
+        candidates.push(AdapterCandidate {
+            power_preference: wgpu::PowerPreference::None,
+            force_fallback_adapter: true,
+        });
+    }
+
+    candidates
+}
+
+/// Builds the ordered list of `wgpu` adapter candidates for `config`, checking
+/// `wgpu::PowerPreference::from_env()` (`WGPU_POWER_PREF`) first.
+#[must_use]
+pub fn plan_adapter_candidates(config: &WgpuHostConfig) -> Vec<AdapterCandidate> {
+    plan_adapter_candidates_with_env(config, wgpu::PowerPreference::from_env())
+}
+
+/// Formats a plain-language diagnostic explaining which adapter tiers were attempted, whether
+/// software fallback was attempted, and actionable recovery options.
+#[must_use]
+pub fn format_adapter_unavailable_diagnostic(
+    candidates: &[AdapterCandidate],
+    allow_software_fallback: bool,
+) -> String {
+    let tiers = if candidates.is_empty() {
+        "none".to_owned()
+    } else {
+        candidates
+            .iter()
+            .map(|candidate| candidate.plain_language_label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let software_attempted = allow_software_fallback
+        || candidates
+            .iter()
+            .any(|candidate| candidate.force_fallback_adapter);
+    let fallback_note = if software_attempted {
+        "Software fallback was attempted, but no compatible rasterizer was found."
+    } else {
+        "Software fallback was disabled and not attempted."
+    };
+
+    format!(
+        "Tried adapter tiers: {tiers}. {fallback_note} \
+         Try running with --headless for Headless Grounding mode, --dry-run to validate startup, \
+         or override GPU selection with WGPU_BACKEND (e.g., vulkan, gl, dx12, metal) and \
+         WGPU_POWER_PREF (low, high, none)."
+    )
 }
 
 /// Errors returned during native `winit` / `wgpu 30` desktop host initialization or presentation.
@@ -113,8 +244,8 @@ pub enum WgpuHostError {
     #[error("failed to create wgpu surface: {0}")]
     SurfaceCreation(String),
     /// No compatible `wgpu 30` GPU adapter was found on this system.
-    #[error("no compatible wgpu GPU adapter available")]
-    AdapterUnavailable,
+    #[error("no compatible wgpu GPU adapter available: {0}")]
+    AdapterUnavailable(String),
     /// Failed to acquire a logical `wgpu::Device` and `wgpu::Queue`.
     #[error("failed to request wgpu device: {0}")]
     DeviceRequest(String),
@@ -500,18 +631,33 @@ impl WgpuEguiUiHost {
                 .map_err(|err| WgpuHostError::WindowCreation(err.to_string()))?,
         );
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = instance
             .create_surface(std::sync::Arc::clone(&window))
             .map_err(|err| WgpuHostError::SurfaceCreation(err.to_string()))?;
 
-        let adapter = block_on_wgpu(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            ..wgpu::RequestAdapterOptions::default()
-        }))
-        .map_err(|_| WgpuHostError::AdapterUnavailable)?;
+        let candidates = plan_adapter_candidates(&self.config);
+        let mut selected_adapter = None;
+        for candidate in &candidates {
+            if let Ok(adapter) =
+                block_on_wgpu(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: candidate.power_preference,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: candidate.force_fallback_adapter,
+                    ..wgpu::RequestAdapterOptions::default()
+                }))
+            {
+                selected_adapter = Some(adapter);
+                break;
+            }
+        }
+        let adapter = selected_adapter.ok_or_else(|| {
+            WgpuHostError::AdapterUnavailable(format_adapter_unavailable_diagnostic(
+                &candidates,
+                self.config.allow_software_fallback,
+            ))
+        })?;
 
         let (device, queue) = block_on_wgpu(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rust-browser-wgpu-device"),
@@ -545,7 +691,12 @@ impl WgpuEguiUiHost {
 
         let mut surface_config = surface
             .get_default_config(&adapter, inner_size.width.max(1), inner_size.height.max(1))
-            .ok_or(WgpuHostError::AdapterUnavailable)?;
+            .ok_or_else(|| {
+                WgpuHostError::AdapterUnavailable(format_adapter_unavailable_diagnostic(
+                    &candidates,
+                    self.config.allow_software_fallback,
+                ))
+            })?;
         surface_config.format = surface_format;
         surface_config.present_mode = present_mode;
         surface_config.alpha_mode = alpha_mode;

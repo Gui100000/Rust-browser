@@ -1929,3 +1929,247 @@ fn runner_frame_actions_and_events_flush_polite_status_and_viewport_subtree_same
     probe_sink.push_tree_update(action_update.last().expect("update").clone());
     assert_eq!(probe_sink.updates().len(), 1);
 }
+
+#[test]
+fn wgpu_host_config_defaults_to_low_power_with_software_fallback_enabled() {
+    let default_cfg = WgpuHostConfig::default();
+    assert_eq!(
+        default_cfg.power_preference,
+        wgpu::PowerPreference::LowPower
+    );
+    assert!(default_cfg.allow_software_fallback);
+
+    // Existing struct-update callers continue to inherit the new defaults cleanly.
+    let updated_cfg = WgpuHostConfig {
+        initial_viewport: ViewportSize::new(1440, 900, 1.5),
+        ..WgpuHostConfig::default()
+    };
+    assert_eq!(
+        updated_cfg.power_preference,
+        wgpu::PowerPreference::LowPower
+    );
+    assert!(updated_cfg.allow_software_fallback);
+    assert_eq!(updated_cfg.initial_viewport.width, 1440);
+    assert_eq!(updated_cfg.initial_viewport.height, 900);
+}
+
+#[test]
+fn adapter_planner_orders_default_low_power_then_high_performance_then_software_fallback() {
+    use super::{AdapterCandidate, plan_adapter_candidates_with_env};
+
+    let cfg = WgpuHostConfig::default();
+    let candidates = plan_adapter_candidates_with_env(&cfg, None);
+
+    assert_eq!(
+        candidates,
+        vec![
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn adapter_planner_respects_configured_high_performance_and_none_preferences() {
+    use super::{AdapterCandidate, plan_adapter_candidates_with_env};
+
+    let high_cfg = WgpuHostConfig {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..WgpuHostConfig::default()
+    };
+    assert_eq!(
+        plan_adapter_candidates_with_env(&high_cfg, None),
+        vec![
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: true,
+            },
+        ]
+    );
+
+    let none_cfg = WgpuHostConfig {
+        power_preference: wgpu::PowerPreference::None,
+        ..WgpuHostConfig::default()
+    };
+    assert_eq!(
+        plan_adapter_candidates_with_env(&none_cfg, None),
+        vec![
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn adapter_planner_prioritizes_env_power_preference_override_over_config() {
+    use super::{AdapterCandidate, plan_adapter_candidates_with_env};
+
+    // Config asks for LowPower, but WGPU_POWER_PREF=high overrides first hardware tier.
+    let low_cfg = WgpuHostConfig::default();
+    assert_eq!(
+        plan_adapter_candidates_with_env(&low_cfg, Some(wgpu::PowerPreference::HighPerformance)),
+        vec![
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: true,
+            },
+        ]
+    );
+
+    // Config asks for HighPerformance, but WGPU_POWER_PREF=low overrides first hardware tier.
+    let high_cfg = WgpuHostConfig {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..WgpuHostConfig::default()
+    };
+    assert_eq!(
+        plan_adapter_candidates_with_env(&high_cfg, Some(wgpu::PowerPreference::LowPower)),
+        vec![
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: true,
+            },
+        ]
+    );
+
+    // WGPU_POWER_PREF=none tries None first, then configured HighPerformance, then LowPower.
+    assert_eq!(
+        plan_adapter_candidates_with_env(&high_cfg, Some(wgpu::PowerPreference::None)),
+        vec![
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::None,
+                force_fallback_adapter: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn adapter_planner_omits_software_fallback_when_disabled() {
+    use super::{AdapterCandidate, plan_adapter_candidates_with_env};
+
+    let cfg = WgpuHostConfig {
+        allow_software_fallback: false,
+        ..WgpuHostConfig::default()
+    };
+    let candidates = plan_adapter_candidates_with_env(&cfg, None);
+
+    assert_eq!(
+        candidates,
+        vec![
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+            },
+            AdapterCandidate {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+            },
+        ]
+    );
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| !candidate.force_fallback_adapter)
+    );
+}
+
+#[test]
+fn adapter_unavailable_diagnostic_formats_plain_language_guidance_for_enabled_and_disabled_fallback()
+ {
+    use super::{
+        WgpuHostError, format_adapter_unavailable_diagnostic, plan_adapter_candidates_with_env,
+    };
+
+    let enabled_cfg = WgpuHostConfig::default();
+    let enabled_candidates = plan_adapter_candidates_with_env(&enabled_cfg, None);
+    let enabled_diag = format_adapter_unavailable_diagnostic(&enabled_candidates, true);
+    let enabled_err = WgpuHostError::AdapterUnavailable(enabled_diag).to_string();
+
+    assert!(enabled_err.contains("low-power hardware GPU"));
+    assert!(enabled_err.contains("high-performance hardware GPU"));
+    assert!(enabled_err.contains("software fallback rasterizer"));
+    assert!(enabled_err.contains("Software fallback was attempted"));
+    assert!(enabled_err.contains("--headless"));
+    assert!(enabled_err.contains("--dry-run"));
+    assert!(enabled_err.contains("WGPU_BACKEND"));
+    assert!(enabled_err.contains("WGPU_POWER_PREF"));
+    assert!(!enabled_err.contains("LowPower"));
+    assert!(!enabled_err.contains("HighPerformance"));
+
+    let disabled_cfg = WgpuHostConfig {
+        allow_software_fallback: false,
+        ..WgpuHostConfig::default()
+    };
+    let disabled_candidates = plan_adapter_candidates_with_env(&disabled_cfg, None);
+    let disabled_diag = format_adapter_unavailable_diagnostic(&disabled_candidates, false);
+    let disabled_err = WgpuHostError::AdapterUnavailable(disabled_diag).to_string();
+
+    assert!(disabled_err.contains("low-power hardware GPU"));
+    assert!(disabled_err.contains("high-performance hardware GPU"));
+    assert!(!disabled_err.contains("software fallback rasterizer"));
+    assert!(disabled_err.contains("Software fallback was disabled and not attempted."));
+    assert!(disabled_err.contains("--headless"));
+    assert!(disabled_err.contains("--dry-run"));
+    assert!(disabled_err.contains("WGPU_BACKEND"));
+    assert!(disabled_err.contains("WGPU_POWER_PREF"));
+}

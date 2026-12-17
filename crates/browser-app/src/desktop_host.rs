@@ -16,7 +16,7 @@ use browser_ui::{
     AiInspectorCommand, BrowserControlCommand, ChromeRenderAction, DesktopLoopCallbackEvent,
     FrameSurfaceUpdate, HeadlessUiShell, InputEvent, PreAuthDecisionCommand, SafeAreaInsets,
     SafetyPromptActionKind, SafetyPromptModel, ShellActionCommand, UiCommand, UiHost, UiHostError,
-    UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostProxy,
+    UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostError, WgpuHostProxy,
 };
 
 use crate::{ActionLogCommandOutcome, BrowserApp};
@@ -953,6 +953,20 @@ pub(crate) fn handle_desktop_loop_event(
     }
 }
 
+/// Formats a plain-language startup error message for [`run_desktop_gui`] when the desktop
+/// `winit`/`wgpu` host exits with a [`WgpuHostError`].
+pub(crate) fn format_desktop_host_startup_error(err: &WgpuHostError) -> String {
+    match err {
+        WgpuHostError::AdapterUnavailable(details) => format!(
+            "Rust-browser desktop GUI could not open a window because no compatible GPU adapter was found.\n{details}"
+        ),
+        other => format!(
+            "Rust-browser desktop GUI host exited without window: {other}\n\
+             Pass --headless for Headless Grounding mode or --dry-run to validate startup."
+        ),
+    }
+}
+
 /// Initializes the persistent main-thread [`WgpuEguiUiHost`], drains initial host bridge
 /// commands, and launches the desktop `winit` event loop when not in dry-run mode and a
 /// display server is available.
@@ -1001,7 +1015,7 @@ pub fn run_desktop_gui(
     }) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Rust-browser desktop GUI host exited without window: {err}");
+            eprintln!("{}", format_desktop_host_startup_error(&err));
             std::process::ExitCode::FAILURE
         }
     }
@@ -1107,5 +1121,25 @@ mod boot_check_tests {
             &mut on_boot_ready,
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn format_desktop_host_startup_error_surfaces_adapter_fallback_and_recovery_guidance() {
+        let candidates = browser_ui::wgpu_host::plan_adapter_candidates_with_env(
+            &browser_ui::WgpuHostConfig::default(),
+            None,
+        );
+        let details =
+            browser_ui::wgpu_host::format_adapter_unavailable_diagnostic(&candidates, true);
+        let msg = super::format_desktop_host_startup_error(
+            &browser_ui::WgpuHostError::AdapterUnavailable(details),
+        );
+
+        assert!(msg.contains("no compatible GPU adapter was found"));
+        assert!(msg.contains("Software fallback was attempted"));
+        assert!(msg.contains("--headless"));
+        assert!(msg.contains("--dry-run"));
+        assert!(msg.contains("WGPU_BACKEND"));
+        assert!(msg.contains("WGPU_POWER_PREF"));
     }
 }

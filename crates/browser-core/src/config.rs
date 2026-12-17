@@ -131,6 +131,34 @@ pub enum AgentAutonomyLevel {
     Autonomous,
 }
 
+/// User-configured browser chrome and web content color scheme preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// Follow the host operating system's light or dark appearance (falling back to Light).
+    #[default]
+    System,
+    /// Always use the light theme regardless of OS appearance.
+    Light,
+    /// Always use the dark theme regardless of OS appearance.
+    Dark,
+}
+
+impl ThemePreference {
+    /// Resolves whether dark mode should be active given an optional host OS dark-mode hint.
+    ///
+    /// When set to [`Self::System`] and `os_prefers_dark` is `None` (for example, in headless
+    /// sessions without a display server), this deterministically falls back to `false` (light).
+    #[must_use]
+    pub const fn resolves_to_dark(self, os_prefers_dark: Option<bool>) -> bool {
+        match self {
+            Self::System => matches!(os_prefers_dark, Some(true)),
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
 /// Accessibility preferences persisted in [`BrowserConfig`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -145,6 +173,9 @@ pub struct AccessibilityConfig {
     /// BCP 47 language tag for browser chrome and assistive-technology announcements (WCAG 2.2 SC 3.1.1).
     #[serde(default = "default_ui_language")]
     pub ui_language: String,
+    /// Color scheme preference (`system`, `light`, or `dark`) synchronized across chrome and web content.
+    #[serde(default)]
+    pub theme_preference: ThemePreference,
 }
 
 impl Default for AccessibilityConfig {
@@ -154,6 +185,7 @@ impl Default for AccessibilityConfig {
             font_scale: 1.0,
             prefers_reduced_motion: false,
             ui_language: default_ui_language(),
+            theme_preference: ThemePreference::default(),
         }
     }
 }
@@ -725,7 +757,33 @@ mod tests {
         assert!((parsed.accessibility.font_scale - 1.0).abs() < f32::EPSILON);
         assert!(!parsed.accessibility.prefers_reduced_motion);
         assert_eq!(parsed.accessibility.ui_language, DEFAULT_UI_LANGUAGE);
+        assert_eq!(
+            parsed.accessibility.theme_preference,
+            ThemePreference::System
+        );
         assert!(parsed.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn theme_preference_round_trips_through_toml_and_resolves_deterministically() {
+        assert!(!ThemePreference::System.resolves_to_dark(None));
+        assert!(!ThemePreference::System.resolves_to_dark(Some(false)));
+        assert!(ThemePreference::System.resolves_to_dark(Some(true)));
+        assert!(!ThemePreference::Light.resolves_to_dark(Some(true)));
+        assert!(ThemePreference::Dark.resolves_to_dark(None));
+        assert!(ThemePreference::Dark.resolves_to_dark(Some(false)));
+
+        for pref in [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ] {
+            let mut cfg = BrowserConfig::default();
+            cfg.accessibility.theme_preference = pref;
+            let toml = cfg.to_toml().expect("config should serialize");
+            let parsed = BrowserConfig::from_toml(&toml).expect("config should parse");
+            assert_eq!(parsed.accessibility.theme_preference, pref);
+        }
     }
 
     #[test]

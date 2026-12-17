@@ -38,8 +38,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -54,6 +54,7 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       target_sha: ${{ steps.validate.outputs.target_sha }}
       version: ${{ steps.validate.outputs.version }}
@@ -249,6 +250,7 @@ jobs:
     needs: validate-manifest
     if: needs.validate-manifest.outputs.publish_windows == 'true'
     runs-on: windows-latest
+    timeout-minutes: 50
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -368,6 +370,7 @@ jobs:
       - validate-manifest
       - build-windows
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -551,6 +554,7 @@ jobs:
     needs: validate-manifest
     if: needs.validate-manifest.outputs.publish_android == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -615,6 +619,7 @@ jobs:
       - validate-manifest
       - build-android-ffi
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     outputs:
       release_signed: ${{ steps.signing.outputs.release_signed }}
       signing_cert_sha256: ${{ steps.verify-apk.outputs.signing_cert_sha256 }}
@@ -897,6 +902,7 @@ jobs:
       - validate-manifest
       - build-android-apk
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

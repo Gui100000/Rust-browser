@@ -1157,6 +1157,30 @@ fn poll_immediate<T>(mut fut: BoxFuture<'_, T>) -> T {
     }
 }
 
+struct ThreadParkWaker(std::thread::Thread);
+
+impl std::task::Wake for ThreadParkWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on_future<T>(mut fut: BoxFuture<'_, T>) -> T {
+    let waker =
+        std::task::Waker::from(std::sync::Arc::new(ThreadParkWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => return value,
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
 #[test]
 fn async_engine_traits_and_adapters_are_send_sync_and_object_safe() {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -1289,11 +1313,11 @@ fn concurrent_16_tab_isolation_across_async_mock_and_pure_rust_factories() {
                 {
                     let setup = format!("globalThis.tabKey = {idx}; globalThis.tabKey");
                     assert_eq!(
-                        poll_immediate(engine.evaluate_script(&setup)).expect("js set"),
+                        block_on_future(engine.evaluate_script(&setup)).expect("js set"),
                         idx.to_string()
                     );
                     assert_eq!(
-                        poll_immediate(engine.evaluate_script("globalThis.tabKey"))
+                        block_on_future(engine.evaluate_script("globalThis.tabKey"))
                             .expect("js read"),
                         idx.to_string()
                     );
@@ -1301,7 +1325,7 @@ fn concurrent_16_tab_isolation_across_async_mock_and_pure_rust_factories() {
                 #[cfg(not(feature = "js"))]
                 {
                     assert!(matches!(
-                        poll_immediate(engine.evaluate_script("1 + 1")),
+                        block_on_future(engine.evaluate_script("1 + 1")),
                         Err(EngineError::ScriptError(_))
                     ));
                 }
@@ -1318,10 +1342,119 @@ fn concurrent_16_tab_isolation_across_async_mock_and_pure_rust_factories() {
         );
         #[cfg(feature = "js")]
         assert_eq!(
-            poll_immediate(engine.evaluate_script("globalThis.tabKey")).expect("js verify"),
+            block_on_future(engine.evaluate_script("globalThis.tabKey")).expect("js verify"),
             idx.to_string()
         );
     }
+}
+
+#[test]
+fn async_pure_rust_navigate_slow_http_server_returns_pending_without_blocking_second_tab() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, mpsc};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use crate::net::PureRustHttpFetcher;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let server = std::thread::spawn(move || {
+        // Handle document request (held until release_rx fires) and optional robots.txt request.
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let body =
+                "<html><head><title>Slow Server</title></head><body><h1>Loaded</h1></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+        // Best-effort robots.txt follow-up connection.
+        let _ = listener.set_nonblocking(true);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let pool = Arc::new(BlockingOffloadPool::new(2));
+    let fetcher = Arc::new(PureRustHttpFetcher::new().with_allow_loopback_for_tests(true));
+    let policy = EngineNavigationPolicy {
+        block_private_networks: false,
+        ..EngineNavigationPolicy::default()
+    };
+
+    let factory = AsyncPureRustWebEngineFactory::new()
+        .with_navigation_policy(policy)
+        .with_http_fetcher(fetcher)
+        .with_blocking_spawner(pool);
+
+    let tab1 = factory.create_engine(1);
+    let tab2 = AsyncPureRustWebEngineFactory::new().create_engine(2);
+
+    let slow_url = format!("http://{addr}/slow");
+    let mut nav1 = tab1.navigate(&slow_url);
+    let waker = Waker::from(Arc::new(ThreadParkWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+
+    let poll_start = Instant::now();
+    let first_poll = nav1.as_mut().poll(&mut cx);
+    assert!(
+        matches!(first_poll, Poll::Pending),
+        "polling navigate against a slow HTTP server must return Poll::Pending immediately"
+    );
+    assert!(
+        poll_start.elapsed() < Duration::from_millis(200),
+        "single-threaded executor must not block during first poll"
+    );
+
+    // Wait until the worker thread has actually connected to the slow server.
+    accepted_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("offload worker should connect to slow server");
+
+    // While tab1 is blocked on the slow HTTP server, tab2 completes immediately on the same
+    // single-threaded executor.
+    poll_immediate(tab2.navigate("https://fast.example.org/tab-2"))
+        .expect("second tab must not be blocked by tab1");
+    assert_eq!(
+        poll_immediate(tab2.current_url()).as_deref(),
+        Some("https://fast.example.org/tab-2")
+    );
+
+    // Unblock the slow HTTP server and poll tab1 to completion via Waker notifications.
+    release_tx.send(()).expect("release slow server");
+    let nav1_result = block_on_future(nav1);
+    nav1_result.expect("slow HTTP navigation should succeed once server responds");
+
+    let graph = poll_immediate(tab1.extract_semantic_graph());
+    assert_eq!(graph.title, "Slow Server");
+    assert_eq!(
+        poll_immediate(tab1.current_url()).as_deref(),
+        Some(slow_url.as_str())
+    );
+
+    server.join().expect("mock slow server thread should exit");
 }
 
 #[test]

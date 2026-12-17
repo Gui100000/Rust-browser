@@ -10,6 +10,7 @@ mod audit;
 mod audit_spec;
 mod compliance_sync;
 mod docs_sync;
+mod io_cancel_lint;
 mod json;
 mod licenses;
 mod toml_parser;

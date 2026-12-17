@@ -252,6 +252,25 @@ class AccessibleViewportView(
         isFocusableInTouchMode = true
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
         contentDescription = "Browser viewport surface"
+        applyNightMode(isNightModeUiMode(context.resources.configuration.uiMode))
+    }
+
+    /**
+     * Updates viewport surface, empty/loading/error card, and accessibility focus outline paints
+     * to match the active Android light or dark system theme.
+     */
+    fun applyNightMode(isNightMode: Boolean) {
+        val palette = ViewportOverlayPalette.forNightMode(isNightMode)
+        bgPaint.color = palette.canvasBg
+        emptyBgPaint.color = palette.emptyBg
+        cardPaint.color = palette.cardBg
+        cardBorderPaint.color = palette.cardBorder
+        loadingBarPaint.color = palette.loadingBar
+        headerPaint.color = palette.headerText
+        errorHeaderPaint.color = palette.errorHeaderText
+        bodyPaint.color = palette.bodyText
+        focusOutlinePaint.color = palette.focusOutline
+        invalidate()
     }
 
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = nodeProvider
@@ -1815,4 +1834,49 @@ internal class VirtualA11yTreeState {
         } else {
             null
         }
+}
+
+/**
+ * Semantic light/dark paint color palette for [AccessibleViewportView] canvas and empty/error
+ * overlay states.
+ */
+internal data class ViewportOverlayPalette(
+    val canvasBg: Int,
+    val emptyBg: Int,
+    val cardBg: Int,
+    val cardBorder: Int,
+    val loadingBar: Int,
+    val headerText: Int,
+    val errorHeaderText: Int,
+    val bodyText: Int,
+    val focusOutline: Int
+) {
+    companion object {
+        fun forNightMode(isNightMode: Boolean): ViewportOverlayPalette =
+            if (isNightMode) DARK else LIGHT
+
+        val LIGHT = ViewportOverlayPalette(
+            canvasBg = 0xFFFFFFFF.toInt(),
+            emptyBg = 0xFFF8F9FF.toInt(),
+            cardBg = 0xFFFFFFFF.toInt(),
+            cardBorder = 0xFF7178A8.toInt(),
+            loadingBar = 0xFF3525CD.toInt(),
+            headerText = 0xFF1E1B4B.toInt(),
+            errorHeaderText = 0xFFB91C1C.toInt(),
+            bodyText = 0xFF4B5563.toInt(),
+            focusOutline = 0xFF3525CD.toInt()
+        )
+
+        val DARK = ViewportOverlayPalette(
+            canvasBg = 0xFF0F131D.toInt(),
+            emptyBg = 0xFF0F131D.toInt(),
+            cardBg = 0xFF1C2232.toInt(),
+            cardBorder = 0xFF6B7490.toInt(),
+            loadingBar = 0xFF818CF8.toInt(),
+            headerText = 0xFFF1F3F9.toInt(),
+            errorHeaderText = 0xFFFCA5A5.toInt(),
+            bodyText = 0xFFA3ACC2.toInt(),
+            focusOutline = 0xFF818CF8.toInt()
+        )
+    }
 }

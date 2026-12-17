@@ -15,6 +15,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -99,8 +100,13 @@ class MainActivity : Activity() {
     private lateinit var newTabButton: Button
     private lateinit var emergencyStopButton: Button
 
+    private var isAiModeActive: Boolean = false
+    private var isNightModeActive: Boolean = false
+    private var lastStatusBannerIsError: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isNightModeActive = isNightModeUiMode(resources.configuration.uiMode)
 
         val metrics = resources.displayMetrics
         val density = metrics.density.coerceAtLeast(1f)
@@ -139,6 +145,11 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val nightNow = isNightModeUiMode(newConfig.uiMode)
+        if (nightNow != isNightModeActive) {
+            isNightModeActive = nightNow
+            applyModeChromeStyling(isAiMode = isAiModeActive)
+        }
         syncSystemMediaPreferences()
         reportViewportGeometry()
         val label = if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
@@ -250,10 +261,11 @@ class MainActivity : Activity() {
 
     private fun buildUi() {
         val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
+        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
 
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(COLOR_SURFACE_WHITE)
+            setBackgroundColor(palette.rootSurface)
         }
 
         // Top Bar: Mode Badge + Rounded Pill Omnibox + Go/Reload Button
@@ -261,7 +273,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             elevation = dpToPx(4).toFloat()
-            setBackgroundColor(COLOR_HUMAN_TOP_BG)
+            setBackgroundColor(palette.humanTopBg)
             setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
         }
 
@@ -348,7 +360,7 @@ class MainActivity : Activity() {
         )
 
         topDivider = View(this).apply {
-            setBackgroundColor(COLOR_HUMAN_BORDER)
+            setBackgroundColor(palette.humanBorder)
         }
         rootLayout.addView(
             topDivider,
@@ -406,7 +418,7 @@ class MainActivity : Activity() {
         )
 
         bottomDivider = View(this).apply {
-            setBackgroundColor(COLOR_BOTTOM_DIVIDER)
+            setBackgroundColor(palette.bottomDivider)
         }
         rootLayout.addView(
             bottomDivider,
@@ -418,7 +430,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             elevation = dpToPx(8).toFloat()
-            setBackgroundColor(COLOR_SURFACE_WHITE)
+            setBackgroundColor(palette.bottomBarBg)
             val barPadPx = dpToPx(BOTTOM_BAR_HORIZONTAL_PADDING_DP)
             setPadding(barPadPx, barPadPx, barPadPx, barPadPx)
         }
@@ -444,7 +456,7 @@ class MainActivity : Activity() {
         }.apply {
             setTextColor(Color.WHITE)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            background = makePillDrawable(COLOR_CRIMSON_STOP, Color.TRANSPARENT, dpToPx(14))
+            background = makePillDrawable(palette.crimsonStopBg, Color.TRANSPARENT, dpToPx(14))
         }
 
         val itemGapPx = dpToPx(BOTTOM_BAR_ITEM_GAP_DP)
@@ -473,21 +485,24 @@ class MainActivity : Activity() {
         description: String,
         minTouchPx: Int,
         onClick: () -> Unit
-    ): Button = Button(this).apply {
-        text = label
-        contentDescription = description
-        textSize = 12f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(COLOR_INK_PRIMARY)
-        background = makePillDrawable(COLOR_NAV_PILL_BG, COLOR_NAV_PILL_BORDER, dpToPx(14))
-        minHeight = minTouchPx
-        minWidth = minTouchPx
-        isAllCaps = false
-        setSingleLine(true)
-        ellipsize = TextUtils.TruncateAt.END
-        setPadding(dpToPx(4), 0, dpToPx(4), 0)
-        stateListAnimator = null
-        setOnClickListener { onClick() }
+    ): Button {
+        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        return Button(this).apply {
+            text = label
+            contentDescription = description
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(palette.inkPrimary)
+            background = makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(14))
+            minHeight = minTouchPx
+            minWidth = minTouchPx
+            isAllCaps = false
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dpToPx(4), 0, dpToPx(4), 0)
+            stateListAnimator = null
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun makePillDrawable(fillColor: Int, strokeColor: Int, radiusPx: Int): GradientDrawable =
@@ -501,51 +516,117 @@ class MainActivity : Activity() {
         }
 
     private fun applyModeChromeStyling(isAiMode: Boolean) {
+        isAiModeActive = isAiMode
+        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+
+        rootLayout.setBackgroundColor(palette.rootSurface)
+        bottomDivider.setBackgroundColor(palette.bottomDivider)
+        bottomBar.setBackgroundColor(palette.bottomBarBg)
+        listOf(backButton, forwardButton, tabSwitcherButton, newTabButton).forEach { btn ->
+            btn.setTextColor(palette.inkPrimary)
+            btn.background = makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(14))
+        }
+        emergencyStopButton.setTextColor(Color.WHITE)
+        emergencyStopButton.background =
+            makePillDrawable(palette.crimsonStopBg, Color.TRANSPARENT, dpToPx(14))
+
         if (isAiMode) {
-            topBar.setBackgroundColor(COLOR_AI_TOP_BG)
-            topDivider.setBackgroundColor(COLOR_AI_ACCENT)
+            topBar.setBackgroundColor(palette.aiTopBg)
+            topDivider.setBackgroundColor(palette.aiAccent)
             modeBadge.text = "AI AGENT"
             modeBadge.contentDescription = "Current control mode: AI Agent"
-            modeBadge.setTextColor(Color.WHITE)
-            modeBadge.background = makePillDrawable(COLOR_AI_ACCENT, Color.TRANSPARENT, dpToPx(16))
+            modeBadge.setTextColor(palette.aiOnAccent)
+            modeBadge.background = makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(16))
 
             urlInput.setTextColor(Color.WHITE)
-            urlInput.setHintTextColor(Color.parseColor("#A5B4FC"))
-            urlInput.background = makePillDrawable(COLOR_AI_OMNIBOX_BG, COLOR_AI_OMNIBOX_BORDER, dpToPx(24))
+            urlInput.setHintTextColor(palette.aiHintText)
+            urlInput.background =
+                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(24))
 
-            goReloadButton.setTextColor(Color.WHITE)
-            goReloadButton.background = makePillDrawable(COLOR_AI_ACCENT, Color.TRANSPARENT, dpToPx(20))
-
-            window.statusBarColor = COLOR_AI_TOP_BG
+            goReloadButton.setTextColor(palette.aiOnAccent)
+            goReloadButton.background =
+                makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(20))
         } else {
-            topBar.setBackgroundColor(COLOR_HUMAN_TOP_BG)
-            topDivider.setBackgroundColor(COLOR_HUMAN_BORDER)
+            topBar.setBackgroundColor(palette.humanTopBg)
+            topDivider.setBackgroundColor(palette.humanBorder)
             modeBadge.text = "HUMAN"
             modeBadge.contentDescription = "Current control mode: Human"
-            modeBadge.setTextColor(Color.WHITE)
-            modeBadge.background = makePillDrawable(COLOR_INDIGO_PRIMARY, Color.TRANSPARENT, dpToPx(16))
+            modeBadge.setTextColor(palette.humanOnAccent)
+            modeBadge.background =
+                makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(16))
 
-            urlInput.setTextColor(COLOR_INK_PRIMARY)
-            urlInput.setHintTextColor(COLOR_INK_MUTED)
-            urlInput.background = makePillDrawable(COLOR_SURFACE_WHITE, COLOR_HUMAN_BORDER, dpToPx(24))
+            urlInput.setTextColor(palette.inkPrimary)
+            urlInput.setHintTextColor(palette.inkMuted)
+            urlInput.background =
+                makePillDrawable(palette.humanOmniboxBg, palette.humanBorder, dpToPx(24))
 
-            goReloadButton.setTextColor(Color.WHITE)
-            goReloadButton.background = makePillDrawable(COLOR_INDIGO_PRIMARY, Color.TRANSPARENT, dpToPx(20))
+            goReloadButton.setTextColor(palette.humanOnAccent)
+            goReloadButton.background =
+                makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(20))
+        }
 
-            window.statusBarColor = COLOR_HUMAN_TOP_BG
+        if (statusBanner.visibility == View.VISIBLE) {
+            applyStatusBannerColors(palette, lastStatusBannerIsError)
+        }
+        viewportSurface.applyNightMode(isNightModeActive)
+        applySystemBarAppearance(palette, isAiMode)
+    }
+
+    private fun applySystemBarAppearance(palette: AndroidChromePalette, isAiMode: Boolean) {
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = if (isAiMode) palette.aiTopBg else palette.humanTopBg
+            window.navigationBarColor = palette.bottomBarBg
+        }
+        val lightStatusBar = !isAiMode && palette.useLightStatusBarIcons
+        val lightNavBar = palette.useLightNavBarIcons
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            var appearance = 0
+            if (lightStatusBar) {
+                appearance = appearance or WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            }
+            if (lightNavBar) {
+                appearance = appearance or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            }
+            window.insetsController?.setSystemBarsAppearance(appearance, mask)
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                var flags = window.decorView.systemUiVisibility
+                flags = if (lightStatusBar) {
+                    flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                } else {
+                    flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags = if (lightNavBar) {
+                        flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                    } else {
+                        flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                    }
+                }
+                window.decorView.systemUiVisibility = flags
+            }
+        }
+    }
+
+    private fun applyStatusBannerColors(palette: AndroidChromePalette, isError: Boolean) {
+        if (isError) {
+            statusBanner.setBackgroundColor(palette.statusErrorBg)
+            statusBanner.setTextColor(palette.statusErrorText)
+        } else {
+            statusBanner.setBackgroundColor(palette.statusInfoBg)
+            statusBanner.setTextColor(palette.statusInfoText)
         }
     }
 
     private fun showStatusBanner(message: String, isError: Boolean) {
+        lastStatusBannerIsError = isError
         statusBanner.text = message
         statusBanner.visibility = View.VISIBLE
-        if (isError) {
-            statusBanner.setBackgroundColor(Color.parseColor("#FEF2F2"))
-            statusBanner.setTextColor(COLOR_CRIMSON_STOP)
-        } else {
-            statusBanner.setBackgroundColor(COLOR_HUMAN_TOP_BG)
-            statusBanner.setTextColor(COLOR_INDIGO_PRIMARY)
-        }
+        applyStatusBannerColors(AndroidChromePalette.forNightMode(isNightModeActive), isError)
     }
 
     private fun hideStatusBanner() {
@@ -1394,20 +1475,111 @@ class MainActivity : Activity() {
     companion object {
         private const val DEFAULT_HOME_URL = "https://example.com"
 
-        private val COLOR_SURFACE_WHITE = Color.parseColor("#FFFFFF")
-        private val COLOR_INDIGO_PRIMARY = Color.parseColor("#3525CD")
-        private val COLOR_HUMAN_TOP_BG = Color.parseColor("#F2F3FF")
-        private val COLOR_HUMAN_BORDER = Color.parseColor("#C7CCF5")
-        private val COLOR_AI_TOP_BG = Color.parseColor("#1E1B4B")
-        private val COLOR_AI_ACCENT = Color.parseColor("#7C3AED")
-        private val COLOR_AI_OMNIBOX_BG = Color.parseColor("#2E2A6A")
-        private val COLOR_AI_OMNIBOX_BORDER = Color.parseColor("#818CF8")
-        private val COLOR_CRIMSON_STOP = Color.parseColor("#DC2626")
-        private val COLOR_INK_PRIMARY = Color.parseColor("#111827")
-        private val COLOR_INK_MUTED = Color.parseColor("#6B7280")
-        private val COLOR_BOTTOM_DIVIDER = Color.parseColor("#E5E7EB")
-        private val COLOR_NAV_PILL_BG = Color.parseColor("#F9FAFB")
-        private val COLOR_NAV_PILL_BORDER = Color.parseColor("#E5E7EB")
+    }
+}
+
+/**
+ * Pure-Kotlin helper detecting whether an Android `Configuration.uiMode` bitmask has night mode
+ * enabled (`Configuration.UI_MODE_NIGHT_YES`).
+ */
+internal fun isNightModeUiMode(uiMode: Int): Boolean =
+    (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+/**
+ * Semantic light/dark color palette for Android browser chrome (`MainActivity`).
+ *
+ * Uses raw ARGB integers so JVM unit tests can verify WCAG 2.2 Level AA contrast ratios and
+ * Human-vs-AI mode visual separation without Android framework mocks.
+ */
+internal data class AndroidChromePalette(
+    val isDark: Boolean,
+    val rootSurface: Int,
+    val humanTopBg: Int,
+    val humanBorder: Int,
+    val humanOmniboxBg: Int,
+    val humanAccent: Int,
+    val humanOnAccent: Int,
+    val aiTopBg: Int,
+    val aiAccent: Int,
+    val aiOnAccent: Int,
+    val aiOmniboxBg: Int,
+    val aiOmniboxBorder: Int,
+    val aiHintText: Int,
+    val inkPrimary: Int,
+    val inkMuted: Int,
+    val bottomBarBg: Int,
+    val bottomDivider: Int,
+    val navPillBg: Int,
+    val navPillBorder: Int,
+    val crimsonStopBg: Int,
+    val statusInfoBg: Int,
+    val statusInfoText: Int,
+    val statusErrorBg: Int,
+    val statusErrorText: Int,
+    val useLightStatusBarIcons: Boolean,
+    val useLightNavBarIcons: Boolean
+) {
+    companion object {
+        fun forNightMode(isNightMode: Boolean): AndroidChromePalette =
+            if (isNightMode) DARK else LIGHT
+
+        val LIGHT = AndroidChromePalette(
+            isDark = false,
+            rootSurface = 0xFFFFFFFF.toInt(),
+            humanTopBg = 0xFFF2F3FF.toInt(),
+            humanBorder = 0xFF6B76AD.toInt(),
+            humanOmniboxBg = 0xFFFFFFFF.toInt(),
+            humanAccent = 0xFF3525CD.toInt(),
+            humanOnAccent = 0xFFFFFFFF.toInt(),
+            aiTopBg = 0xFF1E1B4B.toInt(),
+            aiAccent = 0xFF7C3AED.toInt(),
+            aiOnAccent = 0xFFFFFFFF.toInt(),
+            aiOmniboxBg = 0xFF2E2A6A.toInt(),
+            aiOmniboxBorder = 0xFF818CF8.toInt(),
+            aiHintText = 0xFFC7D2FE.toInt(),
+            inkPrimary = 0xFF111827.toInt(),
+            inkMuted = 0xFF4B5563.toInt(),
+            bottomBarBg = 0xFFFFFFFF.toInt(),
+            bottomDivider = 0xFFD1D5DB.toInt(),
+            navPillBg = 0xFFF9FAFB.toInt(),
+            navPillBorder = 0xFF7A8291.toInt(),
+            crimsonStopBg = 0xFFDC2626.toInt(),
+            statusInfoBg = 0xFFF2F3FF.toInt(),
+            statusInfoText = 0xFF3525CD.toInt(),
+            statusErrorBg = 0xFFFEF2F2.toInt(),
+            statusErrorText = 0xFFB91C1C.toInt(),
+            useLightStatusBarIcons = true,
+            useLightNavBarIcons = true
+        )
+
+        val DARK = AndroidChromePalette(
+            isDark = true,
+            rootSurface = 0xFF0F131D.toInt(),
+            humanTopBg = 0xFF141824.toInt(),
+            humanBorder = 0xFF6B7490.toInt(),
+            humanOmniboxBg = 0xFF1C2232.toInt(),
+            humanAccent = 0xFF818CF8.toInt(),
+            humanOnAccent = 0xFF0B0E18.toInt(),
+            aiTopBg = 0xFF1E1B4B.toInt(),
+            aiAccent = 0xFF7C3AED.toInt(),
+            aiOnAccent = 0xFFFFFFFF.toInt(),
+            aiOmniboxBg = 0xFF2E2A6A.toInt(),
+            aiOmniboxBorder = 0xFF818CF8.toInt(),
+            aiHintText = 0xFFC7D2FE.toInt(),
+            inkPrimary = 0xFFF1F3F9.toInt(),
+            inkMuted = 0xFFA3ACC2.toInt(),
+            bottomBarBg = 0xFF141824.toInt(),
+            bottomDivider = 0xFF333B52.toInt(),
+            navPillBg = 0xFF1C2232.toInt(),
+            navPillBorder = 0xFF6B7490.toInt(),
+            crimsonStopBg = 0xFFDC2626.toInt(),
+            statusInfoBg = 0xFF1B2236.toInt(),
+            statusInfoText = 0xFFC7D2FE.toInt(),
+            statusErrorBg = 0xFF3B1318.toInt(),
+            statusErrorText = 0xFFFCA5A5.toInt(),
+            useLightStatusBarIcons = false,
+            useLightNavBarIcons = false
+        )
     }
 }
 

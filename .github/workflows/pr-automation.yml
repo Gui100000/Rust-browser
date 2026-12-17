@@ -26,6 +26,7 @@ jobs:
     name: Auto-Label PR
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Label PR by touched crate and path
         uses: actions/labeler@v7
@@ -37,6 +38,7 @@ jobs:
   hygiene:
     name: PR Hygiene & Pure-Rust Check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Validate PR title and description
         env:
@@ -113,6 +115,7 @@ jobs:
         github.event.pull_request.user.login == 'github-actions[bot]'
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Enable GitHub auto-merge (squash)
         env:

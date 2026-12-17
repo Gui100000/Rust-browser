@@ -23,6 +23,22 @@ fn temp_profile_dir(label: &str) -> PathBuf {
     ))
 }
 
+#[cfg(feature = "updater")]
+fn run_cmd_retrying_txtbsy(cmd: &mut Command, context: &str) -> std::process::Output {
+    for attempt in 0..10 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt + 1 < 10 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(err) => panic!("{context}: {err}"),
+        }
+    }
+    unreachable!("retry loop returns or panics")
+}
+
 #[test]
 fn cli_version_flags_print_version_and_target_and_exit_zero() {
     for flag in ["-V", "--version"] {
@@ -307,10 +323,10 @@ fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
     fs::copy(browser_app_bin(), &copied_exe).expect("copy browser-app binary");
 
     // 1. `--rollback-update` with no `.old` backup returns an explicit error.
-    let no_backup = Command::new(&copied_exe)
-        .arg("--rollback-update")
-        .output()
-        .expect("run --rollback-update without backup");
+    let no_backup = run_cmd_retrying_txtbsy(
+        Command::new(&copied_exe).arg("--rollback-update"),
+        "run --rollback-update without backup",
+    );
     assert!(!no_backup.status.success());
     assert!(
         String::from_utf8_lossy(&no_backup.stderr).contains("no rollback backup found"),
@@ -538,4 +554,329 @@ fn cli_profile_dir_enforces_owner_only_unix_permissions_on_dir_config_and_redb_s
     }
 
     let _ = fs::remove_dir_all(&parent_root);
+}
+
+#[cfg(all(feature = "updater", feature = "persistence"))]
+#[test]
+fn cli_early_profile_failure_increments_boot_attempts_and_auto_rolls_back_next_launch() {
+    let dir = temp_profile_dir("updater-early-profile-fail");
+    let _ = fs::remove_dir_all(&dir);
+    let profile_dir = dir.join("broken-profile");
+    fs::create_dir_all(&profile_dir).expect("create temp dirs");
+
+    let exe_name = if cfg!(windows) {
+        "browser-app.exe"
+    } else {
+        "browser-app"
+    };
+    let copied_exe = dir.join(exe_name);
+    let backup_exe = dir.join(format!("{exe_name}.old"));
+    let marker_path = dir.join(".browser-app.upgrade-pending.json");
+    let backup_sentinel = b"previous-good-binary-v0.1.0";
+
+    fs::copy(browser_app_bin(), &copied_exe).expect("copy browser-app binary");
+    fs::write(&backup_exe, backup_sentinel).expect("write .old backup");
+    fs::write(
+        &marker_path,
+        r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":0}"#,
+    )
+    .expect("write pending marker");
+    fs::write(
+        profile_dir.join("config.toml"),
+        "this is = [malformed toml\n",
+    )
+    .expect("write malformed config");
+
+    // Launch 1 fails during early `BrowserConfig::load_or_migrate_file`, leaving `boot_attempts = 1`.
+    let fail_run = run_cmd_retrying_txtbsy(
+        Command::new(&copied_exe).args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--headless",
+        ]),
+        "broken config launch should execute",
+    );
+    assert!(!fail_run.status.success());
+    let marker_json = fs::read_to_string(&marker_path).expect("marker must still exist");
+    assert!(
+        marker_json.contains("\"boot_attempts\": 1") || marker_json.contains("\"boot_attempts\":1"),
+        "expected boot_attempts == 1 after early profile failure, got: {marker_json}"
+    );
+    assert!(backup_exe.exists());
+
+    // Launch 2 detects `boot_attempts >= 1` before touching profile files and auto-rolls back.
+    let recovery_run = Command::new(&copied_exe)
+        .args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--headless",
+        ])
+        .output()
+        .expect("recovery launch should execute");
+    assert!(!recovery_run.status.success());
+    let recovery_stderr = String::from_utf8_lossy(&recovery_run.stderr);
+    assert!(
+        recovery_stderr.contains("automatically restored"),
+        "expected automatic rollback message on stderr, got: {recovery_stderr}"
+    );
+    assert_eq!(
+        fs::read(&copied_exe).expect("read restored binary"),
+        backup_sentinel
+    );
+    assert!(!marker_path.exists());
+    assert!(!backup_exe.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "updater", feature = "persistence"))]
+#[test]
+fn cli_automatic_and_manual_rollback_restore_binary_and_migrated_profile_snapshots() {
+    use browser_core::{
+        ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink as _, TabManager as _,
+        TrustLevel,
+    };
+
+    let dir = temp_profile_dir("updater-profile-snapshots");
+    let _ = fs::remove_dir_all(&dir);
+    let profile_dir = dir.join("profile");
+    fs::create_dir_all(&profile_dir).expect("create temp dirs");
+
+    let exe_name = if cfg!(windows) {
+        "browser-app.exe"
+    } else {
+        "browser-app"
+    };
+    let copied_exe = dir.join(exe_name);
+    let backup_exe = dir.join(format!("{exe_name}.old"));
+    let marker_path = dir.join(".browser-app.upgrade-pending.json");
+    let manifest_path = dir.join(".browser-app.rollback-manifest.json");
+    let backup_sentinel = b"previous-good-binary-v0.1.0";
+
+    let config_path = profile_dir.join("config.toml");
+    let tabs_path = profile_dir.join("tabs.redb");
+    let tabs_bak = profile_dir.join("tabs.redb.bak");
+    let audit_path = profile_dir.join("audit.redb");
+    let audit_bak = profile_dir.join("audit.redb.bak");
+
+    let legacy_toml = "execution_mode = \"headless\"\ndefault_homepage = \"https://example.org\"\n";
+
+    // Seed pre-upgrade redb stores and their `.bak` snapshots.
+    let seed_pre_upgrade_profile = || {
+        let _ = fs::remove_file(&config_path);
+        let _ = fs::remove_file(profile_dir.join("config.toml.bak"));
+        let _ = fs::remove_file(&tabs_path);
+        let _ = fs::remove_file(&tabs_bak);
+        let _ = fs::remove_file(&audit_path);
+        let _ = fs::remove_file(&audit_bak);
+
+        fs::write(&config_path, legacy_toml).expect("write legacy config.toml");
+
+        {
+            let mut tabs = browser_core::RedbTabManager::open(&tabs_path, "pre-upgrade")
+                .expect("create pre-upgrade tabs.redb");
+            tabs.create_tab("https://pre-upgrade.example")
+                .expect("seed pre-upgrade tab");
+        }
+        fs::copy(&tabs_path, &tabs_bak).expect("snapshot tabs.redb.bak");
+        {
+            let mut tabs = browser_core::RedbTabManager::open(&tabs_path, "pre-upgrade")
+                .expect("reopen tabs.redb");
+            tabs.create_tab("https://post-upgrade.example")
+                .expect("mutate tabs.redb after upgrade");
+        }
+
+        {
+            let audit =
+                browser_core::RedbAuditSink::open(&audit_path).expect("create pre-upgrade audit");
+            audit.record(AuditRecord::new(
+                ActorIdentity::Human,
+                TrustLevel::TrustedSystem,
+                AuditEventKind::Navigation,
+                AuditOutcome::Allowed,
+                "pre-upgrade snapshot",
+            ));
+        }
+        fs::copy(&audit_path, &audit_bak).expect("snapshot audit.redb.bak");
+        {
+            let audit = browser_core::RedbAuditSink::open(&audit_path).expect("reopen audit");
+            audit.record(AuditRecord::new(
+                ActorIdentity::Human,
+                TrustLevel::TrustedSystem,
+                AuditEventKind::Navigation,
+                AuditOutcome::Allowed,
+                "post-upgrade mutation",
+            ));
+        }
+    };
+
+    let marker_with_store_backups = || {
+        serde_json::json!({
+            "new_version": "0.2.0",
+            "previous_version": "0.1.0",
+            "boot_attempts": 0,
+            "migrated_backups": [
+                {
+                    "target_path": tabs_path,
+                    "backup_path": tabs_bak,
+                },
+                {
+                    "target_path": audit_path,
+                    "backup_path": audit_bak,
+                }
+            ]
+        })
+    };
+
+    // Part A: Automatic rollback after post-migration startup failure restores `<exe>.old`,
+    // `config.toml`, `tabs.redb`, and `audit.redb`.
+    seed_pre_upgrade_profile();
+    fs::copy(browser_app_bin(), &copied_exe).expect("copy browser-app binary");
+    fs::write(&backup_exe, backup_sentinel).expect("write .old backup");
+    fs::write(
+        &marker_path,
+        serde_json::to_vec_pretty(&marker_with_store_backups()).expect("serialize marker"),
+    )
+    .expect("write pending marker");
+
+    // Occupy a loopback TCP port so startup fails after migrating `config.toml`.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let occupied_addr = occupied.local_addr().expect("local addr").to_string();
+
+    let crash_launch = run_cmd_retrying_txtbsy(
+        Command::new(&copied_exe).args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--mcp-http",
+            &occupied_addr,
+        ]),
+        "launch with occupied port should execute",
+    );
+    assert!(!crash_launch.status.success());
+    assert!(
+        fs::read_to_string(&config_path)
+            .expect("read migrated config")
+            .contains("schema_version = 1"),
+        "config.toml should have migrated before startup failure"
+    );
+    let updated_marker = fs::read_to_string(&marker_path).expect("read updated marker");
+    assert!(
+        updated_marker.contains("config.toml.bak"),
+        "migrated config.toml.bak must be recorded in pending marker, got: {updated_marker}"
+    );
+    drop(occupied);
+
+    // Next launch triggers automatic rollback of binary + all 3 profile snapshots.
+    let auto_rb = Command::new(&copied_exe)
+        .args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--headless",
+        ])
+        .output()
+        .expect("automatic rollback launch should execute");
+    assert!(!auto_rb.status.success());
+    let auto_stderr = String::from_utf8_lossy(&auto_rb.stderr);
+    assert!(
+        auto_stderr.contains("automatically restored") && auto_stderr.contains("config.toml"),
+        "expected automatic rollback stderr listing restored profile snapshots, got: {auto_stderr}"
+    );
+    assert_eq!(
+        fs::read(&copied_exe).expect("read restored binary"),
+        backup_sentinel
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("read restored config"),
+        legacy_toml
+    );
+    {
+        let restored_tabs = browser_core::RedbTabManager::open(&tabs_path, "verify")
+            .expect("restored tabs.redb must open cleanly");
+        assert_eq!(restored_tabs.list_tabs().len(), 1);
+        assert_eq!(
+            restored_tabs.list_tabs()[0].url,
+            "https://pre-upgrade.example"
+        );
+        let restored_audit = browser_core::RedbAuditSink::open(&audit_path)
+            .expect("restored audit.redb must open cleanly");
+        assert_eq!(
+            restored_audit.try_snapshot().expect("audit snapshot").len(),
+            1
+        );
+    }
+    assert!(!marker_path.exists());
+    assert!(!backup_exe.exists());
+
+    // Part B: Healthy boot preserves `.browser-app.rollback-manifest.json` alongside `<exe>.old`,
+    // and manual `--rollback-update` restores binary + `config.toml` + `tabs.redb` + `audit.redb`.
+    seed_pre_upgrade_profile();
+    fs::copy(browser_app_bin(), &copied_exe).expect("re-copy browser-app binary");
+    fs::write(&backup_exe, backup_sentinel).expect("write .old backup");
+    fs::write(
+        &marker_path,
+        serde_json::to_vec_pretty(&marker_with_store_backups()).expect("serialize marker"),
+    )
+    .expect("write pending marker");
+
+    let healthy_run = run_cmd_retrying_txtbsy(
+        Command::new(&copied_exe).args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--headless",
+        ]),
+        "healthy upgraded boot should execute",
+    );
+    assert!(
+        healthy_run.status.success(),
+        "healthy boot failed: {}",
+        String::from_utf8_lossy(&healthy_run.stderr)
+    );
+    assert!(!marker_path.exists(), "pending marker must be cleared");
+    assert!(backup_exe.exists(), "<exe>.old must be preserved");
+    assert!(
+        manifest_path.exists(),
+        "rollback manifest must be preserved alongside <exe>.old"
+    );
+
+    let manual_rb = Command::new(&copied_exe)
+        .arg("--rollback-update")
+        .output()
+        .expect("manual --rollback-update should execute");
+    assert!(
+        manual_rb.status.success(),
+        "manual rollback failed: {}",
+        String::from_utf8_lossy(&manual_rb.stderr)
+    );
+    let manual_stdout = String::from_utf8_lossy(&manual_rb.stdout);
+    assert!(manual_stdout.contains("restored previous browser-app binary"));
+    assert!(manual_stdout.contains("config.toml"));
+    assert!(manual_stdout.contains("tabs.redb"));
+    assert!(manual_stdout.contains("audit.redb"));
+    assert_eq!(
+        fs::read(&copied_exe).expect("read manually restored binary"),
+        backup_sentinel
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("read manually restored config"),
+        legacy_toml
+    );
+    {
+        let restored_tabs = browser_core::RedbTabManager::open(&tabs_path, "verify-manual")
+            .expect("manually restored tabs.redb must open cleanly");
+        assert_eq!(restored_tabs.list_tabs().len(), 1);
+        assert_eq!(
+            restored_tabs.list_tabs()[0].url,
+            "https://pre-upgrade.example"
+        );
+        let restored_audit = browser_core::RedbAuditSink::open(&audit_path)
+            .expect("manually restored audit.redb must open cleanly");
+        assert_eq!(
+            restored_audit.try_snapshot().expect("audit snapshot").len(),
+            1
+        );
+    }
+    assert!(!manifest_path.exists());
+    assert!(!backup_exe.exists());
+
+    let _ = fs::remove_dir_all(&dir);
 }

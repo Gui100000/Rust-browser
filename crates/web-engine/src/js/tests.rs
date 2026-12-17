@@ -378,9 +378,18 @@ fn boa_worker_remains_healthy_after_limit_breaches_and_exceptions() {
 fn boa_drop_cleanly_terminates_and_joins_worker_thread() {
     let mut rt = BoaJsRuntime::new();
     let alive = rt.worker_alive_flag();
-    assert!(alive.load(std::sync::atomic::Ordering::SeqCst));
+    // Lazy initialization: creating the runtime or calling reset() before any eval must not spawn
+    // a worker thread.
+    assert!(!rt.is_worker_running());
+    assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
+
+    rt.reset();
+    assert!(!rt.is_worker_running());
+    assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
 
     assert_eq!(rt.eval("1 + 1", &JsPageContext::default()).unwrap(), "2");
+    assert!(rt.is_worker_running());
+    assert!(alive.load(std::sync::atomic::Ordering::SeqCst));
 
     drop(rt);
 
@@ -698,4 +707,31 @@ fn subprocess_startup_timeout_enforces_floor_and_preserves_larger_limits() {
 fn subprocess_new_or_fallback_uses_boa_when_worker_missing() {
     let mut rt = SubprocessJsRuntime::new_or_fallback(None, JsExecutionLimits::default());
     assert_eq!(rt.eval("20 + 22", &JsPageContext::default()).unwrap(), "42");
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn pure_rust_web_engine_spawns_zero_boa_workers_until_evaluate_script() {
+    use crate::backend::{PureRustWebEngine, WebEngineBackend};
+
+    let rt = BoaJsRuntime::new();
+    let alive = rt.worker_alive_flag();
+    assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
+
+    let mut engine = PureRustWebEngine::new().with_js_runtime(Box::new(rt));
+    engine.load_html(
+        "https://example.org/static",
+        "<html><head><title>Static</title></head><body><p>Hello</p></body></html>",
+    );
+    // Navigating/loading HTML calls `reset()`, which must remain a no-op until a script runs.
+    assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
+
+    let eval = engine
+        .evaluate_script("document.title")
+        .expect("lazy worker should start on first evaluate_script");
+    assert_eq!(eval, "Static");
+    assert!(alive.load(std::sync::atomic::Ordering::SeqCst));
+
+    drop(engine);
+    assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
 }

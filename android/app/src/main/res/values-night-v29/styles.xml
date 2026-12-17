@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.RustBrowser" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#818CF8</item>
+        <item name="android:colorPrimaryDark">#141824</item>
+        <item name="android:colorAccent">#818CF8</item>
+        <item name="android:statusBarColor">#141824</item>
+        <item name="android:navigationBarColor">#141824</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">#0F131D</item>
+    </style>
+</resources>

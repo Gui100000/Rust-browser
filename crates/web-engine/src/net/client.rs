@@ -1,9 +1,11 @@
 //! SSRF- and DNS-rebinding-hardened 100% Pure-Rust HTTP/1.1 & HTTPS client.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+#[cfg(feature = "net")]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "net")]
@@ -45,6 +47,8 @@ pub struct PureRustHttpFetcher {
     tls_provider: Arc<CryptoProvider>,
     #[cfg(feature = "net")]
     tls_config_override: Option<Arc<ClientConfig>>,
+    #[cfg(feature = "net")]
+    tls_config_cache: OnceLock<Arc<ClientConfig>>,
     #[cfg(test)]
     allow_loopback_for_tests: bool,
 }
@@ -107,8 +111,13 @@ const CANCELLATION_POLL_SLICE: Duration = Duration::from_millis(25);
 /// sub-millisecond remaining budgets never become `0` (which Winsock treats as infinite).
 const MIN_POLL_SLICE: Duration = Duration::from_millis(1);
 
+/// Builds the I/O error returned by [`CancellableTcpStream`] when cancellation is observed.
+///
+/// Must NEVER use [`io::ErrorKind::Interrupted`]: Rust's `std::io` helpers (`Write::write_all`,
+/// `Read::read_exact`, `Read::read_to_end`, `BufRead::read_until`) automatically retry
+/// `Interrupted` in an unbounded loop, which would spin at 100% CPU forever on cancellation.
 fn cancelled_io_error() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "HTTP request cancelled")
+    io::Error::new(io::ErrorKind::ConnectionAborted, "HTTP request cancelled")
 }
 
 /// Cooperative cancellation & deadline wrapper around [`TcpStream`].
@@ -289,6 +298,55 @@ impl Write for CancellableTcpStream<'_> {
         }
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        if self.cancellation.is_none() {
+            return self.stream.write_vectored(bufs);
+        }
+
+        loop {
+            if self.is_cancelled() {
+                return Err(cancelled_io_error());
+            }
+            let slice = Self::next_slice(self.write_deadline, "socket write timed out")?;
+            self.ensure_write_slice(slice)?;
+
+            match self.stream.write_vectored(bufs) {
+                Ok(n) => {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    return Ok(n);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    if let Some(deadline) = self.write_deadline
+                        && Instant::now() >= deadline
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "socket write timed out",
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         if self.is_cancelled() {
             return Err(cancelled_io_error());
@@ -324,6 +382,8 @@ impl PureRustHttpFetcher {
             tls_provider: default_pure_rust_crypto_provider(),
             #[cfg(feature = "net")]
             tls_config_override: None,
+            #[cfg(feature = "net")]
+            tls_config_cache: OnceLock::new(),
             #[cfg(test)]
             allow_loopback_for_tests: false,
         }
@@ -392,6 +452,7 @@ impl PureRustHttpFetcher {
     pub fn with_tls_crypto_provider(mut self, provider: Arc<CryptoProvider>) -> Self {
         self.tls_provider = provider;
         self.tls_config_override = None;
+        self.tls_config_cache = OnceLock::new();
         self
     }
 
@@ -401,16 +462,22 @@ impl PureRustHttpFetcher {
     #[must_use]
     pub fn with_tls_client_config(mut self, config: Arc<ClientConfig>) -> Self {
         self.tls_config_override = Some(config);
+        self.tls_config_cache = OnceLock::new();
         self
     }
 
-    /// Builds or returns the active Pure-Rust [`rustls::ClientConfig`].
+    /// Builds or returns the cached Pure-Rust [`rustls::ClientConfig`].
     #[cfg(feature = "net")]
     pub fn tls_client_config(&self) -> Result<Arc<ClientConfig>, HttpFetchError> {
         if let Some(ref cfg) = self.tls_config_override {
             return Ok(Arc::clone(cfg));
         }
-        build_pure_rust_tls_config(Arc::clone(&self.tls_provider))
+        if let Some(cached) = self.tls_config_cache.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let built = build_pure_rust_tls_config(Arc::clone(&self.tls_provider))?;
+        let cached = self.tls_config_cache.get_or_init(|| built);
+        Ok(Arc::clone(cached))
     }
 
     /// Returns a reference to the active [`EngineNavigationPolicy`].
@@ -757,7 +824,7 @@ impl PureRustHttpFetcher {
 
         let mut method = request.method;
         let mut headers = request.headers.clone();
-        let mut body = request.body.clone();
+        let mut body: Option<&[u8]> = request.body.as_deref();
         let mut visited = vec![current.canonical_url.clone()];
         let mut redirects = 0usize;
         let mut is_cross_site = false;
@@ -783,13 +850,7 @@ impl PureRustHttpFetcher {
                 headers: response_headers,
                 raw_headers,
                 body: response_body,
-            } = self.execute_single_hop(
-                method,
-                &current,
-                &hop_headers,
-                body.as_deref(),
-                cancellation,
-            )?;
+            } = self.execute_single_hop(method, &current, &hop_headers, body, cancellation)?;
 
             if let Some(ref jar) = self.cookie_jar {
                 let now = current_epoch_secs();

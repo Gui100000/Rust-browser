@@ -135,9 +135,9 @@ fn diff_preserves_ordering_cache_invalidation_and_uncached_fallback() {
         nodes: prev.nodes.clone(),
         visual_styles: BTreeMap::new(),
         direct_texts: BTreeMap::new(),
-        node_hashes: BTreeMap::new(),
-        subtree_hash_cache: BTreeMap::new(),
-        parent_links: BTreeMap::new(),
+        node_hashes: HashMap::new(),
+        subtree_hash_cache: HashMap::new(),
+        parent_links: HashMap::new(),
         dirty_nodes: BTreeSet::new(),
     };
     let mut uncached_next = SemanticGraph {
@@ -148,9 +148,9 @@ fn diff_preserves_ordering_cache_invalidation_and_uncached_fallback() {
         nodes: next.nodes.clone(),
         visual_styles: BTreeMap::new(),
         direct_texts: BTreeMap::new(),
-        node_hashes: BTreeMap::new(),
-        subtree_hash_cache: BTreeMap::new(),
-        parent_links: BTreeMap::new(),
+        node_hashes: HashMap::new(),
+        subtree_hash_cache: HashMap::new(),
+        parent_links: HashMap::new(),
         dirty_nodes: BTreeSet::new(),
     };
     assert_eq!(prev, uncached_prev);
@@ -1522,4 +1522,364 @@ fn is_hidden_matches_aria_states_across_aria_and_html_cases() {
         .attributes
         .insert("hidden".to_owned(), "hidden".to_owned());
     assert!(fallback.is_hidden());
+}
+
+#[test]
+fn unflushed_dirty_graph_diff_and_stats_match_flushed_graph() {
+    let mut base = SemanticGraph::new("https://example.org/dashboard", "Dashboard");
+    base.root_id = Some(NodeId(1));
+
+    let mut root = sample_node(1, AriaRole::Document, "Dashboard");
+    root.children = vec![NodeId(2), NodeId(3), NodeId(4)];
+    base.upsert_node(root);
+
+    let mut nav = sample_node(2, AriaRole::Navigation, "Nav");
+    nav.children = vec![NodeId(5), NodeId(6)];
+    base.upsert_node(nav);
+    base.upsert_node(sample_node(5, AriaRole::Link, "Home"));
+    base.upsert_node(sample_node(6, AriaRole::Link, "Settings"));
+
+    let mut main = sample_node(3, AriaRole::Main, "Main");
+    main.children = vec![NodeId(7), NodeId(8), NodeId(9)];
+    base.upsert_node(main);
+    base.upsert_node(sample_node(7, AriaRole::Heading, "Overview"));
+    base.upsert_node(sample_node(8, AriaRole::Paragraph, "Stable body"));
+    base.upsert_node(sample_node(9, AriaRole::Button, "Refresh"));
+
+    let mut footer = sample_node(4, AriaRole::ContentInfo, "Footer");
+    footer.children = vec![NodeId(10)];
+    base.upsert_node(footer);
+    base.upsert_node(sample_node(10, AriaRole::Paragraph, "Copyright"));
+
+    base.rebuild_hash_cache();
+    assert_eq!(base.dirty_len(), 0);
+
+    // Mutate via upsert_node and remove_node WITHOUT calling recompute_dirty_hashes.
+    let mut dirty = base.clone();
+    dirty.upsert_node(sample_node(9, AriaRole::Button, "Refreshing..."));
+    let mut updated_main = dirty
+        .nodes
+        .get(&NodeId(3))
+        .expect("main node should exist")
+        .clone();
+    updated_main.children = vec![NodeId(7), NodeId(9), NodeId(11)];
+    dirty.upsert_node(updated_main);
+    dirty.upsert_node(sample_node(11, AriaRole::Status, "Live update"));
+    assert!(dirty.remove_node(NodeId(8)).is_some());
+    assert!(dirty.dirty_len() > 0);
+    assert!(matches!(
+        dirty.resolved_subtree_hashes(),
+        SubtreeHashView::Overlay { .. }
+    ));
+
+    let mut flushed = dirty.clone();
+    assert!(flushed.recompute_dirty_hashes() > 0);
+    assert_eq!(flushed.dirty_len(), 0);
+    assert!(matches!(
+        flushed.resolved_subtree_hashes(),
+        SubtreeHashView::Borrowed(_)
+    ));
+
+    assert_eq!(dirty.merkle_root_hash(), flushed.merkle_root_hash());
+
+    let (dirty_diff, dirty_stats) = base.diff_with_stats(&dirty);
+    let (flushed_diff, flushed_stats) = base.diff_with_stats(&flushed);
+    assert_eq!(dirty_diff, flushed_diff);
+    assert_eq!(dirty_stats, flushed_stats);
+    assert_eq!(dirty_diff.added.len(), 1);
+    assert_eq!(dirty_diff.added[0].id, NodeId(11));
+    assert_eq!(dirty_diff.removed, vec![NodeId(8)]);
+    assert_eq!(
+        dirty_diff.modified.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![NodeId(3), NodeId(9)]
+    );
+
+    // Also verify when `self` (previous) is unflushed dirty and `next` is flushed.
+    let (rev_dirty_diff, rev_dirty_stats) = dirty.diff_with_stats(&base);
+    let (rev_flushed_diff, rev_flushed_stats) = flushed.diff_with_stats(&base);
+    assert_eq!(rev_dirty_diff, rev_flushed_diff);
+    assert_eq!(rev_dirty_stats, rev_flushed_stats);
+}
+
+#[test]
+fn reconcile_graph_owned_matches_reconcile_graph_across_all_five_passes() {
+    let html_v1 = r#"<html><head><title>App</title></head><body>
+        <main>
+            <button id="save-btn">Save</button>
+            <button data-testid="cancel-btn">Cancel</button>
+            <p>Exact match paragraph</p>
+            <ul>
+                <li>Alpha item</li>
+                <li>Beta item</li>
+            </ul>
+            <span>Initial status</span>
+        </main>
+    </body></html>"#;
+
+    // v2 exercises all five matching passes plus fresh allocation:
+    // - Pass 1 (HTML `id`): `#save-btn` text changes and moves position.
+    // - Pass 2 (`data-testid`): `[data-testid="cancel-btn"]` text changes.
+    // - Pass 3 (exact signature): `<p>Exact match paragraph</p>` unchanged in place.
+    // - Pass 4 (named signature): `<li>Inserted</li>` shifts `Alpha item` and `Beta item`.
+    // - Pass 5 (positional signature): `<span>Updated status</span>` updates text in place.
+    let html_v2 = r#"<html><head><title>App</title></head><body>
+        <main>
+            <button data-testid="cancel-btn">Dismiss</button>
+            <button id="save-btn">Saving...</button>
+            <p>Exact match paragraph</p>
+            <ul>
+                <li>Inserted</li>
+                <li>Alpha item</li>
+                <li>Beta item</li>
+            </ul>
+            <span>Updated status</span>
+        </main>
+    </body></html>"#;
+
+    let doc1 = DomDocument::parse_html(html_v1);
+    let doc2 = DomDocument::parse_html(html_v2);
+    let bounds = LayoutBoundsMap::new();
+
+    let g1 = extract_semantic_graph_from_dom("https://app.example", &doc1, &bounds);
+    let g2_hashed = extract_semantic_graph_from_dom("https://app.example", &doc2, &bounds);
+    let (g2_unhashed, _) =
+        extract_semantic_graph_with_dom_map_unhashed("https://app.example", &doc2, &bounds);
+
+    let mut reg_borrowed = NodeIdRegistry::from_graph(&g1);
+    let mut reg_owned = NodeIdRegistry::from_graph(&g1);
+
+    let reconciled_borrowed = reg_borrowed.reconcile_graph(&g2_hashed);
+    let reconciled_owned = reg_owned.reconcile_graph_owned(g2_unhashed);
+
+    assert_eq!(reconciled_owned, reconciled_borrowed);
+    assert_eq!(
+        reconciled_owned.merkle_root_hash(),
+        reconciled_borrowed.merkle_root_hash()
+    );
+    assert_eq!(
+        reconciled_owned.nodes.keys().copied().collect::<Vec<_>>(),
+        reconciled_borrowed
+            .nodes
+            .keys()
+            .copied()
+            .collect::<Vec<_>>()
+    );
+
+    // Run a second consecutive reconciliation to verify single-pass index updates match identically.
+    let html_v3 = r#"<html><head><title>App</title></head><body>
+        <main>
+            <button data-testid="cancel-btn">Close</button>
+            <button id="save-btn">Saved</button>
+            <p>Exact match paragraph</p>
+            <ul>
+                <li>Another</li>
+                <li>Inserted</li>
+                <li>Alpha item</li>
+                <li>Beta item</li>
+            </ul>
+            <span>Final status</span>
+        </main>
+    </body></html>"#;
+    let doc3 = DomDocument::parse_html(html_v3);
+    let g3_hashed = extract_semantic_graph_from_dom("https://app.example", &doc3, &bounds);
+    let (g3_unhashed, _) =
+        extract_semantic_graph_with_dom_map_unhashed("https://app.example", &doc3, &bounds);
+
+    let reconciled_borrowed_3 = reg_borrowed.reconcile_graph(&g3_hashed);
+    let reconciled_owned_3 = reg_owned.reconcile_graph_owned(g3_unhashed);
+    assert_eq!(reconciled_owned_3, reconciled_borrowed_3);
+    assert_eq!(
+        reconciled_owned_3.merkle_root_hash(),
+        reconciled_borrowed_3.merkle_root_hash()
+    );
+}
+
+#[test]
+fn same_url_refresh_and_recompute_rebuild_hash_cache_only_once() {
+    use crate::backend::PureRustWebEngine;
+
+    let mut engine = PureRustWebEngine::new();
+    let url = "https://refresh.example/page";
+    let html_v1 = r#"<html><head><title>Refresh</title></head><body>
+        <main>
+            <h1 id="title">Dashboard</h1>
+            <button id="action">Run</button>
+            <p>Status: idle</p>
+        </main>
+    </body></html>"#;
+    let html_v2 = r#"<html><head><title>Refresh</title></head><body>
+        <main>
+            <h1 id="title">Dashboard</h1>
+            <button id="action">Running</button>
+            <p>Status: active</p>
+        </main>
+    </body></html>"#;
+
+    // Initial load on a new URL builds hash cache once.
+    reset_rebuild_hash_cache_count();
+    engine.load_html(url, html_v1);
+    assert_eq!(
+        rebuild_hash_cache_count(),
+        1,
+        "initial load_html should rebuild hash cache exactly once"
+    );
+
+    // Same-URL reload reconciles via owned path and builds hash cache only once.
+    reset_rebuild_hash_cache_count();
+    engine.load_html(url, html_v2);
+    assert_eq!(
+        rebuild_hash_cache_count(),
+        1,
+        "same-URL load_html should rebuild hash cache exactly once"
+    );
+
+    // Layout/media recompute via set_viewport reconciles via owned path and builds hash cache once.
+    reset_rebuild_hash_cache_count();
+    engine.set_viewport(800, 600);
+    assert_eq!(
+        rebuild_hash_cache_count(),
+        1,
+        "recompute_styles_layout_and_graph should rebuild hash cache exactly once"
+    );
+}
+
+#[test]
+#[ignore = "release performance benchmark; run with --release -- --ignored --nocapture"]
+fn bench_2000_node_diff_and_reconciliation() {
+    use std::time::Instant;
+
+    fn build_2000_node_tree() -> SemanticGraph {
+        let mut graph = SemanticGraph::new("https://bench.example/app", "Bench 2000");
+        graph.root_id = Some(NodeId(1));
+
+        // 1 root + 40 sections * (1 section + 49 items) = 1 + 40*50 = 2001 nodes (trim to 2000).
+        let mut root_children = Vec::with_capacity(40);
+        let mut next_id = 2u64;
+        for s in 0..40 {
+            let sec_id = NodeId(next_id);
+            next_id += 1;
+            root_children.push(sec_id);
+
+            let leaf_count = if s == 39 { 48 } else { 49 };
+            let mut sec_children = Vec::with_capacity(leaf_count);
+            for i in 0..leaf_count {
+                let leaf_id = NodeId(next_id);
+                next_id += 1;
+                sec_children.push(leaf_id);
+                let mut leaf = sample_node(
+                    leaf_id.0,
+                    if i % 3 == 0 {
+                        AriaRole::Button
+                    } else if i % 3 == 1 {
+                        AriaRole::Link
+                    } else {
+                        AriaRole::Paragraph
+                    },
+                    &format!("Section {s} item {i} content"),
+                );
+                if i % 10 == 0 {
+                    leaf.attributes
+                        .insert("id".to_owned(), format!("item-{s}-{i}"));
+                } else if i % 10 == 5 {
+                    leaf.attributes
+                        .insert("data-testid".to_owned(), format!("tid-{s}-{i}"));
+                }
+                graph.nodes.insert(leaf_id, leaf);
+            }
+            let mut sec = sample_node(sec_id.0, AriaRole::Region, &format!("Section {s}"));
+            sec.children = sec_children;
+            graph.nodes.insert(sec_id, sec);
+        }
+        let mut root = sample_node(1, AriaRole::Document, "Bench 2000");
+        root.children = root_children;
+        graph.nodes.insert(NodeId(1), root);
+        graph.rebuild_hash_cache();
+        assert_eq!(graph.nodes.len(), 2000);
+        graph
+    }
+
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+
+    let base = build_2000_node_tree();
+
+    // 1-node dirty mutation (unflushed vs flushed).
+    let mut dirty_1 = base.clone();
+    dirty_1.upsert_node(sample_node(100, AriaRole::Button, "Mutated single leaf"));
+    let mut warm_1 = dirty_1.clone();
+    warm_1.recompute_dirty_hashes();
+
+    // 5% (100-node) dirty mutation (unflushed vs flushed).
+    let mut dirty_5pct = base.clone();
+    for step in 0..100u64 {
+        let id = 3 + step * 19;
+        if let Some(existing) = dirty_5pct.nodes.get(&NodeId(id)).cloned() {
+            let mut updated = existing;
+            updated.text = format!("Mutated 5pct {step}");
+            dirty_5pct.upsert_node(updated);
+        }
+    }
+    let mut warm_5pct = dirty_5pct.clone();
+    warm_5pct.recompute_dirty_hashes();
+
+    // Verify exact parity before timing.
+    assert_eq!(
+        base.diff_with_stats(&dirty_1),
+        base.diff_with_stats(&warm_1)
+    );
+    assert_eq!(
+        base.diff_with_stats(&dirty_5pct),
+        base.diff_with_stats(&warm_5pct)
+    );
+
+    let iters = 51;
+    let mut warm_5pct_ms = Vec::with_capacity(iters);
+    let mut dirty_5pct_ms = Vec::with_capacity(iters);
+    let mut warm_1_ms = Vec::with_capacity(iters);
+    let mut dirty_1_ms = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let d = base.diff(&warm_5pct);
+        std::hint::black_box(&d);
+        warm_5pct_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let t1 = Instant::now();
+        let d = base.diff(&dirty_5pct);
+        std::hint::black_box(&d);
+        dirty_5pct_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+        let t2 = Instant::now();
+        let d = base.diff(&warm_1);
+        std::hint::black_box(&d);
+        warm_1_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+
+        let t3 = Instant::now();
+        let d = base.diff(&dirty_1);
+        std::hint::black_box(&d);
+        dirty_1_ms.push(t3.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let mut reg_owned = NodeIdRegistry::from_graph(&base);
+    let mut reconcile_owned_ms = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let extracted = warm_5pct.clone();
+        let t0 = Instant::now();
+        let rec = reg_owned.reconcile_graph_owned(extracted);
+        std::hint::black_box(&rec);
+        reconcile_owned_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let med_warm_5pct = median_ms(warm_5pct_ms);
+    let med_dirty_5pct = median_ms(dirty_5pct_ms);
+    let med_warm_1 = median_ms(warm_1_ms);
+    let med_dirty_1 = median_ms(dirty_1_ms);
+    let med_reconcile = median_ms(reconcile_owned_ms);
+
+    println!("2000-node warm 5%-diff median:  {med_warm_5pct:.4} ms");
+    println!("2000-node dirty 5%-diff median: {med_dirty_5pct:.4} ms");
+    println!("2000-node warm 1-diff median:   {med_warm_1:.4} ms");
+    println!("2000-node dirty 1-diff median:  {med_dirty_1:.4} ms");
+    println!("2000-node reconcile_owned med:  {med_reconcile:.4} ms");
 }

@@ -10,8 +10,9 @@ mod registry;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,8 +23,55 @@ pub use self::aria::{
     VolatilityFilter,
 };
 pub use self::diff::SemanticDiff;
+pub(crate) use self::extract::extract_semantic_graph_with_dom_map_unhashed;
 pub use self::extract::{extract_semantic_graph_from_dom, extract_semantic_graph_with_dom_map};
 pub use self::registry::NodeIdRegistry;
+
+#[cfg(test)]
+thread_local! {
+    static REBUILD_HASH_CACHE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_rebuild_hash_cache_count() {
+    REBUILD_HASH_CACHE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn rebuild_hash_cache_count() -> usize {
+    REBUILD_HASH_CACHE_CALLS.with(Cell::get)
+}
+
+/// Internal read-only view over resolved subtree Merkle hashes, avoiding full-map clones when
+/// the cache is warm or only a small dirty ancestor chain needs recomputation.
+pub(super) enum SubtreeHashView<'a> {
+    Borrowed(&'a HashMap<NodeId, u64>),
+    Overlay {
+        base: &'a HashMap<NodeId, u64>,
+        overlay: HashMap<NodeId, u64>,
+    },
+    Owned(HashMap<NodeId, u64>),
+}
+
+impl SubtreeHashView<'_> {
+    #[inline]
+    pub(super) fn get(&self, id: NodeId) -> Option<u64> {
+        match self {
+            Self::Borrowed(map) => map.get(&id).copied(),
+            Self::Overlay { base, overlay } => base.get(&id).or_else(|| overlay.get(&id)).copied(),
+            Self::Owned(map) => map.get(&id).copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, id: NodeId) -> bool {
+        match self {
+            Self::Borrowed(map) => map.contains_key(&id),
+            Self::Overlay { base, overlay } => base.contains_key(&id) || overlay.contains_key(&id),
+            Self::Owned(map) => map.contains_key(&id),
+        }
+    }
+}
 
 /// Filter & token-budget policy for extracting compact LLM-ready views of a [`SemanticGraph`].
 #[derive(Debug, Clone, Default)]
@@ -246,11 +294,11 @@ pub struct SemanticGraph {
     #[serde(skip)]
     direct_texts: BTreeMap<NodeId, String>,
     #[serde(skip)]
-    node_hashes: BTreeMap<NodeId, u64>,
+    node_hashes: HashMap<NodeId, u64>,
     #[serde(skip)]
-    subtree_hash_cache: BTreeMap<NodeId, u64>,
+    subtree_hash_cache: HashMap<NodeId, u64>,
     #[serde(skip)]
-    parent_links: BTreeMap<NodeId, NodeId>,
+    parent_links: HashMap<NodeId, NodeId>,
     #[serde(skip)]
     dirty_nodes: BTreeSet<NodeId>,
 }
@@ -277,9 +325,9 @@ impl SemanticGraph {
             nodes: BTreeMap::new(),
             visual_styles: BTreeMap::new(),
             direct_texts: BTreeMap::new(),
-            node_hashes: BTreeMap::new(),
-            subtree_hash_cache: BTreeMap::new(),
-            parent_links: BTreeMap::new(),
+            node_hashes: HashMap::new(),
+            subtree_hash_cache: HashMap::new(),
+            parent_links: HashMap::new(),
             dirty_nodes: BTreeSet::new(),
         }
     }
@@ -493,17 +541,34 @@ impl SemanticGraph {
     /// Recomputes the internal per-node hash cache, parent links, and subtree hash cache from
     /// `self.nodes`, clearing all dirty flags.
     pub fn rebuild_hash_cache(&mut self) {
-        self.node_hashes = self
-            .nodes
-            .iter()
-            .map(|(&id, node)| (id, Self::node_hash(node)))
-            .collect();
-        self.parent_links = self.parent_map();
+        #[cfg(test)]
+        REBUILD_HASH_CACHE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+
+        let node_count = self.nodes.len();
+        self.node_hashes.clear();
+        self.node_hashes.reserve(node_count);
+        self.parent_links.clear();
+        self.parent_links.reserve(node_count);
         self.subtree_hash_cache.clear();
+        self.subtree_hash_cache.reserve(node_count);
         self.dirty_nodes.clear();
+
+        let mut non_leaf_ids = Vec::new();
+        for (&id, node) in &self.nodes {
+            let nh = Self::node_hash(node);
+            self.node_hashes.insert(id, nh);
+            if node.children.is_empty() {
+                self.subtree_hash_cache.insert(id, nh);
+            } else {
+                non_leaf_ids.push(id);
+                for &child_id in &node.children {
+                    self.parent_links.insert(child_id, id);
+                }
+            }
+        }
+
         let mut visiting = HashSet::new();
-        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
-        for id in ids {
+        for id in non_leaf_ids {
             if !self.subtree_hash_cache.contains_key(&id) {
                 let _ = self.compute_subtree_hash_into_cache(id, &mut visiting);
             }
@@ -529,17 +594,122 @@ impl SemanticGraph {
     }
 
     #[inline]
-    fn has_fresh_subtree_cache(&self) -> bool {
+    pub(super) fn has_fresh_subtree_cache(&self) -> bool {
         self.dirty_nodes.is_empty()
             && self.node_hashes.len() == self.nodes.len()
             && self.subtree_hash_cache.len() == self.nodes.len()
     }
 
-    fn resolved_subtree_hashes(&self) -> Cow<'_, BTreeMap<NodeId, u64>> {
-        if self.has_fresh_subtree_cache() {
-            return Cow::Borrowed(&self.subtree_hash_cache);
+    fn compute_subtree_hash_into_overlay(
+        &self,
+        root_id: NodeId,
+        overlay: &mut HashMap<NodeId, u64>,
+        visiting: &mut HashSet<NodeId>,
+        stack: &mut Vec<(NodeId, usize, bool, bool)>,
+    ) {
+        let Some(root_node) = self.nodes.get(&root_id) else {
+            return;
+        };
+        if root_node.children.is_empty() {
+            overlay.insert(root_id, self.cached_node_hash(root_id, root_node));
+            return;
         }
-        Cow::Owned(self.subtree_hashes())
+
+        // Stack entry: (id, depth, is_exit, descend)
+        stack.clear();
+        stack.push((root_id, 0, false, false));
+
+        while let Some((id, depth, is_exit, descend)) = stack.pop() {
+            if !is_exit {
+                if overlay.contains_key(&id) || self.subtree_hash_cache.contains_key(&id) {
+                    continue;
+                }
+                let Some(node) = self.nodes.get(&id) else {
+                    continue;
+                };
+                if node.children.is_empty() {
+                    overlay.insert(id, self.cached_node_hash(id, node));
+                    continue;
+                }
+                if !visiting.insert(id) {
+                    continue;
+                }
+                let should_descend = depth < MAX_DOM_DEPTH;
+                stack.push((id, depth, true, should_descend));
+                if should_descend {
+                    for &child_id in node.children.iter().rev() {
+                        if !overlay.contains_key(&child_id)
+                            && !self.subtree_hash_cache.contains_key(&child_id)
+                        {
+                            stack.push((child_id, depth + 1, false, false));
+                        }
+                    }
+                }
+            } else {
+                let Some(node) = self.nodes.get(&id) else {
+                    visiting.remove(&id);
+                    continue;
+                };
+                let mut hash = self.cached_node_hash(id, node);
+                if descend {
+                    for &child_id in &node.children {
+                        if let Some(&child_hash) = self
+                            .subtree_hash_cache
+                            .get(&child_id)
+                            .or_else(|| overlay.get(&child_id))
+                        {
+                            fnv_mix(&mut hash, &child_hash.to_le_bytes());
+                        } else if let Some(child_node) = self.nodes.get(&child_id) {
+                            fnv_mix(
+                                &mut hash,
+                                &self.cached_node_hash(child_id, child_node).to_le_bytes(),
+                            );
+                        }
+                    }
+                }
+                visiting.remove(&id);
+                overlay.insert(id, hash);
+            }
+        }
+    }
+
+    pub(super) fn resolved_subtree_hashes(&self) -> SubtreeHashView<'_> {
+        if self.has_fresh_subtree_cache() {
+            return SubtreeHashView::Borrowed(&self.subtree_hash_cache);
+        }
+        if !self.dirty_nodes.is_empty() && self.node_hashes.len() == self.nodes.len() {
+            let mut overlay = HashMap::with_capacity(self.dirty_nodes.len());
+            let mut visiting = HashSet::new();
+            let mut stack = Vec::new();
+            for &target in &self.dirty_nodes {
+                if !overlay.contains_key(&target) && !self.subtree_hash_cache.contains_key(&target)
+                {
+                    self.compute_subtree_hash_into_overlay(
+                        target,
+                        &mut overlay,
+                        &mut visiting,
+                        &mut stack,
+                    );
+                }
+            }
+            if self.subtree_hash_cache.len() + overlay.len() < self.nodes.len() {
+                for &id in self.nodes.keys() {
+                    if !self.subtree_hash_cache.contains_key(&id) && !overlay.contains_key(&id) {
+                        self.compute_subtree_hash_into_overlay(
+                            id,
+                            &mut overlay,
+                            &mut visiting,
+                            &mut stack,
+                        );
+                    }
+                }
+            }
+            return SubtreeHashView::Overlay {
+                base: &self.subtree_hash_cache,
+                overlay,
+            };
+        }
+        SubtreeHashView::Owned(self.compute_all_subtree_hashes_map())
     }
 
     /// Returns a map from child [`NodeId`] to its parent [`NodeId`].

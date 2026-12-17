@@ -101,6 +101,20 @@ pub fn extract_semantic_graph_with_dom_map(
     doc: &DomDocument,
     bounds: &LayoutBoundsMap,
 ) -> (SemanticGraph, BTreeMap<NodeId, DomNodeId>) {
+    let (mut graph, dom_map) = extract_semantic_graph_with_dom_map_unhashed(url, doc, bounds);
+    graph.rebuild_hash_cache();
+    (graph, dom_map)
+}
+
+/// Internal extraction path that builds the [`SemanticGraph`] and [`NodeId`] -> [`DomNodeId`] map
+/// without populating Merkle hash caches, avoiding wasted work when the graph is immediately
+/// reconciled into persistent [`NodeId`] values.
+#[must_use]
+pub(crate) fn extract_semantic_graph_with_dom_map_unhashed(
+    url: &str,
+    doc: &DomDocument,
+    bounds: &LayoutBoundsMap,
+) -> (SemanticGraph, BTreeMap<NodeId, DomNodeId>) {
     let title = doc.title().unwrap_or_else(|| format!("Page: {url}"));
     let mut graph = SemanticGraph::new(url, title);
     let mut dom_map = BTreeMap::new();
@@ -135,7 +149,6 @@ pub fn extract_semantic_graph_with_dom_map(
         .values()
         .find(|n| n.aria_states().focused)
         .map(|n| n.id);
-    graph.rebuild_hash_cache();
     (graph, dom_map)
 }
 
@@ -281,14 +294,17 @@ fn extract_subtree(
             }
             ExtractFrame::FinishDocument { dom_id, my_id } => {
                 let child_ids = accum.pop().unwrap_or_default();
-                graph.upsert_node(SemanticNode {
-                    id: my_id,
-                    role: AriaRole::Document,
-                    text: doc.title().unwrap_or_default(),
-                    attributes: BTreeMap::new(),
-                    children: child_ids,
-                    bounds: bounds.get(&dom_id).copied(),
-                });
+                graph.nodes.insert(
+                    my_id,
+                    SemanticNode {
+                        id: my_id,
+                        role: AriaRole::Document,
+                        text: doc.title().unwrap_or_default(),
+                        attributes: BTreeMap::new(),
+                        children: child_ids,
+                        bounds: bounds.get(&dom_id).copied(),
+                    },
+                );
                 dom_map.insert(my_id, dom_id);
                 if let Some(dom_node) = doc.node(dom_id) {
                     graph.set_visual_style(my_id, dom_node.computed_style.visual_style());
@@ -310,14 +326,17 @@ fn extract_subtree(
                     let accessible_text =
                         accessible_name(doc, acc_index, dom_id, el, &role, &direct_text);
                     let attributes = extract_essential_attributes(doc, acc_index, dom_id, el);
-                    graph.upsert_node(SemanticNode {
-                        id: my_id,
-                        role,
-                        text: accessible_text,
-                        attributes,
-                        children: child_ids,
-                        bounds: bounds.get(&dom_id).copied(),
-                    });
+                    graph.nodes.insert(
+                        my_id,
+                        SemanticNode {
+                            id: my_id,
+                            role,
+                            text: accessible_text,
+                            attributes,
+                            children: child_ids,
+                            bounds: bounds.get(&dom_id).copied(),
+                        },
+                    );
                     dom_map.insert(my_id, dom_id);
                     graph.set_visual_style(my_id, dom_node.computed_style.visual_style());
                     graph.set_direct_text(my_id, direct_text);

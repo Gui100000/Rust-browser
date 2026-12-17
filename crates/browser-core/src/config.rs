@@ -860,7 +860,7 @@ mod tests {
         cfg.agent.skills_enabled = false;
         cfg.agent.hooks_enabled = false;
         cfg.agent.skill_directories = vec![
-            "/opt/browser/skills".to_owned(),
+            "/usr/share/rust-browser/skills".to_owned(),
             "./local-skills".to_owned(),
         ];
 
@@ -874,7 +874,7 @@ mod tests {
         assert!(!parsed.agent.hooks_enabled);
         assert_eq!(
             parsed.agent.skill_directories,
-            vec!["/opt/browser/skills", "./local-skills"]
+            vec!["/usr/share/rust-browser/skills", "./local-skills"]
         );
     }
 

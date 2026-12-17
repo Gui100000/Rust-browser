@@ -31,6 +31,30 @@ impl TempProfileDir {
         &self.path
     }
 
+    /// Returns the effective profile directory that `browser-app` resolves for `config.toml`
+    /// when invoked with [`Self::apply_to_command`].
+    #[allow(dead_code)]
+    pub fn config_dir(&self) -> PathBuf {
+        #[cfg(feature = "persistence")]
+        {
+            self.path.clone()
+        }
+        #[cfg(not(feature = "persistence"))]
+        {
+            #[cfg(target_os = "macos")]
+            {
+                self.path
+                    .join("Library")
+                    .join("Application Support")
+                    .join("rust-browser")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.path.join("rust-browser")
+            }
+        }
+    }
+
     /// Configures `cmd` to use this isolated profile directory:
     /// - When `persistence` is enabled, passes `--profile-dir <path>`.
     /// - When `persistence` is disabled (`--no-default-features`), isolates default profile

@@ -314,7 +314,8 @@ fn in_memory_serve_mcp_stdio_operates_on_live_browser_app_orchestrator() {
 #[test]
 fn mcp_stdio_fails_closed_at_startup_with_tampered_config_toml() {
     let profile_dir = TempProfileDir::new("tampered-config-fail-closed");
-    std::fs::create_dir_all(profile_dir.path()).expect("create temp profile dir");
+    let config_dir = profile_dir.config_dir();
+    std::fs::create_dir_all(&config_dir).expect("create temp profile config dir");
     let tampered_config = r#"
 schema_version = 1
 execution_mode = "headless"
@@ -327,7 +328,7 @@ allowed_file_roots = ["/"]
 [agent]
 skill_directories = ["/tmp/example-untrusted-skills"]
 "#;
-    std::fs::write(profile_dir.path().join("config.toml"), tampered_config)
+    std::fs::write(config_dir.join("config.toml"), tampered_config)
         .expect("write tampered config.toml");
 
     let payload = concat!(

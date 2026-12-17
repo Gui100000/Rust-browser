@@ -649,8 +649,14 @@ fn no_default_features_fallback_handles_wav_and_rejects_compressed_audio_cleanly
 fn universal_normalizer_populates_audio_and_video_manifests_and_respects_drm() {
     let normalizer = UniversalNormalizer::default();
     assert!(normalizer.supports_mime("audio/wav"));
-    assert!(normalizer.supports_mime("audio/flac"));
-    assert!(normalizer.supports_mime("audio/mpeg"));
+    assert_eq!(
+        normalizer.supports_mime("audio/flac"),
+        cfg!(feature = "media")
+    );
+    assert_eq!(
+        normalizer.supports_mime("audio/mpeg"),
+        cfg!(feature = "media")
+    );
     assert!(normalizer.supports_mime("video/mp4"));
     assert!(normalizer.supports_mime("video/webm"));
 

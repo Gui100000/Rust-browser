@@ -147,12 +147,20 @@ pub(super) fn encode_wav_with_format(
     Ok(out)
 }
 
-/// Validates and decodes a linear PCM (`audio_format == 1`) or 32-bit IEEE float
-/// (`audio_format == 3`) RIFF/WAVE audio container via `hound 3.5`.
-pub fn decode_wav_pcm(
+/// Validates RIFF/WAVE framing and extracts [`WavHeader`] metadata without opening
+/// `hound::WavReader` or allocating PCM sample buffers.
+pub(crate) fn parse_wav_header(
     bytes: &[u8],
     limits: ConversionLimits,
-) -> Result<ParsedWav, ConversionError> {
+) -> Result<WavHeader, ConversionError> {
+    let (header, _riff_end) = parse_wav_header_with_riff_end(bytes, limits)?;
+    Ok(header)
+}
+
+fn parse_wav_header_with_riff_end(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<(WavHeader, usize), ConversionError> {
     let limits = limits.sanitized();
     if bytes.len() > limits.max_input_bytes {
         return Err(ConversionError::InputTooLarge {
@@ -182,10 +190,10 @@ pub fn decode_wav_pcm(
     }
 
     // Pre-validate RIFF chunk framing, block_align, and byte_rate consistency so corrupt headers
-    // are rejected strictly before hound reads samples.
+    // are rejected strictly without allocating or decoding sample payloads.
     let mut offset = 12usize;
-    let mut saw_fmt = false;
-    let mut saw_data = false;
+    let mut parsed_fmt: Option<(u16, u16, u32, u32, u16, u16)> = None;
+    let mut data_len: Option<usize> = None;
     while offset < riff_end {
         if offset.saturating_add(8) > riff_end {
             return Err(ConversionError::MalformedInput(
@@ -241,7 +249,14 @@ pub fn decode_wav_pcm(
                     "WAV byte_rate {byte_rate} does not match expected {expected_byte_rate}"
                 )));
             }
-            saw_fmt = true;
+            parsed_fmt = Some((
+                effective_audio_format,
+                channels,
+                sample_rate,
+                byte_rate,
+                block_align,
+                bits_per_sample,
+            ));
         } else if chunk_id == b"data" {
             if chunk_len > limits.max_output_bytes {
                 return Err(ConversionError::OutputTooLarge {
@@ -249,21 +264,45 @@ pub fn decode_wav_pcm(
                     max: limits.max_output_bytes,
                 });
             }
-            saw_data = true;
+            data_len = Some(chunk_len);
         }
         offset = data_end.saturating_add(chunk_len & 1).min(riff_end);
     }
 
-    if !saw_fmt {
-        return Err(ConversionError::MalformedInput(
-            "WAV missing fmt chunk".to_owned(),
-        ));
+    let (audio_format, channels, sample_rate, byte_rate, block_align, bits_per_sample) = parsed_fmt
+        .ok_or_else(|| ConversionError::MalformedInput("WAV missing fmt chunk".to_owned()))?;
+    let data_len = data_len
+        .ok_or_else(|| ConversionError::MalformedInput("WAV missing data chunk".to_owned()))?;
+    if !data_len.is_multiple_of(usize::from(block_align)) {
+        return Err(ConversionError::MalformedInput(format!(
+            "WAV data length {data_len} is not aligned to block_align {block_align}"
+        )));
     }
-    if !saw_data {
-        return Err(ConversionError::MalformedInput(
-            "WAV missing data chunk".to_owned(),
-        ));
-    }
+    let data_bytes = u32::try_from(data_len)
+        .map_err(|_| ConversionError::MalformedInput("WAV data size exceeds u32".to_owned()))?;
+
+    Ok((
+        WavHeader {
+            audio_format,
+            channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            bits_per_sample,
+            data_bytes,
+        },
+        riff_end,
+    ))
+}
+
+/// Validates and decodes a linear PCM (`audio_format == 1`) or 32-bit IEEE float
+/// (`audio_format == 3`) RIFF/WAVE audio container via `hound 3.5`.
+pub fn decode_wav_pcm(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<ParsedWav, ConversionError> {
+    let limits = limits.sanitized();
+    let (_header, riff_end) = parse_wav_header_with_riff_end(bytes, limits)?;
 
     let mut reader = hound::WavReader::new(Cursor::new(&bytes[..riff_end]))
         .map_err(|e| ConversionError::MalformedInput(format!("WAV decode failed: {e}")))?;
@@ -555,10 +594,15 @@ pub(super) fn encode_pfs1(
     Ok(out)
 }
 
-pub(super) fn decode_avi_png(
-    bytes: &[u8],
-    limits: ConversionLimits,
-) -> Result<ParsedFrameContainer, ConversionError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AviPngHeader {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: u8,
+    pub(crate) frame_count: u32,
+}
+
+fn parse_avi_riff_end(bytes: &[u8]) -> Result<usize, ConversionError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"AVI " {
         return Err(ConversionError::MalformedInput(
             "invalid RIFF/AVI header magic".to_owned(),
@@ -573,6 +617,83 @@ pub(super) fn decode_avi_png(
             "AVI RIFF size exceeds payload length".to_owned(),
         ));
     }
+    Ok(riff_end)
+}
+
+pub(crate) fn inspect_avi_png_header(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<AviPngHeader, ConversionError> {
+    let limits = limits.sanitized();
+    let riff_end = parse_avi_riff_end(bytes)?;
+
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut fps: u8 = 1;
+    let mut saw_mpng = false;
+    let mut frame_count: usize = 0;
+
+    let mut pos = 12usize;
+    while pos < riff_end {
+        if pos.saturating_add(8) > riff_end {
+            return Err(ConversionError::MalformedInput(
+                "truncated AVI top-level chunk".to_owned(),
+            ));
+        }
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_len = read_u32_le(bytes, pos + 4)? as usize;
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| ConversionError::MalformedInput("AVI chunk size overflow".to_owned()))?;
+        if data_end > riff_end {
+            return Err(ConversionError::MalformedInput(
+                "AVI chunk extends past RIFF boundary".to_owned(),
+            ));
+        }
+        if fourcc == b"LIST" && chunk_len >= 4 {
+            let list_type = &bytes[data_start..data_start + 4];
+            if list_type == b"hdrl" {
+                parse_avi_hdrl(
+                    &bytes[data_start + 4..data_end],
+                    &mut width,
+                    &mut height,
+                    &mut fps,
+                    &mut saw_mpng,
+                )?;
+            } else if list_type == b"movi" {
+                count_avi_movi_frames(&bytes[data_start + 4..data_end], limits, &mut frame_count)?;
+            }
+        }
+        pos = data_end.saturating_add(chunk_len & 1).min(riff_end);
+    }
+
+    if !saw_mpng {
+        return Err(ConversionError::MalformedInput(
+            "AVI container does not declare an MPNG video stream".to_owned(),
+        ));
+    }
+    let width = width.ok_or_else(|| {
+        ConversionError::MalformedInput("AVI container missing avih header".to_owned())
+    })?;
+    let height = height.ok_or_else(|| {
+        ConversionError::MalformedInput("AVI container missing avih header".to_owned())
+    })?;
+    validate_dimensions(width, height, limits.max_dimension)?;
+
+    Ok(AviPngHeader {
+        width,
+        height,
+        fps,
+        frame_count: u32::try_from(frame_count).unwrap_or(u32::MAX),
+    })
+}
+
+pub(super) fn decode_avi_png(
+    bytes: &[u8],
+    limits: ConversionLimits,
+) -> Result<ParsedFrameContainer, ConversionError> {
+    let riff_end = parse_avi_riff_end(bytes)?;
 
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
@@ -720,6 +841,48 @@ fn parse_avi_hdrl(
             }
         }
         pos = end.saturating_add(len & 1).min(hdrl.len());
+    }
+    Ok(())
+}
+
+fn count_avi_movi_frames(
+    movi: &[u8],
+    limits: ConversionLimits,
+    frame_count: &mut usize,
+) -> Result<(), ConversionError> {
+    let mut pos = 0usize;
+    while pos < movi.len() {
+        if pos.saturating_add(8) > movi.len() {
+            return Err(ConversionError::MalformedInput(
+                "truncated AVI movi chunk".to_owned(),
+            ));
+        }
+        let id = &movi[pos..pos + 4];
+        let len = read_u32_le(movi, pos + 4)? as usize;
+        let start = pos + 8;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| ConversionError::MalformedInput("AVI movi chunk overflow".to_owned()))?;
+        if end > movi.len() {
+            return Err(ConversionError::MalformedInput(
+                "AVI movi chunk extends past boundary".to_owned(),
+            ));
+        }
+        if id == b"00dc" {
+            if *frame_count >= limits.max_frames {
+                return Err(ConversionError::FrameLimitExceeded {
+                    actual: frame_count.saturating_add(1),
+                    max: limits.max_frames,
+                });
+            }
+            if !movi[start..end].starts_with(&PNG_SIGNATURE) {
+                return Err(ConversionError::MalformedInput(
+                    "AVI 00dc frame does not start with PNG signature".to_owned(),
+                ));
+            }
+            *frame_count += 1;
+        }
+        pos = end.saturating_add(len & 1).min(movi.len());
     }
     Ok(())
 }

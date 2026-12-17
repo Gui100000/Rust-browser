@@ -505,15 +505,38 @@ impl DocumentNormalizer for UniversalNormalizer {
             .unwrap_or(mime_type)
             .trim()
             .to_ascii_lowercase();
-        HtmlNormalizer.supports_mime(&lower)
+        if HtmlNormalizer.supports_mime(&lower)
             || PlainTextNormalizer.supports_mime(&lower)
-            || lower.starts_with("audio/")
             || lower.starts_with("video/")
-            || lower == "text/csv"
-            || lower == "application/pdf"
+        {
+            return true;
+        }
+
+        #[cfg(feature = "media")]
+        if lower.starts_with("audio/") {
+            return true;
+        }
+
+        #[cfg(not(feature = "media"))]
+        if matches!(lower.as_str(), "audio/wav" | "audio/x-wav" | "audio/wave") {
+            return true;
+        }
+
+        #[cfg(feature = "pdf")]
+        if lower == "application/pdf" {
+            return true;
+        }
+
+        #[cfg(feature = "documents")]
+        if lower == "text/csv"
             || lower.contains("officedocument")
             || lower == "application/rtf"
             || lower == "application/epub+zip"
+        {
+            return true;
+        }
+
+        false
     }
 
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
@@ -816,6 +839,80 @@ mod tests {
                 normalizer.normalize_bytes(bad_uri, None, "text/plain", b"hi"),
                 Err(NormalizerError::InvalidSourceUri(_))
             ));
+        }
+    }
+
+    #[test]
+    fn supports_mime_matches_cargo_features() {
+        let normalizer = UniversalNormalizer::default();
+
+        // Always supported across --no-default-features and --all-features.
+        for mime in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "text/plain",
+            "text/markdown",
+            "video/mp4",
+            "video/webm",
+            "audio/wav",
+            "audio/x-wav",
+            "audio/wave",
+            "AUDIO/WAV; codecs=1",
+        ] {
+            assert!(
+                normalizer.supports_mime(mime),
+                "{mime} should always be supported"
+            );
+        }
+
+        // Gated on `feature = "media"`.
+        for mime in ["audio/mpeg", "audio/flac", "audio/ogg", "audio/aac"] {
+            assert_eq!(
+                normalizer.supports_mime(mime),
+                cfg!(feature = "media"),
+                "{mime} support must match feature = \"media\""
+            );
+        }
+
+        // Gated on `feature = "pdf"`.
+        for mime in ["application/pdf", "application/pdf; version=1.7"] {
+            assert_eq!(
+                normalizer.supports_mime(mime),
+                cfg!(feature = "pdf"),
+                "{mime} support must match feature = \"pdf\""
+            );
+        }
+
+        // Gated on `feature = "documents"`.
+        for mime in [
+            "text/csv",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/rtf",
+            "application/epub+zip",
+        ] {
+            assert_eq!(
+                normalizer.supports_mime(mime),
+                cfg!(feature = "documents"),
+                "{mime} support must match feature = \"documents\""
+            );
+        }
+
+        // Never supported.
+        assert!(!normalizer.supports_mime("application/octet-stream"));
+        assert!(!normalizer.supports_mime("image/png"));
+
+        // Preserve existing error contract: compressed audio without `media` still yields ConversionFailed.
+        #[cfg(not(feature = "media"))]
+        {
+            let err = normalizer
+                .normalize_bytes(
+                    "https://example.org/track.flac",
+                    Some("track.flac"),
+                    "audio/flac",
+                    b"fLaC\x00\x00\x00\x22",
+                )
+                .expect_err("compressed audio without media feature must fail closed");
+            assert!(matches!(err, NormalizerError::ConversionFailed(_)));
         }
     }
 }

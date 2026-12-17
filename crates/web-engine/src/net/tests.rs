@@ -1810,3 +1810,194 @@ fn cross_origin_302_and_307_redirects_strip_api_keys_and_custom_headers_while_pr
     handle_a.join().expect("server A finished");
     handle_b.join().expect("server B finished");
 }
+
+#[test]
+fn http1_codec_skips_1xx_interim_responses_and_enforces_cap_and_101_terminal() {
+    use super::HttpMethod;
+    use super::codec::{MAX_INTERIM_RESPONSES, read_http1_response};
+
+    let limits = HttpFetchLimits::default();
+    let url = "http://example.org/early";
+
+    // 1. Single 103 Early Hints before 200 OK.
+    let wire_103 = b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; as=style\r\n\r\n\
+                     HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 11\r\n\r\nhello world";
+    let (head, body) = read_http1_response(&wire_103[..], HttpMethod::Get, url, &limits)
+        .expect("103 Early Hints followed by 200 OK must succeed");
+    assert_eq!(head.status_code, 200);
+    assert_eq!(body, b"hello world");
+
+    // 2. Multiple 1xx interim heads (100 Continue + 103 Early Hints) before 200 OK.
+    let wire_multi = b"HTTP/1.1 100 Continue\r\n\r\n\
+                       HTTP/1.1 103 Early Hints\r\nLink: </a.js>; rel=preload\r\n\r\n\
+                       HTTP/1.1 103 Early Hints\r\nLink: </b.css>; rel=preload\r\n\r\n\
+                       HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let (head, body) = read_http1_response(&wire_multi[..], HttpMethod::Get, url, &limits)
+        .expect("multiple 1xx heads before 200 OK must succeed");
+    assert_eq!(head.status_code, 200);
+    assert_eq!(body, b"ok");
+
+    // 3. Exactly MAX_INTERIM_RESPONSES interim heads before 200 OK succeeds.
+    let mut wire_at_cap = Vec::new();
+    for _ in 0..MAX_INTERIM_RESPONSES {
+        wire_at_cap
+            .extend_from_slice(b"HTTP/1.1 103 Early Hints\r\nLink: </x.css>; rel=preload\r\n\r\n");
+    }
+    wire_at_cap.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ncap");
+    let (head, body) = read_http1_response(&wire_at_cap[..], HttpMethod::Get, url, &limits)
+        .expect("MAX_INTERIM_RESPONSES interim heads must be accepted");
+    assert_eq!(head.status_code, 200);
+    assert_eq!(body, b"cap");
+
+    // 4. Exceeding MAX_INTERIM_RESPONSES fails closed with ProtocolError.
+    let mut wire_over_cap = Vec::new();
+    for _ in 0..=MAX_INTERIM_RESPONSES {
+        wire_over_cap.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n\r\n");
+    }
+    wire_over_cap.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    let err = read_http1_response(&wire_over_cap[..], HttpMethod::Get, url, &limits)
+        .expect_err("exceeding MAX_INTERIM_RESPONSES must fail closed");
+    assert!(
+        matches!(err, HttpFetchError::ProtocolError { .. }),
+        "expected ProtocolError for interim cap overflow, got {err:?}"
+    );
+
+    // 5. Peer closing stream immediately after 1xx fails closed with ProtocolError.
+    let wire_eof_after_1xx = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
+    let err = read_http1_response(&wire_eof_after_1xx[..], HttpMethod::Get, url, &limits)
+        .expect_err("EOF after 1xx without final response must fail closed");
+    assert!(
+        matches!(err, HttpFetchError::ProtocolError { .. }),
+        "expected ProtocolError for EOF after 1xx, got {err:?}"
+    );
+
+    // 6. 101 Switching Protocols remains terminal with an empty body (does not loop).
+    let wire_101 =
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\
+                     subprotocol-frame-bytes";
+    let (head, body) = read_http1_response(&wire_101[..], HttpMethod::Get, url, &limits)
+        .expect("101 Switching Protocols must return terminally");
+    assert_eq!(head.status_code, 101);
+    assert_eq!(
+        head.headers.get("upgrade").map(String::as_str),
+        Some("websocket")
+    );
+    assert!(body.is_empty());
+
+    // 7. HEAD, 204 No Content, and 304 Not Modified after 1xx return empty bodies.
+    let wire_head_after_1xx = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n\
+          HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nContent-Encoding: gzip\r\n\r\n";
+    let (head, body) =
+        read_http1_response(&wire_head_after_1xx[..], HttpMethod::Head, url, &limits)
+            .expect("HEAD after 103 must succeed without reading body");
+    assert_eq!(head.status_code, 200);
+    assert!(body.is_empty());
+
+    for (status_line, expected_code) in [
+        ("HTTP/1.1 204 No Content", 204u16),
+        ("HTTP/1.1 304 Not Modified", 304u16),
+    ] {
+        let wire =
+            format!("HTTP/1.1 100 Continue\r\n\r\n{status_line}\r\nContent-Encoding: gzip\r\n\r\n");
+        let (head, body) = read_http1_response(wire.as_bytes(), HttpMethod::Get, url, &limits)
+            .expect("204/304 after 100 must succeed with empty body");
+        assert_eq!(head.status_code, expected_code);
+        assert!(body.is_empty());
+    }
+}
+
+#[test]
+fn http1_codec_skips_decompression_for_empty_compressed_bodies() {
+    use super::HttpMethod;
+    use super::codec::read_http1_response;
+
+    let limits = HttpFetchLimits::default();
+    let url = "http://example.org/redirect";
+
+    let encodings: &[&str] = &[
+        "gzip",
+        "deflate",
+        #[cfg(feature = "net")]
+        "br",
+    ];
+
+    for &enc in encodings {
+        // 1. Content-Length: 0 on 301 redirect.
+        let wire_cl0 = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: /dest\r\nContent-Encoding: {enc}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (head, body) = read_http1_response(wire_cl0.as_bytes(), HttpMethod::Get, url, &limits)
+            .unwrap_or_else(|e| panic!("CL=0 {enc} failed: {e}"));
+        assert_eq!(head.status_code, 301);
+        assert!(body.is_empty());
+
+        // 2. Empty chunked (0\r\n\r\n) on 302 redirect.
+        let wire_chunked = format!(
+            "HTTP/1.1 302 Found\r\nLocation: /dest\r\nContent-Encoding: {enc}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        );
+        let (head, body) =
+            read_http1_response(wire_chunked.as_bytes(), HttpMethod::Get, url, &limits)
+                .unwrap_or_else(|e| panic!("chunked empty {enc} failed: {e}"));
+        assert_eq!(head.status_code, 302);
+        assert!(body.is_empty());
+
+        // 3. EOF zero-byte body (no Content-Length or Transfer-Encoding) on 302 redirect.
+        let wire_eof =
+            format!("HTTP/1.1 302 Found\r\nLocation: /dest\r\nContent-Encoding: {enc}\r\n\r\n");
+        let (head, body) = read_http1_response(wire_eof.as_bytes(), HttpMethod::Get, url, &limits)
+            .unwrap_or_else(|e| panic!("EOF empty {enc} failed: {e}"));
+        assert_eq!(head.status_code, 302);
+        assert!(body.is_empty());
+    }
+}
+
+#[test]
+fn loopback_fetcher_handles_103_early_hints_and_empty_compressed_redirects() {
+    let encodings: &[(&str, &str)] = &[
+        ("/r301-gzip", "gzip"),
+        ("/r302-deflate", "deflate"),
+        #[cfg(feature = "net")]
+        ("/r301-br", "br"),
+    ];
+    // 1 request for /early + 2 requests (redirect + /final) per encoding.
+    let total_requests = 1 + encodings.len() * 2;
+
+    let (base_url, handle) = spawn_mock_server(total_requests, |req| {
+        let first_line = req.lines().next().unwrap_or("");
+        if first_line.starts_with("GET /early ") {
+            b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload; as=style\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\nearly-done"
+                .to_vec()
+        } else if first_line.starts_with("GET /r301-gzip ") {
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /final\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n"
+                .to_vec()
+        } else if first_line.starts_with("GET /r302-deflate ") {
+            b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+                .to_vec()
+        } else if first_line.starts_with("GET /r301-br ") {
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /final\r\nContent-Encoding: br\r\n\r\n"
+                .to_vec()
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nredirect-ok"
+                .to_vec()
+        }
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+
+    let early_resp = fetcher
+        .get(&format!("{base_url}/early"))
+        .expect("103 Early Hints before 200 OK should succeed over loopback");
+    assert_eq!(early_resp.metadata.status_code, 200);
+    assert_eq!(early_resp.decode_body_text(), "early-done");
+
+    for &(path, enc) in encodings {
+        let resp = fetcher
+            .get(&format!("{base_url}{path}"))
+            .unwrap_or_else(|e| panic!("empty {enc} redirect at {path} should succeed: {e}"));
+        assert_eq!(resp.metadata.status_code, 200);
+        assert_eq!(resp.decode_body_text(), "redirect-ok");
+    }
+
+    handle.join().expect("server thread finished");
+}

@@ -163,6 +163,10 @@ pub(crate) fn write_http1_request<W: Write>(
     Ok(())
 }
 
+/// Maximum number of `1xx` interim informational response heads (excluding `101 Switching
+/// Protocols`) skipped before failing closed to prevent unbounded interim-header floods.
+pub(crate) const MAX_INTERIM_RESPONSES: usize = 8;
+
 /// Reads and parses an HTTP/1.1 response head and bounded, optionally decompressed body.
 pub(crate) fn read_http1_response<R: Read>(
     reader: R,
@@ -171,11 +175,28 @@ pub(crate) fn read_http1_response<R: Read>(
     limits: &HttpFetchLimits,
 ) -> Result<(ParsedResponseHead, Vec<u8>), HttpFetchError> {
     let mut buf_reader = BufReader::new(reader);
-    let head = read_response_head(&mut buf_reader, redacted_url, limits)?;
+    let mut interim_count = 0usize;
+    let head = loop {
+        let parsed = read_response_head(&mut buf_reader, redacted_url, limits)?;
+        if (100..200).contains(&parsed.status_code) && parsed.status_code != 101 {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err(HttpFetchError::ProtocolError {
+                    redacted_url: redacted_url.to_owned(),
+                    reason: format!(
+                        "exceeded maximum interim 1xx responses ({MAX_INTERIM_RESPONSES})"
+                    ),
+                });
+            }
+            continue;
+        }
+        break parsed;
+    };
 
-    // Responses to HEAD, 1xx, 204 No Content, and 304 Not Modified carry no message body.
+    // Responses to HEAD, 101 Switching Protocols, 204 No Content, and 304 Not Modified carry no
+    // HTTP/1.1 message body.
     let no_body = method == HttpMethod::Head
-        || (100..200).contains(&head.status_code)
+        || head.status_code == 101
         || head.status_code == 204
         || head.status_code == 304;
 
@@ -203,9 +224,15 @@ pub(crate) fn read_http1_response<R: Read>(
         read_eof_bounded(&mut buf_reader, redacted_url, limits.max_body_bytes)?
     };
 
-    let body = match head.headers.get("content-encoding") {
-        Some(enc) => decode_content_encoding(&raw_body, enc, redacted_url, limits.max_body_bytes)?,
-        None => raw_body,
+    let body = if raw_body.is_empty() {
+        raw_body
+    } else {
+        match head.headers.get("content-encoding") {
+            Some(enc) => {
+                decode_content_encoding(&raw_body, enc, redacted_url, limits.max_body_bytes)?
+            }
+            None => raw_body,
+        }
     };
 
     Ok((head, body))

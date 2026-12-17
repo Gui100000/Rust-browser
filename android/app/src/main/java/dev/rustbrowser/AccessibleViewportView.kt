@@ -10,8 +10,11 @@ import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.widget.OverScroller
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -38,7 +41,9 @@ class AccessibleViewportView(
     private val bridge: BrowserFfiBridge,
     private val ffiExecutor: ExecutorService,
     private val onActionDispatched: (outcomeJson: String?) -> Unit,
-    private val onViewportScrolled: (deltaYDp: Float) -> Unit = {},
+    private val onViewportScrolled: (deltaXDp: Float, deltaYDp: Float) -> Unit = { _, _ -> },
+    private val onViewportZoomed: (zoomFactor: Float, focusXDp: Float, focusYDp: Float) -> Unit = { _, _, _ -> },
+    private val onViewportTapped: (xDp: Float, yDp: Float) -> Unit = { _, _ -> },
     private val onViewportResized: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> }
 ) : View(context) {
 
@@ -92,20 +97,86 @@ class AccessibleViewportView(
     private var isLoadingPage: Boolean = false
     private var overlayErrorMessage: String? = null
 
-    private val touchSlopPx: Int = ViewConfiguration.get(context).scaledTouchSlop
+    private val viewConfig: ViewConfiguration = ViewConfiguration.get(context)
+    private val touchSlopPx: Int = viewConfig.scaledTouchSlop
+    private val minFlingVelocityPx: Int = viewConfig.scaledMinimumFlingVelocity
+    private val maxFlingVelocityPx: Int = viewConfig.scaledMaximumFlingVelocity
+    private val flingScroller = OverScroller(context)
+    private var velocityTracker: VelocityTracker? = null
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var downX: Float = 0f
     private var downY: Float = 0f
+    private var lastTouchX: Float = 0f
     private var lastTouchY: Float = 0f
     private var isDraggingScroll: Boolean = false
+    private var isFlinging: Boolean = false
+    private var lastFlingX: Int = 0
+    private var lastFlingY: Int = 0
+    private var suppressTapUntilUp: Boolean = false
+    private var currentViewportZoom: Float = 1.0f
+    private var pendingScrollDeltaXDp: Float = 0f
     private var pendingScrollDeltaYDp: Float = 0f
     private var scrollFlushScheduled: Boolean = false
     private val scrollFlushRunnable = Runnable {
         scrollFlushScheduled = false
-        val delta = pendingScrollDeltaYDp
+        val dx = pendingScrollDeltaXDp
+        val dy = pendingScrollDeltaYDp
+        pendingScrollDeltaXDp = 0f
         pendingScrollDeltaYDp = 0f
-        if (delta != 0f && delta.isFinite()) {
-            onViewportScrolled(delta)
+        if ((dx != 0f || dy != 0f) && dx.isFinite() && dy.isFinite()) {
+            onViewportScrolled(dx, dy)
         }
     }
+    private val flingRunnable = object : Runnable {
+        override fun run() {
+            if (!isFlinging) return
+            if (flingScroller.computeScrollOffset()) {
+                val curX = flingScroller.currX
+                val curY = flingScroller.currY
+                val dxPx = curX - lastFlingX
+                val dyPx = curY - lastFlingY
+                lastFlingX = curX
+                lastFlingY = curY
+                if (dxPx != 0 || dyPx != 0) {
+                    val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                    val deltas = computeScrollDeltasDp(dxPx.toFloat(), dyPx.toFloat(), density)
+                    if (deltas != null) {
+                        onViewportScrolled(deltas.first, deltas.second)
+                    }
+                }
+                if (!flingScroller.isFinished) {
+                    postOnAnimation(this)
+                } else {
+                    isFlinging = false
+                }
+            } else {
+                isFlinging = false
+            }
+        }
+    }
+    private val scaleGestureDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                stopFling()
+                suppressTapUntilUp = true
+                isDraggingScroll = false
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val nextZoom = computePinchZoomStep(currentViewportZoom, detector.scaleFactor)
+                    ?: return false
+                if (abs(nextZoom - currentViewportZoom) < 0.001f) {
+                    return true
+                }
+                currentViewportZoom = nextZoom
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                onViewportZoomed(nextZoom, detector.focusX / density, detector.focusY / density)
+                return true
+            }
+        }
+    )
 
     private val destRect = Rect()
     private val cardRect = RectF()
@@ -691,9 +762,32 @@ class AccessibleViewportView(
         }
     }
 
+    /**
+     * Synchronizes the gesture detector's current zoom factor with the native engine's clamped zoom.
+     */
+    fun setViewportZoom(zoomFactor: Float) {
+        currentViewportZoom = clampViewportZoom(zoomFactor)
+    }
+
+    private fun stopFling() {
+        if (isFlinging || !flingScroller.isFinished) {
+            flingScroller.forceFinished(true)
+        }
+        removeCallbacks(flingRunnable)
+        isFlinging = false
+    }
+
+    private fun recycleVelocityTracker() {
+        velocityTracker?.recycle()
+        velocityTracker = null
+    }
+
     override fun onDetachedFromWindow() {
+        stopFling()
+        recycleVelocityTracker()
         removeCallbacks(scrollFlushRunnable)
         scrollFlushScheduled = false
+        pendingScrollDeltaXDp = 0f
         pendingScrollDeltaYDp = 0f
         renderedBitmap?.recycle()
         renderedBitmap = null
@@ -702,45 +796,130 @@ class AccessibleViewportView(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        scaleGestureDetector.onTouchEvent(event)
+        if (event.pointerCount > 1) {
+            suppressTapUntilUp = true
+            stopFling()
+        }
+
+        if (velocityTracker == null && event.actionMasked != MotionEvent.ACTION_CANCEL) {
+            velocityTracker = VelocityTracker.obtain()
+        }
+        velocityTracker?.addMovement(event)
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                stopFling()
+                activePointerId = event.getPointerId(0)
+                downX = event.x
                 downY = event.y
+                lastTouchX = event.x
                 lastTouchY = event.y
                 isDraggingScroll = false
+                suppressTapUntilUp = false
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                stopFling()
+                suppressTapUntilUp = true
+                isDraggingScroll = false
+            }
             MotionEvent.ACTION_MOVE -> {
-                val totalDy = abs(event.y - downY)
-                if (!isDraggingScroll && totalDy > touchSlopPx) {
-                    isDraggingScroll = true
-                }
-                if (isDraggingScroll) {
-                    val deltaYPx = lastTouchY - event.y
-                    if (abs(deltaYPx) >= 1f) {
-                        pendingScrollDeltaYDp += deltaYPx / density
-                        lastTouchY = event.y
-                        if (!scrollFlushScheduled) {
-                            scrollFlushScheduled = true
-                            postOnAnimation(scrollFlushRunnable)
+                if (!scaleGestureDetector.isInProgress && event.pointerCount == 1) {
+                    val pointerIndex = event.findPointerIndex(activePointerId)
+                    if (pointerIndex >= 0) {
+                        val x = event.getX(pointerIndex)
+                        val y = event.getY(pointerIndex)
+                        if (!isDraggingScroll &&
+                            (abs(x - downX) > touchSlopPx || abs(y - downY) > touchSlopPx)
+                        ) {
+                            isDraggingScroll = true
+                        }
+                        if (isDraggingScroll) {
+                            val deltaXPx = lastTouchX - x
+                            val deltaYPx = lastTouchY - y
+                            if (abs(deltaXPx) >= 1f || abs(deltaYPx) >= 1f) {
+                                val deltas = computeScrollDeltasDp(deltaXPx, deltaYPx, density)
+                                if (deltas != null) {
+                                    pendingScrollDeltaXDp += deltas.first
+                                    pendingScrollDeltaYDp += deltas.second
+                                    lastTouchX = x
+                                    lastTouchY = y
+                                    if (!scrollFlushScheduled) {
+                                        scrollFlushScheduled = true
+                                        postOnAnimation(scrollFlushRunnable)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                suppressTapUntilUp = true
+                val actionIndex = event.actionIndex
+                val pointerId = event.getPointerId(actionIndex)
+                if (pointerId == activePointerId && event.pointerCount > 1) {
+                    val newIndex = if (actionIndex == 0) 1 else 0
+                    activePointerId = event.getPointerId(newIndex)
+                    lastTouchX = event.getX(newIndex)
+                    lastTouchY = event.getY(newIndex)
+                }
+            }
             MotionEvent.ACTION_UP -> {
                 parent?.requestDisallowInterceptTouchEvent(false)
-                if (!isDraggingScroll) {
+                if (isDraggingScroll && !scaleGestureDetector.isInProgress && !suppressTapUntilUp) {
+                    val tracker = velocityTracker
+                    if (tracker != null && activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                        tracker.computeCurrentVelocity(1000, maxFlingVelocityPx.toFloat())
+                        val vx = tracker.getXVelocity(activePointerId)
+                        val vy = tracker.getYVelocity(activePointerId)
+                        val flingVel = computeFlingVelocityPx(
+                            vx,
+                            vy,
+                            minFlingVelocityPx,
+                            maxFlingVelocityPx
+                        )
+                        if (flingVel != null) {
+                            lastFlingX = 0
+                            lastFlingY = 0
+                            isFlinging = true
+                            flingScroller.fling(
+                                0,
+                                0,
+                                flingVel.first,
+                                flingVel.second,
+                                Int.MIN_VALUE / 2,
+                                Int.MAX_VALUE / 2,
+                                Int.MIN_VALUE / 2,
+                                Int.MAX_VALUE / 2
+                            )
+                            postOnAnimation(flingRunnable)
+                        }
+                    }
+                } else if (shouldDispatchTap(
+                        isDraggingScroll = isDraggingScroll,
+                        isScaling = scaleGestureDetector.isInProgress,
+                        suppressTapUntilUp = suppressTapUntilUp
+                    )
+                ) {
                     val tapX = event.x / density
                     val tapY = event.y / density
-                    dispatchOnFfiThread {
-                        bridge.dispatchTouchTap(tapX, tapY, 0)
-                    }
+                    onViewportTapped(tapX, tapY)
                     performClick()
                 }
                 isDraggingScroll = false
+                suppressTapUntilUp = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                recycleVelocityTracker()
             }
             MotionEvent.ACTION_CANCEL -> {
                 parent?.requestDisallowInterceptTouchEvent(false)
+                stopFling()
                 isDraggingScroll = false
+                suppressTapUntilUp = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                recycleVelocityTracker()
             }
         }
         return true
@@ -1035,7 +1214,7 @@ class AccessibleViewportView(
                         if (!scrollCaps.canScrollForward) {
                             false
                         } else {
-                            onViewportScrolled(pageStepDp)
+                            onViewportScrolled(0f, pageStepDp)
                             sendHostScrollEvent()
                             true
                         }
@@ -1044,7 +1223,7 @@ class AccessibleViewportView(
                         if (!scrollCaps.canScrollBackward) {
                             false
                         } else {
-                            onViewportScrolled(-pageStepDp)
+                            onViewportScrolled(0f, -pageStepDp)
                             sendHostScrollEvent()
                             true
                         }
@@ -1172,6 +1351,63 @@ class AccessibleViewportView(
         private const val SAFETY_PROMPT_ACTION_BASE = 1_000L
         private const val TAB_NODE_BASE = 1_000_000L
         private const val VIEWPORT_NODE_ID_BASE = 1L shl 32
+
+        internal const val MIN_VIEWPORT_ZOOM = 0.5f
+        internal const val MAX_VIEWPORT_ZOOM = 4.0f
+
+        internal fun clampViewportZoom(zoom: Float): Float =
+            if (zoom.isFinite() && zoom > 0f) {
+                zoom.coerceIn(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+            } else {
+                1.0f
+            }
+
+        internal fun computePinchZoomStep(currentZoom: Float, scaleFactor: Float): Float? {
+            if (!scaleFactor.isFinite() || scaleFactor <= 0f) return null
+            val base = clampViewportZoom(currentZoom)
+            return (base * scaleFactor).coerceIn(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+        }
+
+        internal fun computeScrollDeltasDp(
+            deltaXPx: Float,
+            deltaYPx: Float,
+            density: Float
+        ): Pair<Float, Float>? {
+            if (!deltaXPx.isFinite() || !deltaYPx.isFinite()) return null
+            val safeDensity = if (density.isFinite() && density >= 1f) density else 1f
+            val dxDp = deltaXPx / safeDensity
+            val dyDp = deltaYPx / safeDensity
+            if (dxDp == 0f && dyDp == 0f) return null
+            return dxDp to dyDp
+        }
+
+        internal fun computeFlingVelocityPx(
+            velocityXPx: Float,
+            velocityYPx: Float,
+            minVelocityPx: Int,
+            maxVelocityPx: Int
+        ): Pair<Int, Int>? {
+            if (!velocityXPx.isFinite() || !velocityYPx.isFinite()) return null
+            val minV = minVelocityPx.coerceAtLeast(1).toFloat()
+            val maxV = maxVelocityPx.coerceAtLeast(minVelocityPx.coerceAtLeast(1)).toFloat()
+            val vx = if (abs(velocityXPx) >= minV) {
+                (-velocityXPx).coerceIn(-maxV, maxV).roundToInt()
+            } else {
+                0
+            }
+            val vy = if (abs(velocityYPx) >= minV) {
+                (-velocityYPx).coerceIn(-maxV, maxV).roundToInt()
+            } else {
+                0
+            }
+            return if (vx == 0 && vy == 0) null else vx to vy
+        }
+
+        internal fun shouldDispatchTap(
+            isDraggingScroll: Boolean,
+            isScaling: Boolean,
+            suppressTapUntilUp: Boolean
+        ): Boolean = !isDraggingScroll && !isScaling && !suppressTapUntilUp
 
         internal data class ScrollCapabilities(
             val isScrollable: Boolean,

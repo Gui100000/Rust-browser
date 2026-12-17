@@ -8,6 +8,7 @@ mod async_adapter;
 mod mock;
 pub(crate) mod policy;
 mod pure_rust;
+mod pure_rust_viewport;
 
 #[cfg(test)]
 mod tests;
@@ -664,17 +665,30 @@ fn build_set_of_mark_overlay(
     }
 }
 
+/// Minimum supported viewport zoom factor (50%).
+pub const MIN_VIEWPORT_ZOOM: f32 = 0.5;
+
+/// Maximum supported viewport zoom factor (400%).
+pub const MAX_VIEWPORT_ZOOM: f32 = 4.0;
+
 /// Computes maximum `(max_scroll_x, max_scroll_y)` scroll extents in logical CSS pixels for
-/// `graph` relative to `(viewport_width, viewport_height)`.
-pub(super) fn compute_max_scroll_offset(
+/// `graph` relative to `(viewport_width, viewport_height)` at `viewport_zoom`.
+pub(super) fn compute_max_scroll_offset_with_zoom(
     graph: &SemanticGraph,
     viewport_width: u32,
     viewport_height: u32,
+    viewport_zoom: f32,
 ) -> (f32, f32) {
+    let zoom = if viewport_zoom.is_finite() && viewport_zoom > 0.0 {
+        viewport_zoom.clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    } else {
+        1.0
+    };
     let (mut max_right, mut max_bottom) = (viewport_width as f32, viewport_height as f32);
     for node in graph.nodes.values() {
         if let Some(bbox) = node.bounds {
-            let (right, bottom) = (bbox.x + bbox.width, bbox.y + bbox.height);
+            let right = (bbox.x + bbox.width) * zoom;
+            let bottom = (bbox.y + bbox.height) * zoom;
             if right.is_finite() && right > max_right {
                 max_right = right;
             }
@@ -687,4 +701,24 @@ pub(super) fn compute_max_scroll_offset(
         (max_right - viewport_width as f32).max(0.0),
         (max_bottom - viewport_height as f32).max(0.0),
     )
+}
+
+/// Returns a cloned [`SemanticGraph`] whose node bounding boxes are scaled by `viewport_zoom`
+/// and translated by `(-scroll_x, -scroll_y)` for viewport rasterization.
+pub(super) fn transform_graph_for_viewport(
+    graph: &SemanticGraph,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
+) -> SemanticGraph {
+    let mut transformed = graph.clone();
+    for node in transformed.nodes.values_mut() {
+        if let Some(bbox) = node.bounds.as_mut() {
+            bbox.x = bbox.x * viewport_zoom - scroll_x;
+            bbox.y = bbox.y * viewport_zoom - scroll_y;
+            bbox.width *= viewport_zoom;
+            bbox.height *= viewport_zoom;
+        }
+    }
+    transformed
 }

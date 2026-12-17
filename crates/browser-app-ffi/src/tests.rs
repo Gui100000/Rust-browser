@@ -1272,3 +1272,110 @@ fn ffi_scroll_render_resize_and_media_preferences_resync_accessibility_snapshot(
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }
+
+#[test]
+fn viewport_zoom_ffi_clamps_validates_inputs_and_syncs_accessibility() {
+    use crate::{
+        browser_app_accessibility_snapshot_json, browser_app_scroll_viewport,
+        browser_app_set_viewport_zoom,
+    };
+
+    // Null handle rejected with NullPointer and out-param zeroed.
+    let mut applied: f32 = 9.0;
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(ptr::null_mut(), 2.0, &mut applied) },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(applied, 0.0);
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                360,
+                640,
+                2.0,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+
+    // Invalid non-finite and non-positive zoom values rejected with InvalidArgument.
+    for invalid in [0.0f32, -1.0f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        applied = 9.0;
+        assert_eq!(
+            unsafe { browser_app_set_viewport_zoom(handle, invalid, &mut applied) },
+            FfiStatus::InvalidArgument as i32
+        );
+        assert_eq!(applied, 0.0);
+    }
+
+    // Load a page with a button so we can verify scaled accessibility bounds and 2D scroll.
+    unsafe { &mut *handle }.app.web_engine_mut().load_html(
+        "https://zoom-ffi.example",
+        r#"<html><body><main style="width: 360px; height: 640px;">
+            <button style="width: 120px; height: 48px;">Action</button>
+        </main></body></html>"#,
+    );
+    unsafe { &mut *handle }.app.sync_viewport_accessibility();
+
+    // Clamping lower bound (0.1 -> 0.5) and upper bound (8.0 -> 4.0).
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(handle, 0.1, &mut applied) },
+        FfiStatus::Ok as i32
+    );
+    assert!((applied - 0.5).abs() < f32::EPSILON);
+
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(handle, 8.0, &mut applied) },
+        FfiStatus::Ok as i32
+    );
+    assert!((applied - 4.0).abs() < f32::EPSILON);
+
+    // Optional NULL out_zoom_factor succeeds cleanly.
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(handle, 2.0, ptr::null_mut()) },
+        FfiStatus::Ok as i32
+    );
+
+    // Horizontal scrolling works when zoomed to 2.0x.
+    let mut sx: f32 = 0.0;
+    let mut sy: f32 = 0.0;
+    assert_eq!(
+        unsafe { browser_app_scroll_viewport(handle, 50.0, 40.0, &mut sx, &mut sy) },
+        FfiStatus::Ok as i32
+    );
+    assert!(sx > 0.0);
+    assert!(sy > 0.0);
+
+    // Accessibility snapshot reflects updated zoomed scroll offsets.
+    let mut snap_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { browser_app_accessibility_snapshot_json(handle, &mut snap_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let snap_str = unsafe { CStr::from_ptr(snap_ptr) }
+        .to_str()
+        .expect("valid utf8 snapshot");
+    let snap: serde_json::Value = serde_json::from_str(snap_str).expect("valid snapshot json");
+    assert!(
+        snap["viewport_subtree"]["max_scroll_x"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
+    );
+    assert!(
+        snap["viewport_subtree"]["scroll_x"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
+    );
+    assert_eq!(
+        unsafe { browser_app_string_free(snap_ptr) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}

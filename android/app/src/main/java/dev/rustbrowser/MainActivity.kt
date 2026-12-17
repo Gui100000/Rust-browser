@@ -20,6 +20,8 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ExecutorService
@@ -63,9 +65,19 @@ class MainActivity : Activity() {
     @Volatile
     private var viewportHeightDp: Int = 640
 
-    private val scrollLock = Any()
+    private val viewportMotionLock = Any()
+    private var pendingScrollDeltaXDp: Float = 0f
     private var pendingScrollDeltaYDp: Float = 0f
-    private var scrollTaskQueued: Boolean = false
+    private var pendingZoomFactor: Float? = null
+    private var pendingZoomFocusXDp: Float = 0f
+    private var pendingZoomFocusYDp: Float = 0f
+    private var viewportMotionTaskQueued: Boolean = false
+
+    @Volatile
+    private var currentViewportZoom: Float = 1.0f
+
+    private var predictiveBackCallback: OnBackInvokedCallback? = null
+    private lateinit var backNavigationController: BackNavigationController
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var topBar: LinearLayout
@@ -104,6 +116,7 @@ class MainActivity : Activity() {
         buildUi()
         setContentView(rootLayout)
         attachWindowInsetListener()
+        setupBackNavigation()
         applyModeChromeStyling(isAiMode = false)
 
         if (!initialized) {
@@ -133,6 +146,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (::backNavigationController.isInitialized) {
+            backNavigationController.onDestroy()
+        }
         if (!ffiExecutor.isShutdown) {
             try {
                 ffiExecutor.execute {
@@ -145,6 +161,49 @@ class MainActivity : Activity() {
             }
         }
         super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Android 13; kept for API 26-32 compatibility")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (::backNavigationController.isInitialized &&
+            backNavigationController.handleLegacyBackPressed()
+        ) {
+            return
+        }
+        super.onBackPressed()
+    }
+
+    private fun setupBackNavigation() {
+        val isApi33OrHigher = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        if (isApi33OrHigher) {
+            predictiveBackCallback = OnBackInvokedCallback {
+                backNavigationController.onPredictiveBackInvoked()
+            }
+        }
+        backNavigationController = BackNavigationController(
+            isApi33OrHigher = isApi33OrHigher,
+            registerCallback = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    predictiveBackCallback?.let { callback ->
+                        onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                            callback
+                        )
+                    }
+                }
+            },
+            unregisterCallback = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    predictiveBackCallback?.let { callback ->
+                        onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+                    }
+                }
+            },
+            onNavigateBack = {
+                performHistoryNavigation(forward = false)
+            }
+        )
     }
 
     private fun buildUi() {
@@ -281,8 +340,14 @@ class MainActivity : Activity() {
                 viewportSurface.announceFromOutcomeJson(outcomeJson)
                 scheduleViewportRefresh("Assistive action dispatched", showBanner = false)
             },
-            onViewportScrolled = { deltaYDp ->
-                handleViewportScroll(deltaYDp)
+            onViewportScrolled = { deltaXDp, deltaYDp ->
+                handleViewportScroll(deltaXDp, deltaYDp)
+            },
+            onViewportZoomed = { zoomFactor, focusXDp, focusYDp ->
+                handleViewportZoom(zoomFactor, focusXDp, focusYDp)
+            },
+            onViewportTapped = { xDp, yDp ->
+                handleViewportTap(xDp, yDp)
             },
             onViewportResized = { widthPx, heightPx ->
                 val density = resources.displayMetrics.density.coerceAtLeast(1f)
@@ -608,6 +673,7 @@ class MainActivity : Activity() {
     }
 
     private fun submitOmniboxInput(rawUrl: String) {
+        resetViewportZoomState()
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
         hideStatusBanner()
 
@@ -679,6 +745,7 @@ class MainActivity : Activity() {
     }
 
     private fun performHistoryNavigation(forward: Boolean) {
+        resetViewportZoomState()
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
         hideStatusBanner()
 
@@ -821,6 +888,7 @@ class MainActivity : Activity() {
     }
 
     private fun openNewTab(url: String) {
+        resetViewportZoomState()
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
         hideStatusBanner()
         urlInput.setText(url)
@@ -900,41 +968,131 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun handleViewportScroll(deltaYDp: Float) {
-        if (!deltaYDp.isFinite() || deltaYDp == 0f) return
-        val shouldSchedule = synchronized(scrollLock) {
+    private fun resetViewportZoomState() {
+        currentViewportZoom = 1.0f
+        if (::viewportSurface.isInitialized) {
+            viewportSurface.setViewportZoom(1.0f)
+        }
+    }
+
+    private fun handleViewportScroll(deltaXDp: Float, deltaYDp: Float) {
+        if (!deltaXDp.isFinite() || !deltaYDp.isFinite() || (deltaXDp == 0f && deltaYDp == 0f)) {
+            return
+        }
+        val shouldSchedule = synchronized(viewportMotionLock) {
+            pendingScrollDeltaXDp += deltaXDp
             pendingScrollDeltaYDp += deltaYDp
-            if (scrollTaskQueued) {
+            if (viewportMotionTaskQueued) {
                 false
             } else {
-                scrollTaskQueued = true
+                viewportMotionTaskQueued = true
                 true
             }
         }
-        if (!shouldSchedule) return
+        if (shouldSchedule) {
+            scheduleViewportMotionFlush()
+        }
+    }
 
-        val scheduled = runOnFfiThread {
-            val deltaToApply = synchronized(scrollLock) {
-                val delta = pendingScrollDeltaYDp
-                pendingScrollDeltaYDp = 0f
-                scrollTaskQueued = false
-                delta
+    private fun handleViewportZoom(zoomFactor: Float, focusXDp: Float, focusYDp: Float) {
+        if (!zoomFactor.isFinite() || zoomFactor <= 0f) return
+        val clamped = AccessibleViewportView.clampViewportZoom(zoomFactor)
+        val shouldSchedule = synchronized(viewportMotionLock) {
+            pendingZoomFactor = clamped
+            pendingZoomFocusXDp = if (focusXDp.isFinite()) focusXDp else 0f
+            pendingZoomFocusYDp = if (focusYDp.isFinite()) focusYDp else 0f
+            if (viewportMotionTaskQueued) {
+                false
+            } else {
+                viewportMotionTaskQueued = true
+                true
             }
-            if (deltaToApply == 0f || !deltaToApply.isFinite()) return@runOnFfiThread
-            val status = bridge.scrollViewport(deltaY = deltaToApply, deltaX = 0f)
-            if (status == BrowserFfiBridge.FFI_OK) {
+        }
+        if (shouldSchedule) {
+            scheduleViewportMotionFlush()
+        }
+    }
+
+    private fun scheduleViewportMotionFlush() {
+        val scheduled = runOnFfiThread {
+            var dx: Float
+            var dy: Float
+            var targetZoom: Float?
+            var focusX: Float
+            var focusY: Float
+            synchronized(viewportMotionLock) {
+                dx = pendingScrollDeltaXDp
+                dy = pendingScrollDeltaYDp
+                targetZoom = pendingZoomFactor
+                focusX = pendingZoomFocusXDp
+                focusY = pendingZoomFocusYDp
+                pendingScrollDeltaXDp = 0f
+                pendingScrollDeltaYDp = 0f
+                pendingZoomFactor = null
+                viewportMotionTaskQueued = false
+            }
+
+            var updated = false
+            val zoomRequest = targetZoom
+            if (zoomRequest != null) {
+                val previousZoom = currentViewportZoom
+                val appliedZoom = bridge.setViewportZoom(zoomRequest)
+                if (appliedZoom != null) {
+                    currentViewportZoom = appliedZoom
+                    updated = true
+                    if (previousZoom > 0f && focusX.isFinite() && focusY.isFinite()) {
+                        val ratioDelta = (appliedZoom / previousZoom) - 1f
+                        dx += focusX * ratioDelta
+                        dy += focusY * ratioDelta
+                    }
+                }
+            }
+
+            if ((dx != 0f || dy != 0f) && dx.isFinite() && dy.isFinite()) {
+                if (bridge.scrollViewport(deltaY = dy, deltaX = dx) == BrowserFfiBridge.FFI_OK) {
+                    updated = true
+                }
+            }
+
+            if (updated) {
                 val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
                 val a11ySnapshot = bridge.accessibilitySnapshotJson()
+                val syncedZoom = currentViewportZoom
                 postToUi {
+                    viewportSurface.setViewportZoom(syncedZoom)
                     viewportSurface.updateBitmapFrame(frame)
                     viewportSurface.refreshAccessibilitySnapshot(a11ySnapshot)
                 }
             }
         }
         if (!scheduled) {
-            synchronized(scrollLock) {
+            synchronized(viewportMotionLock) {
+                pendingScrollDeltaXDp = 0f
                 pendingScrollDeltaYDp = 0f
-                scrollTaskQueued = false
+                pendingZoomFactor = null
+                viewportMotionTaskQueued = false
+            }
+        }
+    }
+
+    private fun handleViewportTap(xDp: Float, yDp: Float) {
+        if (!xDp.isFinite() || !yDp.isFinite()) return
+        runOnFfiThread {
+            val outcomeJson = bridge.dispatchTouchTap(xDp, yDp, 0)
+            val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+            val uiSnapshot = captureUiSnapshot()
+            postToUi {
+                viewportSurface.announceFromOutcomeJson(outcomeJson)
+                if (frame != null) {
+                    viewportSurface.updateBitmapFrame(frame)
+                }
+                applyUiSnapshot(
+                    uiSnapshot,
+                    eventMessage = null,
+                    showBanner = false,
+                    isError = false,
+                    syncUrlBar = false
+                )
             }
         }
     }
@@ -1001,6 +1159,7 @@ class MainActivity : Activity() {
     }
 
     private fun switchToTab(tabId: Long) {
+        resetViewportZoomState()
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
         runOnFfiThread {
             val status = bridge.switchTab(tabId)
@@ -1142,6 +1301,9 @@ class MainActivity : Activity() {
         forwardButton.isEnabled = snapshot.canGoForward
         backButton.alpha = if (backButton.isEnabled) 1f else 0.4f
         forwardButton.alpha = if (forwardButton.isEnabled) 1f else 0.4f
+        if (::backNavigationController.isInitialized) {
+            backNavigationController.updateCanGoBack(snapshot.canGoBack)
+        }
         goReloadButton.contentDescription = if (snapshot.isLoading) {
             "Reloading active tab"
         } else {
@@ -1204,5 +1366,58 @@ class MainActivity : Activity() {
         private val COLOR_BOTTOM_DIVIDER = Color.parseColor("#E5E7EB")
         private val COLOR_NAV_PILL_BG = Color.parseColor("#F9FAFB")
         private val COLOR_NAV_PILL_BORDER = Color.parseColor("#E5E7EB")
+    }
+}
+
+/**
+ * Pure-Kotlin controller routing Android system Back gestures/presses to browser tab history.
+ *
+ * On API 33+, registers an `OnBackInvokedCallback` only while [canGoBack] is `true` so Android's
+ * predictive-back animation returns to the launcher cleanly when no back history remains.
+ * On API 26–32, intercepts `Activity.onBackPressed()` only while [canGoBack] is `true`.
+ */
+internal class BackNavigationController(
+    private val isApi33OrHigher: Boolean,
+    private val registerCallback: () -> Unit,
+    private val unregisterCallback: () -> Unit,
+    private val onNavigateBack: () -> Unit
+) {
+    var canGoBack: Boolean = false
+        private set
+
+    var isCallbackRegistered: Boolean = false
+        private set
+
+    fun updateCanGoBack(enabled: Boolean) {
+        canGoBack = enabled
+        if (!isApi33OrHigher) return
+        if (enabled && !isCallbackRegistered) {
+            registerCallback()
+            isCallbackRegistered = true
+        } else if (!enabled && isCallbackRegistered) {
+            unregisterCallback()
+            isCallbackRegistered = false
+        }
+    }
+
+    fun onPredictiveBackInvoked() {
+        if (canGoBack) {
+            onNavigateBack()
+        }
+    }
+
+    fun handleLegacyBackPressed(): Boolean {
+        if (canGoBack) {
+            onNavigateBack()
+            return true
+        }
+        return false
+    }
+
+    fun onDestroy() {
+        if (isApi33OrHigher && isCallbackRegistered) {
+            unregisterCallback()
+            isCallbackRegistered = false
+        }
     }
 }

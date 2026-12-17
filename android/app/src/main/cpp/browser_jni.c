@@ -686,3 +686,24 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
     }
     return (jint)browser_app_scroll_viewport(ptr, (float)delta_x, (float)delta_y, NULL, NULL);
 }
+
+JNIEXPORT jfloat JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeSetViewportZoom(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jfloat zoom_factor
+) {
+    (void)env;
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        return -1.0f;
+    }
+    float applied = 0.0f;
+    int32_t status = browser_app_set_viewport_zoom(ptr, (float)zoom_factor, &applied);
+    if (status != BROWSER_APP_FFI_OK) {
+        return -1.0f;
+    }
+    return (jfloat)applied;
+}

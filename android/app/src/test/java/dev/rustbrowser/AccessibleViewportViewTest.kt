@@ -115,4 +115,111 @@ class AccessibleViewportViewTest {
         assertEquals(320f, AccessibleViewportView.computePageStepDp(800, 2.0f), 0.01f)
         assertEquals(160f, AccessibleViewportView.computePageStepDp(100, 2.0f), 0.01f)
     }
+
+    @Test
+    fun computes2DScrollDeltasAndRejectsNonFiniteInputs() {
+        val deltas = AccessibleViewportView.computeScrollDeltasDp(24f, -36f, 2.0f)
+        assertEquals(12f, deltas!!.first, 0.001f)
+        assertEquals(-18f, deltas.second, 0.001f)
+
+        // Horizontal-only pan is preserved (not dropped to deltaX = 0).
+        val horizOnly = AccessibleViewportView.computeScrollDeltasDp(40f, 0f, 2.0f)
+        assertEquals(20f, horizOnly!!.first, 0.001f)
+        assertEquals(0f, horizOnly.second, 0.001f)
+
+        assertNull(AccessibleViewportView.computeScrollDeltasDp(0f, 0f, 2.0f))
+        assertNull(AccessibleViewportView.computeScrollDeltasDp(Float.NaN, 10f, 2.0f))
+        assertNull(AccessibleViewportView.computeScrollDeltasDp(10f, Float.POSITIVE_INFINITY, 2.0f))
+    }
+
+    @Test
+    fun computes2DFlingVelocitiesWithThresholdAndClamping() {
+        // Swiping finger up (negative vy) and left (negative vx) produces positive scroll velocity.
+        val fling = AccessibleViewportView.computeFlingVelocityPx(
+            velocityXPx = -600f,
+            velocityYPx = -1200f,
+            minVelocityPx = 100,
+            maxVelocityPx = 4000
+        )
+        assertEquals(600, fling!!.first)
+        assertEquals(1200, fling.second)
+
+        // Below threshold velocities are ignored.
+        assertNull(
+            AccessibleViewportView.computeFlingVelocityPx(
+                velocityXPx = 50f,
+                velocityYPx = -80f,
+                minVelocityPx = 100,
+                maxVelocityPx = 4000
+            )
+        )
+
+        // Extreme velocities are clamped to maxVelocityPx.
+        val clamped = AccessibleViewportView.computeFlingVelocityPx(
+            velocityXPx = 99999f,
+            velocityYPx = -99999f,
+            minVelocityPx = 100,
+            maxVelocityPx = 3000
+        )
+        assertEquals(-3000, clamped!!.first)
+        assertEquals(3000, clamped.second)
+
+        assertNull(
+            AccessibleViewportView.computeFlingVelocityPx(
+                Float.NaN,
+                500f,
+                100,
+                3000
+            )
+        )
+    }
+
+    @Test
+    fun clampsPinchZoomAndSuppressesTapsDuringMultiTouchOrDrag() {
+        assertEquals(0.5f, AccessibleViewportView.clampViewportZoom(0.1f), 0.001f)
+        assertEquals(4.0f, AccessibleViewportView.clampViewportZoom(9.5f), 0.001f)
+        assertEquals(1.0f, AccessibleViewportView.clampViewportZoom(Float.NaN), 0.001f)
+        assertEquals(1.0f, AccessibleViewportView.clampViewportZoom(0f), 0.001f)
+        assertEquals(1.0f, AccessibleViewportView.clampViewportZoom(-2f), 0.001f)
+
+        assertEquals(2.0f, AccessibleViewportView.computePinchZoomStep(1.0f, 2.0f)!!, 0.001f)
+        assertEquals(4.0f, AccessibleViewportView.computePinchZoomStep(3.0f, 2.0f)!!, 0.001f)
+        assertEquals(0.5f, AccessibleViewportView.computePinchZoomStep(0.8f, 0.25f)!!, 0.001f)
+        assertNull(AccessibleViewportView.computePinchZoomStep(1.0f, Float.NaN))
+        assertNull(AccessibleViewportView.computePinchZoomStep(1.0f, 0f))
+
+        // Taps are allowed only when not dragging, not scaling, and not multi-touch suppressed.
+        assertEquals(
+            true,
+            AccessibleViewportView.shouldDispatchTap(
+                isDraggingScroll = false,
+                isScaling = false,
+                suppressTapUntilUp = false
+            )
+        )
+        assertEquals(
+            false,
+            AccessibleViewportView.shouldDispatchTap(
+                isDraggingScroll = true,
+                isScaling = false,
+                suppressTapUntilUp = false
+            )
+        )
+        assertEquals(
+            false,
+            AccessibleViewportView.shouldDispatchTap(
+                isDraggingScroll = false,
+                isScaling = true,
+                suppressTapUntilUp = false
+            )
+        )
+        assertEquals(
+            false,
+            AccessibleViewportView.shouldDispatchTap(
+                isDraggingScroll = false,
+                isScaling = false,
+                suppressTapUntilUp = true
+            )
+        )
+    }
 }

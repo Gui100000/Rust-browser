@@ -90,12 +90,7 @@ class AccessibleViewportView(
         val latestAnnouncement: ParsedLiveAnnouncement?
     )
 
-    private var virtualNodes: Map<Int, VirtualA11yNode> = emptyMap()
-    private var rootVirtualIds: List<Int> = emptyList()
-
-    private var accessibilityFocusedVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
-    private var inputFocusedVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
-    private var hoveredVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
+    private val a11yTreeState = VirtualA11yTreeState()
 
     private var lastAnnouncedSequence: Long = -1L
     private var lastAnnouncedMessage: String = ""
@@ -285,32 +280,30 @@ class AccessibleViewportView(
 
         if (a11yUnchanged || parsed == null) {
             invalidate()
-            return virtualNodes.size
+            return a11yTreeState.virtualNodes.size
         }
 
-        virtualNodes = parsed.virtualNodes
-        rootVirtualIds = parsed.rootVirtualIds
+        a11yTreeState.applyParsed(parsed)
         viewportTitle = parsed.viewportTitle
         viewportScrollX = parsed.viewportScrollX
         viewportScrollY = parsed.viewportScrollY
         viewportMaxScrollX = parsed.viewportMaxScrollX
         viewportMaxScrollY = parsed.viewportMaxScrollY
 
-        if (accessibilityFocusedVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID &&
-            !virtualNodes.containsKey(accessibilityFocusedVirtualId)
-        ) {
-            accessibilityFocusedVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
-        }
-        if (inputFocusedVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID &&
-            !virtualNodes.containsKey(inputFocusedVirtualId)
-        ) {
-            inputFocusedVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
-        }
-
         maybeAnnounceLiveRegion(parsed.latestAnnouncement)
         notifySubtreeChanged()
         invalidate()
-        return virtualNodes.size
+        return a11yTreeState.virtualNodes.size
+    }
+
+    /**
+     * Clears the virtual accessibility tree and any active accessibility/input/hover focus state
+     * when Android assistive services are disabled so `onDraw()` stops painting stale focus
+     * outlines and stale virtual nodes are not retained across subsequent navigations.
+     */
+    fun clearAccessibilityTree() {
+        a11yTreeState.clear()
+        invalidate()
     }
 
     /**
@@ -393,29 +386,17 @@ class AccessibleViewportView(
         val screenLoc = IntArray(2)
         getLocationOnScreen(screenLoc)
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        val bounds = node.logicalBounds
-        if (bounds != null && (bounds.width > 0f || bounds.height > 0f)) {
-            val px = computeScreenBoundsPx(
-                screenLoc[0],
-                screenLoc[1],
-                density,
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height
-            )
-            return Rect(px[0], px[1], px[2], px[3])
-        }
-
-        // Deterministic fallback bounds inside this viewport view so TalkBack explore-by-touch
-        // always has non-empty physical screen coordinates even before layout metrics arrive.
-        val rowHeightPx = (48f * density).roundToInt().coerceAtLeast(1)
-        val index = (node.virtualId - 1).coerceAtLeast(0)
-        val left = screenLoc[0] + paddingLeft
-        val right = (screenLoc[0] + width - paddingRight).coerceAtLeast(left + 1)
-        val top = screenLoc[1] + paddingTop + index * rowHeightPx
-        val bottom = top + rowHeightPx
-        return Rect(left, top, right, bottom)
+        val px = computeNodeScreenBoundsPx(
+            node = node,
+            viewScreenX = screenLoc[0],
+            viewScreenY = screenLoc[1],
+            viewWidth = width,
+            paddingLeft = paddingLeft,
+            paddingTop = paddingTop,
+            paddingRight = paddingRight,
+            density = density
+        )
+        return Rect(px[0], px[1], px[2], px[3])
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
@@ -676,20 +657,18 @@ class AccessibleViewportView(
                 canvas.drawRect(0f, 0f, width.toFloat(), 3f * density, loadingBarPaint)
             }
 
-            if (accessibilityFocusedVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID) {
-                val focusedNode = virtualNodes[accessibilityFocusedVirtualId]
-                if (focusedNode != null) {
-                    val screenLoc = IntArray(2)
-                    getLocationOnScreen(screenLoc)
-                    val rect = computeNodeBoundsInScreen(focusedNode)
-                    canvas.drawRect(
-                        (rect.left - screenLoc[0]).toFloat(),
-                        (rect.top - screenLoc[1]).toFloat(),
-                        (rect.right - screenLoc[0]).toFloat(),
-                        (rect.bottom - screenLoc[1]).toFloat(),
-                        focusOutlinePaint
-                    )
-                }
+            val focusedNode = a11yTreeState.focusedNodeForOutline()
+            if (focusedNode != null) {
+                val screenLoc = IntArray(2)
+                getLocationOnScreen(screenLoc)
+                val rect = computeNodeBoundsInScreen(focusedNode)
+                canvas.drawRect(
+                    (rect.left - screenLoc[0]).toFloat(),
+                    (rect.top - screenLoc[1]).toFloat(),
+                    (rect.right - screenLoc[0]).toFloat(),
+                    (rect.bottom - screenLoc[1]).toFloat(),
+                    focusOutlinePaint
+                )
             }
             return
         }
@@ -728,21 +707,25 @@ class AccessibleViewportView(
         getLocationOnScreen(screenLoc)
         val screenX = screenLoc[0] + localX.roundToInt()
         val screenY = screenLoc[1] + localY.roundToInt()
-
-        var bestId = AccessibilityNodeProvider.HOST_VIEW_ID
-        for (node in virtualNodes.values) {
-            val rect = computeNodeBoundsInScreen(node)
-            if (rect.contains(screenX, screenY)) {
-                bestId = node.virtualId
-            }
-        }
-        return bestId
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        return hitTestVirtualNodes(
+            virtualNodes = a11yTreeState.virtualNodes,
+            screenX = screenX,
+            screenY = screenY,
+            viewScreenX = screenLoc[0],
+            viewScreenY = screenLoc[1],
+            viewWidth = width,
+            paddingLeft = paddingLeft,
+            paddingTop = paddingTop,
+            paddingRight = paddingRight,
+            density = density
+        )
     }
 
     private fun updateHoveredVirtualId(virtualViewId: Int) {
-        if (hoveredVirtualId == virtualViewId) return
-        val previous = hoveredVirtualId
-        hoveredVirtualId = virtualViewId
+        if (a11yTreeState.hoveredVirtualId == virtualViewId) return
+        val previous = a11yTreeState.hoveredVirtualId
+        a11yTreeState.hoveredVirtualId = virtualViewId
         if (virtualViewId != AccessibilityNodeProvider.HOST_VIEW_ID) {
             sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_HOVER_ENTER)
         }
@@ -784,7 +767,7 @@ class AccessibleViewportView(
     private fun sendVirtualEvent(virtualViewId: Int, eventType: Int) {
         val manager = accessibilityManager ?: return
         if (!manager.isEnabled) return
-        val node = virtualNodes[virtualViewId]
+        val node = a11yTreeState.virtualNodes[virtualViewId]
         val event = AccessibilityEvent.obtain(eventType).apply {
             packageName = context.packageName
             className = mapRoleToAndroidClassName(node?.role ?: "generic")
@@ -850,13 +833,13 @@ class AccessibleViewportView(
                 if (scrollCaps.canScrollBackward) {
                     info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
                 }
-                for (childId in rootVirtualIds) {
+                for (childId in a11yTreeState.rootVirtualIds) {
                     info.addChild(this@AccessibleViewportView, childId)
                 }
                 return info
             }
 
-            val node = virtualNodes[virtualViewId] ?: return null
+            val node = a11yTreeState.virtualNodes[virtualViewId] ?: return null
             val info = AccessibilityNodeInfo.obtain(this@AccessibleViewportView, virtualViewId)
             info.packageName = context.packageName
             info.className = mapRoleToAndroidClassName(node.role)
@@ -880,8 +863,8 @@ class AccessibleViewportView(
             info.isClickable = node.clickable && !node.disabled
             info.isEditable = node.editable && !node.disabled
             info.isVisibleToUser = true
-            info.isAccessibilityFocused = (virtualViewId == accessibilityFocusedVirtualId)
-            info.isFocused = (virtualViewId == inputFocusedVirtualId)
+            info.isAccessibilityFocused = (virtualViewId == a11yTreeState.accessibilityFocusedVirtualId)
+            info.isFocused = (virtualViewId == a11yTreeState.inputFocusedVirtualId)
 
             if (node.checked != null) {
                 info.isCheckable = true
@@ -902,7 +885,7 @@ class AccessibleViewportView(
 
             info.setBoundsInScreen(computeNodeBoundsInScreen(node))
 
-            if (accessibilityFocusedVirtualId == virtualViewId) {
+            if (a11yTreeState.accessibilityFocusedVirtualId == virtualViewId) {
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS)
             } else {
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
@@ -964,7 +947,7 @@ class AccessibleViewportView(
                     else -> performAccessibilityAction(action, arguments)
                 }
             }
-            val node = virtualNodes[virtualViewId] ?: return false
+            val node = a11yTreeState.virtualNodes[virtualViewId] ?: return false
             if (node.disabled && action != AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS &&
                 action != AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
             ) {
@@ -973,7 +956,7 @@ class AccessibleViewportView(
 
             return when (action) {
                 AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> {
-                    accessibilityFocusedVirtualId = virtualViewId
+                    a11yTreeState.accessibilityFocusedVirtualId = virtualViewId
                     sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
                     invalidate()
                     dispatchAccessibilityActionAsync(
@@ -983,8 +966,8 @@ class AccessibleViewportView(
                     true
                 }
                 AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> {
-                    if (accessibilityFocusedVirtualId == virtualViewId) {
-                        accessibilityFocusedVirtualId = HOST_VIEW_ID
+                    if (a11yTreeState.accessibilityFocusedVirtualId == virtualViewId) {
+                        a11yTreeState.accessibilityFocusedVirtualId = HOST_VIEW_ID
                         sendVirtualEvent(
                             virtualViewId,
                             AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED
@@ -996,7 +979,7 @@ class AccessibleViewportView(
                     }
                 }
                 AccessibilityNodeInfo.ACTION_FOCUS -> {
-                    inputFocusedVirtualId = virtualViewId
+                    a11yTreeState.inputFocusedVirtualId = virtualViewId
                     sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_FOCUSED)
                     invalidate()
                     dispatchAccessibilityActionAsync(
@@ -1048,15 +1031,15 @@ class AccessibleViewportView(
 
         override fun findFocus(focus: Int): AccessibilityNodeInfo? = when (focus) {
             AccessibilityNodeInfo.FOCUS_ACCESSIBILITY -> {
-                if (accessibilityFocusedVirtualId != HOST_VIEW_ID) {
-                    createAccessibilityNodeInfo(accessibilityFocusedVirtualId)
+                if (a11yTreeState.accessibilityFocusedVirtualId != HOST_VIEW_ID) {
+                    createAccessibilityNodeInfo(a11yTreeState.accessibilityFocusedVirtualId)
                 } else {
                     null
                 }
             }
             AccessibilityNodeInfo.FOCUS_INPUT -> {
-                if (inputFocusedVirtualId != HOST_VIEW_ID) {
-                    createAccessibilityNodeInfo(inputFocusedVirtualId)
+                if (a11yTreeState.inputFocusedVirtualId != HOST_VIEW_ID) {
+                    createAccessibilityNodeInfo(a11yTreeState.inputFocusedVirtualId)
                 } else {
                     null
                 }
@@ -1147,7 +1130,37 @@ class AccessibleViewportView(
             )
         }
 
-        private class SnapshotGraphBuilder {
+        internal data class RawViewportNode(
+            val role: String,
+            val name: String,
+            val value: String? = null,
+            val hidden: Boolean = false,
+            val disabled: Boolean = false,
+            val focusable: Boolean = isInteractiveRole(role),
+            val checked: Boolean? = null,
+            val expanded: Boolean? = null,
+            val selected: Boolean? = null,
+            val logicalBounds: LogicalBounds? = null,
+            val children: List<Long> = emptyList()
+        )
+
+        internal data class RawSafetyPrompt(
+            val title: String,
+            val description: String = "",
+            val actionLabels: List<String> = emptyList()
+        )
+
+        internal data class RawTabItem(
+            val tabId: Long,
+            val visible: Boolean = true,
+            val accessibleName: String,
+            val url: String? = null,
+            val hasChildren: Boolean = false,
+            val expanded: Boolean = true,
+            val active: Boolean = false
+        )
+
+        internal class SnapshotGraphBuilder {
             private val nodes = LinkedHashMap<Int, VirtualA11yNode>()
             private val rootIds = mutableListOf<Int>()
             private val ffiIdToVirtualId = HashMap<Long, Int>()
@@ -1162,7 +1175,19 @@ class AccessibleViewportView(
             fun build(root: JSONObject): ParsedA11ySnapshot {
                 val safetyPrompt = root.optJSONObject("safety_prompt")
                 if (safetyPrompt != null) {
-                    projectSafetyPrompt(safetyPrompt)
+                    val actions = safetyPrompt.optJSONArray("actions") ?: JSONArray()
+                    val actionLabels = mutableListOf<String>()
+                    for (i in 0 until actions.length()) {
+                        val actionObj = actions.optJSONObject(i) ?: continue
+                        actionLabels.add(actionObj.optString("label", "Action ${i + 1}"))
+                    }
+                    projectSafetyPrompt(
+                        RawSafetyPrompt(
+                            title = safetyPrompt.optString("title", "Safety confirmation required"),
+                            description = safetyPrompt.optString("description", ""),
+                            actionLabels = actionLabels
+                        )
+                    )
                 } else {
                     val viewportSubtree = root.optJSONObject("viewport_subtree")
                     if (viewportSubtree != null) {
@@ -1170,14 +1195,18 @@ class AccessibleViewportView(
                     }
                     val tabTree = root.optJSONObject("tab_tree")
                     if (tabTree != null) {
-                        projectTabTree(tabTree)
+                        projectTabTreeJson(tabTree)
                     }
                     if (rootIds.isEmpty()) {
                         projectChromeFallbackLandmarks(root)
                     }
                 }
                 val latestAnnouncement = parseLiveAnnouncement(root.optJSONObject("latest_announcement"))
-                return ParsedA11ySnapshot(
+                return finish(latestAnnouncement)
+            }
+
+            internal fun finish(latestAnnouncement: ParsedLiveAnnouncement? = null): ParsedA11ySnapshot =
+                ParsedA11ySnapshot(
                     virtualNodes = nodes,
                     rootVirtualIds = rootIds,
                     viewportTitle = viewportTitle,
@@ -1187,7 +1216,6 @@ class AccessibleViewportView(
                     viewportMaxScrollY = viewportMaxScrollY,
                     latestAnnouncement = latestAnnouncement
                 )
-            }
 
             private fun allocateVirtualId(ffiNodeId: Long): Int {
                 val existing = ffiIdToVirtualId[ffiNodeId]
@@ -1197,19 +1225,36 @@ class AccessibleViewportView(
                 return vid
             }
 
-            private fun projectSafetyPrompt(prompt: JSONObject) {
-                val title = prompt.optString("title", "Safety confirmation required")
-                val description = prompt.optString("description", "")
+            internal fun projectSafetyPrompt(prompt: RawSafetyPrompt) {
+                val title = prompt.title
+                val description = prompt.description
                 viewportTitle = title
 
                 val dialogVirtualId = allocateVirtualId(SAFETY_PROMPT_NODE_ID)
                 val dialogLabel = if (description.isNotEmpty()) "$title. $description" else title
-                val childIds = mutableListOf<Int>()
+                val dialogNode = VirtualA11yNode(
+                    virtualId = dialogVirtualId,
+                    ffiNodeId = SAFETY_PROMPT_NODE_ID,
+                    parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
+                    childVirtualIds = emptyList(),
+                    role = "alert_dialog",
+                    label = dialogLabel,
+                    value = null,
+                    logicalBounds = null,
+                    focusable = true,
+                    clickable = false,
+                    editable = false,
+                    disabled = false,
+                    checked = null,
+                    expanded = null,
+                    selected = null,
+                    heading = true
+                )
+                // Insert parent before children to preserve pre-order LinkedHashMap iteration.
+                nodes[dialogVirtualId] = dialogNode
 
-                val actions = prompt.optJSONArray("actions") ?: JSONArray()
-                for (i in 0 until actions.length()) {
-                    val actionObj = actions.optJSONObject(i) ?: continue
-                    val label = actionObj.optString("label", "Action ${i + 1}")
+                val childIds = mutableListOf<Int>()
+                for ((i, label) in prompt.actionLabels.withIndex()) {
                     val ffiId = SAFETY_PROMPT_ACTION_BASE + i.toLong()
                     val childId = allocateVirtualId(ffiId)
                     nodes[childId] = VirtualA11yNode(
@@ -1232,24 +1277,7 @@ class AccessibleViewportView(
                     childIds.add(childId)
                 }
 
-                nodes[dialogVirtualId] = VirtualA11yNode(
-                    virtualId = dialogVirtualId,
-                    ffiNodeId = SAFETY_PROMPT_NODE_ID,
-                    parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
-                    childVirtualIds = childIds,
-                    role = "alert_dialog",
-                    label = dialogLabel,
-                    value = null,
-                    logicalBounds = null,
-                    focusable = true,
-                    clickable = false,
-                    editable = false,
-                    disabled = false,
-                    checked = null,
-                    expanded = null,
-                    selected = null,
-                    heading = true
-                )
+                nodes[dialogVirtualId] = dialogNode.copy(childVirtualIds = childIds.toList())
                 rootIds.add(dialogVirtualId)
             }
 
@@ -1263,13 +1291,62 @@ class AccessibleViewportView(
 
                 val nodesObj = subtree.optJSONObject("nodes") ?: return
                 val subtreeRootIds = subtree.optJSONArray("root_ids") ?: JSONArray()
-                val visited = HashSet<Long>()
+                val nodesById = HashMap<Long, RawViewportNode>()
+                val keys = nodesObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val id = key.toLongOrNull() ?: continue
+                    val raw = nodesObj.optJSONObject(key) ?: continue
+                    val role = raw.optString("role", "generic")
+                    val boundsObj = raw.optJSONObject("viewport_bounds") ?: raw.optJSONObject("window_bounds")
+                    val logicalBounds = boundsObj?.let {
+                        LogicalBounds(
+                            x = it.optDouble("x", 0.0).toFloat(),
+                            y = it.optDouble("y", 0.0).toFloat(),
+                            width = it.optDouble("width", 0.0).toFloat(),
+                            height = it.optDouble("height", 0.0).toFloat()
+                        )
+                    }
+                    val childrenArr = raw.optJSONArray("children")
+                    val childLocalIds = mutableListOf<Long>()
+                    if (childrenArr != null) {
+                        for (j in 0 until childrenArr.length()) {
+                            val cid = childrenArr.optLong(j, -1L)
+                            if (cid >= 0L) childLocalIds.add(cid)
+                        }
+                    }
+                    nodesById[id] = RawViewportNode(
+                        role = role,
+                        name = raw.optString("name", "").trim(),
+                        value = if (raw.has("value") && !raw.isNull("value")) raw.optString("value", "") else null,
+                        hidden = raw.optBoolean("hidden", false),
+                        disabled = raw.optBoolean("disabled", false),
+                        focusable = raw.optBoolean("focusable", isInteractiveRole(role)),
+                        checked = if (raw.has("checked") && !raw.isNull("checked")) raw.optBoolean("checked") else null,
+                        expanded = if (raw.has("expanded") && !raw.isNull("expanded")) raw.optBoolean("expanded") else null,
+                        selected = if (raw.has("selected") && !raw.isNull("selected")) raw.optBoolean("selected") else null,
+                        logicalBounds = logicalBounds,
+                        children = childLocalIds
+                    )
+                }
 
+                val parsedRootIds = mutableListOf<Long>()
                 for (i in 0 until subtreeRootIds.length()) {
                     val localId = subtreeRootIds.optLong(i, -1L)
+                    if (localId >= 0L) parsedRootIds.add(localId)
+                }
+                projectViewportNodes(nodesById, parsedRootIds)
+            }
+
+            internal fun projectViewportNodes(
+                nodesById: Map<Long, RawViewportNode>,
+                subtreeRootIds: List<Long>
+            ) {
+                val visited = HashSet<Long>()
+                for (localId in subtreeRootIds) {
                     if (localId >= 0L) {
                         val vid = projectViewportNodeRecursive(
-                            nodesObj = nodesObj,
+                            nodesById = nodesById,
                             localId = localId,
                             parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
                             visited = visited
@@ -1281,143 +1358,104 @@ class AccessibleViewportView(
                 }
             }
 
-            private fun projectViewportNodeRecursive(
-                nodesObj: JSONObject,
+            internal fun projectViewportNodeRecursive(
+                nodesById: Map<Long, RawViewportNode>,
                 localId: Long,
                 parentVirtualId: Int,
                 visited: HashSet<Long>
             ): Int? {
                 if (!visited.add(localId)) return null
-                val raw = nodesObj.optJSONObject(localId.toString()) ?: return null
-                if (raw.optBoolean("hidden", false)) return null
+                val raw = nodesById[localId] ?: return null
+                if (raw.hidden) return null
 
-                val role = raw.optString("role", "generic")
-                val name = raw.optString("name", "").trim()
-                val value = if (raw.has("value") && !raw.isNull("value")) {
-                    raw.optString("value", "")
-                } else {
-                    null
-                }
-                val disabled = raw.optBoolean("disabled", false)
-                val focusable = raw.optBoolean("focusable", isInteractiveRole(role))
+                val role = raw.role
                 val editable = role == "text_box" || role == "text_input"
                 val clickable = isInteractiveRole(role)
                 val heading = role == "heading"
 
-                val checked = if (raw.has("checked") && !raw.isNull("checked")) {
-                    raw.optBoolean("checked")
-                } else {
-                    null
-                }
-                val expanded = if (raw.has("expanded") && !raw.isNull("expanded")) {
-                    raw.optBoolean("expanded")
-                } else {
-                    null
-                }
-                val selected = if (raw.has("selected") && !raw.isNull("selected")) {
-                    raw.optBoolean("selected")
-                } else {
-                    null
-                }
-
-                // Prefer viewport-relative `viewport_bounds` over chrome-offset `window_bounds` because
-                // `computeNodeBoundsInScreen` adds this view's own `getLocationOnScreen` offset once.
-                val boundsObj = raw.optJSONObject("viewport_bounds") ?: raw.optJSONObject("window_bounds")
-                val logicalBounds = boundsObj?.let {
-                    LogicalBounds(
-                        x = it.optDouble("x", 0.0).toFloat(),
-                        y = it.optDouble("y", 0.0).toFloat(),
-                        width = it.optDouble("width", 0.0).toFloat(),
-                        height = it.optDouble("height", 0.0).toFloat()
-                    )
-                }
-
                 val ffiNodeId = VIEWPORT_NODE_ID_BASE + localId
                 val virtualId = allocateVirtualId(ffiNodeId)
-                val childVirtualIds = mutableListOf<Int>()
+                val parentNode = VirtualA11yNode(
+                    virtualId = virtualId,
+                    ffiNodeId = ffiNodeId,
+                    parentVirtualId = parentVirtualId,
+                    childVirtualIds = emptyList(),
+                    role = role,
+                    label = raw.name.ifEmpty { role.replace('_', ' ') },
+                    value = raw.value,
+                    logicalBounds = raw.logicalBounds,
+                    focusable = raw.focusable,
+                    clickable = clickable,
+                    editable = editable,
+                    disabled = raw.disabled,
+                    checked = raw.checked,
+                    expanded = raw.expanded,
+                    selected = raw.selected,
+                    heading = heading
+                )
+                // Insert parent before recursing so LinkedHashMap preserves pre-order iteration
+                // and hitTestVirtualNodes selects descendant controls over enclosing containers.
+                nodes[virtualId] = parentNode
 
-                val children = raw.optJSONArray("children")
-                if (children != null) {
-                    for (i in 0 until children.length()) {
-                        val childLocalId = children.optLong(i, -1L)
-                        if (childLocalId >= 0L) {
-                            val childVid = projectViewportNodeRecursive(
-                                nodesObj = nodesObj,
-                                localId = childLocalId,
-                                parentVirtualId = virtualId,
-                                visited = visited
-                            )
-                            if (childVid != null) {
-                                childVirtualIds.add(childVid)
-                            }
+                val childVirtualIds = mutableListOf<Int>()
+                for (childLocalId in raw.children) {
+                    if (childLocalId >= 0L) {
+                        val childVid = projectViewportNodeRecursive(
+                            nodesById = nodesById,
+                            localId = childLocalId,
+                            parentVirtualId = virtualId,
+                            visited = visited
+                        )
+                        if (childVid != null) {
+                            childVirtualIds.add(childVid)
                         }
                     }
                 }
 
-                nodes[virtualId] = VirtualA11yNode(
-                    virtualId = virtualId,
-                    ffiNodeId = ffiNodeId,
-                    parentVirtualId = parentVirtualId,
-                    childVirtualIds = childVirtualIds,
-                    role = role,
-                    label = name.ifEmpty { role.replace('_', ' ') },
-                    value = value,
-                    logicalBounds = logicalBounds,
-                    focusable = focusable,
-                    clickable = clickable,
-                    editable = editable,
-                    disabled = disabled,
-                    checked = checked,
-                    expanded = expanded,
-                    selected = selected,
-                    heading = heading
-                )
+                nodes[virtualId] = parentNode.copy(childVirtualIds = childVirtualIds.toList())
                 return virtualId
             }
 
-            private fun projectTabTree(tabTree: JSONObject) {
+            private fun projectTabTreeJson(tabTree: JSONObject) {
                 val tabNodes = tabTree.optJSONArray("nodes") ?: return
                 if (tabNodes.length() == 0) return
 
-                val treeVirtualId = allocateVirtualId(TAB_TREE_NODE_ID)
-                val childIds = mutableListOf<Int>()
-
+                val items = mutableListOf<RawTabItem>()
                 for (i in 0 until tabNodes.length()) {
                     val tabObj = tabNodes.optJSONObject(i) ?: continue
-                    if (!tabObj.optBoolean("visible", true)) continue
                     val tabId = tabObj.optLong("tab_id", -1L)
-                    if (tabId < 0L) continue
-                    val hasChildren = tabObj.optBoolean("has_children", false)
-                    val expanded = if (hasChildren) tabObj.optBoolean("expanded", true) else null
-                    val ffiId = TAB_NODE_BASE + tabId
-                    val childId = allocateVirtualId(ffiId)
-                    nodes[childId] = VirtualA11yNode(
-                        virtualId = childId,
-                        ffiNodeId = ffiId,
-                        parentVirtualId = treeVirtualId,
-                        role = "tree_item",
-                        label = tabObj.optString("accessible_name", "Tab #$tabId"),
-                        value = tabObj.optString("url", "").ifEmpty { null },
-                        logicalBounds = null,
-                        focusable = true,
-                        clickable = true,
-                        editable = false,
-                        disabled = false,
-                        checked = null,
-                        expanded = expanded,
-                        selected = tabObj.optBoolean("active", false),
-                        heading = false
+                    items.add(
+                        RawTabItem(
+                            tabId = tabId,
+                            visible = tabObj.optBoolean("visible", true),
+                            accessibleName = tabObj.optString("accessible_name", "Tab #$tabId"),
+                            url = tabObj.optString("url", "").ifEmpty { null },
+                            hasChildren = tabObj.optBoolean("has_children", false),
+                            expanded = tabObj.optBoolean("expanded", true),
+                            active = tabObj.optBoolean("active", false)
+                        )
                     )
-                    childIds.add(childId)
                 }
+                projectTabTree(
+                    accessibleName = tabTree.optString("accessible_name", "Open tabs"),
+                    tabItems = items
+                )
+            }
 
-                nodes[treeVirtualId] = VirtualA11yNode(
+            internal fun projectTabTree(
+                accessibleName: String,
+                tabItems: List<RawTabItem>
+            ) {
+                if (tabItems.isEmpty()) return
+
+                val treeVirtualId = allocateVirtualId(TAB_TREE_NODE_ID)
+                val treeNode = VirtualA11yNode(
                     virtualId = treeVirtualId,
                     ffiNodeId = TAB_TREE_NODE_ID,
                     parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
-                    childVirtualIds = childIds,
+                    childVirtualIds = emptyList(),
                     role = "tree",
-                    label = tabTree.optString("accessible_name", "Open tabs"),
+                    label = accessibleName,
                     value = null,
                     logicalBounds = null,
                     focusable = false,
@@ -1429,6 +1467,37 @@ class AccessibleViewportView(
                     selected = null,
                     heading = false
                 )
+                // Insert parent before children to preserve pre-order LinkedHashMap iteration.
+                nodes[treeVirtualId] = treeNode
+
+                val childIds = mutableListOf<Int>()
+                for (tabObj in tabItems) {
+                    if (!tabObj.visible) continue
+                    if (tabObj.tabId < 0L) continue
+                    val expanded = if (tabObj.hasChildren) tabObj.expanded else null
+                    val ffiId = TAB_NODE_BASE + tabObj.tabId
+                    val childId = allocateVirtualId(ffiId)
+                    nodes[childId] = VirtualA11yNode(
+                        virtualId = childId,
+                        ffiNodeId = ffiId,
+                        parentVirtualId = treeVirtualId,
+                        role = "tree_item",
+                        label = tabObj.accessibleName,
+                        value = tabObj.url,
+                        logicalBounds = null,
+                        focusable = true,
+                        clickable = true,
+                        editable = false,
+                        disabled = false,
+                        checked = null,
+                        expanded = expanded,
+                        selected = tabObj.active,
+                        heading = false
+                    )
+                    childIds.add(childId)
+                }
+
+                nodes[treeVirtualId] = treeNode.copy(childVirtualIds = childIds.toList())
                 rootIds.add(treeVirtualId)
             }
 
@@ -1550,6 +1619,75 @@ class AccessibleViewportView(
             windowBounds: FloatArray?
         ): FloatArray? = viewportBounds ?: windowBounds
 
+        internal fun computeNodeScreenBoundsPx(
+            node: VirtualA11yNode,
+            viewScreenX: Int,
+            viewScreenY: Int,
+            viewWidth: Int,
+            paddingLeft: Int,
+            paddingTop: Int,
+            paddingRight: Int,
+            density: Float
+        ): IntArray {
+            val safeDensity = if (density.isFinite() && density >= 1f) density else 1f
+            val bounds = node.logicalBounds
+            if (bounds != null && (bounds.width > 0f || bounds.height > 0f)) {
+                return computeScreenBoundsPx(
+                    viewScreenX,
+                    viewScreenY,
+                    safeDensity,
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height
+                )
+            }
+
+            // Deterministic fallback bounds inside this viewport view so TalkBack explore-by-touch
+            // always has non-empty physical screen coordinates even before layout metrics arrive.
+            val rowHeightPx = (48f * safeDensity).roundToInt().coerceAtLeast(1)
+            val index = (node.virtualId - 1).coerceAtLeast(0)
+            val left = viewScreenX + paddingLeft
+            val right = (viewScreenX + viewWidth - paddingRight).coerceAtLeast(left + 1)
+            val top = viewScreenY + paddingTop + index * rowHeightPx
+            val bottom = top + rowHeightPx
+            return intArrayOf(left, top, right, bottom)
+        }
+
+        internal fun hitTestVirtualNodes(
+            virtualNodes: Map<Int, VirtualA11yNode>,
+            screenX: Int,
+            screenY: Int,
+            viewScreenX: Int,
+            viewScreenY: Int,
+            viewWidth: Int,
+            paddingLeft: Int,
+            paddingTop: Int,
+            paddingRight: Int,
+            density: Float
+        ): Int {
+            var bestId = AccessibilityNodeProvider.HOST_VIEW_ID
+            for (node in virtualNodes.values) {
+                val px = computeNodeScreenBoundsPx(
+                    node = node,
+                    viewScreenX = viewScreenX,
+                    viewScreenY = viewScreenY,
+                    viewWidth = viewWidth,
+                    paddingLeft = paddingLeft,
+                    paddingTop = paddingTop,
+                    paddingRight = paddingRight,
+                    density = density
+                )
+                if (px[0] < px[2] && px[1] < px[3] &&
+                    screenX >= px[0] && screenX < px[2] &&
+                    screenY >= px[1] && screenY < px[3]
+                ) {
+                    bestId = node.virtualId
+                }
+            }
+            return bestId
+        }
+
         internal fun computeScreenBoundsPx(
             screenX: Int,
             screenY: Int,
@@ -1624,4 +1762,57 @@ class AccessibleViewportView(
             else -> "android.view.View"
         }
     }
+}
+
+/**
+ * Pure-Kotlin state holder for [AccessibleViewportView]'s projected virtual accessibility tree and
+ * focus/hover virtual IDs.
+ *
+ * Extracted so assistive-service enable/disable transitions and focus outline clearing can be
+ * verified directly in JVM JUnit tests.
+ */
+internal class VirtualA11yTreeState {
+    var virtualNodes: Map<Int, AccessibleViewportView.VirtualA11yNode> = emptyMap()
+        private set
+    var rootVirtualIds: List<Int> = emptyList()
+        private set
+
+    var accessibilityFocusedVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
+    var inputFocusedVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
+    var hoveredVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
+
+    fun applyParsed(parsed: AccessibleViewportView.ParsedA11ySnapshot) {
+        virtualNodes = parsed.virtualNodes
+        rootVirtualIds = parsed.rootVirtualIds
+        if (accessibilityFocusedVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID &&
+            !virtualNodes.containsKey(accessibilityFocusedVirtualId)
+        ) {
+            accessibilityFocusedVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+        }
+        if (inputFocusedVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID &&
+            !virtualNodes.containsKey(inputFocusedVirtualId)
+        ) {
+            inputFocusedVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+        }
+        if (hoveredVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID &&
+            !virtualNodes.containsKey(hoveredVirtualId)
+        ) {
+            hoveredVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+        }
+    }
+
+    fun clear() {
+        virtualNodes = emptyMap()
+        rootVirtualIds = emptyList()
+        accessibilityFocusedVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+        inputFocusedVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+        hoveredVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+    }
+
+    fun focusedNodeForOutline(): AccessibleViewportView.VirtualA11yNode? =
+        if (accessibilityFocusedVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID) {
+            virtualNodes[accessibilityFocusedVirtualId]
+        } else {
+            null
+        }
 }

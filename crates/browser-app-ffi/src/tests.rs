@@ -1599,3 +1599,186 @@ fn ui_snapshot_json_bumps_revision_across_mutating_ffi_calls() {
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }
+
+#[test]
+fn ui_snapshot_json_bumps_revision_for_media_edit_and_tab_context_calls() {
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                915,
+                2.5,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+
+    let initial = read_ui_snapshot_json(handle, 0, 1, 0);
+    let active_tab_id = initial["active_tab"]["id"]
+        .as_u64()
+        .expect("active tab id present");
+    let mut prev_rev = initial["a11y_revision"].as_u64().expect("initial revision");
+
+    let assert_bumped = |handle: *const BrowserAppHandle, prev: &mut u64, label: &str| {
+        let snap = read_ui_snapshot_json(handle, 0, 1, *prev);
+        let next_rev = snap["a11y_revision"].as_u64().expect("next revision");
+        assert!(
+            next_rev > *prev,
+            "{label} should increment a11y_revision ({prev} -> {next_rev})"
+        );
+        assert_eq!(
+            snap["a11y_unchanged"].as_bool(),
+            Some(false),
+            "{label} should mark a11y_unchanged=false"
+        );
+        assert!(
+            snap["accessibility"].is_object(),
+            "{label} should include updated accessibility snapshot"
+        );
+        *prev = next_rev;
+
+        let cached = read_ui_snapshot_json(handle, 0, 1, *prev);
+        assert_eq!(cached["a11y_unchanged"].as_bool(), Some(true));
+        assert!(cached.get("accessibility").is_none());
+    };
+
+    // 1a. browser_app_edit_captured_media_json (Ok path: 1x1 raw RGBA -> PNG)
+    let ok_req = CString::new(
+        r#"{"payload_base64":"/wAA/w==","source_format":"raw_rgba","source_width":1,"source_height":1,"target_format":"png"}"#,
+    )
+    .expect("valid cstr");
+    let mut out_json: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            crate::browser_app_edit_captured_media_json(handle, ok_req.as_ptr(), &mut out_json)
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!out_json.is_null());
+    assert_eq!(
+        unsafe { browser_app_string_free(out_json) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(
+        handle,
+        &mut prev_rev,
+        "browser_app_edit_captured_media_json (Ok)",
+    );
+
+    // 1b. browser_app_edit_captured_media_json (Err::TaintDenied path: mp4 on Android host)
+    let denied_req = CString::new(
+        r#"{"payload_base64":"/wAA/w==","source_format":"raw_rgba","source_width":1,"source_height":1,"target_format":"mp4"}"#,
+    )
+    .expect("valid cstr");
+    let mut denied_json: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            crate::browser_app_edit_captured_media_json(
+                handle,
+                denied_req.as_ptr(),
+                &mut denied_json,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!denied_json.is_null());
+    assert_eq!(
+        unsafe { browser_app_string_free(denied_json) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(
+        handle,
+        &mut prev_rev,
+        "browser_app_edit_captured_media_json (TaintDenied)",
+    );
+
+    // 1c. browser_app_edit_captured_media_json (Err::Protocol path: missing capture_id)
+    let missing_capture_req =
+        CString::new(r#"{"capture_id":"missing-capture","target_format":"png"}"#)
+            .expect("valid cstr");
+    let mut err_json: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            crate::browser_app_edit_captured_media_json(
+                handle,
+                missing_capture_req.as_ptr(),
+                &mut err_json,
+            )
+        },
+        FfiStatus::InvalidArgument as i32
+    );
+    assert!(err_json.is_null());
+    assert_bumped(
+        handle,
+        &mut prev_rev,
+        "browser_app_edit_captured_media_json (Protocol error)",
+    );
+
+    // 2a. browser_app_set_tab_context_mode -> UnifiedShared
+    let risk_ack = CString::new("I acknowledge unified shared context risks").expect("valid cstr");
+    assert_eq!(
+        unsafe {
+            crate::browser_app_set_tab_context_mode(
+                handle,
+                active_tab_id,
+                crate::BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED,
+                risk_ack.as_ptr(),
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(
+        handle,
+        &mut prev_rev,
+        "browser_app_set_tab_context_mode (UnifiedShared)",
+    );
+
+    // 2b. browser_app_set_tab_context_mode -> DualIsolated
+    assert_eq!(
+        unsafe {
+            crate::browser_app_set_tab_context_mode(
+                handle,
+                active_tab_id,
+                crate::BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED,
+                ptr::null(),
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(
+        handle,
+        &mut prev_rev,
+        "browser_app_set_tab_context_mode (DualIsolated)",
+    );
+
+    // 3. browser_app_selective_copy_to_agent
+    let setting_key = CString::new("theme").expect("valid cstr");
+    let setting_val = CString::new("dark").expect("valid cstr");
+    let mut record_json: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            crate::browser_app_selective_copy_to_agent(
+                handle,
+                active_tab_id,
+                crate::BROWSER_APP_SELECTIVE_COPY_SETTING,
+                setting_key.as_ptr(),
+                setting_val.as_ptr(),
+                ptr::null(),
+                &mut record_json,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!record_json.is_null());
+    assert_eq!(
+        unsafe { browser_app_string_free(record_json) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_selective_copy_to_agent");
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}

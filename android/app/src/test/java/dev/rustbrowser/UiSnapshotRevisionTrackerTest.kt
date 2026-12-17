@@ -148,4 +148,70 @@ class UiSnapshotRevisionTrackerTest {
         assertEquals(0f, empty.viewportMaxScrollY, 0.001f)
         assertNull(empty.latestAnnouncement)
     }
+
+    @Test
+    fun disablingAccessibilityClearsVirtualTreeAndFocusHighlight() {
+        val tracker = UiSnapshotRevisionTracker()
+        tracker.recordSnapshotResult(
+            includeA11y = true,
+            reportedRevision = 12L,
+            hasParsedA11y = true,
+            a11yUnchanged = false
+        )
+        assertEquals(12L, tracker.lastA11yRevision)
+
+        // Populate virtual tree and focus a virtual node as if TalkBack were active.
+        val builder = AccessibleViewportView.Companion.SnapshotGraphBuilder()
+        builder.projectViewportNodes(
+            nodesById = mapOf(
+                1L to AccessibleViewportView.Companion.RawViewportNode(
+                    role = "button",
+                    name = "Submit",
+                    logicalBounds = AccessibleViewportView.LogicalBounds(10f, 10f, 120f, 48f)
+                )
+            ),
+            subtreeRootIds = listOf(1L)
+        )
+        val parsed = builder.finish()
+        val treeState = VirtualA11yTreeState()
+        treeState.applyParsed(parsed)
+        val focusedId = parsed.rootVirtualIds.first()
+        treeState.accessibilityFocusedVirtualId = focusedId
+        treeState.inputFocusedVirtualId = focusedId
+        treeState.hoveredVirtualId = focusedId
+        assertEquals(1, treeState.virtualNodes.size)
+        assertEquals(focusedId, treeState.focusedNodeForOutline()?.virtualId)
+
+        var refreshCount = 0
+        var clearCount = 0
+        handleAccessibilityStateChange(
+            tracker = tracker,
+            enabled = false,
+            onEnabledRefresh = { refreshCount++ },
+            onDisabledClear = {
+                clearCount++
+                treeState.clear()
+            }
+        )
+
+        assertEquals(0L, tracker.lastA11yRevision)
+        assertEquals(0, refreshCount)
+        assertEquals(1, clearCount)
+        assertTrue(treeState.virtualNodes.isEmpty())
+        assertTrue(treeState.rootVirtualIds.isEmpty())
+        assertEquals(-1, treeState.accessibilityFocusedVirtualId)
+        assertEquals(-1, treeState.inputFocusedVirtualId)
+        assertEquals(-1, treeState.hoveredVirtualId)
+        assertNull(treeState.focusedNodeForOutline())
+
+        // Re-enabling accessibility triggers an immediate refresh rather than clearing.
+        handleAccessibilityStateChange(
+            tracker = tracker,
+            enabled = true,
+            onEnabledRefresh = { refreshCount++ },
+            onDisabledClear = { clearCount++ }
+        )
+        assertEquals(1, refreshCount)
+        assertEquals(1, clearCount)
+    }
 }

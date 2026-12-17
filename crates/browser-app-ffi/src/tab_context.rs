@@ -173,7 +173,10 @@ pub unsafe extern "C" fn browser_app_set_tab_context_mode(
                     .app
                     .restore_dual_isolated_tab_context(target_id, TrustLevel::UserDirect)
                 {
-                    Ok(()) => FfiStatus::Ok,
+                    Ok(()) => {
+                        handle_ref.bump_accessibility_revision();
+                        FfiStatus::Ok
+                    }
                     Err(_) => FfiStatus::InternalError,
                 }
             }
@@ -186,7 +189,10 @@ pub unsafe extern "C" fn browser_app_set_tab_context_mode(
                     TrustLevel::UserDirect,
                     ack,
                 ) {
-                    Ok(_) => FfiStatus::Ok,
+                    Ok(_) => {
+                        handle_ref.bump_accessibility_revision();
+                        FfiStatus::Ok
+                    }
                     Err(_) => FfiStatus::InvalidArgument,
                 }
             }
@@ -325,6 +331,7 @@ pub unsafe extern "C" fn browser_app_selective_copy_to_agent(
             .selective_copy_to_agent(target_id, TrustLevel::UserDirect, item)
         {
             Ok(record) => {
+                handle_ref.bump_accessibility_revision();
                 // SAFETY: `out_record_json` was verified non-null and writable.
                 unsafe { write_json_string(serde_json::to_string(&record), out_record_json) }
             }

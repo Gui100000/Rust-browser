@@ -266,10 +266,65 @@ impl WgpuEguiUiHost {
         outcome
     }
 
+    /// Dispatches an incoming [`accesskit::ActionRequest`], invokes `on_event` with
+    /// [`DesktopLoopCallbackEvent::FrameActions`] if pending shell commands were queued, and
+    /// flushes any resulting AccessKit tree updates immediately.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) fn dispatch_accesskit_action_event<F>(
+        &mut self,
+        shell: &mut HeadlessUiShell,
+        request: &accesskit::ActionRequest,
+        host_proxy: &WgpuHostProxy,
+        mut on_event: F,
+    ) -> InputOutcome
+    where
+        F: FnMut(&mut HeadlessUiShell, DesktopLoopCallbackEvent<'_>, &WgpuHostProxy),
+    {
+        let outcome = self.handle_accesskit_action_request(shell, request);
+        if !shell.pending_shell_commands().is_empty() {
+            on_event(
+                shell,
+                DesktopLoopCallbackEvent::FrameActions(&[]),
+                host_proxy,
+            );
+            let _ = self.accesskit_adapter.flush_pending();
+        }
+        outcome
+    }
+
+    /// Dispatches post-frame [`DesktopLoopCallbackEvent::FrameActions`] when `frame_result`
+    /// emitted chrome actions or `shell` queued pending shell commands, then immediately flushes
+    /// any pending AccessKit updates produced by the callback.
+    ///
+    /// Returns `true` when `FrameActions` ran so the caller can request a follow-up window redraw
+    /// to keep visual chrome and status text aligned with the flushed accessibility tree.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) fn dispatch_post_frame_actions<F>(
+        &mut self,
+        shell: &mut HeadlessUiShell,
+        frame_result: &ChromeRenderResult,
+        host_proxy: &WgpuHostProxy,
+        mut on_event: F,
+    ) -> bool
+    where
+        F: FnMut(&mut HeadlessUiShell, DesktopLoopCallbackEvent<'_>, &WgpuHostProxy),
+    {
+        if !should_dispatch_frame_actions(frame_result, shell) {
+            return false;
+        }
+        on_event(
+            shell,
+            DesktopLoopCallbackEvent::FrameActions(&frame_result.actions),
+            host_proxy,
+        );
+        let _ = self.accesskit_adapter.flush_pending();
+        true
+    }
+
     /// Processes a native window resize (`WindowEvent::Resized`) by computing the sanitized
-    /// logical [`ViewportSize`], updating this host's viewport state, and invoking
+    /// logical [`ViewportSize`], updating this host's viewport state, invoking
     /// `on_viewport_resized` so the application coordinator can synchronize
-    /// `PureRustWebEngine::viewport_metrics()`.
+    /// `PureRustWebEngine::viewport_metrics()`, and flushing any resulting AccessKit updates.
     pub fn handle_window_resized<R>(
         &mut self,
         physical_width: u32,
@@ -286,6 +341,7 @@ impl WgpuEguiUiHost {
         let viewport = ViewportSize::new(logical_w, logical_h, scale);
         let _ = self.apply_command(UiHostCommand::UpdateViewport { viewport });
         on_viewport_resized(viewport);
+        let _ = self.accesskit_adapter.flush_pending();
         viewport
     }
 
@@ -437,16 +493,12 @@ where
                         .detach_accessibility_adapter(self.shell);
                 }
                 accesskit_winit::WindowEvent::ActionRequested(request) => {
-                    let _ = self
-                        .host
-                        .handle_accesskit_action_request(self.shell, &request);
-                    if !self.shell.pending_shell_commands().is_empty() {
-                        (self.on_event)(
-                            self.shell,
-                            DesktopLoopCallbackEvent::FrameActions(&[]),
-                            &self.host_proxy,
-                        );
-                    }
+                    let _ = self.host.dispatch_accesskit_action_event(
+                        self.shell,
+                        &request,
+                        &self.host_proxy,
+                        &mut *self.on_event,
+                    );
                     if let Some(gpu) = &self.host.gpu_surface {
                         gpu.window.request_redraw();
                     }
@@ -505,17 +557,20 @@ where
                             );
                         },
                     );
+                    let _ = self.host.accesskit_adapter.flush_pending();
                 }
             }
             winit::event::WindowEvent::RedrawRequested => {
                 if let Ok(frame_result) = self.host.render_desktop_gpu_frame(self.shell)
-                    && should_dispatch_frame_actions(&frame_result, self.shell)
-                {
-                    (self.on_event)(
+                    && self.host.dispatch_post_frame_actions(
                         self.shell,
-                        DesktopLoopCallbackEvent::FrameActions(&frame_result.actions),
+                        &frame_result,
                         &self.host_proxy,
-                    );
+                        &mut *self.on_event,
+                    )
+                    && let Some(gpu) = &self.host.gpu_surface
+                {
+                    gpu.window.request_redraw();
                 }
             }
             _ => {}

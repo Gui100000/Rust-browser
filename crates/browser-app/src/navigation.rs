@@ -1,6 +1,6 @@
 //! Tab lifecycle management and synchronized UI/orchestrator tab operations for [`BrowserApp`].
 
-use browser_core::{CoreError, TabId, TabManager, redact_sensitive_text};
+use browser_core::{CoreError, ExecutionMode, TabId, TabManager, redact_sensitive_text};
 use web_engine::{EngineError, WebEngineBackend};
 
 use crate::BrowserApp;
@@ -43,6 +43,17 @@ fn map_engine_error(err: &EngineError) -> CoreError {
 }
 
 impl BrowserApp {
+    fn should_sync_viewport_accessibility(&self) -> bool {
+        self.config.execution_mode == ExecutionMode::Gui
+            || self.ui.viewport_accessibility().is_some()
+    }
+
+    fn sync_viewport_accessibility_if_needed(&mut self) {
+        if self.should_sync_viewport_accessibility() {
+            self.sync_viewport_accessibility();
+        }
+    }
+
     /// Drives `self.orchestrator.engine_mut().navigate(url)` when `url` is non-empty, returns
     /// the post-redirect `current_url()` on success, and maps engine failures to typed
     /// [`CoreError::NavigationBlocked`] (policy/SSRF/downgrade/adblock) or
@@ -58,9 +69,7 @@ impl BrowserApp {
         match self.orchestrator.engine_mut().navigate(url) {
             Ok(()) => {
                 let final_url = self.orchestrator.engine().current_url().to_owned();
-                if self.ui.viewport_accessibility().is_some() {
-                    self.sync_viewport_accessibility();
-                }
+                self.sync_viewport_accessibility_if_needed();
                 Ok(final_url)
             }
             Err(engine_err) => {
@@ -70,9 +79,7 @@ impl BrowserApp {
                     self.orchestrator
                         .engine_mut()
                         .load_html("about:error", &error_html);
-                    if self.ui.viewport_accessibility().is_some() {
-                        self.sync_viewport_accessibility();
-                    }
+                    self.sync_viewport_accessibility_if_needed();
                 }
                 Err(core_err)
             }
@@ -140,7 +147,9 @@ impl BrowserApp {
         } else {
             final_url
         };
-        self.open_tab_without_engine_sync(committed)
+        let tab_id = self.open_tab_without_engine_sync(committed)?;
+        self.sync_viewport_accessibility_if_needed();
+        Ok(tab_id)
     }
 
     /// Opens a new child tab parented under `parent_id` after validating `url` against the
@@ -170,6 +179,7 @@ impl BrowserApp {
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
+        self.sync_viewport_accessibility_if_needed();
         Ok(tab_id)
     }
 
@@ -199,6 +209,7 @@ impl BrowserApp {
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
+        self.sync_viewport_accessibility_if_needed();
         Ok(())
     }
 
@@ -231,9 +242,7 @@ impl BrowserApp {
             }
             self.tabs.activate_tab(id)?;
             let _ = self.orchestrator.set_active_tab(id);
-            if self.ui.viewport_accessibility().is_some() {
-                self.sync_viewport_accessibility();
-            }
+            self.sync_viewport_accessibility_if_needed();
             self.ui.sync_tabs(&self.tabs.list_tabs());
             self.sync_active_tab_navigation_state();
             self.sync_active_tab_context_panel();
@@ -246,10 +255,8 @@ impl BrowserApp {
             if !final_url.is_empty() && final_url != url {
                 let _ = self.tabs.update_tab_url(id, &final_url);
             }
-            if self.ui.viewport_accessibility().is_some() {
-                self.sync_viewport_accessibility();
-            }
         }
+        self.sync_viewport_accessibility_if_needed();
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
@@ -269,6 +276,7 @@ impl BrowserApp {
     /// the newly active tab (or resets cleanly to `about:blank` when closing the last open tab),
     /// and synchronizes the UI tab tree and URL bar.
     pub fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
+        let previous_active = self.tabs.active_tab().map(|tab| tab.id);
         self.tabs.close_tab(id)?;
         let _ = self.orchestrator.close_tab(id);
         if let Some((active_id, url)) = self.tabs.active_tab().map(|tab| (tab.id, tab.url.clone()))
@@ -280,13 +288,16 @@ impl BrowserApp {
             {
                 let _ = self.tabs.update_tab_url(active_id, &final_url);
             }
-        } else if self.sync_engine_to_url("about:blank").is_err() {
-            self.orchestrator
-                .engine_mut()
-                .load_html("about:blank", BLANK_DOCUMENT_HTML);
-            if self.ui.viewport_accessibility().is_some() {
-                self.sync_viewport_accessibility();
+            if previous_active != Some(active_id) {
+                self.sync_viewport_accessibility_if_needed();
             }
+        } else {
+            if self.sync_engine_to_url("about:blank").is_err() {
+                self.orchestrator
+                    .engine_mut()
+                    .load_html("about:blank", BLANK_DOCUMENT_HTML);
+            }
+            self.sync_viewport_accessibility_if_needed();
         }
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
@@ -488,6 +499,136 @@ mod tests {
         assert_eq!(
             app.activate_tab_with_engine_result(missing).unwrap_err(),
             CoreError::TabNotFound(missing)
+        );
+    }
+
+    #[test]
+    fn gui_navigation_and_tab_lifecycle_updates_viewport_accessibility() {
+        use browser_core::ExecutionMode;
+
+        let fetcher = Arc::new(MockNavFetcher::new());
+        fetcher.set_html(
+            "https://alpha.example/one",
+            "https://alpha.example/one",
+            "<html><head><title>Page One</title></head><body><h1>Alpha Heading</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://alpha.example/two",
+            "https://alpha.example/two",
+            "<html><head><title>Page Two</title></head><body><h1>Beta Heading</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://child.example/sub",
+            "https://child.example/sub",
+            "<html><head><title>Child Page</title></head><body><h1>Child Heading</h1></body></html>",
+        );
+
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            config,
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+        let has_heading = |app: &BrowserApp, needle: &str| {
+            app.ui()
+                .viewport_accessibility()
+                .is_some_and(|sub| sub.nodes.values().any(|n| n.name.contains(needle)))
+        };
+
+        // 1. open_tab mounts and populates viewport_accessibility in GUI mode.
+        let initial_tab = app.tabs().active_tab().map(|t| t.id);
+        let tab1 = app
+            .open_tab("https://alpha.example/one")
+            .expect("open tab1");
+        assert!(has_heading(&app, "Alpha Heading"));
+        if let Some(id) = initial_tab {
+            app.close_tab(id).expect("close initial homepage tab");
+        }
+
+        // 2. open_child_tab switches active tab and refreshes viewport_accessibility.
+        let child_tab = app
+            .open_child_tab(tab1, "https://child.example/sub")
+            .expect("open child tab");
+        assert!(has_heading(&app, "Child Heading"));
+
+        // 3. activate_tab switches back to tab1 and refreshes viewport_accessibility.
+        app.activate_tab(tab1).expect("activate tab1");
+        assert!(has_heading(&app, "Alpha Heading"));
+
+        // 4. Navigate active tab -> go_back -> go_forward -> reload_active_tab.
+        let _ = app
+            .navigate_active_tab("https://alpha.example/two")
+            .expect("navigate to page two");
+        assert!(has_heading(&app, "Beta Heading"));
+
+        let _ = app.go_back().expect("go back");
+        assert!(has_heading(&app, "Alpha Heading"));
+
+        let _ = app.go_forward().expect("go forward");
+        assert!(has_heading(&app, "Beta Heading"));
+
+        fetcher.set_html(
+            "https://alpha.example/two",
+            "https://alpha.example/two",
+            "<html><head><title>Page Two Reloaded</title></head><body><h1>Reloaded Heading</h1></body></html>",
+        );
+        let _ = app.reload_active_tab().expect("reload active tab");
+        assert!(has_heading(&app, "Reloaded Heading"));
+
+        // 5. close_tab switches active tab to child_tab and refreshes viewport_accessibility.
+        app.close_tab(tab1).expect("close tab1");
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(child_tab));
+        assert!(has_heading(&app, "Child Heading"));
+
+        // 6. Closing the last remaining tab resets to about:blank and refreshes viewport_accessibility.
+        app.close_tab(child_tab).expect("close last tab");
+        assert!(app.tabs().active_tab().is_none());
+        assert!(app.ui().viewport_accessibility().is_some());
+        assert!(!has_heading(&app, "Child Heading"));
+    }
+
+    #[test]
+    fn headless_sync_engine_to_url_does_not_mount_viewport_accessibility() {
+        use browser_core::ExecutionMode;
+
+        let fetcher = Arc::new(MockNavFetcher::new());
+        fetcher.set_html(
+            "https://headless.example/page",
+            "https://headless.example/page",
+            "<html><head><title>Headless</title></head><body><h1>Headless Heading</h1></body></html>",
+        );
+
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            config,
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+        let final_url = app
+            .sync_engine_to_url("https://headless.example/page")
+            .expect("headless engine navigation should succeed");
+        assert_eq!(final_url, "https://headless.example/page");
+        assert!(
+            app.ui().viewport_accessibility().is_none(),
+            "pure Headless mode must not mount viewport_accessibility during sync_engine_to_url"
+        );
+
+        let _tab = app
+            .open_tab("https://headless.example/page")
+            .expect("headless open_tab should succeed");
+        assert!(
+            app.ui().viewport_accessibility().is_none(),
+            "pure Headless mode must not mount viewport_accessibility during open_tab"
         );
     }
 }

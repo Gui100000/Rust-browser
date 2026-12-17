@@ -1085,3 +1085,78 @@ fn desktop_update_settings_write_failure_records_redacted_error_and_announces_st
 
     let _ = fs::remove_dir_all(&dir_as_config);
 }
+
+#[test]
+fn desktop_gui_startup_and_process_frame_mount_and_update_viewport_accessibility_without_hot_swap()
+{
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use web_engine::InMemoryHttpFetcher;
+
+    use crate::desktop_host::prepare_desktop_live_shell;
+
+    let fetcher = InMemoryHttpFetcher::new()
+        .with_html(
+            "https://start.example/home",
+            "<html><head><title>Start Home</title></head><body><main><h1>Welcome Home</h1></main></body></html>",
+            BTreeMap::new(),
+        )
+        .with_html(
+            "https://next.example/docs",
+            "<html><head><title>Next Docs</title></head><body><main><h1>API Reference</h1></main></body></html>",
+            BTreeMap::new(),
+        );
+
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Gui,
+        ..BrowserConfig::default()
+    };
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1280, 800, 1.0),
+    );
+    app.with_http_fetcher(Arc::new(fetcher));
+
+    // Startup mounts viewport accessibility without calling hot_swap_mode.
+    let mut live_shell = prepare_desktop_live_shell(&mut app);
+    assert!(
+        live_shell.viewport_accessibility().is_some(),
+        "desktop GUI startup must mount viewport accessibility on live_shell without hot_swap_mode"
+    );
+
+    // Navigating through process_desktop_frame refreshes live_shell.viewport_accessibility().
+    let _ = live_shell.navigate_to_url("https://start.example/home");
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    let home_subtree = live_shell
+        .viewport_accessibility()
+        .expect("viewport subtree mounted after first navigation");
+    assert!(
+        home_subtree
+            .nodes
+            .values()
+            .any(|node| node.name.contains("Welcome Home")),
+        "expected 'Welcome Home' in mounted viewport accessibility subtree"
+    );
+
+    let _ = live_shell.navigate_to_url("https://next.example/docs");
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    let docs_subtree = live_shell
+        .viewport_accessibility()
+        .expect("viewport subtree updated after second navigation");
+    assert!(
+        docs_subtree
+            .nodes
+            .values()
+            .any(|node| node.name.contains("API Reference")),
+        "expected 'API Reference' in updated viewport accessibility subtree"
+    );
+    assert!(
+        !docs_subtree
+            .nodes
+            .values()
+            .any(|node| node.name.contains("Welcome Home")),
+        "stale page content must be replaced in updated viewport accessibility subtree"
+    );
+}

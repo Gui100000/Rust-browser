@@ -885,6 +885,15 @@ fn desktop_display_status() -> DesktopDisplayStatus {
     }
 }
 
+/// Mounts the initial web viewport accessibility subtree on `app`, clones the UI shell, and
+/// synchronizes authoritative [`BrowserApp`] state onto the live desktop shell.
+pub(crate) fn prepare_desktop_live_shell(app: &mut BrowserApp) -> HeadlessUiShell {
+    app.sync_viewport_accessibility();
+    let mut live_shell = app.ui().clone();
+    sync_shell_from_app(app, &mut live_shell);
+    live_shell
+}
+
 /// Initializes the persistent main-thread [`WgpuEguiUiHost`], drains initial host bridge
 /// commands, and launches the desktop `winit` event loop when not in dry-run mode and a
 /// display server is available.
@@ -921,8 +930,7 @@ pub fn run_desktop_gui(
         }
     }
 
-    let mut live_shell = app.ui().clone();
-    sync_shell_from_app(app, &mut live_shell);
+    let mut live_shell = prepare_desktop_live_shell(app);
     let _ = present_active_page_frame(app, &mut host);
     match host.run_desktop_event_loop_with_handler(&mut live_shell, |shell, event, proxy| {
         match event {

@@ -1744,3 +1744,186 @@ fn desktop_chrome_tab_tree_truncates_long_urls_without_colliding_with_close_butt
 
     output.textures_delta.clear();
 }
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn runner_frame_actions_and_events_flush_polite_status_and_viewport_subtree_same_cycle() {
+    use std::collections::BTreeMap;
+
+    use crate::accessibility::{
+        ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds, ViewportNodeRole,
+    };
+    use crate::wgpu_host::accessibility::RecordingAccessKitSink;
+    use crate::wgpu_host::{ChromeRenderResult, DesktopLoopCallbackEvent, WgpuHostProxy};
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = sample_desktop_shell();
+    let sink = SharedRecordingSink::default();
+    let proxy = WgpuHostProxy::recording();
+
+    // Verify RecordingAccessKitSink compatibility alongside SharedRecordingSink inspection.
+    let mut probe_sink = RecordingAccessKitSink::new();
+    assert!(probe_sink.updates().is_empty());
+
+    let _ = host
+        .accesskit_adapter_mut()
+        .attach_accessibility_adapter(&mut shell, Box::new(sink.clone()));
+    let initial_count = sink.len();
+    assert_eq!(initial_count, 1);
+
+    // 1. Idle frame with no actions or pending commands does not dispatch or flush.
+    let idle_result = ChromeRenderResult::default();
+    let mut called = false;
+    let needs_redraw = host.dispatch_post_frame_actions(
+        &mut shell,
+        &idle_result,
+        &proxy,
+        |_live_shell, _event, _proxy| {
+            called = true;
+        },
+    );
+    assert!(!needs_redraw);
+    assert!(!called);
+    assert_eq!(sink.len(), initial_count);
+
+    // 2. FrameActions mutating live_shell (mounting viewport subtree + polite status announcement)
+    //    flushes both to the AccessKit sink on the same dispatch cycle and requests a redraw.
+    let action_result = ChromeRenderResult {
+        actions: vec![ChromeRenderAction::ClearHistory],
+        ..ChromeRenderResult::default()
+    };
+    let mut doc_node = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Docs");
+    doc_node.children = vec![2];
+    doc_node.viewport_bounds = Some(ViewportBounds::new(0.0, 0.0, 800.0, 600.0));
+    doc_node.window_bounds = Some(ViewportBounds::new(0.0, 0.0, 800.0, 600.0));
+
+    let mut heading_node = ViewportAccessibilityNode::new(
+        2,
+        ViewportNodeRole::Heading,
+        "Immediate Accessibility Heading",
+    );
+    heading_node.level = Some(1);
+    heading_node.viewport_bounds = Some(ViewportBounds::new(16.0, 16.0, 300.0, 32.0));
+    heading_node.window_bounds = Some(ViewportBounds::new(16.0, 16.0, 300.0, 32.0));
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(1, doc_node);
+    nodes.insert(2, heading_node);
+    let subtree = ViewportAccessibilitySubtree {
+        url: "https://docs.example/".to_owned(),
+        title: "Docs".to_owned(),
+        root_ids: vec![1],
+        nodes,
+        ..ViewportAccessibilitySubtree::default()
+    };
+
+    let needs_redraw = host.dispatch_post_frame_actions(
+        &mut shell,
+        &action_result,
+        &proxy,
+        |live_shell, event, _proxy| {
+            assert!(matches!(event, DesktopLoopCallbackEvent::FrameActions(_)));
+            live_shell.mount_viewport_accessibility(subtree.clone());
+            live_shell.announce_polite_status("Navigation complete: Docs loaded");
+        },
+    );
+    assert!(
+        needs_redraw,
+        "FrameActions dispatch must signal a follow-up window redraw"
+    );
+
+    let after_frame_updates = sink.snapshot();
+    assert!(
+        after_frame_updates.len() > initial_count,
+        "FrameActions must flush pending AccessKit updates on the same dispatch cycle"
+    );
+    let latest_update = after_frame_updates
+        .last()
+        .expect("expected flushed TreeUpdate after FrameActions");
+    let live_node = latest_update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID)
+        .map(|(_, node)| node)
+        .expect("flushed TreeUpdate must include LIVE_ANNOUNCEMENT_NODE_ID");
+    assert_eq!(
+        live_node.label(),
+        Some("Navigation complete: Docs loaded"),
+        "polite status announcement must reach AccessKit sink on the same dispatch cycle"
+    );
+    let heading_node_id = AccessKitBridge::viewport_node_id(2);
+    let heading_node = latest_update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == heading_node_id)
+        .map(|(_, node)| node)
+        .expect("flushed TreeUpdate must include mounted viewport heading node");
+    assert_eq!(
+        heading_node.label(),
+        Some("Immediate Accessibility Heading")
+    );
+
+    // 3. WindowEvent::Resized flushes post-callback AccessKit updates on the same cycle.
+    let before_resize_count = sink.len();
+    let _ = host.handle_window_resized(1920, 1080, 1.0, |viewport| {
+        shell.update_viewport(viewport, crate::SafeAreaInsets::default());
+        shell.announce_polite_status("Window resized to 1920x1080");
+    });
+    assert!(
+        sink.len() > before_resize_count,
+        "handle_window_resized must flush AccessKit updates after callback returns"
+    );
+    let resize_update = sink.snapshot();
+    let resize_live_node = resize_update
+        .last()
+        .expect("resize update")
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID)
+        .map(|(_, node)| node)
+        .expect("resize TreeUpdate must include LIVE_ANNOUNCEMENT_NODE_ID");
+    assert_eq!(
+        resize_live_node.label(),
+        Some("Window resized to 1920x1080")
+    );
+
+    // 4. ActionRequested flushes post-callback AccessKit updates on the same cycle.
+    let before_action_count = sink.len();
+    let new_tab_req = accesskit::ActionRequest {
+        action: accesskit::Action::Click,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: AccessKitBridge::NEW_TAB_BUTTON_NODE_ID,
+        data: None,
+    };
+    let _ = host.dispatch_accesskit_action_event(
+        &mut shell,
+        &new_tab_req,
+        &proxy,
+        |live_shell, event, _proxy| {
+            assert!(matches!(event, DesktopLoopCallbackEvent::FrameActions(&[])));
+            let _ = live_shell.drain_shell_commands();
+            live_shell.announce_polite_status("Opened new tab via assistive action");
+        },
+    );
+    assert!(
+        sink.len() > before_action_count,
+        "ActionRequested must flush AccessKit updates after callback returns"
+    );
+    let action_update = sink.snapshot();
+    let action_live_node = action_update
+        .last()
+        .expect("action update")
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == AccessKitBridge::LIVE_ANNOUNCEMENT_NODE_ID)
+        .map(|(_, node)| node)
+        .expect("action TreeUpdate must include LIVE_ANNOUNCEMENT_NODE_ID");
+    assert_eq!(
+        action_live_node.label(),
+        Some("Opened new tab via assistive action")
+    );
+
+    // Keep probe_sink referenced cleanly.
+    probe_sink.push_tree_update(action_update.last().expect("update").clone());
+    assert_eq!(probe_sink.updates().len(), 1);
+}

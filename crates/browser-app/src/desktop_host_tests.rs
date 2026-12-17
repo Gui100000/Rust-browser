@@ -1613,7 +1613,8 @@ mod background_navigation_tests {
 
     struct DelayedRoute {
         gate: Option<Arc<Gate>>,
-        html: String,
+        html: Option<String>,
+        error_reason: Option<String>,
     }
 
     struct DelayedTestFetcher {
@@ -1636,7 +1637,19 @@ mod background_navigation_tests {
                 url.to_owned(),
                 DelayedRoute {
                     gate,
-                    html: html.to_owned(),
+                    html: Some(html.to_owned()),
+                    error_reason: None,
+                },
+            );
+        }
+
+        fn add_error_route(&self, url: &str, reason: &str, gate: Option<Arc<Gate>>) {
+            self.routes.lock().expect("routes").insert(
+                url.to_owned(),
+                DelayedRoute {
+                    gate,
+                    html: None,
+                    error_reason: Some(reason.to_owned()),
                 },
             );
         }
@@ -1692,13 +1705,17 @@ mod background_navigation_tests {
                 .expect("cancellations")
                 .insert(request.url.clone(), cancellation.clone());
 
-            let (gate, html) = {
+            let (gate, html, error_reason) = {
                 let guard = self.routes.lock().expect("routes");
                 let route = guard.get(&request.url).ok_or_else(|| HttpFetchError::Io {
                     redacted_url: request.url.clone(),
                     reason: "unmapped route".to_owned(),
                 })?;
-                (route.gate.clone(), route.html.clone())
+                (
+                    route.gate.clone(),
+                    route.html.clone(),
+                    route.error_reason.clone(),
+                )
             };
 
             if let Some(gate) = gate
@@ -1706,6 +1723,13 @@ mod background_navigation_tests {
             {
                 return Err(HttpFetchError::Cancelled {
                     redacted_url: request.url.clone(),
+                });
+            }
+
+            if let Some(reason) = error_reason {
+                return Err(HttpFetchError::Io {
+                    redacted_url: request.url.clone(),
+                    reason,
                 });
             }
 
@@ -1718,7 +1742,7 @@ mod background_navigation_tests {
                         "text/html; charset=utf-8".to_owned(),
                     )]),
                 ),
-                body: html.into_bytes(),
+                body: html.unwrap_or_default().into_bytes(),
             })
         }
     }
@@ -2150,6 +2174,507 @@ mod background_navigation_tests {
         );
         assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab1_id));
         assert_eq!(app.web_engine().current_url(), "https://race.example/new");
+    }
+
+    #[test]
+    fn desktop_cross_tab_switch_prevents_viewport_origin_spoofing() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_attacker = Gate::new();
+        fetcher.add_route(
+            "https://attacker.example/spoof",
+            "<html><head><title>Spoofed</title></head><body><h1>Spoofed</h1></body></html>",
+            Some(Arc::clone(&gate_attacker)),
+        );
+        fetcher.add_route(
+            "https://attacker.example/prequeued",
+            "<html><head><title>Prequeued</title></head><body><h1>Prequeued</h1></body></html>",
+            None,
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        let tab1_id = app.tabs().active_tab().expect("tab1").id;
+        let tab2_id = app
+            .open_tab_without_engine_sync("about:blank")
+            .expect("tab2 created");
+        app.tabs.activate_tab(tab1_id).expect("activate tab1");
+        sync_shell_from_app(&app, &mut live_shell);
+
+        // Part A: In-flight fetch on tab1 is cancelled when switching synchronously to tab2.
+        let _ = live_shell.navigate_to_url("https://attacker.example/spoof");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://attacker.example/spoof");
+        assert_eq!(
+            app.tabs().get_tab(tab1_id).map(|t| t.state.clone()),
+            Some(TabState::Loading)
+        );
+
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab2_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://attacker.example/spoof")
+                .expect("attacker cancellation")
+                .is_cancelled(),
+            "switching to tab2 must cancel tab1's in-flight fetch"
+        );
+        assert_eq!(
+            app.tabs().get_tab(tab1_id).map(|t| t.state.clone()),
+            Some(TabState::Ready),
+            "tab1 loading state must be cleared on cross-tab switch"
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab2_id));
+        assert_eq!(app.web_engine().current_url(), "about:blank");
+
+        let _ = proxy.drain_recorded_frames();
+        gate_attacker.release();
+        std::thread::sleep(Duration::from_millis(20));
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab2_id));
+        assert_eq!(app.web_engine().current_url(), "about:blank");
+        assert!(proxy.drain_recorded_frames().is_empty());
+
+        // Part B: Even when tab1's worker already queued Completed before switching, drain_results
+        // must discard it without overwriting tab2's viewport.
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab1_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        let _ = proxy.take_recorded_wakeups();
+        let _ = live_shell.navigate_to_url("https://attacker.example/prequeued");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        wait_for_wakeup(&proxy);
+
+        // Switch to tab2 before draining tab1's already-queued result.
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab2_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        let _ = proxy.drain_recorded_frames();
+
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab2_id));
+        assert_eq!(app.web_engine().current_url(), "about:blank");
+        assert_eq!(
+            app.tabs().get_tab(tab1_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert!(proxy.drain_recorded_frames().is_empty());
+    }
+
+    #[test]
+    fn desktop_rapid_select_tab_prevents_hijacking_and_policy_rejection_preserves_generation() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_tab1 = Gate::new();
+        let gate_tab2 = Gate::new();
+        let gate_tab3 = Gate::new();
+        fetcher.add_route(
+            "https://tab1.example/page",
+            "<html><head><title>Tab One</title></head><body><h1>Tab One</h1></body></html>",
+            Some(Arc::clone(&gate_tab1)),
+        );
+        fetcher.add_route(
+            "https://tab2.example/slow",
+            "<html><head><title>Tab Two</title></head><body><h1>Tab Two</h1></body></html>",
+            Some(Arc::clone(&gate_tab2)),
+        );
+        fetcher.add_route(
+            "https://tab3.example/fast",
+            "<html><head><title>Tab Three</title></head><body><h1>Tab Three</h1></body></html>",
+            Some(Arc::clone(&gate_tab3)),
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        let tab1_id = app.tabs().active_tab().expect("tab1").id;
+        let tab2_id = app
+            .open_tab_without_engine_sync("https://tab2.example/slow")
+            .expect("tab2");
+        let tab3_id = app
+            .open_tab_without_engine_sync("https://tab3.example/fast")
+            .expect("tab3");
+        let blocked_tab_id = app
+            .open_tab_without_engine_sync("http://insecure.example/blocked")
+            .expect("blocked tab");
+        let strict_policy = app
+            .web_engine()
+            .navigation_policy()
+            .clone()
+            .with_https_only(true);
+        *app.orchestrator_mut().engine_mut() =
+            web_engine::PureRustWebEngine::new().with_navigation_policy(strict_policy);
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        app.tabs.activate_tab(tab1_id).expect("activate tab1");
+        sync_shell_from_app(&app, &mut live_shell);
+
+        // 1. Policy-rejected SelectTab must keep tab1 active and must NOT advance selection_generation
+        // or cancel tab1's in-flight navigation.
+        let _ = live_shell.navigate_to_url("https://tab1.example/page");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://tab1.example/page");
+
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(blocked_tab_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab1_id));
+        assert!(
+            !fetcher
+                .cancellation_for("https://tab1.example/page")
+                .expect("tab1 cancellation")
+                .is_cancelled(),
+            "policy-rejected SelectTab must not cancel tab1's in-flight navigation"
+        );
+        gate_tab1.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab1_id));
+        assert_eq!(app.web_engine().current_url(), "https://tab1.example/page");
+
+        // 2. Rapid SelectTab(tab2) followed by SelectTab(tab3): tab2 is cancelled and cannot
+        // hijack tab3 even if tab2's worker finishes after tab3 commits.
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab2_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://tab2.example/slow");
+        assert_eq!(
+            app.tabs().get_tab(tab2_id).map(|t| t.state.clone()),
+            Some(TabState::Loading)
+        );
+
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab3_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://tab3.example/fast");
+        assert!(
+            fetcher
+                .cancellation_for("https://tab2.example/slow")
+                .expect("tab2 cancellation")
+                .is_cancelled(),
+            "selecting tab3 must cancel pending SelectTab(tab2)"
+        );
+        assert_eq!(
+            app.tabs().get_tab(tab2_id).map(|t| t.state.clone()),
+            Some(TabState::Ready),
+            "tab2 loading state must be cleared when superseded by tab3"
+        );
+
+        gate_tab3.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab3_id));
+        assert_eq!(app.web_engine().current_url(), "https://tab3.example/fast");
+
+        gate_tab2.release();
+        std::thread::sleep(Duration::from_millis(20));
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(
+            app.tabs().active_tab().map(|t| t.id),
+            Some(tab3_id),
+            "stale SelectTab(tab2) must never hijack tab3"
+        );
+        assert_eq!(app.web_engine().current_url(), "https://tab3.example/fast");
+        assert_eq!(
+            app.tabs().get_tab(tab2_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+    }
+
+    #[test]
+    fn desktop_cross_tab_error_does_not_clobber_active_viewport() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        fetcher.add_error_route("https://broken.example/fail", "connection refused", None);
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        let tab1_id = app.tabs().active_tab().expect("tab1").id;
+        let tab2_id = app
+            .open_tab_without_engine_sync("about:blank")
+            .expect("tab2");
+        app.tabs.activate_tab(tab1_id).expect("activate tab1");
+        sync_shell_from_app(&app, &mut live_shell);
+
+        // Queue a failing navigation on tab1 and wait until the worker has queued the Failed result.
+        let _ = proxy.take_recorded_wakeups();
+        let _ = live_shell.navigate_to_url("https://broken.example/fail");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        wait_for_wakeup(&proxy);
+
+        // Switch to tab2 before draining tab1's failure result.
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab2_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        let _ = proxy.drain_recorded_frames();
+        let announcement_before = live_shell.latest_announcement().message.clone();
+
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(tab2_id));
+        assert_eq!(
+            app.web_engine().current_url(),
+            "about:blank",
+            "stale tab1 error must not clobber tab2 with about:error"
+        );
+        assert_eq!(
+            app.tabs().get_tab(tab1_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert!(proxy.drain_recorded_frames().is_empty());
+        assert_eq!(
+            live_shell.latest_announcement().message,
+            announcement_before,
+            "stale cross-tab error must not announce into active tab"
+        );
+
+        // Direct defense-in-depth check: BrowserApp::apply_background_navigation_error on a
+        // non-active tab clears loading without loading about:error into the active viewport.
+        app.begin_tab_loading(tab1_id);
+        let err = app.apply_background_navigation_error(
+            tab1_id,
+            "https://broken.example/direct",
+            &web_engine::EngineError::NavigationFailed {
+                url: "https://broken.example/direct".to_owned(),
+                reason: "connection reset".to_owned(),
+            },
+        );
+        assert!(matches!(err, browser_core::CoreError::NavigationFailed(_)));
+        assert_eq!(app.web_engine().current_url(), "about:blank");
+        assert_eq!(
+            app.tabs().get_tab(tab1_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+    }
+
+    #[test]
+    fn desktop_new_tab_and_active_close_tab_cancel_mid_load_fetches() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_slow = Gate::new();
+        let gate_select = Gate::new();
+        fetcher.add_route(
+            "https://slow.example/newtab-race",
+            "<html><head><title>Slow</title></head><body><h1>Slow</h1></body></html>",
+            Some(Arc::clone(&gate_slow)),
+        );
+        fetcher.add_route(
+            "https://slow.example/close-race",
+            "<html><head><title>Close Race</title></head><body><h1>Close Race</h1></body></html>",
+            Some(Arc::clone(&gate_select)),
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        let tab1_id = app.tabs().active_tab().expect("tab1").id;
+
+        // 1. Start slow navigation on tab1, then press NewTab mid-load.
+        let _ = live_shell.navigate_to_url("https://slow.example/newtab-race");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://slow.example/newtab-race");
+
+        let _ = live_shell.new_tab();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        let new_tab_id = app.tabs().active_tab().expect("new tab").id;
+        assert_ne!(new_tab_id, tab1_id);
+        assert!(
+            fetcher
+                .cancellation_for("https://slow.example/newtab-race")
+                .expect("newtab cancellation")
+                .is_cancelled(),
+            "NewTab mid-load must cancel tab1's in-flight fetch"
+        );
+        assert_eq!(
+            app.tabs().get_tab(tab1_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert_eq!(app.web_engine().current_url(), "about:blank");
+
+        let _ = proxy.drain_recorded_frames();
+        gate_slow.release();
+        std::thread::sleep(Duration::from_millis(20));
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(new_tab_id));
+        assert_eq!(app.web_engine().current_url(), "about:blank");
+        assert!(proxy.drain_recorded_frames().is_empty());
+
+        // 2. Pending SelectTab(tab3) while new_tab_id is active, then CloseTab(new_tab_id) closes
+        // the active tab -> pending SelectTab(tab3) must be cancelled and never hijack.
+        let tab3_id = app
+            .open_tab_without_engine_sync("https://slow.example/close-race")
+            .expect("tab3");
+        app.tabs.activate_tab(new_tab_id).expect("activate new_tab");
+        sync_shell_from_app(&app, &mut live_shell);
+
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab3_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://slow.example/close-race");
+
+        let _ = live_shell.close_tab(new_tab_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://slow.example/close-race")
+                .expect("close-race cancellation")
+                .is_cancelled(),
+            "closing active tab must cancel pending cross-tab SelectTab"
+        );
+        assert_eq!(
+            app.tabs().get_tab(tab3_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+
+        let active_after_close = app.tabs().active_tab().expect("active after close").id;
+        let url_after_close = app.web_engine().current_url().to_owned();
+        gate_select.release();
+        std::thread::sleep(Duration::from_millis(20));
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(
+            app.tabs().active_tab().map(|t| t.id),
+            Some(active_after_close)
+        );
+        assert_eq!(app.web_engine().current_url(), url_after_close);
     }
 
     #[test]

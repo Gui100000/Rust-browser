@@ -284,6 +284,8 @@ pub unsafe extern "C" fn browser_app_edit_captured_media_json(
             return FfiStatus::InvalidArgument;
         };
 
+        handle_ref.bump_accessibility_revision();
+
         let response_json = match edit_outcome {
             Ok(result) => {
                 let output_base64 = match &result.route {

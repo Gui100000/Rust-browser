@@ -221,20 +221,29 @@ class MainActivity : Activity() {
         val manager = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
             ?: return
         val listener = AccessibilityManager.AccessibilityStateChangeListener { enabled ->
-            if (uiSnapshotRevisionTracker.onAccessibilityStateChanged(enabled)) {
-                runOnFfiThread {
-                    val uiSnapshot = captureUiSnapshot(forceA11yRefresh = true)
+            handleAccessibilityStateChange(
+                tracker = uiSnapshotRevisionTracker,
+                enabled = enabled,
+                onEnabledRefresh = {
+                    runOnFfiThread {
+                        val uiSnapshot = captureUiSnapshot(forceA11yRefresh = true)
+                        postToUi {
+                            applyUiSnapshot(
+                                uiSnapshot,
+                                eventMessage = null,
+                                showBanner = false,
+                                isError = false,
+                                syncUrlBar = false
+                            )
+                        }
+                    }
+                },
+                onDisabledClear = {
                     postToUi {
-                        applyUiSnapshot(
-                            uiSnapshot,
-                            eventMessage = null,
-                            showBanner = false,
-                            isError = false,
-                            syncUrlBar = false
-                        )
+                        viewportSurface.clearAccessibilityTree()
                     }
                 }
-            }
+            )
         }
         manager.addAccessibilityStateChangeListener(listener)
         accessibilityManager = manager
@@ -1597,5 +1606,24 @@ internal class UiSnapshotRevisionTracker {
     fun onAccessibilityStateChanged(enabled: Boolean): Boolean {
         lastA11yRevision = 0L
         return enabled
+    }
+}
+
+/**
+ * Pure-Kotlin dispatcher for `AccessibilityManager.AccessibilityStateChangeListener`:
+ * - When [enabled] is `true`, resets [tracker] and triggers [onEnabledRefresh].
+ * - When [enabled] is `false`, resets [tracker] and invokes [onDisabledClear] so stale virtual
+ *   accessibility nodes and focus highlight outlines are cleared immediately.
+ */
+internal fun handleAccessibilityStateChange(
+    tracker: UiSnapshotRevisionTracker,
+    enabled: Boolean,
+    onEnabledRefresh: () -> Unit,
+    onDisabledClear: () -> Unit
+) {
+    if (tracker.onAccessibilityStateChanged(enabled)) {
+        onEnabledRefresh()
+    } else {
+        onDisabledClear()
     }
 }

@@ -222,4 +222,139 @@ class AccessibleViewportViewTest {
             )
         )
     }
+
+    @Test
+    fun snapshotGraphBuilderPreservesPreOrderInsertionAndDescendantHitTestPrecedence() {
+        val builder = AccessibleViewportView.Companion.SnapshotGraphBuilder()
+        val rawNodes = linkedMapOf(
+            1L to AccessibleViewportView.Companion.RawViewportNode(
+                role = "main",
+                name = "Main content",
+                logicalBounds = AccessibleViewportView.LogicalBounds(0f, 0f, 400f, 600f),
+                children = listOf(2L)
+            ),
+            2L to AccessibleViewportView.Companion.RawViewportNode(
+                role = "form",
+                name = "Login form",
+                logicalBounds = AccessibleViewportView.LogicalBounds(10f, 20f, 380f, 200f),
+                children = listOf(3L, 4L)
+            ),
+            3L to AccessibleViewportView.Companion.RawViewportNode(
+                role = "text_input",
+                name = "Email",
+                logicalBounds = AccessibleViewportView.LogicalBounds(20f, 40f, 260f, 48f),
+                children = emptyList()
+            ),
+            4L to AccessibleViewportView.Companion.RawViewportNode(
+                role = "button",
+                name = "Sign in",
+                logicalBounds = AccessibleViewportView.LogicalBounds(20f, 100f, 160f, 48f),
+                children = emptyList()
+            )
+        )
+        builder.projectViewportNodes(rawNodes, listOf(1L))
+        val snapshot = builder.finish()
+
+        // LinkedHashMap iteration order must be strictly pre-order: parent before descendants.
+        val insertionOrderRoles = snapshot.virtualNodes.values.map { it.role }
+        assertEquals(listOf("main", "form", "text_input", "button"), insertionOrderRoles)
+
+        val mainNode = snapshot.virtualNodes.values.first { it.role == "main" }
+        val formNode = snapshot.virtualNodes.values.first { it.role == "form" }
+        val inputNode = snapshot.virtualNodes.values.first { it.role == "text_input" }
+        val buttonNode = snapshot.virtualNodes.values.first { it.role == "button" }
+
+        assertEquals(listOf(formNode.virtualId), mainNode.childVirtualIds)
+        assertEquals(listOf(inputNode.virtualId, buttonNode.virtualId), formNode.childVirtualIds)
+
+        // Touch inside <button> (which also lies inside <form> and <main>) must hit <button>.
+        val hitButton = AccessibleViewportView.hitTestVirtualNodes(
+            virtualNodes = snapshot.virtualNodes,
+            screenX = 100, // density 2.0 -> 50dp (inside x=[20..180])
+            screenY = 240, // density 2.0 -> 120dp (inside y=[100..148])
+            viewScreenX = 0,
+            viewScreenY = 0,
+            viewWidth = 800,
+            paddingLeft = 0,
+            paddingTop = 0,
+            paddingRight = 0,
+            density = 2.0f
+        )
+        assertEquals(buttonNode.virtualId, hitButton)
+
+        // Touch inside <text_input> must hit <text_input>, not <form> or <main>.
+        val hitInput = AccessibleViewportView.hitTestVirtualNodes(
+            virtualNodes = snapshot.virtualNodes,
+            screenX = 100, // 50dp
+            screenY = 120, // 60dp (inside y=[40..88])
+            viewScreenX = 0,
+            viewScreenY = 0,
+            viewWidth = 800,
+            paddingLeft = 0,
+            paddingTop = 0,
+            paddingRight = 0,
+            density = 2.0f
+        )
+        assertEquals(inputNode.virtualId, hitInput)
+
+        // Touch inside <main> but outside <form> hits <main>.
+        val hitMain = AccessibleViewportView.hitTestVirtualNodes(
+            virtualNodes = snapshot.virtualNodes,
+            screenX = 100, // 50dp
+            screenY = 700, // 350dp (outside form y=[20..220], inside main y=[0..600])
+            viewScreenX = 0,
+            viewScreenY = 0,
+            viewWidth = 800,
+            paddingLeft = 0,
+            paddingTop = 0,
+            paddingRight = 0,
+            density = 2.0f
+        )
+        assertEquals(mainNode.virtualId, hitMain)
+    }
+
+    @Test
+    fun snapshotGraphBuilderPreservesPreOrderForSafetyPromptAndTabTree() {
+        val safetyBuilder = AccessibleViewportView.Companion.SnapshotGraphBuilder()
+        safetyBuilder.projectSafetyPrompt(
+            AccessibleViewportView.Companion.RawSafetyPrompt(
+                title = "Confirm action",
+                description = "Allow form submit?",
+                actionLabels = listOf("Allow", "Deny")
+            )
+        )
+        val safetySnapshot = safetyBuilder.finish()
+        assertEquals(
+            listOf("alert_dialog", "button", "button"),
+            safetySnapshot.virtualNodes.values.map { it.role }
+        )
+        val dialog = safetySnapshot.virtualNodes.values.first()
+        assertEquals(2, dialog.childVirtualIds.size)
+
+        val tabBuilder = AccessibleViewportView.Companion.SnapshotGraphBuilder()
+        tabBuilder.projectTabTree(
+            accessibleName = "Open tabs",
+            tabItems = listOf(
+                AccessibleViewportView.Companion.RawTabItem(
+                    tabId = 1L,
+                    accessibleName = "Tab 1",
+                    url = "https://example.com",
+                    active = true
+                ),
+                AccessibleViewportView.Companion.RawTabItem(
+                    tabId = 2L,
+                    accessibleName = "Tab 2",
+                    url = "https://rust-lang.org",
+                    active = false
+                )
+            )
+        )
+        val tabSnapshot = tabBuilder.finish()
+        assertEquals(
+            listOf("tree", "tree_item", "tree_item"),
+            tabSnapshot.virtualNodes.values.map { it.role }
+        )
+        val tree = tabSnapshot.virtualNodes.values.first()
+        assertEquals(2, tree.childVirtualIds.size)
+    }
 }

@@ -191,7 +191,7 @@ impl SemanticNode {
     /// Returns `true` if this node is marked hidden via ARIA or HTML `hidden` state.
     #[must_use]
     pub fn is_hidden(&self) -> bool {
-        self.aria_states().hidden
+        aria::is_hidden_from_attributes(&self.attributes)
     }
 
     /// Estimates the LLM token cost of serializing this node (~4 characters per token).

@@ -369,10 +369,7 @@ impl AriaStates {
             .get("aria-required")
             .and_then(|v| parse_aria_bool(v))
             .unwrap_or_else(|| attrs.get("required").is_some_and(|v| parse_html_bool(v)));
-        let hidden = attrs
-            .get("aria-hidden")
-            .and_then(|v| parse_aria_bool(v))
-            .unwrap_or_else(|| attrs.get("hidden").is_some_and(|v| parse_html_bool(v)));
+        let hidden = is_hidden_from_attributes(attrs);
         let level = attrs
             .get("aria-level")
             .and_then(|v| v.trim().parse::<u8>().ok());
@@ -404,11 +401,24 @@ impl AriaStates {
     }
 }
 
+pub(super) fn is_hidden_from_attributes(attrs: &BTreeMap<String, String>) -> bool {
+    attrs
+        .get("aria-hidden")
+        .and_then(|v| parse_aria_bool(v))
+        .unwrap_or_else(|| attrs.get("hidden").is_some_and(|v| parse_html_bool(v)))
+}
+
 fn parse_aria_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "mixed" => Some(true),
-        "false" | "0" => Some(false),
-        _ => None,
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("true")
+        || trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("mixed")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+        Some(false)
+    } else {
+        None
     }
 }
 

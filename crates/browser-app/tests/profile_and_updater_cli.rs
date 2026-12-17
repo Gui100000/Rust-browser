@@ -401,3 +401,122 @@ fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(all(unix, feature = "persistence"))]
+#[test]
+fn cli_profile_dir_enforces_owner_only_unix_permissions_on_dir_config_and_redb_stores() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // 1. Newly created leaf profile directory receives mode 0700 without altering parent dir.
+    let parent_root = temp_profile_dir("unix-perm-parent");
+    let _ = fs::remove_dir_all(&parent_root);
+    fs::create_dir_all(&parent_root).expect("create parent root");
+    fs::set_permissions(&parent_root, fs::Permissions::from_mode(0o755))
+        .expect("set parent root to 0755");
+
+    let fresh_profile = parent_root.join("fresh-profile");
+    let fresh_run = Command::new(browser_app_bin())
+        .args([
+            "--profile-dir",
+            fresh_profile.to_str().expect("utf8 path"),
+            "--headless",
+            "--dry-run",
+        ])
+        .output()
+        .expect("fresh profile dry-run should execute");
+    assert!(
+        fresh_run.status.success(),
+        "fresh profile dry-run failed: {}",
+        String::from_utf8_lossy(&fresh_run.stderr)
+    );
+
+    let parent_mode = fs::symlink_metadata(&parent_root)
+        .expect("stat parent root")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        parent_mode, 0o755,
+        "shared parent directory permissions must not be altered, got {parent_mode:o}"
+    );
+
+    let fresh_dir_mode = fs::symlink_metadata(&fresh_profile)
+        .expect("stat fresh profile dir")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        fresh_dir_mode, 0o700,
+        "fresh profile directory must have mode 0700, got {fresh_dir_mode:o}"
+    );
+
+    for db_name in ["tabs.redb", "audit.redb"] {
+        let db_path = fresh_profile.join(db_name);
+        let db_mode = fs::symlink_metadata(&db_path)
+            .unwrap_or_else(|err| panic!("stat {db_name}: {err}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            db_mode, 0o600,
+            "{db_name} must have mode 0600, got {db_mode:o}"
+        );
+    }
+
+    // 2. Pre-existing 0755 profile directory with 0600 legacy config tightens dir to 0700 and
+    //    preserves 0600 on migrated config.toml, config.toml.bak, tabs.redb, and audit.redb.
+    let existing_profile = parent_root.join("existing-profile");
+    fs::create_dir(&existing_profile).expect("create existing profile dir");
+    fs::set_permissions(&existing_profile, fs::Permissions::from_mode(0o755))
+        .expect("set existing profile dir to 0755");
+
+    let config_path = existing_profile.join("config.toml");
+    let backup_path = existing_profile.join("config.toml.bak");
+    fs::write(
+        &config_path,
+        "execution_mode = \"headless\"\ndefault_homepage = \"https://example.org\"\n",
+    )
+    .expect("write legacy config");
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
+        .expect("set legacy config to 0600");
+
+    let migrate_run = Command::new(browser_app_bin())
+        .args([
+            "--profile-dir",
+            existing_profile.to_str().expect("utf8 path"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("migration dry-run should execute");
+    assert!(
+        migrate_run.status.success(),
+        "migration dry-run failed: {}",
+        String::from_utf8_lossy(&migrate_run.stderr)
+    );
+
+    let tightened_dir_mode = fs::symlink_metadata(&existing_profile)
+        .expect("stat existing profile dir")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        tightened_dir_mode, 0o700,
+        "pre-existing profile dir must be tightened to 0700, got {tightened_dir_mode:o}"
+    );
+
+    for (label, path) in [
+        ("config.toml", config_path),
+        ("config.toml.bak", backup_path),
+        ("tabs.redb", existing_profile.join("tabs.redb")),
+        ("audit.redb", existing_profile.join("audit.redb")),
+    ] {
+        let mode = fs::symlink_metadata(&path)
+            .unwrap_or_else(|err| panic!("stat {label}: {err}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{label} must have mode 0600, got {mode:o}");
+    }
+
+    let _ = fs::remove_dir_all(&parent_root);
+}

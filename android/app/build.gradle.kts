@@ -1,3 +1,4 @@
+import java.io.File
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -40,6 +41,7 @@ android {
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -95,6 +97,38 @@ android {
             useLegacyPackaging = false
         }
     }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all { test ->
+                val strictBugs = providers.gradleProperty("stitchStrictBugs").orNull?.trim()
+                    ?: System.getenv("STITCH_E2E_STRICT_BUGS")?.trim()
+                if (!strictBugs.isNullOrEmpty()) {
+                    test.systemProperty("stitch.strictBugs", strictBugs)
+                }
+
+                val artifactDir = providers.gradleProperty("stitchArtifactDir").orNull?.trim()
+                    ?: System.getenv("STITCH_E2E_ARTIFACT_DIR")?.trim()
+                if (!artifactDir.isNullOrEmpty()) {
+                    test.systemProperty("stitch.artifactDir", artifactDir)
+                }
+
+                val nativeJniDir = providers.gradleProperty("stitchNativeJniDir").orNull?.trim()
+                    ?: System.getenv("STITCH_ANDROID_NATIVE_JNI_DIR")?.trim()
+                if (!nativeJniDir.isNullOrEmpty()) {
+                    test.systemProperty("stitch.nativeJniDir", nativeJniDir)
+                    val existingLibPath = test.systemProperties["java.library.path"]?.toString()
+                    val combinedLibPath = if (existingLibPath.isNullOrBlank()) {
+                        nativeJniDir
+                    } else {
+                        "$nativeJniDir${File.pathSeparator}$existingLibPath"
+                    }
+                    test.systemProperty("java.library.path", combinedLibPath)
+                }
+            }
+        }
+    }
 }
 
 kotlin {
@@ -105,6 +139,15 @@ kotlin {
 
 // Pure Android SDK stdlib + Kotlin stdlib only at runtime:
 // zero telemetry, zero proprietary Google Play Services dependencies.
+// AndroidX and Robolectric are strictly test-only dependencies.
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("androidx.test.ext:junit:1.2.1")
+
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

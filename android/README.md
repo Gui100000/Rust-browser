@@ -29,13 +29,24 @@ Minimal, installable Android host shell (`dev.rustbrowser`) packaged over the Pu
 
 Both Android unit test suites run locally without an emulator or Android device, and both execute automatically before APK assembly in [`.github/workflows/build-artifacts.yml`](../.github/workflows/build-artifacts.yml) and [`.github/workflows/prerelease-windows-android.yml`](../.github/workflows/prerelease-windows-android.yml).
 
-### Kotlin JUnit 4 Unit Tests
+### Kotlin JUnit 4 & Robolectric E2E UI Tests
 
-Run the JVM unit tests under `android/app/src/test/java/dev/rustbrowser/` (including `AccessibleViewportViewTest.kt`, `AndroidUiFormattersTest.kt`, `BackNavigationAndTapTest.kt`, and `UiSnapshotRevisionTrackerTest.kt`):
+Run the JVM unit tests and Robolectric `MainActivity` / `AccessibleViewportView` E2E harness under `android/app/src/test/java/dev/rustbrowser/` (including `e2e/AndroidLayoutAuditSelfTest.kt`, `e2e/MainActivityMatrixE2eTest.kt`, and `e2e/MainActivityInteractiveE2eTest.kt`):
 
 ```bash
 cd android && ./gradlew --no-daemon testDebugUnitTest
 ```
+
+### Full Real-JNI Android E2E Harness (Host `libbrowser_app_ffi` + `libbrowser_jni` + Screenshots)
+
+Run the end-to-end harness script to build real host `libbrowser_app_ffi.so` + `libbrowser_jni.so`, execute Robolectric against the live Rust FFI + C99 JNI libraries across Phone (`412x915dp`), Small Phone (`360x640dp`), and Tablet (`800x1280dp`) in Portrait & Landscape, capture PNG `Bitmap` screenshots, verify `androidTest` compilation, and run `crates/browser-app-ffi/tests/android_ffi_e2e_harness.rs`:
+
+```bash
+STITCH_E2E_ARTIFACT_DIR=/tmp/android-e2e-artifacts ./android/scripts/run-android-e2e.sh
+```
+
+- **Strict Known-Bug Mode:** Pass `STITCH_E2E_STRICT_BUGS=1` (or `-PstitchStrictBugs=true`) to fail on any of the currently-paused known Android bugs instead of emitting structured JSON diagnostic reports.
+- **On-Device / Emulator Instrumented Suite (`androidTest`):** Real `ActivityScenario<MainActivity>` instrumented tests live in `android/app/src/androidTest/java/dev/rustbrowser/e2e/` and can be executed on a connected device/emulator with `cd android && ./gradlew connectedDebugAndroidTest`.
 
 ### Host C99 JNI Unit Tests (`browser_jni_test.c`)
 

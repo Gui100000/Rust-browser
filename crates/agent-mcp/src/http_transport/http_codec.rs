@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 /// Hard cap on inbound HTTP header section bytes (16 KiB) to prevent header-flood OOM.
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -65,6 +67,8 @@ pub enum HttpReadError {
     },
     /// Unsupported `Transfer-Encoding` (e.g., chunked) on loopback endpoint.
     UnsupportedTransferEncoding,
+    /// Cumulative request deadline elapsed before headers and body completed.
+    Timeout,
 }
 
 impl From<io::Error> for HttpReadError {
@@ -82,6 +86,62 @@ pub fn read_http_request<R: Read>(
     stream: &mut R,
     max_body_bytes: usize,
 ) -> Result<HttpRequest, HttpReadError> {
+    read_http_request_with_deadline(stream, max_body_bytes, None)
+}
+
+/// Reads and parses a single HTTP/1.1 request from a [`TcpStream`] with a strict cumulative
+/// `total_timeout` spanning both header and body reads.
+///
+/// Tightens the socket read timeout to the remaining deadline before every read so Slowloris
+/// clients cannot extend worker occupancy by trickling bytes.
+///
+/// # Errors
+/// Returns [`HttpReadError::Timeout`] when `total_timeout` elapses, or other [`HttpReadError`]
+/// variants on I/O failure, EOF, malformed syntax, or limit violations.
+pub fn read_http_request_with_timeout(
+    stream: &mut TcpStream,
+    max_body_bytes: usize,
+    total_timeout: Duration,
+) -> Result<HttpRequest, HttpReadError> {
+    let deadline = Instant::now() + total_timeout.max(Duration::from_millis(1));
+    let mut reader = DeadlineTcpReader { stream, deadline };
+    read_http_request_with_deadline(&mut reader, max_body_bytes, Some(deadline))
+}
+
+struct DeadlineTcpReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineTcpReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "HTTP request deadline exceeded",
+            ));
+        }
+        let remaining = self.deadline.saturating_duration_since(now);
+        let _ = self
+            .stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+        self.stream.read(buf)
+    }
+}
+
+/// Reads and parses a single HTTP/1.1 request from `stream`, enforcing [`MAX_HTTP_HEADER_BYTES`],
+/// `max_body_bytes` strictly BEFORE allocating the body buffer, and an optional cumulative
+/// `deadline` across all header and body reads.
+///
+/// # Errors
+/// Returns [`HttpReadError::Timeout`] when `deadline` elapses, or other [`HttpReadError`]
+/// variants on I/O failure, EOF, malformed syntax, or limit violations.
+pub fn read_http_request_with_deadline<R: Read>(
+    stream: &mut R,
+    max_body_bytes: usize,
+    deadline: Option<Instant>,
+) -> Result<HttpRequest, HttpReadError> {
     let mut header_buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     let header_end;
@@ -91,12 +151,27 @@ pub fn read_http_request<R: Read>(
             header_end = pos;
             break;
         }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(HttpReadError::Timeout);
+        }
         if header_buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err(HttpReadError::HeadersTooLarge);
         }
         let remaining = MAX_HTTP_HEADER_BYTES - header_buf.len();
         let to_read = remaining.min(chunk.len());
-        let n = stream.read(&mut chunk[..to_read])?;
+        let n = match stream.read(&mut chunk[..to_read]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if deadline.is_some()
+                    && matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+            {
+                return Err(HttpReadError::Timeout);
+            }
+            Err(err) => return Err(HttpReadError::Io(err)),
+        };
         if n == 0 {
             if header_buf.is_empty() {
                 return Err(HttpReadError::Eof);
@@ -232,9 +307,35 @@ pub fn read_http_request<R: Read>(
         body.extend_from_slice(&body_prefix[..copy_len]);
         let remaining = content_length - copy_len;
         if remaining > 0 {
-            let start = body.len();
+            let mut offset = body.len();
             body.resize(content_length, 0);
-            stream.read_exact(&mut body[start..])?;
+            while offset < content_length {
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    return Err(HttpReadError::Timeout);
+                }
+                match stream.read(&mut body[offset..]) {
+                    Ok(0) => {
+                        return Err(HttpReadError::Io(io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "unexpected EOF while reading HTTP body",
+                        )));
+                    }
+                    Ok(n) => offset += n,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if deadline.is_some()
+                            && matches!(
+                                err.kind(),
+                                ErrorKind::TimedOut | ErrorKind::WouldBlock
+                            ) =>
+                    {
+                        return Err(HttpReadError::Timeout);
+                    }
+                    Err(err) => return Err(HttpReadError::Io(err)),
+                }
+            }
         }
     }
 
@@ -362,24 +463,47 @@ pub fn write_sse_comment<W: Write>(stream: &mut W, comment: &str) -> io::Result<
 ///   userinfo `@`, or paths) are rejected fail-closed (`false`).
 #[must_use]
 pub fn validate_loopback_origin(origin: Option<&str>) -> bool {
-    let Some(raw) = origin else {
+    parse_loopback_origin_port(origin).is_some()
+}
+
+/// Fail-closed DNS-rebinding and cross-port loopback defense for `Origin` headers.
+///
+/// - Missing `Origin` (`None`) is allowed (non-browser CLI/MCP/CDP clients omit `Origin`).
+/// - Present `Origin` MUST strictly match `http(s)://127.0.0.1[:port]`,
+///   `http(s)://localhost[:port]`, or `http(s)://[::1][:port]` AND resolve to `expected_port`
+///   (using implicit default ports `80` for `http://` and `443` for `https://` when omitted).
+/// - Cross-port loopback origins and all non-loopback origins are rejected fail-closed (`false`).
+#[must_use]
+pub fn validate_loopback_origin_for_port(origin: Option<&str>, expected_port: u16) -> bool {
+    if origin.is_none() {
         return true;
+    }
+    parse_loopback_origin_port(origin) == Some(Some(expected_port))
+}
+
+/// Parses a loopback `Origin` header, returning:
+/// - `Some(None)` when `origin` is `None` (omitted `Origin` header).
+/// - `Some(Some(port))` when `origin` is a valid loopback origin with effective `port`.
+/// - `None` when `origin` is invalid or non-loopback.
+fn parse_loopback_origin_port(origin: Option<&str>) -> Option<Option<u16>> {
+    let Some(raw) = origin else {
+        return Some(None);
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return false;
+        return None;
     }
-    let rest = if let Some(after) = trimmed.strip_prefix("http://") {
-        after
-    } else if let Some(after) = trimmed.strip_prefix("https://") {
-        after
+    let (rest, default_port) = if let Some(after) = trimmed.strip_prefix("http://") {
+        (after, 80u16)
     } else {
-        return false;
+        let after = trimmed.strip_prefix("https://")?;
+        (after, 443u16)
     };
     if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
-        return false;
+        return None;
     }
-    is_loopback_authority(rest)
+    parse_loopback_authority_port(rest)
+        .map(|explicit_port| Some(explicit_port.unwrap_or(default_port)))
 }
 
 /// Fail-closed DNS-rebinding defense for `Host` headers on loopback endpoints.
@@ -395,12 +519,15 @@ pub fn validate_loopback_host_header(host: Option<&str>) -> bool {
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return false;
     }
-    is_loopback_authority(trimmed)
+    parse_loopback_authority_port(trimmed).is_some()
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
+fn parse_loopback_authority_port(authority: &str) -> Option<Option<u16>> {
     if let Some(rest) = authority.strip_prefix("[::1]") {
-        return rest.is_empty() || is_valid_port_suffix(rest);
+        if rest.is_empty() {
+            return Some(None);
+        }
+        return parse_port_suffix(rest).map(Some);
     }
     let (host, port_suffix) = match authority.split_once(':') {
         Some((h, p)) => (h, Some(p)),
@@ -408,19 +535,21 @@ fn is_loopback_authority(authority: &str) -> bool {
     };
     let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
     if !host_ok {
-        return false;
+        return None;
     }
     match port_suffix {
-        None => true,
-        Some(port_str) => !port_str.is_empty() && port_str.parse::<u16>().is_ok(),
+        None => Some(None),
+        Some(port_str) if !port_str.is_empty() => port_str.parse::<u16>().ok().map(Some),
+        Some(_) => None,
     }
 }
 
-fn is_valid_port_suffix(rest: &str) -> bool {
-    let Some(port_str) = rest.strip_prefix(':') else {
-        return false;
-    };
-    !port_str.is_empty() && port_str.parse::<u16>().is_ok()
+fn parse_port_suffix(rest: &str) -> Option<u16> {
+    let port_str = rest.strip_prefix(':')?;
+    if port_str.is_empty() {
+        return None;
+    }
+    port_str.parse::<u16>().ok()
 }
 
 #[cfg(test)]
@@ -458,5 +587,64 @@ mod tests {
             err,
             Err(HttpReadError::BodyTooLarge { max_bytes: 1024 })
         ));
+    }
+
+    #[test]
+    fn loopback_origin_for_port_rejects_cross_port_and_allows_exact_port_or_omitted() {
+        assert!(validate_loopback_origin_for_port(None, 8787));
+        assert!(validate_loopback_origin_for_port(
+            Some("http://127.0.0.1:8787"),
+            8787
+        ));
+        assert!(validate_loopback_origin_for_port(
+            Some("http://localhost:8787"),
+            8787
+        ));
+        assert!(validate_loopback_origin_for_port(
+            Some("http://[::1]:8787"),
+            8787
+        ));
+        assert!(validate_loopback_origin_for_port(
+            Some("https://127.0.0.1:8787"),
+            8787
+        ));
+        assert!(validate_loopback_origin_for_port(
+            Some("http://127.0.0.1"),
+            80
+        ));
+        assert!(validate_loopback_origin_for_port(
+            Some("https://localhost"),
+            443
+        ));
+
+        assert!(!validate_loopback_origin_for_port(
+            Some("http://127.0.0.1:3000"),
+            8787
+        ));
+        assert!(!validate_loopback_origin_for_port(
+            Some("http://localhost:9222"),
+            8787
+        ));
+        assert!(!validate_loopback_origin_for_port(
+            Some("http://[::1]:8080"),
+            8787
+        ));
+        assert!(!validate_loopback_origin_for_port(
+            Some("http://127.0.0.1"),
+            8787
+        ));
+        assert!(!validate_loopback_origin_for_port(
+            Some("http://evil.example:8787"),
+            8787
+        ));
+    }
+
+    #[test]
+    fn read_http_request_with_deadline_returns_timeout_when_expired() {
+        let raw = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 4\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&raw[..]);
+        let expired = Instant::now() - Duration::from_secs(1);
+        let err = read_http_request_with_deadline(&mut cursor, 1024, Some(expired));
+        assert!(matches!(err, Err(HttpReadError::Timeout)));
     }
 }

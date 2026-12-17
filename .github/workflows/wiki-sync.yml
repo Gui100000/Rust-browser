@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "docs/**"
+      - "crates/*/README.md"
       - "README.md"
       - "CHANGELOG.md"
       - "CONTRIBUTING.md"
@@ -13,13 +14,16 @@ on:
       - "PRIVACY.md"
       - "ACCESSIBILITY.md"
       - "SUPPORT.md"
+      - ".github/wiki-manifest.json"
       - ".github/workflows/wiki-sync.yml"
       - ".github/actions/stage-wiki/**"
+      - "tools/repo-tool/**"
   push:
     branches:
       - main
     paths:
       - "docs/**"
+      - "crates/*/README.md"
       - "README.md"
       - "CHANGELOG.md"
       - "CONTRIBUTING.md"
@@ -27,8 +31,10 @@ on:
       - "PRIVACY.md"
       - "ACCESSIBILITY.md"
       - "SUPPORT.md"
+      - ".github/wiki-manifest.json"
       - ".github/workflows/wiki-sync.yml"
       - ".github/actions/stage-wiki/**"
+      - "tools/repo-tool/**"
   workflow_run:
     workflows:
       - "CI"
@@ -60,10 +66,21 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || '' }}
 
-      - name: Verify mapped core docs and build Wiki staging directory
-        uses: ./.github/actions/stage-wiki
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Stage and validate Wiki pages via repo-tool
+        run: >-
+          cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml --
+          stage-wiki --output "${{ runner.temp }}/wiki-stage"
+
+      - name: Upload staged Wiki pages artifact
+        uses: actions/upload-artifact@v7
         with:
-          stage-dir: ${{ runner.temp }}/wiki-stage
+          name: wiki-stage
+          path: ${{ runner.temp }}/wiki-stage
+          retention-days: 1
+          if-no-files-found: error
 
   sync:
     name: Sync Staged Docs to GitHub Wiki
@@ -78,17 +95,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - name: Download staged Wiki pages artifact
+        uses: actions/download-artifact@v8
         with:
-          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || '' }}
+          name: wiki-stage
+          path: ${{ runner.temp }}/wiki-stage
 
-      - name: Build Wiki staging directory
-        uses: ./.github/actions/stage-wiki
-        with:
-          stage-dir: ${{ runner.temp }}/wiki-stage
-
-      - name: Clone, update, and push GitHub Wiki
+      - name: Clone, prune orphans, update, and push GitHub Wiki
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -110,6 +123,14 @@ jobs:
             exit 0
           fi
 
+          # Prune tracked orphaned .md files absent from the staged artifact without touching .git/ or non-Markdown assets.
+          while IFS= read -r -d '' tracked_md; do
+            if [ ! -f "$STAGE_DIR/$tracked_md" ]; then
+              echo "Pruning orphaned Wiki page: $tracked_md"
+              rm -f -- "$WIKI_DIR/$tracked_md"
+            fi
+          done < <(git -C "$WIKI_DIR" ls-files -z -- '*.md')
+
           cp -f "$STAGE_DIR"/*.md "$WIKI_DIR"/
 
           cd "$WIKI_DIR"
@@ -120,7 +141,7 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- *.md
+          git add -A
           git commit -m "docs(wiki): sync Wiki pages from main"
           git push origin HEAD
           echo "Successfully synced Wiki pages to ${GITHUB_REPOSITORY}.wiki.git."

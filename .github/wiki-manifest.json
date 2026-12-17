@@ -1,0 +1,126 @@
+{
+  "repository": "Gui100000/Rust-browser",
+  "default_branch": "main",
+  "sidebar_title": "Rust-browser Wiki",
+  "sidebar_sections": [
+    {
+      "id": "guides",
+      "heading": "Architecture & Guides"
+    },
+    {
+      "id": "adrs",
+      "heading": "Architecture Decision Records"
+    },
+    {
+      "id": "crates",
+      "heading": "Workspace Crate Guides"
+    },
+    {
+      "id": "community",
+      "heading": "Community & Compliance"
+    }
+  ],
+  "core_pages": [
+    {
+      "source": "README.md",
+      "slug": "Home",
+      "label": "Home",
+      "section": "top"
+    },
+    {
+      "source": "docs/architecture.md",
+      "slug": "Architecture",
+      "label": "Architecture",
+      "section": "guides"
+    },
+    {
+      "source": "docs/roadmap.md",
+      "slug": "Roadmap",
+      "label": "Roadmap",
+      "section": "guides"
+    },
+    {
+      "source": "docs/security.md",
+      "slug": "Security-Architecture",
+      "label": "Security Architecture",
+      "section": "guides"
+    },
+    {
+      "source": "docs/cross-device.md",
+      "slug": "Cross-Device",
+      "label": "Cross-Device Portability",
+      "section": "guides"
+    },
+    {
+      "source": "docs/pure-rust-web-compatibility.md",
+      "slug": "Pure-Rust-Web-Compatibility",
+      "label": "Pure-Rust Web Compatibility",
+      "section": "guides"
+    },
+    {
+      "source": "docs/github-automation.md",
+      "slug": "GitHub-Automation",
+      "label": "GitHub Automation",
+      "section": "guides"
+    },
+    {
+      "source": "CONTRIBUTING.md",
+      "slug": "Contributing",
+      "label": "Contributing",
+      "section": "community"
+    },
+    {
+      "source": "CHANGELOG.md",
+      "slug": "Changelog",
+      "label": "Changelog",
+      "section": "community"
+    },
+    {
+      "source": "SECURITY.md",
+      "slug": "Security-Policy",
+      "label": "Security Policy",
+      "section": "community"
+    },
+    {
+      "source": "PRIVACY.md",
+      "slug": "Privacy-Policy",
+      "label": "Privacy Policy",
+      "section": "community"
+    },
+    {
+      "source": "ACCESSIBILITY.md",
+      "slug": "Accessibility",
+      "label": "Accessibility",
+      "section": "community"
+    },
+    {
+      "source": "SUPPORT.md",
+      "slug": "Support",
+      "label": "Support",
+      "section": "community"
+    }
+  ],
+  "discovery": {
+    "extra_docs": {
+      "dir": "docs",
+      "extension": ".md",
+      "exclude": [],
+      "slug_prefix": "",
+      "section": "guides"
+    },
+    "adrs": {
+      "dir": "docs/adr",
+      "extension": ".md",
+      "exclude": ["template.md"],
+      "slug_prefix": "ADR-",
+      "section": "adrs"
+    },
+    "crates": {
+      "dir": "crates",
+      "filename": "README.md",
+      "exclude": [],
+      "slug_prefix": "Crate-",
+      "section": "crates"
+    }
+  }
+}

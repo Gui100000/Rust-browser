@@ -190,14 +190,23 @@ jobs:
 
           wiki_wf = workflows_dir / "wiki-sync.yml"
           if wiki_wf.is_file():
-              stage_count = workflow_uses.get("wiki-sync.yml", []).count("./.github/actions/stage-wiki")
-              if stage_count < 2:
+              wiki_uses = workflow_uses.get("wiki-sync.yml", [])
+              wiki_text = wiki_wf.read_text(encoding="utf-8")
+              if "./.github/actions/setup-rust" not in wiki_uses and "./.github/actions/stage-wiki" not in wiki_uses:
                   errors.append(
-                      f"{wiki_wf}: expected `./.github/actions/stage-wiki` in both validate and sync jobs (found {stage_count})."
+                      f"{wiki_wf}: expected `./.github/actions/setup-rust` (or `./.github/actions/stage-wiki`) in validate job."
                   )
-              if "_Sidebar.md" in wiki_wf.read_text(encoding="utf-8"):
+              if "actions/upload-artifact@v7" not in wiki_uses or "actions/download-artifact@v8" not in wiki_uses:
                   errors.append(
-                      f"{wiki_wf}: contains inline `_Sidebar.md` staging logic; delegate to `./.github/actions/stage-wiki`."
+                      f"{wiki_wf}: expected artifact handoff (`actions/upload-artifact@v7` -> `actions/download-artifact@v8`) between validate and sync jobs."
+                  )
+              if "stage-wiki" not in wiki_text:
+                  errors.append(
+                      f"{wiki_wf}: expected `repo-tool` `stage-wiki` invocation in validate job."
+                  )
+              if "_Sidebar.md" in wiki_text:
+                  errors.append(
+                      f"{wiki_wf}: contains inline `_Sidebar.md` staging logic; delegate to `repo-tool stage-wiki`."
                   )
 
           # Feature parity & ADR 0005 checks across delivery and CI workflows

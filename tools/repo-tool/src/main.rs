@@ -12,6 +12,7 @@ mod docs_sync;
 mod json;
 mod licenses;
 mod toml_parser;
+mod wiki;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use std::process::ExitCode;
 use audit::{AuditOptions, DEFAULT_MAX_COMMIT_LAG, run_audit_repo_state};
 use docs_sync::run_check_docs_sync;
 use licenses::run_generate_licenses;
+use wiki::{StageWikiOptions, run_stage_wiki};
 
 fn default_repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -38,7 +40,9 @@ fn print_usage() {
            audit-repo-state [--repo-root PATH] [--manifest PATH] [--check-spec PATH]...\n\
                             [--max-commit-lag N] [--require-git-history] [--self-test]\n\
            check-docs-sync [README_PATH] [MAIN_RS_PATH]\n\
-           generate-licenses [--check] [--output PATH]"
+           generate-licenses [--check] [--output PATH]\n\
+           stage-wiki [--repo-root PATH] [--manifest PATH] [--output PATH]\n\
+                      [--repo OWNER/REPO] [--branch BRANCH]"
     );
 }
 
@@ -59,6 +63,7 @@ fn main() -> ExitCode {
         "audit-repo-state" => parse_and_run_audit(rest),
         "check-docs-sync" => parse_and_run_docs_sync(rest),
         "generate-licenses" => parse_and_run_licenses(rest),
+        "stage-wiki" => parse_and_run_stage_wiki(rest),
         other => {
             eprintln!("ERROR: unknown subcommand `{other}`");
             print_usage();
@@ -194,4 +199,71 @@ fn parse_and_run_licenses(args: &[String]) -> i32 {
 
     let repo_root = default_repo_root();
     run_generate_licenses(&repo_root, check, output)
+}
+
+fn parse_and_run_stage_wiki(args: &[String]) -> i32 {
+    let mut opts = StageWikiOptions {
+        repo_root: default_repo_root(),
+        manifest: None,
+        output: None,
+        repo_override: None,
+        branch_override: None,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            "--repo-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --repo-root requires a path argument");
+                    return 2;
+                };
+                opts.repo_root = PathBuf::from(val);
+            }
+            "--manifest" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --manifest requires a path argument");
+                    return 2;
+                };
+                opts.manifest = Some(PathBuf::from(val));
+            }
+            "--output" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --output requires a path argument");
+                    return 2;
+                };
+                opts.output = Some(PathBuf::from(val));
+            }
+            "--repo" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --repo requires an OWNER/REPO argument");
+                    return 2;
+                };
+                opts.repo_override = Some(val.clone());
+            }
+            "--branch" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --branch requires a branch name argument");
+                    return 2;
+                };
+                opts.branch_override = Some(val.clone());
+            }
+            other => {
+                eprintln!("ERROR: unknown argument for stage-wiki: `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    run_stage_wiki(opts)
 }

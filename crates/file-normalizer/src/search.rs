@@ -165,6 +165,8 @@ pub struct Bm25ChunkIndex {
     #[cfg(feature = "search")]
     source_uri_field: tantivy::schema::Field,
     #[cfg(feature = "search")]
+    heading_field: tantivy::schema::Field,
+    #[cfg(feature = "search")]
     content_field: tantivy::schema::Field,
     #[cfg(not(feature = "search"))]
     chunks: Vec<DocumentChunk>,
@@ -199,6 +201,7 @@ impl Bm25ChunkIndex {
             let mut builder = Schema::builder();
             let chunk_id_field = builder.add_text_field("chunk_id", STRING | STORED);
             let source_uri_field = builder.add_text_field("source_uri", STRING | STORED);
+            let heading_field = builder.add_text_field("heading", TEXT);
             let content_field = builder.add_text_field("content", TEXT | STORED);
             let schema = builder.build();
 
@@ -211,7 +214,7 @@ impl Bm25ChunkIndex {
                 .reload_policy(tantivy::ReloadPolicy::Manual)
                 .try_into()
                 .map_err(|e| NormalizerError::SearchError(format!("tantivy reader failed: {e}")))?;
-            let query_parser = QueryParser::for_index(&index, vec![content_field]);
+            let query_parser = QueryParser::for_index(&index, vec![content_field, heading_field]);
 
             Ok(Self {
                 writer,
@@ -219,6 +222,7 @@ impl Bm25ChunkIndex {
                 query_parser,
                 chunk_id_field,
                 source_uri_field,
+                heading_field,
                 content_field,
             })
         }
@@ -236,18 +240,19 @@ impl Bm25ChunkIndex {
 
         #[cfg(feature = "search")]
         {
-            use tantivy::doc;
+            use tantivy::TantivyDocument;
 
             for chunk in chunks {
-                self.writer
-                    .add_document(doc!(
-                        self.chunk_id_field => chunk.chunk_id.as_str(),
-                        self.source_uri_field => chunk.source_uri.as_str(),
-                        self.content_field => chunk.content.as_str(),
-                    ))
-                    .map_err(|e| {
-                        NormalizerError::SearchError(format!("tantivy add_document failed: {e}"))
-                    })?;
+                let mut document = TantivyDocument::new();
+                document.add_text(self.chunk_id_field, chunk.chunk_id.as_str());
+                document.add_text(self.source_uri_field, chunk.source_uri.as_str());
+                if let Some(heading) = chunk.heading.as_deref() {
+                    document.add_text(self.heading_field, heading);
+                }
+                document.add_text(self.content_field, chunk.content.as_str());
+                self.writer.add_document(document).map_err(|e| {
+                    NormalizerError::SearchError(format!("tantivy add_document failed: {e}"))
+                })?;
             }
             self.writer
                 .commit()
@@ -277,10 +282,17 @@ impl Bm25ChunkIndex {
             use tantivy::schema::Value;
 
             let searcher = self.reader.searcher();
-            let parsed_query = self
-                .query_parser
-                .parse_query(query)
-                .map_err(|e| NormalizerError::SearchError(format!("invalid query: {e}")))?;
+            let (parsed_query, parse_errors) = self.query_parser.parse_query_lenient(query);
+            let is_empty_query = parsed_query.as_any().is::<tantivy::query::EmptyQuery>();
+            let parsed_query = if parse_errors.is_empty() && !is_empty_query {
+                parsed_query
+            } else {
+                let fallback = alphanumeric_fallback_query(query);
+                if fallback.is_empty() {
+                    return Ok(Vec::new());
+                }
+                self.query_parser.parse_query_lenient(&fallback).0
+            };
 
             let top_docs = searcher
                 .search(&parsed_query, &TopDocs::with_limit(limit).order_by_score())
@@ -323,6 +335,21 @@ impl Bm25ChunkIndex {
     }
 }
 
+#[cfg(feature = "search")]
+fn alphanumeric_fallback_query(query: &str) -> String {
+    let mut out = String::new();
+    for token in query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(token);
+    }
+    out
+}
+
 #[cfg(not(feature = "search"))]
 fn fallback_bm25_search(chunks: &[DocumentChunk], query: &str, limit: usize) -> Vec<SearchHit> {
     use std::collections::HashMap;
@@ -362,24 +389,32 @@ fn fallback_bm25_search(chunks: &[DocumentChunk], query: &str, limit: usize) -> 
     let mut candidates: Vec<CandidateChunk> = Vec::new();
     let mut total_dl = 0usize;
 
-    // Single linear pass O(C * L): lowercase and tokenize each chunk once,
+    let scan_text =
+        |text: &str, dl: &mut usize, tf_scratch: &mut [u32], touched: &mut Vec<usize>| {
+            let lower = text.to_ascii_lowercase();
+            for token in lower
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+            {
+                *dl += 1;
+                if let Some(&term_idx) = term_to_idx.get(token) {
+                    if tf_scratch[term_idx] == 0 {
+                        touched.push(term_idx);
+                    }
+                    tf_scratch[term_idx] += 1;
+                }
+            }
+        };
+
+    // Single linear pass O(C * L): lowercase and tokenize each chunk (and its heading) once,
     // tallying per-chunk term frequencies, document length, and corpus DF.
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let lower = chunk.content.to_ascii_lowercase();
         let mut dl = 0usize;
         let mut touched: Vec<usize> = Vec::new();
 
-        for token in lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-        {
-            dl += 1;
-            if let Some(&term_idx) = term_to_idx.get(token) {
-                if tf_scratch[term_idx] == 0 {
-                    touched.push(term_idx);
-                }
-                tf_scratch[term_idx] += 1;
-            }
+        scan_text(&chunk.content, &mut dl, &mut tf_scratch, &mut touched);
+        if let Some(heading) = &chunk.heading {
+            scan_text(heading, &mut dl, &mut tf_scratch, &mut touched);
         }
         total_dl += dl;
 
@@ -567,5 +602,84 @@ mod tests {
             .expect("multi-term IDF ranking search should succeed");
         assert!(!hits4.is_empty());
         assert_eq!(hits4[0].chunk_id, "doc1#2");
+    }
+
+    #[test]
+    fn search_handles_code_syntax_and_punctuation_only_queries_without_error() {
+        let md = "\
+# File Loading
+
+```rust
+fn main() {
+    let bytes: Vec<u8> = std::fs::read(\"config.toml\").unwrap_or_default();
+    fn identity<T>(items: Vec<T>) -> Vec<T> { items }
+    println!(\"{}\", identity(bytes).len());
+}
+```
+
+# Unrelated Notes
+
+General prose about layout engines.
+";
+        let chunks = slice_markdown_into_chunks("https://docs.test/code", md, 64);
+        let mut index = Bm25ChunkIndex::new().expect("bm25 index should initialize");
+        index.index_chunks(&chunks).expect("chunks should index");
+
+        for code_query in ["std::fs::read", "fn main()", "Vec<u8>", "Vec<T>"] {
+            let hits = index
+                .search(code_query, 3)
+                .unwrap_or_else(|e| panic!("code query '{code_query}' should not error: {e}"));
+            assert!(
+                !hits.is_empty(),
+                "expected code query '{code_query}' to return matching hits"
+            );
+            assert!(
+                hits[0].content.contains("std::fs::read"),
+                "expected code chunk top hit for '{code_query}', got: {}",
+                hits[0].content
+            );
+        }
+
+        for punct_query in ["::: () [] <>", "() {}", ":::"] {
+            let hits = index.search(punct_query, 3).unwrap_or_else(|e| {
+                panic!("punctuation query '{punct_query}' should not error: {e}")
+            });
+            assert!(
+                hits.is_empty(),
+                "expected empty hits for punctuation-only query '{punct_query}'"
+            );
+        }
+    }
+
+    #[test]
+    fn search_matches_code_chunks_by_enclosing_heading_terms() {
+        let chunks = vec![
+            DocumentChunk {
+                chunk_id: "doc#code".to_owned(),
+                source_uri: "https://docs.test/headings".to_owned(),
+                heading: Some("Zero-Copy Deserialization Pipeline".to_owned()),
+                content: "```rust\nlet x = 42;\n```".to_owned(),
+                is_code: true,
+                estimated_tokens: 6,
+            },
+            DocumentChunk {
+                chunk_id: "doc#other".to_owned(),
+                source_uri: "https://docs.test/headings".to_owned(),
+                heading: Some("Unrelated Rendering".to_owned()),
+                content: "Frame pacing overview.".to_owned(),
+                is_code: false,
+                estimated_tokens: 6,
+            },
+        ];
+
+        let mut index = Bm25ChunkIndex::new().expect("bm25 index should initialize");
+        index.index_chunks(&chunks).expect("chunks should index");
+
+        let hits = index
+            .search("Deserialization Pipeline", 2)
+            .expect("heading search should succeed");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chunk_id, "doc#code");
+        assert!(hits[0].content.contains("let x = 42;"));
     }
 }

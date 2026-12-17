@@ -23,7 +23,7 @@ jobs:
       issues: write
     steps:
       - name: Classify and label issue from context payload
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const issue = context.payload.issue;
@@ -34,7 +34,6 @@ jobs:
 
             const title = String(issue.title || "");
             const body = String(issue.body || "");
-            const text = `${title}\n${body}`;
             const existingLabels = new Set(
               (issue.labels || []).map((label) => String(label.name || "").toLowerCase())
             );
@@ -55,21 +54,222 @@ jobs:
               desired.add("needs-triage");
             }
 
-            const rules = [
-              { label: "platform:windows", pattern: /\bwindows\b|\bwin32\b|\bmsvc\b|\.exe\b|windows-x86_64/i },
-              { label: "platform:android", pattern: /\bandroid\b|\.apk\b|aarch64-linux-android|\bgradle\b/i },
-              { label: "platform:macos", pattern: /\bmacos\b|\bdarwin\b|apple-darwin|\bosx\b|\bmac\s+os\b/i },
-              { label: "platform:linux", pattern: /\blinux\b|\bubuntu\b|\bwayland\b|\bx11\b|\bappimage\b/i },
-              { label: "platform:ios", pattern: /\bios\b|\bipados\b|apple-ios|\biphone\b|\bipad\b|\bswiftui\b|\bvoiceover\b/i },
-              { label: "compatibility", pattern: /\[compat\]|\bcompat(?:ibility)?\b|\brendering\b|\blayout\b|\bcss\b|\bhtml5\b|\bweb\s+compat/i },
-              { label: "security", pattern: /\bsecurity\b|\btaint\b|\bssrf\b|\bsandbox\b|\bcve-\d+|\bhardening\b|\bvulnerability\b/i },
-              { label: "bug", pattern: /\[bug\]|\bbug\s+report\b|\bpanic\b|\bcrash\b|\bregression\b/i },
-              { label: "enhancement", pattern: /\[feature\]|\bfeature\s+request\b|\benhancement\b/i },
+            const normalizeKey = (raw) =>
+              String(raw || "")
+                .trim()
+                .replace(/\s+/g, " ")
+                .toLowerCase();
+
+            // Parse markdown `### <Heading>` sections while ignoring fenced code blocks
+            // and `_No response_` placeholders. Keep the first occurrence of each heading
+            // so structured form fields at the top cannot be overridden by later free-form text.
+            const parseFormSections = (markdown) => {
+              const rawSections = new Map();
+              const lines = markdown.split(/\r?\n/);
+              let activeHeading = null;
+              let fenceChar = null;
+              let fenceLen = 0;
+
+              for (const line of lines) {
+                if (fenceChar !== null) {
+                  const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+                  if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+                    fenceChar = null;
+                    fenceLen = 0;
+                  }
+                  continue;
+                }
+
+                const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+                if (openMatch) {
+                  fenceChar = openMatch[1][0];
+                  fenceLen = openMatch[1].length;
+                  continue;
+                }
+
+                const headingMatch = line.match(/^###\s+(.+?)\s*#*$/);
+                if (headingMatch) {
+                  const key = normalizeKey(headingMatch[1]);
+                  if (key && !rawSections.has(key)) {
+                    rawSections.set(key, []);
+                    activeHeading = key;
+                  } else {
+                    activeHeading = null;
+                  }
+                  continue;
+                }
+
+                if (activeHeading !== null) {
+                  rawSections.get(activeHeading).push(line);
+                }
+              }
+
+              const sections = new Map();
+              for (const [key, sectionLines] of rawSections.entries()) {
+                const nonEmpty = sectionLines
+                  .map((l) => l.trim())
+                  .filter((l) => l.length > 0);
+                const value = nonEmpty.join(" ").trim();
+                if (!value || /^_no response_$/i.test(value)) {
+                  sections.set(key, "");
+                } else {
+                  sections.set(key, value);
+                }
+              }
+              return sections;
+            };
+
+            const addAll = (labels) => {
+              for (const label of labels) {
+                desired.add(label);
+              }
+            };
+
+            const crateOptionRules = [
+              { match: "browser-core", labels: ["browser-core"] },
+              { match: "web-engine", labels: ["web-engine"] },
+              { match: "file-normalizer", labels: ["file-normalizer"] },
+              { match: "agent-mcp", labels: ["agent-mcp"] },
+              { match: "browser-migrator", labels: ["browser-migrator"] },
+              { match: "media-describer", labels: ["media-describer"] },
+              { match: "browser-ui", labels: ["browser-ui"] },
+              { match: "browser-app", labels: ["browser-app"] },
+              { match: "browser-app-ffi", labels: ["browser-app-ffi"] },
+              { match: "ci / build / tooling", labels: ["ci"] },
+              { match: "ci / packaging / devcontainer", labels: ["ci"] },
+              { match: "ci / automation / docs", labels: ["ci", "docs"] },
             ];
 
-            for (const rule of rules) {
-              if (rule.pattern.test(text)) {
-                desired.add(rule.label);
+            const platformOptionRules = [
+              { match: "windows (desktop)", labels: ["platform:windows"] },
+              { match: "windows (desktop x86_64 / arm64)", labels: ["platform:windows"] },
+              { match: "android (phone / tablet)", labels: ["platform:android"] },
+              { match: "android (phone / tablet apk)", labels: ["platform:android"] },
+              { match: "macos (desktop)", labels: ["platform:macos"] },
+              { match: "macos (desktop apple silicon / intel)", labels: ["platform:macos"] },
+              { match: "linux (desktop)", labels: ["platform:linux"] },
+              { match: "linux (desktop / headless)", labels: ["platform:linux"] },
+              { match: "linux (desktop / headless / ci)", labels: ["platform:linux"] },
+              { match: "ios (phone / tablet)", labels: ["platform:ios"] },
+              { match: "ios / ipados (ffi host shell)", labels: ["platform:ios"] },
+              { match: "ios / ipados", labels: ["platform:ios"] },
+              { match: "headless / ci", labels: ["ci"] },
+            ];
+
+            const subsystemOptionRules = [
+              { match: "html parsing / dom (html5ever)", labels: ["web-engine"] },
+              { match: "css layout / media queries (taffy / stylo)", labels: ["web-engine"] },
+              { match: "painting / text / fonts (vello_cpu / parley)", labels: ["web-engine"] },
+              { match: "javascript / webassembly (boa_engine / wasmi)", labels: ["web-engine"] },
+              { match: "pure-rust http / tls / charset (rustls-rustcrypto / brotli / encoding_rs)", labels: ["web-engine"] },
+              { match: "desktop gui / gpu host (egui / wgpu / winit / accesskit)", labels: ["browser-ui"] },
+              { match: "mobile ffi / touch / safe area (browser-app-ffi / android)", labels: ["browser-app-ffi", "mobile"] },
+            ];
+
+            const regressionCategoryRules = [
+              { match: "security hardening / policy gap (public / non-embargoed)", labels: ["regression", "security"] },
+              { match: "taint firewall / ssrf / zero-token sleep invariant regression", labels: ["regression", "security"] },
+              { match: "wasi / terminal hitl / multi-agent sandbox regression", labels: ["regression", "security"] },
+              { match: "cross-platform build or runtime compatibility regression", labels: ["regression", "compatibility"] },
+              { match: "pure-rust / license / supply-chain regression (deny.toml)", labels: ["regression", "security"] },
+            ];
+
+            const applyOptionRules = (rawValue, rules) => {
+              const normalized = normalizeKey(rawValue);
+              if (!normalized) {
+                return false;
+              }
+              for (const rule of rules) {
+                if (normalized === rule.match) {
+                  addAll(rule.labels);
+                  return true;
+                }
+              }
+              return false;
+            };
+
+            const recognizedHeadings = [
+              "affected crate / area",
+              "target crate / area",
+              "primary crate / area",
+              "platform & form factor",
+              "affected platform",
+              "affected compatibility subsystem",
+              "regression / hardening category",
+            ];
+
+            const sections = parseFormSections(body);
+            const hasStructuredForm = recognizedHeadings.some((heading) => sections.has(heading));
+
+            if (hasStructuredForm) {
+              if (sections.has("affected crate / area")) {
+                desired.add("bug");
+                applyOptionRules(sections.get("affected crate / area"), crateOptionRules);
+              }
+
+              if (sections.has("target crate / area")) {
+                desired.add("enhancement");
+                applyOptionRules(sections.get("target crate / area"), crateOptionRules);
+              }
+
+              if (sections.has("primary crate / area")) {
+                applyOptionRules(sections.get("primary crate / area"), crateOptionRules);
+              }
+
+              for (const platformHeading of ["platform & form factor", "affected platform"]) {
+                if (sections.has(platformHeading)) {
+                  const platformVal = normalizeKey(sections.get(platformHeading));
+                  if (
+                    platformVal &&
+                    platformVal !== "all platforms / workspace-wide" &&
+                    platformVal !== "cross-platform / multiple"
+                  ) {
+                    applyOptionRules(platformVal, platformOptionRules);
+                  }
+                }
+              }
+
+              if (sections.has("affected compatibility subsystem")) {
+                desired.add("compatibility");
+                applyOptionRules(sections.get("affected compatibility subsystem"), subsystemOptionRules);
+              }
+
+              if (sections.has("regression / hardening category")) {
+                desired.add("regression");
+                applyOptionRules(sections.get("regression / hardening category"), regressionCategoryRules);
+              }
+            } else {
+              // Bounded title-only fallback when no recognized Issue Form headings are present.
+              // Raw issue.body text is intentionally ignored to prevent false positives from logs.
+              const titleRules = [
+                { label: "browser-core", pattern: /(?<![a-z0-9_-])browser-core(?![a-z0-9_-])/i },
+                { label: "web-engine", pattern: /(?<![a-z0-9_-])web-engine(?![a-z0-9_-])/i },
+                { label: "file-normalizer", pattern: /(?<![a-z0-9_-])file-normalizer(?![a-z0-9_-])/i },
+                { label: "agent-mcp", pattern: /(?<![a-z0-9_-])agent-mcp(?![a-z0-9_-])/i },
+                { label: "browser-migrator", pattern: /(?<![a-z0-9_-])browser-migrator(?![a-z0-9_-])/i },
+                { label: "media-describer", pattern: /(?<![a-z0-9_-])media-describer(?![a-z0-9_-])/i },
+                { label: "browser-ui", pattern: /(?<![a-z0-9_-])browser-ui(?![a-z0-9_-])/i },
+                { label: "browser-app", pattern: /(?<![a-z0-9_-])browser-app(?![a-z0-9_-])/i },
+                { label: "browser-app-ffi", pattern: /(?<![a-z0-9_-])browser-app-ffi(?![a-z0-9_-])/i },
+                { label: "platform:windows", pattern: /\bwindows\b|\bwin32\b|\bmsvc\b/i },
+                { label: "platform:android", pattern: /\bandroid\b|\bapk\b/i },
+                { label: "platform:macos", pattern: /\bmacos\b|\bdarwin\b|\bmac\s+os\b/i },
+                { label: "platform:linux", pattern: /\blinux\b|\bubuntu\b|\bwayland\b|\bx11\b/i },
+                { label: "platform:ios", pattern: /\bios\b|\bipados\b|\biphone\b|\bipad\b/i },
+                { label: "bug", pattern: /\[bug\]|\bbug\b/i },
+                { label: "enhancement", pattern: /\[feature\]|\benhancement\b/i },
+                { label: "compatibility", pattern: /\[compat\]|\bcompat(?:ibility)?\b/i },
+                { label: "regression", pattern: /\[regression\]|\bregression\b/i },
+                { label: "security", pattern: /\bsecurity\b|\btaint\b|\bssrf\b|\bsandbox\b|\bcve-\d+|\bhardening\b|\bvulnerability\b/i },
+                { label: "accessibility", pattern: /\baccessibility\b|\ba11y\b|\baccesskit\b|\bwcag\b/i },
+                { label: "docs", pattern: /\bdocs\b|\bdocumentation\b|\breadme\b/i },
+                { label: "ci", pattern: /\bci\b|\bworkflow(?:s)?\b|\bgithub\s+actions\b/i },
+              ];
+
+              for (const rule of titleRules) {
+                if (rule.pattern.test(title)) {
+                  desired.add(rule.label);
+                }
               }
             }
 

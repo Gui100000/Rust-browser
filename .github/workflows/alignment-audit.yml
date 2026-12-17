@@ -78,6 +78,7 @@ jobs:
               (re.compile(r"^actions/upload-artifact@v[1-4]$"), "actions/upload-artifact@v7"),
               (re.compile(r"^actions/download-artifact@v[1-4]$"), "actions/download-artifact@v8"),
               (re.compile(r"^actions/labeler@v[1-5]$"), "actions/labeler@v7"),
+              (re.compile(r"^actions/github-script@v[1-8]$"), "actions/github-script@v9"),
           ]
 
           def iter_non_block_lines(path: Path):

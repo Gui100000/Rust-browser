@@ -67,10 +67,12 @@ impl BrowserApp {
         if !scope.is_empty() {
             let media_preferences = self.orchestrator.engine().media_query_context();
             let replacement = build_web_engine(
+                self.host_target,
                 &self.config,
                 &self.ui.layout(),
                 &media_preferences,
                 self.http_fetcher.as_ref(),
+                self.js_worker_executable.as_deref(),
             );
             let _ = self.orchestrator.replace_engine(replacement);
             self.ui.sync_compatibility_notices(Vec::new());

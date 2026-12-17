@@ -65,23 +65,56 @@ impl HttpFetcher for ArcHttpFetcher {
     }
 }
 
-/// Builds a configured [`PureRustWebEngine`] from the active [`BrowserConfig`], responsive
-/// layout metrics, [`MediaQueryContext`] user preferences, and optional [`HttpFetcher`].
+/// Resolves the default desktop JS worker executable from `std::env::current_exe()` when
+/// running as the `browser-app` binary, returning `None` inside non-worker library test harnesses
+/// so [`web_engine::SubprocessJsRuntime::new_or_fallback`] cleanly selects the hardened in-process
+/// fallback runtime.
+#[cfg(feature = "js")]
+fn resolve_default_desktop_js_worker_executable() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem()?.to_str()?;
+    if stem.eq_ignore_ascii_case("browser-app") && exe.is_file() {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+/// Builds a configured [`PureRustWebEngine`] from the active [`AppHostTarget`], [`BrowserConfig`],
+/// responsive layout metrics, [`MediaQueryContext`] user preferences, optional [`HttpFetcher`],
+/// and optional desktop JS worker executable override.
 ///
-/// Centralizing engine construction here keeps startup ([`BrowserApp::new`]) and browsing-data
-/// erasure ([`BrowserApp::clear_browsing_data`]) aligned on adblock policy,
-/// [`EngineNavigationPolicy`], viewport/font metrics, WCAG 2.2 media preferences, and live
-/// network transport without emitting duplicate compliance audit records.
+/// Centralizing engine construction here keeps startup ([`BrowserApp::new`]), worker executable
+/// overrides ([`BrowserApp::with_js_worker_executable`]), and browsing-data erasure
+/// ([`BrowserApp::clear_browsing_data`]) aligned on adblock policy, [`EngineNavigationPolicy`],
+/// desktop process-isolated JavaScript execution, viewport/font metrics, WCAG 2.2 media
+/// preferences, and live network transport without emitting duplicate compliance audit records.
 #[must_use]
 pub(crate) fn build_web_engine(
+    host_target: AppHostTarget,
     config: &BrowserConfig,
     layout: &ResponsiveLayout,
     media_preferences: &MediaQueryContext,
     http_fetcher: Option<&Arc<dyn HttpFetcher>>,
+    js_worker_executable: Option<&Path>,
 ) -> PureRustWebEngine {
     let mut engine = PureRustWebEngine::new()
         .with_adblock(config.privacy.adblock_enabled)
         .with_navigation_policy(to_engine_navigation_policy(&config.navigation));
+
+    #[cfg(feature = "js")]
+    if host_target == AppHostTarget::Desktop {
+        let worker_exe = js_worker_executable
+            .map(Path::to_path_buf)
+            .or_else(resolve_default_desktop_js_worker_executable);
+        engine = engine.with_js_runtime(web_engine::SubprocessJsRuntime::new_or_fallback(
+            worker_exe,
+            web_engine::JsExecutionLimits::default(),
+        ));
+    }
+    #[cfg(not(feature = "js"))]
+    let _ = (host_target, js_worker_executable);
+
     engine.set_viewport_metrics(
         layout.viewport.width,
         layout.viewport.height,
@@ -211,7 +244,14 @@ impl BrowserApp {
             prefers_reduced_motion: initial_reduced_motion,
             ..MediaQueryContext::default()
         };
-        let engine = build_web_engine(&config, &initial_layout, &initial_media_preferences, None);
+        let engine = build_web_engine(
+            host_target,
+            &config,
+            &initial_layout,
+            &initial_media_preferences,
+            None,
+            None,
+        );
         let mut orchestrator = SharedStateOrchestrator::with_policies_and_config(
             engine,
             initial_control_mode,
@@ -299,6 +339,7 @@ impl BrowserApp {
             host_target,
             config,
             config_path: None,
+            js_worker_executable: None,
             tabs: BrowserTabManager::InMemory(tabs),
             bookmarks,
             browsing_history,
@@ -344,6 +385,37 @@ impl BrowserApp {
     #[must_use]
     pub fn config_path(&self) -> Option<&Path> {
         self.config_path.as_deref()
+    }
+
+    /// Configures an explicit `browser-app` worker executable path used for process-isolated
+    /// desktop JavaScript execution and rebuilds the active [`PureRustWebEngine`] on
+    /// [`AppHostTarget::Desktop`] when the `js` feature is enabled.
+    ///
+    /// On [`AppHostTarget::Android`], [`AppHostTarget::Ios`], or builds without the `js` feature,
+    /// subprocess workers are never spawned.
+    #[must_use]
+    pub fn with_js_worker_executable(mut self, path: impl Into<PathBuf>) -> Self {
+        self.js_worker_executable = Some(path.into());
+        #[cfg(feature = "js")]
+        if self.host_target == AppHostTarget::Desktop {
+            let media_preferences = self.orchestrator.engine().media_query_context();
+            let replacement = build_web_engine(
+                self.host_target,
+                &self.config,
+                &self.ui.layout(),
+                &media_preferences,
+                self.http_fetcher.as_ref(),
+                self.js_worker_executable.as_deref(),
+            );
+            let _ = self.orchestrator.replace_engine(replacement);
+        }
+        self
+    }
+
+    /// Returns the explicitly configured JS worker executable path override, if any.
+    #[must_use]
+    pub fn js_worker_executable(&self) -> Option<&Path> {
+        self.js_worker_executable.as_deref()
     }
 
     /// Re-attaches the stored [`HttpFetcher`] (if any) to the active [`PureRustWebEngine`]

@@ -181,6 +181,7 @@ pub struct BrowserApp {
     host_target: AppHostTarget,
     config: BrowserConfig,
     config_path: Option<PathBuf>,
+    js_worker_executable: Option<PathBuf>,
     tabs: BrowserTabManager,
     bookmarks: BookmarkStore,
     browsing_history: BrowsingHistoryStore,

@@ -779,8 +779,6 @@ fn run_with_options(
     } else {
         None
     };
-    #[cfg(not(feature = "updater"))]
-    let _ = &current_exe;
 
     let explicit_profile = options.profile_dir.is_some();
     let resolved_profile = if let Some(explicit) = options.profile_dir.as_deref() {
@@ -856,6 +854,9 @@ fn run_with_options(
 
     let initial_viewport = ViewportSize::new(1440, 900, 1.0);
     let mut app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), initial_viewport);
+    if let Some(ref exe_path) = current_exe {
+        app = app.with_js_worker_executable(exe_path.clone());
+    }
     if let Some(path) = config_path {
         app = app.with_config_path(path);
     }

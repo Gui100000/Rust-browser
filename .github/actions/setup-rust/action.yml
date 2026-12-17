@@ -1,8 +1,8 @@
 name: Setup Pinned Rust Toolchain
 description: >-
   Reads the pinned Rust channel from rust-toolchain.toml and installs it via
-  dtolnay/rust-toolchain@master with optional components, targets, and Cargo
-  artifact caching.
+  dtolnay/rust-toolchain (pinned by commit SHA) with optional components,
+  targets, and Cargo artifact caching.
 
 inputs:
   components:
@@ -14,7 +14,7 @@ inputs:
     required: false
     default: ""
   cache:
-    description: Whether to cache Cargo artifacts with Swatinem/rust-cache@v2 ("true" or "false")
+    description: Whether to cache Cargo artifacts with Swatinem/rust-cache (pinned by commit SHA) ("true" or "false")
     required: false
     default: "true"
 
@@ -44,7 +44,7 @@ runs:
         echo "channel=${channel}" >> "$GITHUB_OUTPUT"
 
     - name: Install pinned Rust toolchain
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
       with:
         toolchain: ${{ steps.read-toolchain.outputs.channel }}
         components: ${{ inputs.components }}
@@ -52,4 +52,4 @@ runs:
 
     - name: Cache Cargo artifacts
       if: ${{ inputs.cache == 'true' }}
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

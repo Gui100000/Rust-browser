@@ -38,7 +38,7 @@ jobs:
       - name: Audit repo-state.json, deny.toml bans, doc crate counts, and milestone freshness
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --require-git-history
 
-      - name: Verify workflow hygiene (composite actions, feature parity, and Node 24 actions)
+      - name: Verify workflow hygiene (composite actions, SHA-pinned third-party actions, feature parity, and Node 24 actions)
         run: |
           python3 - <<'PY'
           import re
@@ -51,7 +51,7 @@ jobs:
           )
           actions_dir = Path(".github/actions")
           action_files = sorted(
-              [*actions_dir.glob("*/action.yml"), *actions_dir.glob("*/action.yaml")]
+              {*actions_dir.rglob("action.yml"), *actions_dir.rglob("action.yaml")}
           )
           setup_rust_action = Path(".github/actions/setup-rust/action.yml")
           smoke_test_action = Path(".github/actions/smoke-test-desktop/action.yml")
@@ -64,6 +64,7 @@ jobs:
                   errors.append(f"Missing centralized composite action: {required_action}")
 
           uses_re = re.compile(r"^(?:-\s+)?uses\s*:\s*[\"']?([^\"'#\s]+)[\"']?")
+          full_sha_re = re.compile(r"^[0-9a-f]{40}$")
           toolchain_re = re.compile(r"^(?:-\s+)?toolchain\s*:\s*(.+?)\s*$")
           run_block_re = re.compile(r"^(?:-\s+)?run\s*:\s*[|>][+-]?\s*(?:#.*)?$")
           env_var_re = re.compile(r"^  ([A-Z0-9_]+)\s*:\s*[\"']?([^\"'#\r\n]+)[\"']?\s*$")
@@ -115,6 +116,27 @@ jobs:
           def parse_feature_set(raw: str):
               return {item.strip() for item in raw.split(",") if item.strip()}
 
+          def validate_third_party_pin(path: Path, lineno: int, action_ref: str):
+              if action_ref.startswith(("./", "actions/", "github/")):
+                  return
+              if "@" not in action_ref:
+                  errors.append(
+                      f"{path}:{lineno}: third-party action `{action_ref}` must be pinned to a "
+                      "40-character lowercase commit SHA (e.g. `owner/repo@<40-char-sha> # vX.Y.Z`)."
+                  )
+                  return
+              _, ref = action_ref.rsplit("@", 1)
+              if ref in ("master", "main"):
+                  errors.append(
+                      f"{path}:{lineno}: third-party action `{action_ref}` references mutable branch "
+                      f"`@{ref}`; pin to a 40-character lowercase commit SHA instead."
+                  )
+              elif not full_sha_re.match(ref):
+                  errors.append(
+                      f"{path}:{lineno}: third-party action `{action_ref}` is not pinned to a "
+                      "40-character lowercase commit SHA (add a trailing `# vX.Y.Z` comment for Dependabot)."
+                  )
+
           workflow_uses = {}
           for wf in workflow_files:
               uses_list = []
@@ -134,6 +156,7 @@ jobs:
                                   f"{wf}:{lineno}: deprecated Node 20 action `{action_ref}`; "
                                   f"upgrade to `{replacement}`."
                               )
+                      validate_third_party_pin(wf, lineno, action_ref)
 
                   tc_match = toolchain_re.match(line)
                   if tc_match:
@@ -154,6 +177,7 @@ jobs:
                                   f"{action_file}:{lineno}: deprecated Node 20 action `{action_ref}`; "
                                   f"upgrade to `{replacement}`."
                               )
+                      validate_third_party_pin(action_file, lineno, action_ref)
 
           if setup_rust_action.is_file():
               expr_prefix = "$" + "{{"

@@ -7,7 +7,7 @@ import java.io.Closeable
  *
  * All constants mirror `crates/browser-app-ffi/include/browser_app_ffi.h`.
  */
-class BrowserFfiBridge : Closeable {
+class BrowserFfiBridge : BrowserBridge {
 
     data class ViewportRgbaFrame(
         val width: Int,
@@ -20,15 +20,16 @@ class BrowserFfiBridge : Closeable {
     @Volatile
     private var nativeHandle: Long = 0L
 
-    val isInitialized: Boolean
+    override val isInitialized: Boolean
         get() = nativeHandle != 0L
 
-    fun create(
+    override fun create(
         viewportWidth: Int,
         viewportHeight: Int,
         scaleFactor: Float,
-        executionMode: Int = MODE_GUI
+        executionMode: Int
     ): Boolean = synchronized(ffiLock) {
+        NativeLibraries.ensureLoaded()
         if (nativeHandle != 0L) {
             return true
         }
@@ -39,7 +40,7 @@ class BrowserFfiBridge : Closeable {
         nativeHandle != 0L
     }
 
-    fun destroy(): Int = synchronized(ffiLock) {
+    override fun destroy(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) {
             return FFI_OK
@@ -52,13 +53,13 @@ class BrowserFfiBridge : Closeable {
         destroy()
     }
 
-    fun hotSwapMode(executionMode: Int): Int = synchronized(ffiLock) {
+    override fun hotSwapMode(executionMode: Int): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeHotSwapMode(handle, executionMode)
     }
 
-    fun updateViewportGeometryJson(
+    override fun updateViewportGeometryJson(
         width: Int,
         height: Int,
         devicePixelRatio: Float,
@@ -88,112 +89,112 @@ class BrowserFfiBridge : Closeable {
     /**
      * Opens a new tab for [url]. Returns a positive tab ID on success, or a negative FFI error code.
      */
-    fun openTab(url: String): Long = synchronized(ffiLock) {
+    override fun openTab(url: String): Long = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return -FFI_ERR_NULL_POINTER.toLong()
         nativeOpenTab(handle, url.toByteArray(Charsets.UTF_8))
     }
 
-    fun navigateTab(tabId: Long, url: String): Int = synchronized(ffiLock) {
+    override fun navigateTab(tabId: Long, url: String): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeNavigateTab(handle, tabId, url.toByteArray(Charsets.UTF_8))
     }
 
-    fun switchTab(tabId: Long): Int = synchronized(ffiLock) {
+    override fun switchTab(tabId: Long): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeSwitchTab(handle, tabId)
     }
 
-    fun closeTab(tabId: Long): Int = synchronized(ffiLock) {
+    override fun closeTab(tabId: Long): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeCloseTab(handle, tabId)
     }
 
-    fun tabCount(): Long = synchronized(ffiLock) {
+    override fun tabCount(): Long = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return 0L
         nativeTabCount(handle)
     }
 
-    fun activeTabJson(): String? = synchronized(ffiLock) {
+    override fun activeTabJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
         decodeUtf8(nativeActiveTabJson(handle))
     }
 
-    fun submitOmniboxUrl(rawUrl: String): Int = synchronized(ffiLock) {
+    override fun submitOmniboxUrl(rawUrl: String): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeSubmitOmniboxUrl(handle, rawUrl.toByteArray(Charsets.UTF_8))
     }
 
-    fun goBack(): Int = synchronized(ffiLock) {
+    override fun goBack(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeGoBack(handle)
     }
 
-    fun goForward(): Int = synchronized(ffiLock) {
+    override fun goForward(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeGoForward(handle)
     }
 
-    fun reloadActiveTab(): Int = synchronized(ffiLock) {
+    override fun reloadActiveTab(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeReloadActiveTab(handle)
     }
 
-    fun dispatchTouchTap(x: Float, y: Float, fingerId: Int = 0): String? = synchronized(ffiLock) {
+    override fun dispatchTouchTap(x: Float, y: Float, fingerId: Int): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
         decodeUtf8(nativeDispatchTouchTap(handle, x, y, fingerId))
     }
 
-    fun dispatchTouchSwipe(direction: Int, distancePx: Float): String? = synchronized(ffiLock) {
+    override fun dispatchTouchSwipe(direction: Int, distancePx: Float): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
         decodeUtf8(nativeDispatchTouchSwipe(handle, direction, distancePx))
     }
 
-    fun dismissOverlay(): String? = synchronized(ffiLock) {
+    override fun dismissOverlay(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
         decodeUtf8(nativeDismissOverlay(handle))
     }
 
-    fun handoffMode(): Int = synchronized(ffiLock) {
+    override fun handoffMode(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return -1
         nativeHandoffMode(handle)
     }
 
-    fun handoffStateJson(): String? = synchronized(ffiLock) {
+    override fun handoffStateJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
         decodeUtf8(nativeHandoffStateJson(handle))
     }
 
-    fun emergencyStop(): Int = synchronized(ffiLock) {
+    override fun emergencyStop(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         nativeEmergencyStop(handle)
     }
 
-    fun accessibilitySnapshotJson(): String? = synchronized(ffiLock) {
+    override fun accessibilitySnapshotJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
         decodeUtf8(nativeAccessibilitySnapshotJson(handle))
     }
 
-    fun dispatchAccessibilityAction(
+    override fun dispatchAccessibilityAction(
         targetNodeId: Long,
         action: Int,
-        value: String? = null
+        value: String?
     ): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L || targetNodeId < 0L) return null
@@ -207,30 +208,30 @@ class BrowserFfiBridge : Closeable {
         )
     }
 
-    fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int =
+    override fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int =
         synchronized(ffiLock) {
             val handle = nativeHandle
             if (handle == 0L) return FFI_ERR_NULL_POINTER
             nativeSetMediaPreferences(handle, colorScheme, contrast, reducedMotion)
         }
 
-    fun statusSummaryJson(): String? = synchronized(ffiLock) {
+    override fun statusSummaryJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
         decodeUtf8(nativeStatusSummaryJson(handle))
     }
 
-    fun uiSnapshotJson(
-        includeTabs: Boolean = false,
-        includeA11y: Boolean = false,
-        lastA11yRevision: Long = 0L
+    override fun uiSnapshotJson(
+        includeTabs: Boolean,
+        includeA11y: Boolean,
+        lastA11yRevision: Long
     ): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L || lastA11yRevision < 0L) return null
         decodeUtf8(nativeUiSnapshotJson(handle, includeTabs, includeA11y, lastA11yRevision))
     }
 
-    fun renderViewportRgba(width: Int, height: Int): ViewportRgbaFrame? = synchronized(ffiLock) {
+    override fun renderViewportRgba(width: Int, height: Int): ViewportRgbaFrame? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L || width <= 0 || height <= 0) return null
         val dims = IntArray(2)
@@ -243,7 +244,7 @@ class BrowserFfiBridge : Closeable {
         ViewportRgbaFrame(outW, outH, bytes)
     }
 
-    fun scrollViewport(deltaY: Float, deltaX: Float = 0f): Int = synchronized(ffiLock) {
+    override fun scrollViewport(deltaY: Float, deltaX: Float): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
         if (!deltaX.isFinite() || !deltaY.isFinite()) return FFI_ERR_INVALID_ARGUMENT
@@ -254,7 +255,7 @@ class BrowserFfiBridge : Closeable {
      * Updates the active tab's viewport zoom factor (clamped to `[0.5, 4.0]` in Rust).
      * Returns the applied clamped zoom factor on success, or `null` if uninitialized/invalid.
      */
-    fun setViewportZoom(zoomFactor: Float): Float? = synchronized(ffiLock) {
+    override fun setViewportZoom(zoomFactor: Float): Float? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
         if (!zoomFactor.isFinite() || zoomFactor <= 0f) return null
@@ -342,13 +343,18 @@ class BrowserFfiBridge : Closeable {
         zoomFactor: Float
     ): Float
 
-    companion object {
+    private object NativeLibraries {
         init {
             // Load the Rust C-ABI shared library before the JNI shim so Android's dynamic
             // linker always resolves libbrowser_app_ffi.so from lib/arm64-v8a/.
             System.loadLibrary("browser_app_ffi")
             System.loadLibrary("browser_jni")
         }
+
+        fun ensureLoaded() = Unit
+    }
+
+    companion object {
 
         const val HOST_DESKTOP = 0
         const val HOST_ANDROID = 1

@@ -24,6 +24,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.roundToInt
 
 /**
@@ -61,6 +62,10 @@ class MainActivity : Activity() {
 
     @Volatile
     private var viewportHeightDp: Int = 640
+
+    private val scrollLock = Any()
+    private var pendingScrollDeltaYDp: Float = 0f
+    private var scrollTaskQueued: Boolean = false
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var topBar: LinearLayout
@@ -128,8 +133,17 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        ffiExecutor.shutdownNow()
-        bridge.destroy()
+        if (!ffiExecutor.isShutdown) {
+            try {
+                ffiExecutor.execute {
+                    bridge.destroy()
+                }
+            } catch (_: RejectedExecutionException) {
+                // Executor already shutting down during teardown.
+            } finally {
+                ffiExecutor.shutdown()
+            }
+        }
         super.onDestroy()
     }
 
@@ -262,6 +276,7 @@ class MainActivity : Activity() {
         viewportSurface = AccessibleViewportView(
             context = this,
             bridge = bridge,
+            ffiExecutor = ffiExecutor,
             onActionDispatched = { outcomeJson ->
                 viewportSurface.announceFromOutcomeJson(outcomeJson)
                 scheduleViewportRefresh("Assistive action dispatched", showBanner = false)
@@ -492,8 +507,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun reportViewportGeometry(): String? {
-        if (!bridge.isInitialized) return null
+    private data class ViewportGeometry(
+        val width: Int,
+        val height: Int,
+        val density: Float,
+        val safeTop: Int,
+        val safeRight: Int,
+        val safeBottom: Int,
+        val safeLeft: Int,
+        val orientation: Int
+    )
+
+    private fun captureViewportGeometry(): ViewportGeometry {
         val metrics = resources.displayMetrics
         val density = metrics.density.coerceAtLeast(1f)
         val logicalW = (metrics.widthPixels / density).roundToInt().coerceAtLeast(1)
@@ -503,16 +528,38 @@ class MainActivity : Activity() {
         } else {
             BrowserFfiBridge.ORIENTATION_PORTRAIT
         }
-        return bridge.updateViewportGeometryJson(
+        return ViewportGeometry(
             width = logicalW,
             height = logicalH,
-            devicePixelRatio = density,
+            density = density,
             safeTop = safeTopDp,
             safeRight = safeRightDp,
             safeBottom = safeBottomDp,
             safeLeft = safeLeftDp,
             orientation = orientation
         )
+    }
+
+    private fun applyViewportGeometry(geometry: ViewportGeometry) {
+        if (!bridge.isInitialized) return
+        bridge.updateViewportGeometryJson(
+            width = geometry.width,
+            height = geometry.height,
+            devicePixelRatio = geometry.density,
+            safeTop = geometry.safeTop,
+            safeRight = geometry.safeRight,
+            safeBottom = geometry.safeBottom,
+            safeLeft = geometry.safeLeft,
+            orientation = geometry.orientation
+        )
+    }
+
+    private fun reportViewportGeometry() {
+        if (!bridge.isInitialized) return
+        val geometry = captureViewportGeometry()
+        runOnFfiThread {
+            applyViewportGeometry(geometry)
+        }
     }
 
     private fun syncSystemMediaPreferences() {
@@ -533,11 +580,14 @@ class MainActivity : Activity() {
         } else {
             BrowserFfiBridge.REDUCED_MOTION_NO_PREFERENCE
         }
-        bridge.setMediaPreferences(
-            colorScheme = colorScheme,
-            contrast = BrowserFfiBridge.CONTRAST_NO_PREFERENCE,
-            reducedMotion = reducedMotion
-        )
+        runOnFfiThread {
+            if (!bridge.isInitialized) return@runOnFfiThread
+            bridge.setMediaPreferences(
+                colorScheme = colorScheme,
+                contrast = BrowserFfiBridge.CONTRAST_NO_PREFERENCE,
+                reducedMotion = reducedMotion
+            )
+        }
     }
 
     private fun hideSoftKeyboard() {
@@ -755,8 +805,27 @@ class MainActivity : Activity() {
     }
 
     private fun handleViewportScroll(deltaYDp: Float) {
-        runOnFfiThread {
-            val status = bridge.scrollViewport(deltaY = deltaYDp, deltaX = 0f)
+        if (!deltaYDp.isFinite() || deltaYDp == 0f) return
+        val shouldSchedule = synchronized(scrollLock) {
+            pendingScrollDeltaYDp += deltaYDp
+            if (scrollTaskQueued) {
+                false
+            } else {
+                scrollTaskQueued = true
+                true
+            }
+        }
+        if (!shouldSchedule) return
+
+        val scheduled = runOnFfiThread {
+            val deltaToApply = synchronized(scrollLock) {
+                val delta = pendingScrollDeltaYDp
+                pendingScrollDeltaYDp = 0f
+                scrollTaskQueued = false
+                delta
+            }
+            if (deltaToApply == 0f || !deltaToApply.isFinite()) return@runOnFfiThread
+            val status = bridge.scrollViewport(deltaY = deltaToApply, deltaX = 0f)
             if (status == BrowserFfiBridge.FFI_OK) {
                 val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
                 postToUi {
@@ -764,11 +833,18 @@ class MainActivity : Activity() {
                 }
             }
         }
+        if (!scheduled) {
+            synchronized(scrollLock) {
+                pendingScrollDeltaYDp = 0f
+                scrollTaskQueued = false
+            }
+        }
     }
 
     private fun scheduleViewportRefresh(eventMessage: String?, showBanner: Boolean) {
+        val geometry = captureViewportGeometry()
         runOnFfiThread {
-            reportViewportGeometry()
+            applyViewportGeometry(geometry)
             val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             val uiSnapshot = captureUiSnapshot()
             postToUi {
@@ -781,45 +857,49 @@ class MainActivity : Activity() {
     }
 
     private fun showTabSwitcherDialog() {
-        val tabsJson = bridge.activeTabJson() ?: return
-        val parsed = try {
-            JSONObject(tabsJson)
-        } catch (_: Throwable) {
-            return
-        }
-        val tabsArray = parsed.optJSONArray("tabs") ?: JSONArray()
-        if (tabsArray.length() == 0) {
-            openNewTab(DEFAULT_HOME_URL)
-            return
-        }
-
-        val labels = Array(tabsArray.length()) { idx ->
-            val tab = tabsArray.getJSONObject(idx)
-            val id = tab.optLong("id", -1L)
-            val url = tab.optString("url", "")
-            val marker = if (tab.optBoolean("active", false)) "* " else ""
-            "$marker#$id: $url"
-        }
-        val tabIds = LongArray(tabsArray.length()) { idx ->
-            tabsArray.getJSONObject(idx).optLong("id", -1L)
-        }
-
-        AlertDialog.Builder(this)
-            .setTitle("Open Tabs (${tabsArray.length()})")
-            .setItems(labels) { _, which ->
-                val chosenId = tabIds[which]
-                if (chosenId > 0L) {
-                    switchToTab(chosenId)
-                }
+        runOnFfiThread {
+            val tabsJson = bridge.activeTabJson() ?: return@runOnFfiThread
+            val parsed = try {
+                JSONObject(tabsJson)
+            } catch (_: Throwable) {
+                return@runOnFfiThread
             }
-            .setNeutralButton("Close Active Tab") { _, _ ->
-                val closingId = activeTabId
-                if (closingId > 0L) {
-                    closeActiveTab(closingId)
-                }
+            val tabsArray = parsed.optJSONArray("tabs") ?: JSONArray()
+            if (tabsArray.length() == 0) {
+                postToUi { openNewTab(DEFAULT_HOME_URL) }
+                return@runOnFfiThread
             }
-            .setNegativeButton("Dismiss", null)
-            .show()
+
+            val labels = Array(tabsArray.length()) { idx ->
+                val tab = tabsArray.getJSONObject(idx)
+                val id = tab.optLong("id", -1L)
+                val url = tab.optString("url", "")
+                val marker = if (tab.optBoolean("active", false)) "* " else ""
+                "$marker#$id: $url"
+            }
+            val tabIds = LongArray(tabsArray.length()) { idx ->
+                tabsArray.getJSONObject(idx).optLong("id", -1L)
+            }
+
+            postToUi {
+                AlertDialog.Builder(this)
+                    .setTitle("Open Tabs (${labels.size})")
+                    .setItems(labels) { _, which ->
+                        val chosenId = tabIds[which]
+                        if (chosenId > 0L) {
+                            switchToTab(chosenId)
+                        }
+                    }
+                    .setNeutralButton("Close Active Tab") { _, _ ->
+                        val closingId = activeTabId
+                        if (closingId > 0L) {
+                            closeActiveTab(closingId)
+                        }
+                    }
+                    .setNegativeButton("Dismiss", null)
+                    .show()
+            }
+        }
     }
 
     private fun switchToTab(tabId: Long) {
@@ -984,12 +1064,17 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun runOnFfiThread(block: () -> Unit) {
-        if (ffiExecutor.isShutdown) return
-        ffiExecutor.execute {
-            if (!isDestroyed && !isFinishing) {
-                block()
+    private fun runOnFfiThread(block: () -> Unit): Boolean {
+        if (ffiExecutor.isShutdown) return false
+        return try {
+            ffiExecutor.execute {
+                if (!isDestroyed && !isFinishing) {
+                    block()
+                }
             }
+            true
+        } catch (_: RejectedExecutionException) {
+            false
         }
     }
 

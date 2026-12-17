@@ -22,20 +22,24 @@ static jbyteArray consume_ffi_json(JNIEnv *env, int32_t status, char *json_ptr) 
         size_t len = strlen(json_ptr);
         if (len <= (size_t)INT32_MAX) {
             jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
-            if (arr != NULL && !(*env)->ExceptionCheck(env)) {
-                if (len > 0) {
-                    (*env)->SetByteArrayRegion(
-                        env,
-                        arr,
-                        0,
-                        (jsize)len,
-                        (const jbyte *)json_ptr
-                    );
-                }
+            if (arr != NULL) {
                 if ((*env)->ExceptionCheck(env)) {
                     (*env)->DeleteLocalRef(env, arr);
                 } else {
-                    result = arr;
+                    if (len > 0) {
+                        (*env)->SetByteArrayRegion(
+                            env,
+                            arr,
+                            0,
+                            (jsize)len,
+                            (const jbyte *)json_ptr
+                        );
+                    }
+                    if ((*env)->ExceptionCheck(env)) {
+                        (*env)->DeleteLocalRef(env, arr);
+                    } else {
+                        result = arr;
+                    }
                 }
             }
         }

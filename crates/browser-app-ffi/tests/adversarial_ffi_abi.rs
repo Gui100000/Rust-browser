@@ -23,13 +23,14 @@ use browser_app_ffi::{
     BROWSER_APP_PREAUTH_DENY, BROWSER_APP_RISK_CRITICAL, BROWSER_APP_RISK_HIGH,
     BROWSER_APP_RISK_LOW, BROWSER_APP_RISK_MEDIUM, BROWSER_APP_SWIPE_DOWN, BROWSER_APP_SWIPE_LEFT,
     BROWSER_APP_SWIPE_UP, BrowserAppHandle, FfiStatus, browser_app_accessibility_snapshot_json,
-    browser_app_active_tab_json, browser_app_close_tab, browser_app_create, browser_app_destroy,
-    browser_app_dismiss_overlay, browser_app_dispatch_pointer_click,
+    browser_app_active_tab_json, browser_app_bytes_free, browser_app_close_tab, browser_app_create,
+    browser_app_destroy, browser_app_dismiss_overlay, browser_app_dispatch_pointer_click,
     browser_app_dispatch_touch_swipe, browser_app_dispatch_touch_tap, browser_app_emergency_stop,
     browser_app_handle_viewport_resize, browser_app_handoff_mode, browser_app_handoff_state_json,
     browser_app_hot_swap_mode, browser_app_navigate_tab, browser_app_open_tab,
-    browser_app_status_summary_json, browser_app_string_free, browser_app_submit_preauth_decision,
-    browser_app_switch_tab, browser_app_tab_count, browser_app_update_viewport_geometry_json,
+    browser_app_render_viewport_rgba, browser_app_scroll_viewport, browser_app_status_summary_json,
+    browser_app_string_free, browser_app_submit_preauth_decision, browser_app_switch_tab,
+    browser_app_tab_count, browser_app_update_viewport_geometry_json,
 };
 use browser_ui::AccessibilitySnapshot;
 use serde_json::Value;
@@ -1607,4 +1608,253 @@ fn multi_instance_concurrent_isolation_and_accessibility_integrity() {
             handle.join().expect("worker thread must not panic");
         }
     });
+}
+
+// ================================================================================================
+// 5. Viewport RGBA rendering, byte buffer deallocation & scroll viewport C-ABI safety
+// ================================================================================================
+
+#[test]
+fn adversarial_viewport_rgba_render_bytes_free_and_scroll() {
+    // 5a. browser_app_bytes_free(null, *) must fail closed with NullPointer.
+    assert_eq!(
+        unsafe { browser_app_bytes_free(ptr::null_mut(), 0) },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_bytes_free(ptr::null_mut(), 4096) },
+        FfiStatus::NullPointer as i32
+    );
+
+    // 5b. browser_app_render_viewport_rgba null handle and null out-pointer combinations.
+    let mut rgba_ptr: *mut u8 = ptr::dangling_mut::<u8>();
+    let mut rgba_len: usize = 0xDEAD_BEEF;
+    let mut out_w: u32 = 1234;
+    let mut out_h: u32 = 5678;
+    assert_eq!(
+        unsafe {
+            browser_app_render_viewport_rgba(
+                ptr::null_mut(),
+                320,
+                240,
+                &mut rgba_ptr,
+                &mut rgba_len,
+                &mut out_w,
+                &mut out_h,
+            )
+        },
+        FfiStatus::NullPointer as i32
+    );
+    assert!(rgba_ptr.is_null());
+    assert_eq!(rgba_len, 0);
+    assert_eq!(out_w, 0);
+    assert_eq!(out_h, 0);
+
+    assert_eq!(
+        unsafe {
+            browser_app_render_viewport_rgba(
+                ptr::null_mut(),
+                320,
+                240,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        },
+        FfiStatus::NullPointer as i32
+    );
+
+    // 5c. browser_app_scroll_viewport null handle with non-null and null optional outputs.
+    let mut scroll_x: f32 = 42.0;
+    let mut scroll_y: f32 = 84.0;
+    assert_eq!(
+        unsafe {
+            browser_app_scroll_viewport(ptr::null_mut(), 0.0, 16.0, &mut scroll_x, &mut scroll_y)
+        },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(scroll_x, 0.0);
+    assert_eq!(scroll_y, 0.0);
+    assert_eq!(
+        unsafe {
+            browser_app_scroll_viewport(
+                ptr::null_mut(),
+                0.0,
+                16.0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        },
+        FfiStatus::NullPointer as i32
+    );
+
+    // Valid Android GUI handle for runtime viewport rendering and scroll tests.
+    let mut guard = HandleGuard::create(
+        BROWSER_APP_HOST_ANDROID,
+        BROWSER_APP_MODE_GUI,
+        360,
+        640,
+        2.0,
+    );
+    let h = guard.as_mut_ptr();
+
+    // 5d. Each individual null output pointer on browser_app_render_viewport_rgba must fail closed
+    // and zero all non-null sibling output pointers.
+    for null_slot in 0..4 {
+        rgba_ptr = ptr::dangling_mut::<u8>();
+        rgba_len = 999;
+        out_w = 111;
+        out_h = 222;
+        let status = unsafe {
+            browser_app_render_viewport_rgba(
+                h,
+                128,
+                96,
+                if null_slot == 0 {
+                    ptr::null_mut()
+                } else {
+                    &mut rgba_ptr
+                },
+                if null_slot == 1 {
+                    ptr::null_mut()
+                } else {
+                    &mut rgba_len
+                },
+                if null_slot == 2 {
+                    ptr::null_mut()
+                } else {
+                    &mut out_w
+                },
+                if null_slot == 3 {
+                    ptr::null_mut()
+                } else {
+                    &mut out_h
+                },
+            )
+        };
+        assert_eq!(status, FfiStatus::NullPointer as i32);
+        if null_slot != 0 {
+            assert!(rgba_ptr.is_null());
+        }
+        if null_slot != 1 {
+            assert_eq!(rgba_len, 0);
+        }
+        if null_slot != 2 {
+            assert_eq!(out_w, 0);
+        }
+        if null_slot != 3 {
+            assert_eq!(out_h, 0);
+        }
+    }
+
+    // 5e. Zero dimensions on browser_app_render_viewport_rgba must return InvalidArgument.
+    for (zw, zh) in [(0u32, 240u32), (320u32, 0u32), (0u32, 0u32)] {
+        rgba_ptr = ptr::dangling_mut::<u8>();
+        rgba_len = 777;
+        out_w = 333;
+        out_h = 444;
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba(
+                    h,
+                    zw,
+                    zh,
+                    &mut rgba_ptr,
+                    &mut rgba_len,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            },
+            FfiStatus::InvalidArgument as i32
+        );
+        assert!(rgba_ptr.is_null());
+        assert_eq!(rgba_len, 0);
+        assert_eq!(out_w, 0);
+        assert_eq!(out_h, 0);
+    }
+
+    // 5f. Non-finite scroll deltas must return InvalidArgument and reset output offsets to 0.0.
+    for (dx, dy) in [
+        (f32::NAN, 0.0),
+        (0.0, f32::NAN),
+        (f32::INFINITY, 0.0),
+        (0.0, f32::INFINITY),
+        (f32::NEG_INFINITY, 0.0),
+        (0.0, f32::NEG_INFINITY),
+        (f32::NAN, f32::INFINITY),
+    ] {
+        scroll_x = 12.5;
+        scroll_y = 34.5;
+        assert_eq!(
+            unsafe { browser_app_scroll_viewport(h, dx, dy, &mut scroll_x, &mut scroll_y) },
+            FfiStatus::InvalidArgument as i32
+        );
+        assert_eq!(scroll_x, 0.0);
+        assert_eq!(scroll_y, 0.0);
+    }
+
+    // 5g. Valid finite scroll deltas (including null optional outputs and clamping extremes).
+    for (dx, dy) in [
+        (0.0f32, 0.0f32),
+        (0.0, 120.0),
+        (0.0, -500.0),
+        (16.0, 64.0),
+        (f32::MAX, f32::MAX),
+        (f32::MIN, f32::MIN),
+    ] {
+        scroll_x = -1.0;
+        scroll_y = -1.0;
+        assert_eq!(
+            unsafe { browser_app_scroll_viewport(h, dx, dy, &mut scroll_x, &mut scroll_y) },
+            FfiStatus::Ok as i32
+        );
+        assert!(scroll_x.is_finite() && scroll_x >= 0.0);
+        assert!(scroll_y.is_finite() && scroll_y >= 0.0);
+
+        assert_eq!(
+            unsafe { browser_app_scroll_viewport(h, dx, dy, ptr::null_mut(), ptr::null_mut()) },
+            FfiStatus::Ok as i32
+        );
+    }
+
+    // 5h. Valid RGBA viewport frames across multiple sizes, followed by browser_app_bytes_free.
+    for (req_w, req_h) in [(1u32, 1u32), (64u32, 48u32), (320u32, 240u32)] {
+        rgba_ptr = ptr::null_mut();
+        rgba_len = 0;
+        out_w = 0;
+        out_h = 0;
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba(
+                    h,
+                    req_w,
+                    req_h,
+                    &mut rgba_ptr,
+                    &mut rgba_len,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!rgba_ptr.is_null());
+        assert!(out_w > 0 && out_h > 0);
+        let expected_len = (out_w as usize)
+            .checked_mul(out_h as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .expect("RGBA byte length must not overflow");
+        assert_eq!(rgba_len, expected_len);
+
+        // Verify the returned pixel slice is readable across its full length.
+        let pixels = unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) };
+        assert_eq!(pixels.len(), expected_len);
+
+        assert_eq!(
+            unsafe { browser_app_bytes_free(rgba_ptr, rgba_len) },
+            FfiStatus::Ok as i32
+        );
+    }
+
+    guard.destroy();
 }

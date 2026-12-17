@@ -49,7 +49,7 @@ pub use dom::{
     parse_stylesheet_for_media,
 };
 #[cfg(feature = "js")]
-pub use js::BoaJsRuntime;
+pub use js::{BoaJsRuntime, SubprocessJsRuntime, SubprocessJsWorkerConfig, run_js_worker_stdio};
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
 pub use layout::{LayoutBoundsMap, LayoutViewport, compute_layout, compute_layout_with_scale};
 pub use net::{

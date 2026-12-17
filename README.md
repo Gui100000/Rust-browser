@@ -252,6 +252,9 @@ cargo run -p browser-app --features updater,net -- --apply-update --update-chann
 # - Opt-in desktop HITL terminal allowlisted working directory (--terminal-workdir <PATH>, requires desktop-profiles):
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
+# - Isolated Pure-Rust boa_engine JS worker process over stdin/stdout (--js-worker, requires js):
+cargo run -p browser-app -- --js-worker
+
 # - Version banner (-V / --version), custom profile directory (--profile-dir <PATH>), and Pure-Rust Ed25519 updater (--features updater):
 cargo run -p browser-app -- --version
 cargo run -p browser-app -- --profile-dir <PATH> --headless --dry-run

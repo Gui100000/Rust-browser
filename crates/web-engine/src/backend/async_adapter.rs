@@ -30,6 +30,15 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Attempts a non-blocking [`Mutex`] lock, recovering from poison and returning `None` on contention.
+fn try_lock_unpoisoned<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Pluggable executor hook for offloading blocking engine operations (network HTTP fetches,
 /// local file reads, or JavaScript worker waits) off an async executor thread.
 pub trait BlockingSpawner: Send + Sync {
@@ -626,9 +635,10 @@ impl WebEngineFactory for AsyncMockWebEngineFactory {
 /// Generic adapter wrapping any synchronous [`WebEngineBackend`] in a per-instance
 /// `Arc<Mutex<E>>` so it implements [`AsyncWebEngineBackend`] with zero shared global lock.
 ///
-/// Blocking navigation (HTTP fetches and local filesystem reads) and JavaScript evaluations are
-/// offloaded onto a bounded [`BlockingSpawner`] (defaulting to [`default_blocking_pool`]) so async
-/// executor threads never block holding `std::sync::Mutex`.
+/// Blocking navigation (HTTP fetches and local filesystem reads), JavaScript evaluations, viewport
+/// PNG rendering, and contended engine reads/mutations are offloaded onto a bounded
+/// [`BlockingSpawner`] (defaulting to [`default_blocking_pool`]) so async executor threads never
+/// block holding or waiting on `std::sync::Mutex`.
 pub struct SyncToAsyncEngine<E: WebEngineBackend + 'static> {
     pub(super) inner: Arc<Mutex<E>>,
     spawner: Arc<dyn BlockingSpawner>,
@@ -671,6 +681,20 @@ impl<E: WebEngineBackend + 'static> SyncToAsyncEngine<E> {
         let mut guard = lock_unpoisoned(&self.inner);
         f(&mut guard)
     }
+
+    fn run_or_offload<R: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut E) -> R + Send + 'static,
+    ) -> BoxFuture<'_, R> {
+        let inner = Arc::clone(&self.inner);
+        let spawner = Arc::clone(&self.spawner);
+        Box::pin(async move {
+            if let Some(mut guard) = try_lock_unpoisoned(&inner) {
+                return op(&mut guard);
+            }
+            OffloadFuture::new(spawner, move || op(&mut lock_unpoisoned(&inner))).await
+        })
+    }
 }
 
 impl SyncToAsyncEngine<PureRustWebEngine> {
@@ -705,80 +729,56 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
         let spawner = Arc::clone(&self.spawner);
         let url = url.to_owned();
         Box::pin(async move {
-            match inner.try_lock() {
-                Ok(mut guard) if !guard.may_block_on_navigate(&url) => {
-                    return guard.navigate(&url);
-                }
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    let mut guard = poisoned.into_inner();
-                    if !guard.may_block_on_navigate(&url) {
-                        return guard.navigate(&url);
-                    }
-                }
-                _ => {}
+            if let Some(mut guard) = try_lock_unpoisoned(&inner)
+                && !guard.may_block_on_navigate(&url)
+            {
+                return guard.navigate(&url);
             }
-            OffloadFuture::new(spawner, move || {
-                let mut guard = lock_unpoisoned(&inner);
-                guard.navigate(&url)
-            })
-            .await
+            OffloadFuture::new(spawner, move || lock_unpoisoned(&inner).navigate(&url)).await
         })
     }
 
     fn current_url(&self) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async move {
-            let guard = lock_unpoisoned(&self.inner);
+        self.run_or_offload(|guard| {
             let url = guard.current_url();
             (!url.is_empty()).then(|| url.to_owned())
         })
     }
 
     fn extract_semantic_graph(&self) -> BoxFuture<'_, SemanticGraph> {
-        Box::pin(async move {
-            let guard = lock_unpoisoned(&self.inner);
-            guard.extract_semantic_graph()
-        })
+        self.run_or_offload(|guard| guard.extract_semantic_graph())
     }
 
     fn evaluate_script(&self, script: &str) -> BoxFuture<'_, Result<String, EngineError>> {
         let inner = Arc::clone(&self.inner);
         let spawner = Arc::clone(&self.spawner);
         let script = script.to_owned();
-        Box::pin(async move {
-            OffloadFuture::new(spawner, move || {
-                let mut guard = lock_unpoisoned(&inner);
-                guard.evaluate_script(&script)
-            })
-            .await
-        })
+        Box::pin(OffloadFuture::new(spawner, move || {
+            lock_unpoisoned(&inner).evaluate_script(&script)
+        }))
     }
 
     fn capture_set_of_mark(&self) -> BoxFuture<'_, SetOfMarkOverlay> {
-        Box::pin(async move {
-            let guard = lock_unpoisoned(&self.inner);
+        self.run_or_offload(|guard| {
             let viewport = guard.viewport_metrics();
             guard.capture_set_of_mark(viewport.width, viewport.height)
         })
     }
 
     fn diagnostics(&self) -> BoxFuture<'_, Vec<CompatibilityDiagnostic>> {
-        Box::pin(async move {
-            let guard = lock_unpoisoned(&self.inner);
-            guard.diagnostics()
-        })
+        self.run_or_offload(|guard| guard.diagnostics())
     }
 
     fn sync_mutations(
         &self,
         mutations: &[DomMutation],
     ) -> BoxFuture<'_, Result<usize, EngineError>> {
+        if mutations.is_empty() {
+            return Box::pin(async { Ok(0) });
+        }
         let mutations = mutations.to_vec();
-        Box::pin(async move {
+        self.run_or_offload(move |guard| {
             let count = mutations.len();
-            if count == 0 {
-                return Ok(0);
-            }
-            let mut guard = lock_unpoisoned(&self.inner);
             let _ = guard.apply_mutations(mutations);
             Ok(count)
         })
@@ -789,9 +789,11 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
         mode: RenderMode,
         include_som: bool,
     ) -> BoxFuture<'_, Result<RenderedFrame, EngineError>> {
-        Box::pin(async move {
+        let inner = Arc::clone(&self.inner);
+        let spawner = Arc::clone(&self.spawner);
+        Box::pin(OffloadFuture::new(spawner, move || {
             let (graph, viewport, som) = {
-                let guard = lock_unpoisoned(&self.inner);
+                let guard = lock_unpoisoned(&inner);
                 let viewport = guard.viewport_metrics();
                 let graph = guard.extract_semantic_graph();
                 let som =
@@ -799,7 +801,7 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
                 (graph, viewport, som)
             };
             AutoFallbackRenderer::new(mode).render_png(&graph, som.as_ref(), viewport)
-        })
+        }))
     }
 }
 

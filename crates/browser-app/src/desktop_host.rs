@@ -1465,10 +1465,13 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
         shell.sync_handoff(handoff_state);
     }
 
-    // 3. Compatibility notices and settings
+    // 3. Compatibility notices, settings, and OS theme preference
     shell.sync_compatibility_notices(app.ui().compatibility_notices().to_vec());
     if shell.settings() != app.settings() {
         shell.update_settings(app.settings().clone());
+    }
+    if shell.system_prefers_dark() != app.ui().system_prefers_dark() {
+        shell.set_system_prefers_dark(app.ui().system_prefers_dark());
     }
 
     // 4. Emergency stop & safety prompt
@@ -1701,6 +1704,14 @@ pub(crate) fn handle_desktop_loop_event_with_coordinator(
         DesktopLoopCallbackEvent::BackgroundWakeup => {
             if let Some(coordinator) = nav_coordinator {
                 let _ = coordinator.drain_results(app, shell, Some(proxy));
+            }
+        }
+        DesktopLoopCallbackEvent::ThemeChanged { prefers_dark } => {
+            app.set_system_color_scheme(prefers_dark);
+            shell.set_system_prefers_dark(Some(prefers_dark));
+            sync_shell_from_app(app, shell);
+            if let Err(err) = send_active_page_frame(app, proxy) {
+                eprintln!("Rust-browser theme-changed viewport frame skipped: {err}");
             }
         }
     }

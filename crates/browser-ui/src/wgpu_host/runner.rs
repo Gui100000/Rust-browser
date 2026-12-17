@@ -37,6 +37,12 @@ pub enum DesktopLoopCallbackEvent<'a> {
     /// Emitted when a background worker signals [`WgpuHostProxy::request_app_wakeup`] so the
     /// main-thread application coordinator can drain completed background work.
     BackgroundWakeup,
+    /// Emitted when the host operating system reports an initial or updated light/dark
+    /// appearance (`winit::event::WindowEvent::ThemeChanged`).
+    ThemeChanged {
+        /// `true` when the host OS prefers dark mode, `false` when it prefers light mode.
+        prefers_dark: bool,
+    },
 }
 
 /// Owned CPU RGBA8 frame payload forwarded through [`WgpuHostProxy`] to [`UiHost::present_frame`].
@@ -399,6 +405,23 @@ impl WgpuEguiUiHost {
         viewport
     }
 
+    /// Processes a host operating system theme change (`WindowEvent::ThemeChanged` or initial
+    /// `window.theme()`), updating `shell`'s OS dark-mode hint and invoking `on_theme_changed`
+    /// so the application coordinator can synchronize `prefers-color-scheme` and refresh the
+    /// active viewport frame.
+    pub fn handle_theme_changed<T>(
+        &mut self,
+        shell: &mut HeadlessUiShell,
+        prefers_dark: bool,
+        mut on_theme_changed: T,
+    ) where
+        T: FnMut(&mut HeadlessUiShell, bool),
+    {
+        shell.set_system_prefers_dark(Some(prefers_dark));
+        on_theme_changed(shell, prefers_dark);
+        let _ = self.accesskit_adapter.flush_pending();
+    }
+
     /// Runs the single-use main-thread `winit 0.30` event loop driving this [`WgpuEguiUiHost`],
     /// exposing [`WgpuHostProxy`] via [`DesktopLoopCallbackEvent::ProxyReady`] before
     /// `EventLoop::run_app` starts and forwarding frame actions and window resizes.
@@ -489,6 +512,15 @@ where
         {
             self.init_error = Some(err);
             event_loop.exit();
+        } else if let Some(prefers_dark) = self.shell.system_prefers_dark() {
+            (self.on_event)(
+                self.shell,
+                DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
+                &self.host_proxy,
+            );
+            if let Some(gpu) = &self.host.gpu_surface {
+                gpu.window.request_redraw();
+            }
         }
     }
 
@@ -520,6 +552,15 @@ where
                     self.shell,
                 ) {
                     self.init_error = Some(err);
+                } else if let Some(prefers_dark) = self.shell.system_prefers_dark() {
+                    (self.on_event)(
+                        self.shell,
+                        DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
+                        &self.host_proxy,
+                    );
+                    if let Some(gpu) = &self.host.gpu_surface {
+                        gpu.window.request_redraw();
+                    }
                 }
             }
             WgpuHostEvent::UiCommand(other) => {
@@ -623,6 +664,22 @@ where
                         },
                     );
                     let _ = self.host.accesskit_adapter.flush_pending();
+                }
+            }
+            winit::event::WindowEvent::ThemeChanged(theme) => {
+                let prefers_dark = matches!(theme, winit::window::Theme::Dark);
+                let host_proxy = &self.host_proxy;
+                let on_event = &mut *self.on_event;
+                self.host
+                    .handle_theme_changed(self.shell, prefers_dark, |live_shell, dark| {
+                        on_event(
+                            live_shell,
+                            DesktopLoopCallbackEvent::ThemeChanged { prefers_dark: dark },
+                            host_proxy,
+                        );
+                    });
+                if let Some(gpu) = &self.host.gpu_surface {
+                    gpu.window.request_redraw();
                 }
             }
             winit::event::WindowEvent::RedrawRequested => {

@@ -4,8 +4,9 @@
 //! CGNAT, ULA, IPv4-mapped IPv6, and non-canonical numeric IPv4 forms), optional canonicalized
 //! `file://` root containment, and a resolved-IP validation hook for Phase 2+ network fetchers.
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +111,28 @@ impl NavigationPolicy {
     pub fn with_allowed_file_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.allowed_file_roots = roots;
         self
+    }
+
+    /// Validates that this navigation policy maintains fail-closed SSRF protection and safe
+    /// `file://` root containment.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `block_private_networks` is disabled or if any
+    /// entry in `allowed_file_roots` is empty, contains NUL bytes or `..` traversal, is a
+    /// symbolic link or non-directory, targets a UNC/device namespace, or points to a broad
+    /// filesystem root (`/`, drive root, or home directory).
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !self.block_private_networks {
+            return Err(CoreError::ConfigError(
+                "navigation.block_private_networks cannot be disabled via configuration".to_owned(),
+            ));
+        }
+
+        for root in &self.allowed_file_roots {
+            validate_allowed_file_root(root)?;
+        }
+
+        Ok(())
     }
 
     /// Validates and normalizes a candidate navigation URL against this policy.
@@ -315,12 +338,17 @@ impl NavigationPolicy {
         let normalized_target = normalize_canonical_path(&canonical_target, cfg!(windows))?;
 
         let contained = self.allowed_file_roots.iter().any(|root| {
-            std::fs::canonicalize(root)
-                .ok()
-                .and_then(|canonical_root| {
-                    normalize_canonical_path(&canonical_root, cfg!(windows)).ok()
-                })
-                .is_some_and(|normalized_root| normalized_target.starts_with(&normalized_root))
+            validate_allowed_file_root(root).is_ok()
+                && std::fs::canonicalize(root)
+                    .ok()
+                    .and_then(|canonical_root| {
+                        normalize_canonical_path(&canonical_root, cfg!(windows)).ok()
+                    })
+                    .is_some_and(|normalized_root| {
+                        !is_broad_filesystem_root(&normalized_root)
+                            && !is_home_directory(&normalized_root)
+                            && normalized_target.starts_with(&normalized_root)
+                    })
         });
 
         if !contained {
@@ -332,6 +360,180 @@ impl NavigationPolicy {
         let canonical_url = format_canonical_file_url(&normalized_target, cfg!(windows))?;
         Ok(ValidatedUrl(canonical_url))
     }
+}
+
+/// Returns `true` if `raw` represents a Windows drive root such as `C:`, `C:/`, `C:\`, or `\\?\C:\`.
+fn is_windows_drive_root_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let stripped = without_verbatim.trim_end_matches(['/', '\\']);
+    let bytes = stripped.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Returns `true` if `path` refers to a filesystem root (`/` or Windows drive root).
+pub(crate) fn is_broad_filesystem_root(path: &Path) -> bool {
+    if let Some(raw) = path.to_str() {
+        let trimmed = raw.trim();
+        if trimmed == "~" || trimmed == "~/" || trimmed == r"~\" {
+            return true;
+        }
+        if is_windows_drive_root_str(trimmed) {
+            return true;
+        }
+    }
+
+    let mut has_root_or_prefix = false;
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => has_root_or_prefix = true,
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+
+    has_root_or_prefix && !has_normal
+}
+
+/// Returns `true` if `raw` targets a UNC share or Windows device namespace path.
+fn is_unc_or_device_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed.starts_with(r"\\") || trimmed.starts_with("//")
+    })
+}
+
+/// Normalizes a path lexically by stripping trailing separators and `.` components for equality checks.
+fn normalize_lexical_for_compare(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        if !matches!(component, Component::CurDir) {
+            out.push(component.as_os_str());
+        }
+    }
+    out
+}
+
+/// Collects candidate current-user home directory paths from standard environment variables.
+fn current_user_home_dirs() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(key)
+            && !val.is_empty()
+        {
+            homes.push(PathBuf::from(val));
+        }
+    }
+    if let (Some(drive), Some(home_path)) =
+        (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+        && !drive.is_empty()
+        && !home_path.is_empty()
+    {
+        let mut combined = drive;
+        combined.push(home_path);
+        homes.push(PathBuf::from(combined));
+    }
+    homes
+}
+
+/// Returns `true` if `path` matches the current user's home directory (lexically or canonically).
+fn is_home_directory(path: &Path) -> bool {
+    let normalized = normalize_lexical_for_compare(path);
+    let canonical = std::fs::canonicalize(path).ok();
+
+    for home in current_user_home_dirs() {
+        if normalize_lexical_for_compare(&home) == normalized {
+            return true;
+        }
+        if let (Some(canon_path), Ok(canon_home)) = (&canonical, std::fs::canonicalize(&home))
+            && canon_path == &canon_home
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates a single `navigation.allowed_file_roots` path fail-closed with redacted error messages.
+pub(crate) fn validate_allowed_file_root(path: &Path) -> Result<(), CoreError> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(CoreError::ConfigError(
+            "navigation.allowed_file_roots must not contain empty paths".to_owned(),
+        ));
+    }
+
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(CoreError::ConfigError(
+            "navigation.allowed_file_roots must not contain NUL bytes".to_owned(),
+        ));
+    }
+
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(CoreError::ConfigError(
+            "navigation.allowed_file_roots must not contain '..' traversal components".to_owned(),
+        ));
+    }
+
+    if is_unc_or_device_path(path) {
+        return Err(CoreError::ConfigError(
+            "navigation.allowed_file_roots must not target UNC or device namespace paths"
+                .to_owned(),
+        ));
+    }
+
+    if is_broad_filesystem_root(path) || is_home_directory(path) {
+        return Err(CoreError::ConfigError(
+            "navigation.allowed_file_roots must not allow a filesystem root or home directory"
+                .to_owned(),
+        ));
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(meta) = std::fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::ConfigError(
+            "navigation.allowed_file_roots parent directory must not be a symbolic link".to_owned(),
+        ));
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::ConfigError(
+                    "navigation.allowed_file_roots must not contain symbolic links".to_owned(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::ConfigError(
+                    "navigation.allowed_file_roots entries must reference directories".to_owned(),
+                ));
+            }
+            if let Ok(canonical) = std::fs::canonicalize(path) {
+                let normalized = normalize_canonical_path(&canonical, cfg!(windows))
+                    .unwrap_or_else(|_| canonical.clone());
+                if is_broad_filesystem_root(&normalized) || is_home_directory(&normalized) {
+                    return Err(CoreError::ConfigError(
+                        "navigation.allowed_file_roots must not resolve to a filesystem root or home directory"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(CoreError::ConfigError(
+                "navigation.allowed_file_roots entry could not be inspected safely".to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Returns `true` if `s` starts with an ASCII Windows drive prefix (`<letter>:/` or `<letter>:\`).
@@ -1000,5 +1202,95 @@ block_private_networks = true
         let opt_out: NavigationPolicy =
             toml::from_str(opt_out_toml).expect("explicit opt-out TOML must deserialize");
         assert!(!opt_out.block_https_downgrades);
+    }
+
+    #[test]
+    fn navigation_policy_validate_rejects_disabled_ssrf_and_unsafe_file_roots() {
+        let disabled_ssrf = NavigationPolicy {
+            block_private_networks: false,
+            ..NavigationPolicy::default()
+        };
+        let err = disabled_ssrf
+            .validate()
+            .expect_err("block_private_networks=false must fail validation");
+        assert!(matches!(err, CoreError::ConfigError(_)));
+
+        let mut invalid_roots: Vec<PathBuf> = vec![
+            PathBuf::from(""),
+            PathBuf::from("   "),
+            PathBuf::from("/"),
+            PathBuf::from("///"),
+            PathBuf::from("/."),
+            PathBuf::from("~"),
+            PathBuf::from("~/"),
+            PathBuf::from("C:"),
+            PathBuf::from("C:/"),
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"\\?\C:\"),
+            PathBuf::from(r"\\server\share\docs"),
+            PathBuf::from("//server/share/docs"),
+            PathBuf::from("/opt/docs/../etc"),
+            PathBuf::from("../secret"),
+            PathBuf::from("/opt/safe\0hidden"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            invalid_roots.push(PathBuf::from(home));
+        }
+
+        for root in invalid_roots {
+            let policy = NavigationPolicy::default().with_allowed_file_roots(vec![root.clone()]);
+            let err = policy.validate().expect_err(&format!(
+                "expected root '{}' to be rejected",
+                root.display()
+            ));
+            assert!(matches!(err, CoreError::ConfigError(_)));
+            // Error messages must be redacted and not echo raw paths.
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("secret") && !msg.contains("hidden") && !msg.contains("server"),
+                "error message must not echo raw path: {msg}"
+            );
+        }
+
+        // Directly constructed NavigationPolicy with root `/` must also refuse file:// access.
+        let root_policy =
+            NavigationPolicy::default().with_allowed_file_roots(vec![PathBuf::from("/")]);
+        let base = std::env::temp_dir().join(format!(
+            "rust_browser_root_bypass_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let probe_file = base.join("probe.txt");
+        std::fs::write(&probe_file, "probe").expect("write probe file");
+        let probe_url = path_to_file_url(&probe_file);
+        assert!(matches!(
+            root_policy.validate_url(&probe_url),
+            Err(CoreError::NavigationBlocked(_))
+        ));
+
+        // Regular file (non-directory) and symlink roots are rejected.
+        let file_root_policy =
+            NavigationPolicy::default().with_allowed_file_roots(vec![probe_file.clone()]);
+        assert!(matches!(
+            file_root_policy.validate(),
+            Err(CoreError::ConfigError(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let target_dir = base.join("real_dir");
+            let link_dir = base.join("symlink_dir");
+            std::fs::create_dir_all(&target_dir).expect("create target dir");
+            std::os::unix::fs::symlink(&target_dir, &link_dir).expect("create dir symlink");
+            let symlink_policy =
+                NavigationPolicy::default().with_allowed_file_roots(vec![link_dir.clone()]);
+            assert!(matches!(
+                symlink_policy.validate(),
+                Err(CoreError::ConfigError(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1160,7 +1160,7 @@ mod tests {
             .get(MODERN_WEB_GUIDANCE_HUMAN_NAME)
             .expect("human skill exists");
         assert_eq!(human.description, "Custom local override");
-        assert_eq!(human.trust, TrustLevel::TrustedSystem);
+        assert_eq!(human.trust, TrustLevel::UserDirect);
         // Other two built-in profiles remain registered.
         assert!(
             app.skill_registry()

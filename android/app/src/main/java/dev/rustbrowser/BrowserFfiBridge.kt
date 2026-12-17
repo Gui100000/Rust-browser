@@ -240,6 +240,18 @@ class BrowserFfiBridge : Closeable {
         nativeScrollViewport(handle, deltaX, deltaY)
     }
 
+    /**
+     * Updates the active tab's viewport zoom factor (clamped to `[0.5, 4.0]` in Rust).
+     * Returns the applied clamped zoom factor on success, or `null` if uninitialized/invalid.
+     */
+    fun setViewportZoom(zoomFactor: Float): Float? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        if (!zoomFactor.isFinite() || zoomFactor <= 0f) return null
+        val applied = nativeSetViewportZoom(handle, zoomFactor)
+        if (applied.isFinite() && applied > 0f) applied else null
+    }
+
     private fun decodeUtf8(bytes: ByteArray?): String? =
         bytes?.let { String(it, Charsets.UTF_8) }
 
@@ -308,6 +320,11 @@ class BrowserFfiBridge : Closeable {
         deltaX: Float,
         deltaY: Float
     ): Int
+
+    private external fun nativeSetViewportZoom(
+        handle: Long,
+        zoomFactor: Float
+    ): Float
 
     companion object {
         init {

@@ -21,12 +21,14 @@ impl BrowserApp {
         let engine = self.orchestrator.engine();
         let scroll_offset = engine.scroll_offset();
         let max_scroll = engine.max_scroll_offset();
-        let subtree = project_semantic_graph_to_viewport_subtree_with_scroll(
+        let viewport_zoom = engine.viewport_zoom();
+        let subtree = project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
             graph,
             &layout,
             lang,
             scroll_offset,
             max_scroll,
+            viewport_zoom,
         );
         self.ui.mount_viewport_accessibility(subtree);
     }
@@ -291,6 +293,28 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll(
     scroll_offset: (f32, f32),
     max_scroll: (f32, f32),
 ) -> ViewportAccessibilitySubtree {
+    project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
+        graph,
+        layout,
+        lang,
+        scroll_offset,
+        max_scroll,
+        1.0,
+    )
+}
+
+/// Projects a [`web_engine::SemanticGraph`] into a [`ViewportAccessibilitySubtree`], scaling
+/// node bounds by `viewport_zoom` and subtracting `scroll_offset` `(scroll_x, scroll_y)` so
+/// assistive technology hit-test rectangles stay aligned with zoomed and scrolled viewports.
+#[must_use]
+pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
+    graph: &SemanticGraph,
+    layout: &ResponsiveLayout,
+    lang: impl Into<String>,
+    scroll_offset: (f32, f32),
+    max_scroll: (f32, f32),
+    viewport_zoom: f32,
+) -> ViewportAccessibilitySubtree {
     let fallback_lang = lang.into();
     let subtree_lang = graph
         .root_id
@@ -298,6 +322,11 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll(
         .and_then(|root| non_empty_trimmed_attr(&root.attributes, "lang"))
         .map_or_else(|| fallback_lang.clone(), str::to_owned);
 
+    let zoom = if viewport_zoom.is_finite() && viewport_zoom > 0.0 {
+        viewport_zoom.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
     let max_scroll_x = sanitize_non_negative(max_scroll.0);
     let max_scroll_y = sanitize_non_negative(max_scroll.1);
     let scroll_x = sanitize_non_negative(scroll_offset.0).min(max_scroll_x);
@@ -320,9 +349,14 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll(
                 Some(_) => true,
                 None => semantic_node.role.is_interactive(),
             };
-        let viewport_bounds = semantic_node
-            .bounds
-            .map(|b| ViewportBounds::new(b.x - scroll_x, b.y - scroll_y, b.width, b.height));
+        let viewport_bounds = semantic_node.bounds.map(|b| {
+            ViewportBounds::new(
+                b.x * zoom - scroll_x,
+                b.y * zoom - scroll_y,
+                b.width * zoom,
+                b.height * zoom,
+            )
+        });
         let window_bounds = viewport_bounds.map(|b| b.translate_to_window(layout));
         let children: Vec<u64> = semantic_node
             .children

@@ -1807,3 +1807,60 @@ fn pure_rust_engine_scroll_preserves_canonical_semantic_graph_and_reclamps_on_re
     assert_eq!(resized_max_y, 0.0);
     assert_eq!(engine.scroll_offset(), (0.0, 0.0));
 }
+
+#[test]
+fn pure_rust_engine_viewport_zoom_clamps_expands_scroll_and_renders_bounded_rgba() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(360, 240);
+    engine.load_html(
+        "https://zoom.example/page",
+        r#"<html><body><main style="width: 360px; height: 240px;">
+            <button style="width: 180px; height: 48px;">Zoom Target</button>
+        </main></body></html>"#,
+    );
+
+    assert!((engine.viewport_zoom() - 1.0).abs() < f32::EPSILON);
+
+    // Lower and upper clamping to [0.5, 4.0].
+    assert!((engine.set_viewport_zoom(0.1) - 0.5).abs() < f32::EPSILON);
+    assert!((engine.set_viewport_zoom(9.0) - 4.0).abs() < f32::EPSILON);
+
+    // Non-finite and non-positive values are ignored and preserve current zoom.
+    assert!((engine.set_viewport_zoom(f32::NAN) - 4.0).abs() < f32::EPSILON);
+    assert!((engine.set_viewport_zoom(f32::INFINITY) - 4.0).abs() < f32::EPSILON);
+    assert!((engine.set_viewport_zoom(0.0) - 4.0).abs() < f32::EPSILON);
+    assert!((engine.set_viewport_zoom(-2.0) - 4.0).abs() < f32::EPSILON);
+
+    // Zooming in to 2.0 expands scrollable extents in both X and Y.
+    assert!((engine.set_viewport_zoom(2.0) - 2.0).abs() < f32::EPSILON);
+    let (max_x, max_y) = engine.max_scroll_offset();
+    assert!(
+        max_x > 0.0,
+        "zoomed viewport should allow horizontal scroll"
+    );
+    assert!(max_y > 0.0, "zoomed viewport should allow vertical scroll");
+
+    let (sx, sy) = engine.scroll_by(120.0, 90.0);
+    assert!(sx > 0.0);
+    assert!(sy > 0.0);
+
+    // Rasterized RGBA output dimensions remain bounded to the logical viewport size.
+    let (w, h, rgba) = engine.render_viewport_rgba(false);
+    assert_eq!((w, h), (360, 240));
+    assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+
+    // Zooming back out to 1.0 re-clamps scroll offsets within updated bounds.
+    assert!((engine.set_viewport_zoom(1.0) - 1.0).abs() < f32::EPSILON);
+    let (reclamped_max_x, reclamped_max_y) = engine.max_scroll_offset();
+    let (after_x, after_y) = engine.scroll_offset();
+    assert!(after_x <= reclamped_max_x + 0.01);
+    assert!(after_y <= reclamped_max_y + 0.01);
+
+    // Navigating to a different URL resets viewport zoom back to 1.0.
+    assert!((engine.set_viewport_zoom(2.5) - 2.5).abs() < f32::EPSILON);
+    engine.load_html(
+        "https://zoom.example/other",
+        "<html><body><p>Other</p></body></html>",
+    );
+    assert!((engine.viewport_zoom() - 1.0).abs() < f32::EPSILON);
+}

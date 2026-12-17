@@ -589,6 +589,19 @@ int32_t browser_app_scroll_viewport(
 );
 
 /**
+ * Sets the active tab's viewport zoom factor clamped to [0.5, 4.0].
+ * Rejects null handle with BROWSER_APP_FFI_ERR_NULL_POINTER and non-finite or
+ * non-positive zoom_factor with BROWSER_APP_FFI_ERR_INVALID_ARGUMENT.
+ * out_zoom_factor is optional (may be NULL) and receives the applied clamped
+ * zoom factor on success.
+ */
+int32_t browser_app_set_viewport_zoom(
+    BrowserAppHandle *handle,
+    float zoom_factor,
+    float *out_zoom_factor
+);
+
+/**
  * Frees a heap-allocated UTF-8 JSON C string returned by any browser_app_* FFI
  * function.
  */

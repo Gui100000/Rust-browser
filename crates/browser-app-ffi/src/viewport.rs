@@ -586,3 +586,53 @@ pub unsafe extern "C" fn browser_app_scroll_viewport(
         FfiStatus::Ok
     })
 }
+
+/// Sets the active tab's viewport zoom factor, clamped to `[0.5, 4.0]`, and refreshes projected
+/// viewport accessibility bounds.
+///
+/// Rejects null `handle` with [`FfiStatus::NullPointer`] and non-finite or non-positive
+/// `zoom_factor` with [`FfiStatus::InvalidArgument`]. `out_zoom_factor` is optional: when
+/// non-null, it receives the applied clamped zoom factor on success (or `0.0` on error).
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid, exclusively borrowed pointer from
+///   [`browser_app_create`](crate::browser_app_create).
+/// - `out_zoom_factor` must be either null or a valid writable pointer to an `f32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_set_viewport_zoom(
+    handle: *mut BrowserAppHandle,
+    zoom_factor: f32,
+    out_zoom_factor: *mut f32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if !out_zoom_factor.is_null() {
+            // SAFETY: `out_zoom_factor` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_zoom_factor = 0.0;
+            }
+        }
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
+            return FfiStatus::InvalidArgument;
+        }
+
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        let applied = handle_ref
+            .app
+            .web_engine_mut()
+            .set_viewport_zoom(zoom_factor);
+        handle_ref.app.sync_viewport_accessibility();
+
+        if !out_zoom_factor.is_null() {
+            // SAFETY: `out_zoom_factor` was verified non-null and writable.
+            unsafe {
+                *out_zoom_factor = applied;
+            }
+        }
+        FfiStatus::Ok
+    })
+}

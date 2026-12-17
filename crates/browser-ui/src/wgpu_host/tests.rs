@@ -888,6 +888,7 @@ fn desktop_accesskit_forwards_window_events_and_dispatches_actions() {
         viewport_rect: None,
         scale_factor: 1.0,
         lang: "en-US".to_owned(),
+        ..Default::default()
     });
 
     use crate::wgpu_host::accessibility::RecordingAccessKitSink;
@@ -1312,6 +1313,7 @@ fn desktop_keyboard_router_url_typing_tab_cycle_and_escape_restores_focus() {
         viewport_rect: None,
         scale_factor: 1.0,
         lang: "en-US".to_owned(),
+        ..Default::default()
     });
 
     let ctrl = egui::Modifiers {

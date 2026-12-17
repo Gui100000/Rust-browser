@@ -65,4 +65,54 @@ class AccessibleViewportViewTest {
             AccessibleViewportView.validatedRgbaByteCount(536_870_912, 1, Int.MAX_VALUE)
         )
     }
+
+    @Test
+    fun prefersViewportBoundsOverWindowBoundsAndAddsScreenOffsetOnce() {
+        val viewportBounds = floatArrayOf(10f, 20f, 100f, 44f)
+        val windowBounds = floatArrayOf(10f, 96f, 100f, 44f)
+        val selected = AccessibleViewportView.selectPreferredBounds(viewportBounds, windowBounds)
+        assertEquals(20f, selected!![1], 0.001f)
+
+        // View sits at screen (0, 180) with density 2.0: screen top must be 180 + 20 * 2 = 220
+        // (no double chrome offset from window_bounds).
+        val screenPx = AccessibleViewportView.computeScreenBoundsPx(
+            screenX = 0,
+            screenY = 180,
+            density = 2.0f,
+            x = selected[0],
+            y = selected[1],
+            width = selected[2],
+            height = selected[3]
+        )
+        assertEquals(20, screenPx[0])
+        assertEquals(220, screenPx[1])
+        assertEquals(220, screenPx[2])
+        assertEquals(308, screenPx[3])
+    }
+
+    @Test
+    fun computesScrollCapabilitiesAndPageStep() {
+        val nonScrollable = AccessibleViewportView.computeScrollCapabilities(0f, 0f, 0f, 0f)
+        assertEquals(false, nonScrollable.isScrollable)
+        assertEquals(false, nonScrollable.canScrollForward)
+        assertEquals(false, nonScrollable.canScrollBackward)
+
+        val atTop = AccessibleViewportView.computeScrollCapabilities(0f, 0f, 0f, 600f)
+        assertEquals(true, atTop.isScrollable)
+        assertEquals(true, atTop.canScrollForward)
+        assertEquals(false, atTop.canScrollBackward)
+
+        val midPage = AccessibleViewportView.computeScrollCapabilities(0f, 250f, 0f, 600f)
+        assertEquals(true, midPage.isScrollable)
+        assertEquals(true, midPage.canScrollForward)
+        assertEquals(true, midPage.canScrollBackward)
+
+        val atBottom = AccessibleViewportView.computeScrollCapabilities(0f, 600f, 0f, 600f)
+        assertEquals(true, atBottom.isScrollable)
+        assertEquals(false, atBottom.canScrollForward)
+        assertEquals(true, atBottom.canScrollBackward)
+
+        assertEquals(320f, AccessibleViewportView.computePageStepDp(800, 2.0f), 0.01f)
+        assertEquals(160f, AccessibleViewportView.computePageStepDp(100, 2.0f), 0.01f)
+    }
 }

@@ -663,3 +663,28 @@ fn build_set_of_mark_overlay(
         items,
     }
 }
+
+/// Computes maximum `(max_scroll_x, max_scroll_y)` scroll extents in logical CSS pixels for
+/// `graph` relative to `(viewport_width, viewport_height)`.
+pub(super) fn compute_max_scroll_offset(
+    graph: &SemanticGraph,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> (f32, f32) {
+    let (mut max_right, mut max_bottom) = (viewport_width as f32, viewport_height as f32);
+    for node in graph.nodes.values() {
+        if let Some(bbox) = node.bounds {
+            let (right, bottom) = (bbox.x + bbox.width, bbox.y + bbox.height);
+            if right.is_finite() && right > max_right {
+                max_right = right;
+            }
+            if bottom.is_finite() && bottom > max_bottom {
+                max_bottom = bottom;
+            }
+        }
+    }
+    (
+        (max_right - viewport_width as f32).max(0.0),
+        (max_bottom - viewport_height as f32).max(0.0),
+    )
+}

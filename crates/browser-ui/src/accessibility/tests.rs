@@ -360,6 +360,7 @@ fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
         viewport_rect: None,
         scale_factor: 1.0,
         lang: "en-US".to_owned(),
+        ..Default::default()
     };
     subtree.translate_bounds(&layout);
 
@@ -771,6 +772,7 @@ fn accesskit_bridge_emits_viewport_group_role_and_non_empty_description() {
         viewport_rect: None,
         scale_factor: 1.0,
         lang: "fr-FR".to_owned(),
+        ..Default::default()
     };
     shell.mount_viewport_accessibility(subtree);
 
@@ -794,4 +796,121 @@ fn accesskit_bridge_emits_viewport_group_role_and_non_empty_description() {
     let ak_blank = by_id[&AccessKitBridge::viewport_node_id(12)];
     assert_eq!(ak_blank.description(), None);
     assert_eq!(ak_blank.language(), Some("en-US"));
+}
+
+#[test]
+fn viewport_subtree_reclamps_scroll_offsets_on_viewport_resize() {
+    use std::collections::BTreeMap;
+
+    use browser_core::ViewportSize;
+
+    use crate::SafeAreaInsets;
+
+    let small_layout = ResponsiveLayout::from_viewport(
+        ViewportSize::new(1280, 500, 1.0),
+        SafeAreaInsets::default(),
+    );
+    let mut btn = ViewportAccessibilityNode::new(42, ViewportNodeRole::Button, "Submit");
+    // Document y=600 scrolled down by 300 => viewport y=300.
+    btn.viewport_bounds = Some(ViewportBounds::new(20.0, 300.0, 100.0, 40.0));
+    let mut nodes = BTreeMap::new();
+    nodes.insert(42, btn);
+
+    let mut subtree = ViewportAccessibilitySubtree {
+        url: "https://scroll.example".to_owned(),
+        title: "Scroll Test".to_owned(),
+        root_ids: vec![42],
+        nodes,
+        focus_order: vec![42],
+        viewport_rect: Some(small_layout.web_viewport_rect),
+        scale_factor: 1.0,
+        scroll_x: 0.0,
+        scroll_y: 300.0,
+        max_scroll_x: 0.0,
+        max_scroll_y: 400.0,
+        ..Default::default()
+    };
+    assert!(subtree.is_scrollable());
+    subtree.translate_bounds(&small_layout);
+    assert_eq!(subtree.scroll_y, 300.0);
+
+    // Grow viewport height by 300px: max_scroll_y shrinks from 400 to 100, so scroll_y clamps from
+    // 300 to 100 and viewport_bounds.y shifts by +(300 - 100) = +200 (to 500).
+    let tall_layout = ResponsiveLayout::from_viewport(
+        ViewportSize::new(1280, 800, 1.0),
+        SafeAreaInsets::default(),
+    );
+    subtree.translate_bounds(&tall_layout);
+    assert!((subtree.max_scroll_y - 100.0).abs() < 0.5);
+    assert!((subtree.scroll_y - 100.0).abs() < 0.5);
+    let updated_btn = &subtree.nodes[&42];
+    let vb = updated_btn.viewport_bounds.expect("viewport bounds");
+    let wb = updated_btn.window_bounds.expect("window bounds");
+    assert!((vb.y - 500.0).abs() < 0.5);
+    assert!((wb.y - (tall_layout.web_viewport_rect.y as f32 + vb.y)).abs() < 0.5);
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn accesskit_bridge_scales_viewport_child_bounds_to_physical_pixels_at_hidpi() {
+    use std::collections::BTreeMap;
+
+    use browser_core::{ControlMode, HandoffState, ViewportSize};
+
+    use crate::{HeadlessUiShell, UiShell};
+
+    for scale in [1.0_f32, 1.5_f32, 2.0_f32] {
+        let mut shell = HeadlessUiShell::new(
+            ViewportSize::new(1280, 800, scale),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+        );
+        let layout = shell.layout();
+        let mut btn = ViewportAccessibilityNode::new(7, ViewportNodeRole::Button, "Pay");
+        btn.viewport_bounds = Some(ViewportBounds::new(40.0, 120.0, 160.0, 44.0));
+        let mut nodes = BTreeMap::new();
+        nodes.insert(7, btn);
+
+        let subtree = ViewportAccessibilitySubtree {
+            url: "https://hidpi.example".to_owned(),
+            title: "HiDPI".to_owned(),
+            root_ids: vec![7],
+            nodes,
+            focus_order: vec![7],
+            viewport_rect: Some(layout.web_viewport_rect),
+            scale_factor: scale,
+            ..Default::default()
+        };
+        shell.mount_viewport_accessibility(subtree);
+        let snapshot = shell.accessibility_snapshot();
+
+        // Simulate live desktop egui physical chrome_bounds scaled by `scale`.
+        let vp_origin_x = layout.web_viewport_rect.x as f32 * scale;
+        let vp_origin_y = layout.web_viewport_rect.y as f32 * scale;
+        let vp_w = layout.web_viewport_rect.width as f32 * scale;
+        let vp_h = layout.web_viewport_rect.height as f32 * scale;
+        let mut chrome_bounds = BTreeMap::new();
+        chrome_bounds.insert(
+            AccessKitBridge::WEB_VIEWPORT_NODE_ID,
+            ViewportBounds::new(vp_origin_x, vp_origin_y, vp_w, vp_h),
+        );
+
+        let update = AccessKitBridge::build_tree_update_with_bounds(&snapshot, Some(&chrome_bounds));
+        let by_id: BTreeMap<_, _> = update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let ak_btn = by_id[&AccessKitBridge::viewport_node_id(7)];
+        let rect = ak_btn.bounds().expect("viewport child must have bounds");
+
+        let expected_x0 = f64::from(vp_origin_x + 40.0 * scale);
+        let expected_y0 = f64::from(vp_origin_y + 120.0 * scale);
+        let expected_x1 = expected_x0 + f64::from(160.0 * scale);
+        let expected_y1 = expected_y0 + f64::from(44.0 * scale);
+        assert!(
+            (rect.x0 - expected_x0).abs() < 0.01
+                && (rect.y0 - expected_y0).abs() < 0.01
+                && (rect.x1 - expected_x1).abs() < 0.01
+                && (rect.y1 - expected_y1).abs() < 0.01,
+            "scale={scale}: got {rect:?}, expected ({expected_x0}..{expected_x1}, {expected_y0}..{expected_y1})"
+        );
+    }
 }

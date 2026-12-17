@@ -1160,3 +1160,64 @@ fn desktop_gui_startup_and_process_frame_mount_and_update_viewport_accessibility
         "stale page content must be replaced in updated viewport accessibility subtree"
     );
 }
+
+#[test]
+fn desktop_scroll_viewport_action_resyncs_viewport_accessibility_on_app_and_live_shell() {
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Gui,
+        ..BrowserConfig::default()
+    };
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1024, 360, 1.0),
+    );
+    let mut html = String::from("<html><head><title>Tall Desktop</title></head><body><main>");
+    for i in 0..30 {
+        html.push_str(&format!("<p style=\"height: 40px;\">Item {i}</p>"));
+    }
+    html.push_str("<button style=\"height: 40px;\">Footer Button</button></main></body></html>");
+    app.web_engine_mut()
+        .load_html("https://desktop-scroll.example", &html);
+
+    let mut live_shell = prepare_desktop_live_shell(&mut app);
+    let before_subtree = live_shell
+        .viewport_accessibility()
+        .expect("initial viewport subtree")
+        .clone();
+    assert_eq!(before_subtree.scroll_y, 0.0);
+    let footer_id = before_subtree
+        .nodes
+        .values()
+        .find(|n| n.name.contains("Footer Button"))
+        .expect("footer button")
+        .id;
+    let before_y = before_subtree.nodes[&footer_id]
+        .viewport_bounds
+        .expect("before bounds")
+        .y;
+
+    // Negative delta_y wheel event scrolls down (scroll_by(-delta_x, -delta_y)).
+    let outcome = process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ScrollViewport {
+            delta_x: 0.0,
+            delta_y: -150.0,
+        }],
+        None,
+    );
+    assert!(outcome.viewport_changed);
+    let after_subtree = live_shell
+        .viewport_accessibility()
+        .expect("updated viewport subtree after scroll");
+    assert!((after_subtree.scroll_y - 150.0).abs() < 0.01);
+    let after_y = after_subtree.nodes[&footer_id]
+        .viewport_bounds
+        .expect("after bounds")
+        .y;
+    assert!(
+        (after_y - (before_y - 150.0)).abs() < 0.01,
+        "expected viewport_bounds.y to shift by -150.0 (before={before_y}, after={after_y})"
+    );
+}

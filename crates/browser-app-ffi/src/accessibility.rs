@@ -291,6 +291,7 @@ pub unsafe extern "C" fn browser_app_set_media_preferences(
         handle_ref
             .app
             .set_media_preferences(decoded_scheme, decoded_contrast, decoded_motion);
+        handle_ref.app.sync_viewport_accessibility();
         FfiStatus::Ok
     })
 }

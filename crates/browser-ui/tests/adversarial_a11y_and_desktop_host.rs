@@ -140,6 +140,7 @@ fn build_shell_with_tabs_and_viewport() -> (HeadlessUiShell, Vec<TabId>) {
         viewport_rect: None,
         scale_factor: 1.0,
         lang: "en-US".to_owned(),
+        ..Default::default()
     });
     let _ = shell.drain_shell_commands();
     (shell, vec![t1, t2, t3])
@@ -688,6 +689,7 @@ mod accesskit_projection_tests {
             viewport_rect: None,
             scale_factor: 1.0,
             lang: "ja-JP".to_owned(),
+            ..Default::default()
         });
 
         let snapshot = shell.accessibility_snapshot();
@@ -747,6 +749,7 @@ mod accesskit_projection_tests {
             viewport_rect: None,
             scale_factor: 1.0,
             lang: "not_a_valid_lang!\u{202E}".to_owned(),
+            ..Default::default()
         });
         let fallback_update = AccessKitBridge::build_tree_update(&shell.accessibility_snapshot());
         let fallback_map: BTreeMap<accesskit::NodeId, &accesskit::Node> = fallback_update
@@ -790,6 +793,7 @@ mod accesskit_projection_tests {
             viewport_rect: None,
             scale_factor: 1.0,
             lang: "en-US".to_owned(),
+            ..Default::default()
         });
 
         let update = AccessKitBridge::build_tree_update(&shell.accessibility_snapshot());

@@ -33,7 +33,7 @@ use super::policy::{ValidatedTarget, escape_html};
 use super::{
     DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal, MutationJournal,
     SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay,
-    push_diagnostic_dedup,
+    compute_max_scroll_offset, push_diagnostic_dedup,
 };
 
 /// Cached granular video capture key enabling zero-layout static-frame deduplication.
@@ -453,6 +453,9 @@ impl PureRustWebEngine {
         self.graph = self
             .node_id_registry
             .reconcile_graph_with_dom_map(&extracted, &dom_map);
+        let (max_x, max_y) = self.max_scroll_offset();
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
+        self.scroll_y = self.scroll_y.clamp(0.0, max_y);
         self.dom_revision = self.dom_revision.wrapping_add(1);
     }
 
@@ -757,27 +760,16 @@ impl PureRustWebEngine {
         (self.scroll_x, self.scroll_y)
     }
 
+    /// Returns the maximum `(max_scroll_x, max_scroll_y)` scroll extents in logical CSS pixels.
+    #[must_use]
+    pub fn max_scroll_offset(&self) -> (f32, f32) {
+        compute_max_scroll_offset(&self.graph, self.viewport_width, self.viewport_height)
+    }
+
     /// Adjusts the viewport scroll offset by `(delta_x, delta_y)` in logical CSS pixels (positive
-    /// `delta_y` scrolls down the page), clamped to the document's laid-out content bounds.
-    ///
-    /// Non-finite deltas are ignored safely. Returns the updated `(scroll_x, scroll_y)` offset.
+    /// `delta_y` scrolls down), clamped to content bounds. Non-finite deltas are ignored.
     pub fn scroll_by(&mut self, delta_x: f32, delta_y: f32) -> (f32, f32) {
-        let mut max_right = self.viewport_width as f32;
-        let mut max_bottom = self.viewport_height as f32;
-        for node in self.graph.nodes.values() {
-            if let Some(bbox) = node.bounds {
-                let right = bbox.x + bbox.width;
-                let bottom = bbox.y + bbox.height;
-                if right.is_finite() && right > max_right {
-                    max_right = right;
-                }
-                if bottom.is_finite() && bottom > max_bottom {
-                    max_bottom = bottom;
-                }
-            }
-        }
-        let max_scroll_x = (max_right - self.viewport_width as f32).max(0.0);
-        let max_scroll_y = (max_bottom - self.viewport_height as f32).max(0.0);
+        let (max_scroll_x, max_scroll_y) = self.max_scroll_offset();
         if delta_x.is_finite() {
             self.scroll_x = (self.scroll_x + delta_x).clamp(0.0, max_scroll_x);
         }

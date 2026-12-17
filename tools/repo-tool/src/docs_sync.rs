@@ -280,6 +280,11 @@ pub fn run_check_docs_sync(
     // -----------------------------------------------------------------------
     check_chrome_render_action_parity(repo_root, main_rs_prod, &mut errors);
 
+    // -----------------------------------------------------------------------
+    // 12. Verify contributor-funnel docs (CONTRIBUTING.md, issue config, SUPPORT.md)
+    // -----------------------------------------------------------------------
+    check_contributor_funnel_docs(repo_root, &mut errors);
+
     if !errors.is_empty() {
         eprintln!("Documentation sync check FAILED:");
         for err in &errors {
@@ -1175,6 +1180,125 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn check_contributor_funnel_docs(repo_root: &Path, errors: &mut Vec<String>) {
+    let contributing_path = repo_root.join("CONTRIBUTING.md");
+    let issue_config_path = repo_root.join(".github/ISSUE_TEMPLATE/config.yml");
+    let support_path = repo_root.join("SUPPORT.md");
+
+    let contributing = match fs::read_to_string(&contributing_path) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            errors.push(format!(
+                "Missing or unreadable `CONTRIBUTING.md` for contributor-funnel check: {e}"
+            ));
+            None
+        }
+    };
+    let issue_config = match fs::read_to_string(&issue_config_path) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            errors.push(format!(
+                "Missing or unreadable `.github/ISSUE_TEMPLATE/config.yml` for contributor-funnel check: {e}"
+            ));
+            None
+        }
+    };
+    let support = match fs::read_to_string(&support_path) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            errors.push(format!(
+                "Missing or unreadable `SUPPORT.md` for contributor-funnel check: {e}"
+            ));
+            None
+        }
+    };
+
+    if let (Some(contributing), Some(issue_config), Some(support)) = (
+        contributing.as_deref(),
+        issue_config.as_deref(),
+        support.as_deref(),
+    ) {
+        validate_contributor_funnel_docs(contributing, issue_config, support, errors);
+    }
+}
+
+fn validate_contributor_funnel_docs(
+    contributing: &str,
+    issue_config: &str,
+    support: &str,
+    errors: &mut Vec<String>,
+) {
+    for (idx, line) in contributing.lines().enumerate() {
+        let line_no = idx + 1;
+        let lower = line.to_lowercase();
+        if lower.contains("rustup default stable")
+            || lower.contains("rustup toolchain install stable")
+        {
+            errors.push(format!(
+                "`CONTRIBUTING.md:{line_no}` instructs installing or defaulting to `stable` instead of honoring `rust-toolchain.toml`."
+            ));
+        }
+        if lower.contains("iced-rs/iced") {
+            errors.push(format!(
+                "`CONTRIBUTING.md:{line_no}` references retired `iced-rs/iced`; use ADR 0004 `egui`/`wgpu`/`winit` guidance instead."
+            ));
+        }
+    }
+
+    let mut blank_issues_disabled = false;
+    let mut in_contact_links = false;
+    let mut has_discussions_contact_link = false;
+
+    for raw_line in issue_config.lines() {
+        let no_comment = raw_line.split('#').next().unwrap_or("");
+        let trimmed = no_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_top_level = !no_comment.starts_with([' ', '\t']);
+        if is_top_level {
+            if let Some(val) = trimmed.strip_prefix("blank_issues_enabled:") {
+                blank_issues_disabled = val.trim().eq_ignore_ascii_case("false");
+                in_contact_links = false;
+            } else {
+                in_contact_links = trimmed.starts_with("contact_links:");
+            }
+            continue;
+        }
+        if in_contact_links {
+            let candidate = trimmed.strip_prefix('-').unwrap_or(trimmed).trim();
+            if let Some(raw_url) = candidate.strip_prefix("url:") {
+                let url = raw_url
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_lowercase();
+                if (url.starts_with("https://") || url.starts_with("http://"))
+                    && url.contains("/discussions")
+                {
+                    has_discussions_contact_link = true;
+                }
+            }
+        }
+    }
+
+    if blank_issues_disabled && !has_discussions_contact_link {
+        errors.push(
+            "`.github/ISSUE_TEMPLATE/config.yml` sets `blank_issues_enabled: false` without a GitHub Discussions contact link."
+                .into(),
+        );
+    }
+
+    for (idx, line) in support.lines().enumerate() {
+        let line_no = idx + 1;
+        let lower = line.to_lowercase();
+        if lower.contains("discussions") && lower.contains("(if enabled)") {
+            errors.push(format!(
+                "`SUPPORT.md:{line_no}` qualifies GitHub Discussions with `(if enabled)` even though Discussions is active."
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,5 +1329,86 @@ mod tests {
         assert!(!is_valid_keyword("-bad"));
         assert!(is_valid_category("web-programming::http-client"));
         assert!(!is_valid_category("Invalid_Cat"));
+    }
+
+    #[test]
+    fn contributor_funnel_drift_guard_passes_for_aligned_fixtures() {
+        let contributing = r#"
+# Contributing
+Use `rust-toolchain.toml` (`1.100.1`).
+```bash
+git clone https://github.com/emilk/egui.git
+git clone https://github.com/gfx-rs/wgpu.git
+git clone https://github.com/rust-windowing/winit.git
+```
+"#;
+        let issue_config = r#"
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions
+    url: https://github.com/Gui100000/Rust-browser/discussions
+    about: Ask questions in Discussions.
+"#;
+        let support = r#"
+| **General questions** | Ask in [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions). |
+"#;
+        let mut errors = Vec::new();
+        validate_contributor_funnel_docs(contributing, issue_config, support, &mut errors);
+        assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+    }
+
+    #[test]
+    fn contributor_funnel_drift_guard_allows_no_discussions_when_blank_issues_enabled() {
+        let contributing = "Use `rust-toolchain.toml`.\n";
+        let issue_config = "blank_issues_enabled: true\n";
+        let support =
+            "Ask in [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions).\n";
+        let mut errors = Vec::new();
+        validate_contributor_funnel_docs(contributing, issue_config, support, &mut errors);
+        assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+    }
+
+    #[test]
+    fn contributor_funnel_drift_guard_catches_all_regressions() {
+        let contributing = r#"
+```bash
+rustup toolchain install stable --component clippy
+rustup default stable
+git clone https://github.com/iced-rs/iced.git
+```
+"#;
+        let issue_config = r#"
+blank_issues_enabled: false
+contact_links:
+  - name: Support
+    url: https://github.com/Gui100000/Rust-browser/blob/main/SUPPORT.md
+    about: Read SUPPORT.md.
+"#;
+        let support = r#"
+| **General questions** | Use [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions) (if enabled). |
+"#;
+        let mut errors = Vec::new();
+        validate_contributor_funnel_docs(contributing, issue_config, support, &mut errors);
+        assert_eq!(errors.len(), 5, "expected 5 errors, got: {errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("CONTRIBUTING.md") && e.contains("rust-toolchain.toml"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("CONTRIBUTING.md") && e.contains("iced-rs/iced"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("config.yml") && e.contains("blank_issues_enabled: false"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("SUPPORT.md") && e.contains("(if enabled)"))
+        );
     }
 }

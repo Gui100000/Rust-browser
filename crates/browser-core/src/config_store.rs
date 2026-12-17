@@ -1,13 +1,14 @@
 //! Versioned `config.toml` file loading, atomic `.bak` backup creation, sequential migration,
 //! and atomic temp-file rename writes for [`BrowserConfig`].
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{BrowserConfig, CONFIG_SCHEMA_VERSION};
 use crate::error::CoreError;
+use crate::path_guard::{ensure_safe_output_dir, validate_output_file_path};
 
 /// Maximum permitted byte length for a persisted `config.toml` file (1 MiB).
 pub const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
@@ -32,57 +33,8 @@ pub struct ConfigLoadReport {
 /// Fails closed on empty paths, NUL bytes, `..` parent-directory traversal components,
 /// symbolic links, and directories.
 pub(crate) fn validate_config_file_path(path: &Path) -> Result<(), CoreError> {
-    if path.as_os_str().is_empty() {
-        return Err(CoreError::ConfigError(
-            "config file path must not be empty".to_owned(),
-        ));
-    }
-    if path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(CoreError::ConfigError(
-            "config file path must not contain NUL bytes".to_owned(),
-        ));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(CoreError::ConfigError(
-            "config file path must not contain '..' traversal components".to_owned(),
-        ));
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(CoreError::ConfigError(
-                    "config parent directory must not be a symbolic link".to_owned(),
-                ));
-            }
-            Ok(_) | Err(_) => {}
-        }
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::ConfigError(
-                    "config file path must not be a symbolic link".to_owned(),
-                ));
-            }
-            if meta.is_dir() {
-                return Err(CoreError::ConfigError(
-                    "config file path must not be a directory".to_owned(),
-                ));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(CoreError::ConfigError(format!(
-                "failed to inspect config file path: {err}"
-            )));
-        }
-    }
-    Ok(())
+    validate_output_file_path(path, "config file")
+        .map_err(|err| CoreError::ConfigError(err.to_string()))
 }
 
 /// Safely validates and creates any missing parent directories for `path` without following
@@ -95,96 +47,8 @@ fn ensure_config_parent_dir(path: &Path) -> Result<(), CoreError> {
         return Ok(());
     };
 
-    if parent
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(CoreError::ConfigError(
-            "config parent directory must not contain '..' traversal components".to_owned(),
-        ));
-    }
-
-    match fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::ConfigError(
-                    "config parent directory must not be a symbolic link".to_owned(),
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(CoreError::ConfigError(format!(
-                    "config parent path '{}' exists and is not a directory",
-                    parent.display()
-                )));
-            }
-            return Ok(());
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(CoreError::ConfigError(format!(
-                "failed to inspect config parent directory '{}': {err}",
-                parent.display()
-            )));
-        }
-    }
-
-    let mut missing_dirs: Vec<PathBuf> = Vec::new();
-    for ancestor in parent.ancestors() {
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
-        match fs::symlink_metadata(ancestor) {
-            Ok(meta) => {
-                if ancestor.file_name().is_some() && meta.file_type().is_symlink() {
-                    return Err(CoreError::ConfigError(
-                        "config parent directory ancestor must not be a symbolic link".to_owned(),
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(CoreError::ConfigError(format!(
-                        "config parent ancestor '{}' exists and is not a directory",
-                        ancestor.display()
-                    )));
-                }
-                break;
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                missing_dirs.push(ancestor.to_path_buf());
-            }
-            Err(err) => {
-                return Err(CoreError::ConfigError(format!(
-                    "failed to inspect config parent ancestor '{}': {err}",
-                    ancestor.display()
-                )));
-            }
-        }
-    }
-
-    for dir in missing_dirs.into_iter().rev() {
-        match fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(CoreError::ConfigError(format!(
-                    "failed to create config directory '{}': {err}",
-                    dir.display()
-                )));
-            }
-        }
-        let meta = fs::symlink_metadata(&dir).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to verify created config directory '{}': {err}",
-                dir.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(CoreError::ConfigError(
-                "config parent directory must be a real directory, not a symbolic link".to_owned(),
-            ));
-        }
-    }
-
-    Ok(())
+    ensure_safe_output_dir(parent, "config parent directory")
+        .map_err(|err| CoreError::ConfigError(err.to_string()))
 }
 
 /// Computes the sibling `.bak` backup path for `path` (e.g. `config.toml` -> `config.toml.bak`).
@@ -208,12 +72,27 @@ fn sibling_temp_path(target: &Path, suffix: &str) -> Result<PathBuf, CoreError> 
     })
 }
 
+/// Creates a new sibling temporary file with owner-only (`0600`) permissions on Unix.
+///
+/// Uses `create_new(true)` so pre-existing paths or symlinks fail closed instead of being
+/// truncated or followed.
+fn create_private_temp_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// Atomically writes `bytes` to `target` via a sibling temporary file, `sync_all()`, and rename.
 pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     validate_config_file_path(target)?;
     let tmp_path = sibling_temp_path(target, "write")?;
     let write_res = (|| -> Result<(), CoreError> {
-        let mut file = File::create(&tmp_path).map_err(|err| {
+        let mut file = create_private_temp_file(&tmp_path).map_err(|err| {
             CoreError::ConfigError(format!(
                 "failed to create temporary file '{}': {err}",
                 tmp_path.display()
@@ -313,7 +192,7 @@ pub fn create_atomic_backup(source: &Path) -> Result<PathBuf, CoreError> {
                 source.display()
             ))
         })?;
-        let mut dst = File::create(&tmp_path).map_err(|err| {
+        let mut dst = create_private_temp_file(&tmp_path).map_err(|err| {
             CoreError::ConfigError(format!(
                 "failed to create backup temp file '{}': {err}",
                 tmp_path.display()
@@ -644,5 +523,66 @@ adblock_enabled = true
         assert!(!real_target.join("child").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_writes_backups_and_migrations_enforce_owner_only_0600_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let saved_path = temp_config_path("unix-perm-save");
+        let _ = fs::remove_file(&saved_path);
+        BrowserConfig::default()
+            .save_to_file(&saved_path)
+            .expect("save config");
+        let saved_mode = fs::symlink_metadata(&saved_path)
+            .expect("stat saved config")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            saved_mode, 0o600,
+            "save_to_file must create config.toml with mode 0600, got {saved_mode:o}"
+        );
+        let _ = fs::remove_file(&saved_path);
+
+        // Legacy v0 config starting at 0600 must keep 0600 after migration and produce 0600 .bak.
+        let legacy_path = temp_config_path("unix-perm-migrate");
+        let legacy_backup = backup_path_for(&legacy_path);
+        let _ = fs::remove_file(&legacy_path);
+        let _ = fs::remove_file(&legacy_backup);
+
+        let legacy_toml =
+            "execution_mode = \"headless\"\ndefault_homepage = \"https://example.org\"\n";
+        fs::write(&legacy_path, legacy_toml).expect("write legacy config");
+        fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod legacy config 0600");
+
+        let report =
+            BrowserConfig::load_or_migrate_file(&legacy_path).expect("migrate legacy config");
+        assert!(report.migrated);
+
+        let migrated_mode = fs::symlink_metadata(&legacy_path)
+            .expect("stat migrated config")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            migrated_mode, 0o600,
+            "migrated config.toml must keep mode 0600, got {migrated_mode:o}"
+        );
+
+        let backup_mode = fs::symlink_metadata(&legacy_backup)
+            .expect("stat backup config")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            backup_mode, 0o600,
+            "config.toml.bak must be created with mode 0600, got {backup_mode:o}"
+        );
+
+        let _ = fs::remove_file(&legacy_path);
+        let _ = fs::remove_file(&legacy_backup);
     }
 }

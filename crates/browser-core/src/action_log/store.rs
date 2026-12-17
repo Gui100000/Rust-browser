@@ -437,11 +437,13 @@ impl BrowserActionLogStore {
         format: ActionLogFileFormat,
         filter: &ActionLogFilter,
     ) -> Result<usize, ActionLogError> {
+        crate::path_guard::validate_output_file_path(path, "action log export")
+            .map_err(|err| ActionLogError::IoError(format!("{}: {err}", path.display())))?;
         let payload = match format {
             ActionLogFileFormat::Json => self.export_json(filter)?,
             ActionLogFileFormat::Ndjson => self.export_ndjson(filter)?,
         };
-        let mut file = File::create(path)
+        let mut file = crate::path_guard::open_private_output_file(path, "action log export")
             .map_err(|err| ActionLogError::IoError(format!("{}: {err}", path.display())))?;
         file.write_all(payload.as_bytes())
             .map_err(|err| ActionLogError::IoError(format!("{}: {err}", path.display())))?;

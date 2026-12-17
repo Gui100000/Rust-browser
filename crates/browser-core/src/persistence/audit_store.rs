@@ -12,7 +12,7 @@ use crate::audit::{
 use crate::error::CoreError;
 use crate::persistence::{
     MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, backup_store_file, migrate_redb_store,
-    validate_store_path,
+    open_or_create_redb_database, validate_store_path,
 };
 use crate::taint::TrustLevel;
 
@@ -133,9 +133,7 @@ impl RedbAuditSink {
             None
         };
 
-        let mut db = Database::create(path).map_err(|err| {
-            CoreError::ConfigError(format!("failed to open redb audit store: {err}"))
-        })?;
+        let mut db = open_or_create_redb_database(path, "redb audit store")?;
 
         if needs_post_open_check {
             detected_version = {
@@ -151,11 +149,7 @@ impl RedbAuditSink {
             {
                 drop(db);
                 pre_upgrade_backup = Some(backup_store_file(path)?);
-                db = Database::create(path).map_err(|err| {
-                    CoreError::ConfigError(format!(
-                        "failed to reopen redb audit store after backup: {err}"
-                    ))
-                })?;
+                db = open_or_create_redb_database(path, "redb audit store")?;
             }
         }
 
@@ -756,5 +750,43 @@ mod tests {
 
         drop(reopened);
         let _ = std::fs::remove_file(&corrupt_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redb_audit_store_creates_and_tightens_database_to_owner_only_0600_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = temp_audit_path("unix-perm-0600");
+        let _ = std::fs::remove_file(&path);
+
+        let sink = RedbAuditSink::open(&path).expect("open new audit store");
+        let created_mode = std::fs::symlink_metadata(&path)
+            .expect("stat created audit.redb")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            created_mode, 0o600,
+            "new audit.redb must be created with mode 0600, got {created_mode:o}"
+        );
+        drop(sink);
+
+        // Relax permissions to 0644 and verify reopening tightens them back to 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("relax permissions to 0644");
+        let reopened = RedbAuditSink::open(&path).expect("reopen audit store");
+        let tightened_mode = std::fs::symlink_metadata(&path)
+            .expect("stat reopened audit.redb")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            tightened_mode, 0o600,
+            "reopening audit.redb must tighten mode to 0600, got {tightened_mode:o}"
+        );
+        drop(reopened);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -22,6 +22,7 @@ pub mod handoff;
 pub mod hooks;
 #[cfg(feature = "desktop-keyring")]
 pub mod os_keyring;
+pub mod path_guard;
 #[cfg(feature = "persistence")]
 pub mod persistence;
 pub mod rights;
@@ -90,6 +91,10 @@ pub use handoff::{ControlMode, HandoffController, HandoffReason, HandoffResoluti
 pub use hooks::{HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook};
 #[cfg(feature = "desktop-keyring")]
 pub use os_keyring::{DEFAULT_KEYRING_SERVICE, OsKeyringBackendKind, OsKeyringVault};
+pub use path_guard::{
+    ensure_safe_output_dir, open_private_append_file, open_private_output_file,
+    validate_output_dir_path, validate_output_file_path, write_safe_output_file,
+};
 #[cfg(feature = "persistence")]
 pub use persistence::{
     AUDIT_STORE_SCHEMA_VERSION, MAX_PERSISTED_JSON_BYTES, RedbAuditSink, RedbTabManager,

@@ -482,3 +482,76 @@ fn encrypted_exports_use_unique_random_salts_and_nonces() {
         bundle
     );
 }
+
+#[test]
+fn import_bundle_and_encrypted_bundle_reject_ssrf_downgrade_and_host_local_paths() {
+    let migrator = JsonPortableMigrator;
+    let passphrase = "portability-check-passphrase";
+
+    // 1. Disabling block_private_networks is rejected in both plaintext and encrypted bundles.
+    let mut no_ssrf = PortableMigrationBundle::default();
+    no_ssrf.settings.config.navigation.block_private_networks = false;
+    let encoded = migrator.export_bundle(&no_ssrf).expect("export");
+    assert!(matches!(
+        migrator.import_bundle(&encoded),
+        Err(MigrationError::Validation(_))
+    ));
+    let encrypted = migrator
+        .export_encrypted_bundle(&no_ssrf, passphrase, ExportSelection::default())
+        .expect("encrypted export");
+    assert!(matches!(
+        migrator.import_encrypted_bundle(&encrypted, passphrase),
+        Err(MigrationError::Validation(_))
+    ));
+
+    // 2. Non-empty allowed_file_roots (both broad root `/` and an otherwise valid host path)
+    //    must be rejected in portable bundles.
+    for root in ["/", "/opt/browser/docs"] {
+        let mut with_roots = PortableMigrationBundle::default();
+        with_roots.settings.config.navigation.allowed_file_roots =
+            vec![std::path::PathBuf::from(root)];
+        let encoded = migrator.export_bundle(&with_roots).expect("export");
+        assert!(
+            matches!(
+                migrator.import_bundle(&encoded),
+                Err(MigrationError::Validation(_))
+            ),
+            "expected allowed_file_roots '{root}' to be rejected in portable import"
+        );
+        let encrypted = migrator
+            .export_encrypted_bundle(&with_roots, passphrase, ExportSelection::default())
+            .expect("encrypted export");
+        assert!(
+            matches!(
+                migrator.import_encrypted_bundle(&encrypted, passphrase),
+                Err(MigrationError::Validation(_))
+            ),
+            "expected allowed_file_roots '{root}' to be rejected in encrypted import"
+        );
+    }
+
+    // 3. Non-empty skill_directories (both unsafe `/tmp/...` and otherwise valid host paths)
+    //    must be rejected in portable bundles.
+    for skill_dir in ["/tmp/example-untrusted-skills", "/opt/browser/skills"] {
+        let mut with_skills = PortableMigrationBundle::default();
+        with_skills.settings.config.agent.skill_directories = vec![skill_dir.to_owned()];
+        let encoded = migrator.export_bundle(&with_skills).expect("export");
+        assert!(
+            matches!(
+                migrator.import_bundle(&encoded),
+                Err(MigrationError::Validation(_))
+            ),
+            "expected skill_directories '{skill_dir}' to be rejected in portable import"
+        );
+        let encrypted = migrator
+            .export_encrypted_bundle(&with_skills, passphrase, ExportSelection::default())
+            .expect("encrypted export");
+        assert!(
+            matches!(
+                migrator.import_encrypted_bundle(&encrypted, passphrase),
+                Err(MigrationError::Validation(_))
+            ),
+            "expected skill_directories '{skill_dir}' to be rejected in encrypted import"
+        );
+    }
+}

@@ -422,6 +422,7 @@ fn desktop_profiles_loads_skills_from_directory() {
         .get("desktop-loaded")
         .expect("loaded skill should be registered");
     assert_eq!(loaded.description, "Loaded from filesystem");
+    assert_eq!(loaded.trust, TrustLevel::UserDirect);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

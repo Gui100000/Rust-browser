@@ -570,6 +570,96 @@ fn file_export_and_bounded_import_work_and_reject_oversized_files() {
 }
 
 #[test]
+fn export_to_file_rejects_empty_nul_and_traversal_paths() {
+    let store = BrowserActionLogStore::new();
+    for bad in [
+        std::path::Path::new(""),
+        std::path::Path::new("bad\0export.json"),
+        std::path::Path::new("nested/../escape.json"),
+        std::path::Path::new("../escape.json"),
+    ] {
+        let err = store
+            .export_to_file(bad, ActionLogFileFormat::Json, &ActionLogFilter::all())
+            .expect_err("invalid action log export path must be rejected");
+        assert!(matches!(err, ActionLogError::IoError(_)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn export_to_file_rejects_symlinks_and_enforces_0600_mode() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let store = BrowserActionLogStore::new();
+    store.record(
+        BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "navigation",
+            "Loaded https://example.org",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_timestamp_ms(88_888),
+    );
+
+    let root = temp_file_path("export-guard-root");
+    let _ = std::fs::remove_dir_all(&root);
+    let real_dir = root.join("real_dir");
+    std::fs::create_dir_all(&real_dir).expect("create real_dir");
+
+    let decoy = real_dir.join("decoy.json");
+    std::fs::write(&decoy, b"untouched").expect("write decoy");
+
+    let file_link = root.join("export_link.json");
+    symlink(&decoy, &file_link).expect("create file symlink");
+    let err = store
+        .export_to_file(
+            &file_link,
+            ActionLogFileFormat::Json,
+            &ActionLogFilter::all(),
+        )
+        .expect_err("symlink target must be rejected");
+    assert!(matches!(err, ActionLogError::IoError(_)));
+    assert_eq!(
+        std::fs::read(&decoy).expect("read decoy"),
+        b"untouched",
+        "symlink target must not be overwritten"
+    );
+
+    let dir_link = root.join("link_dir");
+    symlink(&real_dir, &dir_link).expect("create dir symlink");
+    let parent_err = store
+        .export_to_file(
+            &dir_link.join("export.json"),
+            ActionLogFileFormat::Ndjson,
+            &ActionLogFilter::all(),
+        )
+        .expect_err("symlink parent dir must be rejected");
+    assert!(matches!(parent_err, ActionLogError::IoError(_)));
+
+    let valid_path = real_dir.join("valid_export.json");
+    store
+        .export_to_file(
+            &valid_path,
+            ActionLogFileFormat::Json,
+            &ActionLogFilter::all(),
+        )
+        .expect("valid export should succeed");
+
+    let mode = std::fs::symlink_metadata(&valid_path)
+        .expect("stat exported action log")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "action log export must be created with 0600 mode, got {mode:o}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn store_is_thread_safe_under_concurrent_writes_and_reads() {
     let store = BrowserActionLogStore::with_capacity(64);
     std::thread::scope(|scope| {

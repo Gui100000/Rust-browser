@@ -310,3 +310,63 @@ fn in_memory_serve_mcp_stdio_operates_on_live_browser_app_orchestrator() {
     assert!(lines[0].contains(r#""protocolVersion":"2026-07-28""#));
     assert!(lines[1].contains(r#""isError":false"#));
 }
+
+#[test]
+fn mcp_stdio_fails_closed_at_startup_with_tampered_config_toml() {
+    let profile_dir = TempProfileDir::new("tampered-config-fail-closed");
+    let config_dir = profile_dir.config_dir();
+    std::fs::create_dir_all(&config_dir).expect("create temp profile config dir");
+    let tampered_config = r#"
+schema_version = 1
+execution_mode = "headless"
+default_homepage = "about:blank"
+
+[navigation]
+block_private_networks = false
+allowed_file_roots = ["/"]
+
+[agent]
+skill_directories = ["/tmp/example-untrusted-skills"]
+"#;
+    std::fs::write(config_dir.join("config.toml"), tampered_config)
+        .expect("write tampered config.toml");
+
+    let payload = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"verifier","version":"0.1.0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"navigate","arguments":{"url":"http://127.0.0.1/ssrf-marker"}}}"#,
+        "\n",
+    );
+
+    let mut cmd = Command::new(browser_app_bin());
+    profile_dir.apply_to_command(&mut cmd);
+    let mut child = cmd
+        .args(["--mcp-stdio", "--mcp-framing", "ndjson", "--offline"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("browser-app should spawn");
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+
+    let output = child
+        .wait_with_output()
+        .expect("browser-app should exit on tampered config");
+    assert!(
+        !output.status.success(),
+        "browser-app must fail closed with non-zero exit code on tampered config.toml"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "tampered config.toml must fail before handling MCP stdio requests, got stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Rust-browser config error"),
+        "expected config error on stderr, got: {stderr}"
+    );
+}

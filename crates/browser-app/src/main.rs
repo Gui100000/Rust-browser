@@ -493,12 +493,7 @@ fn configure_desktop_subsystems(
     if let Some(dir) = profile_dir {
         use browser_core::TabManager as _;
 
-        fs::create_dir_all(dir).map_err(|err| {
-            format!(
-                "failed to create profile directory '{}': {err}",
-                dir.display()
-            )
-        })?;
+        ensure_profile_dir_private(dir)?;
         let audit_path = dir.join("audit.redb");
         let tabs_path = dir.join("tabs.redb");
 
@@ -533,6 +528,55 @@ fn configure_desktop_subsystems(
     }
 
     Ok(app)
+}
+
+#[cfg(feature = "persistence")]
+fn ensure_profile_dir_private(dir: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|err| {
+        format!(
+            "failed to create profile directory '{}': {err}",
+            dir.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let meta = fs::symlink_metadata(dir).map_err(|err| {
+            format!(
+                "failed to inspect profile directory '{}': {err}",
+                dir.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "profile directory '{}' must not be a symbolic link",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "profile directory '{}' is not a directory",
+                dir.display()
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "failed to restrict permissions on profile directory '{}': {err}",
+                dir.display()
+            )
+        })?;
+    }
+
+    Ok(())
 }
 
 #[cfg(feature = "persistence")]

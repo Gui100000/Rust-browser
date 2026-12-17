@@ -11,7 +11,7 @@ use crate::browsing::redact_url_query_secrets;
 use crate::error::CoreError;
 use crate::persistence::{
     MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, backup_store_file, migrate_redb_store,
-    validate_store_path,
+    open_or_create_redb_database, validate_store_path,
 };
 use crate::tab::{
     ClearBrowsingDataScope, DEFAULT_MAX_TAB_HISTORY_ENTRIES, ErasureReceipt, SessionId,
@@ -344,9 +344,7 @@ impl RedbTabManager {
             None
         };
 
-        let mut db = Database::create(path).map_err(|err| {
-            CoreError::ConfigError(format!("failed to open redb tab store: {err}"))
-        })?;
+        let mut db = open_or_create_redb_database(path, "redb tab store")?;
 
         if needs_post_open_check {
             detected_version = {
@@ -360,11 +358,7 @@ impl RedbTabManager {
             {
                 drop(db);
                 pre_upgrade_backup = Some(backup_store_file(path)?);
-                db = Database::create(path).map_err(|err| {
-                    CoreError::ConfigError(format!(
-                        "failed to reopen redb tab store after backup: {err}"
-                    ))
-                })?;
+                db = open_or_create_redb_database(path, "redb tab store")?;
             }
         }
 
@@ -1676,6 +1670,44 @@ mod tests {
             TabState::Error("Failed with Bearer [REDACTED]".to_owned())
         );
         drop(reopened_again);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redb_tab_store_creates_and_tightens_database_to_owner_only_0600_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = temp_db_path("unix-perm-0600");
+        let _ = std::fs::remove_file(&path);
+
+        let manager = RedbTabManager::open(&path, "perm-session").expect("open new tab store");
+        let created_mode = std::fs::symlink_metadata(&path)
+            .expect("stat created tabs.redb")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            created_mode, 0o600,
+            "new tabs.redb must be created with mode 0600, got {created_mode:o}"
+        );
+        drop(manager);
+
+        // Relax permissions to 0644 and verify reopening tightens them back to 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("relax permissions to 0644");
+        let reopened = RedbTabManager::open(&path, "perm-session").expect("reopen tab store");
+        let tightened_mode = std::fs::symlink_metadata(&path)
+            .expect("stat reopened tabs.redb")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            tightened_mode, 0o600,
+            "reopening tabs.redb must tighten mode to 0600, got {tightened_mode:o}"
+        );
+        drop(reopened);
 
         let _ = std::fs::remove_file(&path);
     }

@@ -124,6 +124,31 @@ impl PortableMigrator for JsonPortableMigrator {
             ));
         }
 
+        if !bundle.settings.config.navigation.block_private_networks {
+            return Err(MigrationError::Validation(
+                "migration bundle cannot disable navigation.block_private_networks".to_owned(),
+            ));
+        }
+
+        if !bundle
+            .settings
+            .config
+            .navigation
+            .allowed_file_roots
+            .is_empty()
+        {
+            return Err(MigrationError::Validation(
+                "migration bundle must not include host-local navigation.allowed_file_roots"
+                    .to_owned(),
+            ));
+        }
+
+        if !bundle.settings.config.agent.skill_directories.is_empty() {
+            return Err(MigrationError::Validation(
+                "migration bundle must not include host-local agent.skill_directories".to_owned(),
+            ));
+        }
+
         for (index, bookmark) in bundle.bookmarks.iter().enumerate() {
             validate_safe_url(&bookmark.url).map_err(|err| {
                 MigrationError::Validation(format!(

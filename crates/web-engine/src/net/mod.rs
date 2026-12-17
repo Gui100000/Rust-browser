@@ -36,6 +36,7 @@ pub use self::cookies::{
 #[cfg(feature = "net")]
 pub use self::tls::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
 pub use self::url_util::redact_url_for_error;
+pub(crate) use self::url_util::{HttpScheme, ParsedHttpUrl};
 
 /// Default maximum number of HTTP redirects followed per request (`5`).
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;

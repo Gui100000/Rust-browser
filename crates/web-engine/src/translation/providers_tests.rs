@@ -316,3 +316,121 @@ fn fallback_page_translator_falls_back_when_enabled_and_fails_closed_when_disabl
         .expect_err("fallback disabled must fail closed");
     assert!(err.to_string().contains("translation HTTP request failed"));
 }
+
+#[test]
+fn allow_http_for_local_endpoint_permits_loopback_hosts_only() {
+    let llm_response_json = r#"{
+        "choices": [{
+            "message": {
+                "content": "[{\"id\": 1, \"text\": \"Welcome to the browser\"}, {\"id\": 3, \"text\": \"Sign in\"}]"
+            }
+        }]
+    }"#;
+    let deepl_response_json =
+        r#"{"translations":[{"text":"Welcome to the browser"},{"text":"Sign in"}]}"#;
+
+    let allowed_urls = [
+        "http://localhost:11434/v1/chat/completions",
+        "HTTP://LOCALHOST:11434/v1/chat/completions",
+        "http://127.0.0.1:11434/v1/chat/completions",
+        "http://[::1]:11434/v1/chat/completions",
+        "http://[0:0:0:0:0:0:0:1]:11434/v1/chat/completions",
+    ];
+
+    for url in allowed_urls {
+        let llm_recorder = Arc::new(RecordingHttpFetcher::new(200, llm_response_json));
+        let mut llm_cfg = ByokLlmTranslatorConfig::openai_compatible(url, "local-model");
+        llm_cfg.allow_http_for_local_endpoint = true;
+        let llm_out = ByokLlmPageTranslator::new(llm_recorder.clone(), llm_cfg)
+            .with_credentials(Arc::new(ZeroizingHeaderCredential::bearer(
+                "INERT_LOCAL_TOKEN",
+            )))
+            .translate_batch(
+                &sample_segments(),
+                Some("it"),
+                &TranslationTargetLanguage::english(),
+            )
+            .unwrap_or_else(|err| panic!("expected loopback LLM endpoint {url} to succeed: {err}"));
+        assert_eq!(llm_out[0].translated_text, "Welcome to the browser");
+        assert_eq!(llm_recorder.captured_requests().len(), 1);
+
+        let rest_recorder = Arc::new(RecordingHttpFetcher::new(200, deepl_response_json));
+        let mut rest_cfg = HttpTranslationApiConfig::deepl(url);
+        rest_cfg.allow_http_for_local_endpoint = true;
+        let rest_out = HttpTranslationApiProvider::new(rest_recorder.clone(), rest_cfg)
+            .with_credentials(Arc::new(ZeroizingHeaderCredential::header(
+                "Authorization",
+                "DeepL-Auth-Key INERT_LOCAL_TOKEN",
+            )))
+            .translate_batch(
+                &sample_segments(),
+                Some("it"),
+                &TranslationTargetLanguage::english(),
+            )
+            .unwrap_or_else(|err| {
+                panic!("expected loopback REST endpoint {url} to succeed: {err}")
+            });
+        assert_eq!(rest_out[0].translated_text, "Welcome to the browser");
+        assert_eq!(rest_recorder.captured_requests().len(), 1);
+    }
+
+    let rejected_urls = [
+        "http://remote.example.test/v1/chat/completions?api_key=LEAK_ME",
+        "http://localhost.evil.test/v1/chat/completions",
+        "http://0.0.0.0:11434/v1/chat/completions",
+        "http://[::]:11434/v1/chat/completions",
+        "http://[::1%25eth0]:11434/v1/chat/completions",
+        "http://localhost@remote.example.test/v1/chat/completions",
+    ];
+
+    for url in rejected_urls {
+        let llm_recorder = Arc::new(RecordingHttpFetcher::new(200, llm_response_json));
+        let mut llm_cfg = ByokLlmTranslatorConfig::openai_compatible(url, "test-model");
+        llm_cfg.allow_http_for_local_endpoint = true;
+        let llm_err = ByokLlmPageTranslator::new(llm_recorder.clone(), llm_cfg)
+            .with_credentials(Arc::new(ZeroizingHeaderCredential::bearer(
+                "INERT_TEST_TOKEN",
+            )))
+            .translate_batch(
+                &sample_segments(),
+                Some("it"),
+                &TranslationTargetLanguage::english(),
+            )
+            .expect_err(&format!(
+                "non-loopback or spoofed LLM endpoint {url} must fail closed"
+            ));
+        assert!(
+            llm_recorder.captured_requests().is_empty(),
+            "fetcher must not be invoked for rejected LLM endpoint {url}"
+        );
+        assert!(
+            !llm_err.to_string().contains("LEAK_ME"),
+            "query secrets must be redacted in LLM endpoint errors"
+        );
+
+        let rest_recorder = Arc::new(RecordingHttpFetcher::new(200, deepl_response_json));
+        let mut rest_cfg = HttpTranslationApiConfig::deepl(url);
+        rest_cfg.allow_http_for_local_endpoint = true;
+        let rest_err = HttpTranslationApiProvider::new(rest_recorder.clone(), rest_cfg)
+            .with_credentials(Arc::new(ZeroizingHeaderCredential::header(
+                "Authorization",
+                "DeepL-Auth-Key INERT_TEST_TOKEN",
+            )))
+            .translate_batch(
+                &sample_segments(),
+                Some("it"),
+                &TranslationTargetLanguage::english(),
+            )
+            .expect_err(&format!(
+                "non-loopback or spoofed REST endpoint {url} must fail closed"
+            ));
+        assert!(
+            rest_recorder.captured_requests().is_empty(),
+            "fetcher must not be invoked for rejected REST endpoint {url}"
+        );
+        assert!(
+            !rest_err.to_string().contains("LEAK_ME"),
+            "query secrets must be redacted in REST endpoint errors"
+        );
+    }
+}

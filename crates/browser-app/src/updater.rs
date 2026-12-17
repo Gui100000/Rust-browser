@@ -171,18 +171,33 @@ pub fn default_manifest_urls(channel: CliUpdateChannel) -> (String, String) {
 #[cfg(all(feature = "updater", feature = "net"))]
 #[must_use]
 pub(crate) fn updater_https_navigation_policy() -> web_engine::EngineNavigationPolicy {
-    web_engine::EngineNavigationPolicy {
-        allowed_schemes: vec!["https".to_owned()],
-        allow_about_blank: false,
-        block_private_networks: true,
-        block_https_downgrades: true,
-        allowed_file_roots: Vec::new(),
+    let mut policy = web_engine::EngineNavigationPolicy::default().with_https_only(true);
+    policy.allowed_schemes = vec!["https".to_owned()];
+    policy.allow_about_blank = false;
+    policy
+}
+
+/// Returns tight [`web_engine::HttpFetchLimits`] for `update-manifest.json` fetches (256 KiB).
+#[cfg(all(feature = "updater", feature = "net"))]
+#[must_use]
+pub(crate) fn updater_manifest_http_limits() -> web_engine::HttpFetchLimits {
+    web_engine::HttpFetchLimits {
+        max_body_bytes: browser_core::MAX_UPDATE_MANIFEST_BYTES,
+        ..web_engine::HttpFetchLimits::default()
     }
 }
 
-/// Returns the dedicated [`web_engine::HttpFetchLimits`] for remote update downloads
-/// (256 MiB response body cap and 120 second read timeout), preserving the 10 MiB default for
-/// normal web browsing.
+/// Returns tight [`web_engine::HttpFetchLimits`] for `update-manifest.json.sig` fetches (16 KiB).
+#[cfg(all(feature = "updater", feature = "net"))]
+#[must_use]
+pub(crate) fn updater_signature_http_limits() -> web_engine::HttpFetchLimits {
+    web_engine::HttpFetchLimits {
+        max_body_bytes: browser_core::MAX_UPDATE_SIGNATURE_BYTES,
+        ..web_engine::HttpFetchLimits::default()
+    }
+}
+
+/// Returns dedicated [`web_engine::HttpFetchLimits`] for remote update artifact downloads (256 MiB / 120s).
 #[cfg(all(feature = "updater", feature = "net"))]
 #[must_use]
 pub(crate) fn updater_http_limits() -> web_engine::HttpFetchLimits {
@@ -193,20 +208,64 @@ pub(crate) fn updater_http_limits() -> web_engine::HttpFetchLimits {
     }
 }
 
-/// Constructs the HTTPS-only [`web_engine::PureRustHttpFetcher`] used by remote update checks
-/// and verified artifact downloads.
+/// Constructs an HTTPS-only [`web_engine::PureRustHttpFetcher`] with custom `limits`.
+#[cfg(all(feature = "updater", feature = "net"))]
+#[must_use]
+pub(crate) fn build_updater_http_fetcher_with_limits(
+    limits: web_engine::HttpFetchLimits,
+) -> web_engine::PureRustHttpFetcher {
+    web_engine::PureRustHttpFetcher::new()
+        .with_navigation_policy(updater_https_navigation_policy())
+        .with_limits(limits)
+}
+
+/// Constructs the HTTPS-only [`web_engine::PureRustHttpFetcher`] for verified artifact downloads.
 #[cfg(all(feature = "updater", feature = "net"))]
 #[must_use]
 pub(crate) fn build_updater_http_fetcher() -> web_engine::PureRustHttpFetcher {
-    web_engine::PureRustHttpFetcher::new()
-        .with_navigation_policy(updater_https_navigation_policy())
-        .with_limits(updater_http_limits())
+    build_updater_http_fetcher_with_limits(updater_http_limits())
 }
 
 #[cfg(all(feature = "updater", feature = "net"))]
-pub(crate) fn check_remote_update_with_fetcher(
+struct UpdaterHttpFetcher {
+    manifest: web_engine::PureRustHttpFetcher,
+    signature: web_engine::PureRustHttpFetcher,
+    artifact: web_engine::PureRustHttpFetcher,
+}
+
+#[cfg(all(feature = "updater", feature = "net"))]
+impl UpdaterHttpFetcher {
+    fn new() -> Self {
+        Self {
+            manifest: build_updater_http_fetcher_with_limits(updater_manifest_http_limits()),
+            signature: build_updater_http_fetcher_with_limits(updater_signature_http_limits()),
+            artifact: build_updater_http_fetcher(),
+        }
+    }
+}
+
+#[cfg(all(feature = "updater", feature = "net"))]
+impl web_engine::HttpFetcher for UpdaterHttpFetcher {
+    fn fetch(
+        &self,
+        request: &web_engine::HttpRequest,
+    ) -> Result<web_engine::HttpResponse, web_engine::HttpFetchError> {
+        if request.url.ends_with(".sig") {
+            self.signature.fetch(request)
+        } else if request.url.ends_with(".json") {
+            self.manifest.fetch(request)
+        } else {
+            self.artifact.fetch(request)
+        }
+    }
+}
+
+/// Checks for an update using an injected [`web_engine::HttpFetcher`] and [`UpdateKeyRing`].
+#[cfg(all(feature = "updater", feature = "net"))]
+pub fn check_remote_update_with_fetcher(
     channel: CliUpdateChannel,
     fetcher: &dyn web_engine::HttpFetcher,
+    key_ring: &UpdateKeyRing,
 ) -> Result<UpdateCheckOutcome, String> {
     use web_engine::HttpRequest;
 
@@ -225,6 +284,12 @@ pub(crate) fn check_remote_update_with_fetcher(
             manifest_resp.metadata.status_code
         ));
     }
+    if manifest_resp.body.len() > browser_core::MAX_UPDATE_MANIFEST_BYTES {
+        return Err(format!(
+            "update manifest response exceeded maximum allowed size of {} bytes",
+            browser_core::MAX_UPDATE_MANIFEST_BYTES
+        ));
+    }
 
     let sig_resp = fetcher
         .fetch(&HttpRequest::get(&sig_url))
@@ -237,13 +302,18 @@ pub(crate) fn check_remote_update_with_fetcher(
             sig_resp.metadata.status_code
         ));
     }
+    if sig_resp.body.len() > browser_core::MAX_UPDATE_SIGNATURE_BYTES {
+        return Err(format!(
+            "update signature response exceeded maximum allowed size of {} bytes",
+            browser_core::MAX_UPDATE_SIGNATURE_BYTES
+        ));
+    }
 
-    let key_ring = UpdateKeyRing::default_pinned().map_err(|err| err.to_string())?;
     let now_utc_ms = checked_current_utc_timestamp_ms().map_err(|err| err.to_string())?;
     parse_and_verify_manifest(
         &manifest_resp.body,
         &sig_resp.body,
-        &key_ring,
+        key_ring,
         channel.to_core_channel(),
         APP_VERSION,
         current_target_triple(),
@@ -282,14 +352,20 @@ pub(crate) fn download_verified_artifact_with_fetcher(
 /// Checks for an update against the remote signed manifest over Pure-Rust HTTPS.
 #[cfg(all(feature = "updater", feature = "net"))]
 pub fn check_remote_update(channel: CliUpdateChannel) -> Result<UpdateCheckOutcome, String> {
-    let fetcher = build_updater_http_fetcher();
-    check_remote_update_with_fetcher(channel, &fetcher)
+    let key_ring = UpdateKeyRing::default_pinned().map_err(|err| err.to_string())?;
+    let fetcher = UpdaterHttpFetcher::new();
+    check_remote_update_with_fetcher(channel, &fetcher, &key_ring)
 }
 
-/// Downloads, cryptographically verifies, stages, and atomically swaps the current desktop
-/// binary using a verified update descriptor.
+/// Downloads, verifies, stages, and atomically swaps `target_exe` using an injected
+/// [`web_engine::HttpFetcher`] and [`UpdateKeyRing`].
 #[cfg(all(feature = "updater", feature = "net"))]
-pub fn apply_remote_update(channel: CliUpdateChannel) -> Result<String, String> {
+pub fn apply_remote_update_with_fetcher(
+    channel: CliUpdateChannel,
+    target_exe: &Path,
+    fetcher: &dyn web_engine::HttpFetcher,
+    key_ring: &UpdateKeyRing,
+) -> Result<String, String> {
     if cfg!(any(target_os = "android", target_os = "ios")) {
         return Err(
             "in-place binary self-update is disabled on mobile targets; use the platform app store"
@@ -297,8 +373,7 @@ pub fn apply_remote_update(channel: CliUpdateChannel) -> Result<String, String> 
         );
     }
 
-    let fetcher = build_updater_http_fetcher();
-    let outcome = check_remote_update_with_fetcher(channel, &fetcher)?;
+    let outcome = check_remote_update_with_fetcher(channel, fetcher, key_ring)?;
     let verified = match outcome {
         UpdateCheckOutcome::UpToDate {
             current_version, ..
@@ -310,15 +385,24 @@ pub fn apply_remote_update(channel: CliUpdateChannel) -> Result<String, String> 
         UpdateCheckOutcome::UpdateAvailable(update) => update,
     };
 
-    let artifact_bytes = download_verified_artifact_with_fetcher(&verified, &fetcher)?;
-    let current_exe = std::env::current_exe()
-        .map_err(|err| format!("failed to resolve current executable path: {err}"))?;
-    let report = stage_and_swap_binary(&current_exe, &artifact_bytes, &verified)?;
+    let artifact_bytes = download_verified_artifact_with_fetcher(&verified, fetcher)?;
+    let report = stage_and_swap_binary(target_exe, &artifact_bytes, &verified)?;
     Ok(format!(
         "updated browser-app to {} (backup preserved at '{}')",
         verified.version,
         report.backup_exe.display()
     ))
+}
+
+/// Downloads, cryptographically verifies, stages, and atomically swaps the current desktop
+/// binary using a verified update descriptor.
+#[cfg(all(feature = "updater", feature = "net"))]
+pub fn apply_remote_update(channel: CliUpdateChannel) -> Result<String, String> {
+    let key_ring = UpdateKeyRing::default_pinned().map_err(|err| err.to_string())?;
+    let current_exe = std::env::current_exe()
+        .map_err(|err| format!("failed to resolve current executable path: {err}"))?;
+    let fetcher = UpdaterHttpFetcher::new();
+    apply_remote_update_with_fetcher(channel, &current_exe, &fetcher, &key_ring)
 }
 
 /// Result of a staged desktop binary atomic replacement.
@@ -1266,6 +1350,7 @@ mod tests {
 
         let fetcher = build_updater_http_fetcher();
         let policy = fetcher.navigation_policy();
+        assert!(policy.https_only);
         assert_eq!(policy.allowed_schemes, vec!["https".to_owned()]);
         assert!(!policy.allow_about_blank);
         assert!(policy.block_private_networks);
@@ -1273,9 +1358,21 @@ mod tests {
         assert_eq!(fetcher.limits().max_body_bytes, UPDATER_MAX_BODY_BYTES);
         assert_eq!(fetcher.limits().read_timeout, UPDATER_READ_TIMEOUT);
         assert_eq!(
+            updater_manifest_http_limits().max_body_bytes,
+            browser_core::MAX_UPDATE_MANIFEST_BYTES
+        );
+        assert_eq!(
+            updater_signature_http_limits().max_body_bytes,
+            browser_core::MAX_UPDATE_SIGNATURE_BYTES
+        );
+        assert_eq!(
             web_engine::DEFAULT_MAX_RESPONSE_BODY_BYTES,
             10 * 1024 * 1024
         );
+
+        let (key_hex, _) = browser_core::updater::sign_manifest_bytes(&[7u8; 32], "k1", b"{}")
+            .expect("derive test key");
+        let test_ring = UpdateKeyRing::from_hex_keys([("k1", key_hex)]).expect("test ring");
 
         let http_err = fetcher
             .get("http://example.org/update-manifest.json")
@@ -1299,6 +1396,7 @@ mod tests {
         let manifest_err = check_remote_update_with_fetcher(
             CliUpdateChannel::Stable,
             &downgraded_manifest_fetcher,
+            &test_ring,
         )
         .expect_err("HTTP final_url on manifest must fail closed");
         assert!(
@@ -1330,9 +1428,12 @@ mod tests {
                     body: b"00".to_vec(),
                 },
             );
-        let sig_err =
-            check_remote_update_with_fetcher(CliUpdateChannel::Stable, &downgraded_sig_fetcher)
-                .expect_err("HTTP final_url on signature must fail closed");
+        let sig_err = check_remote_update_with_fetcher(
+            CliUpdateChannel::Stable,
+            &downgraded_sig_fetcher,
+            &test_ring,
+        )
+        .expect_err("HTTP final_url on signature must fail closed");
         assert!(
             sig_err.contains("signature redirect target rejected"),
             "unexpected signature error: {sig_err}"
@@ -1446,6 +1547,218 @@ mod tests {
         assert_eq!(
             fs::read(&exe_path).expect("read swapped large exe"),
             raw_binary
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "updater", feature = "net"))]
+    #[test]
+    fn apply_remote_update_with_fetcher_end_to_end_and_adversarial_rejections() {
+        use std::collections::BTreeMap;
+
+        use browser_core::{
+            UPDATE_MANIFEST_SCHEMA_VERSION, UpdateManifest, UpdateTargetArtifact, sha256_hex,
+        };
+        use web_engine::{HttpResponse, HttpResponseMetadata, InMemoryHttpFetcher};
+
+        let (manifest_url, sig_url) = default_manifest_urls(CliUpdateChannel::Stable);
+        let artifact_url = "https://github.com/Gui100000/Rust-browser/releases/download/v9.9.9/rust-browser.bin.gz";
+        let now_ms = checked_current_utc_timestamp_ms().expect("utc timestamp");
+        let expires_ms = now_ms + 30 * 24 * 60 * 60 * 1000;
+
+        let make_signed = |seed: [u8; 32],
+                           version: &str,
+                           archive_format: &str,
+                           payload: &[u8]|
+         -> (Vec<u8>, Vec<u8>, UpdateKeyRing) {
+            let mut artifacts = BTreeMap::new();
+            artifacts.insert(
+                current_target_triple().to_owned(),
+                UpdateTargetArtifact {
+                    target: current_target_triple().to_owned(),
+                    url: artifact_url.to_owned(),
+                    sha256: sha256_hex(payload),
+                    size_bytes: payload.len() as u64,
+                    archive_format: archive_format.to_owned(),
+                },
+            );
+            let manifest_bytes = serde_json::to_vec(&UpdateManifest {
+                schema_version: UPDATE_MANIFEST_SCHEMA_VERSION,
+                channel: UpdateChannel::Stable,
+                version: version.to_owned(),
+                published_at_utc: "2026-12-16T00:00:00Z".to_owned(),
+                expires_at_utc_ms: Some(expires_ms),
+                min_supported_version: Some("0.1.0".to_owned()),
+                artifacts,
+            })
+            .expect("serialize manifest");
+            let (pub_hex, env) =
+                browser_core::updater::sign_manifest_bytes(&seed, "release-v1", &manifest_bytes)
+                    .expect("sign manifest");
+            let sig_bytes = serde_json::to_vec(&env).expect("serialize signature");
+            let ring = UpdateKeyRing::from_hex_keys([("release-v1", pub_hex)]).expect("ring");
+            (manifest_bytes, sig_bytes, ring)
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-e2e-fetcher-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let exe_path = dir.join("browser-app");
+        let old_bytes = b"old-browser-app-binary";
+        fs::write(&exe_path, old_bytes).expect("write old exe");
+
+        // 1. Oversized manifest (> 256 KiB) and oversized signature (> 16 KiB) fail closed.
+        let (_, _, dummy_ring) = make_signed([5u8; 32], "9.9.9", "bin", b"x");
+        let oversized_manifest_fetcher = InMemoryHttpFetcher::new().with_response(
+            &manifest_url,
+            HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    manifest_url.clone(),
+                    200,
+                    BTreeMap::new(),
+                ),
+                body: vec![b' '; browser_core::MAX_UPDATE_MANIFEST_BYTES + 1],
+            },
+        );
+        let err = check_remote_update_with_fetcher(
+            CliUpdateChannel::Stable,
+            &oversized_manifest_fetcher,
+            &dummy_ring,
+        )
+        .expect_err("oversized manifest must fail closed");
+        assert!(err.contains("exceeded maximum allowed size"));
+
+        let oversized_sig_fetcher = InMemoryHttpFetcher::new()
+            .with_response(
+                &manifest_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        manifest_url.clone(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: b"{}".to_vec(),
+                },
+            )
+            .with_response(
+                &sig_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        sig_url.clone(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: vec![b' '; browser_core::MAX_UPDATE_SIGNATURE_BYTES + 1],
+                },
+            );
+        let err = check_remote_update_with_fetcher(
+            CliUpdateChannel::Stable,
+            &oversized_sig_fetcher,
+            &dummy_ring,
+        )
+        .expect_err("oversized signature must fail closed");
+        assert!(err.contains("exceeded maximum allowed size"));
+
+        // 2. Corrupted downloaded binary fails SHA-256 without touching live executable.
+        let raw_new_binary = b"verified-new-browser-app-v9.9.9".to_vec();
+        let gz_payload = gzip_compress_for_test(&raw_new_binary);
+        let (manifest_bytes, sig_bytes, ring) =
+            make_signed([13u8; 32], "9.9.9", "bin.gz", &gz_payload);
+        let corrupted_fetcher = InMemoryHttpFetcher::new()
+            .with_response(
+                &manifest_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        manifest_url.clone(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: manifest_bytes.clone(),
+                },
+            )
+            .with_response(
+                &sig_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        sig_url.clone(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: sig_bytes.clone(),
+                },
+            )
+            .with_response(
+                artifact_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        artifact_url.to_owned(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: b"corrupted-payload".to_vec(),
+                },
+            );
+        let err = apply_remote_update_with_fetcher(
+            CliUpdateChannel::Stable,
+            &exe_path,
+            &corrupted_fetcher,
+            &ring,
+        )
+        .expect_err("corrupted payload must fail closed");
+        assert!(err.contains("mismatch") || err.contains("exceeded"));
+        assert_eq!(fs::read(&exe_path).expect("original intact"), old_bytes);
+
+        // 3. Happy-path end-to-end signed manifest + signature + .bin.gz download + atomic swap.
+        let happy_fetcher = InMemoryHttpFetcher::new()
+            .with_response(
+                &manifest_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        manifest_url.clone(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: manifest_bytes,
+                },
+            )
+            .with_response(
+                &sig_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        sig_url.clone(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: sig_bytes,
+                },
+            )
+            .with_response(
+                artifact_url,
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        artifact_url.to_owned(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: gz_payload,
+                },
+            );
+        let msg = apply_remote_update_with_fetcher(
+            CliUpdateChannel::Stable,
+            &exe_path,
+            &happy_fetcher,
+            &ring,
+        )
+        .expect("happy-path end-to-end signed update should succeed");
+        assert!(msg.contains("updated browser-app to 9.9.9"));
+        assert_eq!(fs::read(&exe_path).expect("swapped exe"), raw_new_binary);
+        assert_eq!(
+            fs::read(rollback_backup_path(&exe_path)).expect("backup exe"),
+            old_bytes
         );
 
         let _ = fs::remove_dir_all(&dir);

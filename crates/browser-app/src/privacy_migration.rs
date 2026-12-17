@@ -188,7 +188,7 @@ impl BrowserApp {
     }
 
     /// Scans a desktop filesystem directory for `SKILL.md` or `*.md` skill definitions
-    /// and registers them with [`TrustLevel::TrustedSystem`] provenance.
+    /// and registers them with [`TrustLevel::UserDirect`] provenance.
     ///
     /// Gated behind the `desktop-profiles` feature so Android and iOS builds stay
     /// free of desktop filesystem assumptions.
@@ -197,7 +197,7 @@ impl BrowserApp {
         load_skills_from_dir_into(
             self.orchestrator.skill_registry_mut(),
             dir,
-            TrustLevel::TrustedSystem,
+            TrustLevel::UserDirect,
         )
     }
 

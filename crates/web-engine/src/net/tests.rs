@@ -1149,6 +1149,157 @@ fn cookie_jar_enforces_secure_isolation_prefixes_and_public_suffixes() {
 }
 
 #[test]
+fn cookie_jar_rejects_trailing_dot_tld_supercookies_and_http_secure_shadowing() {
+    use super::{CookieJar, HttpMethod};
+
+    // 1. Trailing-dot TLD / FQDN Domain attributes must be rejected and never leak cross-origin.
+    let jar_tld = CookieJar::new();
+    jar_tld.store_from_response(
+        "https://origin-a.com./",
+        &[
+            "marker=inert_tld; Domain=com.; Path=/; Secure",
+            "dot_tld=inert; Domain=.com.; Path=/; Secure",
+            "fqdn_dom=inert; Domain=origin-a.com.; Path=/; Secure",
+            "only_dot=inert; Domain=.; Path=/; Secure",
+        ],
+    );
+    assert!(
+        jar_tld.is_empty(),
+        "trailing-dot Domain attributes must be rejected"
+    );
+    assert_eq!(
+        jar_tld.cookie_header_for_request("https://origin-b.com./", HttpMethod::Get, false),
+        None
+    );
+
+    // Host-only cookies on a trailing-dot origin remain isolated to that exact host.
+    jar_tld.store_from_response("https://origin-a.com./", &["hostonly=1; Path=/; Secure"]);
+    assert_eq!(
+        jar_tld.cookie_header_for_request("https://origin-a.com./", HttpMethod::Get, false),
+        Some("hostonly=1".to_owned())
+    );
+    assert_eq!(
+        jar_tld.cookie_header_for_request("https://origin-b.com./", HttpMethod::Get, false),
+        None
+    );
+
+    // 2. Plain-HTTP narrower-path shadowing of an existing HTTPS Secure cookie must be rejected.
+    let jar_path = CookieJar::new();
+    jar_path.store_from_response(
+        "https://example.com/",
+        &["sid=inert_https; Domain=example.com; Path=/; Secure"],
+    );
+    jar_path.store_from_response(
+        "http://example.com/admin/",
+        &["sid=inert_http; Path=/admin"],
+    );
+    assert_eq!(
+        jar_path.cookie_header_for_request(
+            "https://example.com/admin/panel",
+            HttpMethod::Get,
+            false
+        ),
+        Some("sid=inert_https".to_owned())
+    );
+
+    // 3. Plain-HTTP subdomain shadowing of an existing HTTPS Secure cookie must be rejected.
+    let jar_sub = CookieJar::new();
+    jar_sub.store_from_response(
+        "https://example.com/",
+        &["sid=inert_https; Domain=example.com; Path=/; Secure"],
+    );
+    jar_sub.store_from_response("http://sub.example.com/", &["sid=inert_http_sub; Path=/"]);
+    assert_eq!(
+        jar_sub.cookie_header_for_request("https://sub.example.com/", HttpMethod::Get, false),
+        Some("sid=inert_https".to_owned())
+    );
+
+    // 4. Plain-HTTP broader-domain / broader-path shadowing of a narrower HTTPS Secure cookie
+    // must also be rejected (bidirectional overlap).
+    let jar_broad = CookieJar::new();
+    jar_broad.store_from_response(
+        "https://sub.example.com/admin/",
+        &["sid=sub_https; Path=/admin; Secure"],
+    );
+    jar_broad.store_from_response(
+        "http://sub.example.com/",
+        &["sid=broad_http; Domain=example.com; Path=/"],
+    );
+    assert_eq!(
+        jar_broad.cookie_header_for_request(
+            "https://sub.example.com/admin/panel",
+            HttpMethod::Get,
+            false
+        ),
+        Some("sid=sub_https".to_owned())
+    );
+
+    // 5. Non-overlapping plain-HTTP cookies (different name, disjoint path, or sibling host)
+    // and legitimate HTTPS updates/expirations must still succeed.
+    jar_broad.store_from_response(
+        "http://sub.example.com/public/",
+        &["sid=public_http; Path=/public", "theme=light; Path=/admin"],
+    );
+    jar_broad.store_from_response(
+        "http://other.example.com/admin/",
+        &["sid=other_host_http; Path=/admin"],
+    );
+    assert_eq!(
+        jar_broad.cookie_header_for_request(
+            "http://sub.example.com/public/info",
+            HttpMethod::Get,
+            false
+        ),
+        Some("sid=public_http".to_owned())
+    );
+    assert_eq!(
+        jar_broad.cookie_header_for_request(
+            "http://other.example.com/admin/panel",
+            HttpMethod::Get,
+            false
+        ),
+        Some("sid=other_host_http".to_owned())
+    );
+    let admin_https = jar_broad
+        .cookie_header_for_request(
+            "https://sub.example.com/admin/panel",
+            HttpMethod::Get,
+            false,
+        )
+        .expect("Secure sid and non-overlapping theme cookies should be present");
+    assert!(admin_https.contains("sid=sub_https"));
+    assert!(admin_https.contains("theme=light"));
+    assert!(!admin_https.contains("public_http"));
+
+    // HTTPS response can update and expire the existing Secure cookie.
+    jar_broad.store_from_response(
+        "https://sub.example.com/admin/",
+        &["sid=rotated_https; Path=/admin; Secure"],
+    );
+    let rotated = jar_broad
+        .cookie_header_for_request(
+            "https://sub.example.com/admin/panel",
+            HttpMethod::Get,
+            false,
+        )
+        .expect("updated Secure cookie should be present");
+    assert!(rotated.contains("sid=rotated_https"));
+
+    jar_broad.store_from_response(
+        "https://sub.example.com/admin/",
+        &["sid=deleted; Path=/admin; Max-Age=0"],
+    );
+    assert_eq!(
+        jar_broad.cookie_header_for_request(
+            "https://sub.example.com/admin/panel",
+            HttpMethod::Get,
+            false
+        ),
+        Some("theme=light".to_owned())
+    );
+}
+
+#[test]
 fn multi_member_gzip_decodes_concatenated_streams_and_enforces_cumulative_limit() {
     let part1 = b"First gzip member payload. ";
     let part2 = b"Second gzip member payload! ";
@@ -1427,14 +1578,42 @@ fn policy_block_https_downgrades_and_allowed_schemes_control_fetcher_redirects()
         );
     }
 
-    // HTTPS-only policy rejects initial plaintext http:// requests with DisallowedScheme,
-    // even when allow_loopback_for_tests is enabled.
+    // HTTPS-only policy via `with_https_only(true)` rejects initial plaintext http:// requests
+    // AND every HTTPS -> HTTP redirect status code (301/302/303/307/308) before opening a socket,
+    // even if `block_https_downgrades` is false or `allowed_schemes` still contains `"http"`.
+    let https_only_policy = EngineNavigationPolicy::default().with_https_only(true);
+    assert!(https_only_policy.https_only);
+    assert!(!EngineNavigationPolicy::default().https_only);
+    assert!(EngineNavigationPolicy::default().is_scheme_allowed("http"));
+    assert!(!https_only_policy.is_scheme_allowed("http"));
+    assert!(https_only_policy.is_scheme_allowed("https"));
+    assert!(
+        https_only_policy
+            .validate_url("http://example.org/plain")
+            .is_err()
+    );
+    assert!(
+        https_only_policy
+            .validate_url("https://example.org/secure")
+            .is_ok()
+    );
+
     let https_only_fetcher = PureRustHttpFetcher::new()
         .with_allow_loopback_for_tests(true)
         .with_navigation_policy(EngineNavigationPolicy {
-            allowed_schemes: vec!["https".to_owned()],
-            ..EngineNavigationPolicy::default()
+            block_https_downgrades: false,
+            ..EngineNavigationPolicy::default().with_https_only(true)
         });
+    for status in [301u16, 302, 303, 307, 308] {
+        let err = https_only_fetcher
+            .validate_redirect_hop(&https_src, &http_dst, status, false)
+            .expect_err("https_only=true must reject HTTPS -> HTTP redirect");
+        assert!(
+            matches!(err, HttpFetchError::DisallowedScheme { .. }),
+            "expected DisallowedScheme for status {status}, got {err:?}"
+        );
+        assert!(!err.to_string().contains("DST"));
+    }
     for url in [
         "http://example.org/plain?token=SECRET",
         "http://127.0.0.1:8080/local?token=SECRET",

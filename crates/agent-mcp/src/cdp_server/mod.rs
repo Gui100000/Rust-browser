@@ -43,8 +43,9 @@ use crate::wasi_runtime::decode_base64_bounded;
 
 pub use sha1::{WEBSOCKET_GUID, compute_websocket_accept, sha1_digest};
 pub use ws_frame::{
-    WsFrame, WsOpcode, WsReadError, read_client_frame, read_client_message, write_server_close,
-    write_server_frame, write_server_pong, write_server_text,
+    DEFAULT_MAX_WS_FRAGMENTS, WsFrame, WsMessageReader, WsOpcode, WsReadError, read_client_frame,
+    read_client_message, write_server_close, write_server_frame, write_server_pong,
+    write_server_text,
 };
 
 /// Hard upper bound for inbound CDP WebSocket frame size (4 MiB).
@@ -618,6 +619,7 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
     let max_trust = config.effective_max_trust_level();
     let idle_timeout = config.effective_ws_idle_timeout();
     let mut last_activity = Instant::now();
+    let mut reader = WsMessageReader::new(max_frame_bytes);
 
     while !shutdown.load(Ordering::SeqCst) {
         let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
@@ -630,7 +632,7 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
             .max(Duration::from_millis(1));
         let _ = stream.set_read_timeout(Some(poll_slice));
 
-        match read_client_message(stream, max_frame_bytes) {
+        match reader.read_message(stream, shutdown) {
             Ok(frame) => {
                 last_activity = Instant::now();
                 match frame.opcode {
@@ -641,7 +643,8 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
                     }
                     WsOpcode::Pong => {}
                     WsOpcode::Close => {
-                        close_ws_gracefully(stream, 1000);
+                        let response_code = validate_client_close_payload(&frame.payload);
+                        close_ws_gracefully(stream, response_code);
                         break;
                     }
                     WsOpcode::Binary | WsOpcode::Continuation => {
@@ -649,12 +652,12 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
                         break;
                     }
                     WsOpcode::Text => {
-                        let reply = dispatch_cdp_text_frame(
-                            &frame.payload,
-                            target_tab,
-                            max_trust,
-                            orchestrator,
-                        );
+                        let Ok(text) = std::str::from_utf8(&frame.payload) else {
+                            close_ws_gracefully(stream, 1007);
+                            break;
+                        };
+                        let reply =
+                            dispatch_cdp_text_frame(text, target_tab, max_trust, orchestrator);
                         if write_server_text(stream, &reply).is_err() {
                             break;
                         }
@@ -670,7 +673,7 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
                 }
                 continue;
             }
-            Err(WsReadError::FrameTooLarge { .. }) => {
+            Err(WsReadError::FrameTooLarge { .. } | WsReadError::TooManyFragments { .. }) => {
                 close_ws_gracefully(stream, 1009);
                 break;
             }
@@ -682,7 +685,28 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
                 close_ws_gracefully(stream, 1002);
                 break;
             }
-            Err(_) => break,
+            Err(WsReadError::Shutdown | WsReadError::Eof | WsReadError::Io(_)) => break,
+        }
+    }
+}
+
+const fn is_valid_rfc6455_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999)
+}
+
+fn validate_client_close_payload(payload: &[u8]) -> u16 {
+    match payload.len() {
+        0 => 1000,
+        1 => 1002,
+        _ => {
+            let code = u16::from_be_bytes([payload[0], payload[1]]);
+            if !is_valid_rfc6455_close_code(code) {
+                return 1002;
+            }
+            if std::str::from_utf8(&payload[2..]).is_err() {
+                return 1007;
+            }
+            1000
         }
     }
 }
@@ -698,19 +722,11 @@ fn close_ws_gracefully(stream: &mut TcpStream, status_code: u16) {
 }
 
 fn dispatch_cdp_text_frame<E: WebEngineBackend>(
-    payload: &[u8],
+    text: &str,
     target_tab: Option<TabId>,
     max_trust: TrustLevel,
     orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
 ) -> String {
-    let Ok(text) = std::str::from_utf8(payload) else {
-        return encode_cdp_error(
-            0,
-            JSONRPC_PARSE_ERROR,
-            "CDP frame must be valid UTF-8",
-            None,
-        );
-    };
     let parsed: Value = match serde_json::from_str(text) {
         Ok(val) => val,
         Err(_) => {

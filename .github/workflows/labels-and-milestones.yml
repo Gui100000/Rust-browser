@@ -12,6 +12,9 @@ on:
       - ".github/release.yml"
       - ".github/dependabot.yml"
       - ".github/ISSUE_TEMPLATE/*.yml"
+      - ".github/workflows/issue-triage.yml"
+      - ".github/workflows/pr-automation.yml"
+      - ".github/workflows/pr-recovery.yml"
       - ".github/workflows/labels-and-milestones.yml"
   push:
     branches:
@@ -24,6 +27,9 @@ on:
       - ".github/release.yml"
       - ".github/dependabot.yml"
       - ".github/ISSUE_TEMPLATE/*.yml"
+      - ".github/workflows/issue-triage.yml"
+      - ".github/workflows/pr-automation.yml"
+      - ".github/workflows/pr-recovery.yml"
       - ".github/workflows/labels-and-milestones.yml"
   workflow_run:
     workflows:
@@ -183,8 +189,88 @@ jobs:
                       if isinstance(label_name, str):
                           referenced.setdefault(label_name, []).append(str(tmpl))
 
+          def add_referenced_label(label_name: str, source: str) -> None:
+              sources = referenced.setdefault(label_name, [])
+              if source not in sources:
+                  sources.append(source)
+
+          # Cross-check literal labels referenced in governance workflows.
+          issue_triage_path = Path(".github/workflows/issue-triage.yml")
+          if not issue_triage_path.is_file():
+              errors.append(f"Missing monitored workflow: {issue_triage_path}")
+          else:
+              triage_text = issue_triage_path.read_text(encoding="utf-8")
+              triage_labels = []
+              for pattern in (
+                  r'existingLabels\.has\(\s*["\']([^"\']+)["\']\s*\)',
+                  r'desired\.add\(\s*["\']([^"\']+)["\']\s*\)',
+                  r'\blabel\s*:\s*["\']([^"\']+)["\']',
+              ):
+                  triage_labels.extend(re.findall(pattern, triage_text))
+              if not triage_labels:
+                  errors.append(
+                      f"Failed to extract any literal labels from {issue_triage_path}; "
+                      "update the validator parser if workflow syntax changed."
+                  )
+              else:
+                  for label_name in triage_labels:
+                      add_referenced_label(label_name.strip(), str(issue_triage_path))
+
+          pr_automation_path = Path(".github/workflows/pr-automation.yml")
+          if not pr_automation_path.is_file():
+              errors.append(f"Missing monitored workflow: {pr_automation_path}")
+          else:
+              pr_auto_text = pr_automation_path.read_text(encoding="utf-8")
+              pr_auto_labels = []
+              for pattern in (
+                  r'contains\(\s*github\.event\.pull_request\.labels\.\*\.name\s*,\s*["\']([^"\']+)["\']\s*\)',
+                  r'github\.event\.pull_request\.label\.name\s*==\s*["\']([^"\']+)["\']',
+              ):
+                  pr_auto_labels.extend(re.findall(pattern, pr_auto_text))
+              if not pr_auto_labels:
+                  errors.append(
+                      f"Failed to extract any literal labels from {pr_automation_path}; "
+                      "update the validator parser if workflow syntax changed."
+                  )
+              else:
+                  for label_name in pr_auto_labels:
+                      add_referenced_label(label_name.strip(), str(pr_automation_path))
+
+          pr_recovery_path = Path(".github/workflows/pr-recovery.yml")
+          if not pr_recovery_path.is_file():
+              errors.append(f"Missing monitored workflow: {pr_recovery_path}")
+          else:
+              try:
+                  pr_recovery_data = load_yaml(pr_recovery_path)
+              except Exception as exc:
+                  errors.append(f"Failed to parse YAML in {pr_recovery_path}: {exc}")
+                  pr_recovery_data = None
+
+              pr_recovery_labels = []
+              if isinstance(pr_recovery_data, dict):
+                  on_cfg = pr_recovery_data.get("on")
+                  if on_cfg is None:
+                      on_cfg = pr_recovery_data.get(True)
+                  if on_cfg is None:
+                      on_cfg = pr_recovery_data.get("true")
+                  wd_cfg = on_cfg.get("workflow_dispatch", {}) if isinstance(on_cfg, dict) else {}
+                  inputs_cfg = wd_cfg.get("inputs", {}) if isinstance(wd_cfg, dict) else {}
+                  label_input = inputs_cfg.get("label", {}) if isinstance(inputs_cfg, dict) else {}
+                  default_label = label_input.get("default") if isinstance(label_input, dict) else None
+                  if isinstance(default_label, str) and default_label.strip():
+                      pr_recovery_labels.append(default_label.strip())
+
+              if not pr_recovery_labels:
+                  errors.append(
+                      f"Failed to extract any literal labels from {pr_recovery_path}; "
+                      "update the validator parser if workflow syntax changed."
+                  )
+              else:
+                  for label_name in pr_recovery_labels:
+                      add_referenced_label(label_name, str(pr_recovery_path))
+
           for ref_label, sources in sorted(referenced.items()):
-              if ref_label.lower() not in defined_labels_lower:
+              if ref_label.strip().lower() not in defined_labels_lower:
                   errors.append(
                       f"Label {ref_label!r} referenced in {', '.join(sources)} is missing from {labels_path}."
                   )

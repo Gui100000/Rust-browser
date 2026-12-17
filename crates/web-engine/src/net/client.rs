@@ -369,7 +369,7 @@ fn check_cancelled(
 
 impl PureRustHttpFetcher {
     /// Creates a new [`PureRustHttpFetcher`] with fail-closed SSRF policy and default security
-    /// limits (`max_redirects = 5`, `max_body_bytes = 10 MiB`, strict timeouts).
+    /// limits (`max_redirects = 10`, `max_body_bytes = 10 MiB`, strict timeouts).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -863,7 +863,14 @@ impl PureRustHttpFetcher {
 
             if is_redirect_status(status_code) {
                 check_cancelled(cancellation, &current.redacted())?;
-                let Some(location) = response_headers.get("location") else {
+                // Prefer the first raw `location` header so duplicate Location headers from
+                // intermediate proxies are never comma-folded into an invalid URL.
+                let location = raw_headers
+                    .iter()
+                    .find(|(k, _)| k == "location")
+                    .map(|(_, v)| v.as_str())
+                    .or_else(|| response_headers.get("location").map(String::as_str));
+                let Some(location) = location else {
                     return Err(HttpFetchError::InvalidRedirect {
                         redacted_url: current.redacted(),
                         reason: format!("HTTP {status_code} redirect missing Location header"),

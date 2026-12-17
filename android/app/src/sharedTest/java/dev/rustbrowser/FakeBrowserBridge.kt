@@ -60,6 +60,9 @@ internal class FakeBrowserBridge : BrowserBridge {
     val reloadedTabIds = CopyOnWriteArrayList<Long>()
     val switchedTabIds = CopyOnWriteArrayList<Long>()
     val closedTabIds = CopyOnWriteArrayList<Long>()
+    val hotSwapModeCalls = CopyOnWriteArrayList<Int>()
+    var currentExecutionMode: Int = BrowserFfiBridge.MODE_GUI
+        private set
     var emergencyStopCallCount: Int = 0
         private set
 
@@ -87,7 +90,23 @@ internal class FakeBrowserBridge : BrowserBridge {
         destroy()
     }
 
-    override fun hotSwapMode(executionMode: Int): Int = BrowserFfiBridge.FFI_OK
+    override fun hotSwapMode(executionMode: Int): Int = synchronized(lock) {
+        if (!initialized) return BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        if (executionMode != BrowserFfiBridge.MODE_HEADLESS &&
+            executionMode != BrowserFfiBridge.MODE_GUI
+        ) {
+            return BrowserFfiBridge.FFI_ERR_INVALID_ARGUMENT
+        }
+        currentExecutionMode = executionMode
+        hotSwapModeCalls.add(executionMode)
+        if (executionMode == BrowserFfiBridge.MODE_HEADLESS) {
+            handoffModeCode = BrowserFfiBridge.HANDOFF_AI_AGENT
+            emergencyStopTriggered = false
+        } else {
+            handoffModeCode = BrowserFfiBridge.HANDOFF_HUMAN
+        }
+        BrowserFfiBridge.FFI_OK
+    }
 
     override fun updateViewportGeometryJson(
         width: Int,
@@ -251,6 +270,7 @@ internal class FakeBrowserBridge : BrowserBridge {
     override fun emergencyStop(): Int = synchronized(lock) {
         emergencyStopCallCount++
         emergencyStopTriggered = true
+        currentExecutionMode = BrowserFfiBridge.MODE_GUI
         handoffModeCode = BrowserFfiBridge.HANDOFF_HUMAN
         BrowserFfiBridge.FFI_OK
     }

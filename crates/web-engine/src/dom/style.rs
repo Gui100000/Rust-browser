@@ -76,6 +76,39 @@ impl CssDisplay {
     }
 }
 
+/// CSS `position` computed value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CssPosition {
+    /// Normal document flow (`static`).
+    #[default]
+    Static,
+    /// Positioned relative to normal flow (`relative`), establishing a containing block for
+    /// absolutely positioned descendants.
+    Relative,
+    /// Removed from normal flow and positioned relative to nearest positioned ancestor (`absolute`).
+    Absolute,
+    /// Removed from normal flow and positioned relative to the viewport (`fixed`).
+    Fixed,
+    /// Hybrid relative/fixed positioning (`sticky`).
+    Sticky,
+}
+
+impl CssPosition {
+    /// Parses a CSS `position` property value.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "static" => Some(Self::Static),
+            "relative" => Some(Self::Relative),
+            "absolute" => Some(Self::Absolute),
+            "fixed" => Some(Self::Fixed),
+            "sticky" => Some(Self::Sticky),
+            _ => None,
+        }
+    }
+}
+
 /// CSS `text-align` computed value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -235,6 +268,57 @@ pub struct ComputedStyle {
     /// Computed `opacity` (`0.0..=1.0`, default `1.0`), not inherited.
     #[serde(default = "default_opacity")]
     pub opacity: f32,
+    /// Computed CSS `position` mode (`static` by default), not inherited.
+    #[serde(default)]
+    pub position: CssPosition,
+    /// Explicit CSS `top` inset offset in logical pixels, if specified.
+    #[serde(default)]
+    pub top_px: Option<f32>,
+    /// Explicit CSS `right` inset offset in logical pixels, if specified.
+    #[serde(default)]
+    pub right_px: Option<f32>,
+    /// Explicit CSS `bottom` inset offset in logical pixels, if specified.
+    #[serde(default)]
+    pub bottom_px: Option<f32>,
+    /// Explicit CSS `left` inset offset in logical pixels, if specified.
+    #[serde(default)]
+    pub left_px: Option<f32>,
+    /// Computed `gap` shorthand fallback in logical pixels (for flex/grid containers).
+    #[serde(default)]
+    pub gap_px: f32,
+    /// Explicit computed `row-gap` in logical pixels, if specified.
+    #[serde(default)]
+    pub row_gap_px: Option<f32>,
+    /// Explicit computed `column-gap` in logical pixels, if specified.
+    #[serde(default)]
+    pub column_gap_px: Option<f32>,
+    /// Raw computed `grid-template-columns` value, if specified.
+    #[serde(default)]
+    pub grid_template_columns: Option<String>,
+    /// Explicit computed `padding-top` in logical pixels, overriding `padding_px` when set.
+    #[serde(default)]
+    pub padding_top_px: Option<f32>,
+    /// Explicit computed `padding-right` in logical pixels, overriding `padding_px` when set.
+    #[serde(default)]
+    pub padding_right_px: Option<f32>,
+    /// Explicit computed `padding-bottom` in logical pixels, overriding `padding_px` when set.
+    #[serde(default)]
+    pub padding_bottom_px: Option<f32>,
+    /// Explicit computed `padding-left` in logical pixels, overriding `padding_px` when set.
+    #[serde(default)]
+    pub padding_left_px: Option<f32>,
+    /// Explicit computed `margin-top` in logical pixels, overriding `margin_px` when set.
+    #[serde(default)]
+    pub margin_top_px: Option<f32>,
+    /// Explicit computed `margin-right` in logical pixels, overriding `margin_px` when set.
+    #[serde(default)]
+    pub margin_right_px: Option<f32>,
+    /// Explicit computed `margin-bottom` in logical pixels, overriding `margin_px` when set.
+    #[serde(default)]
+    pub margin_bottom_px: Option<f32>,
+    /// Explicit computed `margin-left` in logical pixels, overriding `margin_px` when set.
+    #[serde(default)]
+    pub margin_left_px: Option<f32>,
 }
 
 impl Default for ComputedStyle {
@@ -258,11 +342,88 @@ impl Default for ComputedStyle {
             font_weight: DEFAULT_FONT_WEIGHT,
             text_align: CssTextAlign::Left,
             opacity: DEFAULT_OPACITY,
+            position: CssPosition::Static,
+            top_px: None,
+            right_px: None,
+            bottom_px: None,
+            left_px: None,
+            gap_px: 0.0,
+            row_gap_px: None,
+            column_gap_px: None,
+            grid_template_columns: None,
+            padding_top_px: None,
+            padding_right_px: None,
+            padding_bottom_px: None,
+            padding_left_px: None,
+            margin_top_px: None,
+            margin_right_px: None,
+            margin_bottom_px: None,
+            margin_left_px: None,
         }
     }
 }
 
 impl ComputedStyle {
+    /// Returns effective `(top, right, bottom, left)` padding in logical CSS pixels.
+    #[must_use]
+    pub fn effective_padding_sides(&self) -> (f32, f32, f32, f32) {
+        let base = if self.padding_px.is_finite() && self.padding_px > 0.0 {
+            self.padding_px
+        } else {
+            0.0
+        };
+        let pick = |opt: Option<f32>| opt.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(base);
+        (
+            pick(self.padding_top_px),
+            pick(self.padding_right_px),
+            pick(self.padding_bottom_px),
+            pick(self.padding_left_px),
+        )
+    }
+
+    /// Returns effective `(top, right, bottom, left)` margin in logical CSS pixels.
+    #[must_use]
+    pub fn effective_margin_sides(&self) -> (f32, f32, f32, f32) {
+        let base = if self.margin_px.is_finite() && self.margin_px > 0.0 {
+            self.margin_px
+        } else {
+            0.0
+        };
+        let pick = |opt: Option<f32>| opt.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(base);
+        (
+            pick(self.margin_top_px),
+            pick(self.margin_right_px),
+            pick(self.margin_bottom_px),
+            pick(self.margin_left_px),
+        )
+    }
+
+    /// Returns the effective `row-gap` in logical CSS pixels (clamped non-negative).
+    #[must_use]
+    pub fn effective_row_gap(&self) -> f32 {
+        let base = if self.gap_px.is_finite() && self.gap_px > 0.0 {
+            self.gap_px
+        } else {
+            0.0
+        };
+        self.row_gap_px
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(base)
+    }
+
+    /// Returns the effective `column-gap` in logical CSS pixels (clamped non-negative).
+    #[must_use]
+    pub fn effective_column_gap(&self) -> f32 {
+        let base = if self.gap_px.is_finite() && self.gap_px > 0.0 {
+            self.gap_px
+        } else {
+            0.0
+        };
+        self.column_gap_px
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(base)
+    }
+
     /// Extracts the lightweight [`NodeVisualStyle`] snapshot used by screenshot renderers.
     #[must_use]
     pub const fn visual_style(&self) -> NodeVisualStyle {

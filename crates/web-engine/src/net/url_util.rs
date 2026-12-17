@@ -238,7 +238,8 @@ impl ParsedHttpUrl {
 
         // Root-relative path (`/new/path`).
         if loc.starts_with('/') {
-            return Self::parse(&format!("{origin}{loc}"));
+            let normalized = normalize_target_dot_segments(loc);
+            return Self::parse(&format!("{origin}{normalized}"));
         }
 
         // Query-only relative reference (`?foo=bar`).
@@ -250,7 +251,7 @@ impl ParsedHttpUrl {
             return Self::parse(&format!("{origin}{base_path}{loc}"));
         }
 
-        // Directory-relative reference (`next.html`).
+        // Directory-relative reference (`next.html`, `./a`, `../b`).
         let base_path = match self.request_target.find('?') {
             Some(idx) => &self.request_target[..idx],
             None => self.request_target.as_str(),
@@ -259,8 +260,39 @@ impl ParsedHttpUrl {
             Some(idx) => &base_path[..=idx],
             None => "/",
         };
-        Self::parse(&format!("{origin}{dir}{loc}"))
+        let merged = format!("{dir}{loc}");
+        let normalized = normalize_target_dot_segments(&merged);
+        Self::parse(&format!("{origin}{normalized}"))
     }
+}
+
+/// Normalizes `.` and `..` path segments in a request target while preserving any `?query` and
+/// `#fragment` suffix per RFC 3986 §5.2.4.
+fn normalize_target_dot_segments(target: &str) -> String {
+    let split_idx = target.find(['?', '#']).unwrap_or(target.len());
+    let path = &target[..split_idx];
+    let suffix = &target[split_idx..];
+
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+
+    let mut out = String::with_capacity(target.len());
+    out.push('/');
+    out.push_str(&segments.join("/"));
+    if trailing_slash && !segments.is_empty() && !out.ends_with('/') {
+        out.push('/');
+    }
+    out.push_str(suffix);
+    out
 }
 
 fn parse_authority(

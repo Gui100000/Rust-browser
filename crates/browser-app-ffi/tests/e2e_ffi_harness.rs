@@ -17,10 +17,13 @@
 //! All `unsafe` blocks are strictly confined to direct `extern "C"` boundary invocations and
 //! matching FFI buffer/string deallocation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::slice;
+use std::sync::{Arc, Mutex};
+
+use browser_app::{HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata};
 
 use browser_app_ffi::{
     BROWSER_APP_HANDOFF_AI_AGENT, BROWSER_APP_HANDOFF_HUMAN, BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN,
@@ -680,11 +683,102 @@ fn e2e_ffi_exports_rgba_frame_and_assistive_semantic_snapshot_across_viewports()
 }
 
 // ---------------------------------------------------------------------------
-// 5. Priority #3 Real-Device Bug Reproducer (Encoded as #[ignore])
+// 5. Priority #3 Real-Device Bug Fix: Touch Hit-Testing & Link Activation
 // ---------------------------------------------------------------------------
 
+struct MockE2eFetcher {
+    routes: Mutex<BTreeMap<String, String>>,
+}
+
+impl MockE2eFetcher {
+    fn new() -> Self {
+        Self {
+            routes: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn set_html(&self, url: &str, html: &str) {
+        self.routes
+            .lock()
+            .expect("routes lock")
+            .insert(url.to_owned(), html.to_owned());
+    }
+}
+
+impl HttpFetcher for MockE2eFetcher {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        let html = self
+            .routes
+            .lock()
+            .expect("routes lock")
+            .get(&request.url)
+            .cloned()
+            .unwrap_or_else(|| {
+                format!(
+                    "<html><head><title>Fetched</title></head><body><h1>{}</h1></body></html>",
+                    request.url
+                )
+            });
+        Ok(HttpResponse {
+            metadata: HttpResponseMetadata {
+                final_url: request.url.clone(),
+                status_code: 200,
+                content_type: Some("text/html; charset=utf-8".to_owned()),
+                content_language: None,
+                x_robots_tag: None,
+                tdm_reservation: None,
+                tdm_policy: None,
+                headers: BTreeMap::new(),
+                raw_headers: Vec::new(),
+            },
+            body: html.into_bytes(),
+        })
+    }
+}
+
+fn find_link_viewport_center(app: &FfiAppGuard, label_substring: &str) -> (f32, f32) {
+    let mut a11y_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe { browser_app_accessibility_snapshot_json(app.as_ptr(), &mut a11y_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let a11y_json = take_ffi_json(a11y_ptr);
+    let parsed: AccessibilitySnapshot =
+        serde_json::from_value(a11y_json).expect("accessibility snapshot must deserialize cleanly");
+    let subtree = parsed
+        .viewport_subtree
+        .as_ref()
+        .expect("viewport accessibility subtree must be mounted");
+    let node = subtree
+        .nodes
+        .values()
+        .find(|n| n.role == browser_ui::ViewportNodeRole::Link && n.name.contains(label_substring))
+        .unwrap_or_else(|| panic!("expected rendered link containing '{label_substring}'"));
+    let bounds = node
+        .viewport_bounds
+        .expect("rendered link must have viewport_bounds");
+    (
+        bounds.x + bounds.width * 0.5,
+        bounds.y + bounds.height * 0.5,
+    )
+}
+
+fn active_tab_url(app: &FfiAppGuard) -> String {
+    let mut active_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe { browser_app_active_tab_json(app.as_ptr(), &mut active_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let meta = take_ffi_json(active_ptr);
+    meta["active_tab"]["url"]
+        .as_str()
+        .expect("active_tab.url must be a string")
+        .to_owned()
+}
+
 #[test]
-#[ignore = "Priority #3 bug: tapping a web-content hyperlink inside the viewport via browser_app_dispatch_touch_tap does not yet hit-test and navigate the active tab"]
 fn priority3_ffi_viewport_content_touch_tap_navigates_clicked_link() {
     let mut app = FfiAppGuard::create(
         BROWSER_APP_HOST_ANDROID,
@@ -693,6 +787,24 @@ fn priority3_ffi_viewport_content_touch_tap_navigates_clicked_link() {
         844,
         3.0,
     );
+
+    let fetcher = Arc::new(MockE2eFetcher::new());
+    fetcher.set_html(
+        "https://docs.e2e-harness.invalid/guide",
+        "<html><head><title>Destination Guide</title></head><body><h1>Destination Guide</h1></body></html>",
+    );
+    // SAFETY: `app.as_mut_ptr()` is a live, exclusively owned handle created above.
+    unsafe {
+        let handle = &mut *app.as_mut_ptr();
+        handle.with_http_fetcher_for_testing(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        handle.load_html_for_testing(
+            "https://start.e2e-harness.invalid/home",
+            "<html><head><title>Home</title></head><body>\
+             <h1>Welcome</h1>\
+             <p><a href=\"https://docs.e2e-harness.invalid/guide\">Open Destination Guide</a></p>\
+             </body></html>",
+        );
+    }
 
     let mut geom_ptr: *mut c_char = ptr::null_mut();
     // SAFETY: Valid handle and writable output pointer.
@@ -713,19 +825,263 @@ fn priority3_ffi_viewport_content_touch_tap_navigates_clicked_link() {
         },
         FfiStatus::Ok as i32
     );
-    let geom = take_ffi_json(geom_ptr);
-    let (vx, vy) = rect_center(&geom["layout"]["viewport_rect"]);
+    let _geom = take_ffi_json(geom_ptr);
+
+    let (lx, ly) = find_link_viewport_center(&app, "Open Destination Guide");
 
     let mut outcome_ptr: *mut c_char = ptr::null_mut();
     // SAFETY: Valid handle and writable output pointer.
     assert_eq!(
-        unsafe { browser_app_dispatch_touch_tap(app.as_mut_ptr(), vx, vy, 1, &mut outcome_ptr) },
+        unsafe { browser_app_dispatch_touch_tap(app.as_mut_ptr(), lx, ly, 1, &mut outcome_ptr) },
         FfiStatus::Ok as i32
     );
     let outcome = take_ffi_json(outcome_ptr);
     assert_eq!(
         outcome["consumed"], true,
-        "tapping an interactive web-viewport element should be consumed and trigger web-engine hit-test navigation"
+        "tapping an interactive web-viewport link must be consumed and trigger web-engine hit-test navigation"
+    );
+    assert_eq!(
+        outcome["emergency_stop_triggered"], false,
+        "tapping a webpage link must never trigger phantom Emergency Stop"
+    );
+    assert_eq!(
+        active_tab_url(&app),
+        "https://docs.e2e-harness.invalid/guide",
+        "tapping the rendered <a href> must navigate the active tab to the link target URL"
+    );
+
+    app.destroy_explicit();
+}
+
+#[test]
+fn priority3_mobile_ffi_viewport_taps_do_not_trigger_phantom_emergency_stop_or_sidebar() {
+    let mut app = FfiAppGuard::create(
+        BROWSER_APP_HOST_ANDROID,
+        BROWSER_APP_MODE_GUI,
+        390,
+        844,
+        3.0,
+    );
+
+    let fetcher = Arc::new(MockE2eFetcher::new());
+    fetcher.set_html(
+        "https://sidebar-overlap.e2e-harness.invalid/clicked",
+        "<html><head><title>Clicked</title></head><body><h1>Clicked</h1></body></html>",
+    );
+    // SAFETY: `app.as_mut_ptr()` is a live, exclusively owned handle created above.
+    unsafe {
+        (*app.as_mut_ptr())
+            .with_http_fetcher_for_testing(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+    }
+
+    // 1) Portrait: tap exact center of Rust layout's `emergency_stop_rect` on Android.
+    let mut geom_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe {
+            browser_app_update_viewport_geometry_json(
+                app.as_mut_ptr(),
+                390,
+                844,
+                3.0,
+                24,
+                0,
+                24,
+                0,
+                BROWSER_APP_ORIENTATION_PORTRAIT,
+                &mut geom_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let portrait = take_ffi_json(geom_ptr);
+    let (es_x, es_y) = rect_center(&portrait["layout"]["emergency_stop_rect"]);
+
+    let mut outcome_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe {
+            browser_app_dispatch_touch_tap(app.as_mut_ptr(), es_x, es_y, 1, &mut outcome_ptr)
+        },
+        FfiStatus::Ok as i32
+    );
+    let es_outcome = take_ffi_json(outcome_ptr);
+    assert_eq!(
+        es_outcome["emergency_stop_triggered"], false,
+        "Android viewport tap overlapping phantom Rust emergency_stop_rect must not trigger Emergency Stop"
+    );
+    assert_eq!(es_outcome["consumed"], false);
+
+    let mut handoff_mode: u32 = 99;
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe { browser_app_handoff_mode(app.as_ptr(), &mut handoff_mode) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(handoff_mode, BROWSER_APP_HANDOFF_HUMAN);
+
+    // 2) Open a second tab and switch to Landscape (where `sidebar_visible == true` in desktop/tablet
+    // layout). Verify tapping inside `tab_sidebar_rect` on Android hits the webpage link rather
+    // than switching tabs in phantom Rust desktop sidebar chrome.
+    let tab2_url = CString::new("https://sidebar-overlap.e2e-harness.invalid/start").expect("cstr");
+    let mut tab2_id: u64 = 0;
+    // SAFETY: Valid handle, UTF-8 URL, and writable tab_id pointer.
+    assert_eq!(
+        unsafe { browser_app_open_tab(app.as_mut_ptr(), tab2_url.as_ptr(), &mut tab2_id) },
+        FfiStatus::Ok as i32
+    );
+
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe {
+            browser_app_update_viewport_geometry_json(
+                app.as_mut_ptr(),
+                390,
+                844,
+                3.0,
+                0,
+                24,
+                0,
+                24,
+                BROWSER_APP_ORIENTATION_LANDSCAPE,
+                &mut geom_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let landscape = take_ffi_json(geom_ptr);
+    assert_eq!(landscape["sidebar_visible"], true);
+
+    // Load a page whose link sits on the left side (inside the phantom Rust `tab_sidebar_rect`).
+    // SAFETY: `app.as_mut_ptr()` is a live, exclusively owned handle created above.
+    unsafe {
+        (*app.as_mut_ptr()).load_html_for_testing(
+            "https://sidebar-overlap.e2e-harness.invalid/start",
+            "<html><head><title>Landscape Page</title></head><body>\
+             <a href=\"https://sidebar-overlap.e2e-harness.invalid/clicked\">Left Link</a>\
+             </body></html>",
+        );
+    }
+
+    let (lx, ly) = find_link_viewport_center(&app, "Left Link");
+    let sidebar = &landscape["layout"]["tab_sidebar_rect"];
+    let sidebar_right =
+        (sidebar["x"].as_f64().expect("sx") + sidebar["width"].as_f64().expect("sw")) as f32;
+    assert!(
+        lx < sidebar_right,
+        "test link x={lx} should lie within phantom sidebar width={sidebar_right}"
+    );
+
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe { browser_app_dispatch_touch_tap(app.as_mut_ptr(), lx, ly, 1, &mut outcome_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let link_outcome = take_ffi_json(outcome_ptr);
+    assert_eq!(link_outcome["consumed"], true);
+    assert_eq!(link_outcome["emergency_stop_triggered"], false);
+    assert_eq!(
+        active_tab_url(&app),
+        "https://sidebar-overlap.e2e-harness.invalid/clicked",
+        "Android landscape tap on left-aligned link must navigate instead of hitting phantom Rust sidebar"
+    );
+
+    app.destroy_explicit();
+}
+
+#[test]
+fn priority3_ffi_scrolled_and_zoomed_link_taps_navigate_to_expected_url() {
+    let mut app = FfiAppGuard::create(
+        BROWSER_APP_HOST_ANDROID,
+        BROWSER_APP_MODE_GUI,
+        390,
+        400,
+        3.0,
+    );
+
+    let fetcher = Arc::new(MockE2eFetcher::new());
+    fetcher.set_html(
+        "https://scroll.e2e-harness.invalid/deep/target",
+        "<html><head><title>Deep Target</title></head><body><h1>Deep Target Reached</h1></body></html>",
+    );
+
+    let mut body = String::from("<html><head><title>Tall Page</title></head><body>");
+    for idx in 1..=18 {
+        body.push_str(&format!(
+            "<p>Filler paragraph number {idx} pushing the target link below the initial viewport fold.</p>"
+        ));
+    }
+    body.push_str("<p><a href=\"/deep/target\">Scrollable Relative Target Link</a></p>");
+    body.push_str("</body></html>");
+
+    // SAFETY: `app.as_mut_ptr()` is a live, exclusively owned handle created above.
+    unsafe {
+        let handle = &mut *app.as_mut_ptr();
+        handle.with_http_fetcher_for_testing(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        handle.load_html_for_testing("https://scroll.e2e-harness.invalid/articles/long", &body);
+    }
+
+    // Apply zoom (1.5x) and scroll down so the deep link moves into the visible viewport.
+    let mut applied_zoom: f32 = 0.0;
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(app.as_mut_ptr(), 1.5, &mut applied_zoom) },
+        FfiStatus::Ok as i32
+    );
+    assert!((applied_zoom - 1.5).abs() < 0.01);
+
+    let (_, initial_link_y) = find_link_viewport_center(&app, "Scrollable Relative Target Link");
+    assert!(
+        initial_link_y > 400.0,
+        "link should initially be below the 400px fold (got y={initial_link_y})"
+    );
+
+    let desired_scroll_y = (initial_link_y - 180.0).max(0.0);
+    let mut scroll_x: f32 = 0.0;
+    let mut scroll_y: f32 = 0.0;
+    // SAFETY: Valid handle and writable output pointers.
+    assert_eq!(
+        unsafe {
+            browser_app_scroll_viewport(
+                app.as_mut_ptr(),
+                0.0,
+                desired_scroll_y,
+                &mut scroll_x,
+                &mut scroll_y,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(scroll_y > 0.0, "viewport should have scrolled down");
+
+    let (scrolled_lx, scrolled_ly) =
+        find_link_viewport_center(&app, "Scrollable Relative Target Link");
+    assert!(
+        (0.0..=390.0).contains(&scrolled_lx) && (0.0..=400.0).contains(&scrolled_ly),
+        "scrolled & zoomed link ({scrolled_lx}, {scrolled_ly}) must be inside visible 390x400 viewport"
+    );
+
+    let mut outcome_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: Valid handle and writable output pointer.
+    assert_eq!(
+        unsafe {
+            browser_app_dispatch_touch_tap(
+                app.as_mut_ptr(),
+                scrolled_lx,
+                scrolled_ly,
+                1,
+                &mut outcome_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let outcome = take_ffi_json(outcome_ptr);
+    assert_eq!(outcome["consumed"], true);
+    assert_eq!(outcome["emergency_stop_triggered"], false);
+    assert_eq!(
+        active_tab_url(&app),
+        "https://scroll.e2e-harness.invalid/deep/target",
+        "scrolled & zoomed relative <a href=\"/deep/target\"> tap must resolve and navigate cleanly"
     );
 
     app.destroy_explicit();

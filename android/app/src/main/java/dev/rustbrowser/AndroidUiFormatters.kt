@@ -21,6 +21,9 @@ internal const val BOTTOM_BAR_MIN_TOUCH_DP = 48
 internal const val BOTTOM_BAR_HORIZONTAL_PADDING_DP = 6
 internal const val BOTTOM_BAR_ITEM_GAP_DP = 4
 
+internal const val DEFAULT_ANDROID_HOME_URL = "https://www.google.com"
+internal const val TAB_COUNTER_OVERFLOW_THRESHOLD = 99
+
 internal const val STARTUP_ENGINE_ERROR_MESSAGE =
     "Unable to start the browser. Please close and reopen the app."
 
@@ -104,6 +107,29 @@ internal fun formatTabSwitcherLabel(
 
 private fun isMeaningfulTabText(value: String): Boolean =
     value.isNotEmpty() && !value.equals("about:blank", ignoreCase = true)
+
+/**
+ * Formats the bottom-bar tab counter pill label so single-digit, multi-digit (`10`, `11`, `25`),
+ * and 100+ (`99+`) tab counts stay readable without truncating to `Tab (...)`.
+ */
+internal fun formatTabCounterLabel(tabCount: Long): String {
+    val safeCount = tabCount.coerceAtLeast(0L)
+    val countText = if (safeCount > TAB_COUNTER_OVERFLOW_THRESHOLD) {
+        "${TAB_COUNTER_OVERFLOW_THRESHOLD}+"
+    } else {
+        safeCount.toString()
+    }
+    return "Tabs ($countText)"
+}
+
+/**
+ * Formats a TalkBack-friendly content description for the tab switcher button.
+ */
+internal fun formatTabCounterContentDescription(tabCount: Long): String {
+    val safeCount = tabCount.coerceAtLeast(0L)
+    val unit = if (safeCount == 1L) "open tab" else "open tabs"
+    return "Open tab switcher, $safeCount $unit"
+}
 
 /**
  * Computes logical `dp` button widths for the 5-button bottom navigation bar:

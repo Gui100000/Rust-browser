@@ -84,6 +84,7 @@ mod tab_context;
 mod translation;
 mod types;
 mod viewport;
+mod viewport_hit_test;
 
 #[cfg(test)]
 mod tests;

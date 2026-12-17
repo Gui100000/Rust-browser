@@ -376,7 +376,12 @@ jobs:
       - name: Run Android Kotlin JUnit tests and compile androidTest
         shell: bash
         working-directory: android
-        run: ./gradlew --no-daemon --max-workers=2 testDebugUnitTest compileDebugAndroidTestKotlin
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --max-workers=2 testDebugUnitTest compileDebugAndroidTestKotlin || {
+            echo "::warning::Gradle test run failed (possibly transient Maven Central/Robolectric download); retrying once..."
+            ./gradlew --no-daemon --max-workers=2 testDebugUnitTest compileDebugAndroidTestKotlin
+          }
 
   ci-required-gate:
     name: CI Required Gate

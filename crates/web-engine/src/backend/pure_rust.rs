@@ -10,7 +10,10 @@ use crate::dom::{
 };
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
-use crate::net::{FetchedPageMetadata, HttpFetcher, origin_robots_txt_url, redact_url_for_error};
+use crate::net::{
+    FetchCancellation, FetchedPageMetadata, HttpFetchError, HttpFetcher, origin_robots_txt_url,
+    redact_url_for_error,
+};
 use crate::recorder::{
     CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecorder, ViewportRecording,
 };
@@ -43,6 +46,58 @@ struct GranularCaptureCacheKey {
     geometry: ResolvedCaptureGeometry,
     include_set_of_mark: bool,
     semantic_root_hash: u64,
+}
+
+fn validate_network_target(
+    policy: &EngineNavigationPolicy,
+    url: &str,
+) -> Result<String, EngineError> {
+    match policy.validate_url(url)? {
+        ValidatedTarget::Network(net_url) => Ok(net_url),
+        ValidatedTarget::AboutBlank | ValidatedTarget::LocalFile { .. } => {
+            Err(EngineError::NavigationFailed {
+                url: "<redacted>".to_owned(),
+                reason: "fetch_and_load_url only accepts http:// and https:// URLs".to_owned(),
+            })
+        }
+    }
+}
+
+fn validate_post_redirect_target(
+    policy: &EngineNavigationPolicy,
+    requested_url: &str,
+    final_url: &str,
+) -> Result<String, EngineError> {
+    let validated_final_url = match policy.validate_url(final_url)? {
+        ValidatedTarget::Network(net_url) => net_url,
+        ValidatedTarget::AboutBlank | ValidatedTarget::LocalFile { .. } => {
+            return Err(EngineError::NavigationFailed {
+                url: redact_url_for_error(final_url),
+                reason: "redirect final_url must remain an allowed http:// or https:// URL"
+                    .to_owned(),
+            });
+        }
+    };
+    if policy.block_https_downgrades
+        && requested_url.len() >= 8
+        && requested_url[..8].eq_ignore_ascii_case("https://")
+        && validated_final_url.len() >= 7
+        && validated_final_url[..7].eq_ignore_ascii_case("http://")
+    {
+        return Err(EngineError::NavigationFailed {
+            url: redact_url_for_error(&validated_final_url),
+            reason: "HTTPS-to-HTTP downgrade redirect is blocked by navigation policy".to_owned(),
+        });
+    }
+    Ok(validated_final_url)
+}
+
+fn cancelled_navigation_error(url: &str) -> EngineError {
+    let redacted_url = redact_url_for_error(url);
+    EngineError::NavigationFailed {
+        url: redacted_url.clone(),
+        reason: HttpFetchError::Cancelled { redacted_url }.to_string(),
+    }
 }
 
 /// Concrete 100% Pure-Rust [`WebEngineBackend`] combining `html5ever` DOM/CSS parsing,
@@ -192,22 +247,10 @@ impl PureRustWebEngine {
         self.last_page_metadata.as_ref()
     }
 
-    /// Fetches `url` via the configured [`HttpFetcher`], loads the HTML response through the full
-    /// `html5ever` + CSS `@media` + `taffy` + [`SemanticGraph`] pipeline, and surfaces
-    /// `robots.txt`, `X-Robots-Tag`, `TDM-Reservation`, and content headers as
-    /// [`FetchedPageMetadata`].
-    pub fn fetch_and_load_url(&mut self, url: &str) -> Result<FetchedPageMetadata, EngineError> {
-        let target = self.navigation_policy.validate_url(url)?;
-        let validated_url = match target {
-            ValidatedTarget::Network(net_url) => net_url,
-            ValidatedTarget::AboutBlank | ValidatedTarget::LocalFile { .. } => {
-                return Err(EngineError::NavigationFailed {
-                    url: "<redacted>".to_owned(),
-                    reason: "fetch_and_load_url only accepts http:// and https:// URLs".to_owned(),
-                });
-            }
-        };
-
+    /// Validates that `url` is an allowed remote `http://` or `https://` target and is not
+    /// blocked by the active content blocker.
+    pub fn check_remote_document_url(&self, url: &str) -> Result<String, EngineError> {
+        let validated_url = validate_network_target(&self.navigation_policy, url)?;
         if self.adblock_enabled {
             let decision =
                 self.content_blocker
@@ -222,50 +265,83 @@ impl PureRustWebEngine {
                 });
             }
         }
+        Ok(validated_url)
+    }
 
-        let Some(fetcher) = self.http_fetcher.as_deref() else {
-            return Err(EngineError::NavigationFailed {
-                url: redact_url_for_error(&validated_url),
-                reason: "no HttpFetcher configured on PureRustWebEngine".to_owned(),
-            });
-        };
-
-        let response =
-            fetcher
-                .get(&validated_url)
-                .map_err(|err| EngineError::NavigationFailed {
-                    url: redact_url_for_error(&validated_url),
-                    reason: err.to_string(),
-                })?;
-
-        let validated_final_url = match self
-            .navigation_policy
-            .validate_url(&response.metadata.final_url)?
-        {
-            ValidatedTarget::Network(net_url) => net_url,
-            ValidatedTarget::AboutBlank | ValidatedTarget::LocalFile { .. } => {
-                return Err(EngineError::NavigationFailed {
-                    url: redact_url_for_error(&response.metadata.final_url),
-                    reason: "redirect final_url must remain an allowed http:// or https:// URL"
-                        .to_owned(),
-                });
-            }
-        };
-
-        if self.navigation_policy.block_https_downgrades
-            && validated_url.len() >= 8
-            && validated_url[..8].eq_ignore_ascii_case("https://")
-            && validated_final_url.len() >= 7
-            && validated_final_url[..7].eq_ignore_ascii_case("http://")
-        {
-            return Err(EngineError::NavigationFailed {
-                url: redact_url_for_error(&validated_final_url),
-                reason: "HTTPS-to-HTTP downgrade redirect is blocked by navigation policy"
-                    .to_owned(),
-            });
+    /// Executes the remote HTTP/HTTPS document fetch and best-effort origin `robots.txt` fetch
+    /// off the main thread using `fetcher` and `cancellation`, without mutating any engine DOM
+    /// state.
+    ///
+    /// Checks `cancellation` before fetching the document, before fetching `robots.txt`, and after
+    /// `robots.txt` completes.
+    pub fn fetch_remote_document_cancellable(
+        fetcher: &dyn HttpFetcher,
+        navigation_policy: &EngineNavigationPolicy,
+        url: &str,
+        cancellation: &FetchCancellation,
+    ) -> Result<(String, FetchedPageMetadata), EngineError> {
+        let validated_url = validate_network_target(navigation_policy, url)?;
+        if cancellation.is_cancelled() {
+            return Err(cancelled_navigation_error(&validated_url));
         }
 
-        if self.adblock_enabled && validated_final_url != validated_url {
+        let response = fetcher
+            .get_cancellable(&validated_url, cancellation)
+            .map_err(|err| EngineError::NavigationFailed {
+                url: redact_url_for_error(&validated_url),
+                reason: err.to_string(),
+            })?;
+
+        let validated_final_url = validate_post_redirect_target(
+            navigation_policy,
+            &validated_url,
+            &response.metadata.final_url,
+        )?;
+        if cancellation.is_cancelled() {
+            return Err(cancelled_navigation_error(&validated_final_url));
+        }
+
+        // Best-effort fetch of origin `robots.txt` for publisher rights & crawler opt-out metadata.
+        let mut robots_txt = None;
+        if let Some(robots_url) = origin_robots_txt_url(&response.metadata.final_url) {
+            match fetcher.get_cancellable(&robots_url, cancellation) {
+                Ok(robots_resp) => {
+                    if robots_resp.metadata.status_code == 200 {
+                        robots_txt = Some(robots_resp.decode_body_text());
+                    }
+                }
+                Err(HttpFetchError::Cancelled { .. }) => {
+                    return Err(cancelled_navigation_error(&validated_final_url));
+                }
+                Err(_) => {}
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Err(cancelled_navigation_error(&validated_final_url));
+        }
+
+        let html = response.decode_body_text();
+        let page_metadata = FetchedPageMetadata {
+            response: response.metadata,
+            robots_txt,
+        };
+        Ok((html, page_metadata))
+    }
+
+    /// Commits a previously fetched HTML document and [`FetchedPageMetadata`] onto this engine on
+    /// the main thread after validating post-redirect navigation policy and content-blocker rules.
+    pub fn commit_fetched_page(
+        &mut self,
+        requested_url: &str,
+        html: &str,
+        page_metadata: FetchedPageMetadata,
+    ) -> Result<FetchedPageMetadata, EngineError> {
+        let validated_final_url = validate_post_redirect_target(
+            &self.navigation_policy,
+            requested_url,
+            &page_metadata.response.final_url,
+        )?;
+        if self.adblock_enabled && validated_final_url != requested_url {
             let decision =
                 self.content_blocker
                     .check_request(&validated_final_url, &self.url, "document");
@@ -279,25 +355,30 @@ impl PureRustWebEngine {
                 });
             }
         }
-
-        // Best-effort fetch of origin `robots.txt` for publisher rights & crawler opt-out metadata.
-        let robots_txt =
-            origin_robots_txt_url(&response.metadata.final_url).and_then(|robots_url| {
-                fetcher.get(&robots_url).ok().and_then(|robots_resp| {
-                    (robots_resp.metadata.status_code == 200)
-                        .then(|| robots_resp.decode_body_text())
-                })
-            });
-
-        let html = response.decode_body_text();
-        let page_metadata = FetchedPageMetadata {
-            response: response.metadata,
-            robots_txt,
-        };
-
-        self.load_html(&page_metadata.response.final_url, &html);
+        self.load_html(&page_metadata.response.final_url, html);
         self.last_page_metadata = Some(page_metadata.clone());
         Ok(page_metadata)
+    }
+
+    /// Fetches `url` via the configured [`HttpFetcher`], loads the HTML response through the full
+    /// `html5ever` + CSS `@media` + `taffy` + [`SemanticGraph`] pipeline, and surfaces
+    /// `robots.txt`, `X-Robots-Tag`, `TDM-Reservation`, and content headers as
+    /// [`FetchedPageMetadata`].
+    pub fn fetch_and_load_url(&mut self, url: &str) -> Result<FetchedPageMetadata, EngineError> {
+        let validated_url = self.check_remote_document_url(url)?;
+        let Some(fetcher) = self.http_fetcher.as_deref() else {
+            return Err(EngineError::NavigationFailed {
+                url: redact_url_for_error(&validated_url),
+                reason: "no HttpFetcher configured on PureRustWebEngine".to_owned(),
+            });
+        };
+        let (html, page_metadata) = Self::fetch_remote_document_cancellable(
+            fetcher,
+            &self.navigation_policy,
+            &validated_url,
+            &FetchCancellation::new(),
+        )?;
+        self.commit_fetched_page(&validated_url, &html, page_metadata)
     }
 
     /// Configures a custom [`ContentBlocker`] (e.g., `AdblockContentBlocker` when `adblock` feature is enabled).

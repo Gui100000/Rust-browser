@@ -1,8 +1,10 @@
 //! SSRF- and DNS-rebinding-hardened 100% Pure-Rust HTTP/1.1 & HTTPS client.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "net")]
 use rustls::ClientConfig;
@@ -20,8 +22,8 @@ use super::tls::{
 };
 use super::url_util::{HttpScheme, ParsedHttpUrl};
 use super::{
-    DEFAULT_USER_AGENT, HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest,
-    HttpResponse, HttpResponseMetadata,
+    DEFAULT_USER_AGENT, FetchCancellation, HttpFetchError, HttpFetchLimits, HttpFetcher,
+    HttpMethod, HttpRequest, HttpResponse, HttpResponseMetadata, redact_url_for_error,
 };
 
 /// 100% Pure-Rust HTTP/1.1 & HTTPS fetcher with fail-closed SSRF and DNS-rebinding defenses.
@@ -77,6 +79,234 @@ struct RawHopResponse {
     headers: BTreeMap<String, String>,
     raw_headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+struct ActiveStreamGuard<'a> {
+    cancellation: Option<&'a FetchCancellation>,
+}
+
+impl Drop for ActiveStreamGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancellation {
+            cancel.clear_stream();
+        }
+    }
+}
+
+/// Maximum socket poll slice used for cooperative cancellation checks when a [`FetchCancellation`]
+/// handle is attached.
+///
+/// On Unix/macOS, [`FetchCancellation::cancel`] also shuts down the active socket immediately via
+/// `Shutdown::Both`. On Windows (Winsock), `shutdown()` from another thread does not wake a thread
+/// already blocked inside synchronous `recv()`/`send()`, so slicing socket timeouts into short
+/// cooperative intervals ensures cancellation unblocks promptly (<200ms) on all platforms while
+/// enforcing the overall read/write deadline.
+const CANCELLATION_POLL_SLICE: Duration = Duration::from_millis(25);
+
+/// Minimum non-zero socket timeout slice passed to `set_read_timeout`/`set_write_timeout` so
+/// sub-millisecond remaining budgets never become `0` (which Winsock treats as infinite).
+const MIN_POLL_SLICE: Duration = Duration::from_millis(1);
+
+fn cancelled_io_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "HTTP request cancelled")
+}
+
+/// Cooperative cancellation & deadline wrapper around [`TcpStream`].
+///
+/// When `cancellation` is `None`, reads and writes delegate directly to the underlying
+/// [`TcpStream`] with its configured timeouts. When `cancellation` is `Some(_)`, socket timeouts
+/// are sliced into [`CANCELLATION_POLL_SLICE`] intervals clamped to the remaining hop deadline,
+/// retrying `WouldBlock` / `TimedOut` / `Interrupted` until data arrives, cancellation is
+/// observed, or the overall deadline expires.
+pub(super) struct CancellableTcpStream<'a> {
+    stream: TcpStream,
+    cancellation: Option<&'a FetchCancellation>,
+    read_deadline: Option<Instant>,
+    write_deadline: Option<Instant>,
+    current_read_timeout: Option<Duration>,
+    current_write_timeout: Option<Duration>,
+}
+
+impl<'a> CancellableTcpStream<'a> {
+    pub(super) fn new(
+        stream: TcpStream,
+        cancellation: Option<&'a FetchCancellation>,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            stream,
+            cancellation,
+            read_deadline: now.checked_add(read_timeout),
+            write_deadline: now.checked_add(write_timeout),
+            current_read_timeout: Some(read_timeout),
+            current_write_timeout: Some(write_timeout),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancellation
+            .is_some_and(FetchCancellation::is_cancelled)
+    }
+
+    fn next_slice(deadline: Option<Instant>, timeout_msg: &'static str) -> io::Result<Duration> {
+        let Some(deadline) = deadline else {
+            return Ok(CANCELLATION_POLL_SLICE);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, timeout_msg));
+        }
+        Ok(remaining.min(CANCELLATION_POLL_SLICE).max(MIN_POLL_SLICE))
+    }
+
+    fn ensure_read_slice(&mut self, slice: Duration) -> io::Result<()> {
+        if self.current_read_timeout != Some(slice) {
+            if let Err(err) = self.stream.set_read_timeout(Some(slice)) {
+                if self.is_cancelled() {
+                    return Err(cancelled_io_error());
+                }
+                return Err(err);
+            }
+            self.current_read_timeout = Some(slice);
+        }
+        Ok(())
+    }
+
+    fn ensure_write_slice(&mut self, slice: Duration) -> io::Result<()> {
+        if self.current_write_timeout != Some(slice) {
+            if let Err(err) = self.stream.set_write_timeout(Some(slice)) {
+                if self.is_cancelled() {
+                    return Err(cancelled_io_error());
+                }
+                return Err(err);
+            }
+            self.current_write_timeout = Some(slice);
+        }
+        Ok(())
+    }
+}
+
+impl Read for CancellableTcpStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancellation.is_none() {
+            return self.stream.read(buf);
+        }
+
+        loop {
+            if self.is_cancelled() {
+                return Err(cancelled_io_error());
+            }
+            let slice = Self::next_slice(self.read_deadline, "socket read timed out")?;
+            self.ensure_read_slice(slice)?;
+
+            match self.stream.read(buf) {
+                Ok(n) => {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    return Ok(n);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    if let Some(deadline) = self.read_deadline
+                        && Instant::now() >= deadline
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "socket read timed out",
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+impl Write for CancellableTcpStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.cancellation.is_none() {
+            return self.stream.write(buf);
+        }
+
+        loop {
+            if self.is_cancelled() {
+                return Err(cancelled_io_error());
+            }
+            let slice = Self::next_slice(self.write_deadline, "socket write timed out")?;
+            self.ensure_write_slice(slice)?;
+
+            match self.stream.write(buf) {
+                Ok(n) => {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    return Ok(n);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    if let Some(deadline) = self.write_deadline
+                        && Instant::now() >= deadline
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "socket write timed out",
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if self.is_cancelled() {
+                        return Err(cancelled_io_error());
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.is_cancelled() {
+            return Err(cancelled_io_error());
+        }
+        self.stream.flush()
+    }
+}
+
+fn check_cancelled(
+    cancellation: Option<&FetchCancellation>,
+    redacted_url: &str,
+) -> Result<(), HttpFetchError> {
+    if cancellation.is_some_and(FetchCancellation::is_cancelled) {
+        return Err(HttpFetchError::Cancelled {
+            redacted_url: redacted_url.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 impl PureRustHttpFetcher {
@@ -290,8 +520,10 @@ impl PureRustHttpFetcher {
     fn resolve_and_validate_addrs(
         &self,
         parsed: &ParsedHttpUrl,
+        cancellation: Option<&FetchCancellation>,
     ) -> Result<Vec<SocketAddr>, HttpFetchError> {
         let redacted = parsed.redacted();
+        check_cancelled(cancellation, &redacted)?;
 
         // Fast path for IP literals: avoid unnecessary DNS queries.
         if let Ok(ip) = parsed.host.parse::<IpAddr>() {
@@ -306,6 +538,7 @@ impl PureRustHttpFetcher {
                 reason: format!("DNS lookup failed: {err}"),
             })?
             .collect();
+        check_cancelled(cancellation, &redacted)?;
 
         if resolved.is_empty() {
             return Err(HttpFetchError::DnsResolutionFailed {
@@ -327,11 +560,14 @@ impl PureRustHttpFetcher {
         &self,
         addrs: &[SocketAddr],
         redacted_url: &str,
+        cancellation: Option<&FetchCancellation>,
     ) -> Result<TcpStream, HttpFetchError> {
         let mut last_err: Option<std::io::Error> = None;
         for addr in addrs {
+            check_cancelled(cancellation, redacted_url)?;
             match TcpStream::connect_timeout(addr, self.limits.connect_timeout) {
                 Ok(stream) => {
+                    check_cancelled(cancellation, redacted_url)?;
                     stream
                         .set_read_timeout(Some(self.limits.read_timeout))
                         .map_err(|err| HttpFetchError::Io {
@@ -347,6 +583,7 @@ impl PureRustHttpFetcher {
                     return Ok(stream);
                 }
                 Err(err) => {
+                    check_cancelled(cancellation, redacted_url)?;
                     last_err = Some(err);
                 }
             }
@@ -368,8 +605,10 @@ impl PureRustHttpFetcher {
         parsed: &ParsedHttpUrl,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
+        cancellation: Option<&FetchCancellation>,
     ) -> Result<RawHopResponse, HttpFetchError> {
         let redacted = parsed.redacted();
+        check_cancelled(cancellation, &redacted)?;
 
         // Fail-closed BEFORE any DNS lookup or TCP socket open when `net` feature is disabled.
         #[cfg(not(feature = "net"))]
@@ -379,32 +618,70 @@ impl PureRustHttpFetcher {
             });
         }
 
-        let addrs = self.resolve_and_validate_addrs(parsed)?;
-        let tcp_stream = self.connect_validated_tcp(&addrs, &redacted)?;
-
-        match parsed.scheme {
-            HttpScheme::Http => {
-                let mut stream = tcp_stream;
-                write_http1_request(
-                    &mut stream,
-                    method,
-                    parsed,
-                    &self.user_agent,
-                    headers,
-                    body,
-                    self.limits.max_body_bytes,
-                )?;
-                let (head, resp_body) =
-                    read_http1_response(stream, method, &redacted, &self.limits)?;
-                Ok(RawHopResponse {
-                    status_code: head.status_code,
-                    headers: head.headers,
-                    raw_headers: head.raw_headers,
-                    body: resp_body,
-                })
-            }
-            HttpScheme::Https => self.execute_https_hop(tcp_stream, method, parsed, headers, body),
+        let addrs = self.resolve_and_validate_addrs(parsed, cancellation)?;
+        let tcp_stream = self.connect_validated_tcp(&addrs, &redacted, cancellation)?;
+        if let Some(cancel) = cancellation
+            && !cancel.register_stream(&tcp_stream)
+        {
+            return Err(HttpFetchError::Cancelled {
+                redacted_url: redacted,
+            });
         }
+        let _stream_guard = ActiveStreamGuard { cancellation };
+
+        let result = match parsed.scheme {
+            HttpScheme::Http => {
+                self.execute_http_hop(tcp_stream, method, parsed, headers, body, cancellation)
+            }
+            HttpScheme::Https => {
+                self.execute_https_hop(tcp_stream, method, parsed, headers, body, cancellation)
+            }
+        };
+
+        match result {
+            Ok(resp) => {
+                check_cancelled(cancellation, &redacted)?;
+                Ok(resp)
+            }
+            Err(err) => {
+                check_cancelled(cancellation, &redacted)?;
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_http_hop(
+        &self,
+        stream: TcpStream,
+        method: HttpMethod,
+        parsed: &ParsedHttpUrl,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        cancellation: Option<&FetchCancellation>,
+    ) -> Result<RawHopResponse, HttpFetchError> {
+        let redacted = parsed.redacted();
+        let mut stream = CancellableTcpStream::new(
+            stream,
+            cancellation,
+            self.limits.read_timeout,
+            self.limits.write_timeout,
+        );
+        write_http1_request(
+            &mut stream,
+            method,
+            parsed,
+            &self.user_agent,
+            headers,
+            body,
+            self.limits.max_body_bytes,
+        )?;
+        let (head, resp_body) = read_http1_response(stream, method, &redacted, &self.limits)?;
+        Ok(RawHopResponse {
+            status_code: head.status_code,
+            headers: head.headers,
+            raw_headers: head.raw_headers,
+            body: resp_body,
+        })
     }
 
     #[cfg(feature = "net")]
@@ -415,10 +692,19 @@ impl PureRustHttpFetcher {
         parsed: &ParsedHttpUrl,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
+        cancellation: Option<&FetchCancellation>,
     ) -> Result<RawHopResponse, HttpFetchError> {
         let redacted = parsed.redacted();
         let tls_config = self.tls_client_config()?;
-        let mut tls_stream = connect_tls_stream(tcp_stream, &parsed.host, &redacted, tls_config)?;
+        let rustls::StreamOwned { conn, sock } =
+            connect_tls_stream(tcp_stream, &parsed.host, &redacted, tls_config)?;
+        let cancellable = CancellableTcpStream::new(
+            sock,
+            cancellation,
+            self.limits.read_timeout,
+            self.limits.write_timeout,
+        );
+        let mut tls_stream = rustls::StreamOwned::new(conn, cancellable);
         write_http1_request(
             &mut tls_stream,
             method,
@@ -445,15 +731,18 @@ impl PureRustHttpFetcher {
         parsed: &ParsedHttpUrl,
         _headers: &BTreeMap<String, String>,
         _body: Option<&[u8]>,
+        _cancellation: Option<&FetchCancellation>,
     ) -> Result<RawHopResponse, HttpFetchError> {
         Err(HttpFetchError::TlsFeatureDisabled {
             redacted_url: parsed.redacted(),
         })
     }
-}
-
-impl HttpFetcher for PureRustHttpFetcher {
-    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+    fn fetch_with_cancellation(
+        &self,
+        request: &HttpRequest,
+        cancellation: Option<&FetchCancellation>,
+    ) -> Result<HttpResponse, HttpFetchError> {
+        check_cancelled(cancellation, &redact_url_for_error(&request.url))?;
         let mut current = ParsedHttpUrl::parse(&request.url)?;
         self.validate_url_policy(&current)?;
 
@@ -474,6 +763,7 @@ impl HttpFetcher for PureRustHttpFetcher {
         let mut is_cross_site = false;
 
         loop {
+            check_cancelled(cancellation, &current.redacted())?;
             let mut hop_headers = headers.clone();
             let has_explicit_cookie = hop_headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"));
             if !has_explicit_cookie
@@ -493,7 +783,13 @@ impl HttpFetcher for PureRustHttpFetcher {
                 headers: response_headers,
                 raw_headers,
                 body: response_body,
-            } = self.execute_single_hop(method, &current, &hop_headers, body.as_deref())?;
+            } = self.execute_single_hop(
+                method,
+                &current,
+                &hop_headers,
+                body.as_deref(),
+                cancellation,
+            )?;
 
             if let Some(ref jar) = self.cookie_jar {
                 let now = current_epoch_secs();
@@ -505,6 +801,7 @@ impl HttpFetcher for PureRustHttpFetcher {
             }
 
             if is_redirect_status(status_code) {
+                check_cancelled(cancellation, &current.redacted())?;
                 let Some(location) = response_headers.get("location") else {
                     return Err(HttpFetchError::InvalidRedirect {
                         redacted_url: current.redacted(),
@@ -569,6 +866,20 @@ impl HttpFetcher for PureRustHttpFetcher {
                 body: response_body,
             });
         }
+    }
+}
+
+impl HttpFetcher for PureRustHttpFetcher {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        self.fetch_with_cancellation(request, None)
+    }
+
+    fn fetch_cancellable(
+        &self,
+        request: &HttpRequest,
+        cancellation: &FetchCancellation,
+    ) -> Result<HttpResponse, HttpFetchError> {
+        self.fetch_with_cancellation(request, Some(cancellation))
     }
 }
 

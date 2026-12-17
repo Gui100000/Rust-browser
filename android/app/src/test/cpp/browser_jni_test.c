@@ -1,3 +1,21 @@
+/*
+ * Host C99 unit tests for android/app/src/main/cpp/browser_jni.c using a mock
+ * JNIEnv and stubbed FFI symbols.
+ *
+ * Compile and run directly from the repository root (set JAVA_HOME to a JDK;
+ * on macOS replace "${JAVA_HOME}/include/linux" with "${JAVA_HOME}/include/darwin"):
+ *
+ *   cc -std=c99 -Wall -Wextra -Werror \
+ *     -I"${JAVA_HOME}/include" \
+ *     -I"${JAVA_HOME}/include/linux" \
+ *     -Icrates/browser-app-ffi/include \
+ *     android/app/src/main/cpp/browser_jni.c \
+ *     android/app/src/test/cpp/browser_jni_test.c \
+ *     -o /tmp/browser_jni_test && /tmp/browser_jni_test
+ *
+ * Or build and run via CMake with -DBROWSER_JNI_BUILD_HOST_TESTS=ON.
+ */
+
 #include <assert.h>
 #include <jni.h>
 #include <stddef.h>

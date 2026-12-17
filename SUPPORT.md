@@ -22,7 +22,9 @@ Before opening an issue or question, check our core documentation:
 | Topic | Where to Go |
 | --- | --- |
 | **Security vulnerabilities** | **Do NOT open a public issue.** Follow [`SECURITY.md`](./SECURITY.md) and submit a report via [GitHub Private Vulnerability Reporting](https://github.com/Gui100000/Rust-browser/security/advisories/new). |
-| **Bugs & regressions** | Open a structured [Bug Report](https://github.com/Gui100000/Rust-browser/issues/new?template=bug_report.yml) specifying the affected crate, platform/form factor, and minimal reproduction steps. |
+| **Bugs** | Open a structured [Bug Report](https://github.com/Gui100000/Rust-browser/issues/new?template=bug_report.yml) specifying the affected crate, platform/form factor, and minimal reproduction steps. |
+| **Platform & website compatibility** | Open a [Platform & Website Compatibility Report](https://github.com/Gui100000/Rust-browser/issues/new?template=platform_compatibility.yml) for website rendering, CSS/JS/TLS, font, or OS/device-specific issues. |
+| **Non-embargoed security hardening & regressions** | Open a [Security Hardening or Compatibility Regression](https://github.com/Gui100000/Rust-browser/issues/new?template=security_or_compat_regression.yml) report for public invariant/policy gaps or cross-platform regressions (never for exploitable vulnerabilities). |
 | **Feature & architecture proposals** | Open a structured [Feature Request](https://github.com/Gui100000/Rust-browser/issues/new?template=feature_request.yml) noting Pure-Rust (`deny.toml`) and cross-device considerations. |
 | **General questions, usage help & design Q&A** | Search existing [issues](https://github.com/Gui100000/Rust-browser/issues) or ask in [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions), or review crate-level `README.md` guides under `crates/*/README.md`. |
 | **Privacy & accessibility inquiries** | Review [`PRIVACY.md`](./PRIVACY.md) and [`ACCESSIBILITY.md`](./ACCESSIBILITY.md) before opening a non-security issue. |

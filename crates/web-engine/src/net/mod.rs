@@ -24,6 +24,9 @@ mod url_util;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -640,6 +643,91 @@ pub enum HttpFetchError {
         /// Credential- and query-redacted URL.
         redacted_url: String,
     },
+
+    /// Request was cancelled by the caller before completion.
+    #[error("HTTP request cancelled ({redacted_url})")]
+    Cancelled {
+        /// Credential- and query-redacted URL.
+        redacted_url: String,
+    },
+}
+
+#[derive(Debug, Default)]
+struct FetchCancellationInner {
+    cancelled: AtomicBool,
+    active_stream: Mutex<Option<TcpStream>>,
+}
+
+/// Cooperative cancellation handle for in-flight [`HttpFetcher`] requests.
+///
+/// Backed solely by Rust `std` primitives (`AtomicBool` + `Mutex<Option<TcpStream>>`), calling
+/// [`Self::cancel`] sets the cancellation flag and invokes [`TcpStream::shutdown`] with
+/// [`Shutdown::Both`] on any registered active socket to unblock stalled reads, writes, or TLS
+/// handshakes immediately.
+#[derive(Debug, Clone, Default)]
+pub struct FetchCancellation {
+    inner: Arc<FetchCancellationInner>,
+}
+
+impl FetchCancellation {
+    /// Creates a new uncancelled [`FetchCancellation`] handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if [`Self::cancel`] has been called on this handle or any clone of it.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Marks the request cancelled and shuts down any currently registered [`TcpStream`] in both
+    /// directions so blocking socket reads/writes unblock immediately.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        let mut guard = match self.inner.active_stream.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(stream) = guard.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Registers a cloned handle to `stream` so [`Self::cancel`] can shut it down.
+    ///
+    /// Returns `false` (and shuts down `stream`) if cancellation was already requested before
+    /// registration completed.
+    pub(crate) fn register_stream(&self, stream: &TcpStream) -> bool {
+        if self.is_cancelled() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return false;
+        }
+        let cloned = stream.try_clone().ok();
+        let mut guard = match self.inner.active_stream.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.is_cancelled() {
+            let _ = stream.shutdown(Shutdown::Both);
+            if let Some(dup) = cloned {
+                let _ = dup.shutdown(Shutdown::Both);
+            }
+            return false;
+        }
+        *guard = cloned;
+        true
+    }
+
+    /// Clears the registered active [`TcpStream`] handle once a network hop completes.
+    pub(crate) fn clear_stream(&self) {
+        let mut guard = match self.inner.active_stream.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
+    }
 }
 
 /// Object-safe synchronous HTTP/HTTPS transport trait.
@@ -650,9 +738,35 @@ pub trait HttpFetcher: Send + Sync {
     /// Executes an [`HttpRequest`] and returns the bounded, decoded [`HttpResponse`].
     fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError>;
 
+    /// Executes an [`HttpRequest`] with cooperative [`FetchCancellation`].
+    ///
+    /// The default implementation checks cancellation before delegating to [`Self::fetch`] so
+    /// existing test doubles compile without modification.
+    fn fetch_cancellable(
+        &self,
+        request: &HttpRequest,
+        cancellation: &FetchCancellation,
+    ) -> Result<HttpResponse, HttpFetchError> {
+        if cancellation.is_cancelled() {
+            return Err(HttpFetchError::Cancelled {
+                redacted_url: redact_url_for_error(&request.url),
+            });
+        }
+        self.fetch(request)
+    }
+
     /// Convenience helper issuing an HTTP `GET` request for `url`.
     fn get(&self, url: &str) -> Result<HttpResponse, HttpFetchError> {
         self.fetch(&HttpRequest::get(url))
+    }
+
+    /// Convenience helper issuing a cancellable HTTP `GET` request for `url`.
+    fn get_cancellable(
+        &self,
+        url: &str,
+        cancellation: &FetchCancellation,
+    ) -> Result<HttpResponse, HttpFetchError> {
+        self.fetch_cancellable(&HttpRequest::get(url), cancellation)
     }
 }
 

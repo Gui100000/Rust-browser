@@ -46,8 +46,8 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and `workflow_dis
 - Verifies required root documentation, community health, compliance, ADR, and crate `README.md` files exist.
 - Verifies all internal Markdown links (including `llms.txt` relative links) resolve cleanly inside the repository.
 - Verifies `.gitignore` excludes `vendor_reference/`, `THIRD_PARTY_LICENSES.md` is fresh (`cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check`), and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync` passes.
-- Builds workspace rustdoc with `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
-- On `push` to `main` (and `workflow_dispatch`), writes a clean `target/doc/index.html` redirect to `browser_app/index.html` and uploads `target/doc` via `actions/upload-pages-artifact@v5`. A guarded `deploy-pages` job on `push` to `main` checks whether GitHub Pages is configured for GitHub Actions (`build_type == "workflow"`) before invoking `actions/deploy-pages@v5`, so CI never fails if GitHub Pages is not yet enabled on the repository.
+- Builds workspace rustdoc with `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, then generates and validates an SEO-ready 9-crate `target/doc/index.html` landing page (with meta description, canonical URL, OpenGraph/Twitter Card tags from `.github/repo-metadata.json`, and `social-preview.png`), `target/doc/robots.txt`, and `target/doc/sitemap.xml` on all triggers (including `pull_request`).
+- On `push` or `workflow_dispatch` on `refs/heads/main`, uploads `target/doc` via `actions/upload-pages-artifact@v5` and runs the guarded `deploy-pages` job, which checks whether GitHub Pages is configured for GitHub Actions (`build_type == "workflow"`) before invoking `actions/deploy-pages@v5` so CI never fails while Pages is disabled.
 
 ### 5. `release.yml` — Tag-Triggered Cross-Platform Releases
 Triggers on version tags matching `v*` (e.g., `v0.1.0`).

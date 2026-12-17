@@ -166,25 +166,374 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
 
-      - name: Prepare rustdoc root redirect for GitHub Pages
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+      - name: Generate SEO rustdoc landing page, robots.txt, and sitemap.xml
         run: |
-          cat > target/doc/index.html <<'HTML'
+          python3 - <<'PY'
+          import html
+          import json
+          import shutil
+          import sys
+          import textwrap
+          import tomllib
+          from pathlib import Path
+          from xml.sax.saxutils import escape as xml_escape
+
+          doc_root = Path("target/doc")
+          metadata_path = Path(".github/repo-metadata.json")
+          social_preview_src = Path(".github/social-preview.png")
+          cargo_toml_path = Path("Cargo.toml")
+
+          if not doc_root.is_dir():
+              print("ERROR: target/doc directory not found after cargo doc.", file=sys.stderr)
+              sys.exit(1)
+
+          metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+          description = str(metadata.get("description", "")).strip()
+          homepage = str(metadata.get("homepage", "")).strip()
+          if not description:
+              print("ERROR: Missing description in .github/repo-metadata.json.", file=sys.stderr)
+              sys.exit(1)
+          if not homepage.startswith(("https://", "http://")):
+              print(f"ERROR: Invalid homepage URL in .github/repo-metadata.json: {homepage!r}", file=sys.stderr)
+              sys.exit(1)
+
+          base_url = homepage.rstrip("/") + "/"
+          image_url = f"{base_url}social-preview.png"
+          sitemap_url = f"{base_url}sitemap.xml"
+
+          root_manifest = tomllib.loads(cargo_toml_path.read_text(encoding="utf-8"))
+          repo_url = str(
+              root_manifest.get("workspace", {})
+              .get("package", {})
+              .get("repository", "https://github.com/Gui100000/Rust-browser")
+          ).strip()
+          members = root_manifest.get("workspace", {}).get("members", [])
+          if not members:
+              print("ERROR: No workspace members found in Cargo.toml.", file=sys.stderr)
+              sys.exit(1)
+
+          crates = []
+          for member in members:
+              crate_manifest = tomllib.loads((Path(member) / "Cargo.toml").read_text(encoding="utf-8"))
+              pkg = crate_manifest["package"]
+              pkg_name = str(pkg["name"])
+              doc_dir = str(crate_manifest.get("lib", {}).get("name", pkg_name.replace("-", "_")))
+              crate_desc = str(pkg.get("description", "")).strip()
+              crates.append((pkg_name, doc_dir, crate_desc))
+
+          shutil.copy2(social_preview_src, doc_root / "social-preview.png")
+
+          page_title = "Rust-browser — API Documentation"
+          esc_title = html.escape(page_title, quote=True)
+          esc_desc = html.escape(description, quote=True)
+          esc_base_url = html.escape(base_url, quote=True)
+          esc_image_url = html.escape(image_url, quote=True)
+          esc_repo_url = html.escape(repo_url, quote=True)
+
+          crate_cards = []
+          for pkg_name, doc_dir, crate_desc in crates:
+              href = html.escape(f"{doc_dir}/index.html", quote=True)
+              esc_pkg = html.escape(pkg_name, quote=True)
+              esc_mod = html.escape(doc_dir, quote=True)
+              esc_crate_desc = html.escape(crate_desc, quote=True)
+              crate_cards.append(
+                  f'      <li class="card">\n'
+                  f'        <a href="{href}">\n'
+                  f'          <h2>{esc_pkg}</h2>\n'
+                  f'          <p class="module"><code>{esc_mod}</code></p>\n'
+                  f'          <p class="summary">{esc_crate_desc}</p>\n'
+                  f'        </a>\n'
+                  f'      </li>'
+              )
+          crate_cards_html = "\n".join(crate_cards)
+
+          index_html = textwrap.dedent(f"""\
           <!DOCTYPE html>
           <html lang="en">
           <head>
             <meta charset="utf-8">
-            <meta http-equiv="refresh" content="0; url=browser_app/index.html">
-            <title>Rust-browser API Documentation</title>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>{esc_title}</title>
+            <meta name="description" content="{esc_desc}">
+            <link rel="canonical" href="{esc_base_url}">
+            <meta property="og:type" content="website">
+            <meta property="og:site_name" content="Rust-browser">
+            <meta property="og:title" content="{esc_title}">
+            <meta property="og:description" content="{esc_desc}">
+            <meta property="og:url" content="{esc_base_url}">
+            <meta property="og:image" content="{esc_image_url}">
+            <meta property="og:image:width" content="1280">
+            <meta property="og:image:height" content="640">
+            <meta property="og:image:alt" content="Rust-browser — 100% Pure-Rust AI-native hybrid browser">
+            <meta name="twitter:card" content="summary_large_image">
+            <meta name="twitter:title" content="{esc_title}">
+            <meta name="twitter:description" content="{esc_desc}">
+            <meta name="twitter:image" content="{esc_image_url}">
+            <style>
+              :root {{
+                color-scheme: light dark;
+                --bg: #f8fafc;
+                --surface: #ffffff;
+                --text: #0f172a;
+                --muted: #475569;
+                --border: #cbd5e1;
+                --accent: #b45309;
+                --accent-hover: #92400e;
+              }}
+              @media (prefers-color-scheme: dark) {{
+                :root {{
+                  --bg: #0f172a;
+                  --surface: #1e293b;
+                  --text: #f8fafc;
+                  --muted: #cbd5e1;
+                  --border: #334155;
+                  --accent: #f59e0b;
+                  --accent-hover: #fbbf24;
+                }}
+              }}
+              * {{ box-sizing: border-box; }}
+              body {{
+                margin: 0;
+                font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                background: var(--bg);
+                color: var(--text);
+                line-height: 1.6;
+              }}
+              .container {{
+                max-width: 1080px;
+                margin: 0 auto;
+                padding: 2.5rem 1.5rem 3.5rem;
+              }}
+              header {{
+                margin-bottom: 2rem;
+              }}
+              h1 {{
+                margin: 0 0 0.75rem;
+                font-size: clamp(1.75rem, 3vw, 2.4rem);
+                line-height: 1.2;
+              }}
+              .lead {{
+                margin: 0 0 1.25rem;
+                color: var(--muted);
+                max-width: 72ch;
+                font-size: 1.05rem;
+              }}
+              .actions {{
+                display: flex;
+                flex-wrap: wrap;
+                gap: 0.75rem;
+              }}
+              .btn {{
+                display: inline-block;
+                padding: 0.55rem 1rem;
+                border-radius: 0.5rem;
+                border: 1px solid var(--border);
+                background: var(--surface);
+                color: var(--text);
+                text-decoration: none;
+                font-weight: 600;
+              }}
+              .btn-primary {{
+                background: var(--accent);
+                border-color: var(--accent);
+                color: #ffffff;
+              }}
+              .btn-primary:hover {{
+                background: var(--accent-hover);
+                border-color: var(--accent-hover);
+              }}
+              .grid {{
+                list-style: none;
+                margin: 0;
+                padding: 0;
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+                gap: 1rem;
+              }}
+              .card a {{
+                display: block;
+                height: 100%;
+                padding: 1.15rem 1.25rem;
+                border-radius: 0.75rem;
+                border: 1px solid var(--border);
+                background: var(--surface);
+                color: inherit;
+                text-decoration: none;
+                transition: border-color 0.15s ease, transform 0.15s ease;
+              }}
+              .card a:hover, .card a:focus-visible {{
+                border-color: var(--accent);
+                transform: translateY(-1px);
+              }}
+              .card h2 {{
+                margin: 0 0 0.25rem;
+                font-size: 1.1rem;
+                color: var(--accent);
+              }}
+              .module {{
+                margin: 0 0 0.5rem;
+                font-size: 0.85rem;
+                color: var(--muted);
+              }}
+              .summary {{
+                margin: 0;
+                font-size: 0.92rem;
+                color: var(--muted);
+              }}
+              footer {{
+                margin-top: 2.5rem;
+                padding-top: 1.25rem;
+                border-top: 1px solid var(--border);
+                color: var(--muted);
+                font-size: 0.9rem;
+              }}
+              footer a {{
+                color: var(--accent);
+              }}
+            </style>
           </head>
           <body>
-            <p>Redirecting to <a href="browser_app/index.html">Rust-browser rustdoc (<code>browser_app</code>)</a>...</p>
+            <div class="container">
+              <header>
+                <h1>Rust-browser API Documentation</h1>
+                <p class="lead">{esc_desc}</p>
+                <nav class="actions" aria-label="Primary links">
+                  <a class="btn btn-primary" href="browser_app/index.html">Start with browser_app</a>
+                  <a class="btn" href="{esc_repo_url}">GitHub Repository</a>
+                  <a class="btn" href="sitemap.xml">Sitemap</a>
+                </nav>
+              </header>
+              <main>
+                <ul class="grid">
+          __CRATE_CARDS__
+                </ul>
+              </main>
+              <footer>
+                Generated with <code>cargo doc --workspace --no-deps</code> for all {len(crates)} Pure-Rust workspace crates.
+                <a href="{esc_repo_url}">View source on GitHub</a>.
+              </footer>
+            </div>
           </body>
           </html>
-          HTML
+          """).replace("__CRATE_CARDS__", crate_cards_html)
+          (doc_root / "index.html").write_text(index_html, encoding="utf-8")
+
+          robots_txt = (
+              "User-agent: *\n"
+              "Allow: /\n"
+              "\n"
+              f"Sitemap: {sitemap_url}\n"
+          )
+          (doc_root / "robots.txt").write_text(robots_txt, encoding="utf-8")
+
+          sitemap_urls = [base_url] + [f"{base_url}{doc_dir}/index.html" for _, doc_dir, _ in crates]
+          sitemap_entries = "\n".join(
+              f"  <url>\n    <loc>{xml_escape(url)}</loc>\n  </url>"
+              for url in sitemap_urls
+          )
+          sitemap_xml = (
+              '<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+              f"{sitemap_entries}\n"
+              "</urlset>\n"
+          )
+          (doc_root / "sitemap.xml").write_text(sitemap_xml, encoding="utf-8")
+          print(
+              f"Generated SEO rustdoc landing page, robots.txt, sitemap.xml, and social-preview.png "
+              f"for {len(crates)} workspace crates ({base_url})."
+          )
+          PY
+
+      - name: Validate generated rustdoc Pages artifacts
+        run: |
+          python3 - <<'PY'
+          import json
+          import sys
+          import tomllib
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          doc_root = Path("target/doc")
+          metadata = json.loads(Path(".github/repo-metadata.json").read_text(encoding="utf-8"))
+          base_url = str(metadata["homepage"]).strip().rstrip("/") + "/"
+
+          root_manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          members = root_manifest.get("workspace", {}).get("members", [])
+          expected_doc_dirs = []
+          for member in members:
+              crate_manifest = tomllib.loads((Path(member) / "Cargo.toml").read_text(encoding="utf-8"))
+              pkg_name = str(crate_manifest["package"]["name"])
+              doc_dir = str(crate_manifest.get("lib", {}).get("name", pkg_name.replace("-", "_")))
+              expected_doc_dirs.append(doc_dir)
+
+          errors = []
+
+          if len(expected_doc_dirs) != 9:
+              errors.append(f"Expected 9 workspace crates in Cargo.toml, found {len(expected_doc_dirs)}.")
+
+          for rel_file in ("index.html", "robots.txt", "sitemap.xml", "social-preview.png"):
+              target = doc_root / rel_file
+              if not target.is_file() or target.stat().st_size == 0:
+                  errors.append(f"Missing or empty Pages artifact: {target}")
+
+          for doc_dir in expected_doc_dirs:
+              crate_dir = doc_root / doc_dir
+              crate_index = crate_dir / "index.html"
+              if not crate_dir.is_dir() or not crate_index.is_file():
+                  errors.append(f"Missing rustdoc directory/entrypoint for crate: {crate_index}")
+
+          if not errors:
+              index_html = (doc_root / "index.html").read_text(encoding="utf-8")
+              required_html_snippets = [
+                  '<meta name="description"',
+                  f'<link rel="canonical" href="{base_url}"',
+                  'property="og:title"',
+                  'property="og:description"',
+                  f'property="og:url" content="{base_url}"',
+                  f'property="og:image" content="{base_url}social-preview.png"',
+                  'name="twitter:card" content="summary_large_image"',
+                  f'name="twitter:image" content="{base_url}social-preview.png"',
+              ]
+              for snippet in required_html_snippets:
+                  if snippet not in index_html:
+                      errors.append(f"index.html missing required SEO tag: {snippet}")
+              for doc_dir in expected_doc_dirs:
+                  link_snippet = f'href="{doc_dir}/index.html"'
+                  if link_snippet not in index_html:
+                      errors.append(f"index.html missing crate link: {link_snippet}")
+
+              robots_txt = (doc_root / "robots.txt").read_text(encoding="utf-8")
+              expected_sitemap_line = f"Sitemap: {base_url}sitemap.xml"
+              if "User-agent: *" not in robots_txt or "Allow: /" not in robots_txt:
+                  errors.append("robots.txt missing User-agent/Allow directives.")
+              if expected_sitemap_line not in robots_txt:
+                  errors.append(f"robots.txt missing expected Sitemap directive: {expected_sitemap_line}")
+
+              try:
+                  tree = ET.parse(doc_root / "sitemap.xml")
+                  ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+                  locs = {el.text for el in tree.getroot().findall("sm:url/sm:loc", ns) if el.text}
+                  expected_locs = {base_url} | {f"{base_url}{doc_dir}/index.html" for doc_dir in expected_doc_dirs}
+                  missing_locs = sorted(expected_locs - locs)
+                  if missing_locs:
+                      errors.append(f"sitemap.xml missing expected URLs: {missing_locs}")
+              except ET.ParseError as exc:
+                  errors.append(f"sitemap.xml is not valid XML: {exc}")
+
+          if errors:
+              print("ERROR: Rustdoc Pages artifact validation FAILED:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"Validated target/doc Pages artifacts: index.html, robots.txt, sitemap.xml, "
+              f"social-preview.png, and all {len(expected_doc_dirs)} crate doc directories."
+          )
+          PY
 
       - name: Upload rustdoc GitHub Pages artifact
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v5
         with:
           path: target/doc
@@ -192,7 +541,7 @@ jobs:
   deploy-pages:
     name: Deploy Rustdoc to GitHub Pages
     needs: docs-lint
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read

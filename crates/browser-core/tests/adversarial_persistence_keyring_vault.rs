@@ -442,7 +442,7 @@ mod persistence_tests {
             ))
             .expect("record redacted entry");
 
-            // Oversized payload must fail closed without advancing sequence or corrupting state.
+            // Strict `try_record()` must fail closed without advancing sequence or corrupting state.
             let oversized = AuditRecord::new(
                 ActorIdentity::Human,
                 TrustLevel::UserDirect,
@@ -450,14 +450,37 @@ mod persistence_tests {
                 AuditOutcome::Allowed,
                 "A".repeat(MAX_PERSISTED_JSON_BYTES + 256),
             );
+            let expected_ts = oversized.timestamp_utc_ms;
             assert!(matches!(
                 sink.try_record(oversized.clone()),
                 Err(CoreError::ConfigError(_))
             ));
-            // Trait `record()` must also fail closed without panicking.
+            assert_eq!(sink.len().expect("len unchanged after try_record"), 1);
+            assert_eq!(
+                sink.next_sequence()
+                    .expect("seq unchanged after try_record"),
+                2
+            );
+
+            // Infallible trait `record()` must persist a bounded, redacted truncated fallback entry.
             sink.record(oversized);
-            assert_eq!(sink.len().expect("len"), 1);
-            assert_eq!(sink.next_sequence().expect("seq unchanged"), 2);
+            assert_eq!(sink.len().expect("len with fallback"), 2);
+            assert_eq!(sink.next_sequence().expect("seq advanced"), 3);
+            assert_eq!(sink.dropped_record_count(), 0);
+            let persisted = sink.try_snapshot().expect("snapshot with fallback");
+            assert_eq!(persisted.len(), 2);
+            assert_eq!(persisted[1].sequence, 2);
+            assert_eq!(persisted[1].timestamp_utc_ms, expected_ts);
+            assert_eq!(persisted[1].actor, ActorIdentity::Human);
+            assert_eq!(persisted[1].trust, TrustLevel::UserDirect);
+            assert_eq!(persisted[1].event, AuditEventKind::Navigation);
+            assert_eq!(persisted[1].outcome, AuditOutcome::Allowed);
+            assert!(
+                persisted[1]
+                    .summary
+                    .contains("[truncated: oversized audit record]")
+            );
+            assert!(persisted[1].to_json_line().len() <= MAX_PERSISTED_JSON_BYTES);
         }
 
         // Verify raw on-disk `.redb` bytes contain NONE of the raw secret sentinels.
@@ -512,11 +535,17 @@ mod persistence_tests {
         let snap = reopened.snapshot();
         assert_eq!(
             snap.len(),
-            4,
+            5,
             "snapshot must surface explicit error entries instead of silently dropping corrupted/oversized rows"
         );
         assert_eq!(snap[0].sequence, 1);
-        for (idx, expected_seq) in [(1, 900_u64), (2, 901_u64), (3, 902_u64)] {
+        assert_eq!(snap[1].sequence, 2);
+        assert!(
+            snap[1]
+                .summary
+                .contains("[truncated: oversized audit record]")
+        );
+        for (idx, expected_seq) in [(2, 900_u64), (3, 901_u64), (4, 902_u64)] {
             assert_eq!(snap[idx].sequence, expected_seq);
             assert!(matches!(
                 snap[idx].outcome,
@@ -542,7 +571,7 @@ mod persistence_tests {
         assert_eq!(after_clear.len().expect("len 0"), 0);
         assert!(after_clear.snapshot().is_empty());
         assert!(after_clear.export_jsonl().expect("empty jsonl").is_empty());
-        assert_eq!(after_clear.next_sequence().expect("monotonic seq"), 2);
+        assert_eq!(after_clear.next_sequence().expect("monotonic seq"), 3);
     }
 
     #[test]

@@ -4,14 +4,17 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,10 +24,10 @@ jobs:
     name: Manifest & Documentation Alignment Audit
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository (full history for freshness check)
+      - name: Checkout repository (full history on push/dispatch for freshness check)
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 1 || 0 }}
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -36,308 +39,11 @@ jobs:
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
 
       - name: Audit repo-state.json, deny.toml bans, doc crate counts, and milestone freshness
+        if: github.event_name != 'pull_request'
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --require-git-history
 
       - name: Verify workflow hygiene (composite actions, SHA-pinned third-party actions, feature parity, and Node 24 actions)
-        run: |
-          python3 - <<'PY'
-          import re
-          import sys
-          from pathlib import Path
-
-          workflows_dir = Path(".github/workflows")
-          workflow_files = sorted(
-              [*workflows_dir.glob("*.yml"), *workflows_dir.glob("*.yaml")]
-          )
-          actions_dir = Path(".github/actions")
-          action_files = sorted(
-              {*actions_dir.rglob("action.yml"), *actions_dir.rglob("action.yaml")}
-          )
-          setup_rust_action = Path(".github/actions/setup-rust/action.yml")
-          smoke_test_action = Path(".github/actions/smoke-test-desktop/action.yml")
-          stage_wiki_action = Path(".github/actions/stage-wiki/action.yml")
-
-          errors = []
-
-          for required_action in (setup_rust_action, smoke_test_action, stage_wiki_action):
-              if not required_action.is_file():
-                  errors.append(f"Missing centralized composite action: {required_action}")
-
-          uses_re = re.compile(r"^(?:-\s+)?uses\s*:\s*[\"']?([^\"'#\s]+)[\"']?")
-          full_sha_re = re.compile(r"^[0-9a-f]{40}$")
-          toolchain_re = re.compile(r"^(?:-\s+)?toolchain\s*:\s*(.+?)\s*$")
-          run_block_re = re.compile(r"^(?:-\s+)?run\s*:\s*[|>][+-]?\s*(?:#.*)?$")
-          env_var_re = re.compile(r"^  ([A-Z0-9_]+)\s*:\s*[\"']?([^\"'#\r\n]+)[\"']?\s*$")
-
-          deprecated_node20_patterns = [
-              (re.compile(r"^actions/setup-java@v[1-4]$"), "actions/setup-java@v6"),
-              (re.compile(r"^gradle/actions/setup-gradle@v[1-4]$"), "gradle/actions/setup-gradle@v6"),
-              (re.compile(r"^actions/upload-pages-artifact@v[1-3]$"), "actions/upload-pages-artifact@v5"),
-              (re.compile(r"^actions/deploy-pages@v[1-4]$"), "actions/deploy-pages@v5"),
-              (re.compile(r"^actions/checkout@v[1-4]$"), "actions/checkout@v7"),
-              (re.compile(r"^actions/upload-artifact@v[1-4]$"), "actions/upload-artifact@v7"),
-              (re.compile(r"^actions/download-artifact@v[1-4]$"), "actions/download-artifact@v8"),
-              (re.compile(r"^actions/labeler@v[1-5]$"), "actions/labeler@v7"),
-              (re.compile(r"^actions/github-script@v[1-8]$"), "actions/github-script@v9"),
-          ]
-
-          def iter_non_block_lines(path: Path):
-              in_run_block = False
-              run_indent = 0
-              for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                  stripped = raw_line.strip()
-                  indent = len(raw_line) - len(raw_line.lstrip(" "))
-                  if in_run_block:
-                      if stripped == "" or indent > run_indent:
-                          continue
-                      in_run_block = False
-                  if not stripped or stripped.startswith("#"):
-                      continue
-                  if run_block_re.match(stripped):
-                      in_run_block = True
-                      run_indent = indent
-                      continue
-                  yield lineno, stripped
-
-          def parse_top_level_env(path: Path):
-              env_map = {}
-              in_env = False
-              for raw_line in path.read_text(encoding="utf-8").splitlines():
-                  if raw_line.startswith("env:"):
-                      in_env = True
-                      continue
-                  if in_env:
-                      if raw_line and not raw_line.startswith(" "):
-                          break
-                      m = env_var_re.match(raw_line)
-                      if m:
-                          env_map[m.group(1)] = m.group(2).strip()
-              return env_map
-
-          def parse_feature_set(raw: str):
-              return {item.strip() for item in raw.split(",") if item.strip()}
-
-          def validate_third_party_pin(path: Path, lineno: int, action_ref: str):
-              if action_ref.startswith(("./", "actions/", "github/")):
-                  return
-              if "@" not in action_ref:
-                  errors.append(
-                      f"{path}:{lineno}: third-party action `{action_ref}` must be pinned to a "
-                      "40-character lowercase commit SHA (e.g. `owner/repo@<40-char-sha> # vX.Y.Z`)."
-                  )
-                  return
-              _, ref = action_ref.rsplit("@", 1)
-              if ref in ("master", "main"):
-                  errors.append(
-                      f"{path}:{lineno}: third-party action `{action_ref}` references mutable branch "
-                      f"`@{ref}`; pin to a 40-character lowercase commit SHA instead."
-                  )
-              elif not full_sha_re.match(ref):
-                  errors.append(
-                      f"{path}:{lineno}: third-party action `{action_ref}` is not pinned to a "
-                      "40-character lowercase commit SHA (add a trailing `# vX.Y.Z` comment for Dependabot)."
-                  )
-
-          workflow_uses = {}
-          for wf in workflow_files:
-              uses_list = []
-              for lineno, line in iter_non_block_lines(wf):
-                  uses_match = uses_re.match(line)
-                  if uses_match:
-                      action_ref = uses_match.group(1)
-                      uses_list.append(action_ref)
-                      if action_ref.startswith("dtolnay/rust-toolchain@"):
-                          errors.append(
-                              f"{wf}:{lineno}: direct `{action_ref}` is disallowed in workflows; "
-                              "use `./.github/actions/setup-rust` instead."
-                          )
-                      for pat, replacement in deprecated_node20_patterns:
-                          if pat.match(action_ref):
-                              errors.append(
-                                  f"{wf}:{lineno}: deprecated Node 20 action `{action_ref}`; "
-                                  f"upgrade to `{replacement}`."
-                              )
-                      validate_third_party_pin(wf, lineno, action_ref)
-
-                  tc_match = toolchain_re.match(line)
-                  if tc_match:
-                      errors.append(
-                          f"{wf}:{lineno}: hardcoded `toolchain:` input (`{tc_match.group(1)}`) "
-                          "is disallowed in workflows; use `./.github/actions/setup-rust`."
-                      )
-              workflow_uses[wf.name] = uses_list
-
-          for action_file in action_files:
-              for lineno, line in iter_non_block_lines(action_file):
-                  uses_match = uses_re.match(line)
-                  if uses_match:
-                      action_ref = uses_match.group(1)
-                      for pat, replacement in deprecated_node20_patterns:
-                          if pat.match(action_ref):
-                              errors.append(
-                                  f"{action_file}:{lineno}: deprecated Node 20 action `{action_ref}`; "
-                                  f"upgrade to `{replacement}`."
-                              )
-                      validate_third_party_pin(action_file, lineno, action_ref)
-
-          if setup_rust_action.is_file():
-              expr_prefix = "$" + "{{"
-              for lineno, line in iter_non_block_lines(setup_rust_action):
-                  tc_match = toolchain_re.match(line)
-                  if tc_match:
-                      val = tc_match.group(1).strip().strip("\"'")
-                      if not val.startswith(expr_prefix):
-                          errors.append(
-                              f"{setup_rust_action}:{lineno}: `toolchain:` must be dynamically "
-                              f"resolved from rust-toolchain.toml, not hardcoded (`{val}`)."
-                          )
-
-          # Composite action adoption checks
-          smoke_workflows = (
-              "release.yml",
-              "build-artifacts.yml",
-              "prerelease-windows-android.yml",
-          )
-          for wf_name in smoke_workflows:
-              wf_path = workflows_dir / wf_name
-              if wf_name not in workflow_uses:
-                  errors.append(f"Missing expected delivery workflow: {wf_path}")
-                  continue
-              if "./.github/actions/smoke-test-desktop" not in workflow_uses[wf_name]:
-                  errors.append(
-                      f"{wf_path}: must invoke `./.github/actions/smoke-test-desktop` instead of inline smoke checks."
-                  )
-              wf_text = wf_path.read_text(encoding="utf-8")
-              if '"/json/version"' in wf_text or '"Rust-browser initialized"' in wf_text:
-                  errors.append(
-                      f"{wf_path}: contains inline desktop smoke-test script; delegate to `./.github/actions/smoke-test-desktop`."
-                  )
-
-          wiki_wf = workflows_dir / "wiki-sync.yml"
-          if wiki_wf.is_file():
-              wiki_uses = workflow_uses.get("wiki-sync.yml", [])
-              wiki_text = wiki_wf.read_text(encoding="utf-8")
-              if "./.github/actions/setup-rust" not in wiki_uses and "./.github/actions/stage-wiki" not in wiki_uses:
-                  errors.append(
-                      f"{wiki_wf}: expected `./.github/actions/setup-rust` (or `./.github/actions/stage-wiki`) in validate job."
-                  )
-              if "actions/upload-artifact@v7" not in wiki_uses or "actions/download-artifact@v8" not in wiki_uses:
-                  errors.append(
-                      f"{wiki_wf}: expected artifact handoff (`actions/upload-artifact@v7` -> `actions/download-artifact@v8`) between validate and sync jobs."
-                  )
-              if "stage-wiki" not in wiki_text:
-                  errors.append(
-                      f"{wiki_wf}: expected `repo-tool` `stage-wiki` invocation in validate job."
-                  )
-              if "_Sidebar.md" in wiki_text:
-                  errors.append(
-                      f"{wiki_wf}: contains inline `_Sidebar.md` staging logic; delegate to `repo-tool stage-wiki`."
-                  )
-
-          # Feature parity & ADR 0005 checks across delivery and CI workflows
-          release_env = parse_top_level_env(workflows_dir / "release.yml")
-          build_env = parse_top_level_env(workflows_dir / "build-artifacts.yml")
-          prerelease_env = parse_top_level_env(workflows_dir / "prerelease-windows-android.yml")
-          ci_env = parse_top_level_env(workflows_dir / "ci.yml")
-
-          desktop_sets = {}
-          for label, env_map in (
-              ("release.yml", release_env),
-              ("build-artifacts.yml", build_env),
-              ("prerelease-windows-android.yml", prerelease_env),
-          ):
-              raw = env_map.get("DESKTOP_FEATURES", "")
-              if not raw:
-                  errors.append(f".github/workflows/{label}: missing top-level env `DESKTOP_FEATURES`.")
-                  continue
-              fset = parse_feature_set(raw)
-              desktop_sets[label] = fset
-              for required_feat in ("updater", "vector-render"):
-                  if required_feat not in fset:
-                      errors.append(
-                          f".github/workflows/{label}: DESKTOP_FEATURES must include `{required_feat}`."
-                      )
-
-          if len(desktop_sets) == 3:
-              ref_set = desktop_sets["release.yml"]
-              for label, fset in desktop_sets.items():
-                  if fset != ref_set:
-                      errors.append(
-                          f".github/workflows/{label}: DESKTOP_FEATURES ({sorted(fset)}) "
-                          f"diverges from release.yml ({sorted(ref_set)})."
-                      )
-
-          nonprod_mobile_sets = {}
-          for label, env_map in (
-              ("build-artifacts.yml", build_env),
-              ("prerelease-windows-android.yml", prerelease_env),
-              ("ci.yml", ci_env),
-          ):
-              raw = env_map.get("MOBILE_FFI_FEATURES", "")
-              if not raw:
-                  errors.append(f".github/workflows/{label}: missing top-level env `MOBILE_FFI_FEATURES`.")
-                  continue
-              fset = parse_feature_set(raw)
-              nonprod_mobile_sets[label] = fset
-              for required_feat in ("net", "vector-render", "layout"):
-                  if required_feat not in fset:
-                      errors.append(
-                          f".github/workflows/{label}: MOBILE_FFI_FEATURES must include `{required_feat}`."
-                      )
-
-          if len(nonprod_mobile_sets) == 3:
-              ref_mobile = nonprod_mobile_sets["build-artifacts.yml"]
-              for label, fset in nonprod_mobile_sets.items():
-                  if fset != ref_mobile:
-                      errors.append(
-                          f".github/workflows/{label}: MOBILE_FFI_FEATURES ({sorted(fset)}) "
-                          f"diverges from build-artifacts.yml ({sorted(ref_mobile)})."
-                      )
-
-          release_mobile_ffi = parse_feature_set(release_env.get("MOBILE_FFI_FEATURES", ""))
-          release_desktop_ffi = parse_feature_set(release_env.get("DESKTOP_FFI_FEATURES", ""))
-          if "net" in release_mobile_ffi or "net" in release_desktop_ffi:
-              errors.append(
-                  ".github/workflows/release.yml: ADR 0005 violation — `net` must not be enabled in tagged production FFI builds."
-              )
-          if "build-artifacts.yml" in nonprod_mobile_sets:
-              expected_release_mobile = nonprod_mobile_sets["build-artifacts.yml"] - {"net"}
-              if release_mobile_ffi != expected_release_mobile:
-                  errors.append(
-                      f".github/workflows/release.yml: MOBILE_FFI_FEATURES ({sorted(release_mobile_ffi)}) "
-                      f"must match non-production MOBILE_FFI_FEATURES without `net` ({sorted(expected_release_mobile)})."
-                  )
-
-          # Combined-feature CI coverage checks
-          ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
-          for required_snippet in (
-              "feature: updater,net",
-              "feature: net,vector-render,layout",
-              "--features net,vector-render,layout --target \"$TARGET\"",
-          ):
-              if required_snippet not in ci_text:
-                  errors.append(
-                      f".github/workflows/ci.yml: missing required combined-feature check `{required_snippet}`."
-                  )
-
-          # Prerelease explicit-ref cache poisoning guardrail
-          prerelease_text = (workflows_dir / "prerelease-windows-android.yml").read_text(encoding="utf-8")
-          if prerelease_text.count('cache: "false"') < 2:
-              errors.append(
-                  ".github/workflows/prerelease-windows-android.yml: must preserve `cache: \"false\"` on both setup-rust publishing jobs."
-              )
-
-          if errors:
-              print("ERROR: Workflow hygiene audit FAILED:", file=sys.stderr)
-              for err in errors:
-                  print(f"  - {err}", file=sys.stderr)
-              sys.exit(1)
-
-          print(
-              f"Workflow hygiene audit PASSED ({len(workflow_files)} workflow files and "
-              f"{len(action_files)} composite actions verified)."
-          )
-          PY
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
 
       - name: Verify documentation, workspace crate sync, and license notices
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync

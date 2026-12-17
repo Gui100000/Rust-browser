@@ -141,20 +141,23 @@ pub(crate) fn render_settings_drawer(
     {
         changed = true;
     }
-    if ui
-        .checkbox(&mut settings.strict_taint_firewall, "Strict Taint Firewall")
-        .changed()
-    {
-        changed = true;
-    }
-    if ui
-        .checkbox(&mut settings.zero_token_sleep_enabled, "Zero-Token Sleep")
-        .changed()
-    {
-        changed = true;
-    }
+    let mut strict_taint_firewall = true;
+    ui.add_enabled(
+        false,
+        egui::Checkbox::new(&mut strict_taint_firewall, "Strict Taint Firewall"),
+    )
+    .on_disabled_hover_text("Enforced by security policy and cannot be disabled.");
+    let mut zero_token_sleep_enabled = true;
+    ui.add_enabled(
+        false,
+        egui::Checkbox::new(&mut zero_token_sleep_enabled, "Zero-Token Sleep"),
+    )
+    .on_disabled_hover_text("Enforced by security policy and cannot be disabled.");
+    ui.small("Security policy enforces Strict Taint Firewall and Zero-Token Sleep.");
 
     if changed {
+        settings.strict_taint_firewall = true;
+        settings.zero_token_sleep_enabled = true;
         shell.update_settings(settings.clone());
         result
             .actions
@@ -917,5 +920,71 @@ fn render_action_log_drawer(
     });
     if let Some(id) = toggle_select {
         shell.action_log_viewer_mut().toggle_select_entry(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_core::{ControlMode, HandoffState, ViewportSize};
+
+    use super::*;
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        walk(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in shapes {
+            walk(&clipped.shape, out);
+        }
+    }
+
+    #[test]
+    fn settings_drawer_locks_strict_taint_firewall_and_zero_token_sleep_with_policy_note() {
+        let ctx = egui::Context::default();
+        let mut shell = HeadlessUiShell::new(
+            ViewportSize::new(1280, 800, 1.0),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+        );
+        let mut drawer_state = ChromeDrawerInputState {
+            settings_open: true,
+            ..ChromeDrawerInputState::default()
+        };
+        let mut render_result = ChromeRenderResult::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 800.0),
+            )),
+            ..egui::RawInput::default()
+        };
+
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                render_settings_drawer(ui, &mut shell, &mut drawer_state, &mut render_result);
+            });
+        });
+        output.textures_delta.clear();
+
+        let mut texts = Vec::new();
+        collect_texts(&output.shapes, &mut texts);
+        assert!(texts.iter().any(|t| t.contains("Ad & Tracker Blocker")));
+        assert!(texts.iter().any(|t| t.contains("Strict Taint Firewall")));
+        assert!(texts.iter().any(|t| t.contains("Zero-Token Sleep")));
+        assert!(texts.iter().any(|t| {
+            t.contains("Security policy enforces Strict Taint Firewall and Zero-Token Sleep.")
+        }));
+        assert!(render_result.actions.is_empty());
+        assert!(shell.settings().strict_taint_firewall);
+        assert!(shell.settings().zero_token_sleep_enabled);
     }
 }

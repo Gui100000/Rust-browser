@@ -452,7 +452,8 @@ fn browser_app_syncs_accessibility_and_autonomy_settings_across_startup_and_save
     updated.high_contrast_mode = false;
     updated.font_scale = 4.5; // should clamp to 3.0
     updated.autonomy_level = AgentAutonomyLevel::Autonomous;
-    app.update_settings(updated);
+    app.update_settings(updated)
+        .expect("valid settings update should succeed");
 
     assert!(!app.settings().high_contrast_mode);
     assert!((app.settings().font_scale - 3.0).abs() < f32::EPSILON);
@@ -778,7 +779,8 @@ fn form_factor_override_is_honored_across_new_resize_and_update_settings() {
     // Updating settings must preserve form_factor_override on both config and UI shell.
     let mut settings = app.settings().clone();
     settings.high_contrast_mode = true;
-    app.update_settings(settings);
+    app.update_settings(settings)
+        .expect("valid settings update should succeed");
     assert_eq!(
         app.config().form_factor_override,
         Some(DeviceFormFactor::Phone)
@@ -986,7 +988,8 @@ fn update_settings_font_scale_immediately_updates_layout_and_web_engine_metrics(
     // without calling handle_viewport_resize.
     let mut settings = app.settings().clone();
     settings.font_scale = 2.0;
-    app.update_settings(settings);
+    app.update_settings(settings)
+        .expect("valid font_scale update should succeed");
 
     let zoomed_layout = app.layout();
     assert_eq!(zoomed_layout.mode, LayoutMode::DesktopMultiPane);
@@ -2051,16 +2054,28 @@ fn handle_viewport_resize_atomically_updates_orchestrator_form_factor_and_engine
     assert_eq!(wasi_res.stdout, "custom-wasi-ok");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Updating settings (strict_taint_firewall) forwards updated SandboxExecutionPolicy to
-    // orchestrator while keeping the custom WASI sandbox intact.
-    let mut updated = app.settings().clone();
-    updated.strict_taint_firewall = false;
-    app.update_settings(updated);
+    // Attempting to disable strict_taint_firewall via update_settings must fail closed without
+    // weakening SandboxExecutionPolicy or disturbing the custom WASI sandbox.
+    let mut invalid = app.settings().clone();
+    invalid.strict_taint_firewall = false;
+    let err = app
+        .update_settings(invalid)
+        .expect_err("disabling strict_taint_firewall via update_settings must fail closed");
+    assert!(matches!(err, CoreError::ConfigError(_)));
     assert_eq!(
         app.orchestrator().device_form_factor(),
         DeviceFormFactor::Phone
     );
-    assert!(!app.orchestrator().sandbox_policy().is_strict());
+    assert!(app.orchestrator().sandbox_policy().is_strict());
+
+    // Valid settings update (toggling adblock) succeeds and keeps the custom WASI sandbox intact.
+    let mut valid = app.settings().clone();
+    valid.adblock_enabled = true;
+    app.update_settings(valid)
+        .expect("valid adblock toggle should succeed");
+    assert!(web_engine::WebEngineBackend::adblock_enabled(
+        app.web_engine()
+    ));
     let wasi_res2 = app
         .run_wasi_tool(WasiExecutionRequest::new(
             "custom-helper-2",
@@ -2752,7 +2767,11 @@ fn with_config_path_persists_all_granular_settings_fields_across_restart() {
         ShortcutAction::FocusUrlBar,
         ShortcutBinding::new("K", true, false, false, false),
     );
-    app.update_settings(updated.clone());
+    app.update_settings(updated.clone())
+        .expect("valid settings update should persist config.toml");
+    assert!(!web_engine::WebEngineBackend::adblock_enabled(
+        app.web_engine()
+    ));
 
     let loaded = BrowserConfig::load_or_migrate_file(&config_path)
         .expect("saved config.toml should reload cleanly");
@@ -2765,6 +2784,47 @@ fn with_config_path_persists_all_granular_settings_fields_across_restart() {
         ViewportSize::new(1440, 900, 1.0),
     );
     assert_eq!(restarted.settings(), &updated);
+    assert!(!web_engine::WebEngineBackend::adblock_enabled(
+        restarted.web_engine()
+    ));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn update_settings_toggles_live_adblock_and_fails_closed_on_invalid_config() {
+    use web_engine::WebEngineBackend as _;
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig::default(),
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    assert!(!app.web_engine().adblock_enabled());
+
+    let mut enable_adblock = app.settings().clone();
+    enable_adblock.adblock_enabled = true;
+    app.update_settings(enable_adblock.clone())
+        .expect("enabling adblock should succeed");
+    assert!(app.web_engine().adblock_enabled());
+    assert!(app.config().privacy.adblock_enabled);
+
+    let mut invalid_sleep = app.settings().clone();
+    invalid_sleep.adblock_enabled = false;
+    invalid_sleep.zero_token_sleep_enabled = false;
+    let err = app
+        .update_settings(invalid_sleep)
+        .expect_err("disabling zero_token_sleep_enabled must fail closed");
+    assert!(matches!(err, CoreError::ConfigError(_)));
+    // Failed validation must not mutate in-memory config, UI settings, or live engine state.
+    assert!(app.web_engine().adblock_enabled());
+    assert_eq!(app.settings(), &enable_adblock);
+    assert!(app.config().agent.zero_token_sleep_enabled);
+
+    let mut disable_adblock = app.settings().clone();
+    disable_adblock.adblock_enabled = false;
+    app.update_settings(disable_adblock)
+        .expect("disabling adblock should succeed");
+    assert!(!app.web_engine().adblock_enabled());
+    assert!(!app.config().privacy.adblock_enabled);
 }

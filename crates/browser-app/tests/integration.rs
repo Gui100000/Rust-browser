@@ -653,7 +653,8 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
     // 2. Non-finite / out-of-range inputs are sanitized at every entry point.
     let mut bad_settings = app.settings().clone();
     bad_settings.font_scale = f32::NAN;
-    app.update_settings(bad_settings);
+    app.update_settings(bad_settings)
+        .expect("sanitized font_scale update should succeed");
     assert!((app.layout().scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
     assert_eq!(
         app.engine_viewport_metrics(),
@@ -692,7 +693,8 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
 
     let mut zoom_settings = app.settings().clone();
     zoom_settings.font_scale = 2.0;
-    app.update_settings(zoom_settings);
+    app.update_settings(zoom_settings)
+        .expect("valid zoom_settings update should succeed");
 
     assert!(app.layout().scale_metrics.chrome_bar_height_px > baseline_chrome_h);
     assert!(app.layout().scale_metrics.chrome_font_size_px > baseline_chrome_font);

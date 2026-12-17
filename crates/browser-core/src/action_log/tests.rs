@@ -65,6 +65,76 @@ fn redacts_api_keys_oauth_secrets_cookies_jwts_and_auth_query_params() {
 }
 
 #[test]
+fn redact_action_log_text_cow_borrows_clean_and_owns_every_secret_class() {
+    use std::borrow::Cow;
+
+    for clean in [
+        "",
+        "https://example.com/articles/rust-2024?page=2&sort=asc",
+        "Tool call completed (see structuredContent).",
+        "node_count=128 merkle_root_hash=abcdef0123456789",
+    ] {
+        let res = redact_action_log_text_cow(clean);
+        assert!(
+            matches!(res, Cow::Borrowed(s) if std::ptr::eq(s, clean)),
+            "clean input `{clean}` must return Cow::Borrowed without allocating"
+        );
+    }
+
+    let secret_cases = [
+        (
+            "https://alice:pw999@example.org/home",
+            "pw999",
+            "URL userinfo",
+        ),
+        (
+            "Authorization: Bearer bearer_tok_987",
+            "bearer_tok_987",
+            "bearer header",
+        ),
+        (
+            "oauth_secret=os_secret_val&ok=1",
+            "os_secret_val",
+            "extra sensitive key",
+        ),
+        (
+            "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sigValue99",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "JWT",
+        ),
+        ("key sk-live1234567890", "sk-live1234567890", "sk- prefix"),
+        (
+            "gh ghp_abcdef1234567890",
+            "ghp_abcdef1234567890",
+            "ghp_ prefix",
+        ),
+        (
+            "slack xoxb-1234567890-abcdef",
+            "xoxb-1234567890-abcdef",
+            "xoxb- prefix",
+        ),
+        (
+            "gcp AIzaSyD1234567890abcdef",
+            "AIzaSyD1234567890abcdef",
+            "AIza prefix",
+        ),
+    ];
+    for (raw, secret, label) in secret_cases {
+        let res = redact_action_log_text_cow(raw);
+        assert!(
+            matches!(res, Cow::Owned(_)),
+            "{label} must return Cow::Owned"
+        );
+        assert!(
+            !res.contains(secret),
+            "{label} leaked raw credential in `{res}`"
+        );
+        assert!(res.contains("[REDACTED]"), "{label} missing [REDACTED]");
+        assert_eq!(res.as_ref(), redact_action_log_text(raw));
+    }
+}
+
+#[test]
 fn debug_representation_is_redacted_and_bounded() {
     let mut entry = BrowserActionLogEntry::new(
         ActionActorSegment::AiAgent,

@@ -621,3 +621,147 @@ fn secret_redaction_in_errors_responses_and_notifications() {
     assert!(!ticket_wire.contains("tok_secret"));
     assert!(ticket_wire.contains("[REDACTED]"));
 }
+
+#[test]
+fn jsonrpc_compact_summary_saves_over_50_percent_bytes_and_supports_legacy_opt_in() {
+    let compact_dispatcher =
+        McpJsonRpcDispatcher::new().with_max_trust_level(TrustLevel::UserDirect);
+    assert!(!compact_dispatcher.legacy_dual_text_content());
+
+    let legacy_dispatcher = McpJsonRpcDispatcher::new()
+        .with_max_trust_level(TrustLevel::UserDirect)
+        .with_legacy_dual_text_content(true);
+    assert!(legacy_dispatcher.legacy_dual_text_content());
+
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let call_frame = json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "tools/call",
+        "params": {
+            "name": "list_skills",
+            "arguments": {},
+            "trust_level": "user_direct"
+        }
+    })
+    .to_string();
+
+    let compact_resp = compact_dispatcher
+        .handle_raw_json_sync(&mut orch, &call_frame)
+        .expect("compact response");
+    let legacy_resp = legacy_dispatcher
+        .handle_raw_json_sync(&mut orch, &call_frame)
+        .expect("legacy response");
+
+    let compact_wire = compact_resp.to_json_string().expect("serialize compact");
+    let legacy_wire = legacy_resp.to_json_string().expect("serialize legacy");
+
+    assert!(
+        compact_wire.len() * 2 < legacy_wire.len(),
+        "compact JSON-RPC wire ({} bytes) must be < 50% of legacy dual wire ({} bytes)",
+        compact_wire.len(),
+        legacy_wire.len()
+    );
+
+    let compact_result = compact_resp.result.expect("compact result");
+    assert_eq!(compact_result["content"][0]["text"], "ok");
+    assert!(compact_result["structuredContent"].is_object());
+
+    let legacy_result = legacy_resp.result.expect("legacy result");
+    let legacy_text = legacy_result["content"][0]["text"]
+        .as_str()
+        .expect("legacy text");
+    let parsed_legacy: Value =
+        serde_json::from_str(legacy_text).expect("legacy content[0].text must be valid JSON");
+    assert_eq!(parsed_legacy, legacy_result["structuredContent"]);
+}
+
+#[test]
+fn jsonrpc_single_pass_redacts_secrets_in_resources_subscriptions_and_errors() {
+    let dispatcher = McpJsonRpcDispatcher::new().with_max_trust_level(TrustLevel::UserDirect);
+    let mut orch = SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+
+    // 1. Subscribe + navigate with secret-bearing URL query so resources/read and
+    //    subscriptions/listen both carry redacted output in a single pass.
+    let sub_frame = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "resources/subscribe",
+        "params": { "uri": "browser://tab/1/semantic-graph" }
+    })
+    .to_string();
+    let _ = dispatcher.handle_raw_json_sync(&mut orch, &sub_frame);
+
+    let nav_frame = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "navigate",
+            "arguments": {
+                "url": "https://example.org/page?token=tok_leak_555&api_key=sk-live1234567890"
+            },
+            "trust_level": "user_direct"
+        }
+    })
+    .to_string();
+    let nav_wire = dispatcher
+        .handle_raw_json_sync(&mut orch, &nav_frame)
+        .expect("nav response")
+        .to_json_string()
+        .expect("serialize nav");
+    assert!(!nav_wire.contains("tok_leak_555"));
+    assert!(!nav_wire.contains("sk-live1234567890"));
+
+    // 2. resources/read redacts secrets in serialized resource text.
+    let read_frame = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "resources/read",
+        "params": { "uri": "browser://tabs" }
+    })
+    .to_string();
+    let read_wire = dispatcher
+        .handle_raw_json_sync(&mut orch, &read_frame)
+        .expect("read response")
+        .to_json_string()
+        .expect("serialize read");
+    assert!(!read_wire.contains("tok_leak_555"));
+    assert!(!read_wire.contains("sk-live1234567890"));
+
+    // 3. subscriptions/listen redacts secrets in drained events.
+    let listen_frame = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "subscriptions/listen",
+        "params": {}
+    })
+    .to_string();
+    let listen_wire = dispatcher
+        .handle_raw_json_sync(&mut orch, &listen_frame)
+        .expect("listen response")
+        .to_json_string()
+        .expect("serialize listen");
+    assert!(!listen_wire.contains("tok_leak_555"));
+    assert!(!listen_wire.contains("sk-live1234567890"));
+
+    // 4. JsonRpcError redacts API key prefixes (sk-, ghp_, xoxb_, AIza) and JWTs.
+    let err = JsonRpcError::internal_error(
+        "leaked sk-live1234567890 ghp_1234567890abcdef xoxb-1234567890-abc \
+         AIzaSy1234567890 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI1In0.sig_abc",
+    );
+    for secret in [
+        "sk-live1234567890",
+        "ghp_1234567890abcdef",
+        "xoxb-1234567890-abc",
+        "AIzaSy1234567890",
+        "eyJhbGciOiJIUzI1NiJ9",
+    ] {
+        assert!(
+            !err.message.contains(secret),
+            "JsonRpcError leaked raw credential in `{}`",
+            err.message
+        );
+    }
+    assert!(err.message.contains("[REDACTED]"));
+}

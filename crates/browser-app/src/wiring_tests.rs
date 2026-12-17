@@ -691,7 +691,7 @@ fn mcp_stdio_translate_page_obeys_browser_app_override_and_live_translator() {
         "MCP translate_page must succeed: {default_resp}"
     );
     assert!(
-        default_resp.contains(r#"\"target_language\":\"en\""#),
+        default_resp.contains(r#""target_language":"en""#),
         "MCP translate_page must default to en: {default_resp}"
     );
     assert!(
@@ -716,7 +716,7 @@ fn mcp_stdio_translate_page_obeys_browser_app_override_and_live_translator() {
         "OriginalLanguage translate_page must succeed: {orig_resp}"
     );
     assert!(
-        orig_resp.contains(r#"\"target_language\":\"it\""#),
+        orig_resp.contains(r#""target_language":"it""#),
         "OriginalLanguage override must target source language it: {orig_resp}"
     );
     assert!(
@@ -744,7 +744,7 @@ fn mcp_stdio_translate_page_obeys_browser_app_override_and_live_translator() {
         "custom fr translate_page must succeed: {custom_resp}"
     );
     assert!(
-        custom_resp.contains(r#"\"target_language\":\"fr\""#),
+        custom_resp.contains(r#""target_language":"fr""#),
         "custom override must target fr: {custom_resp}"
     );
     assert!(
@@ -766,7 +766,7 @@ fn mcp_stdio_translate_page_obeys_browser_app_override_and_live_translator() {
         "reset translate_page must succeed: {reset_resp}"
     );
     assert!(
-        reset_resp.contains(r#"\"target_language\":\"en\""#),
+        reset_resp.contains(r#""target_language":"en""#),
         "reset override must target en: {reset_resp}"
     );
     assert!(

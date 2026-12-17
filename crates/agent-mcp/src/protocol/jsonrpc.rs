@@ -6,7 +6,8 @@
 //! Zero-Token Sleep, non-blocking `HandoffTicket` elicitation, bounded frame limits, and
 //! secret redaction.
 
-use browser_core::{CoreError, TrustLevel, redact_sensitive_text};
+use browser_core::action_log::redact_action_log_text_cow;
+use browser_core::{CoreError, TrustLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use web_engine::{WebEngineBackend, WebEngineFactory};
@@ -103,7 +104,7 @@ impl JsonRpcNotification {
         });
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
-            method: redact_sensitive_text(&method.into()),
+            method: redact_action_log_text_cow(&method.into()).into_owned(),
             params: redacted_params,
         }
     }
@@ -131,7 +132,7 @@ impl JsonRpcError {
         });
         Self {
             code,
-            message: redact_sensitive_text(message.as_ref()),
+            message: redact_action_log_text_cow(message.as_ref()).into_owned(),
             data: redacted_data,
         }
     }
@@ -400,6 +401,7 @@ pub struct McpJsonRpcDispatcher {
     capabilities: McpServerCapabilities,
     max_frame_bytes: usize,
     max_trust_level: TrustLevel,
+    legacy_dual_text_content: bool,
 }
 
 impl Default for McpJsonRpcDispatcher {
@@ -418,6 +420,7 @@ impl McpJsonRpcDispatcher {
             capabilities: McpServerCapabilities::default(),
             max_frame_bytes: DEFAULT_MAX_JSONRPC_FRAME_BYTES,
             max_trust_level: TrustLevel::UntrustedWebContent,
+            legacy_dual_text_content: false,
         }
     }
 
@@ -455,6 +458,23 @@ impl McpJsonRpcDispatcher {
             max_trust_level
         };
         self
+    }
+
+    /// Enables or disables legacy dual JSON text encoding in `content[0].text` for
+    /// `tools/call` responses.
+    ///
+    /// Defaults to `false`, emitting a concise deterministic summary in `content[0].text`
+    /// while placing the full redacted payload in `structuredContent`.
+    #[must_use]
+    pub const fn with_legacy_dual_text_content(mut self, enabled: bool) -> Self {
+        self.legacy_dual_text_content = enabled;
+        self
+    }
+
+    /// Returns whether legacy dual JSON text encoding in `content[0].text` is enabled.
+    #[must_use]
+    pub const fn legacy_dual_text_content(&self) -> bool {
+        self.legacy_dual_text_content
     }
 
     /// Returns the configured maximum frame size in bytes.
@@ -521,7 +541,10 @@ impl McpJsonRpcDispatcher {
             "tools/call" => {
                 match parse_tools_call_params(req.params.as_ref(), self.max_trust_level) {
                     Ok(call) => match server.call_tool_v2(call) {
-                        Ok(outcome) => JsonRpcResponse::ok(id, encode_tool_outcome(&outcome)),
+                        Ok(outcome) => JsonRpcResponse::ok(
+                            id,
+                            encode_tool_outcome(&outcome, self.legacy_dual_text_content),
+                        ),
                         Err(err) => JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err)),
                     },
                     Err(err) => JsonRpcResponse::err(id, err),
@@ -619,7 +642,10 @@ impl McpJsonRpcDispatcher {
                 "tools/call" => {
                     match parse_tools_call_params(req.params.as_ref(), self.max_trust_level) {
                         Ok(call) => match orchestrator.call_tool_v2(call).await {
-                            Ok(outcome) => JsonRpcResponse::ok(id, encode_tool_outcome(&outcome)),
+                            Ok(outcome) => JsonRpcResponse::ok(
+                                id,
+                                encode_tool_outcome(&outcome, self.legacy_dual_text_content),
+                            ),
                             Err(err) => {
                                 JsonRpcResponse::err(id, JsonRpcError::from_agent_error(&err))
                             }

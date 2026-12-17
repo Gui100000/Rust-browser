@@ -38,5 +38,5 @@ pub use self::store::{ActionLogFileFormat, BrowserActionLogStore, ImportMode, Im
 pub use self::types::{
     ACTION_LOG_SCHEMA_VERSION, ActionActorSegment, ActionLogError, ActionLogFilter, ActionOutcome,
     ActionSeverity, BrowserActionLogEntry, DEFAULT_ACTION_LOG_CAPACITY, DEFAULT_MAX_IMPORT_ENTRIES,
-    DEFAULT_MAX_IMPORT_FILE_BYTES, redact_action_log_text,
+    DEFAULT_MAX_IMPORT_FILE_BYTES, redact_action_log_text, redact_action_log_text_cow,
 };

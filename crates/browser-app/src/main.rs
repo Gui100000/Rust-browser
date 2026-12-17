@@ -532,51 +532,8 @@ fn configure_desktop_subsystems(
 
 #[cfg(feature = "persistence")]
 fn ensure_profile_dir_private(dir: &Path) -> Result<(), String> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder.create(dir).map_err(|err| {
-        format!(
-            "failed to create profile directory '{}': {err}",
-            dir.display()
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let meta = fs::symlink_metadata(dir).map_err(|err| {
-            format!(
-                "failed to inspect profile directory '{}': {err}",
-                dir.display()
-            )
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "profile directory '{}' must not be a symbolic link",
-                dir.display()
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(format!(
-                "profile directory '{}' is not a directory",
-                dir.display()
-            ));
-        }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            format!(
-                "failed to restrict permissions on profile directory '{}': {err}",
-                dir.display()
-            )
-        })?;
-    }
-
-    Ok(())
+    browser_core::secure_fs::ensure_private_dir(dir, "profile directory")
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(feature = "persistence")]
@@ -1791,5 +1748,55 @@ mod tests {
 
         drop(occupied);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(unix, feature = "persistence"))]
+    #[test]
+    fn configure_desktop_subsystems_enforces_0700_profile_dir_0600_stores_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "rust-browser-main-secure-fs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile_dir = root.join("nested").join("profile");
+
+        let config = BrowserConfig::default();
+        let viewport = browser_core::ViewportSize::new(1280, 720, 1.0);
+        let app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport);
+        let wired = configure_desktop_subsystems(app, &config, Some(&profile_dir), true)
+            .expect("configure_desktop_subsystems should create private profile dir and stores");
+        drop(wired);
+
+        let dir_mode = std::fs::symlink_metadata(&profile_dir)
+            .expect("stat profile dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "profile dir must be 0o700, got {dir_mode:o}"
+        );
+
+        for store in ["tabs.redb", "audit.redb"] {
+            let store_path = profile_dir.join(store);
+            let mode = std::fs::symlink_metadata(&store_path)
+                .expect("stat store file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{store} must be 0o600, got {mode:o}");
+        }
+
+        let symlink_profile = root.join("symlink-profile");
+        symlink(&profile_dir, &symlink_profile).expect("create symlink profile dir");
+        let app2 = BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport);
+        assert!(
+            configure_desktop_subsystems(app2, &config, Some(&symlink_profile), true).is_err(),
+            "symlinked profile directory must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

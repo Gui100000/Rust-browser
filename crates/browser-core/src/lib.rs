@@ -27,6 +27,7 @@ pub mod path_guard;
 pub mod persistence;
 pub mod rights;
 pub mod sandbox;
+pub mod secure_fs;
 pub mod skills;
 pub mod tab;
 pub mod tab_context;

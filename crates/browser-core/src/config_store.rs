@@ -1,19 +1,17 @@
 //! Versioned `config.toml` file loading, atomic `.bak` backup creation, sequential migration,
 //! and atomic temp-file rename writes for [`BrowserConfig`].
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{BrowserConfig, CONFIG_SCHEMA_VERSION};
 use crate::error::CoreError;
 use crate::path_guard::{ensure_safe_output_dir, validate_output_file_path};
+use crate::secure_fs;
 
 /// Maximum permitted byte length for a persisted `config.toml` file (1 MiB).
 pub const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
-
-static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Result metadata returned when loading a [`BrowserConfig`] file from disk.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,187 +57,24 @@ pub fn backup_path_for(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn sibling_temp_path(target: &Path, suffix: &str) -> Result<PathBuf, CoreError> {
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| CoreError::ConfigError("target path must include a file name".to_owned()))?;
-    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.{suffix}.{}.{seq}.tmp", std::process::id());
-    Ok(match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    })
-}
-
-/// Creates a new sibling temporary file with owner-only (`0600`) permissions on Unix.
-///
-/// Uses `create_new(true)` so pre-existing paths or symlinks fail closed instead of being
-/// truncated or followed.
-fn create_private_temp_file(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-/// Atomically writes `bytes` to `target` via a sibling temporary file, `sync_all()`, and rename.
+/// Atomically writes `bytes` to `target` via an exclusive randomized sibling temporary file,
+/// `sync_all()`, and atomic rename.
 pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     validate_config_file_path(target)?;
-    let tmp_path = sibling_temp_path(target, "write")?;
-    let write_res = (|| -> Result<(), CoreError> {
-        let mut file = create_private_temp_file(&tmp_path).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to create temporary file '{}': {err}",
-                tmp_path.display()
-            ))
-        })?;
-        file.write_all(bytes).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to write temporary file '{}': {err}",
-                tmp_path.display()
-            ))
-        })?;
-        file.sync_all().map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to sync temporary file '{}': {err}",
-                tmp_path.display()
-            ))
-        })?;
-        drop(file);
-        rename_replace(&tmp_path, target)
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
-
-fn rename_replace(from: &Path, to: &Path) -> Result<(), CoreError> {
-    #[cfg(target_os = "windows")]
-    {
-        const MAX_ATTEMPTS: usize = 5;
-        let mut last_err = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            match fs::rename(from, to) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    if to.exists() && fs::remove_file(to).is_ok() {
-                        match fs::rename(from, to) {
-                            Ok(()) => return Ok(()),
-                            Err(retry_err) => last_err = Some(retry_err),
-                        }
-                    } else {
-                        last_err = Some(err);
-                    }
-                    if attempt + 1 < MAX_ATTEMPTS {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                }
-            }
-        }
-        let err = last_err.unwrap_or_else(|| std::io::Error::other("unknown Windows rename error"));
-        Err(CoreError::ConfigError(format!(
-            "failed to atomically rename '{}' to '{}': {err}",
-            from.display(),
-            to.display()
-        )))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        fs::rename(from, to).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to atomically rename '{}' to '{}': {err}",
-                from.display(),
-                to.display()
-            ))
-        })
-    }
+    secure_fs::write_file_atomic(target, bytes)
+        .map_err(|err| CoreError::ConfigError(err.to_string()))
 }
 
 /// Creates a verified atomic `.bak` backup copy of `source` before an in-place schema upgrade.
 ///
-/// Copies `source` into a sibling temporary file, syncs it to disk, verifies the written byte
-/// length matches `source`, and atomically renames it to `<source>.bak`.
+/// Copies `source` into an exclusive randomized sibling temporary file, syncs it to disk,
+/// verifies the written byte length matches `source`, and atomically renames it to `<source>.bak`.
 pub fn create_atomic_backup(source: &Path) -> Result<PathBuf, CoreError> {
     validate_config_file_path(source)?;
     let backup = backup_path_for(source);
     validate_config_file_path(&backup)?;
-
-    let source_meta = fs::symlink_metadata(source).map_err(|err| {
-        CoreError::ConfigError(format!(
-            "failed to inspect source file '{}' for backup: {err}",
-            source.display()
-        ))
-    })?;
-    if source_meta.file_type().is_symlink() || source_meta.is_dir() {
-        return Err(CoreError::ConfigError(
-            "backup source must be a regular file".to_owned(),
-        ));
-    }
-    let expected_len = source_meta.len();
-    let tmp_path = sibling_temp_path(&backup, "bak")?;
-
-    let copy_res = (|| -> Result<(), CoreError> {
-        let mut src = File::open(source).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to open '{}' for pre-upgrade backup: {err}",
-                source.display()
-            ))
-        })?;
-        let mut dst = create_private_temp_file(&tmp_path).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to create backup temp file '{}': {err}",
-                tmp_path.display()
-            ))
-        })?;
-        let copied = std::io::copy(&mut src, &mut dst).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to copy '{}' into pre-upgrade backup: {err}",
-                source.display()
-            ))
-        })?;
-        drop(src);
-        if copied != expected_len {
-            return Err(CoreError::ConfigError(format!(
-                "pre-upgrade backup size mismatch for '{}' (expected {expected_len} bytes, copied {copied})",
-                source.display()
-            )));
-        }
-        dst.sync_all().map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to sync pre-upgrade backup '{}': {err}",
-                tmp_path.display()
-            ))
-        })?;
-        drop(dst);
-        rename_replace(&tmp_path, &backup)?;
-
-        let verified_meta = fs::symlink_metadata(&backup).map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to verify pre-upgrade backup '{}': {err}",
-                backup.display()
-            ))
-        })?;
-        if verified_meta.len() != expected_len {
-            return Err(CoreError::ConfigError(format!(
-                "pre-upgrade backup verification failed for '{}' (expected {expected_len} bytes, found {})",
-                backup.display(),
-                verified_meta.len()
-            )));
-        }
-        Ok(())
-    })();
-
-    if copy_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    copy_res?;
+    secure_fs::create_atomic_backup(source, &backup)
+        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
     Ok(backup)
 }
 
@@ -336,7 +171,8 @@ impl BrowserConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static CFG_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

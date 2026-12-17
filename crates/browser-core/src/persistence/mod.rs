@@ -4,14 +4,14 @@
 //! and `--no-default-features` mobile/headless dependency graphs free of disk
 //! storage crates.
 
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use redb::{Database, WriteTransaction};
 
-use crate::config_store::{backup_path_for, create_atomic_backup};
+use crate::config_store::backup_path_for;
 use crate::error::CoreError;
+use crate::secure_fs;
 
 mod audit_store;
 mod tab_store;
@@ -27,39 +27,14 @@ pub const MAX_PERSISTED_JSON_BYTES: usize = 1024 * 1024;
 
 /// Opens or creates a `redb` [`Database`] at `path` with owner-only (`0600`) Unix permissions.
 ///
-/// On Unix, newly created files receive mode `0600` atomically at creation time via
-/// `OpenOptionsExt::mode`, and existing files are tightened via `File::set_permissions` on the
-/// already-open file descriptor to avoid path-based TOCTOU races.
+/// Delegates file opening and descriptor-level permission hardening to
+/// [`secure_fs::open_private_read_write_file`].
 pub(crate) fn open_or_create_redb_database(
     path: &Path,
     store_label: &str,
 ) -> Result<Database, CoreError> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-
-    let file = options.open(path).map_err(|err| {
-        CoreError::ConfigError(format!(
-            "failed to open {store_label} file '{}': {err}",
-            path.display()
-        ))
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|err| {
-                CoreError::ConfigError(format!(
-                    "failed to restrict permissions on {store_label} '{}': {err}",
-                    path.display()
-                ))
-            })?;
-    }
+    let file = secure_fs::open_private_read_write_file(path, store_label)
+        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
 
     let backend = redb::backends::FileBackend::new(file);
 
@@ -70,7 +45,10 @@ pub(crate) fn open_or_create_redb_database(
 
 /// Creates a verified atomic `.bak` snapshot of `path` before running an in-place schema upgrade.
 pub(crate) fn backup_store_file(path: &Path) -> Result<PathBuf, CoreError> {
-    create_atomic_backup(path)
+    let backup = backup_path_for(path);
+    secure_fs::create_atomic_backup(path, &backup)
+        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+    Ok(backup)
 }
 
 /// Runs sequential `vN -> vN+1` migrations on an open `redb` [`Database`] inside a single atomic

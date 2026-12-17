@@ -17,8 +17,8 @@
     "CARGO_TERM_COLOR": "always",
     "RUST_BACKTRACE": "1"
   },
-  "onCreateCommand": "rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy && rustup default 1.100.1 && (command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny) && (command -v cargo-audit >/dev/null 2>&1 || cargo install --locked cargo-audit)",
-  "updateContentCommand": "cargo fetch --locked && cargo build --manifest-path tools/repo-tool/Cargo.toml",
+  "onCreateCommand": "rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy && rustup default 1.100.1 && (command -v cargo-deny >/dev/null 2>&1 || cargo install --locked --version 0.22.3 cargo-deny) && (command -v cargo-audit >/dev/null 2>&1 || cargo install --locked --version 0.23.0 cargo-audit)",
+  "updateContentCommand": "cargo fetch --locked && cargo build --manifest-path tools/repo-tool/Cargo.toml --offline && cargo check --workspace --all-targets --locked",
   "forwardPorts": [
     8787,
     9222
@@ -52,6 +52,10 @@
       "settings": {
         "rust-analyzer.check.command": "clippy",
         "rust-analyzer.check.allTargets": true,
+        "rust-analyzer.linkedProjects": [
+          "Cargo.toml",
+          "tools/repo-tool/Cargo.toml"
+        ],
         "editor.formatOnSave": true
       }
     }

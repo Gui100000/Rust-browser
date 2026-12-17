@@ -127,7 +127,7 @@ fn redact_action_log_text_cow_borrows_clean_and_owns_every_secret_class() {
         );
         assert!(
             !res.contains(secret),
-            "{label} leaked `{secret}` in `{res}`"
+            "{label} leaked raw credential in `{res}`"
         );
         assert!(res.contains("[REDACTED]"), "{label} missing [REDACTED]");
         assert_eq!(res.as_ref(), redact_action_log_text(raw));

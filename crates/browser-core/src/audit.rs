@@ -1062,7 +1062,7 @@ mod tests {
                 matches!(res, Cow::Owned(_)),
                 "{label} must return Cow::Owned"
             );
-            assert!(!res.contains(secret), "{label} leaked secret `{secret}`");
+            assert!(!res.contains(secret), "{label} leaked raw credential");
             assert!(res.contains("[REDACTED]"), "{label} missing [REDACTED]");
             assert_eq!(res.as_ref(), redact_sensitive_text(raw));
         }

@@ -1266,7 +1266,7 @@ fn stdio_single_pass_redacts_all_sensitive_keys_and_token_classes_in_compact_and
         ] {
             assert!(
                 !wire.contains(secret),
-                "legacy={legacy} leaked inline secret `{secret}`"
+                "legacy={legacy} leaked inline raw credential"
             );
         }
         assert!(wire.contains("[REDACTED]"));

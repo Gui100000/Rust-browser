@@ -759,7 +759,7 @@ fn jsonrpc_single_pass_redacts_secrets_in_resources_subscriptions_and_errors() {
     ] {
         assert!(
             !err.message.contains(secret),
-            "JsonRpcError leaked `{secret}` in `{}`",
+            "JsonRpcError leaked raw credential in `{}`",
             err.message
         );
     }

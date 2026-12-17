@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/labels.yml"
       - ".github/milestones.yml"
+      - ".github/prerelease-manifest.json"
       - ".github/labeler.yml"
       - ".github/release.yml"
       - ".github/dependabot.yml"
@@ -18,6 +19,7 @@ on:
     paths:
       - ".github/labels.yml"
       - ".github/milestones.yml"
+      - ".github/prerelease-manifest.json"
       - ".github/labeler.yml"
       - ".github/release.yml"
       - ".github/dependabot.yml"
@@ -57,10 +59,12 @@ jobs:
       - name: Validate .github/labels.yml and .github/milestones.yml
         run: |
           python3 - <<'PY'
+          import fnmatch
           import json
           import re
           import subprocess
           import sys
+          from datetime import datetime
           from pathlib import Path
 
           def load_yaml(path: Path):
@@ -83,9 +87,11 @@ jobs:
 
           errors = []
           hex_re = re.compile(r"^[0-9a-fA-F]{6}$")
+          due_on_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
           labels_path = Path(".github/labels.yml")
           milestones_path = Path(".github/milestones.yml")
+          prerelease_path = Path(".github/prerelease-manifest.json")
 
           defined_labels_lower = set()
           defined_labels = []
@@ -183,8 +189,29 @@ jobs:
                       f"Label {ref_label!r} referenced in {', '.join(sources)} is missing from {labels_path}."
                   )
 
+          # Parse active prerelease version from .github/prerelease-manifest.json
+          expected_prerelease_title = None
+          if not prerelease_path.is_file():
+              errors.append(f"Missing required manifest: {prerelease_path}")
+          else:
+              try:
+                  prerelease_data = json.loads(prerelease_path.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  errors.append(f"Failed to parse JSON in {prerelease_path}: {exc}")
+                  prerelease_data = None
+
+              if not isinstance(prerelease_data, dict):
+                  errors.append(f"{prerelease_path} must be a JSON object.")
+              else:
+                  prerelease_version = prerelease_data.get("version")
+                  if not isinstance(prerelease_version, str) or not prerelease_version.strip():
+                      errors.append(f"{prerelease_path} must define a non-empty string `version`.")
+                  else:
+                      expected_prerelease_title = f"v{prerelease_version.strip()}"
+
           # Validate .github/milestones.yml
           milestone_titles = set()
+          parsed_milestones = []
           if not milestones_path.is_file():
               errors.append(f"Missing required manifest: {milestones_path}")
           else:
@@ -204,11 +231,14 @@ jobs:
                       title = item.get("title")
                       state = item.get("state")
                       description = item.get("description")
+                      due_on = item.get("due_on")
 
+                      stripped_title = None
                       if not isinstance(title, str) or not title.strip():
                           errors.append(f"{milestones_path} entry #{idx} has invalid or empty `title`.")
                       else:
-                          key = title.strip().lower()
+                          stripped_title = title.strip()
+                          key = stripped_title.lower()
                           if key in milestone_titles:
                               errors.append(f"{milestones_path} duplicate milestone title: {title!r}")
                           milestone_titles.add(key)
@@ -220,6 +250,52 @@ jobs:
 
                       if not isinstance(description, str) or not description.strip():
                           errors.append(f"{milestones_path} milestone {title!r} must have a non-empty `description`.")
+
+                      if due_on is not None:
+                          if not isinstance(due_on, str) or not due_on_re.match(due_on):
+                              errors.append(
+                                  f"{milestones_path} milestone {title!r} has invalid `due_on` {due_on!r}: "
+                                  "expected omitted/null or ISO 8601 UTC timestamp 'YYYY-MM-DDTHH:MM:SSZ'."
+                              )
+                          else:
+                              try:
+                                  datetime.strptime(due_on, "%Y-%m-%dT%H:%M:%SZ")
+                              except ValueError:
+                                  errors.append(
+                                      f"{milestones_path} milestone {title!r} has invalid calendar `due_on` {due_on!r}: "
+                                      "expected a valid ISO 8601 UTC timestamp 'YYYY-MM-DDTHH:MM:SSZ'."
+                                  )
+
+                      if stripped_title is not None and state in {"open", "closed"}:
+                          parsed_milestones.append((stripped_title, state))
+
+                  if expected_prerelease_title is not None:
+                      active_matches = [
+                          (m_title, m_state)
+                          for m_title, m_state in parsed_milestones
+                          if m_title == expected_prerelease_title
+                      ]
+                      if not active_matches:
+                          errors.append(
+                              f"{milestones_path} is missing active prerelease milestone {expected_prerelease_title!r} "
+                              f"(required by {prerelease_path})."
+                          )
+                      elif active_matches[0][1] != "open":
+                          errors.append(
+                              f"{milestones_path} active prerelease milestone {expected_prerelease_title!r} "
+                              f"(from {prerelease_path}) must have state 'open' (found {active_matches[0][1]!r})."
+                          )
+
+                      for m_title, m_state in parsed_milestones:
+                          if (
+                              m_title != expected_prerelease_title
+                              and fnmatch.fnmatch(m_title.lower(), "v*-pre.*")
+                              and m_state == "open"
+                          ):
+                              errors.append(
+                                  f"{milestones_path} superseded prerelease milestone {m_title!r} must have state 'closed' "
+                                  f"(active prerelease is {expected_prerelease_title!r})."
+                              )
 
           if errors:
               print("ERROR: Labels & milestones manifest validation failed:", file=sys.stderr)
@@ -363,37 +439,63 @@ jobs:
               existingMilestones.map((m) => [m.title.toLowerCase(), m])
             );
 
+            const normalizeDueOn = (val) => {
+              if (val === null || val === undefined || val === "") {
+                return null;
+              }
+              const parsed = new Date(val);
+              if (Number.isNaN(parsed.getTime())) {
+                return String(val).trim();
+              }
+              return parsed.toISOString().replace(".000Z", "Z");
+            };
+
             let milestonesCreated = 0;
             let milestonesUpdated = 0;
             for (const ms of desiredMilestones) {
               const title = ms.title.trim();
               const state = ms.state.trim();
               const description = ms.description.trim();
+              const desiredDueOn = normalizeDueOn(ms.due_on);
               const existing = existingMilestoneMap.get(title.toLowerCase());
 
               if (!existing) {
-                await github.rest.issues.createMilestone({
+                const createPayload = {
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   title,
                   state,
                   description,
-                });
+                };
+                if (desiredDueOn !== null) {
+                  createPayload.due_on = desiredDueOn;
+                }
+                await github.rest.issues.createMilestone(createPayload);
                 milestonesCreated++;
-              } else if (
-                existing.title !== title ||
-                existing.state !== state ||
-                (existing.description || "") !== description
-              ) {
-                await github.rest.issues.updateMilestone({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  milestone_number: existing.number,
-                  title,
-                  state,
-                  description,
-                });
-                milestonesUpdated++;
+              } else {
+                const existingDueOn = normalizeDueOn(existing.due_on);
+                if (
+                  existing.title !== title ||
+                  existing.state !== state ||
+                  (existing.description || "") !== description ||
+                  existingDueOn !== desiredDueOn
+                ) {
+                  const updatePayload = {
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    milestone_number: existing.number,
+                    title,
+                    state,
+                    description,
+                  };
+                  if (desiredDueOn !== null) {
+                    updatePayload.due_on = desiredDueOn;
+                  } else if (existingDueOn !== null) {
+                    updatePayload.due_on = null;
+                  }
+                  await github.rest.issues.updateMilestone(updatePayload);
+                  milestonesUpdated++;
+                }
               }
             }
 

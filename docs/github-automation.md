@@ -11,7 +11,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 
 | Job ID | Display Name (Status Check) | What It Verifies |
 | --- | --- | --- |
-| `workspace-matrix` | `Workspace Check & Test (${{ matrix.os }})` | `cargo check --workspace` and `cargo test --workspace` on `ubuntu-latest`, `macos-latest`, and `windows-latest` |
+| `workspace-matrix` | `Workspace Check & Test (${{ matrix.os }})` | `cargo check --workspace`, `cargo test --workspace`, and `cargo test -p browser-app --test desktop_e2e_harness --features gui-wgpu,vector-render,net` on `ubuntu-latest`, `macos-latest`, and `windows-latest` |
 | `no-default-features-matrix` | `Minimal Build (All 9 Crates --no-default-features)` | Batched `cargo check`, `cargo test`, and `cargo clippy -D warnings` with `--no-default-features` across all 9 workspace crates |
 | `single-feature-matrix` | `Feature Matrix (${{ matrix.group }})` | Batched isolated `--no-default-features --features <feature>` check, test, and clippy across 4 logical crate groups covering every opt-in workspace feature and key combinations |
 | `all-features-and-clippy` | `Workspace All-Features Test & Clippy` | `cargo fmt --all -- --check`, workspace clippy (default and `--all-features`), and `cargo test --workspace --all-features` |
@@ -20,7 +20,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 | `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check advisories licenses bans sources` via `taiki-e/install-action@cargo-deny` |
 | `cargo-audit` | `Cargo Audit (Security Advisories)` | RustSec advisory scan via `rustsec/audit-check@v2` |
 | `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `generate-licenses --check`, `check-docs-sync`, and `audit-repo-state --self-test` |
-| `android-tests` | `Android JNI & Kotlin Unit Tests` | Runs Android JNI C sanitizer tests and Gradle Kotlin JUnit tests |
+| `android-tests` | `Android JNI & Kotlin Unit Tests` | Runs Android JNI C sanitizer tests, Gradle Kotlin JUnit tests (`testDebugUnitTest`), and `androidTest` compilation (`compileDebugAndroidTestKotlin`) |
 | `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds only when all 10 upstream CI jobs report `success` |
 
 ### 2. `pr-automation.yml` — PR Labeling, Hygiene & Auto-Merge

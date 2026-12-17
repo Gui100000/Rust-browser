@@ -48,6 +48,9 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
+      - name: Test desktop E2E harness (gui-wgpu, vector-render, net)
+        run: cargo test -p browser-app --test desktop_e2e_harness --features gui-wgpu,vector-render,net
+
   no-default-features-matrix:
     name: Minimal Build (All 9 Crates --no-default-features)
     runs-on: ubuntu-latest
@@ -370,10 +373,10 @@ jobs:
             fi
           fi
 
-      - name: Run Android Kotlin JUnit tests
+      - name: Run Android Kotlin JUnit tests and compile androidTest
         shell: bash
         working-directory: android
-        run: ./gradlew --no-daemon --max-workers=2 testDebugUnitTest
+        run: ./gradlew --no-daemon --max-workers=2 testDebugUnitTest compileDebugAndroidTestKotlin
 
   ci-required-gate:
     name: CI Required Gate

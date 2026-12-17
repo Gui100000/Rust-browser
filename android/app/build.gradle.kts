@@ -90,6 +90,31 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    useLibrary("android.test.runner")
+    useLibrary("android.test.base")
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                System.getProperty("rustbrowser.e2e.screenshotDir")?.let { dir ->
+                    it.systemProperty("rustbrowser.e2e.screenshotDir", dir)
+                }
+            }
+        }
+    }
+
+    sourceSets {
+        getByName("test") {
+            java.directories.add("src/sharedTest/java")
+            kotlin.directories.add("src/sharedTest/java")
+        }
+        getByName("androidTest") {
+            java.directories.add("src/sharedTest/java")
+            kotlin.directories.add("src/sharedTest/java")
+        }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -107,4 +132,6 @@ kotlin {
 // zero telemetry, zero proprietary Google Play Services dependencies.
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    androidTestImplementation("junit:junit:4.13.2")
 }

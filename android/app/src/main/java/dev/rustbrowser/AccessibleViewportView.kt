@@ -36,9 +36,9 @@ import kotlin.math.roundToInt
  * [BrowserFfiBridge.dispatchAccessibilityAction], and announces deduplicated `latest_announcement`
  * live-region status updates without shifting accessibility focus (WCAG 2.2 SC 4.1.2 & SC 4.1.3).
  */
-class AccessibleViewportView(
+internal class AccessibleViewportView(
     context: Context,
-    private val bridge: BrowserFfiBridge,
+    private val bridge: BrowserBridge,
     private val ffiExecutor: ExecutorService,
     private val onActionDispatched: (outcomeJson: String?) -> Unit,
     private val onViewportScrolled: (deltaXDp: Float, deltaYDp: Float) -> Unit = { _, _ -> },
@@ -498,6 +498,19 @@ class AccessibleViewportView(
      */
     fun setViewportZoom(zoomFactor: Float) {
         currentViewportZoom = clampViewportZoom(zoomFactor)
+    }
+
+    internal val currentZoomForTesting: Float
+        get() = currentViewportZoom
+
+    internal fun hasRenderedBitmapForTesting(): Boolean =
+        renderedBitmap?.let { !it.isRecycled } == true
+
+    internal fun dispatchScaleForTesting(scaleFactor: Float, focusXDp: Float, focusYDp: Float): Boolean {
+        val nextZoom = computePinchZoomStep(currentViewportZoom, scaleFactor) ?: return false
+        currentViewportZoom = nextZoom
+        onViewportZoomed(nextZoom, focusXDp, focusYDp)
+        return true
     }
 
     private fun stopFling() {

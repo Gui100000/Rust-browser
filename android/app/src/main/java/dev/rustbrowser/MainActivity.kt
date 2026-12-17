@@ -41,8 +41,9 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity() {
 
-    private val bridge = BrowserFfiBridge()
-    private val ffiExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val bridge: BrowserBridge = testBridgeFactory?.invoke() ?: BrowserFfiBridge()
+    private val ffiExecutor: ExecutorService =
+        testExecutorFactory?.invoke() ?: Executors.newSingleThreadExecutor()
 
     @Volatile
     private var activeTabId: Long = -1L
@@ -84,25 +85,52 @@ class MainActivity : Activity() {
     private var accessibilityManager: AccessibilityManager? = null
     private var accessibilityStateChangeListener: AccessibilityManager.AccessibilityStateChangeListener? = null
 
-    private lateinit var rootLayout: LinearLayout
-    private lateinit var topBar: LinearLayout
+    internal lateinit var rootLayout: LinearLayout
+        private set
+    internal lateinit var topBar: LinearLayout
+        private set
     private lateinit var topDivider: View
-    private lateinit var modeBadge: TextView
-    private lateinit var urlInput: EditText
-    private lateinit var goReloadButton: Button
-    private lateinit var statusBanner: TextView
-    private lateinit var viewportSurface: AccessibleViewportView
+    internal lateinit var modeBadge: TextView
+        private set
+    internal lateinit var urlInput: EditText
+        private set
+    internal lateinit var goReloadButton: Button
+        private set
+    internal lateinit var statusBanner: TextView
+        private set
+    internal lateinit var viewportSurface: AccessibleViewportView
+        private set
     private lateinit var bottomDivider: View
-    private lateinit var bottomBar: LinearLayout
-    private lateinit var backButton: Button
-    private lateinit var forwardButton: Button
-    private lateinit var tabSwitcherButton: Button
-    private lateinit var newTabButton: Button
-    private lateinit var emergencyStopButton: Button
+    internal lateinit var bottomBar: LinearLayout
+        private set
+    internal lateinit var backButton: Button
+        private set
+    internal lateinit var forwardButton: Button
+        private set
+    internal lateinit var tabSwitcherButton: Button
+        private set
+    internal lateinit var newTabButton: Button
+        private set
+    internal lateinit var emergencyStopButton: Button
+        private set
 
-    private var isAiModeActive: Boolean = false
+    internal var isAiModeActive: Boolean = false
+        private set
     private var isNightModeActive: Boolean = false
     private var lastStatusBannerIsError: Boolean = false
+
+    internal val activeTabUrlForTesting: String
+        get() = activeTabUrl
+
+    internal val activeTabIdForTesting: Long
+        get() = activeTabId
+
+    internal val currentViewportZoomForTesting: Float
+        get() = currentViewportZoom
+
+    internal fun triggerViewportRefreshForTesting(eventMessage: String? = null, showBanner: Boolean = false) {
+        scheduleViewportRefresh(eventMessage, showBanner)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1475,6 +1503,11 @@ class MainActivity : Activity() {
     companion object {
         private const val DEFAULT_HOME_URL = "https://example.com"
 
+        @Volatile
+        internal var testBridgeFactory: (() -> BrowserBridge)? = null
+
+        @Volatile
+        internal var testExecutorFactory: (() -> ExecutorService)? = null
     }
 }
 

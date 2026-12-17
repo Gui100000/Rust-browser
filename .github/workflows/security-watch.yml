@@ -53,3 +53,78 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Label open RUSTSEC advisory issues
+        if: always()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const rustsecPattern = /RUSTSEC-\d{4}-\d+/i;
+            const triagedLabels = new Set([
+              "priority:critical",
+              "priority:high",
+              "priority:medium",
+              "priority:low",
+              "duplicate",
+              "invalid",
+              "wontfix",
+            ]);
+
+            const openIssues = await github.paginate(
+              github.rest.issues.listForRepo,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: "open",
+                per_page: 100,
+              }
+            );
+
+            let matchedCount = 0;
+            let updatedCount = 0;
+
+            for (const issue of openIssues) {
+              if (issue.pull_request) {
+                continue;
+              }
+
+              const title = String(issue.title || "");
+              if (!rustsecPattern.test(title)) {
+                continue;
+              }
+
+              matchedCount++;
+              const existingLabels = new Set(
+                (issue.labels || []).map((label) =>
+                  String(typeof label === "string" ? label : label.name || "").toLowerCase()
+                )
+              );
+
+              const desired = new Set(["security", "dependencies"]);
+              const alreadyTriaged = [...triagedLabels].some((label) =>
+                existingLabels.has(label)
+              );
+              if (!alreadyTriaged) {
+                desired.add("needs-triage");
+              }
+
+              const toAdd = [...desired].filter(
+                (label) => !existingLabels.has(label.toLowerCase())
+              );
+              if (toAdd.length === 0) {
+                continue;
+              }
+
+              core.info(`Adding labels to issue #${issue.number}: ${toAdd.join(", ")}`);
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: toAdd,
+              });
+              updatedCount++;
+            }
+
+            core.info(
+              `RUSTSEC issue labeling complete: ${matchedCount} open RUSTSEC issue(s) matched, ${updatedCount} updated.`
+            );

@@ -3,38 +3,12 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use browser_app::AgentError;
-use browser_core::{CoreError, TabId, TabManager, redact_sensitive_text};
+use browser_app::{AgentError, build_navigation_error_html};
+use browser_core::{CoreError, TabId, TabManager};
 use serde_json::json;
 
 use crate::string_ffi::{read_c_str_utf8, write_json_string};
 use crate::types::{BrowserAppHandle, FfiStatus, map_core_error, run_ffi_boundary};
-
-fn escape_html_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn build_network_error_html(url: &str, reason: &str) -> String {
-    let safe_url = escape_html_text(&redact_sensitive_text(url));
-    let safe_reason = escape_html_text(&redact_sensitive_text(reason));
-    format!(
-        "<html><head><title>Unable to load page</title></head><body>\
-         <main><h1>Unable to load page</h1>\
-         <p>{safe_url}</p>\
-         <p>{safe_reason}</p></main></body></html>"
-    )
-}
 
 fn is_policy_block_agent_error(err: &AgentError) -> bool {
     match err {
@@ -110,7 +84,7 @@ pub unsafe extern "C" fn browser_app_open_tab(
                             return FfiStatus::NavigationBlocked;
                         }
                         let err_msg = err.to_string();
-                        let fallback_html = build_network_error_html(url, &err_msg);
+                        let fallback_html = build_navigation_error_html(url, &err_msg);
                         handle_ref
                             .app
                             .web_engine_mut()
@@ -202,7 +176,7 @@ pub unsafe extern "C" fn browser_app_navigate_tab(
                     return FfiStatus::NavigationBlocked;
                 }
                 let err_msg = err.to_string();
-                let error_html = build_network_error_html(validated.as_str(), &err_msg);
+                let error_html = build_navigation_error_html(validated.as_str(), &err_msg);
                 handle_ref
                     .app
                     .web_engine_mut()
@@ -249,7 +223,7 @@ pub unsafe extern "C" fn browser_app_switch_tab(handle: *mut BrowserAppHandle, t
                         .map(|tab| tab.url.clone())
                     {
                         let err_msg = err.to_string();
-                        let error_html = build_network_error_html(&url, &err_msg);
+                        let error_html = build_navigation_error_html(&url, &err_msg);
                         handle_ref
                             .app
                             .web_engine_mut()
@@ -363,7 +337,12 @@ pub unsafe extern "C" fn browser_app_submit_omnibox_url(
                 handle_ref.app.sync_viewport_accessibility();
                 FfiStatus::Ok
             }
-            Err(ref err) => map_core_error(err),
+            Err(ref err) => {
+                if matches!(err, CoreError::NavigationFailed(_)) {
+                    handle_ref.app.sync_viewport_accessibility();
+                }
+                map_core_error(err)
+            }
         }
     })
 }
@@ -391,7 +370,12 @@ pub unsafe extern "C" fn browser_app_go_back(handle: *mut BrowserAppHandle) -> i
                 FfiStatus::Ok
             }
             Ok(None) => FfiStatus::Ok,
-            Err(ref err) => map_core_error(err),
+            Err(ref err) => {
+                if matches!(err, CoreError::NavigationFailed(_)) {
+                    handle_ref.app.sync_viewport_accessibility();
+                }
+                map_core_error(err)
+            }
         }
     })
 }
@@ -419,7 +403,12 @@ pub unsafe extern "C" fn browser_app_go_forward(handle: *mut BrowserAppHandle) -
                 FfiStatus::Ok
             }
             Ok(None) => FfiStatus::Ok,
-            Err(ref err) => map_core_error(err),
+            Err(ref err) => {
+                if matches!(err, CoreError::NavigationFailed(_)) {
+                    handle_ref.app.sync_viewport_accessibility();
+                }
+                map_core_error(err)
+            }
         }
     })
 }
@@ -447,7 +436,12 @@ pub unsafe extern "C" fn browser_app_reload_active_tab(handle: *mut BrowserAppHa
                 FfiStatus::Ok
             }
             Ok(None) => FfiStatus::Ok,
-            Err(ref err) => map_core_error(err),
+            Err(ref err) => {
+                if matches!(err, CoreError::NavigationFailed(_)) {
+                    handle_ref.app.sync_viewport_accessibility();
+                }
+                map_core_error(err)
+            }
         }
     })
 }
@@ -968,6 +962,153 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(!text.contains("top_secret_xyz"));
+        assert!(!text.contains("<script>"));
+        assert!(text.contains("Check your internet connection"));
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn map_core_error_maps_navigation_failed_to_dedicated_ffi_status_8() {
+        assert_eq!(FfiStatus::NavigationFailed as i32, 8);
+        assert_eq!(
+            map_core_error(&CoreError::NavigationFailed("dns lookup failed".to_owned())),
+            FfiStatus::NavigationFailed
+        );
+        assert_eq!(
+            map_core_error(&CoreError::NavigationBlocked("ssrf".to_owned())),
+            FfiStatus::NavigationBlocked
+        );
+    }
+
+    #[test]
+    fn omnibox_history_and_reload_return_navigation_failed_and_sync_about_error_accessibility() {
+        let fetcher = Arc::new(MockFfiFetcher::new());
+        fetcher.set_html(
+            "https://site.example/one",
+            "https://site.example/one",
+            "<html><head><title>Page One</title></head><body><h1>Page One</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://site.example/two",
+            "https://site.example/two",
+            "<html><head><title>Page Two</title></head><body><h1>Page Two</h1></body></html>",
+        );
+
+        let handle = make_handle_with_fetcher(
+            BrowserConfig::default(),
+            Arc::clone(&fetcher) as Arc<dyn HttpFetcher>,
+        );
+
+        // Seed history: one -> two.
+        let one_url = CString::new("https://site.example/one").expect("cstr");
+        let two_url = CString::new("https://site.example/two").expect("cstr");
+        assert_eq!(
+            unsafe { browser_app_submit_omnibox_url(handle, one_url.as_ptr()) },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!(
+            unsafe { browser_app_submit_omnibox_url(handle, two_url.as_ptr()) },
+            FfiStatus::Ok as i32
+        );
+
+        // 1. Omnibox transport failure -> FfiStatus::NavigationFailed (8) + about:error accessibility synced.
+        fetcher.set_error(
+            "https://offline.example/fail?api_key=secret_token_abc",
+            HttpFetchError::DnsResolutionFailed {
+                redacted_url: "https://offline.example/fail".to_owned(),
+                reason: "NXDOMAIN".to_owned(),
+            },
+        );
+        let offline_url =
+            CString::new("https://offline.example/fail?api_key=secret_token_abc").expect("cstr");
+        assert_eq!(
+            unsafe { browser_app_submit_omnibox_url(handle, offline_url.as_ptr()) },
+            FfiStatus::NavigationFailed as i32
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.web_engine().current_url() },
+            "about:error"
+        );
+        let snap_omnibox = read_accessibility_snapshot_json(handle);
+        assert_eq!(snap_omnibox["viewport_subtree"]["url"], "about:error");
+        let snap_text = snap_omnibox["viewport_subtree"].to_string();
+        assert!(snap_text.contains("Unable to load page"));
+        assert!(!snap_text.contains("secret_token_abc"));
+        assert!(!snap_text.contains("NXDOMAIN"));
+
+        // 2. Reload transport failure -> FfiStatus::NavigationFailed (8) + about:error accessibility synced.
+        fetcher.set_error(
+            "https://site.example/two",
+            HttpFetchError::DnsResolutionFailed {
+                redacted_url: "https://site.example/two".to_owned(),
+                reason: "offline".to_owned(),
+            },
+        );
+        assert_eq!(
+            unsafe { browser_app_reload_active_tab(handle) },
+            FfiStatus::NavigationFailed as i32
+        );
+        assert_eq!(
+            read_accessibility_snapshot_json(handle)["viewport_subtree"]["url"],
+            "about:error"
+        );
+
+        // 3. Go back transport failure -> FfiStatus::NavigationFailed (8) + about:error accessibility synced.
+        fetcher.set_error(
+            "https://site.example/one",
+            HttpFetchError::DnsResolutionFailed {
+                redacted_url: "https://site.example/one".to_owned(),
+                reason: "offline".to_owned(),
+            },
+        );
+        assert_eq!(
+            unsafe { browser_app_go_back(handle) },
+            FfiStatus::NavigationFailed as i32
+        );
+        assert_eq!(
+            read_accessibility_snapshot_json(handle)["viewport_subtree"]["url"],
+            "about:error"
+        );
+
+        // 4. Restore page one, go back successfully, then break page two and verify go_forward failure.
+        fetcher.set_html(
+            "https://site.example/one",
+            "https://site.example/one",
+            "<html><head><title>Page One</title></head><body><h1>Page One</h1></body></html>",
+        );
+        assert_eq!(unsafe { browser_app_go_back(handle) }, FfiStatus::Ok as i32);
+        assert_eq!(
+            unsafe { (&*handle).app.web_engine().current_url() },
+            "https://site.example/one"
+        );
+        assert_eq!(
+            unsafe { browser_app_go_forward(handle) },
+            FfiStatus::NavigationFailed as i32
+        );
+        assert_eq!(
+            read_accessibility_snapshot_json(handle)["viewport_subtree"]["url"],
+            "about:error"
+        );
+
+        // 5. Policy block returns FfiStatus::NavigationBlocked (4) and does NOT overwrite viewport with about:error.
+        assert_eq!(
+            unsafe { browser_app_submit_omnibox_url(handle, one_url.as_ptr()) },
+            FfiStatus::Ok as i32
+        );
+        let ssrf_url = CString::new("http://127.0.0.1/admin").expect("cstr");
+        assert_eq!(
+            unsafe { browser_app_submit_omnibox_url(handle, ssrf_url.as_ptr()) },
+            FfiStatus::NavigationBlocked as i32
+        );
+        assert_eq!(
+            unsafe { (&*handle).app.web_engine().current_url() },
+            "https://site.example/one"
+        );
+        assert_eq!(
+            read_accessibility_snapshot_json(handle)["viewport_subtree"]["url"],
+            "https://site.example/one"
+        );
 
         assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }

@@ -363,6 +363,7 @@ class BrowserFfiBridge : Closeable {
         const val FFI_ERR_TAB_NOT_FOUND = 5
         const val FFI_ERR_SERIALIZATION = 6
         const val FFI_ERR_INTERNAL = 7
+        const val FFI_ERR_NAVIGATION_FAILED = 8
         const val FFI_ERR_PANIC = 255
 
         fun statusName(code: Int): String = when (code) {
@@ -374,6 +375,7 @@ class BrowserFfiBridge : Closeable {
             FFI_ERR_TAB_NOT_FOUND -> "ERR_TAB_NOT_FOUND"
             FFI_ERR_SERIALIZATION -> "ERR_SERIALIZATION"
             FFI_ERR_INTERNAL -> "ERR_INTERNAL"
+            FFI_ERR_NAVIGATION_FAILED -> "ERR_NAVIGATION_FAILED"
             FFI_ERR_PANIC -> "ERR_PANIC"
             else -> "ERR_UNKNOWN($code)"
         }

@@ -105,6 +105,7 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_FFI_ERR_TAB_NOT_FOUND      ((int32_t)5)
 #define BROWSER_APP_FFI_ERR_SERIALIZATION      ((int32_t)6)
 #define BROWSER_APP_FFI_ERR_INTERNAL           ((int32_t)7)
+#define BROWSER_APP_FFI_ERR_NAVIGATION_FAILED  ((int32_t)8)
 #define BROWSER_APP_FFI_ERR_PANIC              ((int32_t)255)
 
 /**

@@ -207,6 +207,8 @@ jobs:
                   r'\blabel\s*:\s*["\']([^"\']+)["\']',
               ):
                   triage_labels.extend(re.findall(pattern, triage_text))
+              for array_body in re.findall(r'\blabels\s*:\s*\[([^\]]+)\]', triage_text):
+                  triage_labels.extend(re.findall(r'["\']([^"\']+)["\']', array_body))
               if not triage_labels:
                   errors.append(
                       f"Failed to extract any literal labels from {issue_triage_path}; "
@@ -450,7 +452,7 @@ jobs:
           PY
 
       - name: Idempotently sync GitHub labels and milestones
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require("fs");

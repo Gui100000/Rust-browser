@@ -48,6 +48,20 @@ pub enum VideoDiagnosticCode {
     SizeLimitExceeded,
 }
 
+impl VideoDiagnosticCode {
+    /// Returns a stable snake_case identifier for this diagnostic code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RawFrameDecodingDisabled => "raw_frame_decoding_disabled",
+            Self::UnsupportedCodec => "unsupported_codec",
+            Self::DrmProtected => "drm_protected",
+            Self::MalformedContainer => "malformed_container",
+            Self::SizeLimitExceeded => "size_limit_exceeded",
+        }
+    }
+}
+
 /// Structured compatibility or safety diagnostic recorded in [`VideoManifest::diagnostics`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoDiagnostic {
@@ -350,6 +364,22 @@ impl VideoManifest {
             }
         }
 
+        if !self.diagnostics.is_empty() {
+            out.push_str("\n## Diagnostics\n\n");
+            for diag in &self.diagnostics {
+                out.push_str("- ");
+                out.push_str(diag.code.as_str());
+                if let Some(codec) = &diag.codec {
+                    out.push_str(" (");
+                    out.push_str(codec);
+                    out.push(')');
+                }
+                out.push_str(": ");
+                out.push_str(&diag.message);
+                out.push('\n');
+            }
+        }
+
         out
     }
 
@@ -373,6 +403,7 @@ impl VideoManifest {
                 .or_else(|| self.poster_uri.clone()),
             duration_secs: self.duration_secs,
             keyframes,
+            diagnostics: self.diagnostics.clone(),
         }
     }
 }

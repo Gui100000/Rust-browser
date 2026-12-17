@@ -10,6 +10,8 @@ use browser_core::{RightsMetadata, TaintedValue, TrustLevel};
 use serde::{Deserialize, Serialize};
 use web_engine::SemanticGraph;
 
+use crate::video::VideoDiagnostic;
+
 const fn default_untrusted_trust() -> TrustLevel {
     TrustLevel::UntrustedWebContent
 }
@@ -120,6 +122,9 @@ pub struct VideoManifestEntry {
     pub duration_secs: Option<f64>,
     /// Extracted keyframe or poster image paths associated with this video.
     pub keyframes: Vec<String>,
+    /// Structured compatibility or safety diagnostics (e.g. DRM detection) for this video.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<VideoDiagnostic>,
 }
 
 /// Rich audio manifest entry serialized into `audio_manifest.json`.
@@ -461,6 +466,7 @@ impl NormalizedBundle {
                     poster: None,
                     duration_secs: None,
                     keyframes: Vec::new(),
+                    diagnostics: Vec::new(),
                 })
                 .collect(),
             audios: self

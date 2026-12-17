@@ -20,7 +20,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use audit::{AuditOptions, DEFAULT_MAX_COMMIT_LAG, run_audit_repo_state};
+use audit::{AuditOptions, DEFAULT_MAX_COMMIT_LAG, run_audit_repo_state, run_audit_workflows};
 use docs_sync::run_check_docs_sync;
 use licenses::run_generate_licenses;
 use wiki::{StageWikiOptions, run_stage_wiki};
@@ -41,6 +41,7 @@ fn print_usage() {
          Subcommands:\n\
            audit-repo-state [--repo-root PATH] [--manifest PATH] [--check-spec PATH]...\n\
                             [--max-commit-lag N] [--require-git-history] [--self-test]\n\
+           audit-workflows [--repo-root PATH]\n\
            check-docs-sync [README_PATH] [MAIN_RS_PATH]\n\
            generate-licenses [--check] [--output PATH]\n\
            stage-wiki [--repo-root PATH] [--manifest PATH] [--output PATH]\n\
@@ -63,6 +64,7 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     let code = match subcommand {
         "audit-repo-state" => parse_and_run_audit(rest),
+        "audit-workflows" => parse_and_run_audit_workflows(rest),
         "check-docs-sync" => parse_and_run_docs_sync(rest),
         "generate-licenses" => parse_and_run_licenses(rest),
         "stage-wiki" => parse_and_run_stage_wiki(rest),
@@ -142,6 +144,34 @@ fn parse_and_run_audit(args: &[String]) -> i32 {
     }
 
     run_audit_repo_state(opts)
+}
+
+fn parse_and_run_audit_workflows(args: &[String]) -> i32 {
+    let mut repo_root = default_repo_root();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            "--repo-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --repo-root requires a path argument");
+                    return 2;
+                };
+                repo_root = PathBuf::from(val);
+            }
+            other => {
+                eprintln!("ERROR: unknown argument for audit-workflows: `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    run_audit_workflows(repo_root)
 }
 
 fn parse_and_run_docs_sync(args: &[String]) -> i32 {

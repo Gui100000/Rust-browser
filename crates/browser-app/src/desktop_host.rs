@@ -917,13 +917,54 @@ pub(crate) fn prepare_desktop_live_shell(app: &mut BrowserApp) -> HeadlessUiShel
     live_shell
 }
 
+/// Dispatches a single desktop event-loop callback event and invokes `on_boot_ready` once
+/// when [`DesktopLoopCallbackEvent::ProxyReady`] signals that the desktop window host is ready.
+pub(crate) fn handle_desktop_loop_event(
+    app: &mut BrowserApp,
+    shell: &mut HeadlessUiShell,
+    event: DesktopLoopCallbackEvent<'_>,
+    proxy: &WgpuHostProxy,
+    on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
+) {
+    match event {
+        DesktopLoopCallbackEvent::ProxyReady => {
+            for command in app.drain_host_commands() {
+                if let Err(err) = proxy.send_command(command) {
+                    eprintln!("Rust-browser initial host bridge command skipped: {err}");
+                }
+            }
+            if let Err(err) = send_active_page_frame(app, proxy) {
+                eprintln!("Rust-browser initial viewport frame skipped: {err}");
+            }
+            if let Some(callback) = on_boot_ready.take() {
+                callback();
+            }
+        }
+        DesktopLoopCallbackEvent::FrameActions(actions) => {
+            process_desktop_frame(app, shell, actions, Some(proxy));
+        }
+        DesktopLoopCallbackEvent::ViewportResized(viewport) => {
+            app.handle_viewport_resize(viewport, SafeAreaInsets::default());
+            shell.update_viewport(viewport, SafeAreaInsets::default());
+            if let Err(err) = send_active_page_frame(app, proxy) {
+                eprintln!("Rust-browser resized viewport frame skipped: {err}");
+            }
+        }
+    }
+}
+
 /// Initializes the persistent main-thread [`WgpuEguiUiHost`], drains initial host bridge
 /// commands, and launches the desktop `winit` event loop when not in dry-run mode and a
 /// display server is available.
+///
+/// When `on_boot_ready` is provided, it is invoked at most once after the event loop reaches
+/// [`DesktopLoopCallbackEvent::ProxyReady`]. It is never invoked in `dry_run` mode or when
+/// no display server is available.
 pub fn run_desktop_gui(
     app: &mut BrowserApp,
     initial_viewport: ViewportSize,
     dry_run: bool,
+    mut on_boot_ready: Option<Box<dyn FnOnce()>>,
 ) -> std::process::ExitCode {
     let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
         initial_viewport,
@@ -956,28 +997,7 @@ pub fn run_desktop_gui(
     let mut live_shell = prepare_desktop_live_shell(app);
     let _ = present_active_page_frame(app, &mut host);
     match host.run_desktop_event_loop_with_handler(&mut live_shell, |shell, event, proxy| {
-        match event {
-            DesktopLoopCallbackEvent::ProxyReady => {
-                for command in app.drain_host_commands() {
-                    if let Err(err) = proxy.send_command(command) {
-                        eprintln!("Rust-browser initial host bridge command skipped: {err}");
-                    }
-                }
-                if let Err(err) = send_active_page_frame(app, proxy) {
-                    eprintln!("Rust-browser initial viewport frame skipped: {err}");
-                }
-            }
-            DesktopLoopCallbackEvent::FrameActions(actions) => {
-                process_desktop_frame(app, shell, actions, Some(proxy));
-            }
-            DesktopLoopCallbackEvent::ViewportResized(viewport) => {
-                app.handle_viewport_resize(viewport, SafeAreaInsets::default());
-                shell.update_viewport(viewport, SafeAreaInsets::default());
-                if let Err(err) = send_active_page_frame(app, proxy) {
-                    eprintln!("Rust-browser resized viewport frame skipped: {err}");
-                }
-            }
-        }
+        handle_desktop_loop_event(app, shell, event, proxy, &mut on_boot_ready);
     }) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
@@ -990,3 +1010,102 @@ pub fn run_desktop_gui(
 #[cfg(test)]
 #[path = "desktop_host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod boot_check_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
+    use browser_ui::{DesktopLoopCallbackEvent, WgpuHostProxy};
+
+    use super::{handle_desktop_loop_event, prepare_desktop_live_shell, run_desktop_gui};
+    use crate::{AppHostTarget, BrowserApp};
+
+    #[test]
+    fn run_desktop_gui_dry_run_skips_boot_ready_callback() {
+        let viewport = ViewportSize::new(1280, 800, 1.0);
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Gui,
+                ..BrowserConfig::default()
+            },
+            viewport,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let exit = run_desktop_gui(
+            &mut app,
+            viewport,
+            true,
+            Some(Box::new(move || {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "dry-run must never invoke the boot-ready callback"
+        );
+    }
+
+    #[test]
+    fn handle_desktop_loop_event_invokes_boot_ready_once_on_proxy_ready() {
+        let viewport = ViewportSize::new(1280, 800, 1.0);
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Gui,
+                ..BrowserConfig::default()
+            },
+            viewport,
+        );
+        let mut shell = prepare_desktop_live_shell(&mut app);
+        let proxy = WgpuHostProxy::recording();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let mut on_boot_ready: Option<Box<dyn FnOnce()>> = Some(Box::new(move || {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Non-ProxyReady events must not trigger boot completion.
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::FrameActions(&[]),
+            &proxy,
+            &mut on_boot_ready,
+        );
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::ViewportResized(ViewportSize::new(1024, 768, 1.0)),
+            &proxy,
+            &mut on_boot_ready,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // First ProxyReady invokes callback once; subsequent ProxyReady is a no-op.
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::ProxyReady,
+            &proxy,
+            &mut on_boot_ready,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::ProxyReady,
+            &proxy,
+            &mut on_boot_ready,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}

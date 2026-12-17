@@ -318,17 +318,36 @@ fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
         String::from_utf8_lossy(&no_backup.stderr)
     );
 
-    // 2. Healthy startup clears pending-upgrade marker (boot_attempts = 0) and removes `.old`.
+    // 2a. `--dry-run` must skip upgrade boot verification and leave marker + `.old` untouched.
     fs::write(&backup_exe, b"previous-version-backup").expect("write .old backup");
     fs::write(
         &marker_path,
         r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":0}"#,
     )
     .expect("write pending marker");
+    let mut dry_run_cmd = Command::new(&copied_exe);
+    profile_dir.apply_to_command(&mut dry_run_cmd);
+    let dry_run = dry_run_cmd
+        .args(["--headless", "--dry-run"])
+        .output()
+        .expect("dry-run should execute");
+    assert!(
+        dry_run.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    assert!(
+        marker_path.exists(),
+        "--dry-run must not clear pending-upgrade marker"
+    );
+    assert!(backup_exe.exists(), "--dry-run must not remove .old backup");
+
+    // 2b. Healthy non-dry-run startup clears pending-upgrade marker while preserving `.old`
+    // so manual `--rollback-update` remains available.
     let mut healthy_cmd = Command::new(&copied_exe);
     profile_dir.apply_to_command(&mut healthy_cmd);
     let healthy_run = healthy_cmd
-        .args(["--headless", "--dry-run"])
+        .arg("--headless")
         .output()
         .expect("healthy boot should execute");
     assert!(
@@ -341,8 +360,8 @@ fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
         "healthy boot must clear pending-upgrade marker"
     );
     assert!(
-        !backup_exe.exists(),
-        "healthy boot must remove stale .old backup"
+        backup_exe.exists(),
+        "healthy boot must preserve .old backup for manual --rollback-update"
     );
 
     // 3. Simulated prior boot crash (boot_attempts = 1) triggers automatic rollback on launch.
@@ -356,7 +375,7 @@ fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {
     let mut crash_cmd = Command::new(&copied_exe);
     profile_dir.apply_to_command(&mut crash_cmd);
     let crash_recovery = crash_cmd
-        .args(["--headless", "--dry-run"])
+        .arg("--headless")
         .output()
         .expect("crash recovery boot should execute");
     assert!(!crash_recovery.status.success());

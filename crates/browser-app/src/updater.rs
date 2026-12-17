@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::Write;
 #[cfg(feature = "updater")]
 use std::path::{Component, Path, PathBuf};
-#[cfg(all(feature = "updater", any(feature = "net", test)))]
+#[cfg(feature = "updater")]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(feature = "updater", feature = "net"))]
 use std::time::Duration;
@@ -53,7 +53,11 @@ pub const MAX_DECOMPRESSED_UPDATE_BYTES: usize = 512 * 1024 * 1024;
 #[cfg(feature = "updater")]
 pub const PENDING_UPGRADE_MARKER_FILENAME: &str = ".browser-app.upgrade-pending.json";
 
-#[cfg(all(feature = "updater", any(feature = "net", test)))]
+/// Sibling filename prefix used for Windows-safe rename-aside temporary files during rollback.
+#[cfg(feature = "updater")]
+const ROLLBACK_TEMP_PREFIX: &str = ".rollback-tmp.";
+
+#[cfg(feature = "updater")]
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Update release channel parsed from `--update-channel <stable|prerelease>`.
@@ -891,12 +895,67 @@ fn stage_and_swap_binary_with_limit(
     })
 }
 
+/// Computes a validated sibling `.rollback-tmp.<pid>.<seq>` path for displacing `target_exe`
+/// during Windows-safe rollback swaps.
+#[cfg(feature = "updater")]
+fn rollback_temp_path(target_exe: &Path, pid: u32, seq: u64) -> PathBuf {
+    let name = format!("{ROLLBACK_TEMP_PREFIX}{pid}.{seq}");
+    match target_exe.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Best-effort startup cleanup that removes stale sibling `.rollback-tmp.*` files left behind
+/// by Windows locked-file rollback swaps. Symlinks and directories are skipped.
+#[cfg(feature = "updater")]
+pub fn cleanup_stale_rollback_temp_files(target_exe: &Path) {
+    let parent = match target_exe.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(ROLLBACK_TEMP_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if validate_swap_path(&path, "stale rollback temporary file").is_ok() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Restores `<target_exe>.old` back to `target_exe` after a failed or unwanted upgrade.
+///
+/// Uses a Windows-safe rename-aside sequence (`target_exe` -> `.rollback-tmp.<pid>.<seq>`,
+/// `<target_exe>.old` -> `target_exe`) so rollback succeeds even while `target_exe` is running.
 #[cfg(feature = "updater")]
 pub fn rollback_binary_swap(target_exe: &Path) -> Result<(), String> {
+    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let displaced_path = rollback_temp_path(target_exe, std::process::id(), seq);
+    rollback_binary_swap_with_rename(target_exe, &displaced_path, |src, dst| fs::rename(src, dst))
+}
+
+#[cfg(feature = "updater")]
+fn rollback_binary_swap_with_rename<F>(
+    target_exe: &Path,
+    displaced_path: &Path,
+    mut rename_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     validate_swap_path(target_exe, "target executable")?;
     let backup_exe = rollback_backup_path(target_exe);
     validate_swap_path(&backup_exe, "rollback backup")?;
+    validate_swap_path(displaced_path, "rollback temporary executable")?;
 
     if !backup_exe.exists() {
         return Err(format!(
@@ -905,21 +964,52 @@ pub fn rollback_binary_swap(target_exe: &Path) -> Result<(), String> {
         ));
     }
 
-    if target_exe.exists() {
-        fs::remove_file(target_exe).map_err(|err| {
+    let displaced = if target_exe.exists() {
+        if fs::symlink_metadata(displaced_path).is_ok() {
+            remove_file_if_exists(displaced_path)?;
+        }
+        rename_fn(target_exe, displaced_path).map_err(|err| {
             format!(
-                "failed to remove target executable '{}' during rollback: {err}",
-                target_exe.display()
+                "failed to move active executable '{}' aside to '{}' during rollback: {err}",
+                target_exe.display(),
+                displaced_path.display()
             )
         })?;
-    }
-    fs::rename(&backup_exe, target_exe).map_err(|err| {
-        format!(
+        true
+    } else {
+        false
+    };
+
+    if let Err(err) = rename_fn(&backup_exe, target_exe) {
+        if displaced {
+            return match rename_fn(displaced_path, target_exe) {
+                Ok(()) => Err(format!(
+                    "failed to restore rollback backup '{}' to '{}': {err}; restored previous executable cleanly",
+                    backup_exe.display(),
+                    target_exe.display()
+                )),
+                Err(restore_err) => Err(format!(
+                    "failed to restore rollback backup '{}' to '{}': {err}; failed to restore displaced executable '{}': {restore_err}",
+                    backup_exe.display(),
+                    target_exe.display(),
+                    displaced_path.display()
+                )),
+            };
+        }
+        return Err(format!(
             "failed to restore rollback backup '{}' to '{}': {err}",
             backup_exe.display(),
             target_exe.display()
-        )
-    })
+        ));
+    }
+
+    // Best-effort cleanup of the displaced executable; ignore locked-file errors on Windows.
+    // Any remaining `.rollback-tmp.*` sibling file is cleaned up on the next healthy launch.
+    if displaced {
+        let _ = fs::remove_file(displaced_path);
+    }
+
+    Ok(())
 }
 
 /// Checks the sibling pending-upgrade marker during startup.
@@ -970,13 +1060,14 @@ pub fn begin_upgrade_boot_check(target_exe: &Path) -> Result<UpgradeBootStatus, 
     }
 }
 
-/// Clears the pending-upgrade marker and removes `<target_exe>.old` after healthy initialization.
+/// Clears the pending-upgrade marker after healthy initialization while preserving
+/// `<target_exe>.old` so manual `--rollback-update` remains available, and cleans up any
+/// stale `.rollback-tmp.*` sibling files.
 #[cfg(feature = "updater")]
 pub fn complete_upgrade_boot_check(target_exe: &Path) -> Result<(), String> {
     let marker_path = pending_upgrade_marker_path(target_exe);
     remove_file_if_exists(&marker_path)?;
-    let backup_exe = rollback_backup_path(target_exe);
-    remove_file_if_exists(&backup_exe)?;
+    cleanup_stale_rollback_temp_files(target_exe);
     Ok(())
 }
 
@@ -1282,8 +1373,11 @@ mod tests {
             published_at_utc: "2026-12-16T00:00:00Z".to_owned(),
         };
 
-        // Scenario A: Healthy startup clears marker and removes `<exe>.old`.
+        // Scenario A: Healthy startup clears marker, preserves `<exe>.old`, and cleans up stale
+        // `.rollback-tmp.*` files so manual `--rollback-update` still works afterwards.
         stage_and_swap_binary(&exe_path, new_bytes, &verified).expect("swap v0.2.0");
+        let stale_tmp = dir.join(".rollback-tmp.99999.0");
+        fs::write(&stale_tmp, b"stale-windows-locked-exe").expect("write stale temp");
         let first_boot = begin_upgrade_boot_check(&exe_path).expect("first boot check");
         assert!(matches!(
             first_boot,
@@ -1292,15 +1386,56 @@ mod tests {
         ));
         complete_upgrade_boot_check(&exe_path).expect("complete healthy boot");
         assert!(!pending_upgrade_marker_path(&exe_path).exists());
-        assert!(!rollback_backup_path(&exe_path).exists());
+        assert!(
+            rollback_backup_path(&exe_path).exists(),
+            "<exe>.old must be preserved after healthy boot for manual --rollback-update"
+        );
+        assert_eq!(
+            fs::read(rollback_backup_path(&exe_path)).expect("read preserved .old"),
+            old_bytes
+        );
+        assert!(
+            !stale_tmp.exists(),
+            "stale .rollback-tmp.* sibling file must be removed on healthy startup"
+        );
         assert_eq!(fs::read(&exe_path).expect("v0.2.0 active"), new_bytes);
         assert_eq!(
             begin_upgrade_boot_check(&exe_path).expect("normal boot"),
             UpgradeBootStatus::None
         );
 
+        // Manual `--rollback-update` still succeeds after one or more healthy launches.
+        let post_boot_rollback =
+            rollback_update_at(&exe_path).expect("manual rollback after healthy boot must succeed");
+        assert!(post_boot_rollback.contains("restored previous browser-app binary"));
+        assert_eq!(fs::read(&exe_path).expect("v0.1.0 restored"), old_bytes);
+        assert!(!rollback_backup_path(&exe_path).exists());
+
+        // A newer upgrade replaces any preserved `<exe>.old` cleanly.
+        stage_and_swap_binary(&exe_path, new_bytes, &verified).expect("swap v0.2.0");
+        complete_upgrade_boot_check(&exe_path).expect("complete healthy boot");
+        let v3_bytes = b"upgraded-v0.3.0";
+        let v3_verified = VerifiedUpdate {
+            version: browser_core::UpdateVersion::new(0, 3, 0),
+            artifact: UpdateTargetArtifact {
+                sha256: sha256_hex(v3_bytes),
+                size_bytes: v3_bytes.len() as u64,
+                ..verified.artifact.clone()
+            },
+            ..verified.clone()
+        };
+        stage_and_swap_binary(&exe_path, v3_bytes, &v3_verified)
+            .expect("newer upgrade replaces previous .old");
+        assert_eq!(fs::read(&exe_path).expect("v0.3.0 active"), v3_bytes);
+        assert_eq!(
+            fs::read(rollback_backup_path(&exe_path)).expect(".old replaced with v0.2.0"),
+            new_bytes
+        );
+        complete_upgrade_boot_check(&exe_path).expect("clear v0.3.0 pending marker");
+
         // Scenario B: Simulated crash during first boot triggers automatic rollback on next launch.
         fs::write(&exe_path, old_bytes).expect("reset to v0.1.0");
+        let _ = fs::remove_file(rollback_backup_path(&exe_path));
         stage_and_swap_binary(&exe_path, new_bytes, &verified).expect("swap v0.2.0 again");
         let crashed_boot = begin_upgrade_boot_check(&exe_path).expect("first boot starts");
         assert!(matches!(
@@ -1334,6 +1469,118 @@ mod tests {
         let missing_err = rollback_update_at(&exe_path)
             .expect_err("manual rollback without .old backup must return an explicit error");
         assert!(missing_err.contains("no rollback backup found"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn rollback_binary_swap_uses_rename_aside_recovers_on_second_rename_error_and_rejects_symlinks()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-updater-rename-aside-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let exe_path = dir.join("browser-app");
+        let backup_path = rollback_backup_path(&exe_path);
+        let displaced_path = rollback_temp_path(&exe_path, std::process::id(), 42);
+        let current_bytes = b"current-v0.2.0";
+        let old_bytes = b"backup-v0.1.0";
+
+        // 1. Rename-aside order: target -> displaced_path, then backup -> target, then best-effort delete.
+        fs::write(&exe_path, current_bytes).expect("write current");
+        fs::write(&backup_path, old_bytes).expect("write backup");
+        let mut ops: Vec<(PathBuf, PathBuf)> = Vec::new();
+        rollback_binary_swap_with_rename(&exe_path, &displaced_path, |src, dst| {
+            ops.push((src.to_path_buf(), dst.to_path_buf()));
+            fs::rename(src, dst)
+        })
+        .expect("rename-aside rollback should succeed");
+        assert_eq!(
+            ops,
+            vec![
+                (exe_path.clone(), displaced_path.clone()),
+                (backup_path.clone(), exe_path.clone()),
+            ]
+        );
+        assert_eq!(fs::read(&exe_path).expect("restored exe"), old_bytes);
+        assert!(!backup_path.exists());
+        assert!(!displaced_path.exists());
+
+        // 2. If second rename (backup -> target) fails, displaced executable is restored back to target.
+        fs::write(&exe_path, current_bytes).expect("write current");
+        fs::write(&backup_path, old_bytes).expect("write backup");
+        let mut call_idx = 0usize;
+        let err = rollback_binary_swap_with_rename(&exe_path, &displaced_path, |src, dst| {
+            call_idx += 1;
+            if call_idx == 2 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated second rename failure",
+                ))
+            } else {
+                fs::rename(src, dst)
+            }
+        })
+        .expect_err("second rename failure must return error");
+        assert!(err.contains("restored previous executable cleanly"));
+        assert_eq!(
+            fs::read(&exe_path).expect("original current exe restored"),
+            current_bytes
+        );
+        assert_eq!(fs::read(&backup_path).expect("backup intact"), old_bytes);
+        assert!(!displaced_path.exists());
+
+        // 3. Traversal components in displaced path are rejected before touching files.
+        let traversal_displaced = dir.join("..").join(".rollback-tmp.1.0");
+        let traversal_err =
+            rollback_binary_swap_with_rename(&exe_path, &traversal_displaced, |src, dst| {
+                fs::rename(src, dst)
+            })
+            .expect_err("traversal displaced path must be rejected");
+        assert!(traversal_err.contains(".."));
+        assert_eq!(fs::read(&exe_path).expect("exe untouched"), current_bytes);
+
+        // 4. Symlinked displaced path is rejected before touching files (Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_target = dir.join("outside-file");
+            fs::write(&outside_target, b"do-not-touch").expect("write outside");
+            let symlink_displaced = dir.join(".rollback-tmp.symlink.0");
+            symlink(&outside_target, &symlink_displaced).expect("create symlink");
+            let sym_err =
+                rollback_binary_swap_with_rename(&exe_path, &symlink_displaced, |src, dst| {
+                    fs::rename(src, dst)
+                })
+                .expect_err("symlinked displaced path must be rejected");
+            assert!(sym_err.contains("symbolic link"));
+            assert_eq!(fs::read(&exe_path).expect("exe untouched"), current_bytes);
+            assert_eq!(
+                fs::read(&outside_target).expect("outside untouched"),
+                b"do-not-touch"
+            );
+
+            // Startup cleanup must remove regular stale `.rollback-tmp.*` files while skipping symlinks.
+            let regular_stale = dir.join(".rollback-tmp.1234.5");
+            fs::write(&regular_stale, b"stale").expect("write regular stale");
+            cleanup_stale_rollback_temp_files(&exe_path);
+            assert!(
+                !regular_stale.exists(),
+                "regular stale temp must be removed"
+            );
+            assert!(
+                fs::symlink_metadata(&symlink_displaced).is_ok(),
+                "symlink must not be removed by stale cleanup"
+            );
+            assert_eq!(
+                fs::read(&outside_target).expect("outside still untouched"),
+                b"do-not-touch"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

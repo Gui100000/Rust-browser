@@ -168,7 +168,7 @@ impl BrowserApp {
                     let _ = load_skills_from_dir_into(
                         orchestrator.skill_registry_mut(),
                         path,
-                        TrustLevel::TrustedSystem,
+                        TrustLevel::UserDirect,
                     );
                 }
             }

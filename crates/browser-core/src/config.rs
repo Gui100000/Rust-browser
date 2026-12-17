@@ -5,12 +5,14 @@
 //! Zero-Token Sleep.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
 use crate::device::DeviceFormFactor;
 use crate::error::CoreError;
-use crate::url_policy::NavigationPolicy;
+use crate::url_policy::{NavigationPolicy, is_broad_filesystem_root};
 use crate::vault::VaultConfig;
 
 /// Current supported schema version for persisted [`BrowserConfig`] TOML files.
@@ -330,6 +332,12 @@ impl BrowserConfig {
             ));
         }
 
+        self.navigation.validate()?;
+
+        for skill_dir in &self.agent.skill_directories {
+            validate_skill_directory(skill_dir)?;
+        }
+
         for (action, binding) in &self.shortcuts {
             if binding.key.trim().is_empty() {
                 return Err(CoreError::ConfigError(format!(
@@ -394,6 +402,128 @@ impl BrowserConfig {
     pub fn to_toml(&self) -> Result<String, CoreError> {
         toml::to_string_pretty(self).map_err(|err| CoreError::ConfigError(err.to_string()))
     }
+}
+
+/// Returns `true` if `path` is or resides under a shared temporary directory such as `/tmp`,
+/// `/var/tmp`, `/dev/shm`, or `std::env::temp_dir()`.
+fn is_shared_temp_directory(path: &Path) -> bool {
+    let temp_dir = std::env::temp_dir();
+    if !temp_dir.as_os_str().is_empty() && path.starts_with(&temp_dir) {
+        return true;
+    }
+
+    for shared_root in ["/tmp", "/var/tmp", "/dev/shm"] {
+        if path.starts_with(Path::new(shared_root)) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` on Unix if `path` or any of its existing ancestors has the world-writable bit
+/// (`0o002`) set.
+#[cfg(unix)]
+fn has_world_writable_permission(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor)
+            && (meta.permissions().mode() & 0o002) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn has_world_writable_permission(_path: &Path) -> bool {
+    false
+}
+
+/// Validates a single `agent.skill_directories` entry fail-closed with redacted error messages.
+fn validate_skill_directory(raw: &str) -> Result<(), CoreError> {
+    if raw.trim().is_empty() {
+        return Err(CoreError::ConfigError(
+            "agent.skill_directories must not contain empty paths".to_owned(),
+        ));
+    }
+
+    if raw.as_bytes().contains(&0) {
+        return Err(CoreError::ConfigError(
+            "agent.skill_directories must not contain NUL bytes".to_owned(),
+        ));
+    }
+
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(CoreError::ConfigError(
+            "agent.skill_directories must not contain '..' traversal components".to_owned(),
+        ));
+    }
+
+    if is_broad_filesystem_root(path) {
+        return Err(CoreError::ConfigError(
+            "agent.skill_directories must not point to a filesystem root".to_owned(),
+        ));
+    }
+
+    if is_shared_temp_directory(path) || has_world_writable_permission(path) {
+        return Err(CoreError::ConfigError(
+            "agent.skill_directories must not use world-writable or shared temporary directories"
+                .to_owned(),
+        ));
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(meta) = std::fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::ConfigError(
+            "agent.skill_directories parent directory must not be a symbolic link".to_owned(),
+        ));
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::ConfigError(
+                    "agent.skill_directories must not contain symbolic links".to_owned(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::ConfigError(
+                    "agent.skill_directories entries must reference directories".to_owned(),
+                ));
+            }
+            if let Ok(canonical) = std::fs::canonicalize(path)
+                && (is_broad_filesystem_root(&canonical)
+                    || is_shared_temp_directory(&canonical)
+                    || has_world_writable_permission(&canonical))
+            {
+                return Err(CoreError::ConfigError(
+                    "agent.skill_directories must not resolve to a filesystem root or world-writable directory"
+                        .to_owned(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(CoreError::ConfigError(
+                "agent.skill_directories entry could not be inspected safely".to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -726,13 +856,15 @@ mod tests {
 
     #[test]
     fn toml_round_trip_preserves_custom_skill_and_hook_config() {
+        let custom_skills_dir = std::env::current_dir()
+            .expect("cwd")
+            .join("custom-skills")
+            .to_string_lossy()
+            .into_owned();
         let mut cfg = BrowserConfig::default();
         cfg.agent.skills_enabled = false;
         cfg.agent.hooks_enabled = false;
-        cfg.agent.skill_directories = vec![
-            "/opt/browser/skills".to_owned(),
-            "./local-skills".to_owned(),
-        ];
+        cfg.agent.skill_directories = vec![custom_skills_dir.clone(), "./local-skills".to_owned()];
 
         let serialized = cfg
             .to_toml()
@@ -744,7 +876,7 @@ mod tests {
         assert!(!parsed.agent.hooks_enabled);
         assert_eq!(
             parsed.agent.skill_directories,
-            vec!["/opt/browser/skills", "./local-skills"]
+            vec![custom_skills_dir, "./local-skills".to_owned()]
         );
     }
 
@@ -1006,5 +1138,142 @@ mod tests {
                 "expected vault endpoint '{bad_url}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn from_toml_and_file_load_reject_unsafe_navigation_and_skill_directories() {
+        // Disabling block_private_networks must fail closed.
+        let disabled_ssrf = r#"
+schema_version = 1
+execution_mode = "headless"
+default_homepage = "about:blank"
+
+[navigation]
+block_private_networks = false
+"#;
+        assert!(matches!(
+            BrowserConfig::from_toml(disabled_ssrf),
+            Err(CoreError::ConfigError(_))
+        ));
+
+        // Broad root or traversal in allowed_file_roots must fail closed.
+        for bad_root in ["/", "C:/", "../escape", "", "/opt/docs/../etc"] {
+            let mut cfg = BrowserConfig::default();
+            cfg.navigation.allowed_file_roots = vec![std::path::PathBuf::from(bad_root)];
+            assert!(
+                matches!(cfg.validate(), Err(CoreError::ConfigError(_))),
+                "expected allowed_file_roots '{bad_root}' to fail validate()"
+            );
+            let toml = cfg.to_toml().expect("serialize");
+            assert!(
+                matches!(
+                    BrowserConfig::from_toml(&toml),
+                    Err(CoreError::ConfigError(_))
+                ),
+                "expected allowed_file_roots '{bad_root}' to fail from_toml()"
+            );
+        }
+
+        // Unsafe skill_directories (empty, NUL, traversal, root, /tmp) must fail closed
+        // and redact raw path details.
+        for bad_skill_dir in [
+            "",
+            "   ",
+            "/",
+            "C:/",
+            "../untrusted-skills",
+            "/opt/skills/../etc",
+            "/tmp",
+            "/tmp/example-untrusted-skills",
+            "/var/tmp/secret-skills",
+            "/opt/skills\0injected",
+        ] {
+            let mut cfg = BrowserConfig::default();
+            cfg.agent.skill_directories = vec![bad_skill_dir.to_owned()];
+            let err = cfg
+                .validate()
+                .expect_err(&format!("expected skill_dir '{bad_skill_dir}' to fail"));
+            assert!(matches!(err, CoreError::ConfigError(_)));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("example-untrusted-skills")
+                    && !msg.contains("secret-skills")
+                    && !msg.contains("injected"),
+                "config error must not leak raw skill directory path: {msg}"
+            );
+        }
+
+        // Tampered config.toml on disk fails closed via load_or_migrate_file.
+        let temp_root = std::env::temp_dir().join(format!(
+            "rust_browser_tampered_config_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).expect("create temp dir");
+        let cfg_path = temp_root.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+schema_version = 1
+execution_mode = "headless"
+default_homepage = "about:blank"
+
+[navigation]
+block_private_networks = false
+allowed_file_roots = ["/"]
+
+[agent]
+skill_directories = ["/tmp/example-untrusted-skills"]
+"#,
+        )
+        .expect("write tampered config.toml");
+
+        assert!(matches!(
+            BrowserConfig::load_or_migrate_file(&cfg_path),
+            Err(CoreError::ConfigError(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_symlink_and_world_writable_skill_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Create a test directory outside /tmp (under target/ or current dir) so we can test
+        // world-writable permission bits and symlinks independently of /tmp rejection.
+        let base = std::env::current_dir()
+            .expect("cwd")
+            .join("target")
+            .join(format!("skill_dir_validation_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let safe_dir = base.join("safe");
+        let world_writable_dir = base.join("world_writable");
+        let symlink_dir = base.join("symlink_skills");
+        std::fs::create_dir_all(&safe_dir).expect("create safe dir");
+        std::fs::create_dir_all(&world_writable_dir).expect("create world writable dir");
+        std::fs::set_permissions(&world_writable_dir, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod 0777");
+        std::os::unix::fs::symlink(&safe_dir, &symlink_dir).expect("create symlink");
+
+        let mut ok_cfg = BrowserConfig::default();
+        ok_cfg.agent.skill_directories = vec![safe_dir.to_string_lossy().into_owned()];
+        ok_cfg
+            .validate()
+            .expect("non-world-writable real directory should validate");
+
+        let mut ww_cfg = BrowserConfig::default();
+        ww_cfg.agent.skill_directories = vec![world_writable_dir.to_string_lossy().into_owned()];
+        assert!(matches!(ww_cfg.validate(), Err(CoreError::ConfigError(_))));
+
+        let mut link_cfg = BrowserConfig::default();
+        link_cfg.agent.skill_directories = vec![symlink_dir.to_string_lossy().into_owned()];
+        assert!(matches!(
+            link_cfg.validate(),
+            Err(CoreError::ConfigError(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

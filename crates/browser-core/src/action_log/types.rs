@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::serialization::push_entry_json;
-use crate::audit::{MAX_DEBUG_SUMMARY_CHARS, current_utc_timestamp_ms, redact_sensitive_text};
+use crate::audit::{MAX_DEBUG_SUMMARY_CHARS, current_utc_timestamp_ms, redact_sensitive_text_cow};
 use crate::taint::TrustLevel;
 
 /// Current schema version for JSON export/import bundles.
@@ -252,6 +253,47 @@ impl fmt::Display for ActionOutcome {
 }
 
 /// Redacts sensitive credentials, API keys, OAuth secrets, cookies, bearer tokens, JWTs,
+/// URL userinfo, and auth query parameters from action log strings without allocating when
+/// the input contains no secrets.
+///
+/// Returns [`Cow::Borrowed`] when `input` requires no redaction, and [`Cow::Owned`] when
+/// one or more sensitive values were scrubbed.
+///
+/// # Examples
+///
+/// ```
+/// use std::borrow::Cow;
+/// use browser_core::action_log::redact_action_log_text_cow;
+///
+/// assert!(matches!(
+///     redact_action_log_text_cow("https://example.com/docs?page=2"),
+///     Cow::Borrowed("https://example.com/docs?page=2")
+/// ));
+/// let safe = redact_action_log_text_cow("api key sk-secret99999999");
+/// assert!(matches!(safe, Cow::Owned(_)));
+/// assert!(!safe.contains("sk-secret99999999"));
+/// assert!(safe.contains("[REDACTED]"));
+/// ```
+#[must_use]
+pub fn redact_action_log_text_cow(input: &str) -> Cow<'_, str> {
+    let step1 = redact_sensitive_text_cow(input);
+    let step2 = match step1 {
+        Cow::Borrowed(s) => redact_extra_sensitive_assignments_cow(s),
+        Cow::Owned(owned) => match redact_extra_sensitive_assignments_cow(&owned) {
+            Cow::Borrowed(_) => Cow::Owned(owned),
+            Cow::Owned(updated) => Cow::Owned(updated),
+        },
+    };
+    match step2 {
+        Cow::Borrowed(s) => redact_known_secret_prefixes_cow(s),
+        Cow::Owned(owned) => match redact_known_secret_prefixes_cow(&owned) {
+            Cow::Borrowed(_) => Cow::Owned(owned),
+            Cow::Owned(updated) => Cow::Owned(updated),
+        },
+    }
+}
+
+/// Redacts sensitive credentials, API keys, OAuth secrets, cookies, bearer tokens, JWTs,
 /// URL userinfo, and auth query parameters from action log strings.
 ///
 /// Builds on [`crate::audit::redact_sensitive_text`] and adds coverage for additional
@@ -274,12 +316,10 @@ impl fmt::Display for ActionOutcome {
 /// ```
 #[must_use]
 pub fn redact_action_log_text(input: &str) -> String {
-    let base = redact_sensitive_text(input);
-    let extra_keys = redact_extra_sensitive_assignments(&base);
-    redact_known_secret_prefixes(&extra_keys)
+    redact_action_log_text_cow(input).into_owned()
 }
 
-fn redact_extra_sensitive_assignments(input: &str) -> String {
+fn redact_extra_sensitive_assignments_cow(input: &str) -> Cow<'_, str> {
     const EXTRA_SENSITIVE_KEYS: &[&str] = &[
         "aws_secret_access_key",
         "aws_access_key_id",
@@ -300,7 +340,8 @@ fn redact_extra_sensitive_assignments(input: &str) -> String {
     ];
 
     let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
+    let mut output: Option<String> = None;
+    let mut copied_up_to = 0;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -310,21 +351,28 @@ fn redact_extra_sensitive_assignments(input: &str) -> String {
         if at_word_boundary
             && let Some((prefix_len, value_end)) = match_extra_key_value(rest, EXTRA_SENSITIVE_KEYS)
         {
-            output.push_str(&rest[..prefix_len]);
-            output.push_str(REDACTED_MARKER);
+            let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+            out.push_str(&input[copied_up_to..i + prefix_len]);
+            out.push_str(REDACTED_MARKER);
             i += value_end;
+            copied_up_to = i;
             continue;
         }
 
         let ch = rest.chars().next().unwrap_or('\0');
-        output.push(ch);
         i += ch.len_utf8();
     }
 
-    output
+    match output {
+        None => Cow::Borrowed(input),
+        Some(mut out) => {
+            out.push_str(&input[copied_up_to..]);
+            Cow::Owned(out)
+        }
+    }
 }
 
-fn redact_known_secret_prefixes(input: &str) -> String {
+fn redact_known_secret_prefixes_cow(input: &str) -> Cow<'_, str> {
     const SECRET_PREFIXES: &[&str] = &[
         "github_pat_",
         "sk-ant-",
@@ -341,7 +389,8 @@ fn redact_known_secret_prefixes(input: &str) -> String {
     ];
 
     let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
+    let mut output: Option<String> = None;
+    let mut copied_up_to = 0;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -350,23 +399,34 @@ fn redact_known_secret_prefixes(input: &str) -> String {
 
         if at_boundary {
             if let Some(token_len) = match_jwt_token(rest) {
-                output.push_str(REDACTED_MARKER);
+                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                out.push_str(&input[copied_up_to..i]);
+                out.push_str(REDACTED_MARKER);
                 i += token_len;
+                copied_up_to = i;
                 continue;
             }
             if let Some(token_len) = match_prefixed_secret(rest, SECRET_PREFIXES) {
-                output.push_str(REDACTED_MARKER);
+                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                out.push_str(&input[copied_up_to..i]);
+                out.push_str(REDACTED_MARKER);
                 i += token_len;
+                copied_up_to = i;
                 continue;
             }
         }
 
         let ch = rest.chars().next().unwrap_or('\0');
-        output.push(ch);
         i += ch.len_utf8();
     }
 
-    output
+    match output {
+        None => Cow::Borrowed(input),
+        Some(mut out) => {
+            out.push_str(&input[copied_up_to..]);
+            Cow::Owned(out)
+        }
+    }
 }
 
 fn is_key_char(byte: u8) -> bool {

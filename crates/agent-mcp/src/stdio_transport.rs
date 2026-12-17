@@ -13,9 +13,8 @@
 
 use std::io::{self, BufRead, Write};
 
-use browser_core::{
-    ActorIdentity, TabId, TrustLevel, redact_action_log_text, redact_sensitive_text,
-};
+use browser_core::action_log::redact_action_log_text_cow;
+use browser_core::{ActorIdentity, TabId, TrustLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -80,6 +79,12 @@ pub struct StdioTransportConfig {
     /// trust floor.
     #[serde(default)]
     pub bound_actor: Option<ActorIdentity>,
+    /// When `true`, duplicates the redacted JSON payload into `content[0].text` for legacy
+    /// text-only MCP clients that ignore `structuredContent`. Defaults to `false`, emitting
+    /// a concise deterministic summary in `content[0].text` and the full payload in
+    /// `structuredContent`.
+    #[serde(default)]
+    pub legacy_dual_text_content: bool,
 }
 
 const fn default_max_trust_level() -> TrustLevel {
@@ -103,6 +108,7 @@ impl Default for StdioTransportConfig {
             protocol_version: DEFAULT_MCP_PROTOCOL_VERSION.to_owned(),
             max_trust_level: TrustLevel::UntrustedWebContent,
             bound_actor: None,
+            legacy_dual_text_content: false,
         }
     }
 }
@@ -148,6 +154,16 @@ impl StdioTransportConfig {
     #[must_use]
     pub fn with_bound_actor(mut self, actor: ActorIdentity) -> Self {
         self.bound_actor = Some(actor);
+        self
+    }
+
+    /// Enables or disables legacy dual JSON text encoding in `content[0].text`.
+    ///
+    /// Defaults to `false`, emitting a concise deterministic summary in `content[0].text`
+    /// while placing the full redacted payload in `structuredContent`.
+    #[must_use]
+    pub const fn with_legacy_dual_text_content(mut self, enabled: bool) -> Self {
+        self.legacy_dual_text_content = enabled;
         self
     }
 }
@@ -360,11 +376,10 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
             | "subscriptions/listen" => Some(self.dispatch_via_jsonrpc(trimmed)),
             other => {
                 self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                let safe_method = redact_error_message(other);
                 Some(encode_jsonrpc_error(
                     request_id,
                     JSONRPC_METHOD_NOT_FOUND,
-                    &format!("Method not found: {safe_method}"),
+                    &format!("Method not found: {other}"),
                 ))
             }
         }
@@ -377,19 +392,13 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 version: self.config.server_version.clone(),
             })
             .with_max_frame_bytes(self.config.effective_max_frame_bytes())
-            .with_max_trust_level(self.config.effective_max_trust_level());
+            .with_max_trust_level(self.config.effective_max_trust_level())
+            .with_legacy_dual_text_content(self.config.legacy_dual_text_content);
 
         match dispatcher.handle_raw_json_server(self.server, raw_line) {
-            Some(mut response) => {
-                if let Some(ref mut err) = response.error {
+            Some(response) => {
+                if response.error.is_some() {
                     self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                    err.message = redact_error_message(&err.message);
-                    if let Some(ref mut data) = err.data {
-                        redact_stdio_json_value(data);
-                    }
-                }
-                if let Some(ref mut result) = response.result {
-                    redact_stdio_json_value(result);
                 }
                 response.to_json_string().unwrap_or_else(|_| {
                     "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
@@ -454,9 +463,13 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 }
                 let mut structured = serde_json::to_value(&outcome)
                     .unwrap_or_else(|_| json!({ "error": "failed to serialize MCP tool outcome" }));
-                redact_stdio_json_value(&mut structured);
-                let text = serde_json::to_string(&structured)
-                    .unwrap_or_else(|_| "{\"error\":\"serialization failure\"}".to_owned());
+                let text = if self.config.legacy_dual_text_content {
+                    redact_json_value(&mut structured);
+                    serde_json::to_string(&structured)
+                        .unwrap_or_else(|_| "{\"error\":\"serialization failure\"}".to_owned())
+                } else {
+                    summarize_stdio_tool_outcome(&outcome)
+                };
                 encode_jsonrpc_result(
                     request_id,
                     json!({
@@ -472,17 +485,17 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
             Err(err) => {
                 self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
                 let error_code = agent_error_code(&err);
-                let redacted = redact_error_message(&err.to_string());
+                let message = err.to_string();
                 encode_jsonrpc_result(
                     request_id,
                     json!({
                         "content": [{
                             "type": "text",
-                            "text": redacted,
+                            "text": message,
                         }],
                         "structuredContent": {
                             "error_code": error_code,
-                            "message": redacted,
+                            "message": message,
                         },
                         "isError": true,
                     }),
@@ -619,7 +632,17 @@ fn parse_tools_call_params(
     })
 }
 
-fn encode_jsonrpc_result(id: Value, result: Value) -> String {
+fn summarize_stdio_tool_outcome(outcome: &McpToolOutcome) -> String {
+    match outcome {
+        McpToolOutcome::Complete(resp) if resp.success => "ok".to_owned(),
+        McpToolOutcome::Complete(_) => "error".to_owned(),
+        McpToolOutcome::InputRequired { ticket, .. }
+        | McpToolOutcome::WaitingForHumanFallback { ticket } => ticket.local_ui_notice.clone(),
+    }
+}
+
+fn encode_jsonrpc_result(id: Value, mut result: Value) -> String {
+    redact_json_value(&mut result);
     let envelope = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -632,47 +655,19 @@ fn encode_jsonrpc_result(id: Value, result: Value) -> String {
 }
 
 fn encode_jsonrpc_error(id: Value, code: i64, message: &str) -> String {
+    let safe_message = redact_action_log_text_cow(message);
     let envelope = json!({
         "jsonrpc": "2.0",
         "id": id,
         "error": {
             "code": code,
-            "message": message,
+            "message": safe_message.as_ref(),
         },
     });
     serde_json::to_string(&envelope).unwrap_or_else(|_| {
         "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
             .to_owned()
     })
-}
-
-fn redact_stdio_json_value(value: &mut Value) {
-    redact_json_value(value);
-    redact_action_log_leaves(value);
-}
-
-fn redact_action_log_leaves(value: &mut Value) {
-    match value {
-        Value::String(s) => {
-            *s = redact_action_log_text(s);
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_action_log_leaves(item);
-            }
-        }
-        Value::Object(map) => {
-            for val in map.values_mut() {
-                redact_action_log_leaves(val);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn redact_error_message(raw: &str) -> String {
-    let step1 = redact_sensitive_text(raw);
-    redact_action_log_text(&step1)
 }
 
 const fn agent_error_code(err: &AgentError) -> &'static str {

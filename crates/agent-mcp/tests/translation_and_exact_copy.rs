@@ -43,13 +43,10 @@ fn poll_ready<F: Future>(fut: F) -> F::Output {
 }
 
 fn decode_tool_payload(response_result: &Value) -> Value {
-    let text = response_result
-        .get("content")
-        .and_then(|c| c.get(0))
-        .and_then(|entry| entry.get("text"))
-        .and_then(Value::as_str)
-        .expect("MCP tools/call response should contain text content");
-    serde_json::from_str(text).expect("tool response text should be valid JSON")
+    response_result
+        .get("structuredContent")
+        .cloned()
+        .expect("MCP tools/call response should contain structuredContent")
 }
 
 #[test]

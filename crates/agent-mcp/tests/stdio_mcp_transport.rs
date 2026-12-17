@@ -1095,3 +1095,180 @@ fn stdio_bound_actor_ignores_wire_override_and_enforces_trust_floor() {
             .is_participant_banned("planner-1")
     );
 }
+
+struct LargePayloadAndSecretsServer {
+    payload: Value,
+}
+
+impl McpServerInterface for LargePayloadAndSecretsServer {
+    fn handle_tool_call(&mut self, _call: McpToolCall) -> Result<McpToolResponse, AgentError> {
+        Ok(McpToolResponse {
+            success: true,
+            payload: self.payload.clone(),
+        })
+    }
+
+    fn subscribe_resource(
+        &mut self,
+        _resource_uri: &str,
+    ) -> Result<McpResourceSubscription, AgentError> {
+        Err(AgentError::Protocol("unused".to_owned()))
+    }
+
+    fn unsubscribe_resource(&mut self, _subscription_id: &str) -> Result<bool, AgentError> {
+        Ok(false)
+    }
+
+    fn pending_elicitation(&self) -> Option<&McpElicitationRequest> {
+        None
+    }
+}
+
+#[test]
+fn stdio_compact_summary_cuts_wire_bytes_over_50_percent_and_supports_legacy_opt_in() {
+    let nodes: Vec<Value> = (0..25)
+        .map(|i| {
+            json!({
+                "id": i,
+                "role": "Paragraph",
+                "text": format!("Semantic node #{i} with representative browser content for size benchmark"),
+                "bounds": { "x": 0, "y": i * 24, "w": 800, "h": 24 }
+            })
+        })
+        .collect();
+    let payload = json!({
+        "url": "https://example.org/benchmark",
+        "title": "Representative Semantic Diff",
+        "nodes": nodes,
+    });
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": { "name": "get_semantic_diff", "arguments": {} }
+    })
+    .to_string();
+
+    // Default: compact summary in content[0].text, full payload in structuredContent.
+    let mut compact_inner = LargePayloadAndSecretsServer {
+        payload: payload.clone(),
+    };
+    let default_cfg = StdioTransportConfig::default();
+    assert!(!default_cfg.legacy_dual_text_content);
+    let mut compact_server = StdioMcpServer::new(&mut compact_inner, default_cfg);
+    let compact_wire = compact_server
+        .handle_json_line(&req)
+        .expect("compact stdio response");
+
+    // Opt-in legacy dual text encoding restores serialized JSON in content[0].text.
+    let mut legacy_inner = LargePayloadAndSecretsServer { payload };
+    let legacy_cfg = StdioTransportConfig::default().with_legacy_dual_text_content(true);
+    assert!(legacy_cfg.legacy_dual_text_content);
+    let mut legacy_server = StdioMcpServer::new(&mut legacy_inner, legacy_cfg);
+    let legacy_wire = legacy_server
+        .handle_json_line(&req)
+        .expect("legacy stdio response");
+
+    assert!(
+        compact_wire.len() * 2 < legacy_wire.len(),
+        "compact stdio wire ({} bytes) must be < 50% of legacy dual wire ({} bytes)",
+        compact_wire.len(),
+        legacy_wire.len()
+    );
+
+    let compact_val: Value = serde_json::from_str(&compact_wire).expect("valid compact JSON");
+    assert_eq!(compact_val["result"]["content"][0]["text"], "ok");
+    assert_eq!(
+        compact_val["result"]["structuredContent"]["payload"]["url"],
+        "https://example.org/benchmark"
+    );
+
+    let legacy_val: Value = serde_json::from_str(&legacy_wire).expect("valid legacy JSON");
+    let legacy_text = legacy_val["result"]["content"][0]["text"]
+        .as_str()
+        .expect("legacy content[0].text string");
+    let parsed_legacy_text: Value =
+        serde_json::from_str(legacy_text).expect("legacy content[0].text must be valid JSON");
+    assert_eq!(
+        parsed_legacy_text,
+        legacy_val["result"]["structuredContent"]
+    );
+}
+
+#[test]
+fn stdio_single_pass_redacts_all_sensitive_keys_and_token_classes_in_compact_and_legacy_modes() {
+    let sensitive_keys = [
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "client_secret",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "id_token",
+        "session_token",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "private_key",
+        "token",
+    ];
+    let mut map = serde_json::Map::new();
+    for (idx, key) in sensitive_keys.iter().enumerate() {
+        map.insert((*key).to_owned(), Value::String(format!("plain_val_{idx}")));
+    }
+    map.insert(
+        "freeform".to_owned(),
+        Value::String(
+            "https://bob:url_pw_1@api.example/x Bearer bearer_999 \
+             eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI1In0.sig_abc \
+             sk-live123456789 ghp_1234567890abcdef xoxb-1234567890-abc AIzaSy1234567890"
+                .to_owned(),
+        ),
+    );
+    let payload = Value::Object(map);
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": { "name": "noop_probe", "arguments": {} }
+    })
+    .to_string();
+
+    for legacy in [false, true] {
+        let mut inner = LargePayloadAndSecretsServer {
+            payload: payload.clone(),
+        };
+        let cfg = StdioTransportConfig::default().with_legacy_dual_text_content(legacy);
+        let mut server = StdioMcpServer::new(&mut inner, cfg);
+        let wire = server.handle_json_line(&req).expect("response expected");
+
+        for idx in 0..sensitive_keys.len() {
+            let needle = format!("plain_val_{idx}");
+            assert!(
+                !wire.contains(&needle),
+                "legacy={legacy} leaked sensitive key value `{needle}`"
+            );
+        }
+        for secret in [
+            "url_pw_1",
+            "bearer_999",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "sk-live123456789",
+            "ghp_1234567890abcdef",
+            "xoxb-1234567890-abc",
+            "AIzaSy1234567890",
+        ] {
+            assert!(
+                !wire.contains(secret),
+                "legacy={legacy} leaked inline secret `{secret}`"
+            );
+        }
+        assert!(wire.contains("[REDACTED]"));
+    }
+}

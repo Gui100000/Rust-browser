@@ -8,6 +8,7 @@
 //! debug formatting, or JSONL export so raw tokens, passwords, cookies, and URL credentials
 //! are never leaked.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
@@ -294,6 +295,38 @@ fn checked_utc_timestamp_ms_from_system_time(now: SystemTime) -> Result<u64, Cor
 }
 
 /// Redacts sensitive credential values (tokens, passwords, cookies, authorization headers,
+/// and URL userinfo credentials) from free-form audit text without allocating when the
+/// input contains no secrets.
+///
+/// Returns [`Cow::Borrowed`] when `input` requires no redaction, and [`Cow::Owned`] when
+/// one or more sensitive values were scrubbed.
+///
+/// # Examples
+///
+/// ```
+/// use std::borrow::Cow;
+/// use browser_core::audit::redact_sensitive_text_cow;
+///
+/// assert!(matches!(redact_sensitive_text_cow("plain text"), Cow::Borrowed("plain text")));
+/// let safe = redact_sensitive_text_cow("GET https://alice:s3cr3t@example.com?token=abc123&page=1");
+/// assert!(matches!(safe, Cow::Owned(_)));
+/// assert!(!safe.contains("s3cr3t"));
+/// assert!(!safe.contains("abc123"));
+/// assert!(safe.contains("[REDACTED]"));
+/// assert!(safe.contains("page=1"));
+/// ```
+#[must_use]
+pub fn redact_sensitive_text_cow(input: &str) -> Cow<'_, str> {
+    match redact_url_userinfo_cow(input) {
+        Cow::Borrowed(s) => redact_sensitive_assignments_cow(s),
+        Cow::Owned(url_redacted) => match redact_sensitive_assignments_cow(&url_redacted) {
+            Cow::Borrowed(_) => Cow::Owned(url_redacted),
+            Cow::Owned(both_redacted) => Cow::Owned(both_redacted),
+        },
+    }
+}
+
+/// Redacts sensitive credential values (tokens, passwords, cookies, authorization headers,
 /// and URL userinfo credentials) from free-form audit text.
 ///
 /// # Examples
@@ -309,18 +342,16 @@ fn checked_utc_timestamp_ms_from_system_time(now: SystemTime) -> Result<u64, Cor
 /// ```
 #[must_use]
 pub fn redact_sensitive_text(input: &str) -> String {
-    let url_redacted = redact_url_userinfo(input);
-    redact_sensitive_assignments(&url_redacted)
+    redact_sensitive_text_cow(input).into_owned()
 }
 
-fn redact_url_userinfo(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
+fn redact_url_userinfo_cow(input: &str) -> Cow<'_, str> {
+    let mut output: Option<String> = None;
+    let mut copied_up_to = 0;
     let mut cursor = 0;
 
     while let Some(rel_scheme) = input[cursor..].find("://") {
         let authority_start = cursor + rel_scheme + 3;
-        output.push_str(&input[cursor..authority_start]);
-
         let remainder = &input[authority_start..];
         let authority_end_rel = remainder
             .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\''))
@@ -328,19 +359,24 @@ fn redact_url_userinfo(input: &str) -> String {
         let authority = &remainder[..authority_end_rel];
 
         if let Some(at_pos) = authority.rfind('@') {
-            output.push_str("[REDACTED]@");
-            output.push_str(&authority[at_pos + 1..]);
-        } else {
-            output.push_str(authority);
+            let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+            out.push_str(&input[copied_up_to..authority_start]);
+            out.push_str("[REDACTED]@");
+            copied_up_to = authority_start + at_pos + 1;
         }
         cursor = authority_start + authority_end_rel;
     }
 
-    output.push_str(&input[cursor..]);
-    output
+    match output {
+        None => Cow::Borrowed(input),
+        Some(mut out) => {
+            out.push_str(&input[copied_up_to..]);
+            Cow::Owned(out)
+        }
+    }
 }
 
-fn redact_sensitive_assignments(input: &str) -> String {
+fn redact_sensitive_assignments_cow(input: &str) -> Cow<'_, str> {
     const SENSITIVE_KEYS: &[&str] = &[
         "access_token",
         "refresh_token",
@@ -362,7 +398,8 @@ fn redact_sensitive_assignments(input: &str) -> String {
     const BEARER_PREFIXES: &[&str] = &["bearer ", "basic "];
 
     let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
+    let mut output: Option<String> = None;
+    let mut copied_up_to = 0;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -371,26 +408,35 @@ fn redact_sensitive_assignments(input: &str) -> String {
 
         if at_word_boundary {
             if let Some((prefix_len, value_end)) = match_bearer_secret(rest, BEARER_PREFIXES) {
-                output.push_str(&rest[..prefix_len]);
-                output.push_str("[REDACTED]");
+                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                out.push_str(&input[copied_up_to..i + prefix_len]);
+                out.push_str("[REDACTED]");
                 i += value_end;
+                copied_up_to = i;
                 continue;
             }
 
             if let Some((prefix_len, value_end)) = match_sensitive_key_value(rest, SENSITIVE_KEYS) {
-                output.push_str(&rest[..prefix_len]);
-                output.push_str("[REDACTED]");
+                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                out.push_str(&input[copied_up_to..i + prefix_len]);
+                out.push_str("[REDACTED]");
                 i += value_end;
+                copied_up_to = i;
                 continue;
             }
         }
 
         let ch = rest.chars().next().unwrap_or('\0');
-        output.push(ch);
         i += ch.len_utf8();
     }
 
-    output
+    match output {
+        None => Cow::Borrowed(input),
+        Some(mut out) => {
+            out.push_str(&input[copied_up_to..]);
+            Cow::Owned(out)
+        }
+    }
 }
 
 fn is_key_char(byte: u8) -> bool {
@@ -974,6 +1020,52 @@ mod tests {
         assert!(!redacted.contains("xyz123"));
         assert!(redacted.contains("keep=yes"));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_sensitive_text_cow_borrows_clean_and_owns_redacted() {
+        for clean in [
+            "",
+            "GET https://example.com/docs?page=2&lang=en",
+            "ordinary status message without credentials",
+            "token_count=42 authorization_mode=strict",
+        ] {
+            let res = redact_sensitive_text_cow(clean);
+            assert!(
+                matches!(res, Cow::Borrowed(s) if std::ptr::eq(s, clean)),
+                "clean input `{clean}` must borrow without allocating"
+            );
+        }
+
+        let cases = [
+            (
+                "https://alice:s3cr3t@example.com/path",
+                "s3cr3t",
+                "URL userinfo",
+            ),
+            (
+                "Authorization: Bearer tok_bearer_secret",
+                "tok_bearer_secret",
+                "bearer header",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+                "basic header",
+            ),
+            ("password=hunter2&keep=1", "hunter2", "password assignment"),
+            ("Cookie: sid=xyz123; prefs=dark", "xyz123", "cookie header"),
+        ];
+        for (raw, secret, label) in cases {
+            let res = redact_sensitive_text_cow(raw);
+            assert!(
+                matches!(res, Cow::Owned(_)),
+                "{label} must return Cow::Owned"
+            );
+            assert!(!res.contains(secret), "{label} leaked secret `{secret}`");
+            assert!(res.contains("[REDACTED]"), "{label} missing [REDACTED]");
+            assert_eq!(res.as_ref(), redact_sensitive_text(raw));
+        }
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! MCP `2026-07-28` resource (`resources/list`, `resources/read`, `resources/templates/list`)
 //! and `subscriptions/listen` parameter parsing, encoding, and `browser://` resource helpers.
 
-use browser_core::{CoreError, TabId, TrustLevel, redact_sensitive_text};
+use std::borrow::Cow;
+
+use browser_core::action_log::redact_action_log_text_cow;
+use browser_core::{CoreError, TabId, TrustLevel};
 use serde_json::{Value, json};
 use web_engine::SemanticGraph;
 
@@ -14,11 +17,14 @@ use super::{
     SubscriptionEventKind, SubscriptionFilter,
 };
 
-/// Recursively redacts credentials, bearer tokens, URL userinfo, and sensitive JSON fields.
+/// Recursively redacts credentials, bearer tokens, URL userinfo, API key prefixes, JWTs,
+/// and sensitive JSON fields in a single tree pass, avoiding allocations on clean leaves.
 pub(crate) fn redact_json_value(value: &mut Value) {
     match value {
         Value::String(s) => {
-            *s = redact_sensitive_text(s);
+            if let Cow::Owned(redacted) = redact_action_log_text_cow(s) {
+                *s = redacted;
+            }
         }
         Value::Array(items) => {
             for item in items {
@@ -28,7 +34,9 @@ pub(crate) fn redact_json_value(value: &mut Value) {
         Value::Object(map) => {
             for (key, val) in map.iter_mut() {
                 if is_sensitive_json_key(key) && val.is_string() {
-                    *val = Value::String("[REDACTED]".to_owned());
+                    if val.as_str() != Some("[REDACTED]") {
+                        *val = Value::String("[REDACTED]".to_owned());
+                    }
                 } else {
                     redact_json_value(val);
                 }
@@ -39,27 +47,28 @@ pub(crate) fn redact_json_value(value: &mut Value) {
 }
 
 fn is_sensitive_json_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "password"
-            | "passwd"
-            | "pwd"
-            | "secret"
-            | "client_secret"
-            | "api_key"
-            | "apikey"
-            | "access_token"
-            | "refresh_token"
-            | "auth_token"
-            | "id_token"
-            | "session_token"
-            | "authorization"
-            | "cookie"
-            | "set-cookie"
-            | "private_key"
-            | "token"
-    )
+    const SENSITIVE_KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "client_secret",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "id_token",
+        "session_token",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "private_key",
+        "token",
+    ];
+    SENSITIVE_KEYS
+        .iter()
+        .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
 }
 
 /// Returns the canonical MCP `2026-07-28` `browser://` resource URI templates.
@@ -216,14 +225,15 @@ pub(crate) fn parse_subscription_filter(
 }
 
 /// Encodes drained [`SubscriptionEvent`] items into the `subscriptions/listen` JSON result.
+///
+/// Redaction is applied once at the outbound `JsonRpcResponse::ok` envelope boundary.
 pub(crate) fn encode_subscription_listen_result(
     events: &[SubscriptionEvent],
     paused_for_human: bool,
 ) -> Value {
     let mut encoded_events = Vec::with_capacity(events.len());
     for event in events {
-        let mut val = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
-        redact_json_value(&mut val);
+        let val = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
         encoded_events.push(json!({
             "uri": event.resource_uri(),
             "tab_id": event.tab_id(),
@@ -238,12 +248,13 @@ pub(crate) fn encode_subscription_listen_result(
 }
 
 /// Encodes a JSON payload into an MCP `2026-07-28` `resources/read` content envelope.
-pub(crate) fn encode_resource_read_content(uri: &str, mut payload: Value) -> Value {
-    redact_json_value(&mut payload);
+///
+/// Redaction is applied once at the outbound `JsonRpcResponse::ok` envelope boundary.
+pub(crate) fn encode_resource_read_content(uri: &str, payload: Value) -> Value {
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     json!({
         "contents": [{
-            "uri": redact_sensitive_text(uri),
+            "uri": uri,
             "mimeType": "application/json",
             "text": text,
         }]
@@ -282,7 +293,7 @@ pub(crate) fn parse_browser_resource_uri(
     )))
 }
 
-/// Encodes a [`SemanticGraph`] as a redacted JSON summary for `resources/read`.
+/// Encodes a [`SemanticGraph`] as a JSON summary for `resources/read`.
 pub(crate) fn encode_semantic_graph_resource(tab_id: TabId, graph: &SemanticGraph) -> Value {
     let nodes: Vec<Value> = graph
         .nodes
@@ -292,15 +303,15 @@ pub(crate) fn encode_semantic_graph_resource(tab_id: TabId, graph: &SemanticGrap
             json!({
                 "id": node.id.0,
                 "role": format!("{:?}", node.role),
-                "text": redact_sensitive_text(&node.text),
+                "text": &node.text,
                 "children": node.children.iter().map(|c| c.0).collect::<Vec<_>>(),
             })
         })
         .collect();
     json!({
         "tab_id": tab_id,
-        "url": redact_sensitive_text(&graph.url),
-        "title": redact_sensitive_text(&graph.title),
+        "url": &graph.url,
+        "title": &graph.title,
         "merkle_root_hash": graph.merkle_root_hash(),
         "node_count": graph.nodes.len(),
         "nodes": nodes,
@@ -314,8 +325,8 @@ pub(crate) fn encode_tabs_resource(tabs: &[TabTargetSnapshot]) -> Value {
         .map(|tab| {
             json!({
                 "tab_id": tab.tab_id.0,
-                "url": redact_sensitive_text(&tab.url),
-                "title": redact_sensitive_text(&tab.title),
+                "url": &tab.url,
+                "title": &tab.title,
                 "active": tab.active,
             })
         })
@@ -453,48 +464,59 @@ pub(crate) fn encode_subscription(sub: &McpResourceSubscription) -> Value {
 }
 
 /// Encodes an [`McpToolOutcome`] into an MCP `2026-07-28` JSON-RPC result payload.
-pub(crate) fn encode_tool_outcome(outcome: &McpToolOutcome) -> Value {
+///
+/// By default (`legacy_dual_text_content == false`), emits the full payload in
+/// `structuredContent` and a concise deterministic summary in `content[0].text`.
+/// Outbound redaction is applied once at the `JsonRpcResponse::ok` envelope boundary.
+pub(crate) fn encode_tool_outcome(
+    outcome: &McpToolOutcome,
+    legacy_dual_text_content: bool,
+) -> Value {
     match outcome {
         McpToolOutcome::Complete(resp) => {
-            let mut payload = resp.payload.clone();
-            redact_json_value(&mut payload);
-            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-            json!({
-                "outcome": "complete",
-                "isError": !resp.success,
-                "content": [{ "type": "text", "text": text }],
-                "structuredContent": payload,
-            })
+            if legacy_dual_text_content {
+                let mut payload = resp.payload.clone();
+                redact_json_value(&mut payload);
+                let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+                json!({
+                    "outcome": "complete",
+                    "isError": !resp.success,
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": payload,
+                })
+            } else {
+                let summary = if resp.success { "ok" } else { "error" };
+                json!({
+                    "outcome": "complete",
+                    "isError": !resp.success,
+                    "content": [{ "type": "text", "text": summary }],
+                    "structuredContent": resp.payload,
+                })
+            }
         }
         McpToolOutcome::InputRequired {
             ticket,
             input_requests,
         } => {
-            let mut ticket_val = serde_json::to_value(ticket).unwrap_or_else(|_| json!({}));
-            redact_json_value(&mut ticket_val);
-            let mut requests_val =
-                serde_json::to_value(input_requests).unwrap_or_else(|_| json!([]));
-            redact_json_value(&mut requests_val);
-            let notice = redact_sensitive_text(&ticket.local_ui_notice);
+            let ticket_val = serde_json::to_value(ticket).unwrap_or_else(|_| json!({}));
+            let requests_val = serde_json::to_value(input_requests).unwrap_or_else(|_| json!([]));
             json!({
                 "outcome": "input_required",
                 "waitingForHuman": true,
                 "isError": false,
                 "ticket": ticket_val,
                 "inputRequests": requests_val,
-                "content": [{ "type": "text", "text": notice }],
+                "content": [{ "type": "text", "text": ticket.local_ui_notice }],
             })
         }
         McpToolOutcome::WaitingForHumanFallback { ticket } => {
-            let mut ticket_val = serde_json::to_value(ticket).unwrap_or_else(|_| json!({}));
-            redact_json_value(&mut ticket_val);
-            let notice = redact_sensitive_text(&ticket.local_ui_notice);
+            let ticket_val = serde_json::to_value(ticket).unwrap_or_else(|_| json!({}));
             json!({
                 "outcome": "waiting_for_human_fallback",
                 "waitingForHuman": true,
                 "isError": false,
                 "ticket": ticket_val,
-                "content": [{ "type": "text", "text": notice }],
+                "content": [{ "type": "text", "text": ticket.local_ui_notice }],
             })
         }
     }

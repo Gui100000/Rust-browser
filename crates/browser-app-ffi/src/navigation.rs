@@ -74,6 +74,7 @@ pub unsafe extern "C" fn browser_app_open_tab(
                         {
                             let _ = handle_ref.app.close_tab(tab_id);
                             handle_ref.app.sync_viewport_accessibility();
+                            handle_ref.bump_accessibility_revision();
                             return map_core_error(err);
                         }
                     }
@@ -81,6 +82,7 @@ pub unsafe extern "C" fn browser_app_open_tab(
                         if is_policy_block_agent_error(&err) {
                             let _ = handle_ref.app.close_tab(tab_id);
                             handle_ref.app.sync_viewport_accessibility();
+                            handle_ref.bump_accessibility_revision();
                             return FfiStatus::NavigationBlocked;
                         }
                         let err_msg = err.to_string();
@@ -92,6 +94,7 @@ pub unsafe extern "C" fn browser_app_open_tab(
                     }
                 }
                 handle_ref.app.sync_viewport_accessibility();
+                handle_ref.bump_accessibility_revision();
                 // SAFETY: `out_tab_id` was verified non-null and writable.
                 unsafe {
                     *out_tab_id = id;
@@ -154,7 +157,10 @@ pub unsafe extern "C" fn browser_app_navigate_tab(
                 .app
                 .navigate_tab(target_id, validated.into_inner())
             {
-                Ok(_) => FfiStatus::Ok,
+                Ok(_) => {
+                    handle_ref.bump_accessibility_revision();
+                    FfiStatus::Ok
+                }
                 Err(ref err) => map_core_error(err),
             };
         }
@@ -189,6 +195,7 @@ pub unsafe extern "C" fn browser_app_navigate_tab(
             return map_core_error(err);
         }
         handle_ref.app.sync_viewport_accessibility();
+        handle_ref.bump_accessibility_revision();
         FfiStatus::Ok
     })
 }
@@ -231,6 +238,7 @@ pub unsafe extern "C" fn browser_app_switch_tab(handle: *mut BrowserAppHandle, t
                     }
                 }
                 handle_ref.app.sync_viewport_accessibility();
+                handle_ref.bump_accessibility_revision();
                 FfiStatus::Ok
             }
             Err(ref err) => map_core_error(err),
@@ -258,6 +266,7 @@ pub unsafe extern "C" fn browser_app_close_tab(handle: *mut BrowserAppHandle, ta
             Ok(()) => {
                 handle_ref.tab_translation_overrides.remove(&TabId(tab_id));
                 handle_ref.app.sync_viewport_accessibility();
+                handle_ref.bump_accessibility_revision();
                 FfiStatus::Ok
             }
             Err(ref err) => map_core_error(err),
@@ -335,11 +344,13 @@ pub unsafe extern "C" fn browser_app_submit_omnibox_url(
         match handle_ref.app.submit_omnibox_url(raw_url) {
             Ok(_validated) => {
                 handle_ref.app.sync_viewport_accessibility();
+                handle_ref.bump_accessibility_revision();
                 FfiStatus::Ok
             }
             Err(ref err) => {
                 if matches!(err, CoreError::NavigationFailed(_)) {
                     handle_ref.app.sync_viewport_accessibility();
+                    handle_ref.bump_accessibility_revision();
                 }
                 map_core_error(err)
             }
@@ -367,12 +378,14 @@ pub unsafe extern "C" fn browser_app_go_back(handle: *mut BrowserAppHandle) -> i
         match handle_ref.app.go_back() {
             Ok(Some(_url)) => {
                 handle_ref.app.sync_viewport_accessibility();
+                handle_ref.bump_accessibility_revision();
                 FfiStatus::Ok
             }
             Ok(None) => FfiStatus::Ok,
             Err(ref err) => {
                 if matches!(err, CoreError::NavigationFailed(_)) {
                     handle_ref.app.sync_viewport_accessibility();
+                    handle_ref.bump_accessibility_revision();
                 }
                 map_core_error(err)
             }
@@ -400,12 +413,14 @@ pub unsafe extern "C" fn browser_app_go_forward(handle: *mut BrowserAppHandle) -
         match handle_ref.app.go_forward() {
             Ok(Some(_url)) => {
                 handle_ref.app.sync_viewport_accessibility();
+                handle_ref.bump_accessibility_revision();
                 FfiStatus::Ok
             }
             Ok(None) => FfiStatus::Ok,
             Err(ref err) => {
                 if matches!(err, CoreError::NavigationFailed(_)) {
                     handle_ref.app.sync_viewport_accessibility();
+                    handle_ref.bump_accessibility_revision();
                 }
                 map_core_error(err)
             }
@@ -433,12 +448,14 @@ pub unsafe extern "C" fn browser_app_reload_active_tab(handle: *mut BrowserAppHa
         match handle_ref.app.reload_active_tab() {
             Ok(Some(_url)) => {
                 handle_ref.app.sync_viewport_accessibility();
+                handle_ref.bump_accessibility_revision();
                 FfiStatus::Ok
             }
             Ok(None) => FfiStatus::Ok,
             Err(ref err) => {
                 if matches!(err, CoreError::NavigationFailed(_)) {
                     handle_ref.app.sync_viewport_accessibility();
+                    handle_ref.bump_accessibility_revision();
                 }
                 map_core_error(err)
             }

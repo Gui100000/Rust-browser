@@ -60,6 +60,7 @@ pub unsafe extern "C" fn browser_app_handle_viewport_resize(
             BROWSER_APP_ORIENTATION_PORTRAIT
         };
         handle_ref.app.handle_viewport_resize(viewport, safe_area);
+        handle_ref.bump_accessibility_revision();
         FfiStatus::Ok
     })
 }
@@ -131,6 +132,7 @@ pub unsafe extern "C" fn browser_app_update_viewport_geometry_json(
         let handle_ref = unsafe { &mut *handle };
         handle_ref.orientation = orientation;
         handle_ref.app.handle_viewport_resize(viewport, safe_area);
+        handle_ref.bump_accessibility_revision();
 
         let layout = handle_ref.app.layout();
         let payload = json!({
@@ -197,6 +199,7 @@ pub unsafe extern "C" fn browser_app_dispatch_touch_tap(
             .handle_input_command(InputEvent::TouchTap { x, y, finger_id });
         let tabs = handle_ref.app.tabs().list_tabs();
         handle_ref.app.ui_mut().sync_tabs(&tabs);
+        handle_ref.bump_accessibility_revision();
 
         let payload = json!({
             "consumed": !matches!(outcome, InputOutcome::Unhandled),
@@ -255,6 +258,7 @@ pub unsafe extern "C" fn browser_app_dispatch_touch_swipe(
             direction: dir,
             distance_px,
         });
+        handle_ref.bump_accessibility_revision();
 
         let payload = json!({
             "consumed": !matches!(outcome, InputOutcome::Unhandled),
@@ -318,6 +322,7 @@ pub unsafe extern "C" fn browser_app_dispatch_pointer_click(
             });
         let tabs = handle_ref.app.tabs().list_tabs();
         handle_ref.app.ui_mut().sync_tabs(&tabs);
+        handle_ref.bump_accessibility_revision();
 
         let payload = json!({
             "consumed": !matches!(outcome, InputOutcome::Unhandled),
@@ -393,6 +398,10 @@ pub unsafe extern "C" fn browser_app_dismiss_overlay(
                 (true, Some(target))
             }
         };
+
+        if consumed {
+            handle_ref.bump_accessibility_revision();
+        }
 
         let payload = json!({
             "consumed": consumed,
@@ -483,6 +492,7 @@ pub unsafe extern "C" fn browser_app_render_viewport_rgba(
                 current_metrics.font_scale,
             );
             handle_ref.app.sync_viewport_accessibility();
+            handle_ref.bump_accessibility_revision();
         }
 
         let (rendered_w, rendered_h, rgba) =
@@ -570,6 +580,7 @@ pub unsafe extern "C" fn browser_app_scroll_viewport(
         let handle_ref = unsafe { &mut *handle };
         let (scroll_x, scroll_y) = handle_ref.app.web_engine_mut().scroll_by(delta_x, delta_y);
         handle_ref.app.sync_viewport_accessibility();
+        handle_ref.bump_accessibility_revision();
 
         if !out_scroll_x.is_null() {
             // SAFETY: `out_scroll_x` was verified non-null and writable.
@@ -626,6 +637,7 @@ pub unsafe extern "C" fn browser_app_set_viewport_zoom(
             .web_engine_mut()
             .set_viewport_zoom(zoom_factor);
         handle_ref.app.sync_viewport_accessibility();
+        handle_ref.bump_accessibility_revision();
 
         if !out_zoom_factor.is_null() {
             // SAFETY: `out_zoom_factor` was verified non-null and writable.

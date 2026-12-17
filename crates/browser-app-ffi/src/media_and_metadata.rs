@@ -108,6 +108,7 @@ pub unsafe extern "C" fn browser_app_inspect_file_metadata_json(
             TrustLevel::UserDirect,
         ) {
             Ok(report) => {
+                handle_ref.bump_accessibility_revision();
                 // SAFETY: `out_json` was verified non-null and writable.
                 unsafe { write_json_string(serde_json::to_string(&report), out_json) }
             }

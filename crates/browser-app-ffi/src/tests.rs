@@ -1374,3 +1374,228 @@ fn viewport_zoom_ffi_clamps_validates_inputs_and_syncs_accessibility() {
     );
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }
+
+fn read_ui_snapshot_json(
+    handle: *const BrowserAppHandle,
+    include_tabs: u32,
+    include_a11y: u32,
+    last_a11y_revision: u64,
+) -> serde_json::Value {
+    let mut json_ptr: *mut c_char = ptr::null_mut();
+    let status = unsafe {
+        crate::browser_app_ui_snapshot_json(
+            handle,
+            include_tabs,
+            include_a11y,
+            last_a11y_revision,
+            &mut json_ptr,
+        )
+    };
+    assert_eq!(status, FfiStatus::Ok as i32);
+    assert!(!json_ptr.is_null());
+    let text = unsafe { CStr::from_ptr(json_ptr) }
+        .to_str()
+        .expect("ui snapshot must be valid UTF-8")
+        .to_owned();
+    assert_eq!(
+        unsafe { browser_app_string_free(json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    serde_json::from_str(&text).expect("ui snapshot must be valid JSON")
+}
+
+#[test]
+fn ui_snapshot_json_null_guards_and_conditional_payload_gating() {
+    let mut out_json: *mut c_char = ptr::dangling_mut();
+    assert_eq!(
+        unsafe { crate::browser_app_ui_snapshot_json(ptr::null(), 0, 0, 0, &mut out_json) },
+        FfiStatus::NullPointer as i32
+    );
+    assert!(out_json.is_null());
+    assert_eq!(
+        unsafe { crate::browser_app_ui_snapshot_json(ptr::null(), 1, 1, 0, ptr::null_mut()) },
+        FfiStatus::NullPointer as i32
+    );
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                915,
+                2.5,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { crate::browser_app_ui_snapshot_json(handle, 0, 0, 0, ptr::null_mut()) },
+        FfiStatus::NullPointer as i32
+    );
+
+    // 1. Minimal refresh right after create (include_tabs = 0, include_a11y = 0, last_a11y_revision = 0).
+    let minimal = read_ui_snapshot_json(handle, 0, 0, 0);
+    assert_eq!(minimal["tab_count"].as_u64(), Some(1));
+    assert!(minimal["active_tab"].is_object());
+    assert_eq!(minimal["can_go_back"].as_bool(), Some(false));
+    assert_eq!(minimal["can_go_forward"].as_bool(), Some(false));
+    assert_eq!(minimal["is_loading"].as_bool(), Some(false));
+    assert_eq!(minimal["handoff"]["mode"].as_str(), Some("human"));
+    assert_eq!(
+        minimal["handoff"]["mode_code"].as_u64(),
+        Some(u64::from(crate::BROWSER_APP_HANDOFF_HUMAN))
+    );
+    assert_eq!(minimal["a11y_revision"].as_u64(), Some(0));
+    assert_eq!(minimal["a11y_unchanged"].as_bool(), Some(false));
+    assert!(minimal.get("tabs").is_none());
+    assert!(minimal.get("accessibility").is_none());
+
+    // Mutate state once so accessibility_snapshot_revision advances to >= 1.
+    assert_eq!(
+        unsafe { browser_app_handle_viewport_resize(handle, 412, 915, 2.5, 0, 0, 0, 0) },
+        FfiStatus::Ok as i32
+    );
+    let rev1 = read_ui_snapshot_json(handle, 0, 0, 0)["a11y_revision"]
+        .as_u64()
+        .expect("a11y_revision present");
+    assert!(rev1 >= 1);
+
+    // 2. Include tabs only with matching revision -> "tabs" present, "accessibility" omitted, a11y_unchanged = true.
+    let tabs_only = read_ui_snapshot_json(handle, 1, 0, rev1);
+    assert_eq!(tabs_only["tabs"].as_array().map(Vec::len), Some(1));
+    assert!(tabs_only.get("accessibility").is_none());
+    assert_eq!(tabs_only["a11y_revision"].as_u64(), Some(rev1));
+    assert_eq!(tabs_only["a11y_unchanged"].as_bool(), Some(true));
+
+    // 3. Include a11y with last_a11y_revision = 0 -> "accessibility" serialized, "tabs" omitted.
+    let with_a11y = read_ui_snapshot_json(handle, 0, 1, 0);
+    assert!(with_a11y.get("tabs").is_none());
+    assert!(with_a11y["accessibility"].is_object());
+    assert_eq!(with_a11y["a11y_revision"].as_u64(), Some(rev1));
+    assert_eq!(with_a11y["a11y_unchanged"].as_bool(), Some(false));
+
+    // 4. Repeated read with matching revision -> a11y_unchanged = true and "accessibility" omitted.
+    let unchanged = read_ui_snapshot_json(handle, 0, 1, rev1);
+    assert!(unchanged.get("accessibility").is_none());
+    assert_eq!(unchanged["a11y_revision"].as_u64(), Some(rev1));
+    assert_eq!(unchanged["a11y_unchanged"].as_bool(), Some(true));
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}
+
+#[test]
+fn ui_snapshot_json_bumps_revision_across_mutating_ffi_calls() {
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                915,
+                2.5,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+
+    let mut prev_rev = read_ui_snapshot_json(handle, 0, 1, 0)["a11y_revision"]
+        .as_u64()
+        .expect("initial revision");
+
+    let assert_bumped = |handle: *const BrowserAppHandle, prev: &mut u64, label: &str| {
+        let snap = read_ui_snapshot_json(handle, 0, 1, *prev);
+        let next_rev = snap["a11y_revision"].as_u64().expect("next revision");
+        assert!(
+            next_rev > *prev,
+            "{label} should increment a11y_revision ({prev} -> {next_rev})"
+        );
+        assert_eq!(
+            snap["a11y_unchanged"].as_bool(),
+            Some(false),
+            "{label} should mark a11y_unchanged=false"
+        );
+        assert!(
+            snap["accessibility"].is_object(),
+            "{label} should include updated accessibility snapshot"
+        );
+        *prev = next_rev;
+
+        // Immediately re-reading with the new revision must report unchanged.
+        let cached = read_ui_snapshot_json(handle, 0, 1, *prev);
+        assert_eq!(cached["a11y_unchanged"].as_bool(), Some(true));
+        assert!(cached.get("accessibility").is_none());
+    };
+
+    // Open tab
+    let url = CString::new("https://example.com").expect("valid cstr");
+    let mut new_tab_id = 0u64;
+    assert_eq!(
+        unsafe { browser_app_open_tab(handle, url.as_ptr(), &mut new_tab_id) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_open_tab");
+
+    // Hot-swap execution mode
+    assert_eq!(
+        unsafe { browser_app_hot_swap_mode(handle, BROWSER_APP_MODE_HEADLESS) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_hot_swap_mode");
+
+    // Emergency stop
+    assert_eq!(
+        unsafe { crate::browser_app_emergency_stop(handle) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_emergency_stop");
+
+    // Media preferences
+    assert_eq!(
+        unsafe {
+            browser_app_set_media_preferences(
+                handle,
+                BROWSER_APP_COLOR_SCHEME_DARK,
+                BROWSER_APP_CONTRAST_MORE,
+                BROWSER_APP_REDUCED_MOTION_REDUCE,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_set_media_preferences");
+
+    // Viewport resize
+    assert_eq!(
+        unsafe { browser_app_handle_viewport_resize(handle, 800, 1280, 2.0, 24, 16, 0, 0) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_handle_viewport_resize");
+
+    // Scroll & zoom
+    assert_eq!(
+        unsafe {
+            crate::browser_app_scroll_viewport(handle, 0.0, 10.0, ptr::null_mut(), ptr::null_mut())
+        },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_scroll_viewport");
+
+    assert_eq!(
+        unsafe { crate::browser_app_set_viewport_zoom(handle, 1.5, ptr::null_mut()) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_set_viewport_zoom");
+
+    // Close tab
+    assert_eq!(
+        unsafe { browser_app_close_tab(handle, new_tab_id) },
+        FfiStatus::Ok as i32
+    );
+    assert_bumped(handle, &mut prev_rev, "browser_app_close_tab");
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}

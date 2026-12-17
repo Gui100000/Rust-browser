@@ -220,6 +220,16 @@ class BrowserFfiBridge : Closeable {
         decodeUtf8(nativeStatusSummaryJson(handle))
     }
 
+    fun uiSnapshotJson(
+        includeTabs: Boolean = false,
+        includeA11y: Boolean = false,
+        lastA11yRevision: Long = 0L
+    ): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L || lastA11yRevision < 0L) return null
+        decodeUtf8(nativeUiSnapshotJson(handle, includeTabs, includeA11y, lastA11yRevision))
+    }
+
     fun renderViewportRgba(width: Int, height: Int): ViewportRgbaFrame? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L || width <= 0 || height <= 0) return null
@@ -308,6 +318,12 @@ class BrowserFfiBridge : Closeable {
     ): Int
 
     private external fun nativeStatusSummaryJson(handle: Long): ByteArray?
+    private external fun nativeUiSnapshotJson(
+        handle: Long,
+        includeTabs: Boolean,
+        includeA11y: Boolean,
+        lastA11yRevision: Long
+    ): ByteArray?
     private external fun nativeRenderViewportRgba(
         handle: Long,
         width: Int,

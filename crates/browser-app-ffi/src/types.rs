@@ -199,6 +199,17 @@ pub struct BrowserAppHandle {
     pub(crate) accessibility_snapshot_revision: u64,
 }
 
+impl BrowserAppHandle {
+    /// Monotonically increments the accessibility snapshot revision counter whenever an FFI
+    /// operation mutates tabs, navigation, handoff, overlays, media preferences, viewport
+    /// geometry, or accessibility state.
+    pub(crate) fn bump_accessibility_revision(&mut self) -> u64 {
+        self.accessibility_snapshot_revision =
+            self.accessibility_snapshot_revision.saturating_add(1);
+        self.accessibility_snapshot_revision
+    }
+}
+
 pub(crate) fn decode_host_target(raw: u32) -> Result<AppHostTarget, FfiStatus> {
     match raw {
         BROWSER_APP_HOST_DESKTOP => Ok(AppHostTarget::Desktop),

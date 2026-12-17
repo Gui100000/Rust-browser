@@ -598,6 +598,31 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeStatusSummaryJson(
 }
 
 JNIEXPORT jbyteArray JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jboolean include_tabs,
+    jboolean include_a11y,
+    jlong last_a11y_revision
+) {
+    (void)thiz;
+    const BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL || last_a11y_revision < 0) {
+        return NULL;
+    }
+    char *out_json = NULL;
+    int32_t status = browser_app_ui_snapshot_json(
+        ptr,
+        include_tabs ? 1u : 0u,
+        include_a11y ? 1u : 0u,
+        (uint64_t)last_a11y_revision,
+        &out_json
+    );
+    return consume_ffi_json(env, status, out_json);
+}
+
+JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderViewportRgba(
     JNIEnv *env,
     jobject thiz,

@@ -47,18 +47,18 @@ class AccessibleViewportView(
     private val onViewportResized: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> }
 ) : View(context) {
 
-    private data class LogicalBounds(
+    internal data class LogicalBounds(
         val x: Float,
         val y: Float,
         val width: Float,
         val height: Float
     )
 
-    private data class VirtualA11yNode(
+    internal data class VirtualA11yNode(
         val virtualId: Int,
         val ffiNodeId: Long,
         val parentVirtualId: Int,
-        val childVirtualIds: MutableList<Int> = mutableListOf(),
+        val childVirtualIds: List<Int> = emptyList(),
         val role: String,
         val label: String,
         val value: String?,
@@ -73,10 +73,25 @@ class AccessibleViewportView(
         val heading: Boolean
     )
 
-    private val virtualNodes = LinkedHashMap<Int, VirtualA11yNode>()
-    private val rootVirtualIds = mutableListOf<Int>()
-    private val ffiIdToVirtualId = HashMap<Long, Int>()
-    private var nextVirtualId = 1
+    internal data class ParsedLiveAnnouncement(
+        val sequence: Long,
+        val message: String,
+        val politeness: String
+    )
+
+    internal data class ParsedA11ySnapshot(
+        val virtualNodes: Map<Int, VirtualA11yNode>,
+        val rootVirtualIds: List<Int>,
+        val viewportTitle: String,
+        val viewportScrollX: Float,
+        val viewportScrollY: Float,
+        val viewportMaxScrollX: Float,
+        val viewportMaxScrollY: Float,
+        val latestAnnouncement: ParsedLiveAnnouncement?
+    )
+
+    private var virtualNodes: Map<Int, VirtualA11yNode> = emptyMap()
+    private var rootVirtualIds: List<Int> = emptyList()
 
     private var accessibilityFocusedVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
     private var inputFocusedVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
@@ -247,56 +262,39 @@ class AccessibleViewportView(
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = nodeProvider
 
     /**
-     * Rebuilds the virtual accessibility tree from the latest `AccessibilitySnapshot` JSON and
-     * dispatches any new deduplicated live-region status announcement without moving focus.
+     * Returns `true` when Android accessibility services (e.g. TalkBack or Switch Access) are
+     * currently enabled. Safe to call from background threads such as `ffiExecutor`.
      */
-    fun updateFromSnapshot(
-        snapshotJson: String?,
+    fun isAccessibilityActive(): Boolean = accessibilityManager?.isEnabled == true
+
+    /**
+     * Applies a pre-parsed [ParsedA11ySnapshot] on the UI thread in O(1) without performing any
+     * `JSONObject` parsing on the main thread.
+     *
+     * When [a11yUnchanged] is `true` or [parsed] is `null`, skips rebuilding the virtual node
+     * graph and skips redundant subtree change notifications while still updating display metadata.
+     */
+    internal fun applyParsedSnapshot(
+        parsed: ParsedA11ySnapshot?,
         activeUrl: String,
-        handoffSummary: String
+        handoffSummary: String,
+        a11yUnchanged: Boolean = false
     ): Int {
         displayUrl = activeUrl
         displayHandoff = handoffSummary
 
-        virtualNodes.clear()
-        rootVirtualIds.clear()
-        ffiIdToVirtualId.clear()
-        nextVirtualId = 1
-        viewportScrollX = 0f
-        viewportScrollY = 0f
-        viewportMaxScrollX = 0f
-        viewportMaxScrollY = 0f
-
-        if (snapshotJson.isNullOrBlank()) {
-            viewportTitle = "Browser viewport"
+        if (a11yUnchanged || parsed == null) {
             invalidate()
-            return 0
+            return virtualNodes.size
         }
 
-        val root = try {
-            JSONObject(snapshotJson)
-        } catch (_: Throwable) {
-            viewportTitle = "Browser viewport"
-            invalidate()
-            return 0
-        }
-
-        val safetyPrompt = root.optJSONObject("safety_prompt")
-        if (safetyPrompt != null) {
-            projectSafetyPrompt(safetyPrompt)
-        } else {
-            val viewportSubtree = root.optJSONObject("viewport_subtree")
-            if (viewportSubtree != null) {
-                projectViewportSubtree(viewportSubtree)
-            }
-            val tabTree = root.optJSONObject("tab_tree")
-            if (tabTree != null) {
-                projectTabTree(tabTree)
-            }
-            if (rootVirtualIds.isEmpty()) {
-                projectChromeFallbackLandmarks(root)
-            }
-        }
+        virtualNodes = parsed.virtualNodes
+        rootVirtualIds = parsed.rootVirtualIds
+        viewportTitle = parsed.viewportTitle
+        viewportScrollX = parsed.viewportScrollX
+        viewportScrollY = parsed.viewportScrollY
+        viewportMaxScrollX = parsed.viewportMaxScrollX
+        viewportMaxScrollY = parsed.viewportMaxScrollY
 
         if (accessibilityFocusedVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID &&
             !virtualNodes.containsKey(accessibilityFocusedVirtualId)
@@ -309,15 +307,35 @@ class AccessibleViewportView(
             inputFocusedVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
         }
 
-        val latestAnnouncement = root.optJSONObject("latest_announcement")
-        if (latestAnnouncement != null) {
-            maybeAnnounceLiveRegion(latestAnnouncement)
-        }
-
+        maybeAnnounceLiveRegion(parsed.latestAnnouncement)
         notifySubtreeChanged()
         invalidate()
         return virtualNodes.size
     }
+
+    /**
+     * Rebuilds the virtual accessibility tree from the latest `AccessibilitySnapshot` JSON and
+     * dispatches any new deduplicated live-region status announcement without moving focus.
+     */
+    fun updateFromSnapshot(
+        snapshotJson: String?,
+        activeUrl: String,
+        handoffSummary: String
+    ): Int = applyParsedSnapshot(
+        parsed = parseAccessibilitySnapshotJson(snapshotJson),
+        activeUrl = activeUrl,
+        handoffSummary = handoffSummary,
+        a11yUnchanged = false
+    )
+
+    /**
+     * Refreshes the virtual accessibility tree from a pre-parsed [ParsedA11ySnapshot] while
+     * preserving the currently displayed URL and handoff summary (used after viewport scrolls).
+     */
+    internal fun refreshParsedAccessibilitySnapshot(
+        parsed: ParsedA11ySnapshot?,
+        a11yUnchanged: Boolean = false
+    ): Int = applyParsedSnapshot(parsed, displayUrl, displayHandoff, a11yUnchanged)
 
     /**
      * Refreshes the virtual accessibility tree from a newly fetched `AccessibilitySnapshot` JSON
@@ -327,32 +345,33 @@ class AccessibleViewportView(
         updateFromSnapshot(snapshotJson, displayUrl, displayHandoff)
 
     /**
+     * Dispatches a deduplicated live-region announcement from a pre-parsed
+     * [ParsedLiveAnnouncement] without moving accessibility focus (WCAG 2.2 SC 4.1.3).
+     */
+    internal fun announceLiveRegion(announcement: ParsedLiveAnnouncement?) {
+        maybeAnnounceLiveRegion(announcement)
+    }
+
+    /**
      * Dispatches a deduplicated live-region announcement from a parsed `latest_announcement` JSON
      * object without moving accessibility focus (WCAG 2.2 SC 4.1.3).
      */
     fun announceFromOutcomeJson(outcomeJson: String?) {
-        if (outcomeJson.isNullOrBlank()) return
-        val obj = try {
-            JSONObject(outcomeJson)
-        } catch (_: Throwable) {
-            return
-        }
-        val latest = obj.optJSONObject("latest_announcement") ?: return
-        maybeAnnounceLiveRegion(latest)
+        maybeAnnounceLiveRegion(parseLiveAnnouncementFromOutcomeJson(outcomeJson))
     }
 
-    private fun maybeAnnounceLiveRegion(announcement: JSONObject) {
-        val message = announcement.optString("message", "").trim()
+    private fun maybeAnnounceLiveRegion(announcement: ParsedLiveAnnouncement?) {
+        if (announcement == null) return
+        val message = announcement.message.trim()
         if (message.isEmpty()) return
-        val sequence = announcement.optLong("sequence", 0L)
+        val sequence = announcement.sequence
         if (sequence == lastAnnouncedSequence && message == lastAnnouncedMessage) {
             return
         }
         lastAnnouncedSequence = sequence
         lastAnnouncedMessage = message
 
-        val politeness = announcement.optString("politeness", "polite")
-        accessibilityLiveRegion = if (politeness == "assertive") {
+        accessibilityLiveRegion = if (announcement.politeness == "assertive") {
             ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         } else {
             ACCESSIBILITY_LIVE_REGION_POLITE
@@ -368,294 +387,6 @@ class AccessibleViewportView(
             }
             manager.sendAccessibilityEvent(event)
         }
-    }
-
-    private fun projectSafetyPrompt(prompt: JSONObject) {
-        val title = prompt.optString("title", "Safety confirmation required")
-        val description = prompt.optString("description", "")
-        viewportTitle = title
-
-        val dialogVirtualId = allocateVirtualId(SAFETY_PROMPT_NODE_ID)
-        val dialogLabel = if (description.isNotEmpty()) "$title. $description" else title
-        val dialogNode = VirtualA11yNode(
-            virtualId = dialogVirtualId,
-            ffiNodeId = SAFETY_PROMPT_NODE_ID,
-            parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
-            role = "alert_dialog",
-            label = dialogLabel,
-            value = null,
-            logicalBounds = null,
-            focusable = true,
-            clickable = false,
-            editable = false,
-            disabled = false,
-            checked = null,
-            expanded = null,
-            selected = null,
-            heading = true
-        )
-        virtualNodes[dialogVirtualId] = dialogNode
-        rootVirtualIds.add(dialogVirtualId)
-
-        val actions = prompt.optJSONArray("actions") ?: JSONArray()
-        for (i in 0 until actions.length()) {
-            val actionObj = actions.optJSONObject(i) ?: continue
-            val label = actionObj.optString("label", "Action ${i + 1}")
-            val ffiId = SAFETY_PROMPT_ACTION_BASE + i.toLong()
-            val childId = allocateVirtualId(ffiId)
-            val buttonNode = VirtualA11yNode(
-                virtualId = childId,
-                ffiNodeId = ffiId,
-                parentVirtualId = dialogVirtualId,
-                role = "button",
-                label = label,
-                value = null,
-                logicalBounds = null,
-                focusable = true,
-                clickable = true,
-                editable = false,
-                disabled = false,
-                checked = null,
-                expanded = null,
-                selected = null,
-                heading = false
-            )
-            virtualNodes[childId] = buttonNode
-            dialogNode.childVirtualIds.add(childId)
-        }
-    }
-
-    private fun projectViewportSubtree(subtree: JSONObject) {
-        val title = subtree.optString("title", "").trim()
-        viewportTitle = if (title.isNotEmpty()) title else "Web viewport"
-        viewportScrollX = sanitizeNonNegativeFloat(subtree.optDouble("scroll_x", 0.0).toFloat())
-        viewportScrollY = sanitizeNonNegativeFloat(subtree.optDouble("scroll_y", 0.0).toFloat())
-        viewportMaxScrollX = sanitizeNonNegativeFloat(subtree.optDouble("max_scroll_x", 0.0).toFloat())
-        viewportMaxScrollY = sanitizeNonNegativeFloat(subtree.optDouble("max_scroll_y", 0.0).toFloat())
-
-        val nodesObj = subtree.optJSONObject("nodes") ?: return
-        val rootIds = subtree.optJSONArray("root_ids") ?: JSONArray()
-        val visited = HashSet<Long>()
-
-        for (i in 0 until rootIds.length()) {
-            val localId = rootIds.optLong(i, -1L)
-            if (localId >= 0L) {
-                val vid = projectViewportNodeRecursive(
-                    nodesObj = nodesObj,
-                    localId = localId,
-                    parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
-                    visited = visited
-                )
-                if (vid != null) {
-                    rootVirtualIds.add(vid)
-                }
-            }
-        }
-    }
-
-    private fun projectViewportNodeRecursive(
-        nodesObj: JSONObject,
-        localId: Long,
-        parentVirtualId: Int,
-        visited: HashSet<Long>
-    ): Int? {
-        if (!visited.add(localId)) return null
-        val raw = nodesObj.optJSONObject(localId.toString()) ?: return null
-        if (raw.optBoolean("hidden", false)) return null
-
-        val role = raw.optString("role", "generic")
-        val name = raw.optString("name", "").trim()
-        val value = if (raw.has("value") && !raw.isNull("value")) {
-            raw.optString("value", "")
-        } else {
-            null
-        }
-        val disabled = raw.optBoolean("disabled", false)
-        val focusable = raw.optBoolean("focusable", isInteractiveRole(role))
-        val editable = role == "text_box" || role == "text_input"
-        val clickable = isInteractiveRole(role)
-        val heading = role == "heading"
-
-        val checked = if (raw.has("checked") && !raw.isNull("checked")) {
-            raw.optBoolean("checked")
-        } else {
-            null
-        }
-        val expanded = if (raw.has("expanded") && !raw.isNull("expanded")) {
-            raw.optBoolean("expanded")
-        } else {
-            null
-        }
-        val selected = if (raw.has("selected") && !raw.isNull("selected")) {
-            raw.optBoolean("selected")
-        } else {
-            null
-        }
-
-        // Prefer viewport-relative `viewport_bounds` over chrome-offset `window_bounds` because
-        // `computeNodeBoundsInScreen` adds this view's own `getLocationOnScreen` offset once.
-        val boundsObj = raw.optJSONObject("viewport_bounds") ?: raw.optJSONObject("window_bounds")
-        val logicalBounds = boundsObj?.let {
-            LogicalBounds(
-                x = it.optDouble("x", 0.0).toFloat(),
-                y = it.optDouble("y", 0.0).toFloat(),
-                width = it.optDouble("width", 0.0).toFloat(),
-                height = it.optDouble("height", 0.0).toFloat()
-            )
-        }
-
-        val ffiNodeId = VIEWPORT_NODE_ID_BASE + localId
-        val virtualId = allocateVirtualId(ffiNodeId)
-        val node = VirtualA11yNode(
-            virtualId = virtualId,
-            ffiNodeId = ffiNodeId,
-            parentVirtualId = parentVirtualId,
-            role = role,
-            label = name.ifEmpty { role.replace('_', ' ') },
-            value = value,
-            logicalBounds = logicalBounds,
-            focusable = focusable,
-            clickable = clickable,
-            editable = editable,
-            disabled = disabled,
-            checked = checked,
-            expanded = expanded,
-            selected = selected,
-            heading = heading
-        )
-        virtualNodes[virtualId] = node
-
-        val children = raw.optJSONArray("children")
-        if (children != null) {
-            for (i in 0 until children.length()) {
-                val childLocalId = children.optLong(i, -1L)
-                if (childLocalId >= 0L) {
-                    val childVid = projectViewportNodeRecursive(
-                        nodesObj = nodesObj,
-                        localId = childLocalId,
-                        parentVirtualId = virtualId,
-                        visited = visited
-                    )
-                    if (childVid != null) {
-                        node.childVirtualIds.add(childVid)
-                    }
-                }
-            }
-        }
-        return virtualId
-    }
-
-    private fun projectTabTree(tabTree: JSONObject) {
-        val nodes = tabTree.optJSONArray("nodes") ?: return
-        if (nodes.length() == 0) return
-
-        val treeVirtualId = allocateVirtualId(TAB_TREE_NODE_ID)
-        val treeNode = VirtualA11yNode(
-            virtualId = treeVirtualId,
-            ffiNodeId = TAB_TREE_NODE_ID,
-            parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
-            role = "tree",
-            label = tabTree.optString("accessible_name", "Open tabs"),
-            value = null,
-            logicalBounds = null,
-            focusable = false,
-            clickable = false,
-            editable = false,
-            disabled = false,
-            checked = null,
-            expanded = null,
-            selected = null,
-            heading = false
-        )
-        virtualNodes[treeVirtualId] = treeNode
-        rootVirtualIds.add(treeVirtualId)
-
-        for (i in 0 until nodes.length()) {
-            val tabObj = nodes.optJSONObject(i) ?: continue
-            if (!tabObj.optBoolean("visible", true)) continue
-            val tabId = tabObj.optLong("tab_id", -1L)
-            if (tabId < 0L) continue
-            val hasChildren = tabObj.optBoolean("has_children", false)
-            val expanded = if (hasChildren) tabObj.optBoolean("expanded", true) else null
-            val ffiId = TAB_NODE_BASE + tabId
-            val childId = allocateVirtualId(ffiId)
-            val tabNode = VirtualA11yNode(
-                virtualId = childId,
-                ffiNodeId = ffiId,
-                parentVirtualId = treeVirtualId,
-                role = "tree_item",
-                label = tabObj.optString("accessible_name", "Tab #$tabId"),
-                value = tabObj.optString("url", "").ifEmpty { null },
-                logicalBounds = null,
-                focusable = true,
-                clickable = true,
-                editable = false,
-                disabled = false,
-                checked = null,
-                expanded = expanded,
-                selected = tabObj.optBoolean("active", false),
-                heading = false
-            )
-            virtualNodes[childId] = tabNode
-            treeNode.childVirtualIds.add(childId)
-        }
-    }
-
-    private fun projectChromeFallbackLandmarks(root: JSONObject) {
-        val urlBar = root.optJSONObject("url_bar")
-        if (urlBar != null) {
-            val vid = allocateVirtualId(URL_BAR_NODE_ID)
-            virtualNodes[vid] = VirtualA11yNode(
-                virtualId = vid,
-                ffiNodeId = URL_BAR_NODE_ID,
-                parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
-                role = "text_input",
-                label = urlBar.optString("accessible_name", "Address and search bar"),
-                value = urlBar.optString("value", ""),
-                logicalBounds = null,
-                focusable = true,
-                clickable = true,
-                editable = true,
-                disabled = false,
-                checked = null,
-                expanded = null,
-                selected = null,
-                heading = false
-            )
-            rootVirtualIds.add(vid)
-        }
-
-        val handoff = root.optJSONObject("handoff_switch")
-        if (handoff != null) {
-            val vid = allocateVirtualId(HANDOFF_SWITCH_NODE_ID)
-            val badge = handoff.optString("status_badge", "Human Mode")
-            virtualNodes[vid] = VirtualA11yNode(
-                virtualId = vid,
-                ffiNodeId = HANDOFF_SWITCH_NODE_ID,
-                parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
-                role = "button",
-                label = "AI Handoff: $badge",
-                value = null,
-                logicalBounds = null,
-                focusable = true,
-                clickable = true,
-                editable = false,
-                disabled = false,
-                checked = null,
-                expanded = null,
-                selected = null,
-                heading = false
-            )
-            rootVirtualIds.add(vid)
-        }
-    }
-
-    private fun allocateVirtualId(ffiNodeId: Long): Int {
-        val existing = ffiIdToVirtualId[ffiNodeId]
-        if (existing != null) return existing
-        val vid = nextVirtualId++
-        ffiIdToVirtualId[ffiNodeId] = vid
-        return vid
     }
 
     private fun computeNodeBoundsInScreen(node: VirtualA11yNode): Rect {
@@ -1087,7 +818,9 @@ class AccessibleViewportView(
                 action = action,
                 value = value
             )
+            val announcement = parseLiveAnnouncementFromOutcomeJson(outcome)
             post {
+                announceLiveRegion(announcement)
                 onActionDispatched(outcome)
             }
         }
@@ -1354,6 +1087,400 @@ class AccessibleViewportView(
 
         internal const val MIN_VIEWPORT_ZOOM = 0.5f
         internal const val MAX_VIEWPORT_ZOOM = 4.0f
+
+        internal fun emptyParsedA11ySnapshot(): ParsedA11ySnapshot = ParsedA11ySnapshot(
+            virtualNodes = emptyMap(),
+            rootVirtualIds = emptyList(),
+            viewportTitle = "Browser viewport",
+            viewportScrollX = 0f,
+            viewportScrollY = 0f,
+            viewportMaxScrollX = 0f,
+            viewportMaxScrollY = 0f,
+            latestAnnouncement = null
+        )
+
+        /**
+         * Parses an `AccessibilitySnapshot` JSON string into an immutable [ParsedA11ySnapshot]
+         * suitable for execution on `ffiExecutor` (zero main-thread `JSONObject` work).
+         */
+        internal fun parseAccessibilitySnapshotJson(snapshotJson: String?): ParsedA11ySnapshot {
+            if (snapshotJson.isNullOrBlank()) {
+                return emptyParsedA11ySnapshot()
+            }
+            val root = try {
+                JSONObject(snapshotJson)
+            } catch (_: Throwable) {
+                return emptyParsedA11ySnapshot()
+            }
+            return parseAccessibilitySnapshot(root)
+        }
+
+        /**
+         * Parses an `AccessibilitySnapshot` [JSONObject] into an immutable [ParsedA11ySnapshot]
+         * preserving WCAG 2.2 SC 4.1.2 virtual node semantics and SC 4.1.3 live-region metadata.
+         */
+        internal fun parseAccessibilitySnapshot(root: JSONObject?): ParsedA11ySnapshot {
+            if (root == null) {
+                return emptyParsedA11ySnapshot()
+            }
+            return SnapshotGraphBuilder().build(root)
+        }
+
+        internal fun parseLiveAnnouncementFromOutcomeJson(outcomeJson: String?): ParsedLiveAnnouncement? {
+            if (outcomeJson.isNullOrBlank()) return null
+            val obj = try {
+                JSONObject(outcomeJson)
+            } catch (_: Throwable) {
+                return null
+            }
+            return parseLiveAnnouncement(obj.optJSONObject("latest_announcement"))
+        }
+
+        private fun parseLiveAnnouncement(announcement: JSONObject?): ParsedLiveAnnouncement? {
+            if (announcement == null) return null
+            val message = announcement.optString("message", "").trim()
+            if (message.isEmpty()) return null
+            return ParsedLiveAnnouncement(
+                sequence = announcement.optLong("sequence", 0L),
+                message = message,
+                politeness = announcement.optString("politeness", "polite")
+            )
+        }
+
+        private class SnapshotGraphBuilder {
+            private val nodes = LinkedHashMap<Int, VirtualA11yNode>()
+            private val rootIds = mutableListOf<Int>()
+            private val ffiIdToVirtualId = HashMap<Long, Int>()
+            private var nextVirtualId = 1
+
+            private var viewportTitle: String = "Browser viewport"
+            private var viewportScrollX: Float = 0f
+            private var viewportScrollY: Float = 0f
+            private var viewportMaxScrollX: Float = 0f
+            private var viewportMaxScrollY: Float = 0f
+
+            fun build(root: JSONObject): ParsedA11ySnapshot {
+                val safetyPrompt = root.optJSONObject("safety_prompt")
+                if (safetyPrompt != null) {
+                    projectSafetyPrompt(safetyPrompt)
+                } else {
+                    val viewportSubtree = root.optJSONObject("viewport_subtree")
+                    if (viewportSubtree != null) {
+                        projectViewportSubtree(viewportSubtree)
+                    }
+                    val tabTree = root.optJSONObject("tab_tree")
+                    if (tabTree != null) {
+                        projectTabTree(tabTree)
+                    }
+                    if (rootIds.isEmpty()) {
+                        projectChromeFallbackLandmarks(root)
+                    }
+                }
+                val latestAnnouncement = parseLiveAnnouncement(root.optJSONObject("latest_announcement"))
+                return ParsedA11ySnapshot(
+                    virtualNodes = nodes,
+                    rootVirtualIds = rootIds,
+                    viewportTitle = viewportTitle,
+                    viewportScrollX = viewportScrollX,
+                    viewportScrollY = viewportScrollY,
+                    viewportMaxScrollX = viewportMaxScrollX,
+                    viewportMaxScrollY = viewportMaxScrollY,
+                    latestAnnouncement = latestAnnouncement
+                )
+            }
+
+            private fun allocateVirtualId(ffiNodeId: Long): Int {
+                val existing = ffiIdToVirtualId[ffiNodeId]
+                if (existing != null) return existing
+                val vid = nextVirtualId++
+                ffiIdToVirtualId[ffiNodeId] = vid
+                return vid
+            }
+
+            private fun projectSafetyPrompt(prompt: JSONObject) {
+                val title = prompt.optString("title", "Safety confirmation required")
+                val description = prompt.optString("description", "")
+                viewportTitle = title
+
+                val dialogVirtualId = allocateVirtualId(SAFETY_PROMPT_NODE_ID)
+                val dialogLabel = if (description.isNotEmpty()) "$title. $description" else title
+                val childIds = mutableListOf<Int>()
+
+                val actions = prompt.optJSONArray("actions") ?: JSONArray()
+                for (i in 0 until actions.length()) {
+                    val actionObj = actions.optJSONObject(i) ?: continue
+                    val label = actionObj.optString("label", "Action ${i + 1}")
+                    val ffiId = SAFETY_PROMPT_ACTION_BASE + i.toLong()
+                    val childId = allocateVirtualId(ffiId)
+                    nodes[childId] = VirtualA11yNode(
+                        virtualId = childId,
+                        ffiNodeId = ffiId,
+                        parentVirtualId = dialogVirtualId,
+                        role = "button",
+                        label = label,
+                        value = null,
+                        logicalBounds = null,
+                        focusable = true,
+                        clickable = true,
+                        editable = false,
+                        disabled = false,
+                        checked = null,
+                        expanded = null,
+                        selected = null,
+                        heading = false
+                    )
+                    childIds.add(childId)
+                }
+
+                nodes[dialogVirtualId] = VirtualA11yNode(
+                    virtualId = dialogVirtualId,
+                    ffiNodeId = SAFETY_PROMPT_NODE_ID,
+                    parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
+                    childVirtualIds = childIds,
+                    role = "alert_dialog",
+                    label = dialogLabel,
+                    value = null,
+                    logicalBounds = null,
+                    focusable = true,
+                    clickable = false,
+                    editable = false,
+                    disabled = false,
+                    checked = null,
+                    expanded = null,
+                    selected = null,
+                    heading = true
+                )
+                rootIds.add(dialogVirtualId)
+            }
+
+            private fun projectViewportSubtree(subtree: JSONObject) {
+                val title = subtree.optString("title", "").trim()
+                viewportTitle = if (title.isNotEmpty()) title else "Web viewport"
+                viewportScrollX = sanitizeNonNegativeFloat(subtree.optDouble("scroll_x", 0.0).toFloat())
+                viewportScrollY = sanitizeNonNegativeFloat(subtree.optDouble("scroll_y", 0.0).toFloat())
+                viewportMaxScrollX = sanitizeNonNegativeFloat(subtree.optDouble("max_scroll_x", 0.0).toFloat())
+                viewportMaxScrollY = sanitizeNonNegativeFloat(subtree.optDouble("max_scroll_y", 0.0).toFloat())
+
+                val nodesObj = subtree.optJSONObject("nodes") ?: return
+                val subtreeRootIds = subtree.optJSONArray("root_ids") ?: JSONArray()
+                val visited = HashSet<Long>()
+
+                for (i in 0 until subtreeRootIds.length()) {
+                    val localId = subtreeRootIds.optLong(i, -1L)
+                    if (localId >= 0L) {
+                        val vid = projectViewportNodeRecursive(
+                            nodesObj = nodesObj,
+                            localId = localId,
+                            parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
+                            visited = visited
+                        )
+                        if (vid != null) {
+                            rootIds.add(vid)
+                        }
+                    }
+                }
+            }
+
+            private fun projectViewportNodeRecursive(
+                nodesObj: JSONObject,
+                localId: Long,
+                parentVirtualId: Int,
+                visited: HashSet<Long>
+            ): Int? {
+                if (!visited.add(localId)) return null
+                val raw = nodesObj.optJSONObject(localId.toString()) ?: return null
+                if (raw.optBoolean("hidden", false)) return null
+
+                val role = raw.optString("role", "generic")
+                val name = raw.optString("name", "").trim()
+                val value = if (raw.has("value") && !raw.isNull("value")) {
+                    raw.optString("value", "")
+                } else {
+                    null
+                }
+                val disabled = raw.optBoolean("disabled", false)
+                val focusable = raw.optBoolean("focusable", isInteractiveRole(role))
+                val editable = role == "text_box" || role == "text_input"
+                val clickable = isInteractiveRole(role)
+                val heading = role == "heading"
+
+                val checked = if (raw.has("checked") && !raw.isNull("checked")) {
+                    raw.optBoolean("checked")
+                } else {
+                    null
+                }
+                val expanded = if (raw.has("expanded") && !raw.isNull("expanded")) {
+                    raw.optBoolean("expanded")
+                } else {
+                    null
+                }
+                val selected = if (raw.has("selected") && !raw.isNull("selected")) {
+                    raw.optBoolean("selected")
+                } else {
+                    null
+                }
+
+                // Prefer viewport-relative `viewport_bounds` over chrome-offset `window_bounds` because
+                // `computeNodeBoundsInScreen` adds this view's own `getLocationOnScreen` offset once.
+                val boundsObj = raw.optJSONObject("viewport_bounds") ?: raw.optJSONObject("window_bounds")
+                val logicalBounds = boundsObj?.let {
+                    LogicalBounds(
+                        x = it.optDouble("x", 0.0).toFloat(),
+                        y = it.optDouble("y", 0.0).toFloat(),
+                        width = it.optDouble("width", 0.0).toFloat(),
+                        height = it.optDouble("height", 0.0).toFloat()
+                    )
+                }
+
+                val ffiNodeId = VIEWPORT_NODE_ID_BASE + localId
+                val virtualId = allocateVirtualId(ffiNodeId)
+                val childVirtualIds = mutableListOf<Int>()
+
+                val children = raw.optJSONArray("children")
+                if (children != null) {
+                    for (i in 0 until children.length()) {
+                        val childLocalId = children.optLong(i, -1L)
+                        if (childLocalId >= 0L) {
+                            val childVid = projectViewportNodeRecursive(
+                                nodesObj = nodesObj,
+                                localId = childLocalId,
+                                parentVirtualId = virtualId,
+                                visited = visited
+                            )
+                            if (childVid != null) {
+                                childVirtualIds.add(childVid)
+                            }
+                        }
+                    }
+                }
+
+                nodes[virtualId] = VirtualA11yNode(
+                    virtualId = virtualId,
+                    ffiNodeId = ffiNodeId,
+                    parentVirtualId = parentVirtualId,
+                    childVirtualIds = childVirtualIds,
+                    role = role,
+                    label = name.ifEmpty { role.replace('_', ' ') },
+                    value = value,
+                    logicalBounds = logicalBounds,
+                    focusable = focusable,
+                    clickable = clickable,
+                    editable = editable,
+                    disabled = disabled,
+                    checked = checked,
+                    expanded = expanded,
+                    selected = selected,
+                    heading = heading
+                )
+                return virtualId
+            }
+
+            private fun projectTabTree(tabTree: JSONObject) {
+                val tabNodes = tabTree.optJSONArray("nodes") ?: return
+                if (tabNodes.length() == 0) return
+
+                val treeVirtualId = allocateVirtualId(TAB_TREE_NODE_ID)
+                val childIds = mutableListOf<Int>()
+
+                for (i in 0 until tabNodes.length()) {
+                    val tabObj = tabNodes.optJSONObject(i) ?: continue
+                    if (!tabObj.optBoolean("visible", true)) continue
+                    val tabId = tabObj.optLong("tab_id", -1L)
+                    if (tabId < 0L) continue
+                    val hasChildren = tabObj.optBoolean("has_children", false)
+                    val expanded = if (hasChildren) tabObj.optBoolean("expanded", true) else null
+                    val ffiId = TAB_NODE_BASE + tabId
+                    val childId = allocateVirtualId(ffiId)
+                    nodes[childId] = VirtualA11yNode(
+                        virtualId = childId,
+                        ffiNodeId = ffiId,
+                        parentVirtualId = treeVirtualId,
+                        role = "tree_item",
+                        label = tabObj.optString("accessible_name", "Tab #$tabId"),
+                        value = tabObj.optString("url", "").ifEmpty { null },
+                        logicalBounds = null,
+                        focusable = true,
+                        clickable = true,
+                        editable = false,
+                        disabled = false,
+                        checked = null,
+                        expanded = expanded,
+                        selected = tabObj.optBoolean("active", false),
+                        heading = false
+                    )
+                    childIds.add(childId)
+                }
+
+                nodes[treeVirtualId] = VirtualA11yNode(
+                    virtualId = treeVirtualId,
+                    ffiNodeId = TAB_TREE_NODE_ID,
+                    parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
+                    childVirtualIds = childIds,
+                    role = "tree",
+                    label = tabTree.optString("accessible_name", "Open tabs"),
+                    value = null,
+                    logicalBounds = null,
+                    focusable = false,
+                    clickable = false,
+                    editable = false,
+                    disabled = false,
+                    checked = null,
+                    expanded = null,
+                    selected = null,
+                    heading = false
+                )
+                rootIds.add(treeVirtualId)
+            }
+
+            private fun projectChromeFallbackLandmarks(root: JSONObject) {
+                val urlBar = root.optJSONObject("url_bar")
+                if (urlBar != null) {
+                    val vid = allocateVirtualId(URL_BAR_NODE_ID)
+                    nodes[vid] = VirtualA11yNode(
+                        virtualId = vid,
+                        ffiNodeId = URL_BAR_NODE_ID,
+                        parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
+                        role = "text_input",
+                        label = urlBar.optString("accessible_name", "Address and search bar"),
+                        value = urlBar.optString("value", ""),
+                        logicalBounds = null,
+                        focusable = true,
+                        clickable = true,
+                        editable = true,
+                        disabled = false,
+                        checked = null,
+                        expanded = null,
+                        selected = null,
+                        heading = false
+                    )
+                    rootIds.add(vid)
+                }
+
+                val handoff = root.optJSONObject("handoff_switch")
+                if (handoff != null) {
+                    val vid = allocateVirtualId(HANDOFF_SWITCH_NODE_ID)
+                    val badge = handoff.optString("status_badge", "Human Mode")
+                    nodes[vid] = VirtualA11yNode(
+                        virtualId = vid,
+                        ffiNodeId = HANDOFF_SWITCH_NODE_ID,
+                        parentVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
+                        role = "button",
+                        label = "AI Handoff: $badge",
+                        value = null,
+                        logicalBounds = null,
+                        focusable = true,
+                        clickable = true,
+                        editable = false,
+                        disabled = false,
+                        checked = null,
+                        expanded = null,
+                        selected = null,
+                        heading = false
+                    )
+                    rootIds.add(vid)
+                }
+            }
+        }
 
         internal fun clampViewportZoom(zoom: Float): Float =
             if (zoom.isFinite() && zoom > 0f) {

@@ -2,6 +2,7 @@ package dev.rustbrowser
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -14,6 +15,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -78,6 +80,9 @@ class MainActivity : Activity() {
 
     private var predictiveBackCallback: OnBackInvokedCallback? = null
     private lateinit var backNavigationController: BackNavigationController
+    private val uiSnapshotRevisionTracker = UiSnapshotRevisionTracker()
+    private var accessibilityManager: AccessibilityManager? = null
+    private var accessibilityStateChangeListener: AccessibilityManager.AccessibilityStateChangeListener? = null
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var topBar: LinearLayout
@@ -117,6 +122,7 @@ class MainActivity : Activity() {
         setContentView(rootLayout)
         attachWindowInsetListener()
         setupBackNavigation()
+        setupAccessibilityStateListener()
         applyModeChromeStyling(isAiMode = false)
 
         if (!initialized) {
@@ -146,6 +152,11 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        accessibilityStateChangeListener?.let { listener ->
+            accessibilityManager?.removeAccessibilityStateChangeListener(listener)
+        }
+        accessibilityStateChangeListener = null
+        accessibilityManager = null
         if (::backNavigationController.isInitialized) {
             backNavigationController.onDestroy()
         }
@@ -204,6 +215,30 @@ class MainActivity : Activity() {
                 performHistoryNavigation(forward = false)
             }
         )
+    }
+
+    private fun setupAccessibilityStateListener() {
+        val manager = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            ?: return
+        val listener = AccessibilityManager.AccessibilityStateChangeListener { enabled ->
+            if (uiSnapshotRevisionTracker.onAccessibilityStateChanged(enabled)) {
+                runOnFfiThread {
+                    val uiSnapshot = captureUiSnapshot(forceA11yRefresh = true)
+                    postToUi {
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = null,
+                            showBanner = false,
+                            isError = false,
+                            syncUrlBar = false
+                        )
+                    }
+                }
+            }
+        }
+        manager.addAccessibilityStateChangeListener(listener)
+        accessibilityManager = manager
+        accessibilityStateChangeListener = listener
     }
 
     private fun buildUi() {
@@ -336,8 +371,7 @@ class MainActivity : Activity() {
             context = this,
             bridge = bridge,
             ffiExecutor = ffiExecutor,
-            onActionDispatched = { outcomeJson ->
-                viewportSurface.announceFromOutcomeJson(outcomeJson)
+            onActionDispatched = { _ ->
                 scheduleViewportRefresh("Assistive action dispatched", showBanner = false)
             },
             onViewportScrolled = { deltaXDp, deltaYDp ->
@@ -1056,12 +1090,49 @@ class MainActivity : Activity() {
 
             if (updated) {
                 val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
-                val a11ySnapshot = bridge.accessibilitySnapshotJson()
+                val isA11yActive = viewportSurface.isAccessibilityActive()
+                var parsedA11y: AccessibleViewportView.ParsedA11ySnapshot? = null
+                var a11yUnchanged = true
+                if (isA11yActive) {
+                    val request = uiSnapshotRevisionTracker.nextRequest(
+                        isAccessibilityActive = true,
+                        forceA11yRefresh = false
+                    )
+                    val snapshotJson = bridge.uiSnapshotJson(
+                        includeTabs = false,
+                        includeA11y = request.includeA11y,
+                        lastA11yRevision = request.lastA11yRevision
+                    )
+                    if (!snapshotJson.isNullOrBlank()) {
+                        try {
+                            val root = JSONObject(snapshotJson)
+                            val reportedRevision = root.optLong("a11y_revision", 0L)
+                            a11yUnchanged = root.optBoolean("a11y_unchanged", false)
+                            val a11yObj = if (!a11yUnchanged) root.optJSONObject("accessibility") else null
+                            if (a11yObj != null) {
+                                parsedA11y = AccessibleViewportView.parseAccessibilitySnapshot(a11yObj)
+                            }
+                            uiSnapshotRevisionTracker.recordSnapshotResult(
+                                includeA11y = request.includeA11y,
+                                reportedRevision = reportedRevision,
+                                hasParsedA11y = parsedA11y != null,
+                                a11yUnchanged = a11yUnchanged
+                            )
+                        } catch (_: Throwable) {
+                            a11yUnchanged = true
+                        }
+                    }
+                }
                 val syncedZoom = currentViewportZoom
                 postToUi {
                     viewportSurface.setViewportZoom(syncedZoom)
                     viewportSurface.updateBitmapFrame(frame)
-                    viewportSurface.refreshAccessibilitySnapshot(a11ySnapshot)
+                    if (isA11yActive) {
+                        viewportSurface.refreshParsedAccessibilitySnapshot(
+                            parsed = parsedA11y,
+                            a11yUnchanged = a11yUnchanged
+                        )
+                    }
                 }
             }
         }
@@ -1079,10 +1150,11 @@ class MainActivity : Activity() {
         if (!xDp.isFinite() || !yDp.isFinite()) return
         runOnFfiThread {
             val outcomeJson = bridge.dispatchTouchTap(xDp, yDp, 0)
+            val announcement = AccessibleViewportView.parseLiveAnnouncementFromOutcomeJson(outcomeJson)
             val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             val uiSnapshot = captureUiSnapshot()
             postToUi {
-                viewportSurface.announceFromOutcomeJson(outcomeJson)
+                viewportSurface.announceLiveRegion(announcement)
                 if (frame != null) {
                     viewportSurface.updateBitmapFrame(frame)
                 }
@@ -1114,7 +1186,11 @@ class MainActivity : Activity() {
 
     private fun showTabSwitcherDialog() {
         runOnFfiThread {
-            val tabsJson = bridge.activeTabJson() ?: return@runOnFfiThread
+            val tabsJson = bridge.uiSnapshotJson(
+                includeTabs = true,
+                includeA11y = false,
+                lastA11yRevision = 0L
+            ) ?: return@runOnFfiThread
             val parsed = try {
                 JSONObject(tabsJson)
             } catch (_: Throwable) {
@@ -1219,23 +1295,40 @@ class MainActivity : Activity() {
         val isLoading: Boolean,
         val handoffMode: Int,
         val handoffSummary: String,
-        val a11ySnapshotJson: String?
+        val a11yRevision: Long,
+        val a11yUnchanged: Boolean,
+        val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?
     )
 
-    private fun captureUiSnapshot(): UiSnapshot {
-        var count = bridge.tabCount().coerceAtLeast(0L)
+    private fun captureUiSnapshot(forceA11yRefresh: Boolean = false): UiSnapshot {
+        var count = 0L
         var resolvedActiveTabId = -1L
         var resolvedActiveUrl = ""
         var canGoBack = false
         var canGoForward = false
         var isLoading = false
+        var handoffMode = BrowserFfiBridge.HANDOFF_HUMAN
+        var handoffSummary = "HUMAN"
+        var reportedA11yRevision = 0L
+        var a11yUnchanged = true
+        var parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot? = null
 
-        val activeJson = bridge.activeTabJson()
-        if (!activeJson.isNullOrBlank()) {
+        val isA11yActive = viewportSurface.isAccessibilityActive()
+        val request = uiSnapshotRevisionTracker.nextRequest(
+            isAccessibilityActive = isA11yActive,
+            forceA11yRefresh = forceA11yRefresh
+        )
+
+        val snapshotJson = bridge.uiSnapshotJson(
+            includeTabs = false,
+            includeA11y = request.includeA11y,
+            lastA11yRevision = request.lastA11yRevision
+        )
+        if (!snapshotJson.isNullOrBlank()) {
             try {
-                val root = JSONObject(activeJson)
+                val root = JSONObject(snapshotJson)
                 if (root.has("tab_count")) {
-                    count = root.optLong("tab_count", count).coerceAtLeast(0L)
+                    count = root.optLong("tab_count", 0L).coerceAtLeast(0L)
                 }
                 canGoBack = root.optBoolean("can_go_back", false)
                 canGoForward = root.optBoolean("can_go_forward", false)
@@ -1245,27 +1338,36 @@ class MainActivity : Activity() {
                     resolvedActiveTabId = active.optLong("id", -1L)
                     resolvedActiveUrl = active.optString("url", "")
                 }
+
+                val handoffObj = root.optJSONObject("handoff")
+                if (handoffObj != null) {
+                    handoffMode = handoffObj.optInt("mode_code", BrowserFfiBridge.HANDOFF_HUMAN)
+                    handoffSummary = formatHandoffSummary(
+                        mode = handoffObj.optString("mode", "human"),
+                        statusBadge = handoffObj.optString("status_badge", ""),
+                        emergencyStopTriggered = handoffObj.optBoolean("emergency_stop_triggered", false)
+                    )
+                }
+
+                reportedA11yRevision = root.optLong("a11y_revision", 0L)
+                a11yUnchanged = root.optBoolean("a11y_unchanged", false)
+                if (request.includeA11y && !a11yUnchanged) {
+                    val a11yObj = root.optJSONObject("accessibility")
+                    if (a11yObj != null) {
+                        parsedA11ySnapshot = AccessibleViewportView.parseAccessibilitySnapshot(a11yObj)
+                    }
+                }
+                uiSnapshotRevisionTracker.recordSnapshotResult(
+                    includeA11y = request.includeA11y,
+                    reportedRevision = reportedA11yRevision,
+                    hasParsedA11y = parsedA11ySnapshot != null,
+                    a11yUnchanged = a11yUnchanged
+                )
             } catch (_: Throwable) {
                 // Keep fail-closed defaults when snapshot JSON is malformed.
             }
         }
 
-        val handoffMode = bridge.handoffMode()
-        val handoffJson = bridge.handoffStateJson()
-        val handoffSummary = if (handoffJson != null) {
-            try {
-                val obj = JSONObject(handoffJson)
-                val mode = obj.optString("mode", "human")
-                val badge = obj.optString("status_badge", "")
-                val estop = obj.optBoolean("emergency_stop_triggered", false)
-                "${mode.uppercase()}${if (badge.isNotEmpty()) " ($badge)" else ""}${if (estop) " [STOPPED]" else ""}"
-            } catch (_: Throwable) {
-                "HUMAN"
-            }
-        } else {
-            "HUMAN"
-        }
-        val a11y = bridge.accessibilitySnapshotJson()
         return UiSnapshot(
             tabCount = count,
             activeTabId = resolvedActiveTabId,
@@ -1275,7 +1377,9 @@ class MainActivity : Activity() {
             isLoading = isLoading,
             handoffMode = handoffMode,
             handoffSummary = handoffSummary,
-            a11ySnapshotJson = a11y
+            a11yRevision = reportedA11yRevision,
+            a11yUnchanged = a11yUnchanged,
+            parsedA11ySnapshot = parsedA11ySnapshot
         )
     }
 
@@ -1317,10 +1421,11 @@ class MainActivity : Activity() {
         }
 
         val activeUrl = snapshot.activeTabUrl.ifEmpty { urlInput.text.toString().trim() }
-        viewportSurface.updateFromSnapshot(
-            snapshotJson = snapshot.a11ySnapshotJson,
+        viewportSurface.applyParsedSnapshot(
+            parsed = snapshot.parsedA11ySnapshot,
             activeUrl = activeUrl,
-            handoffSummary = snapshot.handoffSummary
+            handoffSummary = snapshot.handoffSummary,
+            a11yUnchanged = snapshot.a11yUnchanged
         )
     }
 
@@ -1419,5 +1524,78 @@ internal class BackNavigationController(
             unregisterCallback()
             isCallbackRegistered = false
         }
+    }
+}
+
+/**
+ * Formats a concise human-readable handoff banner summary from coalesced UI snapshot fields.
+ */
+internal fun formatHandoffSummary(
+    mode: String,
+    statusBadge: String,
+    emergencyStopTriggered: Boolean
+): String {
+    val normalizedMode = mode.ifBlank { "human" }.uppercase()
+    val badgeSuffix = if (statusBadge.isNotEmpty()) " ($statusBadge)" else ""
+    val stopSuffix = if (emergencyStopTriggered) " [STOPPED]" else ""
+    return "$normalizedMode$badgeSuffix$stopSuffix"
+}
+
+/**
+ * Pure-Kotlin revision tracker for coalesced `browser_app_ui_snapshot_json` requests.
+ *
+ * Tracks the last applied `a11y_revision` so unchanged accessibility snapshots skip JSON
+ * serialization and virtual tree rebuilds, avoids advancing the revision when accessibility is
+ * inactive (`includeA11y = false`), and resets to `0` when an accessibility service such as
+ * TalkBack or Switch Access is enabled mid-session.
+ */
+internal class UiSnapshotRevisionTracker {
+    data class SnapshotRequest(
+        val includeA11y: Boolean,
+        val lastA11yRevision: Long
+    )
+
+    @Volatile
+    var lastA11yRevision: Long = 0L
+        private set
+
+    @Synchronized
+    fun nextRequest(
+        isAccessibilityActive: Boolean,
+        forceA11yRefresh: Boolean = false
+    ): SnapshotRequest {
+        val includeA11y = isAccessibilityActive || forceA11yRefresh
+        val requestedRevision = if (forceA11yRefresh || !includeA11y) {
+            0L
+        } else {
+            lastA11yRevision
+        }
+        return SnapshotRequest(
+            includeA11y = includeA11y,
+            lastA11yRevision = requestedRevision
+        )
+    }
+
+    @Synchronized
+    fun recordSnapshotResult(
+        includeA11y: Boolean,
+        reportedRevision: Long,
+        hasParsedA11y: Boolean,
+        a11yUnchanged: Boolean
+    ): Boolean {
+        if (!includeA11y || reportedRevision <= 0L) {
+            return false
+        }
+        if (hasParsedA11y || a11yUnchanged) {
+            lastA11yRevision = reportedRevision
+            return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun onAccessibilityStateChanged(enabled: Boolean): Boolean {
+        lastA11yRevision = 0L
+        return enabled
     }
 }

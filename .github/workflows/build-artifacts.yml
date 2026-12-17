@@ -430,6 +430,26 @@ jobs:
             fi
           fi
 
+      - name: Run Android JNI C sanitizer tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_bin="${RUNNER_TEMP:-/tmp}/browser_jni_test"
+          cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -I"${JAVA_HOME}/include" \
+            -I"${JAVA_HOME}/include/linux" \
+            -Icrates/browser-app-ffi/include \
+            android/app/src/main/cpp/browser_jni.c \
+            android/app/src/test/cpp/browser_jni_test.c \
+            -o "${test_bin}"
+          "${test_bin}"
+          rm -f "${test_bin}"
+
+      - name: Run Android Kotlin JUnit tests
+        shell: bash
+        working-directory: android
+        run: ./gradlew --no-daemon --max-workers=2 testDebugUnitTest
+
       - name: Build Android APKs (debug-signed + unsigned release)
         shell: bash
         working-directory: android

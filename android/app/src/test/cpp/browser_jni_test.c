@@ -479,6 +479,15 @@ int32_t browser_app_scroll_viewport(
     (void)handle; (void)delta_x; (void)delta_y; (void)out_scroll_x; (void)out_scroll_y;
     return BROWSER_APP_FFI_OK;
 }
+int32_t browser_app_set_viewport_zoom(
+    BrowserAppHandle *handle, float zoom_factor, float *out_zoom_factor
+) {
+    (void)handle;
+    if (out_zoom_factor != NULL) {
+        *out_zoom_factor = zoom_factor;
+    }
+    return BROWSER_APP_FFI_OK;
+}
 int32_t browser_app_string_free(char *ptr) {
     g_string_free_calls++;
     g_last_freed_string = ptr;

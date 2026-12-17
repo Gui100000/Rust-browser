@@ -840,10 +840,7 @@ mod tests {
         assert!((wb.y - expected_wb_y).abs() < 0.01);
 
         // Resizing the viewport to be taller than the document re-clamps scroll_y and resyncs.
-        app.handle_viewport_resize(
-            ViewportSize::new(800, 4000, 1.0),
-            SafeAreaInsets::default(),
-        );
+        app.handle_viewport_resize(ViewportSize::new(800, 4000, 1.0), SafeAreaInsets::default());
         let resized_subtree = app
             .ui()
             .viewport_accessibility()

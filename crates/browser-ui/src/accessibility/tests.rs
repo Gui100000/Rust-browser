@@ -896,7 +896,8 @@ fn accesskit_bridge_scales_viewport_child_bounds_to_physical_pixels_at_hidpi() {
             ViewportBounds::new(vp_origin_x, vp_origin_y, vp_w, vp_h),
         );
 
-        let update = AccessKitBridge::build_tree_update_with_bounds(&snapshot, Some(&chrome_bounds));
+        let update =
+            AccessKitBridge::build_tree_update_with_bounds(&snapshot, Some(&chrome_bounds));
         let by_id: BTreeMap<_, _> = update.nodes.iter().map(|(id, n)| (*id, n)).collect();
         let ak_btn = by_id[&AccessKitBridge::viewport_node_id(7)];
         let rect = ak_btn.bounds().expect("viewport child must have bounds");

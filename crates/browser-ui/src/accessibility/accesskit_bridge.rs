@@ -526,7 +526,11 @@ impl AccessKitBridge {
                 };
                 ak_node.set_language(node_lang);
                 let resolved_bounds = if physical_chrome_active {
-                    match (physical_viewport_origin, vp_node.viewport_bounds, vp_node.window_bounds) {
+                    match (
+                        physical_viewport_origin,
+                        vp_node.viewport_bounds,
+                        vp_node.window_bounds,
+                    ) {
                         (Some(vp_origin), Some(vb), _) => Some(ViewportBounds::new(
                             vp_origin.x + vb.x * physical_scale,
                             vp_origin.y + vb.y * physical_scale,

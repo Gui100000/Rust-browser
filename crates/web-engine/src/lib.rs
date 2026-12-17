@@ -43,10 +43,10 @@ pub use diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
 };
 pub use dom::{
-    ComputedStyle, CssDisplay, CssRule, CssTextAlign, CssWhiteSpace, DEFAULT_ROOT_FONT_SIZE_PX,
-    DomDocument, DomNode, DomNodeData, DomNodeId, ElementData, MAX_MEDIA_CSS_BYTES,
-    MAX_MEDIA_NESTING_DEPTH, MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation,
-    MediaQueryContext, NodeVisualStyle, PreferredColorScheme, PreferredContrast,
+    ComputedStyle, CssDisplay, CssPosition, CssRule, CssTextAlign, CssWhiteSpace,
+    DEFAULT_ROOT_FONT_SIZE_PX, DomDocument, DomNode, DomNodeData, DomNodeId, ElementData,
+    MAX_MEDIA_CSS_BYTES, MAX_MEDIA_NESTING_DEPTH, MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH,
+    MediaOrientation, MediaQueryContext, NodeVisualStyle, PreferredColorScheme, PreferredContrast,
     PreferredReducedMotion, evaluate_media_query_list, is_element_hidden,
     parse_stylesheet_for_media,
 };
@@ -55,8 +55,8 @@ pub use js::{BoaJsRuntime, SubprocessJsRuntime, SubprocessJsWorkerConfig, run_js
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
 pub use layout::{LayoutBoundsMap, LayoutViewport, compute_layout, compute_layout_with_scale};
 pub use net::{
-    CookieJar, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES,
-    DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_COUNT, DEFAULT_MAX_REDIRECTS,
+    CookieJar, DEFAULT_ACCEPT_LANGUAGE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_COOKIE_BYTES,
+    DEFAULT_MAX_COOKIES, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_COUNT, DEFAULT_MAX_REDIRECTS,
     DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_READ_TIMEOUT,
     DEFAULT_USER_AGENT, DEFAULT_WRITE_TIMEOUT, DisabledHttpFetcher, FetchedPageMetadata,
     HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest, HttpResponse,

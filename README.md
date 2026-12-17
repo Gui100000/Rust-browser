@@ -1,7 +1,7 @@
 # Rust-browser — 100% Pure-Rust AI Hybrid Browser
 
-[![CI](https://img.shields.io/github/actions/workflow/status/Gui100000/Rust-browser/ci.yml?branch=main&label=CI&logo=github)](https://github.com/Gui100000/Rust-browser/actions/workflows/ci.yml)
-[![Docs CI](https://img.shields.io/github/actions/workflow/status/Gui100000/Rust-browser/docs.yml?branch=main&label=Docs%20CI&logo=github)](https://github.com/Gui100000/Rust-browser/actions/workflows/docs.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/Gui100000/Rust-browser/ci.yml?label=CI&logo=github)](https://github.com/Gui100000/Rust-browser/actions/workflows/ci.yml)
+[![Docs CI](https://img.shields.io/github/actions/workflow/status/Gui100000/Rust-browser/docs.yml?label=Docs%20CI&logo=github)](https://github.com/Gui100000/Rust-browser/actions/workflows/docs.yml)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE)
 [![Rust 2024 | 1.100.1](https://img.shields.io/badge/Rust-2024%20%7C%201.100.1-orange.svg?logo=rust)](./rust-toolchain.toml)
 [![100% Pure Rust | Zero -sys](https://img.shields.io/badge/100%25%20Pure%20Rust-Zero%20--sys-brightgreen.svg)](./deny.toml)

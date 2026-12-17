@@ -856,13 +856,15 @@ mod tests {
 
     #[test]
     fn toml_round_trip_preserves_custom_skill_and_hook_config() {
+        let custom_skills_dir = std::env::current_dir()
+            .expect("cwd")
+            .join("custom-skills")
+            .to_string_lossy()
+            .into_owned();
         let mut cfg = BrowserConfig::default();
         cfg.agent.skills_enabled = false;
         cfg.agent.hooks_enabled = false;
-        cfg.agent.skill_directories = vec![
-            "/usr/share/rust-browser/skills".to_owned(),
-            "./local-skills".to_owned(),
-        ];
+        cfg.agent.skill_directories = vec![custom_skills_dir.clone(), "./local-skills".to_owned()];
 
         let serialized = cfg
             .to_toml()
@@ -874,7 +876,7 @@ mod tests {
         assert!(!parsed.agent.hooks_enabled);
         assert_eq!(
             parsed.agent.skill_directories,
-            vec!["/usr/share/rust-browser/skills", "./local-skills"]
+            vec![custom_skills_dir, "./local-skills".to_owned()]
         );
     }
 

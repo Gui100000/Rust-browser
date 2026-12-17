@@ -208,6 +208,25 @@ impl BrowserAppHandle {
             self.accessibility_snapshot_revision.saturating_add(1);
         self.accessibility_snapshot_revision
     }
+
+    /// Loads deterministic HTML into the active tab's web engine and refreshes viewport
+    /// accessibility bounds (Rust-only integration-test helper; not exported over the C ABI).
+    #[doc(hidden)]
+    pub fn load_html_for_testing(&mut self, url: &str, html: &str) {
+        self.app.web_engine_mut().load_html(url, html);
+        self.app.sync_viewport_accessibility();
+        self.bump_accessibility_revision();
+    }
+
+    /// Injects a deterministic [`browser_app::HttpFetcher`] for offline-safe integration tests
+    /// under `--all-features` (Rust-only integration-test helper; not exported over the C ABI).
+    #[doc(hidden)]
+    pub fn with_http_fetcher_for_testing(
+        &mut self,
+        fetcher: std::sync::Arc<dyn browser_app::HttpFetcher>,
+    ) {
+        self.app.with_http_fetcher(fetcher);
+    }
 }
 
 pub(crate) fn decode_host_target(raw: u32) -> Result<AppHostTarget, FfiStatus> {

@@ -1367,12 +1367,7 @@ fn viewport_zoom_ffi_clamps_validates_inputs_and_syncs_accessibility() {
             .unwrap_or(0.0)
             > 0.0
     );
-    assert!(
-        snap["viewport_subtree"]["scroll_x"]
-            .as_f64()
-            .unwrap_or(0.0)
-            > 0.0
-    );
+    assert!(snap["viewport_subtree"]["scroll_x"].as_f64().unwrap_or(0.0) > 0.0);
     assert_eq!(
         unsafe { browser_app_string_free(snap_ptr) },
         FfiStatus::Ok as i32

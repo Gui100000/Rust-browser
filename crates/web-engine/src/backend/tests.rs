@@ -1834,7 +1834,10 @@ fn pure_rust_engine_viewport_zoom_clamps_expands_scroll_and_renders_bounded_rgba
     // Zooming in to 2.0 expands scrollable extents in both X and Y.
     assert!((engine.set_viewport_zoom(2.0) - 2.0).abs() < f32::EPSILON);
     let (max_x, max_y) = engine.max_scroll_offset();
-    assert!(max_x > 0.0, "zoomed viewport should allow horizontal scroll");
+    assert!(
+        max_x > 0.0,
+        "zoomed viewport should allow horizontal scroll"
+    );
     assert!(max_y > 0.0, "zoomed viewport should allow vertical scroll");
 
     let (sx, sy) = engine.scroll_by(120.0, 90.0);
@@ -1855,6 +1858,9 @@ fn pure_rust_engine_viewport_zoom_clamps_expands_scroll_and_renders_bounded_rgba
 
     // Navigating to a different URL resets viewport zoom back to 1.0.
     assert!((engine.set_viewport_zoom(2.5) - 2.5).abs() < f32::EPSILON);
-    engine.load_html("https://zoom.example/other", "<html><body><p>Other</p></body></html>");
+    engine.load_html(
+        "https://zoom.example/other",
+        "<html><body><p>Other</p></body></html>",
+    );
     assert!((engine.viewport_zoom() - 1.0).abs() < f32::EPSILON);
 }

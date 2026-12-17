@@ -399,6 +399,10 @@ class BrowserFfiBridge : Closeable {
         const val FFI_ERR_NAVIGATION_FAILED = 8
         const val FFI_ERR_PANIC = 255
 
+        /**
+         * Returns the raw developer enum identifier for debug logging only.
+         * Never display this value directly in user-facing UI; use [userFacingMessage] instead.
+         */
         fun statusName(code: Int): String = when (code) {
             FFI_OK -> "OK"
             FFI_ERR_NULL_POINTER -> "ERR_NULL_POINTER"
@@ -412,5 +416,10 @@ class BrowserFfiBridge : Closeable {
             FFI_ERR_PANIC -> "ERR_PANIC"
             else -> "ERR_UNKNOWN($code)"
         }
+
+        /**
+         * Returns a plain-language, user-facing message for an FFI status code.
+         */
+        fun userFacingMessage(code: Int): String = formatFfiStatusMessage(code)
     }
 }

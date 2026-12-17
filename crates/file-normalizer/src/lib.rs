@@ -21,6 +21,8 @@ pub mod bundle;
 /// 100% Pure-Rust bidirectional media and file format conversion pipeline.
 pub mod converter;
 pub mod converters;
+/// Bounded Pure-Rust scanners for DRM-protected/encrypted PDFs and legacy binary OLE2 Office files.
+pub mod diagnostics;
 /// Exact copy/selection extraction with 100% indentation preservation, explicit non-rendering
 /// character markers, and automatic untruncated artifact export above 10,000 characters.
 pub mod exact_copy;

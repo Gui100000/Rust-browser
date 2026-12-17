@@ -31,6 +31,24 @@ pub enum NormalizerError {
     /// Local BM25 indexing or query execution failed.
     #[error("BM25 search index error: {0}")]
     SearchError(String),
+
+    /// Input media or document is DRM-protected or encrypted and cannot be normalized.
+    #[error("DRM-protected or encrypted {format} content cannot be normalized: {detail}")]
+    DrmOrEncryptedContent {
+        /// Short format identifier (e.g. `"pdf"`, `"mp4"`).
+        format: String,
+        /// Plain-language explanation of the DRM or encryption condition.
+        detail: String,
+    },
+
+    /// Input uses a legacy binary format that is not supported by the Pure-Rust pipeline.
+    #[error("legacy {format} format is not supported: {detail}")]
+    LegacyFormatUnsupported {
+        /// Short legacy format identifier (e.g. `"doc"`, `"xls"`, `"ppt"`, `"ole2"`).
+        format: String,
+        /// Plain-language explanation and remediation guidance.
+        detail: String,
+    },
 }
 
 /// Validates an external document source URI against an explicit `http`/`https` allowlist,

@@ -10,7 +10,9 @@ use crate::bundle::{
     AudioManifestEntry, FourChannelBundle, FourChannelManifests, MediaManifestEntry,
     NormalizedBundle,
 };
+use crate::diagnostics;
 use crate::html::HtmlNormalizer;
+use crate::metadata::DEFAULT_METADATA_EMBEDDED_SCAN_BYTES;
 use crate::normalizer::{
     DocumentNormalizer, NormalizationInput, NormalizerError, PlainTextNormalizer,
     validate_source_uri,
@@ -149,6 +151,9 @@ impl YolowPdfNormalizer {
         provenance: String,
         bytes: &[u8],
     ) -> Result<NormalizedBundle, NormalizerError> {
+        if diagnostics::has_pdf_encrypt_dictionary(bytes, DEFAULT_METADATA_EMBEDDED_SCAN_BYTES) {
+            return Err(diagnostics::pdf_encrypted_error());
+        }
         let doc = yolowpdf::extract(bytes)
             .map_err(|e| NormalizerError::ConversionFailed(format!("yolowpdf error: {e}")))?;
 
@@ -454,6 +459,16 @@ impl UniversalNormalizer {
             return Ok(FourChannelBundle { bundle, manifests });
         }
 
+        if (clean_mime == "application/pdf" || bytes.starts_with(b"%PDF-"))
+            && diagnostics::has_pdf_encrypt_dictionary(bytes, DEFAULT_METADATA_EMBEDDED_SCAN_BYTES)
+        {
+            return Err(diagnostics::pdf_encrypted_error());
+        }
+
+        if diagnostics::is_ole2_legacy_office(bytes) {
+            return Err(diagnostics::ole2_legacy_error(filename_hint, &clean_mime));
+        }
+
         #[cfg(feature = "pdf")]
         if clean_mime == "application/pdf" {
             let bundle = YolowPdfNormalizer.normalize_bytes_with_provenance(provenance, bytes)?;
@@ -463,18 +478,21 @@ impl UniversalNormalizer {
 
         #[cfg(feature = "documents")]
         {
-            if let Ok(bundle) = YolowDocNormalizer.normalize_bytes_with_provenance(
+            match YolowDocNormalizer.normalize_bytes_with_provenance(
                 provenance,
                 filename_hint,
                 &clean_mime,
                 bytes,
             ) {
-                let manifests = bundle.default_manifests();
-                return Ok(FourChannelBundle { bundle, manifests });
+                Ok(bundle) => {
+                    let manifests = bundle.default_manifests();
+                    return Ok(FourChannelBundle { bundle, manifests });
+                }
+                Err(NormalizerError::UnsupportedMimeType(_)) => {}
+                Err(err) => return Err(err),
             }
         }
 
-        let _ = filename_hint;
         Err(NormalizerError::UnsupportedMimeType(mime_type.to_owned()))
     }
 }

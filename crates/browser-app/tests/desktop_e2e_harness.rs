@@ -459,10 +459,15 @@ fn e2e_omnibox_navigation_full_urls_bare_domains_and_search_queries() {
         None,
     );
 
-    // 3. Non-URL search query in omnibox.
+    // 3. Non-URL search queries in omnibox (single-word and multi-word).
+    let single_word = offline_app
+        .submit_omnibox_url("wikipedia")
+        .expect("single-word search query must resolve to search URL");
+    assert_eq!(single_word, "https://www.google.com/search?q=wikipedia");
+
     let search_res = offline_app.submit_omnibox_url("rust browser layout engine");
     match search_res {
-        Ok(url) if url.starts_with("https://") => {
+        Ok(url) if url == "https://www.google.com/search?q=rust%20browser%20layout%20engine" => {
             report.record_pass(
                 "omnibox_search_query",
                 "omnibox",
@@ -953,21 +958,30 @@ fn e2e_gui_wgpu_chrome_presentation_widget_overlap_and_interactions() {
         "process_desktop_frame must apply ScrollViewport to web_engine"
     );
 
-    // Check known paused bug: clicking Headless chrome button detaches the GUI surface.
+    // Verify clicking Headless chrome button keeps the desktop window surface attached and tabs intact.
+    let tabs_before_headless = app.tabs().list_tabs().len();
     let _ = apply_chrome_action(
         &mut app,
         &ChromeRenderAction::RequestControlMode(ControlMode::HeadlessGrounding),
     );
     let _ = drain_bridge_commands(&mut app, &mut host);
-    if host.attachment_state().is_detached() {
-        report.record_known_paused_bug(
-            "gui_headless_button_detaches_window",
-            "handoff",
-            "ChromeRenderAction::RequestControlMode(HeadlessGrounding) detached WgpuEguiUiHost surface without in-window re-attach control",
-            Some("1280x800".to_owned()),
-            0,
-        );
-    }
+    assert!(
+        host.attachment_state().is_attached(),
+        "clicking Headless in desktop chrome must NOT detach/close the window"
+    );
+    assert_eq!(app.tabs().list_tabs().len(), tabs_before_headless);
+    assert_eq!(
+        app.orchestrator().handoff().state(),
+        HandoffState::Active {
+            mode: ControlMode::HeadlessGrounding,
+        }
+    );
+    report.record_pass(
+        "gui_headless_button_keeps_window_alive",
+        "handoff",
+        "ChromeRenderAction::RequestControlMode(HeadlessGrounding) kept WgpuEguiUiHost attached and preserved tabs",
+        Some("1280x800".to_owned()),
+    );
 
     report.flush_if_artifact_dir_set("desktop_e2e_gui_wgpu_report.json");
 }

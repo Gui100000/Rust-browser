@@ -36,9 +36,9 @@ use agent_mcp::JsonRpcFraming;
 #[cfg(feature = "desktop-profiles")]
 use browser_app::DesktopTerminalRunnerConfig;
 use browser_app::{
-    AppHostTarget, BrowserApp, default_cdp_server_config, default_mcp_http_config,
-    default_mcp_stdio_config, parse_loopback_socket_addr, parse_mcp_framing,
-    parse_remote_debugging_port,
+    AppHostTarget, BrowserApp, DEFAULT_DESKTOP_STARTUP_URL, default_cdp_server_config,
+    default_mcp_http_config, default_mcp_stdio_config, parse_loopback_socket_addr,
+    parse_mcp_framing, parse_remote_debugging_port,
 };
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
 use browser_ui::LayoutMode;
@@ -455,6 +455,20 @@ fn apply_cli_terminal_workdir(
     }
 }
 
+/// Resolves the initial desktop startup homepage: fresh online desktop profiles default to
+/// [`DEFAULT_DESKTOP_STARTUP_URL`] (`https://www.google.com`), while `--offline` launches and
+/// profiles with an existing `config.toml` preserve their configured homepage (including
+/// `about:blank`).
+fn resolve_desktop_startup_homepage(
+    config: &mut BrowserConfig,
+    config_file_existed: bool,
+    offline: bool,
+) {
+    if !offline && !config_file_existed && config.default_homepage == "about:blank" {
+        config.default_homepage = DEFAULT_DESKTOP_STARTUP_URL.to_owned();
+    }
+}
+
 fn configure_http_fetcher(app: BrowserApp, offline: bool) -> BrowserApp {
     if offline {
         return app;
@@ -499,11 +513,17 @@ fn configure_desktop_subsystems(
 
         match attach_redb_stores_with_retry(app, &audit_path, &tabs_path, explicit_profile_dir) {
             Ok((mut wired_app, attached)) => {
-                if attached
-                    && wired_app.tabs().list_tabs().is_empty()
-                    && wired_app.open_tab(&config.default_homepage).is_err()
-                {
-                    let _ = wired_app.open_tab("about:blank");
+                if attached && wired_app.tabs().list_tabs().is_empty() {
+                    let startup_url = config
+                        .navigation
+                        .validate_url(&config.default_homepage)
+                        .map_or_else(|_| "about:blank".to_owned(), |v| v.into_inner());
+                    if wired_app
+                        .open_tab_without_engine_sync(&startup_url)
+                        .is_err()
+                    {
+                        let _ = wired_app.open_tab_without_engine_sync("about:blank");
+                    }
                 }
                 app = wired_app;
             }
@@ -787,6 +807,7 @@ fn run_with_options(
     };
 
     let config_path = profile_dir.as_ref().map(|dir| dir.join("config.toml"));
+    let config_file_existed = config_path.as_ref().is_some_and(|path| path.exists());
     let mut config = if let Some(ref config_path) = config_path {
         match BrowserConfig::load_or_migrate_file(config_path) {
             Ok(report) => {
@@ -831,6 +852,7 @@ fn run_with_options(
     if options.mode_explicit {
         config.execution_mode = options.mode;
     }
+    resolve_desktop_startup_homepage(&mut config, config_file_existed, options.offline);
 
     let initial_viewport = ViewportSize::new(1440, 900, 1.0);
     let mut app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), initial_viewport);
@@ -1874,5 +1896,36 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_startup_defaults_to_google_when_online_and_preserves_offline_and_explicit_config() {
+        // 1. Fresh online desktop profile defaults to https://www.google.com.
+        let mut fresh_online = BrowserConfig::default();
+        assert_eq!(fresh_online.default_homepage, "about:blank");
+        resolve_desktop_startup_homepage(&mut fresh_online, false, false);
+        assert_eq!(fresh_online.default_homepage, DEFAULT_DESKTOP_STARTUP_URL);
+        assert_eq!(fresh_online.default_homepage, "https://www.google.com");
+
+        // 2. --offline preserves about:blank so offline startup never attempts network access.
+        let mut fresh_offline = BrowserConfig::default();
+        resolve_desktop_startup_homepage(&mut fresh_offline, false, true);
+        assert_eq!(fresh_offline.default_homepage, "about:blank");
+
+        // 3. Existing config.toml with explicit about:blank is preserved.
+        let mut explicit_blank = BrowserConfig::default();
+        resolve_desktop_startup_homepage(&mut explicit_blank, true, false);
+        assert_eq!(explicit_blank.default_homepage, "about:blank");
+
+        // 4. Existing config.toml with custom URL is preserved.
+        let mut explicit_custom = BrowserConfig {
+            default_homepage: "https://www.rust-lang.org".to_owned(),
+            ..BrowserConfig::default()
+        };
+        resolve_desktop_startup_homepage(&mut explicit_custom, true, false);
+        assert_eq!(
+            explicit_custom.default_homepage,
+            "https://www.rust-lang.org"
+        );
     }
 }

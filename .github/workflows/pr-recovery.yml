@@ -31,6 +31,58 @@ jobs:
     name: Execute PR Recovery Action
     runs-on: ubuntu-latest
     steps:
+      - name: Check whether label already exists
+        id: check-label
+        if: inputs.action == 'add-label'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          LABEL: ${{ inputs.label }}
+        run: |
+          set -euo pipefail
+
+          trimmed_label="$(printf '%s' "$LABEL" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -z "$trimmed_label" ]; then
+            echo "::error::The 'label' input must be non-empty when action is 'add-label'."
+            exit 1
+          fi
+
+          existing_labels="$(gh api --paginate "repos/$REPO/labels?per_page=100" --jq '.[].name')"
+          set +e
+          matched_label="$(printf '%s\n' "$existing_labels" | LABEL="$trimmed_label" python3 - <<'PY'
+          import os
+          import sys
+
+          target = os.environ["LABEL"].strip().lower()
+          for line in sys.stdin:
+              name = line.strip()
+              if name and name.lower() == target:
+                  print(name)
+                  sys.exit(0)
+          sys.exit(1)
+          PY
+          )"
+          match_status=$?
+          set -e
+
+          if [ "$match_status" -eq 0 ] && [ -n "$matched_label" ]; then
+            echo "Label '$matched_label' already exists on $REPO; canonical metadata will be preserved."
+            {
+              echo "exists=true"
+              echo "resolved_label=$matched_label"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "Label '$trimmed_label' is not yet present on $REPO; will resolve metadata from .github/labels.yml."
+            {
+              echo "exists=false"
+              echo "resolved_label=$trimmed_label"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository for canonical label metadata
+        if: inputs.action == 'add-label' && steps.check-label.outputs.exists == 'false'
+        uses: actions/checkout@v7
+
       - name: Run requested PR recovery action
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -38,6 +90,8 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           ACTION: ${{ inputs.action }}
           LABEL: ${{ inputs.label }}
+          LABEL_EXISTS: ${{ steps.check-label.outputs.exists }}
+          RESOLVED_LABEL: ${{ steps.check-label.outputs.resolved_label }}
         run: |
           set -euo pipefail
 
@@ -60,14 +114,96 @@ jobs:
               ;;
 
             add-label)
-              if [ -z "$LABEL" ]; then
+              target_label="${RESOLVED_LABEL:-$LABEL}"
+              target_label="$(printf '%s' "$target_label" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+              if [ -z "$target_label" ]; then
                 echo "::error::The 'label' input must be non-empty when action is 'add-label'."
                 exit 1
               fi
-              echo "Ensuring label '$LABEL' exists and applying it to PR #$PR_NUMBER..."
-              gh label create "$LABEL" --repo "$REPO" --color "0E8A16" --force || true
-              gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label "$LABEL"
-              echo "Label '$LABEL' applied to PR #$PR_NUMBER."
+
+              if [ "$LABEL_EXISTS" = "true" ]; then
+                echo "Applying existing label '$target_label' directly to PR #$PR_NUMBER..."
+                gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label "$target_label"
+                echo "Label '$target_label' applied to PR #$PR_NUMBER."
+              else
+                echo "Resolving canonical metadata for missing label '$target_label' from .github/labels.yml..."
+                meta_json="$(TARGET_LABEL="$target_label" python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          def load_yaml(path: Path):
+              try:
+                  import yaml
+                  return yaml.safe_load(path.read_text(encoding="utf-8"))
+              except ModuleNotFoundError:
+                  out = subprocess.check_output(
+                      [
+                          "ruby",
+                          "-ryaml",
+                          "-rjson",
+                          "-e",
+                          "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))",
+                          str(path),
+                      ],
+                      text=True,
+                  )
+                  return json.loads(out)
+
+          target = os.environ["TARGET_LABEL"].strip().lower()
+          labels_path = Path(".github/labels.yml")
+          result = {"found": False}
+          if labels_path.is_file():
+              data = load_yaml(labels_path)
+              if isinstance(data, list):
+                  for item in data:
+                      if not isinstance(item, dict):
+                          continue
+                      name = item.get("name")
+                      if isinstance(name, str) and name.strip().lower() == target:
+                          result = {
+                              "found": True,
+                              "name": name.strip(),
+                              "color": str(item.get("color", "")).strip(),
+                              "description": str(item.get("description", "")).strip(),
+                          }
+                          break
+          print(json.dumps(result))
+          PY
+                )"
+
+                found="$(printf '%s' "$meta_json" | jq -r '.found')"
+                if [ "$found" = "true" ]; then
+                  canonical_name="$(printf '%s' "$meta_json" | jq -r '.name')"
+                  canonical_color="$(printf '%s' "$meta_json" | jq -r '.color')"
+                  canonical_desc="$(printf '%s' "$meta_json" | jq -r '.description')"
+                  echo "Creating missing canonical label '$canonical_name' (color #$canonical_color) without --force..."
+                  set +e
+                  create_output="$(gh label create "$canonical_name" --repo "$REPO" --color "$canonical_color" --description "$canonical_desc" 2>&1)"
+                  create_status=$?
+                  set -e
+                  target_label="$canonical_name"
+                else
+                  echo "Label '$target_label' is not defined in .github/labels.yml; creating without --force..."
+                  set +e
+                  create_output="$(gh label create "$target_label" --repo "$REPO" --color "0E8A16" 2>&1)"
+                  create_status=$?
+                  set -e
+                fi
+
+                if [ "$create_status" -ne 0 ]; then
+                  if printf '%s' "$create_output" | grep -qi "already exists"; then
+                    echo "Label '$target_label' already exists on $REPO; preserving existing metadata."
+                  else
+                    echo "$create_output" >&2
+                    exit "$create_status"
+                  fi
+                fi
+
+                gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label "$target_label"
+                echo "Label '$target_label' applied to PR #$PR_NUMBER."
+              fi
               ;;
 
             enable-auto-merge)

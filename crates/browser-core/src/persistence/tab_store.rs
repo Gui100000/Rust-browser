@@ -158,6 +158,8 @@ pub struct RedbTabManager {
     history: BTreeMap<TabId, PersistedHistoryStack>,
     max_history_per_tab: usize,
     navigation_policy: NavigationPolicy,
+    #[cfg(test)]
+    delta_write_txns: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for RedbTabManager {
@@ -278,6 +280,25 @@ fn read_tab_schema_version(read_txn: &redb::ReadTransaction) -> Result<Option<u3
         Err(err) => Err(CoreError::ConfigError(format!(
             "failed to open tab metadata table: {err}"
         ))),
+    }
+}
+
+#[derive(Debug, Default)]
+struct TabStoreDelta {
+    meta: Option<PersistedSessionMeta>,
+    upsert_tabs: Vec<TabSummary>,
+    delete_tabs: Vec<TabId>,
+    upsert_history: Vec<(TabId, PersistedHistoryStack)>,
+    delete_history: Vec<TabId>,
+}
+
+impl TabStoreDelta {
+    fn is_empty(&self) -> bool {
+        self.meta.is_none()
+            && self.upsert_tabs.is_empty()
+            && self.delete_tabs.is_empty()
+            && self.upsert_history.is_empty()
+            && self.delete_history.is_empty()
     }
 }
 
@@ -670,6 +691,8 @@ impl RedbTabManager {
                 history,
                 max_history_per_tab: meta.max_history_per_tab.max(1),
                 navigation_policy: NavigationPolicy::default(),
+                #[cfg(test)]
+                delta_write_txns: std::sync::atomic::AtomicU64::new(0),
             };
             if needs_scrub {
                 manager.persist_full_state(
@@ -693,6 +716,8 @@ impl RedbTabManager {
                 history: BTreeMap::new(),
                 max_history_per_tab: DEFAULT_MAX_TAB_HISTORY_ENTRIES,
                 navigation_policy: NavigationPolicy::default(),
+                #[cfg(test)]
+                delta_write_txns: std::sync::atomic::AtomicU64::new(0),
             };
             manager.persist_full_state(&manager.current_meta(), &manager.tabs, &manager.history)?;
             Ok(manager)
@@ -765,35 +790,136 @@ impl RedbTabManager {
     }
 
     fn persist_meta(&self, meta: &PersistedSessionMeta) -> Result<(), CoreError> {
-        let encoded_meta = serde_json::to_string(meta).map_err(|err| {
-            CoreError::ConfigError(format!("failed to encode tab session metadata: {err}"))
-        })?;
-        if encoded_meta.len() > MAX_PERSISTED_JSON_BYTES {
-            return Err(CoreError::ConfigError(
-                "persisted tab session metadata exceeds maximum allowed size".to_owned(),
-            ));
+        let delta = TabStoreDelta {
+            meta: Some(meta.clone()),
+            ..TabStoreDelta::default()
+        };
+        self.persist_delta(&delta)
+    }
+
+    fn persist_delta(&self, delta: &TabStoreDelta) -> Result<(), CoreError> {
+        if delta.is_empty() {
+            return Ok(());
         }
+
+        let encoded_meta = match &delta.meta {
+            Some(meta) => {
+                let encoded = serde_json::to_string(meta).map_err(|err| {
+                    CoreError::ConfigError(format!("failed to encode tab session metadata: {err}"))
+                })?;
+                if encoded.len() > MAX_PERSISTED_JSON_BYTES {
+                    return Err(CoreError::ConfigError(
+                        "persisted tab session metadata exceeds maximum allowed size".to_owned(),
+                    ));
+                }
+                Some(encoded)
+            }
+            None => None,
+        };
+
+        let mut encoded_tabs = Vec::with_capacity(delta.upsert_tabs.len());
+        for tab in &delta.upsert_tabs {
+            let redacted = redact_tab_summary(tab);
+            let json = serde_json::to_string(&redacted).map_err(|err| {
+                CoreError::ConfigError(format!("failed to encode tab {}: {err}", tab.id.0))
+            })?;
+            if json.len() > MAX_PERSISTED_JSON_BYTES {
+                return Err(CoreError::ConfigError(
+                    "persisted tab record exceeds maximum allowed size".to_owned(),
+                ));
+            }
+            encoded_tabs.push((tab.id.0, json));
+        }
+
+        let mut encoded_history = Vec::with_capacity(delta.upsert_history.len());
+        for (id, stack) in &delta.upsert_history {
+            let redacted = redact_history_stack(stack);
+            let json = serde_json::to_string(&redacted).map_err(|err| {
+                CoreError::ConfigError(format!("failed to encode history {}: {err}", id.0))
+            })?;
+            if json.len() > MAX_PERSISTED_JSON_BYTES {
+                return Err(CoreError::ConfigError(
+                    "persisted history stack exceeds maximum allowed size".to_owned(),
+                ));
+            }
+            encoded_history.push((id.0, json));
+        }
+
+        #[cfg(test)]
+        self.delta_write_txns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         let version_str = TAB_STORE_SCHEMA_VERSION.to_string();
         let write_txn = self.db.begin_write().map_err(|err| {
             CoreError::ConfigError(format!("failed to begin redb write transaction: {err}"))
         })?;
         {
-            let mut meta_table = write_txn.open_table(META_TABLE).map_err(|err| {
-                CoreError::ConfigError(format!("failed to open tab metadata table: {err}"))
-            })?;
-            meta_table
-                .insert(SCHEMA_VERSION_KEY, version_str.as_str())
-                .map_err(|err| {
-                    CoreError::ConfigError(format!("failed to write tab schema_version: {err}"))
+            if let Some(encoded_meta) = &encoded_meta {
+                let mut meta_table = write_txn.open_table(META_TABLE).map_err(|err| {
+                    CoreError::ConfigError(format!("failed to open tab metadata table: {err}"))
                 })?;
-            meta_table
-                .insert(META_STATE_KEY, encoded_meta.as_str())
-                .map_err(|err| {
-                    CoreError::ConfigError(format!("failed to write tab metadata: {err}"))
+                meta_table
+                    .insert(SCHEMA_VERSION_KEY, version_str.as_str())
+                    .map_err(|err| {
+                        CoreError::ConfigError(format!("failed to write tab schema_version: {err}"))
+                    })?;
+                meta_table
+                    .insert(META_STATE_KEY, encoded_meta.as_str())
+                    .map_err(|err| {
+                        CoreError::ConfigError(format!("failed to write tab metadata: {err}"))
+                    })?;
+            }
+
+            if !delta.delete_tabs.is_empty() || !encoded_tabs.is_empty() {
+                let mut tabs_table = write_txn.open_table(TABS_TABLE).map_err(|err| {
+                    CoreError::ConfigError(format!("failed to open tabs table: {err}"))
                 })?;
+                for id in &delta.delete_tabs {
+                    tabs_table.remove(id.0).map_err(|err| {
+                        CoreError::ConfigError(format!("failed to delete tab {}: {err}", id.0))
+                    })?;
+                }
+                for (id, json) in &encoded_tabs {
+                    tabs_table.insert(*id, json.as_str()).map_err(|err| {
+                        CoreError::ConfigError(format!("failed to write tab {id}: {err}"))
+                    })?;
+                }
+                let tab_count = tabs_table.len().map_err(|err| {
+                    CoreError::ConfigError(format!("failed to count persisted tabs: {err}"))
+                })?;
+                if tab_count > MAX_PERSISTED_TAB_ROWS as u64 {
+                    return Err(CoreError::ConfigError(format!(
+                        "persisted tab count ({tab_count}) exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                    )));
+                }
+            }
+
+            if !delta.delete_history.is_empty() || !encoded_history.is_empty() {
+                let mut history_table = write_txn.open_table(HISTORY_TABLE).map_err(|err| {
+                    CoreError::ConfigError(format!("failed to open history table: {err}"))
+                })?;
+                for id in &delta.delete_history {
+                    history_table.remove(id.0).map_err(|err| {
+                        CoreError::ConfigError(format!("failed to delete history {}: {err}", id.0))
+                    })?;
+                }
+                for (id, json) in &encoded_history {
+                    history_table.insert(*id, json.as_str()).map_err(|err| {
+                        CoreError::ConfigError(format!("failed to write history {id}: {err}"))
+                    })?;
+                }
+                let history_count = history_table.len().map_err(|err| {
+                    CoreError::ConfigError(format!("failed to count persisted history rows: {err}"))
+                })?;
+                if history_count > MAX_PERSISTED_TAB_ROWS as u64 {
+                    return Err(CoreError::ConfigError(format!(
+                        "persisted history row count ({history_count}) exceeds maximum allowed rows ({MAX_PERSISTED_TAB_ROWS})"
+                    )));
+                }
+            }
         }
         write_txn.commit().map_err(|err| {
-            CoreError::ConfigError(format!("failed to commit redb tab metadata: {err}"))
+            CoreError::ConfigError(format!("failed to commit redb tab delta: {err}"))
         })
     }
 
@@ -929,10 +1055,16 @@ impl RedbTabManager {
         let url = validated.into_inner();
 
         let id = TabId(self.next_id);
-        let mut next_tabs = self.tabs.clone();
-        for tab in next_tabs.values_mut() {
-            tab.active = false;
-        }
+        let mut upsert_tabs: Vec<TabSummary> = self
+            .tabs
+            .values()
+            .filter(|tab| tab.active)
+            .map(|tab| {
+                let mut deactivated = tab.clone();
+                deactivated.active = false;
+                deactivated
+            })
+            .collect();
         let storage_partition = StoragePartitionId(format!("{}:tab-{}", self.session_id.0, id.0));
         let summary = TabSummary {
             id,
@@ -944,21 +1076,32 @@ impl RedbTabManager {
             expanded: true,
             storage_partition,
         };
-        next_tabs.insert(id, summary);
+        upsert_tabs.push(summary);
 
-        let mut next_history = self.history.clone();
-        next_history.insert(id, PersistedHistoryStack::new(url.clone(), url));
+        let history_stack = PersistedHistoryStack::new(url.clone(), url);
 
+        let next_id = self.next_id.saturating_add(1);
         let mut next_meta = self.current_meta();
-        next_meta.next_id = self.next_id.saturating_add(1);
+        next_meta.next_id = next_id;
         next_meta.active_tab_id = Some(id);
 
-        self.persist_full_state(&next_meta, &next_tabs, &next_history)?;
+        let delta = TabStoreDelta {
+            meta: Some(next_meta),
+            upsert_tabs,
+            delete_tabs: Vec::new(),
+            upsert_history: vec![(id, history_stack)],
+            delete_history: Vec::new(),
+        };
+        self.persist_delta(&delta)?;
 
-        self.next_id = next_meta.next_id;
-        self.active_tab_id = next_meta.active_tab_id;
-        self.tabs = next_tabs;
-        self.history = next_history;
+        self.next_id = next_id;
+        self.active_tab_id = Some(id);
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
+        }
+        for (hist_id, stack) in delta.upsert_history {
+            self.history.insert(hist_id, stack);
+        }
         Ok(id)
     }
 }
@@ -984,66 +1127,126 @@ impl TabManager for RedbTabManager {
     }
 
     fn set_tab_expanded(&mut self, tab_id: TabId, expanded: bool) -> Result<(), CoreError> {
-        if !self.tabs.contains_key(&tab_id) {
+        let Some(existing) = self.tabs.get(&tab_id) else {
             return Err(CoreError::TabNotFound(tab_id));
+        };
+        let mut updated = existing.clone();
+        updated.expanded = expanded;
+        let delta = TabStoreDelta {
+            upsert_tabs: vec![updated],
+            ..TabStoreDelta::default()
+        };
+        self.persist_delta(&delta)?;
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
         }
-        let mut next_tabs = self.tabs.clone();
-        if let Some(tab) = next_tabs.get_mut(&tab_id) {
-            tab.expanded = expanded;
-        }
-        self.persist_full_state(&self.current_meta(), &next_tabs, &self.history)?;
-        self.tabs = next_tabs;
         Ok(())
     }
 
     fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
-        let mut next_tabs = self.tabs.clone();
-        let removed = next_tabs.remove(&id).ok_or(CoreError::TabNotFound(id))?;
-        let mut next_history = self.history.clone();
-        next_history.remove(&id);
+        let Some(removed) = self.tabs.get(&id) else {
+            return Err(CoreError::TabNotFound(id));
+        };
+        let removed_parent_id = removed.parent_id;
 
-        for tab in next_tabs.values_mut() {
-            if tab.parent_id == Some(id) {
-                tab.parent_id = removed.parent_id;
+        let active_changed = self.active_tab_id == Some(id);
+        let next_active = if active_changed {
+            self.tabs.keys().copied().find(|tab_id| *tab_id != id)
+        } else {
+            self.active_tab_id
+        };
+
+        let mut modified_tabs: BTreeMap<TabId, TabSummary> = BTreeMap::new();
+        for (tab_id, tab) in &self.tabs {
+            if *tab_id != id && tab.parent_id == Some(id) {
+                let mut reparented = tab.clone();
+                reparented.parent_id = removed_parent_id;
+                modified_tabs.insert(*tab_id, reparented);
             }
         }
-
-        let mut next_active = self.active_tab_id;
-        if next_active == Some(id) {
-            next_active = next_tabs.keys().next().copied();
-            if let Some(next_id) = next_active
-                && let Some(tab) = next_tabs.get_mut(&next_id)
-            {
+        if active_changed && let Some(new_active_id) = next_active {
+            if let Some(tab) = modified_tabs.get_mut(&new_active_id) {
                 tab.active = true;
+            } else if let Some(tab) = self.tabs.get(&new_active_id) {
+                let mut activated = tab.clone();
+                activated.active = true;
+                modified_tabs.insert(new_active_id, activated);
             }
         }
 
-        let mut next_meta = self.current_meta();
-        next_meta.active_tab_id = next_active;
+        let next_meta = if active_changed {
+            let mut meta = self.current_meta();
+            meta.active_tab_id = next_active;
+            Some(meta)
+        } else {
+            None
+        };
 
-        self.persist_full_state(&next_meta, &next_tabs, &next_history)?;
+        let delta = TabStoreDelta {
+            meta: next_meta,
+            upsert_tabs: modified_tabs.into_values().collect(),
+            delete_tabs: vec![id],
+            upsert_history: Vec::new(),
+            delete_history: vec![id],
+        };
+        self.persist_delta(&delta)?;
 
+        self.tabs.remove(&id);
+        self.history.remove(&id);
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
+        }
         self.active_tab_id = next_active;
-        self.tabs = next_tabs;
-        self.history = next_history;
         Ok(())
     }
 
     fn activate_tab(&mut self, id: TabId) -> Result<(), CoreError> {
-        if !self.tabs.contains_key(&id) {
+        let Some(target) = self.tabs.get(&id) else {
             return Err(CoreError::TabNotFound(id));
+        };
+        let has_other_active = self
+            .tabs
+            .iter()
+            .any(|(tab_id, tab)| *tab_id != id && tab.active);
+        if self.active_tab_id == Some(id) && target.active && !has_other_active {
+            return Ok(());
         }
-        let mut next_tabs = self.tabs.clone();
-        for (tab_id, tab) in &mut next_tabs {
-            tab.active = *tab_id == id;
+
+        let mut upsert_tabs: Vec<TabSummary> = self
+            .tabs
+            .iter()
+            .filter(|(tab_id, tab)| **tab_id != id && tab.active)
+            .map(|(_, tab)| {
+                let mut deactivated = tab.clone();
+                deactivated.active = false;
+                deactivated
+            })
+            .collect();
+        if !target.active {
+            let mut activated = target.clone();
+            activated.active = true;
+            upsert_tabs.push(activated);
         }
-        let mut next_meta = self.current_meta();
-        next_meta.active_tab_id = Some(id);
 
-        self.persist_full_state(&next_meta, &next_tabs, &self.history)?;
+        let next_meta = if self.active_tab_id != Some(id) {
+            let mut meta = self.current_meta();
+            meta.active_tab_id = Some(id);
+            Some(meta)
+        } else {
+            None
+        };
 
+        let delta = TabStoreDelta {
+            meta: next_meta,
+            upsert_tabs,
+            ..TabStoreDelta::default()
+        };
+        self.persist_delta(&delta)?;
+
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
+        }
         self.active_tab_id = Some(id);
-        self.tabs = next_tabs;
         Ok(())
     }
 
@@ -1051,28 +1254,43 @@ impl TabManager for RedbTabManager {
         let raw_url = url.into();
         let validated = self.navigation_policy.validate_url(&raw_url)?;
         let url = validated.into_inner();
-        if !self.tabs.contains_key(&id) {
+        let Some(existing_tab) = self.tabs.get(&id) else {
             return Err(CoreError::TabNotFound(id));
-        }
+        };
 
-        let mut next_tabs = self.tabs.clone();
-        if let Some(tab) = next_tabs.get_mut(&id) {
-            if tab.title == tab.url {
-                tab.title = url.clone();
-            }
-            tab.url = url.clone();
+        let mut updated_tab = existing_tab.clone();
+        if updated_tab.title == updated_tab.url {
+            updated_tab.title = url.clone();
         }
-        let mut next_history = self.history.clone();
-        if let Some(stack) = next_history.get_mut(&id)
-            && let Some(entry) = stack.entries.get_mut(stack.current_index)
+        updated_tab.url = url.clone();
+
+        let mut upsert_history = Vec::new();
+        if let Some(existing_stack) = self.history.get(&id)
+            && existing_stack
+                .entries
+                .get(existing_stack.current_index)
+                .is_some()
         {
-            entry.url = url;
+            let mut updated_stack = existing_stack.clone();
+            if let Some(entry) = updated_stack.entries.get_mut(updated_stack.current_index) {
+                entry.url = url;
+            }
+            upsert_history.push((id, updated_stack));
         }
 
-        self.persist_full_state(&self.current_meta(), &next_tabs, &next_history)?;
+        let delta = TabStoreDelta {
+            upsert_tabs: vec![updated_tab],
+            upsert_history,
+            ..TabStoreDelta::default()
+        };
+        self.persist_delta(&delta)?;
 
-        self.tabs = next_tabs;
-        self.history = next_history;
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
+        }
+        for (hist_id, stack) in delta.upsert_history {
+            self.history.insert(hist_id, stack);
+        }
         Ok(())
     }
 
@@ -1080,74 +1298,105 @@ impl TabManager for RedbTabManager {
         let raw_url = url.into();
         let validated = self.navigation_policy.validate_url(&raw_url)?;
         let url = validated.into_inner();
-        if !self.tabs.contains_key(&id) {
+        let Some(existing_tab) = self.tabs.get(&id) else {
             return Err(CoreError::TabNotFound(id));
-        }
+        };
 
-        let mut next_tabs = self.tabs.clone();
-        if let Some(tab) = next_tabs.get_mut(&id) {
-            if tab.title == tab.url {
-                tab.title = url.clone();
-            }
-            tab.url = url.clone();
+        let mut updated_tab = existing_tab.clone();
+        if updated_tab.title == updated_tab.url {
+            updated_tab.title = url.clone();
         }
+        updated_tab.url = url.clone();
+
         let max_entries = self.max_history_per_tab;
-        let mut next_history = self.history.clone();
-        next_history
-            .entry(id)
-            .and_modify(|stack| stack.navigate(url.clone(), max_entries))
-            .or_insert_with(|| PersistedHistoryStack::new(url.clone(), url));
+        let updated_stack = match self.history.get(&id) {
+            Some(existing_stack) => {
+                let mut stack = existing_stack.clone();
+                stack.navigate(url, max_entries);
+                stack
+            }
+            None => PersistedHistoryStack::new(url.clone(), url),
+        };
 
-        self.persist_full_state(&self.current_meta(), &next_tabs, &next_history)?;
+        let delta = TabStoreDelta {
+            upsert_tabs: vec![updated_tab],
+            upsert_history: vec![(id, updated_stack)],
+            ..TabStoreDelta::default()
+        };
+        self.persist_delta(&delta)?;
 
-        self.tabs = next_tabs;
-        self.history = next_history;
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
+        }
+        for (hist_id, stack) in delta.upsert_history {
+            self.history.insert(hist_id, stack);
+        }
         Ok(())
     }
 
     fn go_back(&mut self, id: TabId) -> Result<Option<String>, CoreError> {
-        if !self.tabs.contains_key(&id) {
+        let Some(existing_tab) = self.tabs.get(&id) else {
             return Err(CoreError::TabNotFound(id));
-        }
-        let mut next_history = self.history.clone();
-        let Some(url) = next_history
-            .get_mut(&id)
-            .and_then(PersistedHistoryStack::go_back)
-        else {
+        };
+        let Some(existing_stack) = self.history.get(&id) else {
             return Ok(None);
         };
-        let mut next_tabs = self.tabs.clone();
-        if let Some(tab) = next_tabs.get_mut(&id) {
-            tab.url = url.clone();
+        if !existing_stack.can_go_back() {
+            return Ok(None);
         }
+        let mut updated_stack = existing_stack.clone();
+        let Some(url) = updated_stack.go_back() else {
+            return Ok(None);
+        };
+        let mut updated_tab = existing_tab.clone();
+        updated_tab.url = url.clone();
 
-        self.persist_full_state(&self.current_meta(), &next_tabs, &next_history)?;
+        let delta = TabStoreDelta {
+            upsert_tabs: vec![updated_tab],
+            upsert_history: vec![(id, updated_stack)],
+            ..TabStoreDelta::default()
+        };
+        self.persist_delta(&delta)?;
 
-        self.tabs = next_tabs;
-        self.history = next_history;
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
+        }
+        for (hist_id, stack) in delta.upsert_history {
+            self.history.insert(hist_id, stack);
+        }
         Ok(Some(url))
     }
 
     fn go_forward(&mut self, id: TabId) -> Result<Option<String>, CoreError> {
-        if !self.tabs.contains_key(&id) {
+        let Some(existing_tab) = self.tabs.get(&id) else {
             return Err(CoreError::TabNotFound(id));
-        }
-        let mut next_history = self.history.clone();
-        let Some(url) = next_history
-            .get_mut(&id)
-            .and_then(PersistedHistoryStack::go_forward)
-        else {
+        };
+        let Some(existing_stack) = self.history.get(&id) else {
             return Ok(None);
         };
-        let mut next_tabs = self.tabs.clone();
-        if let Some(tab) = next_tabs.get_mut(&id) {
-            tab.url = url.clone();
+        if !existing_stack.can_go_forward() {
+            return Ok(None);
         }
+        let mut updated_stack = existing_stack.clone();
+        let Some(url) = updated_stack.go_forward() else {
+            return Ok(None);
+        };
+        let mut updated_tab = existing_tab.clone();
+        updated_tab.url = url.clone();
 
-        self.persist_full_state(&self.current_meta(), &next_tabs, &next_history)?;
+        let delta = TabStoreDelta {
+            upsert_tabs: vec![updated_tab],
+            upsert_history: vec![(id, updated_stack)],
+            ..TabStoreDelta::default()
+        };
+        self.persist_delta(&delta)?;
 
-        self.tabs = next_tabs;
-        self.history = next_history;
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
+        }
+        for (hist_id, stack) in delta.upsert_history {
+            self.history.insert(hist_id, stack);
+        }
         Ok(Some(url))
     }
 
@@ -1168,15 +1417,19 @@ impl TabManager for RedbTabManager {
     }
 
     fn set_tab_state(&mut self, id: TabId, state: TabState) -> Result<(), CoreError> {
-        if !self.tabs.contains_key(&id) {
+        let Some(existing_tab) = self.tabs.get(&id) else {
             return Err(CoreError::TabNotFound(id));
+        };
+        let mut updated_tab = existing_tab.clone();
+        updated_tab.state = state;
+        let delta = TabStoreDelta {
+            upsert_tabs: vec![updated_tab],
+            ..TabStoreDelta::default()
+        };
+        self.persist_delta(&delta)?;
+        for tab in delta.upsert_tabs {
+            self.tabs.insert(tab.id, tab);
         }
-        let mut next_tabs = self.tabs.clone();
-        if let Some(tab) = next_tabs.get_mut(&id) {
-            tab.state = state;
-        }
-        self.persist_full_state(&self.current_meta(), &next_tabs, &self.history)?;
-        self.tabs = next_tabs;
         Ok(())
     }
 
@@ -1938,5 +2191,398 @@ mod tests {
 
         drop(mgr);
         let _ = std::fs::remove_file(&at_cap_path);
+    }
+
+    #[test]
+    fn incremental_delta_reopen_parity_across_all_single_tab_mutations() {
+        let path = temp_db_path("delta-all-mutations");
+        let _ = std::fs::remove_file(&path);
+
+        let (t1, t2, t3, t4) = {
+            let mut mgr = RedbTabManager::open(&path, "sess-delta")
+                .expect("open")
+                .with_max_history_per_tab(8)
+                .expect("set history cap");
+
+            let t1 = mgr
+                .create_tab("https://example.org/one")
+                .expect("create t1");
+            let t2 = mgr
+                .create_child_tab(t1, "https://example.org/child-two")
+                .expect("create child t2");
+            let t3 = mgr
+                .create_child_tab(t2, "https://example.org/grandchild-three")
+                .expect("create grandchild t3");
+            let t4 = mgr
+                .create_tab("https://example.org/four")
+                .expect("create t4");
+
+            // No-op activate_tab on already-active tab t4 must skip persist_delta entirely.
+            let commits_before_noop = mgr.delta_write_txns.load(Ordering::Relaxed);
+            assert!(
+                commits_before_noop > 0,
+                "prior tab mutations must have committed via persist_delta"
+            );
+            mgr.activate_tab(t4).expect("noop activate t4");
+            assert_eq!(
+                mgr.delta_write_txns.load(Ordering::Relaxed),
+                commits_before_noop,
+                "activating already-active tab must skip persist_delta write transaction"
+            );
+
+            // Switch active tab to t1, update URL, navigate, go_back, go_forward, expand, state.
+            mgr.activate_tab(t1).expect("activate t1");
+            assert_eq!(
+                mgr.delta_write_txns.load(Ordering::Relaxed),
+                commits_before_noop + 1,
+                "switching active tab must commit a single persist_delta write transaction"
+            );
+            mgr.update_tab_url(t1, "https://example.org/one-updated")
+                .expect("update_tab_url t1");
+            mgr.navigate_tab(t1, "https://example.org/one-step2")
+                .expect("navigate t1 step2");
+            mgr.navigate_tab(t1, "https://example.org/one-step3")
+                .expect("navigate t1 step3");
+            assert_eq!(
+                mgr.go_back(t1).expect("go_back t1"),
+                Some("https://example.org/one-step2".to_owned())
+            );
+            assert_eq!(
+                mgr.go_forward(t1).expect("go_forward t1"),
+                Some("https://example.org/one-step3".to_owned())
+            );
+            assert_eq!(mgr.go_forward(t1).expect("go_forward at tip"), None);
+            assert_eq!(
+                mgr.go_back(t1).expect("go_back again"),
+                Some("https://example.org/one-step2".to_owned())
+            );
+            mgr.set_tab_expanded(t1, false).expect("collapse t1");
+            mgr.set_tab_state(t2, TabState::Suspended)
+                .expect("suspend t2");
+            mgr.set_tab_state(t4, TabState::Loading)
+                .expect("set t4 loading");
+
+            (t1, t2, t3, t4)
+        };
+
+        // Reopen and verify all mutations survived delta commits.
+        let mut reopened = RedbTabManager::open(&path, "ignored").expect("reopen phase 1");
+        assert_eq!(reopened.list_tabs().len(), 4);
+        assert_eq!(reopened.active_tab().map(|t| t.id), Some(t1));
+        assert!(reopened.get_tab(t1).expect("t1").active);
+        assert!(!reopened.get_tab(t2).expect("t2").active);
+        assert!(!reopened.get_tab(t3).expect("t3").active);
+        assert!(!reopened.get_tab(t4).expect("t4").active);
+        assert!(!reopened.get_tab(t1).expect("t1").expanded);
+        assert_eq!(
+            reopened.get_tab(t1).expect("t1").url,
+            "https://example.org/one-step2"
+        );
+        assert_eq!(reopened.get_tab(t2).expect("t2").state, TabState::Suspended);
+        assert_eq!(reopened.get_tab(t4).expect("t4").state, TabState::Loading);
+
+        let snap = reopened.tab_history_snapshot(t1).expect("t1 history");
+        assert_eq!(snap.entries.len(), 3);
+        assert_eq!(snap.entries[0].url, "https://example.org/one-updated");
+        assert_eq!(snap.entries[1].url, "https://example.org/one-step2");
+        assert_eq!(snap.entries[2].url, "https://example.org/one-step3");
+        assert_eq!(snap.current_index, 1);
+
+        // Close active root t1: child t2 is BOTH reparented (parent_id: None) AND selected as
+        // the newly active fallback tab (deduplicated single upsert in close_tab).
+        reopened.close_tab(t1).expect("close active root t1");
+        // Also close non-active t4 (meta should remain active_tab_id = t2).
+        reopened.close_tab(t4).expect("close non-active t4");
+        drop(reopened);
+
+        let reopened2 = RedbTabManager::open(&path, "ignored").expect("reopen phase 2");
+        assert_eq!(reopened2.list_tabs().len(), 2);
+        assert!(reopened2.get_tab(t1).is_none());
+        assert!(reopened2.get_tab(t4).is_none());
+        assert_eq!(reopened2.active_tab().map(|t| t.id), Some(t2));
+        let t2_after = reopened2.get_tab(t2).expect("t2 present");
+        assert_eq!(t2_after.parent_id, None);
+        assert!(t2_after.active);
+        assert_eq!(t2_after.state, TabState::Suspended);
+        let t3_after = reopened2.get_tab(t3).expect("t3 present");
+        assert_eq!(t3_after.parent_id, Some(t2));
+        assert!(!t3_after.active);
+        drop(reopened2);
+
+        // Confirm deleted tabs were removed from both raw TABS_TABLE and HISTORY_TABLE.
+        let (raw_tabs, raw_history) = dump_raw_table_json(&path);
+        let tab_keys: Vec<u64> = raw_tabs.iter().map(|(k, _)| *k).collect();
+        let hist_keys: Vec<u64> = raw_history.iter().map(|(k, _)| *k).collect();
+        assert_eq!(tab_keys, vec![t2.0, t3.0]);
+        assert_eq!(hist_keys, vec![t2.0, t3.0]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn activate_tab_self_heals_inconsistent_restored_active_flags() {
+        let path = temp_db_path("self-heal-active");
+        let _ = std::fs::remove_file(&path);
+
+        // Seed a v1 database where both tab 1 and tab 2 are marked active=true.
+        {
+            let db = Database::create(&path).expect("create db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta");
+                let ver = TAB_STORE_SCHEMA_VERSION.to_string();
+                meta.insert(SCHEMA_VERSION_KEY, ver.as_str()).expect("ver");
+                meta.insert(
+                    META_STATE_KEY,
+                    r#"{"schema_version":1,"base_session_id":"heal","session_generation":0,"session_id":"heal","next_id":3,"active_tab_id":1,"max_history_per_tab":64}"#,
+                )
+                .expect("meta");
+                let mut tabs = write_txn.open_table(TABS_TABLE).expect("tabs");
+                tabs.insert(
+                    1_u64,
+                    r#"{"id":1,"url":"https://example.org/1","title":"1","state":"ready","active":true}"#,
+                )
+                .expect("tab 1");
+                tabs.insert(
+                    2_u64,
+                    r#"{"id":2,"url":"https://example.org/2","title":"2","state":"ready","active":true}"#,
+                )
+                .expect("tab 2");
+            }
+            write_txn.commit().expect("commit");
+        }
+
+        let mut mgr = RedbTabManager::open(&path, "ignored").expect("open inconsistent store");
+        // Activating tab 1 must detect tab 2 is also active and self-heal instead of no-oping.
+        mgr.activate_tab(TabId(1))
+            .expect("activate tab 1 should self-heal");
+        assert!(mgr.get_tab(TabId(1)).expect("t1").active);
+        assert!(!mgr.get_tab(TabId(2)).expect("t2").active);
+        drop(mgr);
+
+        let reopened = RedbTabManager::open(&path, "ignored").expect("reopen healed store");
+        assert!(reopened.get_tab(TabId(1)).expect("t1").active);
+        assert!(!reopened.get_tab(TabId(2)).expect("t2").active);
+        drop(reopened);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_commit_enforces_max_json_bytes_and_preserves_consistency_on_failure() {
+        let path = temp_db_path("delta-json-cap");
+        let _ = std::fs::remove_file(&path);
+
+        let t1 = {
+            let mut mgr = RedbTabManager::open(&path, "sess-json-cap").expect("open");
+            let t1 = mgr.create_tab("https://example.org/safe").expect("create");
+            let oversized_err = "e".repeat(MAX_PERSISTED_JSON_BYTES + 64);
+
+            let err = mgr
+                .set_tab_state(t1, TabState::Error(oversized_err))
+                .expect_err("oversized tab state must fail closed");
+            assert!(matches!(err, CoreError::ConfigError(_)));
+            assert!(err.to_string().contains("maximum allowed size"));
+
+            // In-memory state must remain untouched after failed delta commit.
+            assert_eq!(mgr.get_tab(t1).expect("t1").state, TabState::Ready);
+
+            // Direct persist_delta with oversized metadata and history must also fail closed.
+            let mut huge_meta = mgr.current_meta();
+            huge_meta.base_session_id = "m".repeat(MAX_PERSISTED_JSON_BYTES + 64);
+            let meta_err = mgr
+                .persist_delta(&TabStoreDelta {
+                    meta: Some(huge_meta),
+                    ..TabStoreDelta::default()
+                })
+                .expect_err("oversized meta delta must fail closed");
+            assert!(matches!(meta_err, CoreError::ConfigError(_)));
+
+            let huge_stack = PersistedHistoryStack::new(
+                "https://example.org/safe".to_owned(),
+                "t".repeat(MAX_PERSISTED_JSON_BYTES + 64),
+            );
+            let hist_err = mgr
+                .persist_delta(&TabStoreDelta {
+                    upsert_history: vec![(t1, huge_stack)],
+                    ..TabStoreDelta::default()
+                })
+                .expect_err("oversized history delta must fail closed");
+            assert!(matches!(hist_err, CoreError::ConfigError(_)));
+
+            t1
+        };
+
+        // Reopened on-disk state must also remain completely unchanged.
+        let reopened = RedbTabManager::open(&path, "ignored").expect("reopen");
+        assert_eq!(
+            reopened.session_id(),
+            &SessionId("sess-json-cap".to_owned())
+        );
+        let tab = reopened.get_tab(t1).expect("t1 intact");
+        assert_eq!(tab.state, TabState::Ready);
+        assert_eq!(tab.url, "https://example.org/safe");
+        drop(reopened);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_commit_enforces_max_persisted_tab_rows_and_aborts_transaction() {
+        let path = temp_db_path("delta-row-cap");
+        let _ = std::fs::remove_file(&path);
+        let cap = MAX_PERSISTED_TAB_ROWS as u64;
+
+        {
+            let db = Database::create(&path).expect("create at-cap db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta");
+                let ver = TAB_STORE_SCHEMA_VERSION.to_string();
+                meta.insert(SCHEMA_VERSION_KEY, ver.as_str()).expect("ver");
+                let meta_json = format!(
+                    r#"{{"schema_version":1,"base_session_id":"delta-cap","session_generation":0,"session_id":"delta-cap","next_id":{},"active_tab_id":1,"max_history_per_tab":64}}"#,
+                    cap + 1
+                );
+                meta.insert(META_STATE_KEY, meta_json.as_str())
+                    .expect("meta");
+                let mut tabs = write_txn.open_table(TABS_TABLE).expect("tabs");
+                let mut history = write_txn.open_table(HISTORY_TABLE).expect("history");
+                for id in 1..=cap {
+                    let tab_row = format!(
+                        r#"{{"id":{id},"url":"https://example.org/{id}","title":"T{id}","state":"ready","active":{}}}"#,
+                        id == 1
+                    );
+                    tabs.insert(id, tab_row.as_str()).expect("insert tab");
+                    let hist_row = r#"{"schema_version":1,"entries":[],"current_index":0}"#;
+                    history.insert(id, hist_row).expect("insert history");
+                }
+            }
+            write_txn.commit().expect("commit at-cap");
+        }
+
+        let mgr = RedbTabManager::open(&path, "ignored").expect("open at-cap");
+        let overflow_id = TabId(cap + 1);
+        let mut bumped_meta = mgr.current_meta();
+        bumped_meta.next_id = cap + 2;
+        bumped_meta.active_tab_id = Some(overflow_id);
+
+        let overflow_tab = TabSummary {
+            id: overflow_id,
+            url: "https://example.org/overflow".to_owned(),
+            title: "Overflow".to_owned(),
+            state: TabState::Ready,
+            active: true,
+            parent_id: None,
+            expanded: true,
+            storage_partition: StoragePartitionId("delta-cap:overflow".to_owned()),
+        };
+
+        // Attempting to commit an over-cap tab row alongside a meta change must fail closed
+        // and roll back the entire write transaction (including META_TABLE).
+        let tab_err = mgr
+            .persist_delta(&TabStoreDelta {
+                meta: Some(bumped_meta.clone()),
+                upsert_tabs: vec![overflow_tab],
+                ..TabStoreDelta::default()
+            })
+            .expect_err("over-cap tab delta must fail closed");
+        assert!(matches!(tab_err, CoreError::ConfigError(_)));
+        assert!(tab_err.to_string().contains("maximum allowed rows"));
+
+        // Same for an over-cap history row.
+        let hist_err = mgr
+            .persist_delta(&TabStoreDelta {
+                meta: Some(bumped_meta),
+                upsert_history: vec![(
+                    overflow_id,
+                    PersistedHistoryStack::new(
+                        "https://example.org/overflow".to_owned(),
+                        "Overflow".to_owned(),
+                    ),
+                )],
+                ..TabStoreDelta::default()
+            })
+            .expect_err("over-cap history delta must fail closed");
+        assert!(matches!(hist_err, CoreError::ConfigError(_)));
+        assert!(hist_err.to_string().contains("maximum allowed rows"));
+        drop(mgr);
+
+        // Reopen and confirm atomic rollback left disk untouched at exact cap.
+        let reopened = RedbTabManager::open(&path, "ignored").expect("reopen after rollback");
+        assert_eq!(reopened.list_tabs().len(), MAX_PERSISTED_TAB_ROWS);
+        assert_eq!(reopened.active_tab().map(|t| t.id), Some(TabId(1)));
+        assert!(reopened.get_tab(overflow_id).is_none());
+        drop(reopened);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_commit_preserves_untouched_rows_across_10_vs_100_populated_tabs() {
+        for tab_count in [10_usize, 100_usize] {
+            let path = temp_db_path(&format!("delta-scale-{tab_count}"));
+            let _ = std::fs::remove_file(&path);
+
+            let (first_id, last_id) = {
+                let mut mgr = RedbTabManager::open(&path, format!("sess-scale-{tab_count}"))
+                    .expect("open")
+                    .with_max_history_per_tab(32)
+                    .expect("set history cap");
+
+                let mut ids = Vec::with_capacity(tab_count);
+                for idx in 0..tab_count {
+                    let id = mgr
+                        .create_tab(format!("https://example.org/tab-{idx}/0"))
+                        .expect("create tab");
+                    for step in 1..8 {
+                        mgr.navigate_tab(id, format!("https://example.org/tab-{idx}/{step}"))
+                            .expect("navigate");
+                    }
+                    ids.push(id);
+                }
+
+                let first_id = ids[0];
+                let last_id = ids[tab_count - 1];
+
+                // Perform single-tab delta mutations on first_id while all other tabs stay untouched.
+                mgr.activate_tab(first_id).expect("activate first");
+                mgr.set_tab_state(first_id, TabState::WaitingForHuman)
+                    .expect("set state");
+                mgr.navigate_tab(first_id, "https://example.org/tab-0/final")
+                    .expect("navigate first");
+                assert_eq!(
+                    mgr.go_back(first_id).expect("go back first"),
+                    Some("https://example.org/tab-0/7".to_owned())
+                );
+                assert_eq!(
+                    mgr.go_forward(first_id).expect("go forward first"),
+                    Some("https://example.org/tab-0/final".to_owned())
+                );
+
+                (first_id, last_id)
+            };
+
+            let reopened = RedbTabManager::open(&path, "ignored").expect("reopen scale store");
+            assert_eq!(reopened.list_tabs().len(), tab_count);
+            assert_eq!(reopened.active_tab().map(|t| t.id), Some(first_id));
+            let first = reopened.get_tab(first_id).expect("first tab");
+            assert_eq!(first.state, TabState::WaitingForHuman);
+            assert_eq!(first.url, "https://example.org/tab-0/final");
+            let first_hist = reopened.tab_history_snapshot(first_id).expect("first hist");
+            assert_eq!(first_hist.entries.len(), 9);
+
+            let last = reopened.get_tab(last_id).expect("last tab intact");
+            assert!(!last.active);
+            assert_eq!(
+                last.url,
+                format!("https://example.org/tab-{}/7", tab_count - 1)
+            );
+            let last_hist = reopened.tab_history_snapshot(last_id).expect("last hist");
+            assert_eq!(last_hist.entries.len(), 8);
+            drop(reopened);
+
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

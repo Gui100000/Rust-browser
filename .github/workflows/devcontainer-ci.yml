@@ -117,9 +117,38 @@ jobs:
                       errors.append(
                           f"`onCreateCommand` in {config_path} must reference pinned Rust toolchain {pinned_rust!r}."
                       )
-                  install_segments = [
+                  on_create_segments = [
                       seg.strip()
                       for seg in re.split(r"&&|\|\||;|\(|\)", on_create)
+                      if seg.strip()
+                  ]
+                  rustup_install_segments = [
+                      seg
+                      for seg in on_create_segments
+                      if re.search(r"\brustup\s+toolchain\s+install\b", seg)
+                  ]
+                  required_components = ("rustfmt", "clippy", "rust-src")
+                  if not rustup_install_segments:
+                      errors.append(
+                          f"`onCreateCommand` in {config_path} must run `rustup toolchain install` with components "
+                          f"{', '.join(required_components)}."
+                      )
+                  else:
+                      for component in required_components:
+                          has_component = any(
+                              re.search(
+                                  rf"(?:^|\s)--component(?:=|\s+){re.escape(component)}(?:\s|$)",
+                                  seg,
+                              )
+                              for seg in rustup_install_segments
+                          )
+                          if not has_component:
+                              errors.append(
+                                  f"`onCreateCommand` `rustup toolchain install` in {config_path} must include `--component {component}`."
+                              )
+                  install_segments = [
+                      seg
+                      for seg in on_create_segments
                       if "cargo install" in seg
                   ]
                   for tool in ("cargo-deny", "cargo-audit"):

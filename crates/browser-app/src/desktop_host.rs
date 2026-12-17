@@ -161,6 +161,7 @@ impl BackgroundNavigationKind {
 struct BackgroundFetchRequest {
     tab_id: TabId,
     request_id: u64,
+    selection_generation: u64,
     kind: BackgroundNavigationKind,
     requested_url: String,
     fetcher: Arc<dyn HttpFetcher>,
@@ -181,6 +182,7 @@ enum BackgroundFetchOutcome {
 struct BackgroundFetchResult {
     tab_id: TabId,
     request_id: u64,
+    selection_generation: u64,
     kind: BackgroundNavigationKind,
     requested_url: String,
     outcome: BackgroundFetchOutcome,
@@ -188,6 +190,7 @@ struct BackgroundFetchResult {
 
 struct ActiveTabRequest {
     request_id: u64,
+    selection_generation: u64,
     kind: BackgroundNavigationKind,
     cancellation: FetchCancellation,
 }
@@ -216,6 +219,7 @@ fn execute_background_fetch(
     let _ = result_tx.send(BackgroundFetchResult {
         tab_id: req.tab_id,
         request_id: req.request_id,
+        selection_generation: req.selection_generation,
         kind: req.kind,
         requested_url: req.requested_url,
         outcome,
@@ -252,6 +256,7 @@ pub struct BackgroundNavigationCoordinator {
     result_rx: mpsc::Receiver<BackgroundFetchResult>,
     worker: Option<thread::JoinHandle<()>>,
     next_request_id: u64,
+    selection_generation: u64,
     in_flight: BTreeMap<TabId, ActiveTabRequest>,
 }
 
@@ -276,6 +281,7 @@ impl BackgroundNavigationCoordinator {
             result_rx,
             worker,
             next_request_id: 1,
+            selection_generation: 0,
             in_flight: BTreeMap::new(),
         }
     }
@@ -313,6 +319,21 @@ impl BackgroundNavigationCoordinator {
         !self.in_flight.is_empty()
     }
 
+    fn cancel_all_returning_tabs(&mut self) -> Vec<TabId> {
+        let active = std::mem::take(&mut self.in_flight);
+        let mut cancelled = Vec::with_capacity(active.len());
+        for (tab_id, req) in active {
+            req.cancellation.cancel();
+            cancelled.push(tab_id);
+        }
+        cancelled
+    }
+
+    fn advance_selection_generation(&mut self) -> u64 {
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        self.selection_generation
+    }
+
     fn has_pending_select_tab(&self) -> bool {
         self.in_flight
             .values()
@@ -327,17 +348,19 @@ impl BackgroundNavigationCoordinator {
         fetcher: Arc<dyn HttpFetcher>,
         navigation_policy: EngineNavigationPolicy,
         wakeup_proxy: Option<WgpuHostProxy>,
-    ) -> bool {
-        let _ = self.cancel_tab(tab_id);
-        let Some(tx) = self.request_tx.as_ref() else {
-            return false;
+    ) -> Option<Vec<TabId>> {
+        let tx = self.request_tx.as_ref()?;
+        let next_selection_generation = if kind == BackgroundNavigationKind::SelectTab {
+            self.selection_generation.wrapping_add(1)
+        } else {
+            self.selection_generation
         };
         let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.wrapping_add(1);
         let cancellation = FetchCancellation::new();
         let req = BackgroundFetchRequest {
             tab_id,
             request_id,
+            selection_generation: next_selection_generation,
             kind,
             requested_url,
             fetcher,
@@ -346,17 +369,21 @@ impl BackgroundNavigationCoordinator {
             wakeup_proxy,
         };
         if tx.send(req).is_err() {
-            return false;
+            return None;
         }
+        let cancelled_tabs = self.cancel_all_returning_tabs();
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        self.selection_generation = next_selection_generation;
         self.in_flight.insert(
             tab_id,
             ActiveTabRequest {
                 request_id,
+                selection_generation: next_selection_generation,
                 kind,
                 cancellation,
             },
         );
-        true
+        Some(cancelled_tabs)
     }
 
     /// Drains all completed background navigation results on the main thread, discarding stale
@@ -371,19 +398,38 @@ impl BackgroundNavigationCoordinator {
         host_proxy: Option<&WgpuHostProxy>,
     ) -> usize {
         let mut applied = 0usize;
+        let mut needs_shell_sync = false;
         let mut needs_viewport_frame_refresh = false;
         let mut errors: Vec<String> = Vec::new();
 
         while let Ok(result) = self.result_rx.try_recv() {
-            let is_current = self
-                .in_flight
-                .get(&result.tab_id)
-                .is_some_and(|active| active.request_id == result.request_id);
+            let is_current = self.in_flight.get(&result.tab_id).is_some_and(|active| {
+                active.request_id == result.request_id
+                    && active.selection_generation == result.selection_generation
+            });
             if !is_current {
+                if !self.in_flight.contains_key(&result.tab_id)
+                    && app
+                        .tabs()
+                        .get_tab(result.tab_id)
+                        .is_some_and(|tab| tab.state == TabState::Loading)
+                {
+                    app.clear_tab_loading(result.tab_id);
+                    needs_shell_sync = true;
+                }
                 continue;
             }
             let _ = self.in_flight.remove(&result.tab_id);
             if app.tabs().get_tab(result.tab_id).is_none() {
+                continue;
+            }
+
+            let generation_matches = result.selection_generation == self.selection_generation;
+            let active_tab_matches = result.kind == BackgroundNavigationKind::SelectTab
+                || app.tabs().active_tab().map(|tab| tab.id) == Some(result.tab_id);
+            if !generation_matches || !active_tab_matches {
+                app.clear_tab_loading(result.tab_id);
+                needs_shell_sync = true;
                 continue;
             }
 
@@ -393,12 +439,14 @@ impl BackgroundNavigationCoordinator {
                     app.clear_tab_loading(result.tab_id);
                 }
                 BackgroundFetchOutcome::Failed(engine_err) => {
+                    let is_active_tab =
+                        app.tabs().active_tab().map(|tab| tab.id) == Some(result.tab_id);
                     let core_err = app.apply_background_navigation_error(
                         result.tab_id,
                         &result.requested_url,
                         &engine_err,
                     );
-                    if matches!(core_err, CoreError::NavigationFailed(_)) {
+                    if is_active_tab && matches!(core_err, CoreError::NavigationFailed(_)) {
                         needs_viewport_frame_refresh = true;
                     }
                     errors.push(record_desktop_core_error(
@@ -453,7 +501,9 @@ impl BackgroundNavigationCoordinator {
                             }
                         }
                         Err(err) => {
-                            if matches!(err, CoreError::NavigationFailed(_)) {
+                            let is_active_tab =
+                                app.tabs().active_tab().map(|tab| tab.id) == Some(result.tab_id);
+                            if is_active_tab && matches!(err, CoreError::NavigationFailed(_)) {
                                 needs_viewport_frame_refresh = true;
                             }
                             errors.push(record_desktop_core_error(
@@ -467,18 +517,19 @@ impl BackgroundNavigationCoordinator {
             }
         }
 
-        if applied > 0 {
-            if let Some(proxy) = host_proxy
-                && needs_viewport_frame_refresh
-                && app.status_summary().execution_mode == ExecutionMode::Gui
-                && let Err(err) = send_active_page_frame(app, proxy)
-            {
-                errors.push(record_redacted_desktop_error(
-                    app,
-                    "desktop.viewport_frame",
-                    &err.to_string(),
-                ));
-            }
+        if applied > 0
+            && let Some(proxy) = host_proxy
+            && needs_viewport_frame_refresh
+            && app.status_summary().execution_mode == ExecutionMode::Gui
+            && let Err(err) = send_active_page_frame(app, proxy)
+        {
+            errors.push(record_redacted_desktop_error(
+                app,
+                "desktop.viewport_frame",
+                &err.to_string(),
+            ));
+        }
+        if applied > 0 || needs_shell_sync {
             sync_shell_from_app(app, live_shell);
             if self.has_pending_select_tab() {
                 let mut nav = live_shell.navigation_state();
@@ -504,6 +555,15 @@ impl Drop for BackgroundNavigationCoordinator {
     }
 }
 
+fn cancel_all_in_flight_tabs(
+    app: &mut BrowserApp,
+    coordinator: &mut BackgroundNavigationCoordinator,
+) {
+    for cancelled_id in coordinator.cancel_all_returning_tabs() {
+        app.clear_tab_loading(cancelled_id);
+    }
+}
+
 /// Attempts to offload a validated remote HTTP/HTTPS navigation onto `coordinator`.
 ///
 /// Returns `Ok(true)` if the navigation was queued asynchronously, `Ok(false)` if it should run
@@ -518,7 +578,9 @@ fn try_dispatch_background_navigation(
     host_proxy: Option<&WgpuHostProxy>,
 ) -> Result<bool, CoreError> {
     if !app.can_offload_network_url(url) {
-        let _ = coordinator.cancel_tab(tab_id);
+        if kind != BackgroundNavigationKind::SelectTab {
+            cancel_all_in_flight_tabs(app, coordinator);
+        }
         return Ok(false);
     }
     let validated_url = app
@@ -536,7 +598,7 @@ fn try_dispatch_background_navigation(
         return Ok(false);
     };
     let navigation_policy = app.web_engine().navigation_policy().clone();
-    if coordinator.enqueue(
+    if let Some(cancelled_tabs) = coordinator.enqueue(
         tab_id,
         kind,
         validated_url,
@@ -544,6 +606,11 @@ fn try_dispatch_background_navigation(
         navigation_policy,
         host_proxy.cloned(),
     ) {
+        for cancelled_id in cancelled_tabs {
+            if cancelled_id != tab_id {
+                app.clear_tab_loading(cancelled_id);
+            }
+        }
         app.begin_tab_loading(tab_id);
         Ok(true)
     } else {
@@ -1087,15 +1154,29 @@ fn handle_desktop_browser_control_with_coordinator(
             }
             true
         }
+        BrowserControlCommand::NewTab => {
+            cancel_all_in_flight_tabs(app, coordinator);
+            coordinator.advance_selection_generation();
+            false
+        }
         BrowserControlCommand::CloseTab(raw_id) => {
-            let _ = coordinator.cancel_tab(TabId(raw_id));
-            if let Err(err) = app.close_tab(TabId(raw_id)) {
+            let target_id = TabId(raw_id);
+            let closing_active = app.tabs().active_tab().map(|tab| tab.id) == Some(target_id);
+            if closing_active {
+                cancel_all_in_flight_tabs(app, coordinator);
+            } else if coordinator.cancel_tab(target_id) {
+                app.clear_tab_loading(target_id);
+            }
+            if let Err(err) = app.close_tab(target_id) {
                 errors.push(record_desktop_core_error(
                     app,
                     "desktop.browser_control",
                     &err,
                 ));
             } else {
+                if closing_active {
+                    coordinator.advance_selection_generation();
+                }
                 *needs_viewport_frame_refresh = true;
             }
             true
@@ -1111,6 +1192,7 @@ fn dispatch_select_tab(
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
     errors: &mut Vec<String>,
 ) -> bool {
+    let mut pending_sync_coord = None;
     if let Some(coord) = nav_coordinator {
         let Some(url) = app.tabs().get_tab(tab_id).map(|tab| tab.url.clone()) else {
             errors.push(record_desktop_core_error(
@@ -1129,7 +1211,9 @@ fn dispatch_select_tab(
             host_proxy,
         ) {
             Ok(true) => return false,
-            Ok(false) => {}
+            Ok(false) => {
+                pending_sync_coord = Some(coord);
+            }
             Err(err) => {
                 let tabs = app.tabs().list_tabs();
                 app.ui_mut().sync_tabs(&tabs);
@@ -1141,9 +1225,17 @@ fn dispatch_select_tab(
     }
     if let Err(err) = app.activate_tab(tab_id) {
         let should_repaint = matches!(err, CoreError::NavigationFailed(_));
+        if should_repaint && let Some(coord) = pending_sync_coord {
+            cancel_all_in_flight_tabs(app, coord);
+            coord.advance_selection_generation();
+        }
         errors.push(record_desktop_core_error(app, "desktop.select_tab", &err));
         should_repaint
     } else {
+        if let Some(coord) = pending_sync_coord {
+            cancel_all_in_flight_tabs(app, coord);
+            coord.advance_selection_generation();
+        }
         true
     }
 }

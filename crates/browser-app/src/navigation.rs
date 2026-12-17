@@ -414,7 +414,8 @@ impl BrowserApp {
     ) -> CoreError {
         let _ = self.tabs.set_tab_loading(tab_id, false);
         let core_err = map_engine_error(engine_err);
-        if matches!(core_err, CoreError::NavigationFailed(_)) {
+        let is_active_tab = self.tabs.active_tab().is_some_and(|tab| tab.id == tab_id);
+        if is_active_tab && matches!(core_err, CoreError::NavigationFailed(_)) {
             let error_html = build_navigation_error_html(requested_url, &engine_err.to_string());
             self.orchestrator
                 .engine_mut()

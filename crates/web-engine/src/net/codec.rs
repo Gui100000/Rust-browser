@@ -1,8 +1,9 @@
 //! Pure-Rust HTTP/1.1 wire codec, bounded `miniz_oxide` gzip/deflate decompression, and opt-in
 //! `brotli-decompressor` (`br`) decompression.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 
 use super::url_util::ParsedHttpUrl;
 use super::{HttpFetchError, HttpFetchLimits, HttpMethod};
@@ -144,22 +145,53 @@ pub(crate) fn write_http1_request<W: Write>(
     }
     request_buf.push_str("\r\n");
 
-    let mut wire_bytes = request_buf.into_bytes();
-    if let Some(body_bytes) = body
-        && !body_bytes.is_empty()
-    {
-        wire_bytes.extend_from_slice(body_bytes);
-    }
-    writer
-        .write_all(&wire_bytes)
-        .map_err(|err| HttpFetchError::Io {
+    let body_slice = body.unwrap_or(&[]);
+    write_all_two_slices(writer, request_buf.as_bytes(), body_slice).map_err(|err| {
+        HttpFetchError::Io {
             redacted_url: url.redacted(),
             reason: format!("failed to write HTTP/1.1 request: {err}"),
-        })?;
+        }
+    })?;
     writer.flush().map_err(|err| HttpFetchError::Io {
         redacted_url: url.redacted(),
         reason: format!("failed to flush HTTP/1.1 request: {err}"),
     })?;
+    Ok(())
+}
+
+fn write_all_two_slices<W: Write>(
+    writer: &mut W,
+    mut first: &[u8],
+    mut second: &[u8],
+) -> io::Result<()> {
+    while !first.is_empty() && !second.is_empty() {
+        let bufs = [IoSlice::new(first), IoSlice::new(second)];
+        match writer.write_vectored(&bufs) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                if n < first.len() {
+                    first = &first[n..];
+                } else {
+                    let rem = n - first.len();
+                    first = &[];
+                    second = &second[rem..];
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if !first.is_empty() {
+        writer.write_all(first)?;
+    }
+    if !second.is_empty() {
+        writer.write_all(second)?;
+    }
     Ok(())
 }
 
@@ -228,9 +260,15 @@ pub(crate) fn read_http1_response<R: Read>(
         raw_body
     } else {
         match head.headers.get("content-encoding") {
-            Some(enc) => {
-                decode_content_encoding(&raw_body, enc, redacted_url, limits.max_body_bytes)?
-            }
+            Some(enc) => match decode_content_encoding_cow(
+                &raw_body,
+                enc,
+                redacted_url,
+                limits.max_body_bytes,
+            )? {
+                Cow::Borrowed(_) => raw_body,
+                Cow::Owned(decoded) => decoded,
+            },
             None => raw_body,
         }
     };
@@ -428,12 +466,13 @@ fn parse_content_length(value: &str, redacted_url: &str) -> Result<usize, HttpFe
     })
 }
 
-fn read_exact_bounded<R: Read>(
+fn read_exact_into_bounded<R: Read>(
     reader: &mut R,
+    body: &mut Vec<u8>,
     expected_len: usize,
     redacted_url: &str,
-) -> Result<Vec<u8>, HttpFetchError> {
-    let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
+) -> Result<(), HttpFetchError> {
+    body.reserve(expected_len.min(64 * 1024));
     let mut remaining = expected_len;
     let mut chunk = [0u8; 8192];
     while remaining > 0 {
@@ -453,6 +492,16 @@ fn read_exact_bounded<R: Read>(
         body.extend_from_slice(&chunk[..n]);
         remaining -= n;
     }
+    Ok(())
+}
+
+fn read_exact_bounded<R: Read>(
+    reader: &mut R,
+    expected_len: usize,
+    redacted_url: &str,
+) -> Result<Vec<u8>, HttpFetchError> {
+    let mut body = Vec::new();
+    read_exact_into_bounded(reader, &mut body, expected_len, redacted_url)?;
     Ok(body)
 }
 
@@ -519,8 +568,7 @@ fn read_chunked_body<R: BufRead>(
             });
         }
 
-        let chunk_data = read_exact_bounded(reader, chunk_size, redacted_url)?;
-        body.extend_from_slice(&chunk_data);
+        read_exact_into_bounded(reader, &mut body, chunk_size, redacted_url)?;
 
         // Expect trailing CRLF after each chunk payload.
         let mut crlf = [0u8; 2];
@@ -543,13 +591,13 @@ fn read_chunked_body<R: BufRead>(
 
 /// Decodes `gzip` / `x-gzip` / `deflate` / `br` (when `net` is enabled) / `identity` content
 /// encodings with a strict upper bound on decompressed size to prevent decompression-bomb memory
-/// exhaustion.
-pub(crate) fn decode_content_encoding(
-    raw: &[u8],
+/// exhaustion, borrowing `raw` without copying when only `identity` (or empty) encodings apply.
+pub(crate) fn decode_content_encoding_cow<'a>(
+    raw: &'a [u8],
     encoding_header: &str,
     redacted_url: &str,
     max_body_bytes: usize,
-) -> Result<Vec<u8>, HttpFetchError> {
+) -> Result<Cow<'a, [u8]>, HttpFetchError> {
     let encodings: Vec<String> = encoding_header
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())
@@ -557,16 +605,32 @@ pub(crate) fn decode_content_encoding(
         .collect();
 
     // Apply decoders in reverse order of Content-Encoding application (RFC 9110 §8.4).
-    let mut current = raw.to_vec();
+    let mut current: Cow<'a, [u8]> = Cow::Borrowed(raw);
     for enc in encodings.iter().rev() {
-        current = match enc.as_str() {
-            "identity" => current,
-            "gzip" | "x-gzip" => decompress_gzip_bounded(&current, redacted_url, max_body_bytes)?,
-            "deflate" => decompress_deflate_bounded(&current, redacted_url, max_body_bytes)?,
+        match enc.as_str() {
+            "identity" => {}
+            "gzip" | "x-gzip" => {
+                current = Cow::Owned(decompress_gzip_bounded(
+                    &current,
+                    redacted_url,
+                    max_body_bytes,
+                )?);
+            }
+            "deflate" => {
+                current = Cow::Owned(decompress_deflate_bounded(
+                    &current,
+                    redacted_url,
+                    max_body_bytes,
+                )?);
+            }
             "br" => {
                 #[cfg(feature = "net")]
                 {
-                    decompress_brotli_bounded(&current, redacted_url, max_body_bytes)?
+                    current = Cow::Owned(decompress_brotli_bounded(
+                        &current,
+                        redacted_url,
+                        max_body_bytes,
+                    )?);
                 }
                 #[cfg(not(feature = "net"))]
                 {
@@ -583,9 +647,23 @@ pub(crate) fn decode_content_encoding(
                     reason: format!("unsupported Content-Encoding '{other}'"),
                 });
             }
-        };
+        }
     }
     Ok(current)
+}
+
+/// Decodes `gzip` / `x-gzip` / `deflate` / `br` (when `net` is enabled) / `identity` content
+/// encodings with a strict upper bound on decompressed size to prevent decompression-bomb memory
+/// exhaustion.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn decode_content_encoding(
+    raw: &[u8],
+    encoding_header: &str,
+    redacted_url: &str,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, HttpFetchError> {
+    decode_content_encoding_cow(raw, encoding_header, redacted_url, max_body_bytes)
+        .map(Cow::into_owned)
 }
 
 /// Pure-Rust bounded Brotli (`br`) decompression using `brotli-decompressor` with strict

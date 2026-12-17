@@ -27,8 +27,8 @@ use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticDiff, SemanticGraph
 
 pub use self::async_adapter::{
     AsyncMockWebEngine, AsyncMockWebEngineFactory, AsyncPureRustWebEngine,
-    AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BoxFuture, SyncToAsyncEngine,
-    WebEngineFactory,
+    AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BlockingOffloadPool, BlockingSpawner,
+    BoxFuture, SyncToAsyncEngine, WebEngineFactory, default_blocking_pool,
 };
 pub use self::mock::MockWebEngine;
 pub use self::policy::EngineNavigationPolicy;
@@ -586,6 +586,19 @@ pub trait WebEngineBackend: Send + Sync {
         (default.width, default.height)
     }
 
+    /// Returns the active [`LayoutViewport`] metrics (logical dimensions, display DPI scale
+    /// factor, and accessibility font scale).
+    fn viewport_metrics(&self) -> LayoutViewport {
+        let (width, height) = self.viewport_dimensions();
+        LayoutViewport::from_dimensions(width, height)
+    }
+
+    /// Returns `true` when navigating to `url` may perform blocking I/O (such as a network HTTP
+    /// fetch or local filesystem read) and should be offloaded off the async executor thread.
+    fn may_block_on_navigate(&self, _url: &str) -> bool {
+        true
+    }
+
     /// Returns the deterministic Merkle root hash of the current [`SemanticGraph`].
     fn semantic_root_hash(&self) -> u64 {
         self.extract_semantic_graph().merkle_root_hash()
@@ -594,7 +607,7 @@ pub trait WebEngineBackend: Send + Sync {
     /// Renders the current viewport to a PNG [`RenderedFrame`] using the GPU-free
     /// [`CpuSoftwareRenderer`], optionally overlaying Set-of-Mark visual grounding badges.
     fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
-        let viewport = LayoutViewport::default();
+        let viewport = self.viewport_metrics();
         let graph = self.extract_semantic_graph();
         let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
         CpuSoftwareRenderer::new().render_png(&graph, som.as_ref(), viewport)

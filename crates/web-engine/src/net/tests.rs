@@ -2492,3 +2492,147 @@ fn codec_write_request_chunked_and_identity_decode_avoid_extra_body_copies() {
     assert_eq!(head.status_code, 200);
     assert_eq!(body, b"Hello, world");
 }
+
+#[test]
+fn content_encoding_layer_cap_allows_valid_chains_and_rejects_excessive_layers() {
+    use std::borrow::Cow;
+    use std::io::Cursor;
+
+    use super::HttpMethod;
+    use super::codec::{
+        MAX_CONTENT_ENCODING_LAYERS, decode_content_encoding_cow, read_http1_response,
+    };
+
+    let payload = b"Pure-Rust chained Content-Encoding regression payload";
+
+    // Empty and single `identity` headers keep zero-allocation borrowing.
+    for header in ["", "   ", "identity", "  IDENTITY  "] {
+        let decoded = decode_content_encoding_cow(payload, header, "http://example.org/id", 4096)
+            .expect("empty or single identity header must succeed");
+        assert!(
+            matches!(decoded, Cow::Borrowed(slice) if std::ptr::eq(slice.as_ptr(), payload.as_ptr())),
+            "header {header:?} must borrow input without copying"
+        );
+    }
+
+    // Single-layer gzip succeeds.
+    let gz1 = gzip_compress(payload);
+    let dec1 = decode_content_encoding_cow(&gz1, "gzip", "http://example.org/1", 4096)
+        .expect("single-layer gzip must succeed");
+    assert_eq!(dec1.as_ref(), payload);
+
+    // Two-layer gzip succeeds.
+    let gz2 = gzip_compress(&gz1);
+    let dec2 = decode_content_encoding_cow(&gz2, "gzip, gzip", "http://example.org/2", 4096)
+        .expect("two-layer gzip must succeed");
+    assert_eq!(dec2.as_ref(), payload);
+
+    // Exactly MAX_CONTENT_ENCODING_LAYERS (4) succeeds.
+    let mut gz_max = payload.to_vec();
+    for _ in 0..MAX_CONTENT_ENCODING_LAYERS {
+        gz_max = gzip_compress(&gz_max);
+    }
+    let max_header = ["gzip"; MAX_CONTENT_ENCODING_LAYERS].join(", ");
+    let dec_max = decode_content_encoding_cow(&gz_max, &max_header, "http://example.org/max", 4096)
+        .expect("MAX_CONTENT_ENCODING_LAYERS gzip chain must succeed");
+    assert_eq!(dec_max.as_ref(), payload);
+
+    // Over-limit gzip chain (MAX_CONTENT_ENCODING_LAYERS + 1) is rejected before decompression.
+    let over_limit_header = ["gzip"; MAX_CONTENT_ENCODING_LAYERS + 1].join(", ");
+    let err_5 = decode_content_encoding_cow(
+        b"not-even-gzip",
+        &over_limit_header,
+        "http://example.org/over5",
+        4096,
+    )
+    .expect_err("5-layer gzip chain must be rejected");
+    assert!(
+        matches!(err_5, HttpFetchError::DecompressionError { ref reason, .. } if reason.contains("exceeding maximum")),
+        "expected DecompressionError for 5-layer chain, got {err_5:?}"
+    );
+
+    // 100-layer stacked gzip chain (Red-Team PoC) is rejected end-to-end in HTTP/1.1 codec.
+    let mut gz100 = payload.to_vec();
+    for _ in 0..100 {
+        gz100 = gzip_compress(&gz100);
+    }
+    let header_100 = ["gzip"; 100].join(", ");
+    let mut raw_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: {header_100}\r\nContent-Length: {}\r\n\r\n",
+        gz100.len()
+    )
+    .into_bytes();
+    raw_resp.extend_from_slice(&gz100);
+    let err_100 = read_http1_response(
+        Cursor::new(&raw_resp[..]),
+        HttpMethod::Get,
+        "http://example.org/over100",
+        &HttpFetchLimits::default(),
+    )
+    .expect_err("100-layer gzip chain must be rejected");
+    assert!(
+        matches!(err_100, HttpFetchError::DecompressionError { .. }),
+        "expected DecompressionError for 100-layer chain, got {err_100:?}"
+    );
+
+    // Repeated `identity` tokens count toward MAX_CONTENT_ENCODING_LAYERS.
+    let padded_identity = ["identity"; MAX_CONTENT_ENCODING_LAYERS + 1].join(", ");
+    let err_id =
+        decode_content_encoding_cow(payload, &padded_identity, "http://example.org/id-pad", 4096)
+            .expect_err("repeated identity tokens exceeding layer cap must be rejected");
+    assert!(
+        matches!(err_id, HttpFetchError::DecompressionError { .. }),
+        "expected DecompressionError for identity padding, got {err_id:?}"
+    );
+
+    let padded_gzip = format!(
+        "gzip, {}",
+        ["identity"; MAX_CONTENT_ENCODING_LAYERS].join(", ")
+    );
+    let err_pad_gzip =
+        decode_content_encoding_cow(&gz1, &padded_gzip, "http://example.org/gzip-id-pad", 4096)
+            .expect_err("gzip padded with repeated identity tokens exceeding cap must be rejected");
+    assert!(
+        matches!(err_pad_gzip, HttpFetchError::DecompressionError { .. }),
+        "expected DecompressionError for gzip + identity padding, got {err_pad_gzip:?}"
+    );
+}
+
+#[test]
+fn content_encoding_cumulative_byte_budget_rejects_multi_layer_expansion() {
+    use super::codec::decode_content_encoding_cow;
+
+    // Build a deterministic incompressible 450-byte payload so each gzip wrapper stays near ~470B
+    // (individually <= max_body_bytes = 512), while 3 stacked layers exceed the 2x cumulative
+    // decoded byte budget (1024 bytes).
+    let mut payload = Vec::with_capacity(450);
+    let mut state: u32 = 0x1234_5678;
+    for _ in 0..450 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        payload.push((state >> 24) as u8);
+    }
+
+    let gz1 = gzip_compress(&payload);
+    let gz2 = gzip_compress(&gz1);
+    let gz3 = gzip_compress(&gz2);
+    assert!(gz1.len() <= 512 && gz2.len() <= 512);
+
+    // 2 layers decode to gz1.len() + payload.len() (~920B <= 1024B): allowed.
+    let ok2 = decode_content_encoding_cow(&gz2, "gzip, gzip", "http://example.org/2l", 512)
+        .expect("2-layer chain within cumulative budget should succeed");
+    assert_eq!(ok2.as_ref(), payload.as_slice());
+
+    // 3 layers decode to gz2.len() + gz1.len() + payload.len() (~1400B > 1024B): rejected.
+    let err3 = decode_content_encoding_cow(&gz3, "gzip, gzip, gzip", "http://example.org/3l", 512)
+        .expect_err("3-layer chain exceeding cumulative byte budget must be rejected");
+    assert!(
+        matches!(
+            err3,
+            HttpFetchError::ResponseTooLarge {
+                limit_bytes: 1024,
+                ..
+            }
+        ),
+        "expected ResponseTooLarge with cumulative limit 1024, got {err3:?}"
+    );
+}

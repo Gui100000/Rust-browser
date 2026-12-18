@@ -39,7 +39,7 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `src/lib.rs` | `BrowserApp`, `AppHostTarget` (`Desktop`, `Android`, `Ios`), `AppStatusSummary`, `FileAuditSink` (`desktop-profiles`) | Embeddable application facade uniting engine, orchestrator, UI shell, browsing stores, normalizer, media editor, and metadata inspector. |
 | `desktop_host` (`gui-wgpu`, non-mobile) | Desktop event-loop bridge and `ChromeRenderAction` handler | Wires `WgpuEguiUiHost` to `BrowserApp` with background navigation offload and Headless <-> GUI hot-swap. |
 | `tls_policy` | ADR 0005 TLS policy helpers | Enforces audited Pure-Rust TLS build and release channel policy. |
-| `src/main.rs` | CLI binary (`browser-app`) | Thin desktop CLI parsing all 17 runtime, transport, worker, and self-update flags. |
+| `src/main.rs` | CLI binary (`browser-app`) | Thin desktop CLI parsing all 18 runtime, transport, worker, and self-update flags. |
 
 ## CLI Flags (`src/main.rs`)
 
@@ -50,10 +50,11 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `--offline` | Disable live HTTP/HTTPS fetching and use offline fallback pages. |
 | `--dry-run` | Initialize `BrowserApp` without entering GUI or transport server loops. |
 | `--profile-dir <PATH>` | Use a custom profile directory for `config.toml`, `tabs.redb`, and `audit.redb` (requires `persistence`). |
-| `--mcp-stdio` | Serve MCP `2026-07-28` JSON-RPC 2.0 over `stdin`/`stdout` in Headless mode. |
+| `--mcp-stdio` | Serve MCP `2026-07-28` JSON-RPC 2.0 over `stdin`/`stdout` (combinable with `--gui`, `--mcp-http`, and `--remote-debugging-port`). |
 | `--mcp-framing <MODE>` | Wire framing for `--mcp-stdio`: `auto` (default), `ndjson`, or `content-length`. |
 | `--mcp-http <ADDR>` | Serve loopback Streamable-HTTP MCP `2026-07-28` on `<ADDR>` (e.g. `127.0.0.1:8787`). |
 | `--remote-debugging-port <PORT>` | Serve loopback CDP discovery & WebSocket on `127.0.0.1:<PORT>` (`1..=65535`). |
+| `--transport-trust-ceiling <LEVEL>` | Opt-in wire transport trust ceiling: `untrusted` (default), `external`, or `user-direct` (`trusted-system` is rejected fail-closed). |
 | `--js-worker` | Run the isolated Pure-Rust `boa_engine` JS worker loop over `stdin`/`stdout`. |
 | `--terminal-workdir <PATH>` | Opt-in desktop HITL terminal allowlisted working directory (requires `desktop-profiles`). |
 | `--check-update` | Check for a signed update manifest on the selected channel (requires `updater,net`). |

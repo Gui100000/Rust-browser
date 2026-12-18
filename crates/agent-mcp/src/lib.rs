@@ -134,7 +134,8 @@ pub use session_handoff::{
 };
 pub use stdio_transport::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MCP_PROTOCOL_VERSION, HARD_MAX_FRAME_BYTES, JsonRpcFraming,
-    StdioMcpServer, StdioTransportConfig, StdioTransportStats,
+    StdioMcpServer, StdioTransportConfig, StdioTransportStats, serve_stdio_host,
+    serve_stdio_with_handler,
 };
 #[cfg(feature = "wasmi")]
 pub use wasi_runtime::WasmiWasiSandbox;

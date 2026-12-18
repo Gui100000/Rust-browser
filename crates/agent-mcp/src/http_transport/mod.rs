@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod control;
 pub mod http_codec;
 pub mod session;
 
@@ -222,6 +223,12 @@ impl StreamableHttpHandle {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
     }
+
+    /// Returns `true` if shutdown has been requested (either locally or via `POST /control/shutdown`).
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for StreamableHttpHandle {
@@ -265,6 +272,28 @@ pub trait OrchestratorHost: Send + Sync {
 
     /// Dispatches a single CDP command, returning `None` if the host state is unavailable.
     fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>>;
+
+    /// Requests re-attachment of a detached desktop GUI surface (`POST /control/attach`).
+    ///
+    /// Returns `Ok(true)` if an attach request was dispatched to a live GUI host, `Ok(false)` if
+    /// no desktop GUI host is registered (headless-only run), or `Err` on dispatch failure.
+    fn request_surface_attach(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Resolves a pending `WaitingForHuman` handoff or pre-authorization prompt from a loopback
+    /// operator control endpoint (`POST /control/approve` or `POST /control/deny`).
+    ///
+    /// # Errors
+    /// Returns a plain-language error if no handoff/pre-authorization is pending or the host does
+    /// not support operator resolution.
+    fn resolve_operator_handoff(
+        &self,
+        _approve: bool,
+        _rationale: Option<&str>,
+    ) -> Result<String, String> {
+        Err("operator handoff resolution is not supported by this host".to_owned())
+    }
 }
 
 impl<E: WebEngineBackend + Send + 'static> OrchestratorHost for Mutex<SharedStateOrchestrator<E>> {
@@ -537,6 +566,11 @@ fn handle_connection(
             "application/json",
             br#"{"error":"origin or host header rejected by loopback DNS-rebinding policy"}"#,
         );
+        close_http_gracefully(&mut stream);
+        return;
+    }
+
+    if control::try_handle_control_request(&mut stream, &req, host.as_ref(), &shutdown) {
         close_http_gracefully(&mut stream);
         return;
     }

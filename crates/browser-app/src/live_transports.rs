@@ -19,6 +19,7 @@ use agent_mcp::{
     OrchestratorHost, SharedStateOrchestrator, StreamableHttpConfig, StreamableHttpHandle,
     StreamableHttpServer,
 };
+use browser_core::TrustLevel;
 use web_engine::PureRustWebEngine;
 
 use crate::BrowserApp;
@@ -79,6 +80,46 @@ pub fn parse_remote_debugging_port(raw: &str) -> Result<u16, String> {
         );
     }
     Ok(port)
+}
+
+/// Parses an explicit opt-in CLI wire transport trust ceiling (`--transport-trust-ceiling`).
+///
+/// Supported values (case-insensitive):
+/// - `untrusted`, `untrusted-web`, `untrusted-web-content`, `untrusted_web_content` ->
+///   [`TrustLevel::UntrustedWebContent`] (the fail-closed default)
+/// - `external`, `external-tool`, `external-tool-output`, `external_tool_output` ->
+///   [`TrustLevel::ExternalToolOutput`]
+/// - `user`, `user-direct`, `user_direct` -> [`TrustLevel::UserDirect`]
+///
+/// [`TrustLevel::TrustedSystem`] is strictly forbidden on wire transports and fails closed.
+///
+/// # Errors
+/// Returns a plain-language error message if `raw` is empty, unrecognized, or attempts to select
+/// `TrustedSystem`.
+pub fn parse_transport_trust_ceiling(raw: &str) -> Result<TrustLevel, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "missing value for --transport-trust-ceiling; expected one of: untrusted-web-content, external-tool-output, user-direct"
+                .to_owned(),
+        );
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "untrusted" | "untrusted-web" | "untrusted-web-content" | "untrusted_web_content" => {
+            Ok(TrustLevel::UntrustedWebContent)
+        }
+        "external" | "external-tool" | "external-tool-output" | "external_tool_output" => {
+            Ok(TrustLevel::ExternalToolOutput)
+        }
+        "user" | "user-direct" | "user_direct" => Ok(TrustLevel::UserDirect),
+        "system" | "trusted-system" | "trusted_system" => Err(
+            "refusing --transport-trust-ceiling `trusted-system`; TrustedSystem is forbidden on wire transports (maximum allowed ceiling is `user-direct`)"
+                .to_owned(),
+        ),
+        other => Err(format!(
+            "invalid --transport-trust-ceiling `{other}`; expected one of: untrusted-web-content, external-tool-output, user-direct"
+        )),
+    }
 }
 
 /// Constructs a fail-closed [`StreamableHttpConfig`] bound to `bind_addr`.
@@ -189,10 +230,15 @@ impl LiveTransportHandles {
         Arc::clone(&self.shutdown)
     }
 
-    /// Returns `true` if shutdown has been requested on these transport handles.
+    /// Returns `true` if shutdown has been requested on these transport handles (including via
+    /// loopback `POST /control/shutdown`).
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
+            || self
+                .mcp_http
+                .as_ref()
+                .is_some_and(StreamableHttpHandle::is_shutdown)
     }
 
     /// Signals all active background transport listeners and [`Self::wait_until_shutdown`] to shut
@@ -214,6 +260,44 @@ impl LiveTransportHandles {
             thread::sleep(Duration::from_millis(50));
         }
         self.shutdown();
+    }
+}
+
+impl BrowserAppSession {
+    /// Binds and starts any combination of loopback Streamable-HTTP MCP and loopback CDP servers
+    /// sharing this live [`BrowserAppSession`] (retaining `RedbTabManager`, vaults, bookmarks,
+    /// history, and UI state) without consuming or dropping any subsystem.
+    ///
+    /// If binding the second listener fails, the first listener is dropped and shut down cleanly.
+    ///
+    /// # Errors
+    /// Returns [`LiveTransportError::McpHttp`] or [`LiveTransportError::Cdp`] if binding either
+    /// listener fails or if a non-loopback bind address is supplied.
+    pub fn start_live_transports(
+        self: &Arc<Self>,
+        mcp_http: Option<StreamableHttpConfig>,
+        cdp: Option<CdpServerConfig>,
+    ) -> Result<LiveTransportHandles, LiveTransportError> {
+        let mcp_handle = match mcp_http {
+            Some(cfg) => {
+                let host: Arc<dyn OrchestratorHost> = self.clone();
+                Some(StreamableHttpServer::bind_host(host, cfg)?)
+            }
+            None => None,
+        };
+        let cdp_handle = match cdp {
+            Some(cfg) => {
+                let host: Arc<dyn OrchestratorHost> = self.clone();
+                Some(CdpServer::bind_host(host, cfg)?)
+            }
+            None => None,
+        };
+        Ok(LiveTransportHandles {
+            session: Arc::clone(self),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            mcp_http: mcp_handle,
+            cdp: cdp_handle,
+        })
     }
 }
 
@@ -278,27 +362,6 @@ impl BrowserApp {
         cdp: Option<CdpServerConfig>,
     ) -> Result<LiveTransportHandles, LiveTransportError> {
         let session = self.into_live_session();
-        let mcp_handle = match mcp_http {
-            Some(cfg) => {
-                let cloned = Arc::clone(&session);
-                let host: Arc<dyn OrchestratorHost> = cloned;
-                Some(StreamableHttpServer::bind_host(host, cfg)?)
-            }
-            None => None,
-        };
-        let cdp_handle = match cdp {
-            Some(cfg) => {
-                let cloned = Arc::clone(&session);
-                let host: Arc<dyn OrchestratorHost> = cloned;
-                Some(CdpServer::bind_host(host, cfg)?)
-            }
-            None => None,
-        };
-        Ok(LiveTransportHandles {
-            session,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            mcp_http: mcp_handle,
-            cdp: cdp_handle,
-        })
+        session.start_live_transports(mcp_http, cdp)
     }
 }

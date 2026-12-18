@@ -60,6 +60,16 @@ mod desktop_background_nav;
     not(any(target_os = "android", target_os = "ios"))
 ))]
 pub mod desktop_host;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+mod desktop_host_commands;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+mod desktop_host_sync;
 mod handoff_ui;
 mod handoff_workspace;
 mod live_session;
@@ -122,10 +132,10 @@ pub use file_normalizer::{
     MediaProperties, MetadataInspectionConfig, ResampleFilter, ResizeMode, ResizeSpec,
     ZoomAdjustment,
 };
-pub use live_session::BrowserAppSession;
+pub use live_session::{BrowserAppSession, SessionWakeupReason};
 pub use live_transports::{
     LiveTransportError, LiveTransportHandles, default_cdp_server_config, default_mcp_http_config,
-    parse_loopback_socket_addr, parse_remote_debugging_port,
+    parse_loopback_socket_addr, parse_remote_debugging_port, parse_transport_trust_ceiling,
 };
 pub use mcp_stdio::{default_mcp_stdio_config, parse_mcp_framing};
 pub use media_and_metadata::{

@@ -20,14 +20,14 @@ use crate::wgpu_host::drawers::{
     ChromeDrawerInputState, render_settings_drawer, render_utility_drawer,
 };
 use crate::wgpu_host::keyboard::{
-    record_chrome_bounds, route_desktop_keyboard_events, safety_prompt_message_egui_id,
-    sync_egui_focus_from_shell, url_bar_egui_id,
+    record_chrome_bounds, route_desktop_keyboard_events, sync_egui_focus_from_shell,
+    url_bar_egui_id,
 };
 use crate::wgpu_host::media_and_metadata::{
     render_media_editor_drawer, render_metadata_inspector_drawer,
 };
 use crate::wgpu_host::mode_chrome::{
-    render_active_mode_banner, render_mode_status_pill, top_bar_frame, viewport_panel_frame,
+    render_active_mode_banner, top_bar_frame, viewport_panel_frame,
 };
 use crate::wgpu_host::tab_context::render_tab_context_drawer;
 use crate::wgpu_host::theme::ChromePalette;
@@ -410,7 +410,7 @@ fn render_top_nav_bar(
         );
 
         let mut url_draft = shell.url_bar().value.clone();
-        let address_width = (ui.available_width() - 852.0).max(160.0);
+        let address_width = (ui.available_width() - 900.0).max(120.0);
         let url_resp = ui.add_sized(
             [address_width, 28.0],
             egui::TextEdit::singleline(&mut url_draft)
@@ -600,7 +600,7 @@ fn render_top_nav_bar(
                 result.actions.push(ChromeRenderAction::EmergencyStop);
             }
 
-            // Segmented Handoff Switch (Human vs AI Agent Mode vs Headless Grounding)
+            // Segmented Handoff Switch (Human vs Collaborative vs AI Agent Mode vs Headless Grounding)
             let handoff_switch = shell.handoff_switch();
             let is_waiting = handoff_switch.waiting_for_human;
             let active_mode = handoff_switch.active_mode;
@@ -617,6 +617,11 @@ fn render_top_nav_bar(
                     ControlMode::AutonomousAgent,
                     "AI Agent Mode",
                     Some("Switch to AI Agent Mode with live agent controls and Emergency Stop"),
+                ),
+                (
+                    ControlMode::Collaborative,
+                    "Collab",
+                    Some("Switch to Collaborative mode for shared Human + AI co-browsing"),
                 ),
                 (
                     ControlMode::HumanGui,
@@ -783,168 +788,7 @@ fn render_safety_prompt_modal(
     palette: &ChromePalette,
     result: &mut ChromeRenderResult,
 ) {
-    let Some(prompt) = shell.active_safety_prompt().cloned() else {
-        return;
-    };
-
-    let mut chosen: Option<(SafetyPromptActionKind, Option<PreAuthDecisionCommand>)> = None;
-    let mut updated_human_draft: Option<String> = None;
-    let mut human_draft = prompt.human_message_draft.clone();
-    let is_over_limit = prompt.is_human_message_over_limit();
-    let counter_label = prompt.human_message_counter_label();
-    let mut msg_gained_focus = false;
-
-    let modal_resp =
-        egui::Modal::new(egui::Id::unique("rust_browser_safety_prompt_modal")).show(ctx, |ui| {
-            ui.set_min_width(420.0);
-            ui.set_max_width(560.0);
-
-            ui.heading(&prompt.title);
-            ui.separator();
-            ui.label(&prompt.description);
-            ui.add_space(6.0);
-            ui.weak(&prompt.provenance_or_reason);
-
-            if let Some(agent_msg) = &prompt.agent_message {
-                ui.add_space(8.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.strong("Message from AI Agent");
-                    ui.label(agent_msg);
-                });
-            }
-
-            if let Some(details) = &prompt.pre_auth_details {
-                ui.add_space(8.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(format!(
-                            "Risk: {} ({}/100)",
-                            details.risk_level, details.risk_score
-                        ));
-                        ui.separator();
-                        ui.label(format!(
-                            "Trust: {}/100 ({:?})",
-                            details.trust_score, details.source_trust
-                        ));
-                    });
-                    ui.label(format!("Origin: {}", details.origin));
-                    ui.label(format!("Action: {}", details.action_kind));
-                    if let Some(taint) = &details.taint_source {
-                        ui.colored_label(palette.error_text, format!("Taint provenance: {taint}"));
-                    }
-                    for reason in &details.risk_reasons {
-                        ui.weak(format!("- {reason}"));
-                    }
-                });
-            }
-
-            ui.add_space(8.0);
-            ui.strong("Optional Message to AI Agent (max 1,000 chars)");
-            let msg_resp = ui.add(
-                egui::TextEdit::multiline(&mut human_draft)
-                    .id(safety_prompt_message_egui_id())
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Explain your decision or suggest an alternative for the agent..."),
-            );
-            record_chrome_bounds(
-                ui,
-                shell,
-                result,
-                AccessKitBridge::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
-                msg_resp.rect,
-            );
-            if msg_resp.gained_focus() {
-                msg_gained_focus = true;
-            }
-            if msg_resp.changed() {
-                updated_human_draft = Some(human_draft.clone());
-            }
-            if is_over_limit {
-                ui.colored_label(palette.error_text, &counter_label);
-            } else {
-                ui.weak(&counter_label);
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                for (action_idx, action) in prompt.actions.iter().enumerate() {
-                    let btn = if action.is_default_safe {
-                        egui::Button::new(
-                            egui::RichText::new(&action.label)
-                                .color(palette.on_emergency)
-                                .strong(),
-                        )
-                        .fill(palette.emergency_crimson)
-                        .min_size(egui::vec2(MIN_TARGET_PX, 28.0))
-                    } else {
-                        egui::Button::new(&action.label).min_size(egui::vec2(MIN_TARGET_PX, 28.0))
-                    };
-                    let btn_resp = ui.add_enabled(!is_over_limit, btn);
-                    record_chrome_bounds(
-                        ui,
-                        shell,
-                        result,
-                        AccessKitBridge::safety_prompt_action_node_id(action_idx),
-                        btn_resp.rect,
-                    );
-                    if btn_resp.clicked() {
-                        chosen = Some((action.kind, action.pre_auth_decision));
-                    }
-                }
-            });
-        });
-    if shell.is_accessibility_attached() {
-        let ppp = ctx.pixels_per_point();
-        let rect = modal_resp.response.rect;
-        if ppp.is_finite() && ppp > 0.0 && rect.is_finite() {
-            result.chrome_bounds.insert(
-                AccessKitBridge::SAFETY_PROMPT_NODE_ID,
-                ViewportBounds::new(
-                    rect.min.x * ppp,
-                    rect.min.y * ppp,
-                    (rect.width() * ppp).max(0.0),
-                    (rect.height() * ppp).max(0.0),
-                ),
-            );
-        }
-    }
-
-    if msg_gained_focus {
-        shell.set_focus(ChromeFocusTarget::SafetyPromptMessageInput);
-    }
-
-    if let Some(draft) = updated_human_draft
-        && let Some(active) = shell.active_safety_prompt_mut()
-    {
-        active.update_human_message_draft_unvalidated(draft);
-    }
-
-    if let Some((action_kind, pre_auth)) = chosen {
-        if let Some(decision) = pre_auth {
-            let has_draft = shell
-                .active_safety_prompt()
-                .is_some_and(|p| !p.human_message_draft.is_empty());
-            if has_draft {
-                if shell
-                    .resolve_pre_auth_prompt_with_message(decision, None)
-                    .is_err()
-                {
-                    return;
-                }
-            } else {
-                let _ = shell.resolve_pre_auth_prompt(decision);
-            }
-        } else {
-            shell.dismiss_safety_prompt();
-        }
-        result
-            .actions
-            .push(ChromeRenderAction::ResolveSafetyPrompt {
-                action: action_kind,
-                pre_auth,
-            });
-    }
+    super::safety_prompt::render_safety_prompt_modal(ctx, shell, palette, result);
 }
 
 fn render_status_bar(
@@ -954,43 +798,5 @@ fn render_status_bar(
     attachment: SurfaceAttachmentState,
     viewport_binding: Option<ViewportSurfaceBinding>,
 ) {
-    ui.horizontal(|ui| {
-        let (dot_color, surface_label) = match (attachment, viewport_binding) {
-            (
-                SurfaceAttachmentState::Attached { .. },
-                Some(ViewportSurfaceBinding::CpuFallback { .. }),
-            ) => (palette.notice_border, "CPU Fallback Surface Attached"),
-            (SurfaceAttachmentState::Attached { .. }, _) => {
-                (palette.primary_accent, "Zero-Copy GPU Surface Attached")
-            }
-            (SurfaceAttachmentState::Detached, _) => {
-                (palette.on_surface_variant, "Surface Detached (Headless)")
-            }
-        };
-        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-        ui.painter()
-            .circle_filled(dot_rect.center(), 4.0, dot_color);
-        ui.weak(surface_label);
-        ui.separator();
-        render_mode_status_pill(ui, shell, palette);
-        ui.separator();
-        ui.weak(format!(
-            "AI Translation: {}",
-            shell.translation_override().active_mode_badge()
-        ));
-        let status_msg = shell.latest_announcement().message.trim();
-        if !status_msg.is_empty() {
-            ui.separator();
-            ui.weak(status_msg);
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let a11y_label = if shell.is_accessibility_attached() {
-                "Accessibility Tree Active"
-            } else {
-                "Accessibility Tree Detached"
-            };
-            ui.weak(a11y_label);
-        });
-    });
+    super::safety_prompt::render_status_bar(ui, shell, palette, attachment, viewport_binding);
 }

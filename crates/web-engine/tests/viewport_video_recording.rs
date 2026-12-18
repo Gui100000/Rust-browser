@@ -683,9 +683,7 @@ fn static_frames_deduplicate_before_rendering_in_capture_frame_and_granular_vide
 
 #[test]
 fn scrolled_and_zoomed_static_pages_record_distinct_frames_while_stationary_frames_deduplicate() {
-    use web_engine::{
-        CaptureDeviceProfile, GranularVideoRequest, ViewportOrientation,
-    };
+    use web_engine::{CaptureDeviceProfile, GranularVideoRequest, ViewportOrientation};
 
     let tall_html = concat!(
         r#"<html><body><main style="width: 600px; height: 1200px;">"#,
@@ -802,16 +800,22 @@ fn scrolled_and_zoomed_static_pages_record_distinct_frames_while_stationary_fram
         CaptureOutcome::Captured { frame_index: 0, .. }
     ));
     assert!(matches!(
-        recorder.capture_frame(&mut engine2, 100).expect("rec dedup 0"),
+        recorder
+            .capture_frame(&mut engine2, 100)
+            .expect("rec dedup 0"),
         CaptureOutcome::Deduplicated { frame_index: 0, .. }
     ));
     let _ = engine2.scroll_by(0.0, 240.0);
     assert!(matches!(
-        recorder.capture_frame(&mut engine2, 200).expect("rec scroll"),
+        recorder
+            .capture_frame(&mut engine2, 200)
+            .expect("rec scroll"),
         CaptureOutcome::Captured { frame_index: 1, .. }
     ));
     assert!(matches!(
-        recorder.capture_frame(&mut engine2, 300).expect("rec dedup 1"),
+        recorder
+            .capture_frame(&mut engine2, 300)
+            .expect("rec dedup 1"),
         CaptureOutcome::Deduplicated { frame_index: 1, .. }
     ));
     let _ = engine2.set_viewport_zoom(1.75);

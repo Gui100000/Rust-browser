@@ -592,7 +592,8 @@ mod gui_wgpu_e2e {
                 "WgpuHostProxy must reject oversized CPU RGBA frame {width}x{height}"
             );
 
-            let update = FrameSurfaceUpdate::cpu_rgba(vp, width, height, &bytes, Vec::new(), Some(1));
+            let update =
+                FrameSurfaceUpdate::cpu_rgba(vp, width, height, &bytes, Vec::new(), Some(1));
             assert_eq!(
                 store.apply_frame_update(&egui_ctx, &update),
                 Err(expected_err.clone()),

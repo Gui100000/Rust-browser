@@ -12,9 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use browser_core::ViewportSize;
 
-use crate::host::{
-    FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, UiHost, UiHostCommand, UiHostError,
-};
+use crate::host::{FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, UiHost, UiHostCommand, UiHostError};
 use crate::input::{AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand};
 use crate::shell::HeadlessUiShell;
 

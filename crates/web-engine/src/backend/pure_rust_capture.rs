@@ -4,9 +4,7 @@ use crate::capture::{
     CaptureError, GranularScreenshotRequest, GranularScreenshotResult, GranularVideoRequest,
     ResolvedCaptureGeometry, render_granular_screenshot_with_scroll,
 };
-use crate::recorder::{
-    CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecording,
-};
+use crate::recorder::{CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecording};
 use crate::render::CpuSoftwareRenderer;
 
 use super::{

@@ -80,7 +80,23 @@ where
             if n == 0 {
                 continue;
             }
-            let resp = handler(&String::from_utf8_lossy(&req_buf[..n]));
+            let mut resp = handler(&String::from_utf8_lossy(&req_buf[..n]));
+            // Because this test harness closes the TCP socket after a single response, advertise
+            // `Connection: close` on HTTP/1.1 responses when the handler did not specify a
+            // `Connection` header so HTTP/1.1 keep-alive clients do not race with immediate
+            // socket teardown (especially for non-idempotent POST/PUT requests).
+            if resp.starts_with(b"HTTP/1.1 ")
+                && let Some(header_end) = resp.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let head_lower = String::from_utf8_lossy(&resp[..header_end]).to_ascii_lowercase();
+                if !head_lower.contains("\r\nconnection:") {
+                    let mut patched = Vec::with_capacity(resp.len() + 19);
+                    patched.extend_from_slice(&resp[..header_end]);
+                    patched.extend_from_slice(b"\r\nConnection: close");
+                    patched.extend_from_slice(&resp[header_end..]);
+                    resp = patched;
+                }
+            }
             let _ = stream.write_all(&resp);
             let _ = stream.flush();
         }

@@ -486,16 +486,8 @@ fn configure_http_fetcher(app: BrowserApp, offline: bool) -> BrowserApp {
     }
 }
 
-#[cfg_attr(
-    not(any(
-        feature = "desktop-keyring",
-        feature = "persistence",
-        feature = "desktop-profiles"
-    )),
-    allow(unused_mut)
-)]
 fn configure_desktop_subsystems(
-    mut app: BrowserApp,
+    app: BrowserApp,
     config: &BrowserConfig,
     profile_dir: Option<&Path>,
     explicit_profile_dir: bool,
@@ -504,39 +496,36 @@ fn configure_desktop_subsystems(
     let _ = config;
 
     #[cfg(feature = "desktop-keyring")]
-    {
-        app = app
-            .with_default_os_keyring_vault()
-            .map_err(|err| format!("failed to attach desktop OS keyring vault: {err}"))?;
-    }
+    let app = app
+        .with_default_os_keyring_vault()
+        .map_err(|err| format!("failed to attach desktop OS keyring vault: {err}"))?;
 
     #[cfg(feature = "persistence")]
-    if let Some(dir) = profile_dir {
+    let app = if let Some(dir) = profile_dir {
         use browser_core::TabManager as _;
 
         ensure_profile_dir_private(dir)?;
         let audit_path = dir.join("audit.redb");
         let tabs_path = dir.join("tabs.redb");
 
-        match attach_redb_stores_with_retry(app, &audit_path, &tabs_path, explicit_profile_dir) {
-            Ok((mut wired_app, attached)) => {
-                if attached && wired_app.tabs().list_tabs().is_empty() {
-                    let startup_url = config
-                        .navigation
-                        .validate_url(&config.default_homepage)
-                        .map_or_else(|_| "about:blank".to_owned(), |v| v.into_inner());
-                    if wired_app
-                        .open_tab_without_engine_sync(&startup_url)
-                        .is_err()
-                    {
-                        let _ = wired_app.open_tab_without_engine_sync("about:blank");
-                    }
-                }
-                app = wired_app;
+        let (mut wired_app, attached) =
+            attach_redb_stores_with_retry(app, &audit_path, &tabs_path, explicit_profile_dir)?;
+        if attached && wired_app.tabs().list_tabs().is_empty() {
+            let startup_url = config
+                .navigation
+                .validate_url(&config.default_homepage)
+                .map_or_else(|_| "about:blank".to_owned(), |v| v.into_inner());
+            if wired_app
+                .open_tab_without_engine_sync(&startup_url)
+                .is_err()
+            {
+                let _ = wired_app.open_tab_without_engine_sync("about:blank");
             }
-            Err(err) => return Err(err),
         }
-    }
+        wired_app
+    } else {
+        app
+    };
 
     #[cfg(not(feature = "persistence"))]
     {

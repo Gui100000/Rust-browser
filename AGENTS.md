@@ -30,7 +30,7 @@ The Cargo workspace in [`Cargo.toml`](./Cargo.toml) (Rust 2024 edition, pinned t
 | [`crates/browser-migrator`](./crates/browser-migrator/README.md) | `browser-core` | Portable JSON bundles (`JsonPortableMigrator`), Argon2id+XChaCha20Poly1305 encrypted exports (`portable/`), Netscape HTML/CSV, zero-dep SQLite 3 B-tree reader (`sqlite_reader/`), and desktop scraping (`desktop/`, `feature = "desktop-profiles"`). `#![forbid(unsafe_code)]`; `<1,000` prod lines/module; zero prod panics; `--no-default-features` clean. |
 | [`crates/browser-ui`](./crates/browser-ui/README.md) | `browser-core` | Modularized `layout/`, `shell/`, `host/` (ADR 0004), `browsing`, `safety_prompt/`, `tab_context_ui.rs`, `translation_ui.rs`, `ai_inspector`, `action_log_ui`, `AccessKitBridge` (`0.25.2`), and opt-in `gui-wgpu` `WgpuEguiUiHost`. `#![forbid(unsafe_code)]`; `<1,000` prod lines/module; zero prod panics; default build (`default = []`) stays toolkit-free. |
 | [`crates/agent-mcp`](./crates/agent-mcp/README.md) | `browser-core`, `file-normalizer`, `web-engine` | Sans-I/O `governance_core/`, sync/async orchestrators, `multi_agent_bridge/` (chat controls, trust clamping, secret/bidi hardening), `protocol/` & `stdio_transport.rs`, `WasmiWasiSandbox`, handoff tickets, `HandoffWaitGate`, `rollback`, `session_handoff`. `#![forbid(unsafe_code)]`; `<1,000` prod lines/module; zero prod panics; enforce Zero-Token Sleep & circuit breaker. |
-| [`crates/browser-app`](./crates/browser-app/README.md) | `agent-mcp`, `browser-core`, `browser-migrator`, `browser-ui`, `file-normalizer`, `media-describer`, `web-engine` | Embeddable `BrowserApp` uniting `SharedStateOrchestrator` & `HostBridgeState`, `desktop_host`, `gui-wgpu` loop, `--mcp-stdio` CLI, WASI/terminal runners, `FileAuditSink`, TLS policy (ADR 0005). `#![forbid(unsafe_code)]`; `<1,000` prod lines/module; zero prod panics; `--no-default-features` clean. |
+| [`crates/browser-app`](./crates/browser-app/README.md) | `agent-mcp`, `browser-core`, `browser-migrator`, `browser-ui`, `file-normalizer`, `media-describer`, `web-engine` | Embeddable `BrowserApp` (`SharedStateOrchestrator` & `HostBridgeState`), `desktop_host`, `gui-wgpu`, `--mcp-stdio`, WASI/terminal, `FileAuditSink`, versioned profile persistence, Ed25519 self-updater, TLS (ADR 0005). `#![forbid(unsafe_code)]`; `<1,000` LOC/mod; zero prod panics; `--no-default-features` clean. |
 | [`crates/browser-app-ffi`](./crates/browser-app-ffi/README.md) | `browser-app`, `browser-core`, `browser-ui` | Modularized panic-safe C-ABI FFI bridge (`rlib`, `staticlib`, `cdylib`) and checked-in C99 header (`include/browser_app_ffi.h`) for Desktop, Android (`android/` APK shell), and iOS host shells. `<1,000` prod lines/module; zero prod panics; `unsafe` strictly confined to validated `extern "C"` entrypoints wrapped in `catch_unwind`; `default = []`. |
 
 ---
@@ -42,7 +42,7 @@ Every change must preserve [`deny.toml`](./deny.toml):
 - **Zero C/C++ `-sys` crates & No `wasmtime`:** Never introduce `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`, `wasmtime`, or `wasmtime-wasi`. Standardize on Pure-Rust `wasmi 2.0` for WebAssembly execution.
 - **Minimal features:** Declare workspace dependencies with `default-features = false` and opt into explicit Pure-Rust features only.
 - **Permissive licenses only:** Global allowed licenses are `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`.
-- **Isolated `MPL-2.0`:** Allowed **only** for `adblock` (behind the optional `web-engine/adblock` feature) and future `symphonia*` crates. Never widen `MPL-2.0` globally.
+- **Isolated license exceptions:** Scope `MPL-2.0` strictly to `adblock`, `cssparser`, `dtoa-short`, and the 15 active `symphonia*` crates (never widen `MPL-2.0` globally); scope `CDLA-Permissive-2.0` to `webpki-roots`; scope `OFL-1.1` / `Ubuntu-font-1.0` to `epaint_default_fonts`.
 - **Never commit `vendor_reference/`:** The 13 reference repositories are study references ignored by [`.gitignore`](./.gitignore).
 
 ---
@@ -90,6 +90,7 @@ cargo test -p browser-app-ffi --no-default-features
 cargo test --manifest-path tools/repo-tool/Cargo.toml
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```

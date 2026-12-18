@@ -97,6 +97,7 @@ tags:
 - Use **Exact Copy/Selection** with explicit **non-rendering Unicode char markers** so hidden control, bidi, or zero-width characters are visible before pasting.
 - Audit strictly segmented browser action logs (**`Human`**, **`AI Agent`**, **`Non-Agentic LLM`**) with deterministic error analysis, **partial or full deletion**, and **JSON / NDJSON export and import**.
 - Operate with **Zero-Telemetry** Pure-Rust **Desktop & Android APK / iOS C-ABI Parity**, deterministic `ErasureReceipt` clearing, and transparent in-UI **DRM** / codec / WebGPU compatibility diagnostics.
+- Persist profile data in a custom directory with **`--profile-dir <PATH>`**, and manage signed Ed25519 desktop self-updates via **`--check-update`**, **`--apply-update`**, and **`--update-channel <stable|prerelease>`**.
 ";
 
 /// Built-in `"Modern Web Guidance"` `SKILL.md` document for autonomous AI agents.
@@ -137,6 +138,7 @@ tags:
 
 ## 1. Live Transports, Triple-Mode Orchestration & Dual Tab Contexts
 - Connect over verified loopback transports: **`--mcp-stdio`** (NDJSON & Content-Length framing), **`--mcp-http <loopback-addr>`** (Streamable-HTTP MCP `2026-07-28`, DNS-rebinding `Host`/`Origin` protected), and **`--remote-debugging-port <port>`** (loopback CDP WebSocket).
+- Isolate persistent profile state with **`--profile-dir <PATH>`**, and check or apply signed Ed25519 desktop updates via **`--check-update`**, **`--apply-update`**, and **`--update-channel <stable|prerelease>`**.
 - Operate through `SharedStateOrchestrator` and 100%-parity `AsyncSharedStateOrchestrator` with seamless `Headless <-> Gui` hot-swap and typed MCP `2026-07-28` (`rmcp`) / CDP calls.
 - Respect per-tab context isolation: **`TabContextMode::DualIsolated`** is the default (read/act only in the agent context plus explicit **Human -> Agent** copied snapshots) vs. opt-in **`UnifiedShared`** mode.
 
@@ -384,6 +386,10 @@ mod tests {
         assert!(human.body.contains("Android APK / iOS C-ABI Parity"));
         assert!(human.body.contains("DRM"));
         assert!(human.body.contains("Zero-Telemetry"));
+        assert!(human.body.contains("--profile-dir"));
+        assert!(human.body.contains("--check-update"));
+        assert!(human.body.contains("--apply-update"));
+        assert!(human.body.contains("--update-channel"));
 
         let agent = builtin_modern_web_guidance_skill(SkillAudienceProfile::AiAgent)
             .expect("agent profile parses");
@@ -414,6 +420,10 @@ mod tests {
         assert!(agent.body.contains("--mcp-http <loopback-addr>"));
         assert!(agent.body.contains("Streamable-HTTP MCP `2026-07-28`"));
         assert!(agent.body.contains("--remote-debugging-port <port>"));
+        assert!(agent.body.contains("--profile-dir"));
+        assert!(agent.body.contains("--check-update"));
+        assert!(agent.body.contains("--apply-update"));
+        assert!(agent.body.contains("--update-channel"));
         assert!(agent.body.contains("SharedStateOrchestrator"));
         assert!(agent.body.contains("AsyncSharedStateOrchestrator"));
         assert!(agent.body.contains("TabContextMode::DualIsolated"));

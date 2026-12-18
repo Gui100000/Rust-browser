@@ -568,8 +568,18 @@ fn prepare_agent_copy_payload_rejects_parent_traversal_and_symlinks() {
     );
     assert!(!traversal_dir.exists());
 
+    // Embedded NUL byte in export_dir must be rejected.
+    let nul_dir = temp.path().join("bad\0exact_copy");
+    let nul_res = prepare_agent_copy_payload(doc.clone(), &nul_dir, &cfg);
+    assert!(
+        nul_res.is_err(),
+        "export_dir containing embedded NUL byte must be rejected"
+    );
+
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt as _;
+
         // Symlink export_dir must be rejected.
         let outside = TempExportDir::new("exact_copy_symlink_dir_target");
         fs::create_dir_all(temp.path()).expect("create temp dir");
@@ -586,23 +596,111 @@ fn prepare_agent_copy_payload_rejects_parent_traversal_and_symlinks() {
             0
         );
 
-        // Pre-existing symlink at raw artifact target must be rejected before fs::write.
-        let safe_dir = temp.path().join("safe_export");
-        std::fs::create_dir_all(&safe_dir).expect("create safe_dir");
-        let victim_file = outside.path().join("victim.txt");
-        std::fs::write(&victim_file, b"original-untouched").expect("write victim");
-        let short_hash = &doc.stats.sha256[..16];
-        let raw_link = safe_dir.join(format!("sec_{short_hash}_raw.txt"));
-        std::os::unix::fs::symlink(&victim_file, &raw_link).expect("create raw artifact symlink");
-
-        let symlink_artifact_res = prepare_agent_copy_payload(doc, &safe_dir, &cfg);
+        // Symlinked ancestor directory must be rejected without creating anything in outside.
+        let nested_under_link = link_dir.join("nested_child");
+        let symlink_ancestor_res =
+            prepare_agent_copy_payload(doc.clone(), &nested_under_link, &cfg);
         assert!(
-            symlink_artifact_res.is_err(),
-            "symlink artifact path must be rejected before fs::write"
+            symlink_ancestor_res.is_err(),
+            "export_dir under symlinked ancestor must be rejected"
         );
         assert_eq!(
-            std::fs::read_to_string(&victim_file).expect("read victim"),
+            std::fs::read_dir(outside.path()).expect("read dir").count(),
+            0
+        );
+
+        // Pre-existing symlink at raw artifact target must be rejected before writing.
+        let safe_raw_dir = temp.path().join("safe_export_raw");
+        std::fs::create_dir_all(&safe_raw_dir).expect("create safe_raw_dir");
+        let raw_victim = outside.path().join("victim_raw.txt");
+        std::fs::write(&raw_victim, b"original-untouched").expect("write raw victim");
+        let short_hash = &doc.stats.sha256[..16];
+        let raw_link = safe_raw_dir.join(format!("sec_{short_hash}_raw.txt"));
+        std::os::unix::fs::symlink(&raw_victim, &raw_link).expect("create raw artifact symlink");
+
+        let symlink_raw_res = prepare_agent_copy_payload(doc.clone(), &safe_raw_dir, &cfg);
+        assert!(
+            symlink_raw_res.is_err(),
+            "symlink raw artifact path must be rejected"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&raw_victim).expect("read raw victim"),
             "original-untouched"
         );
+
+        // Pre-existing symlink at marked artifact target must be rejected before writing.
+        let safe_marked_dir = temp.path().join("safe_export_marked");
+        std::fs::create_dir_all(&safe_marked_dir).expect("create safe_marked_dir");
+        let marked_victim = outside.path().join("victim_marked.txt");
+        std::fs::write(&marked_victim, b"marked-untouched").expect("write marked victim");
+        let marked_link = safe_marked_dir.join(format!("sec_{short_hash}_marked.txt"));
+        std::os::unix::fs::symlink(&marked_victim, &marked_link)
+            .expect("create marked artifact symlink");
+
+        let symlink_marked_res = prepare_agent_copy_payload(doc.clone(), &safe_marked_dir, &cfg);
+        assert!(
+            symlink_marked_res.is_err(),
+            "symlink marked artifact path must be rejected"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marked_victim).expect("read marked victim"),
+            "marked-untouched"
+        );
+
+        // Pre-existing symlink at metadata artifact target must be rejected before writing.
+        let safe_meta_dir = temp.path().join("safe_export_meta");
+        std::fs::create_dir_all(&safe_meta_dir).expect("create safe_meta_dir");
+        let meta_victim = outside.path().join("victim_meta.json");
+        std::fs::write(&meta_victim, b"meta-untouched").expect("write meta victim");
+        let meta_link = safe_meta_dir.join(format!("sec_{short_hash}_meta.json"));
+        std::os::unix::fs::symlink(&meta_victim, &meta_link).expect("create meta artifact symlink");
+
+        let symlink_meta_res = prepare_agent_copy_payload(doc.clone(), &safe_meta_dir, &cfg);
+        assert!(
+            symlink_meta_res.is_err(),
+            "symlink metadata artifact path must be rejected"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&meta_victim).expect("read meta victim"),
+            "meta-untouched"
+        );
+
+        // Clean export must enforce owner-only 0o700 on export_dir and 0o600 on all artifacts.
+        let private_dir = temp.path().join("private_export_modes");
+        let payload =
+            prepare_agent_copy_payload(doc, &private_dir, &cfg).expect("clean export should work");
+        let AgentCopyPayload::ExportedArtifact(artifact) = payload else {
+            panic!("expected ExportedArtifact for payload exceeding max_inline_chars");
+        };
+        let dir_mode = std::fs::symlink_metadata(&private_dir)
+            .expect("stat export_dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "export_dir must have owner-only 0o700 mode, got {dir_mode:#o}"
+        );
+        let marked_path = artifact
+            .marked_artifact_path
+            .as_ref()
+            .expect("marked artifact path");
+        for artifact_path in [
+            &artifact.raw_artifact_path,
+            marked_path,
+            &artifact.metadata_artifact_path,
+        ] {
+            let file_mode = std::fs::symlink_metadata(artifact_path)
+                .expect("stat exported artifact")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                file_mode,
+                0o600,
+                "artifact '{}' must have owner-only 0o600 mode, got {file_mode:#o}",
+                artifact_path.display()
+            );
+        }
     }
 }

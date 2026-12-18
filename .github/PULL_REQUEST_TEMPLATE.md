@@ -4,10 +4,13 @@
 
 ## Related Issues
 
-<!-- Link related issues, e.g., Closes #123 -->
+Closes #
+
+<!-- Use Closes #123, Fixes #123, or Resolves #123 to auto-link tracked issues and update triage labels. Remove if not applicable. -->
 
 ## Checklist
 
+- [ ] **Issue Linkage:** Linked any tracked issue using `Closes #N`, `Fixes #N`, or `Resolves #N` (or confirmed no tracked issue applies).
 - [ ] **100% Pure Rust Compliance:** No C/C++ `-sys` crates or FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`) introduced.
 - [ ] **License & `deny.toml` Governance:** Dependencies use `default-features = false` where applicable and satisfy `deny.toml` permissive license rules (`MIT`/`Apache-2.0`/etc.).
 - [ ] **Cross-Device Portability:** `--no-default-features` checks pass for `browser-migrator`, `web-engine`, `file-normalizer`, and `browser-app`.

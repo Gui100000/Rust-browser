@@ -23,13 +23,14 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 | `android-tests` | `Android JNI & Kotlin Unit Tests` | Runs Android JNI C sanitizer tests, Gradle Kotlin JUnit tests (`testDebugUnitTest`), and `androidTest` compilation (`compileDebugAndroidTestKotlin`) |
 | `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds only when all 10 upstream CI jobs report `success` |
 
-### 2. `pr-automation.yml` — PR Labeling, Milestone Assignment, Hygiene & Auto-Merge
-Triggers on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `ready_for_review`).
+### 2. `pr-automation.yml` — PR Labeling, Milestone Assignment, Hygiene, Auto-Merge & Branch Cleanup
+Triggers on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `ready_for_review`, `closed`). Pre-merge jobs (`label`, `milestone`, `hygiene`, `auto-merge`) are guarded with `github.event.action != 'closed'`.
 
 - **Auto-Label PR:** Applies labels based on `.github/labeler.yml` matching all 9 workspace crates (`browser-core`, `web-engine`, `file-normalizer`, `agent-mcp`, `browser-migrator`, `media-describer`, `browser-ui`, `browser-app`, `browser-app-ffi`) plus `ci`, `docs`, and `dependencies`.
-- **Auto-Assign Active Milestone:** For same-repository pull requests with no milestone assigned, checks out static `refs/heads/main` to read `version` from `.github/prerelease-manifest.json`, verifies `v<version>` has `state: "open"` in `.github/milestones.yml`, resolves the matching open GitHub milestone via `GITHUB_TOKEN` (`issues: write`, `pull-requests: write`), and assigns it idempotently. Existing maintainer-assigned milestones (such as `v0.1.0` or `v0.2.0`) are preserved untouched with a skip notice, and fork PRs or missing/closed milestones skip cleanly without failing.
+- **Auto-Assign Active Milestone:** For same-repo PRs with no milestone, checks out `refs/heads/main`, reads `version` from `.github/prerelease-manifest.json`, checks `v<version>` is `open` in `.github/milestones.yml`, and assigns it idempotently via `GITHUB_TOKEN`. Existing milestones are preserved untouched; fork PRs and missing/closed milestones skip cleanly.
 - **PR Hygiene & Pure-Rust Check:** Ensures PRs have a descriptive title (at least 5 characters, no `WIP`/`TODO` prefix on non-draft PRs) and a non-empty description. When `Cargo.toml`, `Cargo.lock`, or `deny.toml` is modified, posts a single idempotent Pure-Rust & license governance checklist reminder.
-- **Auto-Merge Readiness:** Runs `gh pr merge --auto --squash` on non-draft same-repo PRs labeled `auto-merge` or authored by `@Gui100000`, `google-labs-stitch[bot]`, `dependabot[bot]`, `renovate[bot]`, or `github-actions[bot]`. Before enabling auto-merge, it inspects `mergeStateStatus`: when `BLOCKED`, `UNSTABLE`, or `BEHIND` (branch protection is gating the merge), it safely enables auto-merge; when `CLEAN` (e.g., branch protection required status checks are not yet configured on `main`), it verifies that all `ci.yml` check runs on the head commit have already completed with `success` before merging, otherwise logging a `::notice::` and exiting cleanly without merging prematurely. If repository-level auto-merge is not yet enabled, the workflow also logs a notice and exits cleanly without failing.
+- **Auto-Merge Readiness:** Runs `gh pr merge --auto --squash --delete-branch` on non-draft same-repo PRs labeled `auto-merge` or authored by `@Gui100000`, `google-labs-stitch[bot]`, `dependabot[bot]`, `renovate[bot]`, or `github-actions[bot]`. Inspects `mergeStateStatus`: enables auto-merge on `BLOCKED`/`UNSTABLE`/`BEHIND`; on `CLEAN`, verifies all `ci.yml` check runs succeeded before merging; exits cleanly if repo auto-merge is disabled.
+- **Cleanup Merged PR Branch (`cleanup-merged-branch`):** Runs on `closed` when `merged == true` for same-repo PRs (`timeout-minutes: 10`, `contents: write`, `pull-requests: read`, SHA-pinned `actions/github-script@v9`). Skips `main`, the base branch, protected branches, `release/*`, `gh-pages`, `stitch/pr-assets`, and branches referenced by open PRs. Deletes `heads/<branch>` idempotently (`404`/`422` missing-ref treated as success).
 
 ### 3. `pr-recovery.yml` — On-Demand PR Recovery
 Triggered manually via **Actions -> PR Recovery -> Run workflow** (`workflow_dispatch`).
@@ -37,7 +38,7 @@ Triggered manually via **Actions -> PR Recovery -> Run workflow** (`workflow_dis
 | Input | Description |
 | --- | --- |
 | `pr_number` | Pull Request number to act upon (integer). |
-| `action` | One of `reopen`, `update-branch`, `add-label`, or `enable-auto-merge`. |
+| `action` | One of `reopen`, `update-branch`, `add-label`, or `enable-auto-merge` (passes `--delete-branch`). |
 | `label` | Label name to apply when `action` is `add-label` (defaults to `auto-merge`). |
 
 - **Canonical Label Preservation (`add-label`):** Checks case-insensitively whether the requested label already exists on the repository and applies existing labels directly with `gh pr edit` without modifying their metadata. Only when a label is missing does the workflow check out the repository with `actions/checkout@v7`, read its canonical color and description from `.github/labels.yml`, and create it without `--force` (falling back to creating without `--force` if not listed in `.github/labels.yml`).
@@ -139,6 +140,17 @@ Triggers on `pull_request` (`closed`) targeting `main` when `merged == true` and
 - Always runs `alignment-audit.yml`, `docs.yml`, and `ci.yml` against `merge_commit_sha`.
 - Conditionally invokes `repo-metadata-sync.yml`, `devcontainer-ci.yml`, `wiki-sync.yml`, and `labels-and-milestones.yml` only when their watched paths changed on the merged PR.
 
+### 15. `branch-cleanup.yml` — Automated Stale Merged Branch Sweeper
+Triggers on a daily `schedule` (`17 4 * * *`) and manual `workflow_dispatch` with top-level `contents: read`, job-level `contents: write` + `pull-requests: read`, `concurrency` (`cancel-in-progress: false`), `timeout-minutes: 15`, and SHA-pinned `actions/checkout@v7` + `actions/github-script@v9` (using only `GITHUB_TOKEN`).
+
+| Input (`workflow_dispatch`) | Type | Default | Description |
+| --- | --- | --- | --- |
+| `dry_run` | `boolean` | `true` | Preview verified merged stale branches in `$GITHUB_STEP_SUMMARY` without deleting them. Scheduled runs execute with `dry_run=false`. |
+| `min_age_hours` | `number` | `24` | Minimum hours since a branch's tip commit before it becomes eligible for deletion. |
+
+- **Strict Safety Rules:** Never deletes `main`, Git tags (`refs/tags/*`), protected branches, `release/*`, `gh-pages`, `stitch/pr-assets`, or any branch referenced as head or base by an open PR. Never deletes by commit subject match alone.
+- **Verification & Reporting:** Deletes a non-main same-repo branch only when a closed merged PR matches both its name and tip SHA, or `git merge-base --is-ancestor` confirms strict ancestry in `origin/main`. Writes a Markdown summary of scanned, deleted/eligible, and skipped branches (with reasons) to `$GITHUB_STEP_SUMMARY`.
+
 ---
 
 ## Repository Hygiene & Community Health Files
@@ -162,9 +174,9 @@ Triggers on `pull_request` (`closed`) targeting `main` when `merged == true` and
 
 To unlock full PR automation, auto-merge, and rustdoc publishing, the repository owner (`@Gui100000`) should enable these settings once in the GitHub UI:
 
-1. **Enable Auto-Merge:**
+1. **Enable Auto-Merge & Native Head Branch Deletion (Defense-in-Depth):**
    - Navigate to **Settings -> General -> Pull Requests**
-   - Check **Allow auto-merge** (and optionally **Automatically delete head branches**).
+   - Check **Allow auto-merge** and **Automatically delete head branches** (recommended as defense-in-depth alongside `pr-automation.yml` `--delete-branch` / `cleanup-merged-branch` and `branch-cleanup.yml`; all three layers are idempotent).
 2. **Grant GitHub Actions Workflow Permissions:**
    - Navigate to **Settings -> Actions -> General -> Workflow permissions**
    - Select **Read and write permissions**

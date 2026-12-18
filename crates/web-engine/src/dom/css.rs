@@ -436,29 +436,34 @@ pub(super) fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
 }
 
 /// Splits a declaration value into `(clean_value, is_important)` by stripping a trailing
-/// `!important` annotation (case-insensitive, allowing whitespace between `!` and `important`).
+/// `!important` annotation (case-insensitive, allowing whitespace between `!` and `important`)
+/// without heap allocation.
 pub(super) fn split_important_value(value: &str) -> (&str, bool) {
     let trimmed = value.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(prefix) = lower.strip_suffix("important") {
-        let before_important = prefix.trim_end();
-        if let Some(before_bang) = before_important.strip_suffix('!') {
-            let cut = before_bang.len();
-            return (trimmed[..cut].trim_end(), true);
-        }
+    let bytes = trimmed.as_bytes();
+    const IMPORTANT: &[u8] = b"important";
+    if let Some(tail_start) = bytes.len().checked_sub(IMPORTANT.len())
+        && bytes
+            .get(tail_start..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(IMPORTANT))
+        && let Some(prefix) = trimmed.get(..tail_start)
+        && let Some(before_bang) = prefix.trim_end().strip_suffix('!')
+    {
+        return (before_bang.trim_end(), true);
     }
     (trimmed, false)
 }
 
+/// Applies an already-trimmed CSS declaration value (with any trailing `!important` already
+/// stripped by [`split_important_value`]) onto `style`.
 pub(super) fn apply_css_declaration(
     prop: &str,
-    value: &str,
+    val: &str,
     style: &mut ComputedStyle,
     parent_font_size_px: f32,
     root_font_size_px: f32,
     parent_font_weight: u16,
 ) {
-    let (val, _) = split_important_value(value);
     match prop {
         "display" => {
             if let Some(d) = CssDisplay::parse(val) {
@@ -1200,4 +1205,43 @@ pub(super) fn strip_css_comments(css: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_important_value;
+
+    #[test]
+    fn split_important_value_handles_mixed_case_spaces_non_ascii_and_normal_values() {
+        assert_eq!(split_important_value("red !important"), ("red", true));
+        assert_eq!(split_important_value("red!important"), ("red", true));
+        assert_eq!(
+            split_important_value("  blue  !IMPORTANT  "),
+            ("blue", true)
+        );
+        assert_eq!(
+            split_important_value("1px solid #fff !   ImPoRtAnT"),
+            ("1px solid #fff", true)
+        );
+        assert_eq!(
+            split_important_value("\"café\" !IMPORTANT"),
+            ("\"café\"", true)
+        );
+        assert_eq!(
+            split_important_value("\"日本語 !important\" !  important "),
+            ("\"日本語 !important\"", true)
+        );
+        assert_eq!(split_important_value("!important"), ("", true));
+        assert_eq!(split_important_value("  !  IMPORTANT  "), ("", true));
+
+        assert_eq!(split_important_value("red"), ("red", false));
+        assert_eq!(split_important_value("  café  "), ("café", false));
+        assert_eq!(split_important_value("important"), ("important", false));
+        assert_eq!(split_important_value("unimportant"), ("unimportant", false));
+        assert_eq!(
+            split_important_value("red !important!"),
+            ("red !important!", false)
+        );
+        assert_eq!(split_important_value(""), ("", false));
+    }
 }

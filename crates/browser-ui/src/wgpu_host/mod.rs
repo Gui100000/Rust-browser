@@ -28,6 +28,8 @@ pub(crate) mod media_and_metadata;
 pub(crate) mod mode_chrome;
 /// Thread-safe [`WgpuHostProxy`] and single-use `winit 0.30` desktop event-loop runner.
 pub mod runner;
+/// Desktop safety prompt modal and bottom status bar rendering.
+pub(crate) mod safety_prompt;
 /// Settings drawer sections for pre-authorization grants, clear browsing data, and background detach.
 pub(crate) mod settings_privacy;
 /// Right-hand collapsible Dual/Secondary Per-Tab Context controls drawer.

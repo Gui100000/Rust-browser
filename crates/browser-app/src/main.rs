@@ -1,13 +1,15 @@
 //! Thin desktop CLI entrypoint for `Gui100000/Rust-browser`.
 //!
 //! Initializes [`browser_app::BrowserApp`] in [`browser_core::ExecutionMode::Gui`] by default,
-//! or in [`browser_core::ExecutionMode::Headless`] when `--headless` is passed, and prints a
-//! structured initialization summary.
+//! or in [`browser_core::ExecutionMode::Headless`] when `--headless` is passed (or when live
+//! transport flags are passed without an explicit `--gui`), and prints a structured
+//! initialization summary.
 //!
-//! When `--mcp-stdio` is passed, initializes [`browser_app::BrowserApp`] in
-//! [`browser_core::ExecutionMode::Headless`] and serves JSON-RPC 2.0 / MCP `2026-07-28`
-//! requests over `stdin`/`stdout` backed by the live orchestrator while routing all startup
-//! and diagnostic messages strictly to `stderr`.
+//! Live loopback transports (`--mcp-stdio`, `--mcp-http`, `--remote-debugging-port`) can be
+//! combined freely with each other and with `--gui`, sharing a single
+//! [`browser_app::BrowserAppSession`] so `RedbTabManager`, `OsKeyringVault`, and live GUI state
+//! stay synchronized in one process. When `--mcp-stdio` is active, all startup and diagnostic
+//! messages are routed strictly to `stderr`.
 //!
 //! When compiled with `--features gui-wgpu` on desktop platforms and launched in
 //! [`browser_core::ExecutionMode::Gui`], constructs a persistent main-thread
@@ -21,29 +23,35 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod profile_bootstrap;
 mod updater;
 
 use std::env;
-use std::fs;
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "updater")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
-#[cfg(feature = "persistence")]
-use std::thread;
-#[cfg(feature = "persistence")]
-use std::time::Duration;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+use std::sync::Arc;
 
 use agent_mcp::JsonRpcFraming;
-#[cfg(feature = "desktop-profiles")]
-use browser_app::DesktopTerminalRunnerConfig;
 use browser_app::{
-    AppHostTarget, BrowserApp, DEFAULT_DESKTOP_STARTUP_URL, default_cdp_server_config,
-    default_mcp_http_config, default_mcp_stdio_config, parse_loopback_socket_addr,
-    parse_mcp_framing, parse_remote_debugging_port,
+    AppHostTarget, BrowserApp, default_cdp_server_config, default_mcp_http_config,
+    default_mcp_stdio_config, parse_loopback_socket_addr, parse_mcp_framing,
+    parse_remote_debugging_port, parse_transport_trust_ceiling,
 };
-use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
+use browser_core::{BrowserConfig, ExecutionMode, TrustLevel, ViewportSize};
 use browser_ui::LayoutMode;
+use profile_bootstrap::{
+    apply_cli_terminal_workdir, configure_desktop_subsystems, configure_http_fetcher,
+    resolve_desktop_startup_homepage, resolve_profile_dir, sanitize_cli_diagnostic_token,
+    validate_profile_dir_arg, validate_profile_dir_path, validate_terminal_workdir_arg,
+};
 use updater::CliUpdateChannel;
 
 const CLI_USAGE: &str = "\
@@ -55,10 +63,11 @@ Options:
   --offline                          Disable live HTTP/HTTPS fetching and use offline fallback pages
   --dry-run                          Initialize BrowserApp without entering GUI or transport server loops
   --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, and audit.redb (requires persistence)
-  --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (Headless)
+  --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (combinable with --gui, --mcp-http, and --remote-debugging-port)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
   --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787)
   --remote-debugging-port <PORT>     Serve loopback CDP discovery & WebSocket on 127.0.0.1:<PORT> (1..=65535)
+  --transport-trust-ceiling <LEVEL>  Opt-in wire transport trust ceiling: untrusted (default), external, user-direct
   --js-worker                        Run the isolated Pure-Rust boa_engine JS worker loop over stdin/stdout
   --terminal-workdir <PATH>          Opt-in desktop HITL terminal allowlisted working directory (requires desktop-profiles)
   --check-update                     Check for a signed update manifest on the selected channel (requires updater,net)
@@ -91,146 +100,12 @@ const fn format_layout_mode(mode: LayoutMode) -> &'static str {
     }
 }
 
-const fn is_bidi_or_control_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
-}
-
-fn sanitize_cli_diagnostic_token(raw: &str) -> String {
-    raw.chars()
-        .filter(|&ch| !is_bidi_or_control_char(ch))
-        .take(128)
-        .collect()
-}
-
-fn validate_terminal_workdir_arg(raw: &str) -> Result<PathBuf, String> {
-    if raw.trim().is_empty() {
-        return Err(
-            "missing value for --terminal-workdir; expected an existing directory path".to_owned(),
-        );
+fn emit_status_line(use_stderr: bool, line: &str) {
+    if use_stderr {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
     }
-    if raw.chars().any(is_bidi_or_control_char) {
-        return Err(
-            "invalid --terminal-workdir; control and bidirectional override characters are not permitted"
-                .to_owned(),
-        );
-    }
-    let path = PathBuf::from(raw);
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(
-            "invalid --terminal-workdir; parent directory traversal ('..') is not permitted"
-                .to_owned(),
-        );
-    }
-    Ok(path)
-}
-
-fn validate_profile_dir_arg(raw: &str) -> Result<PathBuf, String> {
-    if raw.trim().is_empty() {
-        return Err("missing value for --profile-dir; expected a directory path".to_owned());
-    }
-    if raw.chars().any(is_bidi_or_control_char) {
-        return Err(
-            "invalid --profile-dir; control and bidirectional override characters are not permitted"
-                .to_owned(),
-        );
-    }
-    let path = PathBuf::from(raw);
-    validate_profile_dir_path(&path)?;
-    Ok(path)
-}
-
-fn validate_profile_dir_path(path: &Path) -> Result<(), String> {
-    if path.as_os_str().is_empty() {
-        return Err("profile directory path must not be empty".to_owned());
-    }
-    if path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err("profile directory path must not contain NUL bytes".to_owned());
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(
-            "invalid --profile-dir; parent directory traversal ('..') is not permitted".to_owned(),
-        );
-    }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err("invalid --profile-dir; symbolic links are not permitted".to_owned());
-        }
-        if !meta.is_dir() {
-            return Err(format!(
-                "invalid --profile-dir '{}'; path exists and is not a directory",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Resolves the stable OS profile directory using Pure-Rust `std::env::var_os` rules
-/// (`XDG_CONFIG_HOME`/`XDG_DATA_HOME` on Linux, `Library/Application Support` on macOS,
-/// `APPDATA`/`LOCALAPPDATA` on Windows), or validates an explicit `--profile-dir` override.
-fn resolve_profile_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit {
-        validate_profile_dir_path(path)?;
-        return Ok(path.to_path_buf());
-    }
-
-    const APP_DIR_NAME: &str = "rust-browser";
-
-    #[cfg(target_os = "macos")]
-    let resolved = env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join(APP_DIR_NAME)
-        })
-        .ok_or_else(|| "unable to resolve macOS profile directory: HOME is not set".to_owned())?;
-
-    #[cfg(target_os = "windows")]
-    let resolved = env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()))
-        .map(|base| PathBuf::from(base).join(APP_DIR_NAME))
-        .ok_or_else(|| {
-            "unable to resolve Windows profile directory: APPDATA and LOCALAPPDATA are not set"
-                .to_owned()
-        })?;
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let resolved = env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        })
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".config"))
-        })
-        .map(|base| base.join(APP_DIR_NAME))
-        .ok_or_else(|| {
-            "unable to resolve Linux profile directory: XDG_CONFIG_HOME, XDG_DATA_HOME, and HOME are not set"
-                .to_owned()
-        })?;
-
-    validate_profile_dir_path(&resolved)?;
-    Ok(resolved)
 }
 
 /// Parsed CLI options for the desktop `browser-app` binary.
@@ -251,6 +126,7 @@ struct CliOptions {
     mcp_framing: JsonRpcFraming,
     mcp_http: Option<SocketAddr>,
     remote_debugging_port: Option<u16>,
+    transport_trust_ceiling: Option<TrustLevel>,
     js_worker: bool,
     terminal_workdir: Option<PathBuf>,
 }
@@ -276,6 +152,7 @@ impl CliOptions {
         let mut mcp_framing = JsonRpcFraming::AutoDetect;
         let mut mcp_http: Option<SocketAddr> = None;
         let mut remote_debugging_port: Option<u16> = None;
+        let mut transport_trust_ceiling: Option<TrustLevel> = None;
         let mut js_worker = false;
         let mut terminal_workdir: Option<PathBuf> = None;
 
@@ -292,6 +169,10 @@ impl CliOptions {
             }
             if let Some(value) = text.strip_prefix("--remote-debugging-port=") {
                 remote_debugging_port = Some(parse_remote_debugging_port(value)?);
+                continue;
+            }
+            if let Some(value) = text.strip_prefix("--transport-trust-ceiling=") {
+                transport_trust_ceiling = Some(parse_transport_trust_ceiling(value)?);
                 continue;
             }
             if let Some(value) = text.strip_prefix("--terminal-workdir=") {
@@ -368,6 +249,15 @@ impl CliOptions {
                     };
                     remote_debugging_port = Some(parse_remote_debugging_port(next.as_ref())?);
                 }
+                "--transport-trust-ceiling" => {
+                    let Some(next) = iter.next() else {
+                        return Err(
+                            "missing value for --transport-trust-ceiling; expected one of: untrusted, external, user-direct"
+                                .to_owned(),
+                        );
+                    };
+                    transport_trust_ceiling = Some(parse_transport_trust_ceiling(next.as_ref())?);
+                }
                 "--terminal-workdir" => {
                     let Some(next) = iter.next() else {
                         return Err(
@@ -386,13 +276,6 @@ impl CliOptions {
             }
         }
 
-        if mcp_stdio && (mcp_http.is_some() || remote_debugging_port.is_some()) {
-            return Err(
-                "--mcp-stdio cannot be combined with --mcp-http or --remote-debugging-port"
-                    .to_owned(),
-            );
-        }
-
         if js_worker && (mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some()) {
             return Err(
                 "--js-worker cannot be combined with --mcp-stdio, --mcp-http, or --remote-debugging-port"
@@ -400,7 +283,7 @@ impl CliOptions {
             );
         }
 
-        if mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some() {
+        if !mode_explicit && (mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some()) {
             mode = ExecutionMode::Headless;
             mode_explicit = true;
         }
@@ -421,226 +304,11 @@ impl CliOptions {
             mcp_framing,
             mcp_http,
             remote_debugging_port,
+            transport_trust_ceiling,
             js_worker,
             terminal_workdir,
         })
     }
-}
-
-fn apply_cli_terminal_workdir(
-    app: BrowserApp,
-    terminal_workdir: Option<&Path>,
-) -> Result<BrowserApp, String> {
-    let Some(workdir) = terminal_workdir else {
-        return Ok(app);
-    };
-
-    #[cfg(feature = "desktop-profiles")]
-    {
-        app.with_desktop_os_terminal_runner(DesktopTerminalRunnerConfig::with_working_dir(workdir))
-            .map_err(|err| {
-                format!(
-                    "failed to configure --terminal-workdir `{}`: {err}",
-                    workdir.display()
-                )
-            })
-    }
-
-    #[cfg(not(feature = "desktop-profiles"))]
-    {
-        let _ = (app, workdir);
-        Err(
-            "--terminal-workdir requires the `desktop-profiles` Cargo feature; desktop OS terminal execution is disabled in this build"
-                .to_owned(),
-        )
-    }
-}
-
-/// Resolves the initial desktop startup homepage: fresh online desktop profiles default to
-/// [`DEFAULT_DESKTOP_STARTUP_URL`] (`https://www.google.com`), while `--offline` launches and
-/// profiles with an existing `config.toml` preserve their configured homepage (including
-/// `about:blank`).
-fn resolve_desktop_startup_homepage(
-    config: &mut BrowserConfig,
-    config_file_existed: bool,
-    offline: bool,
-) {
-    if !offline && !config_file_existed && config.default_homepage == "about:blank" {
-        config.default_homepage = DEFAULT_DESKTOP_STARTUP_URL.to_owned();
-    }
-}
-
-fn configure_http_fetcher(app: BrowserApp, offline: bool) -> BrowserApp {
-    if offline {
-        return app;
-    }
-
-    #[cfg(feature = "net")]
-    {
-        app.with_live_http_fetcher()
-    }
-
-    #[cfg(not(feature = "net"))]
-    {
-        app
-    }
-}
-
-fn configure_desktop_subsystems(
-    app: BrowserApp,
-    config: &BrowserConfig,
-    profile_dir: Option<&Path>,
-    explicit_profile_dir: bool,
-) -> Result<BrowserApp, String> {
-    #[cfg(not(feature = "persistence"))]
-    let _ = config;
-
-    #[cfg(feature = "desktop-keyring")]
-    let app = app
-        .with_default_os_keyring_vault()
-        .map_err(|err| format!("failed to attach desktop OS keyring vault: {err}"))?;
-
-    #[cfg(feature = "persistence")]
-    let app = if let Some(dir) = profile_dir {
-        use browser_core::TabManager as _;
-
-        ensure_profile_dir_private(dir)?;
-        let audit_path = dir.join("audit.redb");
-        let tabs_path = dir.join("tabs.redb");
-
-        let (mut wired_app, attached) =
-            attach_redb_stores_with_retry(app, &audit_path, &tabs_path, explicit_profile_dir)?;
-        if attached && wired_app.tabs().list_tabs().is_empty() {
-            let startup_url = config
-                .navigation
-                .validate_url(&config.default_homepage)
-                .map_or_else(|_| "about:blank".to_owned(), |v| v.into_inner());
-            if wired_app
-                .open_tab_without_engine_sync(&startup_url)
-                .is_err()
-            {
-                let _ = wired_app.open_tab_without_engine_sync("about:blank");
-            }
-        }
-        wired_app
-    } else {
-        app
-    };
-
-    #[cfg(not(feature = "persistence"))]
-    {
-        if explicit_profile_dir {
-            return Err(
-                "--profile-dir requires the `persistence` Cargo feature for durable tabs.redb and audit.redb storage; rebuild with `--features persistence` (or default features)"
-                    .to_owned(),
-            );
-        }
-        if profile_dir.is_some() {
-            eprintln!(
-                "Rust-browser warning: durable tab and audit persistence (tabs.redb, audit.redb) is disabled because this build was compiled without the `persistence` feature. \
-                 Rebuild with `--features persistence` (or default features) to persist tabs and audit logs."
-            );
-        }
-    }
-
-    Ok(app)
-}
-
-#[cfg(feature = "persistence")]
-fn ensure_profile_dir_private(dir: &Path) -> Result<(), String> {
-    browser_core::secure_fs::ensure_private_dir(dir, "profile directory")
-        .map_err(|err| err.to_string())
-}
-
-#[cfg(feature = "persistence")]
-fn is_redb_lock_contention(err: &browser_core::CoreError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("already open")
-        || msg.contains("locked")
-        || msg.contains("sharing violation")
-        || msg.contains("cannot access the file")
-}
-
-#[cfg(feature = "persistence")]
-fn attach_redb_stores_with_retry(
-    mut app: BrowserApp,
-    audit_path: &Path,
-    tabs_path: &Path,
-    explicit_profile_dir: bool,
-) -> Result<(BrowserApp, bool), String> {
-    if explicit_profile_dir {
-        let audit_sink = browser_core::RedbAuditSink::open(audit_path).map_err(|err| {
-            format!(
-                "failed to open profile audit store '{}': {err}",
-                audit_path.display()
-            )
-        })?;
-        app = app.with_audit_sink(Box::new(audit_sink));
-        app = app
-            .with_redb_tab_manager(tabs_path, "desktop-profile")
-            .map_err(|err| {
-                format!(
-                    "failed to open profile tab store '{}': {err}",
-                    tabs_path.display()
-                )
-            })?;
-        return Ok((app, true));
-    }
-
-    const MAX_ATTEMPTS: usize = 5;
-    for attempt in 0..MAX_ATTEMPTS {
-        match browser_core::RedbAuditSink::open(audit_path) {
-            Ok(audit_sink) => {
-                app = app.with_audit_sink(Box::new(audit_sink));
-                break;
-            }
-            Err(err) if is_redb_lock_contention(&err) => {
-                if attempt + 1 < MAX_ATTEMPTS {
-                    thread::sleep(Duration::from_millis(25));
-                    continue;
-                }
-                eprintln!(
-                    "Rust-browser notice: profile audit store '{}' is locked by another instance; continuing with in-memory stores",
-                    audit_path.display()
-                );
-                return Ok((app, false));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "failed to open profile audit store '{}': {err}",
-                    audit_path.display()
-                ));
-            }
-        }
-    }
-
-    for attempt in 0..MAX_ATTEMPTS {
-        match browser_core::RedbTabManager::open(tabs_path, "desktop-profile") {
-            Ok(manager) => {
-                app = app.with_attached_redb_tab_manager(manager);
-                return Ok((app, true));
-            }
-            Err(err) if is_redb_lock_contention(&err) => {
-                if attempt + 1 < MAX_ATTEMPTS {
-                    thread::sleep(Duration::from_millis(25));
-                    continue;
-                }
-                eprintln!(
-                    "Rust-browser notice: profile tab store '{}' is locked by another instance; continuing with in-memory tab manager",
-                    tabs_path.display()
-                );
-                return Ok((app, false));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "failed to open profile tab store '{}': {err}",
-                    tabs_path.display()
-                ));
-            }
-        }
-    }
-
-    Ok((app, false))
 }
 
 #[cfg(feature = "updater")]
@@ -896,7 +564,7 @@ fn run_with_options(
             return ExitCode::FAILURE;
         }
     };
-    let mut app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
+    let app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
         Ok(configured) => configured,
         Err(err) => {
             eprintln!("Rust-browser CLI error: {err}");
@@ -904,28 +572,227 @@ fn run_with_options(
         }
     };
     let summary = app.status_summary();
+    let use_stderr = options.mcp_stdio;
+    let has_network_transports =
+        options.mcp_http.is_some() || options.remote_debugging_port.is_some();
 
     if options.mcp_stdio {
-        eprintln!(
-            "Rust-browser MCP stdio initialized | host={} mode={} framing={:?} tabs={} desktop_profiles={} handoff=\"{}\"",
-            format_host_target(summary.host_target),
-            format_execution_mode(summary.execution_mode),
-            options.mcp_framing,
-            summary.active_tab_count,
-            summary.desktop_profiles_enabled,
-            summary.handoff_badge,
+        emit_status_line(
+            true,
+            &format!(
+                "Rust-browser MCP stdio initialized | host={} mode={} framing={:?} tabs={} desktop_profiles={} handoff=\"{}\"",
+                format_host_target(summary.host_target),
+                format_execution_mode(summary.execution_mode),
+                options.mcp_framing,
+                summary.active_tab_count,
+                summary.desktop_profiles_enabled,
+                summary.handoff_badge,
+            ),
         );
+    }
+    if has_network_transports {
+        let mcp_http_label = options.mcp_http.map_or_else(
+            || "disabled".to_owned(),
+            |addr| format!("http://{addr}/mcp"),
+        );
+        let cdp_label = options.remote_debugging_port.map_or_else(
+            || "disabled".to_owned(),
+            |port| format!("http://127.0.0.1:{port}/json/version"),
+        );
+        emit_status_line(
+            use_stderr,
+            &format!(
+                "Rust-browser live loopback transports initialized | host={} mode={} mcp_http=\"{}\" cdp=\"{}\" tabs={} handoff=\"{}\"",
+                format_host_target(summary.host_target),
+                format_execution_mode(summary.execution_mode),
+                mcp_http_label,
+                cdp_label,
+                summary.active_tab_count,
+                summary.handoff_badge,
+            ),
+        );
+    }
+    if !options.mcp_stdio && !has_network_transports {
+        emit_status_line(
+            false,
+            &format!(
+                "Rust-browser initialized | host={} mode={} layout=\"{}\" tabs={} desktop_profiles={} handoff=\"{}\"",
+                format_host_target(summary.host_target),
+                format_execution_mode(summary.execution_mode),
+                format_layout_mode(summary.layout_mode),
+                summary.active_tab_count,
+                summary.desktop_profiles_enabled,
+                summary.handoff_badge,
+            ),
+        );
+    }
 
-        if options.dry_run {
-            return ExitCode::SUCCESS;
+    #[cfg(not(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    )))]
+    if config.execution_mode == ExecutionMode::Gui && !options.dry_run {
+        eprintln!(
+            "Rust-browser desktop GUI mode is unavailable because `gui-wgpu` is not enabled in this build.\n\
+             Rebuild with GUI support: cargo run -p browser-app --features gui-wgpu -- --gui\n\
+             Or run in headless mode:  cargo run -p browser-app -- --headless"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if options.dry_run {
+        #[cfg(all(
+            feature = "gui-wgpu",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        if config.execution_mode == ExecutionMode::Gui {
+            let mut dry_app = app;
+            return browser_app::desktop_host::run_desktop_gui(
+                &mut dry_app,
+                initial_viewport,
+                true,
+                None,
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let session = app.into_live_session();
+    let mcp_cfg = options.mcp_http.map(|addr| {
+        let mut cfg = default_mcp_http_config(addr);
+        if let Some(ceiling) = options.transport_trust_ceiling {
+            cfg.max_trust_level = ceiling;
+        }
+        cfg
+    });
+    let cdp_cfg = match options.remote_debugging_port {
+        Some(port) => match default_cdp_server_config(port) {
+            Ok(mut cfg) => {
+                if let Some(ceiling) = options.transport_trust_ceiling {
+                    cfg.max_trust_level = ceiling;
+                }
+                Some(cfg)
+            }
+            Err(err) => {
+                eprintln!("Rust-browser CLI error: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let live_handles = if mcp_cfg.is_some() || cdp_cfg.is_some() {
+        match session.start_live_transports(mcp_cfg, cdp_cfg) {
+            Ok(handles) => {
+                if let Some(mcp_handle) = handles.mcp_http() {
+                    emit_status_line(
+                        use_stderr,
+                        &format!(
+                            "Rust-browser Streamable-HTTP MCP listening on {}",
+                            mcp_handle.endpoint_url()
+                        ),
+                    );
+                }
+                if let Some(cdp_handle) = handles.cdp() {
+                    emit_status_line(
+                        use_stderr,
+                        &format!(
+                            "Rust-browser CDP discovery listening on {}",
+                            cdp_handle.version_url()
+                        ),
+                    );
+                }
+                Some(handles)
+            }
+            Err(err) => {
+                eprintln!("Rust-browser live transport startup error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut stdio_cfg = default_mcp_stdio_config(options.mcp_framing);
+    if let Some(ceiling) = options.transport_trust_ceiling {
+        stdio_cfg.max_trust_level = ceiling;
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    if config.execution_mode == ExecutionMode::Gui {
+        if options.mcp_stdio {
+            let stdio_session = Arc::clone(&session);
+            if let Err(err) = std::thread::Builder::new()
+                .name("rust-browser-mcp-stdio".to_owned())
+                .spawn(move || {
+                    let stdin = io::stdin();
+                    let stdout = io::stdout();
+                    match stdio_session.serve_mcp_stdio(stdin.lock(), stdout.lock(), stdio_cfg) {
+                        Ok(stats) => {
+                            eprintln!(
+                                "Rust-browser MCP stdio shutdown | requests={} notifications={} errors={} oversized_rejected={}",
+                                stats.requests_handled,
+                                stats.notifications_handled,
+                                stats.errors_returned,
+                                stats.oversized_frames_rejected,
+                            );
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                            eprintln!("Rust-browser MCP stdio client disconnected (broken pipe)");
+                        }
+                        Err(err) => {
+                            eprintln!("Rust-browser MCP stdio transport error: {err}");
+                        }
+                    }
+                })
+            {
+                eprintln!("Rust-browser failed to spawn MCP stdio thread: {err}");
+                if let Some(handles) = live_handles {
+                    handles.shutdown();
+                }
+                return ExitCode::FAILURE;
+            }
         }
 
+        #[cfg(feature = "updater")]
+        let on_boot_ready: Option<Box<dyn FnOnce()>> = {
+            let exe_for_cleanup = current_exe;
+            let pending_for_check = pending_upgrade_exe;
+            Some(Box::new(move || {
+                complete_healthy_startup(exe_for_cleanup.as_deref(), pending_for_check.as_deref());
+            }))
+        };
+        #[cfg(not(feature = "updater"))]
+        let on_boot_ready: Option<Box<dyn FnOnce()>> = None;
+
+        let exit = browser_app::desktop_host::run_desktop_gui_session(
+            Arc::clone(&session),
+            initial_viewport,
+            false,
+            on_boot_ready,
+        );
+        if let Some(handles) = live_handles {
+            handles.shutdown();
+            drop(handles);
+        }
+        return exit;
+    }
+
+    #[cfg(feature = "updater")]
+    complete_healthy_startup(current_exe.as_deref(), pending_upgrade_exe.as_deref());
+
+    if options.mcp_stdio {
         let stdin = io::stdin();
         let stdout = io::stdout();
-        let transport_config = default_mcp_stdio_config(options.mcp_framing);
-        #[cfg(feature = "updater")]
-        complete_healthy_startup(current_exe.as_deref(), pending_upgrade_exe.as_deref());
-        return match app.serve_mcp_stdio(stdin.lock(), stdout.lock(), transport_config) {
+        let result = session.serve_mcp_stdio(stdin.lock(), stdout.lock(), stdio_cfg);
+        if let Some(handles) = live_handles {
+            handles.shutdown();
+            drop(handles);
+        }
+        return match result {
             Ok(stats) => {
                 eprintln!(
                     "Rust-browser MCP stdio shutdown | requests={} notifications={} errors={} oversized_rejected={}",
@@ -947,125 +814,10 @@ fn run_with_options(
         };
     }
 
-    if options.mcp_http.is_some() || options.remote_debugging_port.is_some() {
-        let mcp_http_label = options.mcp_http.map_or_else(
-            || "disabled".to_owned(),
-            |addr| format!("http://{addr}/mcp"),
-        );
-        let cdp_label = options.remote_debugging_port.map_or_else(
-            || "disabled".to_owned(),
-            |port| format!("http://127.0.0.1:{port}/json/version"),
-        );
-
-        println!(
-            "Rust-browser live loopback transports initialized | host={} mode={} mcp_http=\"{}\" cdp=\"{}\" tabs={} handoff=\"{}\"",
-            format_host_target(summary.host_target),
-            format_execution_mode(summary.execution_mode),
-            mcp_http_label,
-            cdp_label,
-            summary.active_tab_count,
-            summary.handoff_badge,
-        );
-
-        if options.dry_run {
-            return ExitCode::SUCCESS;
-        }
-
-        let mcp_cfg = options.mcp_http.map(default_mcp_http_config);
-        let cdp_cfg = match options.remote_debugging_port {
-            Some(port) => match default_cdp_server_config(port) {
-                Ok(cfg) => Some(cfg),
-                Err(err) => {
-                    eprintln!("Rust-browser CLI error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            },
-            None => None,
-        };
-
-        let handles = match app.start_live_transports(mcp_cfg, cdp_cfg) {
-            Ok(handles) => {
-                if let Some(mcp_handle) = handles.mcp_http() {
-                    println!(
-                        "Rust-browser Streamable-HTTP MCP listening on {}",
-                        mcp_handle.endpoint_url()
-                    );
-                }
-                if let Some(cdp_handle) = handles.cdp() {
-                    println!(
-                        "Rust-browser CDP discovery listening on {}",
-                        cdp_handle.version_url()
-                    );
-                }
-                handles
-            }
-            Err(err) => {
-                eprintln!("Rust-browser live transport startup error: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-        #[cfg(feature = "updater")]
-        complete_healthy_startup(current_exe.as_deref(), pending_upgrade_exe.as_deref());
-
+    if let Some(handles) = live_handles {
         handles.wait_until_shutdown();
         handles.shutdown();
         drop(handles);
-        return ExitCode::SUCCESS;
-    }
-
-    println!(
-        "Rust-browser initialized | host={} mode={} layout=\"{}\" tabs={} desktop_profiles={} handoff=\"{}\"",
-        format_host_target(summary.host_target),
-        format_execution_mode(summary.execution_mode),
-        format_layout_mode(summary.layout_mode),
-        summary.active_tab_count,
-        summary.desktop_profiles_enabled,
-        summary.handoff_badge,
-    );
-
-    #[cfg(not(all(
-        feature = "gui-wgpu",
-        not(any(target_os = "android", target_os = "ios"))
-    )))]
-    if config.execution_mode == ExecutionMode::Gui && !options.dry_run {
-        eprintln!(
-            "Rust-browser desktop GUI mode is unavailable because `gui-wgpu` is not enabled in this build.\n\
-             Rebuild with GUI support: cargo run -p browser-app --features gui-wgpu -- --gui\n\
-             Or run in headless mode:  cargo run -p browser-app -- --headless"
-        );
-        return ExitCode::FAILURE;
-    }
-
-    #[cfg(all(
-        feature = "gui-wgpu",
-        not(any(target_os = "android", target_os = "ios"))
-    ))]
-    if config.execution_mode == ExecutionMode::Gui {
-        #[cfg(feature = "updater")]
-        let on_boot_ready: Option<Box<dyn FnOnce()>> = if options.dry_run {
-            None
-        } else {
-            let exe_for_cleanup = current_exe;
-            let pending_for_check = pending_upgrade_exe;
-            Some(Box::new(move || {
-                complete_healthy_startup(exe_for_cleanup.as_deref(), pending_for_check.as_deref());
-            }))
-        };
-        #[cfg(not(feature = "updater"))]
-        let on_boot_ready: Option<Box<dyn FnOnce()>> = None;
-
-        return browser_app::desktop_host::run_desktop_gui(
-            &mut app,
-            initial_viewport,
-            options.dry_run,
-            on_boot_ready,
-        );
-    }
-
-    #[cfg(feature = "updater")]
-    if !options.dry_run {
-        complete_healthy_startup(current_exe.as_deref(), pending_upgrade_exe.as_deref());
     }
 
     ExitCode::SUCCESS
@@ -1073,6 +825,10 @@ fn run_with_options(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use browser_app::DEFAULT_DESKTOP_STARTUP_URL;
+
     use super::*;
 
     #[test]
@@ -1096,6 +852,7 @@ mod tests {
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: None,
                 remote_debugging_port: None,
+                transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
             })
@@ -1214,17 +971,18 @@ mod tests {
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: None,
                 remote_debugging_port: None,
+                transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
             })
         );
 
-        let stdio_overrides_gui =
+        let gui_with_stdio =
             CliOptions::from_args(["--gui", "--mcp-stdio", "--mcp-framing", "ndjson"]);
         assert_eq!(
-            stdio_overrides_gui,
+            gui_with_stdio,
             Ok(CliOptions {
-                mode: ExecutionMode::Headless,
+                mode: ExecutionMode::Gui,
                 mode_explicit: true,
                 offline: false,
                 dry_run: false,
@@ -1239,6 +997,7 @@ mod tests {
                 mcp_framing: JsonRpcFraming::NewlineDelimited,
                 mcp_http: None,
                 remote_debugging_port: None,
+                transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
             })
@@ -1264,6 +1023,7 @@ mod tests {
                 mcp_framing: JsonRpcFraming::ContentLength,
                 mcp_http: None,
                 remote_debugging_port: None,
+                transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
             })
@@ -1341,6 +1101,7 @@ mod tests {
                 mcp_framing: JsonRpcFraming::AutoDetect,
                 mcp_http: Some("127.0.0.1:8787".parse().expect("valid loopback addr")),
                 remote_debugging_port: Some(9222),
+                transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
             })
@@ -1391,12 +1152,48 @@ mod tests {
         }
         assert!(CliOptions::from_args(["--remote-debugging-port"]).is_err());
 
-        // Combining --mcp-stdio with network transports must fail closed.
-        assert!(CliOptions::from_args(["--mcp-stdio", "--mcp-http", "127.0.0.1:8787"]).is_err());
-        assert!(CliOptions::from_args(["--mcp-stdio", "--remote-debugging-port", "9222"]).is_err());
+        // Combining --mcp-stdio with network transports and --gui is supported on the shared
+        // BrowserAppSession.
+        let combined = CliOptions::from_args([
+            "--gui",
+            "--mcp-stdio",
+            "--mcp-http",
+            "127.0.0.1:8787",
+            "--remote-debugging-port",
+            "9222",
+            "--transport-trust-ceiling",
+            "user-direct",
+        ])
+        .expect("combining --gui with all live transports must succeed");
+        assert_eq!(combined.mode, ExecutionMode::Gui);
+        assert!(combined.mcp_stdio);
+        assert_eq!(
+            combined.mcp_http,
+            Some("127.0.0.1:8787".parse().expect("valid loopback"))
+        );
+        assert_eq!(combined.remote_debugging_port, Some(9222));
+        assert_eq!(
+            combined.transport_trust_ceiling,
+            Some(TrustLevel::UserDirect)
+        );
+
+        // Fail-closed: TrustedSystem ceiling and invalid values must be rejected.
+        for bad_ceiling in ["trusted-system", "system", "admin", ""] {
+            assert!(
+                CliOptions::from_args(["--transport-trust-ceiling", bad_ceiling]).is_err(),
+                "must reject --transport-trust-ceiling {bad_ceiling}"
+            );
+            assert!(
+                CliOptions::from_args([&format!("--transport-trust-ceiling={bad_ceiling}")])
+                    .is_err(),
+                "must reject --transport-trust-ceiling={bad_ceiling}"
+            );
+        }
+        assert!(CliOptions::from_args(["--transport-trust-ceiling"]).is_err());
 
         assert!(CLI_USAGE.contains("--mcp-http"));
         assert!(CLI_USAGE.contains("--remote-debugging-port"));
+        assert!(CLI_USAGE.contains("--transport-trust-ceiling"));
     }
 
     #[test]

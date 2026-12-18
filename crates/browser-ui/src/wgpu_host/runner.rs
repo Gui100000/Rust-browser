@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use browser_core::ViewportSize;
 
-use crate::host::{FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, UiHost, UiHostCommand, UiHostError};
+use crate::host::{
+    FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, UiHost, UiHostCommand, UiHostError, UiHostEvent,
+};
 use crate::input::{AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand};
 use crate::shell::HeadlessUiShell;
 
@@ -43,6 +45,11 @@ pub enum DesktopLoopCallbackEvent<'a> {
         /// `true` when the host OS prefers dark mode, `false` when it prefers light mode.
         prefers_dark: bool,
     },
+    /// Emitted whenever [`WgpuEguiUiHost`] records a lifecycle [`UiHostEvent`] (such as
+    /// [`UiHostEvent::SurfaceAttached`], [`UiHostEvent::SurfaceDetached`], or
+    /// [`UiHostEvent::WindowCloseRequested`]) so the application coordinator can synchronize
+    /// [`crate::HostBridgeState::apply_event`].
+    HostEvent(UiHostEvent),
 }
 
 /// Owned CPU RGBA8 frame payload forwarded through [`WgpuHostProxy`] to [`UiHost::present_frame`].
@@ -470,6 +477,29 @@ impl WgpuEguiUiHost {
         let _ = self.accesskit_adapter.flush_pending();
     }
 
+    /// Drains all recorded [`UiHostEvent`] values from this host in FIFO order and forwards each
+    /// via [`DesktopLoopCallbackEvent::HostEvent`] to `on_event`.
+    pub fn drain_host_events_to_callback<F>(
+        &mut self,
+        shell: &mut HeadlessUiShell,
+        host_proxy: &WgpuHostProxy,
+        mut on_event: F,
+    ) -> usize
+    where
+        F: FnMut(&mut HeadlessUiShell, DesktopLoopCallbackEvent<'_>, &WgpuHostProxy),
+    {
+        let events = self.drain_events();
+        let count = events.len();
+        for host_event in events {
+            on_event(
+                shell,
+                DesktopLoopCallbackEvent::HostEvent(host_event),
+                host_proxy,
+            );
+        }
+        count
+    }
+
     /// Runs the single-use main-thread `winit 0.30` event loop driving this [`WgpuEguiUiHost`],
     /// exposing [`WgpuHostProxy`] via [`DesktopLoopCallbackEvent::ProxyReady`] before
     /// `EventLoop::run_app` starts and forwarding frame actions and window resizes.
@@ -549,6 +579,20 @@ struct DesktopEventLoopRunner<'a, F> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl<F> DesktopEventLoopRunner<'_, F>
+where
+    F: FnMut(&mut HeadlessUiShell, DesktopLoopCallbackEvent<'_>, &WgpuHostProxy),
+{
+    fn flush_host_events(&mut self) {
+        let _ = self.host.drain_host_events_to_callback(
+            self.shell,
+            &self.host_proxy,
+            &mut *self.on_event,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl<F> winit::application::ApplicationHandler<WgpuHostEvent> for DesktopEventLoopRunner<'_, F>
 where
     F: FnMut(&mut HeadlessUiShell, DesktopLoopCallbackEvent<'_>, &WgpuHostProxy),
@@ -559,15 +603,19 @@ where
                 .initialize_desktop_surface(event_loop, self.raw_proxy.clone(), self.shell)
         {
             self.init_error = Some(err);
+            self.flush_host_events();
             event_loop.exit();
-        } else if let Some(prefers_dark) = self.shell.system_prefers_dark() {
-            (self.on_event)(
-                self.shell,
-                DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
-                &self.host_proxy,
-            );
-            if let Some(gpu) = &self.host.gpu_surface {
-                gpu.window.request_redraw();
+        } else {
+            self.flush_host_events();
+            if let Some(prefers_dark) = self.shell.system_prefers_dark() {
+                (self.on_event)(
+                    self.shell,
+                    DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
+                    &self.host_proxy,
+                );
+                if let Some(gpu) = &self.host.gpu_surface {
+                    gpu.window.request_redraw();
+                }
             }
         }
     }
@@ -583,6 +631,7 @@ where
                     .accesskit_adapter
                     .detach_accessibility_adapter(self.shell);
                 let _ = self.host.apply_command(UiHostCommand::Shutdown);
+                self.flush_host_events();
                 event_loop.exit();
             }
             WgpuHostEvent::UiCommand(UiHostCommand::DetachSurface) => {
@@ -590,6 +639,7 @@ where
                     .accesskit_adapter
                     .detach_accessibility_adapter(self.shell);
                 let _ = self.host.detach_surface();
+                self.flush_host_events();
             }
             WgpuHostEvent::UiCommand(UiHostCommand::AttachSurface { viewport, stack }) => {
                 self.host.config.graphics_profile = stack;
@@ -600,12 +650,16 @@ where
                     self.shell,
                 ) {
                     self.init_error = Some(err);
-                } else if let Some(prefers_dark) = self.shell.system_prefers_dark() {
-                    (self.on_event)(
-                        self.shell,
-                        DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
-                        &self.host_proxy,
-                    );
+                    self.flush_host_events();
+                } else {
+                    self.flush_host_events();
+                    if let Some(prefers_dark) = self.shell.system_prefers_dark() {
+                        (self.on_event)(
+                            self.shell,
+                            DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
+                            &self.host_proxy,
+                        );
+                    }
                     if let Some(gpu) = &self.host.gpu_surface {
                         gpu.window.request_redraw();
                     }
@@ -613,6 +667,7 @@ where
             }
             WgpuHostEvent::UiCommand(other) => {
                 let _ = self.host.apply_command(other);
+                self.flush_host_events();
             }
             WgpuHostEvent::PresentCpuRgbaFrame(frame) => {
                 let update = FrameSurfaceUpdate::cpu_rgba(
@@ -624,6 +679,7 @@ where
                     frame.frame_sequence,
                 );
                 let _ = self.host.present_frame(&update);
+                self.flush_host_events();
             }
             WgpuHostEvent::AccessKit(ak_event) => match ak_event.window_event {
                 accesskit_winit::WindowEvent::InitialTreeRequested => {
@@ -688,6 +744,7 @@ where
                     .accesskit_adapter
                     .detach_accessibility_adapter(self.shell);
                 let _ = self.host.detach_surface();
+                self.flush_host_events();
                 event_loop.exit();
             }
             winit::event::WindowEvent::Resized(new_size) => {
@@ -713,6 +770,7 @@ where
                         },
                     );
                     let _ = self.host.accesskit_adapter.flush_pending();
+                    self.flush_host_events();
                 }
             }
             winit::event::WindowEvent::ThemeChanged(theme) => {

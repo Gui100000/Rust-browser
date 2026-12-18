@@ -12,12 +12,14 @@
 #![warn(missing_docs)]
 
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
 
 use browser_core::action_log::redact_action_log_text_cow;
 use browser_core::{ActorIdentity, TabId, TrustLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::http_transport::OrchestratorHost;
 use crate::protocol::{
     AgentError, ClientCapabilities, McpJsonRpcDispatcher, McpServerInfo, McpServerInterface,
     McpToolCall, McpToolOutcome, redact_json_value,
@@ -683,6 +685,149 @@ fn encode_jsonrpc_error(id: Value, code: i64, message: &str) -> String {
         "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
             .to_owned()
     })
+}
+
+/// Serves JSON-RPC 2.0 / MCP `2026-07-28` frames from `reader` and writes responses to `writer`
+/// until `reader` reaches EOF, invoking `on_frame` strictly for each decoded payload without
+/// holding any application lock across blocking `reader` or `writer` I/O.
+///
+/// # Errors
+/// Returns any underlying [`io::Error`] encountered while reading from `reader` or writing to
+/// `writer`.
+pub fn serve_stdio_with_handler<R: BufRead, W: Write, F>(
+    mut reader: R,
+    mut writer: W,
+    config: StdioTransportConfig,
+    mut on_frame: F,
+) -> Result<StdioTransportStats, io::Error>
+where
+    F: FnMut(&str, &StdioTransportConfig, &mut StdioTransportStats) -> Option<String>,
+{
+    let max_bytes = config.effective_max_frame_bytes();
+    let mut stats = StdioTransportStats::default();
+    loop {
+        match read_next_frame(&mut reader, config.framing, max_bytes)? {
+            FrameReadOutcome::Eof => break,
+            FrameReadOutcome::Oversized { framing } => {
+                stats.oversized_frames_rejected = stats.oversized_frames_rejected.saturating_add(1);
+                stats.errors_returned = stats.errors_returned.saturating_add(1);
+                let err_json = encode_jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    &format!("Invalid Request: frame exceeds maximum size of {max_bytes} bytes"),
+                );
+                write_frame(&mut writer, framing, &err_json)?;
+            }
+            FrameReadOutcome::InvalidHeader { framing, message } => {
+                stats.errors_returned = stats.errors_returned.saturating_add(1);
+                let err_json = encode_jsonrpc_error(Value::Null, JSONRPC_INVALID_REQUEST, &message);
+                write_frame(&mut writer, framing, &err_json)?;
+            }
+            FrameReadOutcome::InvalidUtf8 { framing } => {
+                stats.errors_returned = stats.errors_returned.saturating_add(1);
+                let err_json = encode_jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_PARSE_ERROR,
+                    "Parse error: frame is not valid UTF-8",
+                );
+                write_frame(&mut writer, framing, &err_json)?;
+            }
+            FrameReadOutcome::Frame { payload, framing } => {
+                if let Some(response) = on_frame(&payload, &config, &mut stats) {
+                    write_frame(&mut writer, framing, &response)?;
+                }
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/// Serves JSON-RPC 2.0 / MCP `2026-07-28` requests from `reader` and writes responses to `writer`
+/// against a shared [`OrchestratorHost`] until `reader` reaches EOF.
+///
+/// Unlike [`StdioMcpServer`], this function never holds any application or orchestrator mutex
+/// across blocking `reader` or `writer` I/O, making it safe to run on a dedicated I/O thread
+/// alongside live desktop GUI, Streamable-HTTP MCP, and CDP servers.
+///
+/// # Errors
+/// Returns any underlying [`io::Error`] encountered while reading from `reader` or writing to
+/// `writer`.
+pub fn serve_stdio_host<R: BufRead, W: Write>(
+    host: &Arc<dyn OrchestratorHost>,
+    mut reader: R,
+    mut writer: W,
+    config: StdioTransportConfig,
+) -> Result<StdioTransportStats, io::Error> {
+    let max_bytes = config.effective_max_frame_bytes();
+    let dispatcher = McpJsonRpcDispatcher::new()
+        .with_server_info(McpServerInfo {
+            name: config.server_name.clone(),
+            version: config.server_version.clone(),
+        })
+        .with_max_frame_bytes(max_bytes)
+        .with_max_trust_level(config.effective_max_trust_level())
+        .with_legacy_dual_text_content(config.legacy_dual_text_content);
+
+    let mut stats = StdioTransportStats::default();
+    loop {
+        match read_next_frame(&mut reader, config.framing, max_bytes)? {
+            FrameReadOutcome::Eof => break,
+            FrameReadOutcome::Oversized { framing } => {
+                stats.oversized_frames_rejected = stats.oversized_frames_rejected.saturating_add(1);
+                stats.errors_returned = stats.errors_returned.saturating_add(1);
+                let err_json = encode_jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    &format!("Invalid Request: frame exceeds maximum size of {max_bytes} bytes"),
+                );
+                write_frame(&mut writer, framing, &err_json)?;
+            }
+            FrameReadOutcome::InvalidHeader { framing, message } => {
+                stats.errors_returned = stats.errors_returned.saturating_add(1);
+                let err_json = encode_jsonrpc_error(Value::Null, JSONRPC_INVALID_REQUEST, &message);
+                write_frame(&mut writer, framing, &err_json)?;
+            }
+            FrameReadOutcome::InvalidUtf8 { framing } => {
+                stats.errors_returned = stats.errors_returned.saturating_add(1);
+                let err_json = encode_jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_PARSE_ERROR,
+                    "Parse error: frame is not valid UTF-8",
+                );
+                write_frame(&mut writer, framing, &err_json)?;
+            }
+            FrameReadOutcome::Frame { payload, framing } => {
+                if payload.trim().is_empty() {
+                    continue;
+                }
+                match host.dispatch_mcp_json_sync(&dispatcher, &payload) {
+                    Some(Some(response)) => {
+                        stats.requests_handled = stats.requests_handled.saturating_add(1);
+                        if response.error.is_some() {
+                            stats.errors_returned = stats.errors_returned.saturating_add(1);
+                        }
+                        if let Ok(json_text) = serde_json::to_string(&response) {
+                            write_frame(&mut writer, framing, &json_text)?;
+                        }
+                    }
+                    Some(None) => {
+                        stats.notifications_handled = stats.notifications_handled.saturating_add(1);
+                    }
+                    None => {
+                        stats.errors_returned = stats.errors_returned.saturating_add(1);
+                        let err_json = encode_jsonrpc_error(
+                            Value::Null,
+                            -32603,
+                            "Internal error: orchestrator host unavailable",
+                        );
+                        write_frame(&mut writer, framing, &err_json)?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(stats)
 }
 
 const fn agent_error_code(err: &AgentError) -> &'static str {

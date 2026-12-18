@@ -1,0 +1,351 @@
+//! Shell action command draining and core UI command dispatch for the desktop host.
+
+use agent_mcp::BridgeChannelId;
+use browser_core::action_log::ActionLogFileFormat;
+use browser_core::{CoreError, TabManager, TrustLevel};
+use browser_ui::{
+    AiInspectorCommand, BrowserControlCommand, ChromeRenderAction, HeadlessUiShell, InputEvent,
+    PreAuthDecisionCommand, PreAuthDecisionWithMessage, ShellActionCommand, UiCommand,
+    WgpuHostProxy,
+};
+
+use crate::desktop_background_nav::{
+    BackgroundNavigationCoordinator, dispatch_select_tab,
+    dispatch_viewport_activation_with_coordinator, handle_desktop_browser_control_with_coordinator,
+};
+use crate::desktop_host::{
+    apply_chrome_action_collecting_errors, record_desktop_core_error, record_redacted_desktop_error,
+};
+use crate::{ActionLogCommandOutcome, BrowserApp};
+
+/// Drains all queued [`ShellActionCommand`] variants from `live_shell` and dispatches them to
+/// authoritative [`BrowserApp`] handlers with [`TrustLevel::UserDirect`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_live_shell_commands(
+    app: &mut BrowserApp,
+    live_shell: &mut HeadlessUiShell,
+    host_proxy: Option<&WgpuHostProxy>,
+    mut nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    pre_auth_resolved: &mut bool,
+    media_edits_reset: &mut bool,
+    needs_viewport_frame_refresh: &mut bool,
+    status_announcements: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    for command in live_shell.drain_shell_commands() {
+        match command {
+            ShellActionCommand::Core(ui_cmd) => {
+                if dispatch_core_ui_command(
+                    app,
+                    ui_cmd,
+                    host_proxy,
+                    nav_coordinator.as_deref_mut(),
+                    errors,
+                ) {
+                    *needs_viewport_frame_refresh = true;
+                }
+            }
+            ShellActionCommand::BrowserControl(control_cmd) => {
+                if let Some(coord) = nav_coordinator.as_deref_mut()
+                    && handle_desktop_browser_control_with_coordinator(
+                        app,
+                        control_cmd.clone(),
+                        host_proxy,
+                        coord,
+                        needs_viewport_frame_refresh,
+                        errors,
+                    )
+                {
+                    continue;
+                }
+                let refreshes_page = matches!(
+                    control_cmd,
+                    BrowserControlCommand::NavigateToUrl { .. }
+                        | BrowserControlCommand::NavigateBack
+                        | BrowserControlCommand::NavigateForward
+                        | BrowserControlCommand::ReloadPage
+                        | BrowserControlCommand::NewTab
+                        | BrowserControlCommand::CloseTab(_)
+                );
+                if let Err(err) = app.handle_browser_control_command(control_cmd) {
+                    if refreshes_page && matches!(err, CoreError::NavigationFailed(_)) {
+                        *needs_viewport_frame_refresh = true;
+                    }
+                    errors.push(record_desktop_core_error(
+                        app,
+                        "desktop.browser_control",
+                        &err,
+                    ));
+                } else if refreshes_page {
+                    *needs_viewport_frame_refresh = true;
+                }
+            }
+            ShellActionCommand::PreAuthDecision(decision) => {
+                *pre_auth_resolved = true;
+                let rationale = if matches!(decision, PreAuthDecisionCommand::Deny) {
+                    "denied via desktop GUI"
+                } else {
+                    "approved via desktop GUI"
+                };
+                let payload = PreAuthDecisionWithMessage {
+                    decision,
+                    human_message: None,
+                };
+                if let Err(err) = app.handle_pre_auth_decision_with_message(
+                    payload,
+                    TrustLevel::UserDirect,
+                    rationale,
+                ) {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.pre_auth_decision",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::PreAuthDecisionWithMessage(payload) => {
+                *pre_auth_resolved = true;
+                let default_rationale = match payload.decision {
+                    PreAuthDecisionCommand::Deny => "denied via desktop GUI",
+                    _ => "approved via desktop GUI",
+                };
+                let rationale = payload
+                    .human_message
+                    .as_deref()
+                    .filter(|msg| !msg.trim().is_empty())
+                    .unwrap_or(default_rationale)
+                    .to_owned();
+                if let Err(err) = app.handle_pre_auth_decision_with_message(
+                    payload,
+                    TrustLevel::UserDirect,
+                    &rationale,
+                ) {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.pre_auth_decision_with_message",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::TabContext(tab_ctx_cmd) => {
+                if let Err(err) =
+                    app.handle_tab_context_command(tab_ctx_cmd, TrustLevel::UserDirect)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.tab_context",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::AiInspector(inspector_cmd) => {
+                let Some(active_tab_id) = app.tabs().active_tab().map(|tab| tab.id) else {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.ai_inspector",
+                        "no active tab available for AI Inspector command",
+                    ));
+                    continue;
+                };
+                if let Some(selected) = live_shell.ai_inspector().selected_bridge_channel.clone() {
+                    app.ui_mut()
+                        .ai_inspector_mut()
+                        .set_selected_bridge_channel(Some(selected));
+                }
+                let entry_channel =
+                    if let AiInspectorCommand::RedactEntry { entry_id } = &inspector_cmd {
+                        live_shell
+                            .ai_inspector()
+                            .activity_stream
+                            .iter()
+                            .chain(app.ui().ai_inspector().activity_stream.iter())
+                            .find(|entry| entry.entry_id == *entry_id)
+                            .and_then(|entry| entry.bridge_channel.as_deref())
+                            .map(str::trim)
+                            .filter(|ch| !ch.is_empty())
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    };
+                let resolved_channel = entry_channel
+                    .or_else(|| {
+                        live_shell
+                            .ai_inspector()
+                            .active_bridge_channel()
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        app.ui()
+                            .ai_inspector()
+                            .active_bridge_channel()
+                            .map(str::to_owned)
+                    })
+                    .map(BridgeChannelId::new);
+                if let Err(err) = app.handle_ai_inspector_command(
+                    inspector_cmd,
+                    active_tab_id,
+                    resolved_channel.as_ref(),
+                    TrustLevel::UserDirect,
+                ) {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.ai_inspector",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::TranslationOverride(translation_cmd) => {
+                if let Err(err) =
+                    app.handle_translation_override_command(translation_cmd, TrustLevel::UserDirect)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.translation_override",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::MultiAgentChatModeration(moderation_cmd) => {
+                if let Err(err) =
+                    app.handle_chat_moderation_command(moderation_cmd, TrustLevel::UserDirect)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.multi_agent_chat_moderation",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            ShellActionCommand::ActionLog(action_log_cmd) => {
+                match app.handle_action_log_command(*action_log_cmd) {
+                    Ok(ActionLogCommandOutcome::Exported { format, payload }) => {
+                        let byte_len = payload.len();
+                        let format_label = match format {
+                            ActionLogFileFormat::Json => "JSON",
+                            ActionLogFileFormat::Ndjson => "NDJSON",
+                        };
+                        app.ui_mut()
+                            .action_log_viewer_mut()
+                            .record_export(format, payload);
+                        status_announcements.push(format!(
+                            "Exported redacted action log as {format_label} ({byte_len} bytes)"
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        errors.push(record_redacted_desktop_error(
+                            app,
+                            "desktop.action_log",
+                            &err.to_string(),
+                        ));
+                    }
+                }
+            }
+            ShellActionCommand::PostCaptureMediaEdit(media_cmd) => {
+                let is_reset = matches!(
+                    media_cmd,
+                    browser_ui::PostCaptureMediaEditCommand::ResetEdits { .. }
+                );
+                match app.handle_media_editor_command(media_cmd, TrustLevel::UserDirect) {
+                    Ok(_) => {
+                        if is_reset {
+                            *media_edits_reset = true;
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(record_redacted_desktop_error(
+                            app,
+                            "desktop.media_editor",
+                            &err.to_string(),
+                        ));
+                    }
+                }
+            }
+            ShellActionCommand::FileMetadataInspect(metadata_cmd) => {
+                if let Err(err) =
+                    app.handle_metadata_inspector_command(metadata_cmd, TrustLevel::UserDirect)
+                {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.metadata_inspector",
+                        &err.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_core_ui_command(
+    app: &mut BrowserApp,
+    command: UiCommand,
+    host_proxy: Option<&WgpuHostProxy>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    errors: &mut Vec<String>,
+) -> bool {
+    match command {
+        UiCommand::EmergencyStop => {
+            if let Some(coord) = nav_coordinator {
+                let _ = coord.cancel_all();
+                app.clear_all_tabs_loading();
+            }
+            let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
+            false
+        }
+        UiCommand::SelectTab { tab_id } => {
+            dispatch_select_tab(app, tab_id, host_proxy, nav_coordinator, errors)
+        }
+        UiCommand::ToggleTabExpanded { tab_id, expanded } => {
+            if let Err(err) = app.tabs.set_tab_expanded(tab_id, expanded) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.toggle_tab_expanded",
+                    &err.to_string(),
+                ));
+            } else {
+                let tabs = app.tabs().list_tabs();
+                app.ui_mut().sync_tabs(&tabs);
+            }
+            false
+        }
+        UiCommand::ResolveSafetyPrompt { action } => apply_chrome_action_collecting_errors(
+            app,
+            &ChromeRenderAction::ResolveSafetyPrompt {
+                action,
+                pre_auth: None,
+            },
+            host_proxy,
+            nav_coordinator,
+            None,
+            errors,
+        ),
+        UiCommand::DismissSafetyPrompt => {
+            let _outcome = app.handle_input_command(InputEvent::DismissOverlay);
+            false
+        }
+        UiCommand::ActivateViewportNode { node_id } => {
+            if let Some(coord) = nav_coordinator {
+                let outcome = app.activate_viewport_node_deferring_navigation(node_id);
+                dispatch_viewport_activation_with_coordinator(
+                    app, outcome, host_proxy, coord, errors,
+                )
+            } else {
+                let _ = app.execute_viewport_node_activation(node_id);
+                true
+            }
+        }
+        UiCommand::PerformViewportAccessibilityAction { node_id, action } => {
+            if let Some(coord) = nav_coordinator {
+                let outcome =
+                    app.perform_viewport_accessibility_action_deferring_navigation(node_id, action);
+                dispatch_viewport_activation_with_coordinator(
+                    app, outcome, host_proxy, coord, errors,
+                )
+            } else {
+                let _ = app.execute_viewport_accessibility_action(node_id, action);
+                true
+            }
+        }
+        UiCommand::FocusUrlBar => false,
+    }
+}

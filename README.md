@@ -235,6 +235,7 @@ cargo run -p browser-app -- --mcp-http 127.0.0.1:8787
 cargo run -p browser-app -- --mcp-http 127.0.0.1:8787 --dry-run
 cargo run -p browser-app -- --remote-debugging-port 9222
 cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
+cargo run -p browser-app --features gui-wgpu -- --gui --mcp-http 127.0.0.1:8787 --remote-debugging-port 9222 --transport-trust-ceiling user-direct --dry-run
 
 # - Opt-in `browser-app` Cargo features:
 #   `net` (Pure-Rust rustls-rustcrypto HTTPS/TLS; pass `--offline` to force offline fallback),

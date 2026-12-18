@@ -426,7 +426,7 @@ fn handle_connection(
                 "Length Required",
                 &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
                 "application/json",
-                br#"{"error":"chunked transfer encoding is not supported; send Content-Length"}"#,
+                br#"{"error":"unsupported Transfer-Encoding; send Content-Length or chunked"}"#,
             );
             close_http_gracefully(&mut stream);
             return;

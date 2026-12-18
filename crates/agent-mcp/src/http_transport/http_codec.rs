@@ -65,7 +65,8 @@ pub enum HttpReadError {
         /// Maximum permitted body size in bytes.
         max_bytes: usize,
     },
-    /// Unsupported `Transfer-Encoding` (e.g., chunked) on loopback endpoint.
+    /// Unsupported or stacked `Transfer-Encoding` (anything other than single `chunked`) on
+    /// loopback endpoint.
     UnsupportedTransferEncoding,
     /// Cumulative request deadline elapsed before headers and body completed.
     Timeout,

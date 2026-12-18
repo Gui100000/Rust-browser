@@ -1,0 +1,323 @@
+name: Prerelease Cleanup & Renumbering
+description: >-
+  Idempotent pure-bash cleanup of unusable v0.1.0-pre.1/pre.2 prereleases and
+  bit-for-bit renumbering of v0.1.0-pre.3 -> v0.1.0-pre.1 for Windows and
+  Android while v0.1.0-pre.3-<platform> still exists.
+
+inputs:
+  dry-run:
+    description: Preview prerelease cleanup and renumbering actions without mutating GitHub releases or tags
+    required: false
+    default: "false"
+  gh-token:
+    description: GitHub token with contents:write permission for managing releases and tags
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Run idempotent prerelease cleanup and pre.3 -> pre.1 migration
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh-token }}
+        REPO: ${{ github.repository }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        OLD_VERSION: "0.1.0-pre.3"
+        NEW_VERSION: "0.1.0-pre.1"
+        WIN_SRC_TAG: "v0.1.0-pre.3-windows"
+        WIN_DST_TAG: "v0.1.0-pre.1-windows"
+        WIN_OLD_PRE2_TAG: "v0.1.0-pre.2-windows"
+        WIN_DST_TITLE: "Rust-browser v0.1.0-pre.1 (Windows x86_64 Prerelease)"
+        AND_SRC_TAG: "v0.1.0-pre.3-android"
+        AND_DST_TAG: "v0.1.0-pre.1-android"
+        AND_OLD_PRE2_TAG: "v0.1.0-pre.2-android"
+        AND_DST_TITLE: "Rust-browser v0.1.0-pre.1 (Android ARM64 Prerelease)"
+      run: |
+        set -euo pipefail
+
+        release_exists() {
+          local tag="$1"
+          gh release view "$tag" --repo "$REPO" >/dev/null 2>&1
+        }
+
+        delete_release_and_tag() {
+          local tag="$1"
+          if [ "$DRY_RUN" = "true" ]; then
+            if release_exists "$tag"; then
+              echo "[dry-run] Would delete GitHub release and tag: ${tag}"
+            elif gh api "repos/${REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              echo "[dry-run] Would delete orphaned git tag ref: refs/tags/${tag}"
+            else
+              echo "[dry-run] Release and tag ${tag} already absent."
+            fi
+            return 0
+          fi
+
+          if release_exists "$tag"; then
+            echo "Deleting GitHub release and tag: ${tag}"
+            gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag
+          else
+            echo "GitHub release ${tag} is already absent; checking for orphaned git tag..."
+          fi
+
+          if gh api "repos/${REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "Deleting remaining git tag ref: refs/tags/${tag}"
+            gh api --method DELETE "repos/${REPO}/git/refs/tags/${tag}"
+          fi
+        }
+
+        resolve_target_sha() {
+          local src_tag="$1"
+          local release_json="$2"
+          local target_commitish
+          target_commitish="$(jq -r '.target_commitish // empty' <<<"$release_json")"
+          if printf '%s' "$target_commitish" | grep -Eq '^[0-9a-fA-F]{40,64}$'; then
+            printf '%s\n' "$target_commitish"
+            return 0
+          fi
+
+          local ref_json obj_type obj_sha
+          ref_json="$(gh api "repos/${REPO}/git/ref/tags/${src_tag}")"
+          obj_type="$(jq -r '.object.type // empty' <<<"$ref_json")"
+          obj_sha="$(jq -r '.object.sha // empty' <<<"$ref_json")"
+          if [ "$obj_type" = "tag" ] && [ -n "$obj_sha" ]; then
+            gh api "repos/${REPO}/git/tags/${obj_sha}" --jq '.object.sha'
+          elif [ -n "$obj_sha" ]; then
+            printf '%s\n' "$obj_sha"
+          else
+            printf '%s\n' "$target_commitish"
+          fi
+        }
+
+        migrate_platform() {
+          local platform="$1"
+          local src_tag="$2"
+          local dst_tag="$3"
+          local old_pre2_tag="$4"
+          local dst_title="$5"
+
+          echo "=== Processing platform: ${platform} (${src_tag} -> ${dst_tag}) ==="
+
+          # Step A (per-platform idempotency guard): only delete old pre.1 and pre.2
+          # while src_tag (v0.1.0-pre.3-<platform>) still exists.
+          delete_release_and_tag "$dst_tag"
+          delete_release_and_tag "$old_pre2_tag"
+
+          local release_json target_sha is_prerelease src_asset_count
+          release_json="$(gh api "repos/${REPO}/releases/tags/${src_tag}")"
+          target_sha="$(resolve_target_sha "$src_tag" "$release_json")"
+          is_prerelease="$(jq -r 'if .prerelease == false then "false" else "true" end' <<<"$release_json")"
+          src_asset_count="$(jq -r '.assets | length' <<<"$release_json")"
+
+          if [ -z "$target_sha" ]; then
+            echo "ERROR: Could not resolve target commit SHA for ${src_tag}" >&2
+            exit 1
+          fi
+          if [ "$src_asset_count" -lt 1 ]; then
+            echo "ERROR: Expected at least 1 release asset on ${src_tag}, found ${src_asset_count}" >&2
+            exit 1
+          fi
+
+          echo "Captured metadata for ${src_tag}: target=${target_sha}, prerelease=${is_prerelease}, assets=${src_asset_count}"
+
+          local work_root assets_dir notes_file
+          work_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/prerelease-migrate-${platform}.XXXXXX")"
+          assets_dir="${work_root}/assets"
+          notes_file="${work_root}/notes.md"
+          mkdir -p "$assets_dir"
+
+          echo "Downloading assets from ${src_tag}..."
+          gh release download "$src_tag" --repo "$REPO" --dir "$assets_dir"
+
+          (
+            cd "$assets_dir"
+            shopt -s nullglob
+
+            if [ -f SHA256SUMS.txt ]; then
+              echo "Verifying original SHA256SUMS.txt from ${src_tag}..."
+              sha256sum -c SHA256SUMS.txt
+            fi
+
+            # Rename asset filenames referencing OLD_VERSION -> NEW_VERSION while preserving binary payloads
+            for f in *; do
+              [ -f "$f" ] || continue
+              case "$f" in
+                *"$OLD_VERSION"*)
+                  new_name="${f//${OLD_VERSION}/${NEW_VERSION}}"
+                  if [ "$new_name" != "$f" ]; then
+                    echo "Renaming asset: ${f} -> ${new_name}"
+                    mv -- "$f" "$new_name"
+                  fi
+                  ;;
+              esac
+            done
+
+            # Update Windows self-update metadata cleanly if present
+            if [ "$platform" = "windows" ] && [ -f update-manifest.json ]; then
+              echo "Updating update-manifest.json for ${NEW_VERSION} (${dst_tag})..."
+              jq \
+                --arg old_ver "$OLD_VERSION" \
+                --arg new_ver "$NEW_VERSION" \
+                --arg old_tag "$src_tag" \
+                --arg new_tag "$dst_tag" '
+                .version = $new_ver
+                | if (.artifacts | type) == "object" then
+                    .artifacts |= with_entries(
+                      .value |= (
+                        if (.url | type) == "string" then
+                          .url |= (split($old_tag) | join($new_tag) | split($old_ver) | join($new_ver))
+                        else
+                          .
+                        end
+                      )
+                    )
+                  else
+                    .
+                  end
+              ' update-manifest.json > update-manifest.json.tmp
+              mv update-manifest.json.tmp update-manifest.json
+
+              # Verify manifest sha256 and size_bytes match the preserved .bin.gz payload
+              bin_gz_name="rust-browser-${NEW_VERSION}-x86_64-pc-windows-msvc.bin.gz"
+              if [ -f "$bin_gz_name" ]; then
+                actual_sha="$(sha256sum "$bin_gz_name" | awk '{print $1}')"
+                actual_size="$(wc -c < "$bin_gz_name" | tr -d '[:space:]')"
+                manifest_sha="$(jq -r '.artifacts["x86_64-pc-windows-msvc"].sha256 // empty' update-manifest.json)"
+                manifest_size="$(jq -r '.artifacts["x86_64-pc-windows-msvc"].size_bytes // empty' update-manifest.json)"
+                if [ -n "$manifest_sha" ] && [ "$manifest_sha" != "$actual_sha" ]; then
+                  echo "ERROR: update-manifest.json sha256 (${manifest_sha}) does not match ${bin_gz_name} (${actual_sha})" >&2
+                  exit 1
+                fi
+                if [ -n "$manifest_size" ] && [ "$manifest_size" != "$actual_size" ]; then
+                  echo "ERROR: update-manifest.json size_bytes (${manifest_size}) does not match ${bin_gz_name} (${actual_size})" >&2
+                  exit 1
+                fi
+                echo "Verified update-manifest.json matches ${bin_gz_name} (${actual_size} bytes, sha256=${actual_sha})."
+              fi
+            fi
+
+            # Recompute SHA256SUMS.txt deterministically for all migrated assets
+            rm -f SHA256SUMS.txt
+            mapfile -t asset_files < <(LC_ALL=C ls -1)
+            if [ "${#asset_files[@]}" -eq 0 ]; then
+              echo "ERROR: No assets found in ${assets_dir} after staging" >&2
+              exit 1
+            fi
+            sha256sum "${asset_files[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            echo "Generated SHA256SUMS.txt:"
+            cat SHA256SUMS.txt
+          )
+
+          # Rewrite release notes for the renumbered tag/version
+          jq -r \
+            --arg old_tag "$src_tag" \
+            --arg new_tag "$dst_tag" \
+            --arg old_ver "$OLD_VERSION" \
+            --arg new_ver "$NEW_VERSION" '
+            (.body // "")
+            | split($old_tag) | join($new_tag)
+            | split($old_ver) | join($new_ver)
+          ' <<<"$release_json" > "$notes_file"
+
+          {
+            printf '\n---\n'
+            printf '_Renumbered from `%s` to `%s` while preserving the original built artifacts and verified SHA-256 checksums._\n' "$src_tag" "$dst_tag"
+          } >> "$notes_file"
+
+          mapfile -t upload_paths < <(LC_ALL=C ls -1 "${assets_dir}"/*)
+          expected_asset_count="${#upload_paths[@]}"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "[dry-run] Would create release ${dst_tag} at target ${target_sha} (prerelease=${is_prerelease}) with title '${dst_title}' and ${expected_asset_count} assets."
+            echo "[dry-run] Would then delete old release and tag ${src_tag}."
+            rm -rf "$work_root"
+            return 0
+          fi
+
+          local create_args=(
+            "$dst_tag"
+            "${upload_paths[@]}"
+            --repo "$REPO"
+            --target "$target_sha"
+            --title "$dst_title"
+            --notes-file "$notes_file"
+          )
+          if [ "$is_prerelease" = "true" ]; then
+            create_args+=(--prerelease)
+          fi
+
+          local max_attempts=3
+          local delay=10
+          local published="false"
+          for attempt in $(seq 1 "$max_attempts"); do
+            echo "Publishing migrated release ${dst_tag} (attempt ${attempt}/${max_attempts})..."
+            if [ "$attempt" -gt 1 ] && release_exists "$dst_tag"; then
+              if gh release upload "$dst_tag" "${upload_paths[@]}" --repo "$REPO" --clobber; then
+                published="true"
+                break
+              fi
+            elif gh release create "${create_args[@]}"; then
+              published="true"
+              break
+            fi
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              echo "Publish attempt ${attempt} for ${dst_tag} failed; retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            fi
+          done
+
+          if [ "$published" != "true" ]; then
+            echo "ERROR: Failed to publish migrated release ${dst_tag} after ${max_attempts} attempts" >&2
+            rm -rf "$work_root"
+            exit 1
+          fi
+
+          # Verify newly published release and asset count before deleting source pre.3 release
+          local verified_count
+          verified_count="$(gh api "repos/${REPO}/releases/tags/${dst_tag}" --jq '.assets | length')"
+          if [ "$verified_count" -ne "$expected_asset_count" ]; then
+            echo "ERROR: Verification failed for ${dst_tag}: expected ${expected_asset_count} assets, found ${verified_count}. Keeping ${src_tag} intact." >&2
+            rm -rf "$work_root"
+            exit 1
+          fi
+          echo "Verified ${dst_tag} is published with all ${verified_count} assets."
+
+          # Only delete old pre.3 release and git tag after verification succeeds
+          delete_release_and_tag "$src_tag"
+
+          rm -rf "$work_root"
+          echo "=== Completed platform: ${platform} (${src_tag} -> ${dst_tag}) ==="
+        }
+
+        has_win_pre3="false"
+        has_and_pre3="false"
+        if release_exists "$WIN_SRC_TAG"; then
+          has_win_pre3="true"
+        fi
+        if release_exists "$AND_SRC_TAG"; then
+          has_and_pre3="true"
+        fi
+
+        if [ "$has_win_pre3" = "false" ] && [ "$has_and_pre3" = "false" ]; then
+          echo "Idempotency guard: neither ${WIN_SRC_TAG} nor ${AND_SRC_TAG} exists on ${REPO}."
+          echo "Migration already completed; skipping cleanup and renumbering without modifying existing releases."
+          exit 0
+        fi
+
+        echo "Detected pending migration on ${REPO}: ${WIN_SRC_TAG}=${has_win_pre3}, ${AND_SRC_TAG}=${has_and_pre3}, dry_run=${DRY_RUN}"
+
+        if [ "$has_win_pre3" = "true" ]; then
+          migrate_platform "windows" "$WIN_SRC_TAG" "$WIN_DST_TAG" "$WIN_OLD_PRE2_TAG" "$WIN_DST_TITLE"
+        else
+          echo "Skipping windows: ${WIN_SRC_TAG} already migrated/absent."
+        fi
+
+        if [ "$has_and_pre3" = "true" ]; then
+          migrate_platform "android" "$AND_SRC_TAG" "$AND_DST_TAG" "$AND_OLD_PRE2_TAG" "$AND_DST_TITLE"
+        else
+          echo "Skipping android: ${AND_SRC_TAG} already migrated/absent."
+        fi
+
+        echo "Prerelease cleanup and renumbering completed cleanly."

@@ -586,6 +586,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         can_emit,
                         current_url,
                         current,
+                        stability_hash,
                         compatibility_diagnostics,
                         actor,
                         call.trust,

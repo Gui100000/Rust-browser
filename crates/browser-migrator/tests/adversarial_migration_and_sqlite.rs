@@ -2036,7 +2036,7 @@ fn xss_dangerous_schemes_control_chars_bidi_and_credential_redaction_enforced() 
             url: bad_url.to_owned(),
             folder: None,
         });
-        let encoded = migrator.export_bundle(&bm_bundle).expect("export raw");
+        let encoded = serde_json::to_string_pretty(&bm_bundle).expect("raw fixture");
         let err = migrator
             .import_bundle(&encoded)
             .expect_err("disallowed bookmark URL must be rejected");
@@ -2057,7 +2057,7 @@ fn xss_dangerous_schemes_control_chars_bidi_and_credential_redaction_enforced() 
             title: "Adversarial".to_owned(),
             visit_count: 1,
         });
-        let encoded = migrator.export_bundle(&hist_bundle).expect("export raw");
+        let encoded = serde_json::to_string_pretty(&hist_bundle).expect("raw fixture");
         let err = migrator
             .import_bundle(&encoded)
             .expect_err("disallowed history URL must be rejected");
@@ -2076,12 +2076,8 @@ fn xss_dangerous_schemes_control_chars_bidi_and_credential_redaction_enforced() 
         }
 
         // CSV bookmarks import
-        let csv_bm = export_bookmarks_csv(&[PortableBookmark {
-            title: "Bad".to_owned(),
-            url: bad_url.to_owned(),
-            folder: None,
-        }])
-        .expect("csv export");
+        let escaped_csv_url = bad_url.replace('"', "\"\"");
+        let csv_bm = format!("title,url,folder\r\nBad,\"{escaped_csv_url}\",\r\n");
         let err = import_bookmarks_csv(&csv_bm).expect_err("CSV must reject disallowed URL");
         assert!(matches!(err, MigrationError::Validation(_)));
         assert!(!err.to_string().contains(secret_marker));

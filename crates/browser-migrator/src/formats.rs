@@ -5,11 +5,13 @@
 //! zero additional dependencies). It is always available on Desktop, Tablet, and
 //! Phone builds (`--no-default-features`).
 //!
-//! All inbound parsers enforce [`MAX_PORTABLE_BUNDLE_BYTES`] and validate every
-//! imported URL via `browser_core::config::validate_safe_url` without ever leaking
-//! raw URLs or titles in error messages.
+//! All inbound parsers and outbound exporters enforce [`MAX_PORTABLE_BUNDLE_BYTES`]
+//! and validate every URL via `browser_core::config::validate_safe_url` without ever
+//! leaking raw URLs or titles in error messages. Outbound exporters also scrub
+//! sensitive query and fragment parameters with `browser_core::redact_url_query_secrets`.
 
 use browser_core::config::validate_safe_url;
+use browser_core::redact_url_query_secrets;
 
 use crate::portable::{
     MAX_PORTABLE_BUNDLE_BYTES, MigrationError, PortableBookmark, PortableHistoryEntry,
@@ -41,6 +43,16 @@ const MAX_HTML_FOLDER_DEPTH: usize = 64;
 /// assert_eq!(parsed, bookmarks);
 /// ```
 pub fn export_bookmarks_html(bookmarks: &[PortableBookmark]) -> Result<String, MigrationError> {
+    let mut sanitized_urls = Vec::with_capacity(bookmarks.len());
+    for (index, bm) in bookmarks.iter().enumerate() {
+        validate_safe_url(&bm.url).map_err(|err| {
+            MigrationError::Validation(format!(
+                "disallowed HTML bookmark URL at index {index}: {err}"
+            ))
+        })?;
+        sanitized_urls.push(redact_url_query_secrets(&bm.url));
+    }
+
     let mut out = String::new();
     out.push_str("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n");
     out.push_str("<!-- This is an automatically generated file. -->\n");
@@ -61,11 +73,11 @@ pub fn export_bookmarks_html(bookmarks: &[PortableBookmark]) -> Result<String, M
     }
 
     // Emit root-level bookmarks first.
-    for bm in bookmarks {
+    for (index, bm) in bookmarks.iter().enumerate() {
         let is_root = bm.folder.as_deref().is_none_or(str::is_empty);
         if is_root {
             out.push_str("    <DT><A HREF=\"");
-            push_html_escaped(&mut out, &bm.url);
+            push_html_escaped(&mut out, &sanitized_urls[index]);
             out.push_str("\">");
             push_html_escaped(&mut out, &bm.title);
             out.push_str("</A>\n");
@@ -78,10 +90,10 @@ pub fn export_bookmarks_html(bookmarks: &[PortableBookmark]) -> Result<String, M
         push_html_escaped(&mut out, folder);
         out.push_str("</H3>\n");
         out.push_str("    <DL><p>\n");
-        for bm in bookmarks {
+        for (index, bm) in bookmarks.iter().enumerate() {
             if bm.folder.as_deref() == Some(folder) {
                 out.push_str("        <DT><A HREF=\"");
-                push_html_escaped(&mut out, &bm.url);
+                push_html_escaped(&mut out, &sanitized_urls[index]);
                 out.push_str("\">");
                 push_html_escaped(&mut out, &bm.title);
                 out.push_str("</A>\n");
@@ -223,10 +235,16 @@ pub fn import_bookmarks_html(html: &str) -> Result<Vec<PortableBookmark>, Migrat
 /// ```
 pub fn export_bookmarks_csv(bookmarks: &[PortableBookmark]) -> Result<String, MigrationError> {
     let mut out = String::from("title,url,folder\r\n");
-    for bm in bookmarks {
+    for (index, bm) in bookmarks.iter().enumerate() {
+        validate_safe_url(&bm.url).map_err(|err| {
+            MigrationError::Validation(format!(
+                "disallowed CSV bookmark URL at index {index}: {err}"
+            ))
+        })?;
+        let safe_url = redact_url_query_secrets(&bm.url);
         push_csv_field(&mut out, &bm.title);
         out.push(',');
-        push_csv_field(&mut out, &bm.url);
+        push_csv_field(&mut out, &safe_url);
         out.push(',');
         push_csv_field(&mut out, bm.folder.as_deref().unwrap_or_default());
         out.push_str("\r\n");
@@ -312,8 +330,14 @@ pub fn import_bookmarks_csv(csv: &str) -> Result<Vec<PortableBookmark>, Migratio
 /// ```
 pub fn export_history_csv(history: &[PortableHistoryEntry]) -> Result<String, MigrationError> {
     let mut out = String::from("url,title,visit_count\r\n");
-    for entry in history {
-        push_csv_field(&mut out, &entry.url);
+    for (index, entry) in history.iter().enumerate() {
+        validate_safe_url(&entry.url).map_err(|err| {
+            MigrationError::Validation(format!(
+                "disallowed CSV history URL at index {index}: {err}"
+            ))
+        })?;
+        let safe_url = redact_url_query_secrets(&entry.url);
+        push_csv_field(&mut out, &safe_url);
         out.push(',');
         push_csv_field(&mut out, &entry.title);
         out.push(',');
@@ -709,5 +733,117 @@ mod tests {
             import_bookmarks_csv(stray),
             Err(MigrationError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn export_html_and_csv_redact_query_and_fragment_secrets() {
+        let bookmarks = vec![
+            PortableBookmark {
+                title: "Root Callback".to_owned(),
+                url: "https://example.org/cb?access_token=gho_root999&page=2#id_token=jwt_root888"
+                    .to_owned(),
+                folder: None,
+            },
+            PortableBookmark {
+                title: "Folder API".to_owned(),
+                url: "https://example.org/api?api_key=key_folder777&lang=en#section".to_owned(),
+                folder: Some("Work".to_owned()),
+            },
+        ];
+
+        let html = export_bookmarks_html(&bookmarks).expect("HTML export should succeed");
+        assert!(!html.contains("gho_root999"));
+        assert!(!html.contains("jwt_root888"));
+        assert!(!html.contains("key_folder777"));
+        assert!(html.contains("access_token=[REDACTED]"));
+        assert!(html.contains("id_token=[REDACTED]"));
+        assert!(html.contains("api_key=[REDACTED]"));
+        assert!(html.contains("page=2"));
+        assert!(html.contains("lang=en#section"));
+
+        let csv_bm = export_bookmarks_csv(&bookmarks).expect("bookmarks CSV export should succeed");
+        assert!(!csv_bm.contains("gho_root999"));
+        assert!(!csv_bm.contains("jwt_root888"));
+        assert!(!csv_bm.contains("key_folder777"));
+        assert!(csv_bm.contains("access_token=[REDACTED]"));
+        assert!(csv_bm.contains("id_token=[REDACTED]"));
+        assert!(csv_bm.contains("api_key=[REDACTED]"));
+        assert!(csv_bm.contains("page=2"));
+
+        let history = vec![PortableHistoryEntry {
+            url: "https://example.org/login?session_id=sess_hist555&tab=1#token=frag_hist444"
+                .to_owned(),
+            title: "Login".to_owned(),
+            visit_count: 4,
+        }];
+        let csv_hist = export_history_csv(&history).expect("history CSV export should succeed");
+        assert!(!csv_hist.contains("sess_hist555"));
+        assert!(!csv_hist.contains("frag_hist444"));
+        assert!(csv_hist.contains("session_id=[REDACTED]"));
+        assert!(csv_hist.contains("token=[REDACTED]"));
+        assert!(csv_hist.contains("tab=1"));
+    }
+
+    #[test]
+    fn export_html_and_csv_reject_unsafe_and_userinfo_urls_without_leaking() {
+        let disallowed = [
+            ("javascript:alert('leak_js_91')", "leak_js_91"),
+            (
+                "data:text/html,<script>leak_data_92</script>",
+                "leak_data_92",
+            ),
+            (
+                "https://alice:pw_leak_93@example.org/private?token=tok_leak_94",
+                "pw_leak_93",
+            ),
+            (
+                "http://169.254.169.254/latest/meta-data/",
+                "169.254.169.254",
+            ),
+        ];
+
+        for (bad_url, forbidden_substr) in disallowed {
+            let bookmarks = vec![
+                PortableBookmark {
+                    title: "Safe".to_owned(),
+                    url: "https://www.rust-lang.org/".to_owned(),
+                    folder: None,
+                },
+                PortableBookmark {
+                    title: "Unsafe".to_owned(),
+                    url: bad_url.to_owned(),
+                    folder: Some("Bad".to_owned()),
+                },
+            ];
+
+            let html_err = export_bookmarks_html(&bookmarks)
+                .expect_err("HTML export must reject unsafe bookmark URL");
+            assert!(matches!(html_err, MigrationError::Validation(_)));
+            let html_msg = html_err.to_string();
+            assert!(html_msg.contains("index 1"));
+            assert!(!html_msg.contains(forbidden_substr));
+            assert!(!html_msg.contains("tok_leak_94"));
+
+            let csv_bm_err = export_bookmarks_csv(&bookmarks)
+                .expect_err("CSV bookmark export must reject unsafe bookmark URL");
+            assert!(matches!(csv_bm_err, MigrationError::Validation(_)));
+            let csv_bm_msg = csv_bm_err.to_string();
+            assert!(csv_bm_msg.contains("index 1"));
+            assert!(!csv_bm_msg.contains(forbidden_substr));
+            assert!(!csv_bm_msg.contains("tok_leak_94"));
+
+            let history = vec![PortableHistoryEntry {
+                url: bad_url.to_owned(),
+                title: "Unsafe".to_owned(),
+                visit_count: 1,
+            }];
+            let csv_hist_err = export_history_csv(&history)
+                .expect_err("CSV history export must reject unsafe history URL");
+            assert!(matches!(csv_hist_err, MigrationError::Validation(_)));
+            let csv_hist_msg = csv_hist_err.to_string();
+            assert!(csv_hist_msg.contains("index 0"));
+            assert!(!csv_hist_msg.contains(forbidden_substr));
+            assert!(!csv_hist_msg.contains("tok_leak_94"));
+        }
     }
 }

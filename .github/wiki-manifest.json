@@ -52,6 +52,12 @@
       "section": "guides"
     },
     {
+      "source": "android/README.md",
+      "slug": "Android-Shell",
+      "label": "Android Shell",
+      "section": "guides"
+    },
+    {
       "source": "docs/pure-rust-web-compatibility.md",
       "slug": "Pure-Rust-Web-Compatibility",
       "label": "Pure-Rust Web Compatibility",

@@ -7,6 +7,7 @@ on:
     paths:
       - "docs/**"
       - "crates/*/README.md"
+      - "android/README.md"
       - "README.md"
       - "CHANGELOG.md"
       - "CONTRIBUTING.md"
@@ -24,6 +25,7 @@ on:
     paths:
       - "docs/**"
       - "crates/*/README.md"
+      - "android/README.md"
       - "README.md"
       - "CHANGELOG.md"
       - "CONTRIBUTING.md"
@@ -113,6 +115,7 @@ jobs:
 
             const currentSha = runGit(["rev-parse", "HEAD"]);
             const watchedExact = new Set([
+              "android/README.md",
               "README.md",
               "CHANGELOG.md",
               "CONTRIBUTING.md",
@@ -250,13 +253,10 @@ jobs:
         with:
           ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'workflow_call') && 'refs/heads/main' || '' }}
 
-      - name: Setup pinned Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      - name: Stage and validate Wiki pages via repo-tool
-        run: >-
-          cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml --
-          stage-wiki --output "${{ runner.temp }}/wiki-stage"
+      - name: Stage and validate Wiki pages via composite action
+        uses: ./.github/actions/stage-wiki
+        with:
+          stage-dir: ${{ runner.temp }}/wiki-stage
 
       - name: Upload staged Wiki pages artifact
         uses: actions/upload-artifact@v7

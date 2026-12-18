@@ -70,3 +70,47 @@ codespaces:
   - changed-files:
       - any-glob-to-any-file:
           - ".devcontainer/**"
+
+android:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "android/**"
+
+mobile:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "android/**"
+          - "crates/browser-app-ffi/**"
+
+ffi:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-app-ffi/**"
+
+chore:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "tools/**"
+
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "SECURITY.md"
+          - "docs/security.md"
+          - ".github/codeql/**"
+
+privacy:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "PRIVACY.md"
+
+accessibility:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "ACCESSIBILITY.md"
+
+architecture:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/adr/**"
+          - "docs/architecture.md"

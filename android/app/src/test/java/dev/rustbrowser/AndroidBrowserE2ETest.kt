@@ -473,7 +473,7 @@ class AndroidBrowserE2ETest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun pinchZoomUpdatesViewportAndReloadPreservesZoomWhileTabSwitchResetsTo1x() {
+    fun pinchZoomUpdatesViewportAndReloadAndTabSwitchResetTo1x() {
         AndroidBrowserE2EHarness.launch(DeviceProfile.TABLET_PORTRAIT).use { harness ->
             // Apply 1.75x pinch-zoom on Tab 1
             assertTrue(harness.pinchZoomViewport(scaleFactor = 1.75f))
@@ -481,15 +481,20 @@ class AndroidBrowserE2ETest {
             assertEquals(1.75f, harness.activity.viewportSurface.currentZoomForTesting, 0.01f)
             assertEquals(1.75f, harness.bridge.activeTabZoom(), 0.01f)
 
-            // Reload active tab: zoom remains 1.75x
+            // Reload active tab: resets Kotlin, AccessibleViewportView, and FFI bridge zoom to 1.0f
             harness.tapGoOrReload()
             assertEquals(1, harness.bridge.reloadedTabIds.size)
-            assertEquals(1.75f, harness.activity.currentViewportZoomForTesting, 0.01f)
+            assertEquals(1.0f, harness.activity.currentViewportZoomForTesting, 0.01f)
+            assertEquals(1.0f, harness.activity.viewportSurface.currentZoomForTesting, 0.01f)
+            assertEquals(1.0f, harness.bridge.activeTabZoom(), 0.01f)
 
-            // Open Tab 2 -> resets zoom to 1.0f
+            // Re-zoom to 2.5x then open Tab 2 -> resets zoom to 1.0f
+            assertTrue(harness.pinchZoomViewport(scaleFactor = 2.5f))
+            assertEquals(2.5f, harness.activity.currentViewportZoomForTesting, 0.01f)
             harness.openNewTab()
             assertEquals(1.0f, harness.activity.currentViewportZoomForTesting, 0.01f)
             assertEquals(1.0f, harness.activity.viewportSurface.currentZoomForTesting, 0.01f)
+            assertEquals(1.0f, harness.bridge.activeTabZoom(), 0.01f)
         }
     }
 

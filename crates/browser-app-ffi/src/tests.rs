@@ -1782,3 +1782,240 @@ fn ui_snapshot_json_bumps_revision_for_media_edit_and_tab_context_calls() {
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }
+
+#[test]
+fn viewport_zoom_resets_to_1x_across_reload_same_url_tab_switch_and_offline_activation() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use browser_app::{
+        HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
+    };
+
+    use crate::{
+        browser_app_accessibility_snapshot_json, browser_app_reload_active_tab,
+        browser_app_set_viewport_zoom, browser_app_switch_tab,
+    };
+
+    struct StaticHtmlFetcher {
+        html: String,
+        downgrade_to_http: AtomicBool,
+    }
+
+    impl HttpFetcher for StaticHtmlFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            let final_url = if self.downgrade_to_http.load(Ordering::SeqCst) {
+                request.url.replacen("https://", "http://", 1)
+            } else {
+                request.url.clone()
+            };
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata {
+                    final_url,
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    content_language: None,
+                    x_robots_tag: None,
+                    tdm_reservation: None,
+                    tdm_policy: None,
+                    headers: BTreeMap::new(),
+                    raw_headers: Vec::new(),
+                },
+                body: self.html.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    let read_a11y_scroll_metrics = |handle: *mut BrowserAppHandle| -> (f64, f64) {
+        let mut snap_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { browser_app_accessibility_snapshot_json(handle, &mut snap_ptr) },
+            FfiStatus::Ok as i32
+        );
+        let snap_str = unsafe { CStr::from_ptr(snap_ptr) }
+            .to_str()
+            .expect("valid utf8 snapshot")
+            .to_owned();
+        assert_eq!(
+            unsafe { browser_app_string_free(snap_ptr) },
+            FfiStatus::Ok as i32
+        );
+        let snap: serde_json::Value = serde_json::from_str(&snap_str).expect("valid snapshot json");
+        let viewport_width = snap["viewport_subtree"]["viewport_rect"]["width"]
+            .as_f64()
+            .unwrap_or(0.0);
+        let max_scroll_x = snap["viewport_subtree"]["max_scroll_x"]
+            .as_f64()
+            .unwrap_or(0.0);
+        let doc_width = viewport_width + max_scroll_x;
+        (doc_width, max_scroll_x)
+    };
+
+    let page_url = "https://zoom-reset-ffi.example/article";
+    let page_html = r#"<html><body><main style="width: 412px; height: 892px;">
+        <button style="width: 180px; height: 48px;">Read</button>
+    </main></body></html>"#;
+
+    // 1. Online fetcher path: reload and same-URL tab switch both reset 3.0x zoom -> 1.0x.
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                892,
+                2.0,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let fetcher = Arc::new(StaticHtmlFetcher {
+        html: page_html.to_owned(),
+        downgrade_to_http: AtomicBool::new(false),
+    });
+    unsafe { &mut *handle }
+        .app
+        .with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+    let c_url = CString::new(page_url).expect("valid url");
+    let mut tab1: u64 = 0;
+    let mut tab2: u64 = 0;
+    assert_eq!(
+        unsafe { browser_app_open_tab(handle, c_url.as_ptr(), &mut tab1) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_open_tab(handle, c_url.as_ptr(), &mut tab2) },
+        FfiStatus::Ok as i32
+    );
+
+    let mut applied: f32 = 0.0;
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(handle, 3.0, &mut applied) },
+        FfiStatus::Ok as i32
+    );
+    assert!((applied - 3.0).abs() < f32::EPSILON);
+    let (doc_w_zoomed, max_sx_zoomed) = read_a11y_scroll_metrics(handle);
+    assert!(
+        (doc_w_zoomed - 1236.0).abs() < 1.0 && (max_sx_zoomed - 824.0).abs() < 1.0,
+        "expected 3x zoomed doc_width~1236 and max_scroll_x~824, got ({doc_w_zoomed}, {max_sx_zoomed})"
+    );
+
+    // Reload active tab resets 3.0x zoom to 1.0x.
+    assert_eq!(
+        unsafe { browser_app_reload_active_tab(handle) },
+        FfiStatus::Ok as i32
+    );
+    assert!(
+        (unsafe { &*handle }.app.web_engine().viewport_zoom() - 1.0).abs() < f32::EPSILON,
+        "reload_active_tab must reset viewport_zoom to 1.0"
+    );
+    let (doc_w_reloaded, max_sx_reloaded) = read_a11y_scroll_metrics(handle);
+    assert!(
+        (doc_w_reloaded - 412.0).abs() < 1.0 && max_sx_reloaded.abs() < 0.01,
+        "reloaded 1x viewport should have doc_width=412 and max_scroll_x=0, got ({doc_w_reloaded}, {max_sx_reloaded})"
+    );
+
+    // Zoom to 3.0x again and switch to Tab 1 (same URL) -> resets to 1.0x.
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(handle, 3.0, &mut applied) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_switch_tab(handle, tab1) },
+        FfiStatus::Ok as i32
+    );
+    assert!(
+        (unsafe { &*handle }.app.web_engine().viewport_zoom() - 1.0).abs() < f32::EPSILON,
+        "same-URL switch_tab must reset viewport_zoom to 1.0"
+    );
+    let (doc_w_switched, max_sx_switched) = read_a11y_scroll_metrics(handle);
+    assert!(
+        (doc_w_switched - 412.0).abs() < 1.0 && max_sx_switched.abs() < 0.01,
+        "switched 1x viewport should have doc_width=412 and max_scroll_x=0, got ({doc_w_switched}, {max_sx_switched})"
+    );
+
+    // Policy-blocked tab switch (HTTPS->HTTP downgrade) keeps tab1 active and preserves 3.0x zoom.
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(handle, 3.0, &mut applied) },
+        FfiStatus::Ok as i32
+    );
+    fetcher.downgrade_to_http.store(true, Ordering::SeqCst);
+    assert_eq!(
+        unsafe { browser_app_switch_tab(handle, tab2) },
+        FfiStatus::NavigationBlocked as i32
+    );
+    assert!(
+        (unsafe { &*handle }.app.web_engine().viewport_zoom() - 3.0).abs() < f32::EPSILON,
+        "policy-blocked switch_tab must preserve active tab's 3.0x zoom"
+    );
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+
+    // 2. Offline path (no HTTP fetcher): reload and offline tab activation reset 3.0x zoom -> 1.0x.
+    let mut offline_handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                892,
+                2.0,
+                &mut offline_handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let mut off_tab1: u64 = 0;
+    let mut off_tab2: u64 = 0;
+    assert_eq!(
+        unsafe { browser_app_open_tab(offline_handle, c_url.as_ptr(), &mut off_tab1) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_open_tab(offline_handle, c_url.as_ptr(), &mut off_tab2) },
+        FfiStatus::Ok as i32
+    );
+    unsafe { &mut *offline_handle }
+        .app
+        .web_engine_mut()
+        .load_html(page_url, page_html);
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(offline_handle, 3.0, &mut applied) },
+        FfiStatus::Ok as i32
+    );
+    let reload_status = unsafe { browser_app_reload_active_tab(offline_handle) };
+    assert!(
+        reload_status == FfiStatus::Ok as i32
+            || reload_status == FfiStatus::NavigationFailed as i32
+    );
+    assert!(
+        (unsafe { &*offline_handle }.app.web_engine().viewport_zoom() - 1.0).abs() < f32::EPSILON,
+        "offline reload_active_tab must reset viewport_zoom to 1.0"
+    );
+
+    assert_eq!(
+        unsafe { browser_app_set_viewport_zoom(offline_handle, 3.0, &mut applied) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_switch_tab(offline_handle, off_tab1) },
+        FfiStatus::Ok as i32
+    );
+    assert!(
+        (unsafe { &*offline_handle }.app.web_engine().viewport_zoom() - 1.0).abs() < f32::EPSILON,
+        "offline switch_tab must reset viewport_zoom to 1.0"
+    );
+    let (_, off_max_sx) = read_a11y_scroll_metrics(offline_handle);
+    assert!(
+        off_max_sx.abs() < 0.01,
+        "offline switched tab should have max_scroll_x == 0.0, got {off_max_sx}"
+    );
+    assert_eq!(
+        unsafe { browser_app_destroy(offline_handle) },
+        FfiStatus::Ok as i32
+    );
+}

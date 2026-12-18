@@ -7,6 +7,8 @@ on:
     paths:
       - ".devcontainer/**"
       - "rust-toolchain.toml"
+      - "deny.toml"
+      - "tools/repo-tool/**"
       - ".github/workflows/devcontainer-ci.yml"
   push:
     branches:
@@ -14,6 +16,8 @@ on:
     paths:
       - ".devcontainer/**"
       - "rust-toolchain.toml"
+      - "deny.toml"
+      - "tools/repo-tool/**"
       - ".github/workflows/devcontainer-ci.yml"
   workflow_dispatch:
   workflow_call:
@@ -253,3 +257,75 @@ jobs:
               f"ports {cfg['forwardPorts']}, zero banned -sys packages."
           )
           PY
+
+  smoke-test-devcontainer:
+    name: Build & Smoke-Test Pure-Rust DevContainer
+    needs: validate-devcontainer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install @devcontainers/cli
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          CLI_PREFIX="${RUNNER_TEMP}/devcontainer-cli"
+          npm install --prefix "${CLI_PREFIX}" @devcontainers/cli
+          echo "${CLI_PREFIX}/node_modules/.bin" >> "${GITHUB_PATH}"
+          "${CLI_PREFIX}/node_modules/.bin/devcontainer" --version
+
+      - name: Build and start DevContainer
+        run: |
+          set -euo pipefail
+          devcontainer up --workspace-folder .
+
+      - name: Verify non-root user, Rust toolchain parity, and Pure-Rust CLI tools inside DevContainer
+        run: |
+          set -euo pipefail
+
+          ACTUAL_USER="$(devcontainer exec --workspace-folder . whoami | tr -d '\r\n')"
+          echo "Container user: ${ACTUAL_USER}"
+          if [ "${ACTUAL_USER}" != "vscode" ]; then
+            echo "ERROR: expected DevContainer remoteUser 'vscode', got '${ACTUAL_USER}'" >&2
+            exit 1
+          fi
+
+          EXPECTED_RUST="$(python3 -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          RUSTC_VERSION="$(devcontainer exec --workspace-folder . rustc --version | tr -d '\r\n')"
+          echo "Expected Rust channel: ${EXPECTED_RUST}"
+          echo "Container rustc:       ${RUSTC_VERSION}"
+          case "${RUSTC_VERSION}" in
+            "rustc ${EXPECTED_RUST} "*|"rustc ${EXPECTED_RUST}-"*) ;;
+            *)
+              echo "ERROR: container rustc (${RUSTC_VERSION}) does not match rust-toolchain.toml (${EXPECTED_RUST})" >&2
+              exit 1
+              ;;
+          esac
+
+          devcontainer exec --workspace-folder . cargo fmt --version
+          devcontainer exec --workspace-folder . cargo clippy --version
+          devcontainer exec --workspace-folder . cargo deny --version
+          devcontainer exec --workspace-folder . cargo audit --version
+
+      - name: Run workspace check and repo-tool self-test inside DevContainer
+        run: |
+          set -euo pipefail
+          devcontainer exec --workspace-folder . cargo check --workspace
+          devcontainer exec --workspace-folder . cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
+
+      - name: Clean up DevContainer
+        if: always()
+        run: |
+          set -euo pipefail
+          WORKSPACE_DIR="$(pwd -P)"
+          CONTAINER_IDS="$(docker ps -aq --filter "label=devcontainer.local_folder=${WORKSPACE_DIR}")"
+          if [ -n "${CONTAINER_IDS}" ]; then
+            echo "${CONTAINER_IDS}" | xargs -r docker rm -f
+          fi

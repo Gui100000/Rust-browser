@@ -42,3 +42,17 @@ updates:
       - "dependencies"
     commit-message:
       prefix: "chore(android)"
+
+  - package-ecosystem: "devcontainers"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "codespaces"
+      - "dependencies"
+    commit-message:
+      prefix: "chore(devcontainer)"

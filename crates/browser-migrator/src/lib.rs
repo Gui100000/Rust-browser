@@ -7,6 +7,26 @@
 //! - [`sqlite_reader`]: Always-available `#![forbid(unsafe_code)]`, zero-dependency
 //!   read-only SQLite 3 B-tree page and record parser.
 //! - `desktop`: Enabled only when the `desktop-profiles` Cargo feature is active.
+//!
+//! # Example
+//!
+//! ```rust
+//! use browser_migrator::{
+//!     JsonPortableMigrator, PortableBookmark, PortableMigrationBundle, PortableMigrator,
+//! };
+//!
+//! let migrator = JsonPortableMigrator;
+//! let mut bundle = PortableMigrationBundle::default();
+//! bundle.bookmarks.push(PortableBookmark {
+//!     title: "Rust".to_owned(),
+//!     url: "https://www.rust-lang.org".to_owned(),
+//!     folder: Some("Dev".to_owned()),
+//! });
+//!
+//! let encoded = migrator.export_bundle(&bundle).expect("export should succeed");
+//! let decoded = migrator.import_bundle(&encoded).expect("import should succeed");
+//! assert_eq!(decoded, bundle);
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

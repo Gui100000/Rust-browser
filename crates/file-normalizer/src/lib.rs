@@ -11,6 +11,24 @@
 //!   ([`CodeSourceStyle::MonospaceEditor`]).
 //! - Optional Cargo features (`documents`, `pdf`, `ocr`, `search`, `media`) enable Pure-Rust
 //!   converters, audio/video demuxing (`symphonia`), and local [`Bm25ChunkIndex`] search.
+//!
+//! # Example
+//!
+//! ```rust
+//! use file_normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
+//!
+//! let input = NormalizationInput {
+//!     source_uri: "https://example.org/snippet.md".to_owned(),
+//!     mime_type: "text/markdown".to_owned(),
+//!     content: "```rust\nfn answer() -> u32 {\n    42\n}\n```\n".to_owned(),
+//! };
+//!
+//! let bundle = PlainTextNormalizer
+//!     .normalize(&input)
+//!     .expect("markdown normalization should succeed");
+//! assert_eq!(bundle.code_blocks.len(), 1);
+//! assert!(bundle.code_blocks[0].content.contains("    42"));
+//! ```
 
 #![warn(missing_docs)]
 

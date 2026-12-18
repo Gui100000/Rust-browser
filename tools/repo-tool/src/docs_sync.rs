@@ -303,6 +303,11 @@ pub fn run_check_docs_sync(
     // -----------------------------------------------------------------------
     check_contributor_funnel_docs(repo_root, &mut errors);
 
+    // -----------------------------------------------------------------------
+    // 13. Verify per-crate README parity (features, pub mods, CLI flags, C-ABI)
+    // -----------------------------------------------------------------------
+    check_crate_readmes_parity(repo_root, &workspace_packages, &parsed_flags, &mut errors);
+
     if !errors.is_empty() {
         eprintln!("Documentation sync check FAILED:");
         for err in &errors {
@@ -312,7 +317,7 @@ pub fn run_check_docs_sync(
     }
 
     println!(
-        "Documentation sync check PASSED ({} workspace crates, CLI flags={:?}, browser-migrator toml_dep={}, compliance_docs={}, registry_metadata=verified, readability_and_ux_guards=verified).",
+        "Documentation sync check PASSED ({} workspace crates, CLI flags={:?}, browser-migrator toml_dep={}, compliance_docs={}, registry_metadata=verified, readability_and_ux_guards=verified, crate_readmes=verified).",
         actual_internal_deps.len(),
         parsed_flags.iter().collect::<Vec<_>>(),
         has_toml_dep,
@@ -1395,6 +1400,421 @@ fn validate_contributor_funnel_docs(
     }
 }
 
+fn check_crate_readmes_parity(
+    repo_root: &Path,
+    workspace_packages: &BTreeMap<String, &JsonValue>,
+    parsed_cli_flags: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    let empty_flags = BTreeSet::new();
+    let empty_symbols = BTreeSet::new();
+
+    for (crate_name, pkg) in workspace_packages {
+        let manifest_path_str = pkg
+            .get("manifest_path")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let manifest_path = Path::new(manifest_path_str);
+        let crate_dir = manifest_path.parent().unwrap_or(repo_root);
+        let readme_path = crate_dir.join("README.md");
+        let rel_readme = readme_path
+            .strip_prefix(repo_root)
+            .unwrap_or(&readme_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let readme_text = match fs::read_to_string(&readme_path) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!(
+                    "Crate `{crate_name}` is missing readable README at `{rel_readme}`: {e}"
+                ));
+                continue;
+            }
+        };
+
+        let mut features = BTreeSet::new();
+        if let Some(feat_map) = pkg.get("features").and_then(JsonValue::as_object) {
+            for feat_name in feat_map.keys() {
+                if feat_name != "default" {
+                    features.insert(feat_name.clone());
+                }
+            }
+        }
+
+        let lib_rs_path = crate_dir.join("src/lib.rs");
+        let pub_mods = if lib_rs_path.is_file() {
+            match fs::read_to_string(&lib_rs_path) {
+                Ok(src) => extract_pub_mod_names(&src),
+                Err(e) => {
+                    errors.push(format!(
+                        "Failed to read `{}` for `{crate_name}` pub mod parity check: {e}",
+                        lib_rs_path
+                            .strip_prefix(repo_root)
+                            .unwrap_or(&lib_rs_path)
+                            .display()
+                    ));
+                    BTreeSet::new()
+                }
+            }
+        } else {
+            BTreeSet::new()
+        };
+
+        let cli_flags = if crate_name == "browser-app" {
+            parsed_cli_flags
+        } else {
+            &empty_flags
+        };
+
+        let ffi_symbols = if crate_name == "browser-app-ffi" {
+            let header_path = crate_dir.join("include/browser_app_ffi.h");
+            match fs::read_to_string(&header_path) {
+                Ok(header) => extract_c_abi_symbols(&header),
+                Err(e) => {
+                    errors.push(format!(
+                        "Failed to read `{}` for `browser-app-ffi` C-ABI parity check: {e}",
+                        header_path
+                            .strip_prefix(repo_root)
+                            .unwrap_or(&header_path)
+                            .display()
+                    ));
+                    BTreeSet::new()
+                }
+            }
+        } else {
+            empty_symbols.clone()
+        };
+
+        validate_crate_readme_parity(
+            crate_name,
+            &rel_readme,
+            &readme_text,
+            &features,
+            &pub_mods,
+            cli_flags,
+            &ffi_symbols,
+            errors,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_crate_readme_parity(
+    crate_name: &str,
+    rel_readme: &str,
+    readme_text: &str,
+    features: &BTreeSet<String>,
+    pub_mods: &BTreeSet<String>,
+    cli_flags: &BTreeSet<String>,
+    ffi_symbols: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    check_markdown_readability(rel_readme, readme_text, false, errors);
+
+    let missing_features: Vec<&String> = features
+        .iter()
+        .filter(|feat| !readme_documents_code_token(readme_text, feat))
+        .collect();
+    if !missing_features.is_empty() {
+        errors.push(format!(
+            "Crate `{crate_name}` README (`{rel_readme}`) is missing Cargo feature(s): {missing_features:?}."
+        ));
+    }
+
+    let missing_mods: Vec<&String> = pub_mods
+        .iter()
+        .filter(|m| !readme_documents_code_token(readme_text, m))
+        .collect();
+    if !missing_mods.is_empty() {
+        errors.push(format!(
+            "Crate `{crate_name}` README (`{rel_readme}`) is missing `pub mod` export(s): {missing_mods:?}."
+        ));
+    }
+
+    let missing_flags: Vec<&String> = cli_flags
+        .iter()
+        .filter(|flag| !readme_documents_cli_flag(readme_text, flag))
+        .collect();
+    if !missing_flags.is_empty() {
+        errors.push(format!(
+            "Crate `{crate_name}` README (`{rel_readme}`) is missing CLI flag(s): {missing_flags:?}."
+        ));
+    }
+
+    let missing_ffi: Vec<&String> = ffi_symbols
+        .iter()
+        .filter(|sym| !readme_documents_code_token(readme_text, sym))
+        .collect();
+    if !missing_ffi.is_empty() {
+        errors.push(format!(
+            "Crate `{crate_name}` README (`{rel_readme}`) is missing C-ABI symbol(s): {missing_ffi:?}."
+        ));
+    }
+}
+
+fn readme_documents_code_token(readme: &str, token: &str) -> bool {
+    readme.contains(&format!("`{token}`"))
+}
+
+fn readme_documents_cli_flag(readme: &str, flag: &str) -> bool {
+    if readme.contains(&format!("`{flag}`")) || readme.contains(&format!("`{flag} ")) {
+        return true;
+    }
+    let bytes = readme.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = readme[start..].find(flag) {
+        let pos = start + rel;
+        let end = pos + flag.len();
+        let prev_ok = pos == 0
+            || !(bytes[pos - 1].is_ascii_alphanumeric()
+                || bytes[pos - 1] == b'_'
+                || bytes[pos - 1] == b'-');
+        let next_ok = end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn strip_rust_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                out.push_str("  ");
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.push_str("  ");
+                i += 2;
+            } else if bytes[i] == b'\n' {
+                out.push('\n');
+                i += 1;
+            } else {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        if in_string {
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            let len = ch.len_utf8();
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            out.push(ch);
+            i += len;
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            out.push_str("  ");
+            i += 2;
+            continue;
+        }
+
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+
+        let ch = src[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_cfg_test_attribute(attr: &str) -> bool {
+    let compact: String = attr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.contains("cfg(test)") || compact.contains("cfg(all(") && compact.contains(",test")
+}
+
+fn extract_pub_mod_names(lib_rs: &str) -> BTreeSet<String> {
+    let cleaned = strip_rust_comments(lib_rs);
+    let mut mods = BTreeSet::new();
+    let mut brace_depth = 0usize;
+    let mut attr_bracket_depth = 0usize;
+    let mut current_attr = String::new();
+    let mut pending_cfg_test = false;
+
+    for raw_line in cleaned.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if brace_depth == 0 {
+            if attr_bracket_depth > 0 {
+                current_attr.push_str(trimmed);
+                let opens = trimmed.bytes().filter(|&b| b == b'[').count();
+                let closes = trimmed.bytes().filter(|&b| b == b']').count();
+                attr_bracket_depth = attr_bracket_depth
+                    .saturating_add(opens)
+                    .saturating_sub(closes);
+                if attr_bracket_depth == 0 {
+                    if is_cfg_test_attribute(&current_attr) {
+                        pending_cfg_test = true;
+                    }
+                    current_attr.clear();
+                }
+                continue;
+            }
+
+            if trimmed.starts_with("#![") {
+                continue;
+            }
+
+            if trimmed.starts_with("#[") {
+                let opens = trimmed.bytes().filter(|&b| b == b'[').count();
+                let closes = trimmed.bytes().filter(|&b| b == b']').count();
+                if opens > closes {
+                    attr_bracket_depth = opens - closes;
+                    current_attr.clear();
+                    current_attr.push_str(trimmed);
+                } else if is_cfg_test_attribute(trimmed) {
+                    pending_cfg_test = true;
+                }
+                continue;
+            }
+
+            if !pending_cfg_test
+                && let Some(after_pub) = trimmed.strip_prefix("pub")
+                && after_pub.starts_with(char::is_whitespace)
+                && let Some(after_mod) = after_pub.trim_start().strip_prefix("mod")
+                && after_mod.starts_with(char::is_whitespace)
+            {
+                let ident: String = after_mod
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() {
+                    mods.insert(ident);
+                }
+            }
+        }
+
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+        let next_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+
+        if (brace_depth == 0 && next_depth == 0 && trimmed.ends_with(';'))
+            || (brace_depth > 0 && next_depth == 0)
+            || (brace_depth == 0 && opens > 0 && next_depth == 0)
+        {
+            pending_cfg_test = false;
+        }
+
+        brace_depth = next_depth;
+    }
+
+    mods
+}
+
+fn strip_c_comments(header: &str) -> String {
+    let bytes = header.as_bytes();
+    let mut out = String::with_capacity(header.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out.push_str("  ");
+            i += 2;
+            while i < bytes.len() {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    out.push_str("  ");
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let ch = header[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn extract_c_abi_symbols(header: &str) -> BTreeSet<String> {
+    let cleaned = strip_c_comments(header);
+    let bytes = cleaned.as_bytes();
+    let prefix = "browser_app_";
+    let mut symbols = BTreeSet::new();
+    let mut search_from = 0;
+
+    while let Some(rel) = cleaned[search_from..].find(prefix) {
+        let pos = search_from + rel;
+        let prev_ok =
+            pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if prev_ok {
+            let mut end = pos + prefix.len();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_lowercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            let mut after = end;
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if end > pos + prefix.len() && after < bytes.len() && bytes[after] == b'(' {
+                symbols.insert(cleaned[pos..end].to_string());
+            }
+            search_from = end;
+        } else {
+            search_from = pos + prefix.len();
+        }
+    }
+
+    symbols
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1690,5 +2110,148 @@ contact_links:
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_pub_mod_names_ignores_pub_crate_and_cfg_test_but_keeps_following_pub_mods() {
+        let src = r#"
+//! Crate docs
+#![forbid(unsafe_code)]
+
+pub mod alpha;
+pub(crate) mod governance_core;
+pub(super) mod internal_helper;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub mod desktop_host;
+#[cfg(test)]
+mod tests;
+pub mod tls_policy;
+#[cfg(test)]
+pub mod test_only_mod;
+#[cfg(test)]
+mod inline_tests {
+    pub mod nested_ignored;
+}
+pub mod omega;
+"#;
+        let mods = extract_pub_mod_names(src);
+        let expected: BTreeSet<String> = ["alpha", "desktop_host", "tls_policy", "omega"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(mods, expected);
+    }
+
+    #[test]
+    fn extract_c_abi_symbols_ignores_comments_and_captures_declarations() {
+        let header = r#"
+/**
+ * Frees strings with browser_app_comment_only().
+ */
+// browser_app_line_comment_only()
+int32_t browser_app_create(uint32_t host, BrowserAppHandle **out);
+int32_t browser_app_destroy(BrowserAppHandle *handle);
+int32_t browser_app_dispatch_accessibility_action(
+    BrowserAppHandle *handle,
+    uint64_t node_id
+);
+"#;
+        let syms = extract_c_abi_symbols(header);
+        let expected: BTreeSet<String> = [
+            "browser_app_create",
+            "browser_app_destroy",
+            "browser_app_dispatch_accessibility_action",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(syms, expected);
+    }
+
+    #[test]
+    fn crate_readme_parity_passes_for_aligned_fixture() {
+        let readme = r#"
+# `example-crate`
+
+Features: `net`, `wasmi`.
+Modules: `backend`, `tls_policy`.
+CLI: `--headless`, `--mcp-stdio`.
+FFI: `browser_app_create`, `browser_app_destroy`.
+"#;
+        let features: BTreeSet<String> = ["net", "wasmi"].into_iter().map(str::to_string).collect();
+        let pub_mods: BTreeSet<String> = ["backend", "tls_policy"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let cli_flags: BTreeSet<String> = ["--headless", "--mcp-stdio"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let ffi_symbols: BTreeSet<String> = ["browser_app_create", "browser_app_destroy"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        let mut errors = Vec::new();
+        validate_crate_readme_parity(
+            "example-crate",
+            "crates/example-crate/README.md",
+            readme,
+            &features,
+            &pub_mods,
+            &cli_flags,
+            &ffi_symbols,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+    }
+
+    #[test]
+    fn crate_readme_parity_catches_missing_feature_pub_mod_cli_flag_and_ffi_symbol() {
+        let readme = "# `example-crate`\n\nOnly documents `net` and `backend`.\n";
+        let features: BTreeSet<String> = ["net", "wasmi"].into_iter().map(str::to_string).collect();
+        let pub_mods: BTreeSet<String> = ["backend", "tls_policy"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let cli_flags: BTreeSet<String> = ["--headless"].into_iter().map(str::to_string).collect();
+        let ffi_symbols: BTreeSet<String> = ["browser_app_edit_captured_media_json"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        let mut errors = Vec::new();
+        validate_crate_readme_parity(
+            "example-crate",
+            "crates/example-crate/README.md",
+            readme,
+            &features,
+            &pub_mods,
+            &cli_flags,
+            &ffi_symbols,
+            &mut errors,
+        );
+        assert_eq!(errors.len(), 4, "expected 4 errors, got: {errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("example-crate") && e.contains("wasmi"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("example-crate") && e.contains("tls_policy"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("example-crate") && e.contains("--headless"))
+        );
+        assert!(errors.iter().any(|e| {
+            e.contains("example-crate") && e.contains("browser_app_edit_captured_media_json")
+        }));
     }
 }

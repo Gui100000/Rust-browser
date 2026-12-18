@@ -1,8 +1,9 @@
 //! Responsive, touch-and-desktop-ready UI architecture boundaries for PC, Tablet, and Phone.
 //!
-//! `browser-ui` is intentionally decoupled from concrete GUI frameworks (`iced`/`egui`) in
-//! Phase 1 so layout breakpoints, input abstractions, handoff controls, accessibility models,
-//! and settings models remain testable and portable across desktop and mobile targets.
+//! `browser-ui` keeps its default build (`default = []`) toolkit-free so responsive layout
+//! breakpoints, input abstractions, handoff controls, accessibility models, and settings models
+//! remain testable and portable across desktop and mobile targets, while opt-in `gui-wgpu`
+//! provides the `wgpu_host` (`egui` + `wgpu` + `winit` + `AccessKit`) desktop GUI host.
 //!
 //! # Example
 //!

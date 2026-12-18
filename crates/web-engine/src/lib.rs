@@ -5,6 +5,28 @@
 //! abstraction (designed for Pure-Rust MIT/Apache-2.0 `wasmi` interpreter execution, iOS W^X-safe,
 //! zero JIT / zero `wasmtime`), optional `adblock` filtering, DOM/ARIA semantic graph, recursive
 //! Merkle diffing, Set-of-Mark overlays, and structured compatibility diagnostics.
+//!
+//! # Example
+//!
+//! ```rust
+//! use web_engine::{AriaRole, PureRustWebEngine, WebEngineBackend};
+//!
+//! let mut engine = PureRustWebEngine::new();
+//! engine.load_html(
+//!     "https://example.org",
+//!     r#"<html><body>
+//!         <button style="width: 140px; height: 40px;">Continue</button>
+//!         <a href="/docs">Docs</a>
+//!     </body></html>"#,
+//! );
+//!
+//! let overlay = engine.capture_set_of_mark(1280, 720);
+//! assert_eq!(overlay.items.len(), 2);
+//! assert!(overlay
+//!     .items
+//!     .iter()
+//!     .any(|item| item.role == AriaRole::Button && item.label == "Continue"));
+//! ```
 
 pub mod adblock;
 pub mod backend;

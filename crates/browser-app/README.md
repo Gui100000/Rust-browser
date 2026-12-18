@@ -2,7 +2,7 @@
 
 Unified Headless + GUI composition root structured as an **embeddable library (`src/lib.rs`)** for Desktop, Android, and iOS host shells plus a **thin desktop CLI binary (`src/main.rs`)**.
 
-> **Status:** Currently wires `MockWebEngine`, `PlainTextNormalizer`, `HeadlessUiShell`, `InMemoryTabManager`, `SharedStateOrchestrator`, `DefaultTaintFirewall`, `JsonPortableMigrator`, and `MetadataFallbackDescriber` with Headless <-> GUI state hot-swap. Full `PureRustWebEngine`/`HtmlNormalizer` wiring, native GUI windows, and mobile host FFI shells are **Planned for Phases 4–5**.
+> **Status:** Wires `PureRustWebEngine`, `HtmlNormalizer`, `UniversalNormalizer`, `PostCaptureMediaEditor`, `FileMetadataInspector`, `HeadlessUiShell`, `HostBridgeState`, `SharedStateOrchestrator`, `DefaultTaintFirewall`, `JsonPortableMigrator`, `MetadataFallbackDescriber`, live loopback MCP/CDP transports, optional `wgpu`/`egui`/`winit` desktop GUI (`desktop_host` under `gui-wgpu`), signed self-updates (`updater`), and `redb` persistence (`persistence`) — all **Implemented on `main`**.
 
 ## Allowed Internal Workspace Dependencies
 
@@ -10,16 +10,58 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 
 ## Cargo Features
 
+`default = ["desktop-profiles", "persistence", "js", "layout", "documents", "pdf", "search", "ocr"]`. Pass `--no-default-features` for minimal mobile/FFI builds.
+
 | Feature | Default | Description |
 | --- | --- | --- |
-| `desktop-profiles` | Yes | Forwards `browser-migrator/desktop-profiles` for desktop builds. Disable via `--no-default-features` for Android/iOS host embedding. |
+| `desktop-profiles` | Yes | Forwards `browser-migrator/desktop-profiles` and enables `FileAuditSink` and desktop terminal runner. |
+| `persistence` | Yes | Forwards `browser-core/persistence` (`redb` persistent `tabs.redb` and `audit.redb` stores). |
+| `js` | Yes | Forwards `web-engine/js` (`boa_engine` Pure-Rust JavaScript runtime and `--js-worker` subprocess). |
+| `layout` | Yes | Forwards `web-engine/layout` (`taffy` CSS Flexbox/Grid layout computation). |
+| `documents` | Yes | Forwards `file-normalizer/documents` (`yolowdoc` Office/ODF/EPUB/CSV conversion). |
+| `pdf` | Yes | Forwards `file-normalizer/pdf` (`yolowpdf` Pure-Rust PDF extraction). |
+| `search` | Yes | Forwards `file-normalizer/search` (`tantivy` local BM25 chunk indexing). |
+| `ocr` | Yes | Forwards `file-normalizer/ocr` (`ocrs` Pure-Rust OCR). |
+| `vector-render` | No | Forwards `web-engine/vector-render` (`vello_cpu` + `parley` vector viewport rasterization). |
+| `wasmi` | No | Forwards `web-engine/wasmi` and `agent-mcp/wasmi` (Pure-Rust Wasm/WASI sandbox). |
+| `adblock` | No | Forwards `web-engine/adblock` (isolated `MPL-2.0` content blocker). |
+| `accesskit` | No | Forwards `browser-ui/accesskit` (`AccessKitBridge` native accessibility tree). |
+| `gui-wgpu` | No | Forwards `browser-ui/gui-wgpu` and enables the `desktop_host` module (`wgpu`/`egui`/`winit` desktop window). |
+| `net` | No | Forwards `web-engine/net` (live Pure-Rust HTTP/HTTPS fetching with `rustls-rustcrypto`). |
+| `desktop-keyring` | No | Forwards `browser-core/desktop-keyring` (OS keyring credential vault backend). |
+| `media` | No | Forwards `file-normalizer/media` (`symphonia` Pure-Rust audio decoding). |
+| `updater` | No | Forwards `browser-core/updater` + `serde_json` for Ed25519 signed desktop self-updates. |
 
-## Key Public Types & Entrypoints
+## Key Public Modules, Types & Entrypoints
 
-| Target | Key Exports | Responsibility |
+| Module / Target | Key Exports | Responsibility |
 | --- | --- | --- |
-| `src/lib.rs` | `BrowserApp`, `AppHostTarget` (`Desktop`, `Android`, `Ios`), `AppStatusSummary` | Embeddable application facade supporting `hot_swap_mode()`, `handle_viewport_resize()`, `open_tab()`, `close_tab()`, `normalize_document()`, `export_portable_bundle()`, `taint_firewall()`, `media_describer()`, and `status_summary()`. |
-| `src/main.rs` | CLI binary (`browser-app`) | Supports default (`ExecutionMode::Gui`) and `--headless` (`ExecutionMode::Headless`) modes and prints a structured initialization status line. |
+| `src/lib.rs` | `BrowserApp`, `AppHostTarget` (`Desktop`, `Android`, `Ios`), `AppStatusSummary`, `FileAuditSink` (`desktop-profiles`) | Embeddable application facade uniting engine, orchestrator, UI shell, browsing stores, normalizer, media editor, and metadata inspector. |
+| `desktop_host` (`gui-wgpu`, non-mobile) | Desktop event-loop bridge and `ChromeRenderAction` handler | Wires `WgpuEguiUiHost` to `BrowserApp` with background navigation offload and Headless <-> GUI hot-swap. |
+| `tls_policy` | ADR 0005 TLS policy helpers | Enforces audited Pure-Rust TLS build and release channel policy. |
+| `src/main.rs` | CLI binary (`browser-app`) | Thin desktop CLI parsing all 17 runtime, transport, worker, and self-update flags. |
+
+## CLI Flags (`src/main.rs`)
+
+| Flag | Description |
+| --- | --- |
+| `--gui` | Launch in desktop GUI mode (default; requires `--features gui-wgpu`). |
+| `--headless` | Launch in Headless Grounding mode. |
+| `--offline` | Disable live HTTP/HTTPS fetching and use offline fallback pages. |
+| `--dry-run` | Initialize `BrowserApp` without entering GUI or transport server loops. |
+| `--profile-dir <PATH>` | Use a custom profile directory for `config.toml`, `tabs.redb`, and `audit.redb` (requires `persistence`). |
+| `--mcp-stdio` | Serve MCP `2026-07-28` JSON-RPC 2.0 over `stdin`/`stdout` in Headless mode. |
+| `--mcp-framing <MODE>` | Wire framing for `--mcp-stdio`: `auto` (default), `ndjson`, or `content-length`. |
+| `--mcp-http <ADDR>` | Serve loopback Streamable-HTTP MCP `2026-07-28` on `<ADDR>` (e.g. `127.0.0.1:8787`). |
+| `--remote-debugging-port <PORT>` | Serve loopback CDP discovery & WebSocket on `127.0.0.1:<PORT>` (`1..=65535`). |
+| `--js-worker` | Run the isolated Pure-Rust `boa_engine` JS worker loop over `stdin`/`stdout`. |
+| `--terminal-workdir <PATH>` | Opt-in desktop HITL terminal allowlisted working directory (requires `desktop-profiles`). |
+| `--check-update` | Check for a signed update manifest on the selected channel (requires `updater,net`). |
+| `--apply-update` | Download, verify, stage, and atomically apply a signed desktop update (requires `updater,net`). |
+| `--rollback-update` | Restore the previous desktop binary backup (`<exe>.old`) and clear any pending-upgrade marker. |
+| `--update-channel <CHANNEL>` | Release channel for updates: `stable` (default) or `prerelease`. |
+| `--version` (`-V`) | Print version and target triple and exit. |
+| `--help` (`-h`) | Print CLI usage help and exit. |
 
 ## Verification Commands
 
@@ -28,8 +70,8 @@ cargo check -p browser-app
 cargo test -p browser-app
 cargo check -p browser-app --no-default-features
 cargo test -p browser-app --no-default-features
-cargo run -p browser-app
-cargo run -p browser-app -- --headless
+cargo run -p browser-app -- --dry-run
+cargo run -p browser-app -- --headless --dry-run
 cargo clippy -p browser-app --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc -p browser-app --no-deps
 ```

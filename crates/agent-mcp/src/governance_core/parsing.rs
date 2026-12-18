@@ -762,3 +762,79 @@ pub(crate) fn parse_bridge_intervene_arguments(
         })?;
     Ok((BridgeChannelId::new(channel_id), action))
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapturePageMode {
+    Viewport,
+    FullPage,
+    Region,
+    SetOfMark,
+}
+
+impl CapturePageMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewport => "viewport",
+            Self::FullPage => "full_page",
+            Self::Region => "region",
+            Self::SetOfMark => "set_of_mark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapturePageRequest {
+    pub mode: CapturePageMode,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+}
+
+pub(crate) fn parse_capture_page_arguments(
+    arguments: &serde_json::Value,
+) -> Result<CapturePageRequest, AgentError> {
+    let mode = match arguments.get("mode") {
+        None | Some(serde_json::Value::Null) => CapturePageMode::Viewport,
+        Some(value) => match value.as_str() {
+            Some("viewport") => CapturePageMode::Viewport,
+            Some("full_page") => CapturePageMode::FullPage,
+            Some("region") => CapturePageMode::Region,
+            Some("set_of_mark") => CapturePageMode::SetOfMark,
+            _ => {
+                return Err(AgentError::Protocol(
+                    "capture_page `mode` must be one of `viewport`, `full_page`, `region`, or `set_of_mark`"
+                        .to_owned(),
+                ));
+            }
+        },
+    };
+    let viewport_width = parse_bounded_dimension(arguments, "viewport_width", 1280)?;
+    let viewport_height = parse_bounded_dimension(arguments, "viewport_height", 720)?;
+    Ok(CapturePageRequest {
+        mode,
+        viewport_width,
+        viewport_height,
+    })
+}
+
+fn parse_bounded_dimension(
+    arguments: &serde_json::Value,
+    key: &str,
+    default: u32,
+) -> Result<u32, AgentError> {
+    match arguments.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                AgentError::Protocol(format!("capture_page `{key}` must be a positive integer"))
+            })?;
+            if raw == 0 || raw > 4096 {
+                return Err(AgentError::Protocol(format!(
+                    "capture_page `{key}` must be between 1 and 4096"
+                )));
+            }
+            u32::try_from(raw).map_err(|_| {
+                AgentError::Protocol(format!("capture_page `{key}` exceeds supported bounds"))
+            })
+        }
+    }
+}

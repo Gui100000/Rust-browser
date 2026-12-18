@@ -1,6 +1,10 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use browser_core::{
     ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind, AuditOutcome, AuditRecord,
@@ -25,6 +29,207 @@ use crate::session_handoff::SessionHandoffWorkspace;
 
 use super::{MAX_SUBSCRIPTION_EVENTS, extract_origin};
 
+/// Sequenced entry stored in the bounded subscription event ring buffer.
+#[derive(Debug, Clone)]
+pub(crate) struct SequencedSubscriptionEvent {
+    pub seq: u64,
+    pub event: SubscriptionEvent,
+}
+
+/// Bounded sequence-numbered subscription event log supporting non-destructive per-session
+/// cursors so concurrent SSE clients never steal events from each other.
+#[derive(Debug)]
+pub(crate) struct SubscriptionEventLog {
+    next_seq: u64,
+    entries: VecDeque<SequencedSubscriptionEvent>,
+    default_consumed: BTreeSet<u64>,
+}
+
+impl Default for SubscriptionEventLog {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            entries: VecDeque::new(),
+            default_consumed: BTreeSet::new(),
+        }
+    }
+}
+
+impl SubscriptionEventLog {
+    fn enqueue(&mut self, event: SubscriptionEvent) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        if self.entries.len() >= MAX_SUBSCRIPTION_EVENTS
+            && let Some(evicted) = self.entries.pop_front()
+        {
+            self.default_consumed.remove(&evicted.seq);
+        }
+        self.entries
+            .push_back(SequencedSubscriptionEvent { seq, event });
+        seq
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.default_consumed.clear();
+    }
+
+    fn clear_for_tab(&mut self, tab_id: TabId) {
+        self.entries.retain(|entry| {
+            let keep = entry.event.tab_id() != tab_id;
+            if !keep {
+                self.default_consumed.remove(&entry.seq);
+            }
+            keep
+        });
+    }
+
+    fn drain_default_with<F>(
+        &mut self,
+        filter: &SubscriptionFilter,
+        mut can_emit_for_tab: F,
+    ) -> Vec<SubscriptionEvent>
+    where
+        F: FnMut(TabId) -> bool,
+    {
+        let mut matched = Vec::new();
+        for entry in &self.entries {
+            if self.default_consumed.contains(&entry.seq) {
+                continue;
+            }
+            if can_emit_for_tab(entry.event.tab_id()) && filter.matches(&entry.event) {
+                self.default_consumed.insert(entry.seq);
+                matched.push(entry.event.clone());
+            }
+        }
+        matched
+    }
+
+    fn read_since<F>(
+        &self,
+        cursor: &mut u64,
+        filter: &SubscriptionFilter,
+        mut can_emit_for_tab: F,
+    ) -> Vec<SubscriptionEvent>
+    where
+        F: FnMut(TabId) -> bool,
+    {
+        let mut matched = Vec::new();
+        let mut max_advanced = *cursor;
+        let mut blocked_by_sleep = false;
+        for entry in &self.entries {
+            if entry.seq <= *cursor {
+                continue;
+            }
+            if !can_emit_for_tab(entry.event.tab_id()) {
+                blocked_by_sleep = true;
+                continue;
+            }
+            if filter.matches(&entry.event) {
+                matched.push(entry.event.clone());
+            }
+            if !blocked_by_sleep {
+                max_advanced = entry.seq;
+            }
+        }
+        *cursor = max_advanced;
+        matched
+    }
+}
+
+#[derive(Debug, Default)]
+struct NotifierState {
+    generation: u64,
+    wakers: Vec<Waker>,
+}
+
+/// Event-driven wakeup notifier for subscription event log updates, supporting both synchronous
+/// (`Condvar`) and asynchronous (`Waker`) waiters with zero fixed-interval polling.
+#[derive(Debug, Default)]
+pub struct SubscriptionEventNotifier {
+    state: Mutex<NotifierState>,
+    condvar: Condvar,
+}
+
+impl SubscriptionEventNotifier {
+    /// Creates a new [`SubscriptionEventNotifier`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the current monotonic notification generation counter.
+    #[must_use]
+    pub fn current_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation
+    }
+
+    /// Advances the notification generation and wakes all parked sync and async waiters.
+    pub fn notify_all(&self) {
+        let wakers = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.generation = state.generation.wrapping_add(1);
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        self.condvar.notify_all();
+    }
+
+    /// Blocks the current thread until the generation advances beyond `since_generation` or
+    /// `timeout` elapses, returning the observed generation.
+    #[must_use]
+    pub fn wait_sync_timeout(&self, since_generation: u64, timeout: Duration) -> u64 {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.generation != since_generation {
+            return guard.generation;
+        }
+        let (guard, _) = self
+            .condvar
+            .wait_timeout_while(guard, timeout, |st| st.generation == since_generation)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.generation
+    }
+
+    /// Returns a future that parks until the generation advances beyond `since_generation`.
+    #[must_use]
+    pub fn wait_async(&self, since_generation: u64) -> SubscriptionEventWaitFuture<'_> {
+        SubscriptionEventWaitFuture {
+            notifier: self,
+            since_generation,
+        }
+    }
+}
+
+/// Future returned by [`SubscriptionEventNotifier::wait_async`].
+pub struct SubscriptionEventWaitFuture<'a> {
+    notifier: &'a SubscriptionEventNotifier,
+    since_generation: u64,
+}
+
+impl Future for SubscriptionEventWaitFuture<'_> {
+    type Output = u64;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self
+            .notifier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.generation != self.since_generation {
+            return Poll::Ready(state.generation);
+        }
+        if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            state.wakers.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
 /// Immutable or interior-mutable governance services shared without requiring a write lock.
 pub(crate) struct GovernanceServices {
     pub config: AgentConfig,
@@ -37,7 +242,8 @@ pub(crate) struct GovernanceServices {
     pub agent_translation_overrides: RwLock<BTreeMap<TabId, AuthorizedAgentTranslationOverride>>,
     pub translation_engine: RwLock<Arc<WebPageTranslationEngine>>,
     pub exact_copy_export_dir: RwLock<Option<PathBuf>>,
-    pub subscription_events: Mutex<VecDeque<SubscriptionEvent>>,
+    pub subscription_events: Mutex<SubscriptionEventLog>,
+    pub subscription_notifier: Arc<SubscriptionEventNotifier>,
 }
 
 impl GovernanceServices {
@@ -60,7 +266,8 @@ impl GovernanceServices {
                 WebPageTranslationEngine::with_default_dictionary(),
             )),
             exact_copy_export_dir: RwLock::new(None),
-            subscription_events: Mutex::new(VecDeque::new()),
+            subscription_events: Mutex::new(SubscriptionEventLog::default()),
+            subscription_notifier: Arc::new(SubscriptionEventNotifier::new()),
         }
     }
 
@@ -88,53 +295,67 @@ impl GovernanceServices {
     }
 
     pub(crate) fn enqueue_subscription_event(&self, event: SubscriptionEvent) {
-        let mut queue = self
-            .subscription_events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if queue.len() >= MAX_SUBSCRIPTION_EVENTS {
-            let _ = queue.pop_front();
+        {
+            let mut log = self
+                .subscription_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = log.enqueue(event);
         }
-        queue.push_back(event);
+        self.subscription_notifier.notify_all();
     }
 
     pub(crate) fn clear_subscription_events(&self) {
-        self.subscription_events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        {
+            self.subscription_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+        self.subscription_notifier.notify_all();
     }
 
     pub(crate) fn clear_subscription_events_for_tab(&self, tab_id: TabId) {
-        self.subscription_events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|event| event.tab_id() != tab_id);
+        {
+            self.subscription_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear_for_tab(tab_id);
+        }
+        self.subscription_notifier.notify_all();
     }
 
     pub(crate) fn drain_subscription_events_with<F>(
         &self,
         filter: &SubscriptionFilter,
-        mut can_emit_for_tab: F,
+        can_emit_for_tab: F,
     ) -> Vec<SubscriptionEvent>
     where
         F: FnMut(TabId) -> bool,
     {
-        let mut queue = self
-            .subscription_events
+        self.subscription_events
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut matched = Vec::new();
-        let mut remaining = VecDeque::with_capacity(queue.len());
-        while let Some(event) = queue.pop_front() {
-            if can_emit_for_tab(event.tab_id()) && filter.matches(&event) {
-                matched.push(event);
-            } else {
-                remaining.push_back(event);
-            }
-        }
-        *queue = remaining;
-        matched
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain_default_with(filter, can_emit_for_tab)
+    }
+
+    pub(crate) fn read_subscription_events_since_with<F>(
+        &self,
+        cursor: &mut u64,
+        filter: &SubscriptionFilter,
+        can_emit_for_tab: F,
+    ) -> Vec<SubscriptionEvent>
+    where
+        F: FnMut(TabId) -> bool,
+    {
+        self.subscription_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read_since(cursor, filter, can_emit_for_tab)
+    }
+
+    pub(crate) fn subscription_notifier(&self) -> Arc<SubscriptionEventNotifier> {
+        Arc::clone(&self.subscription_notifier)
     }
 
     pub(crate) fn set_audit_sink<S: AuditSink + 'static>(&mut self, sink: S) {

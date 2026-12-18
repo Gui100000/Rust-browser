@@ -543,7 +543,7 @@ fn mcp_stdio_bridge_send_message_obeys_browser_app_silence_and_ban_controls() {
         agent_stdio_config(),
     );
     assert!(
-        silenced_resp.contains(r#""isError":true"#),
+        silenced_resp.contains(r#""error":{"#),
         "silenced agent must be blocked over StdioMcpServer: {silenced_resp}"
     );
     assert!(
@@ -591,7 +591,7 @@ fn mcp_stdio_bridge_send_message_obeys_browser_app_silence_and_ban_controls() {
         agent_stdio_config(),
     );
     assert!(
-        banned_resp.contains(r#""isError":true"#),
+        banned_resp.contains(r#""error":{"#),
         "banned agent must be blocked over StdioMcpServer: {banned_resp}"
     );
     assert!(

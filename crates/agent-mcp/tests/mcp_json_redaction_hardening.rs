@@ -300,11 +300,8 @@ fn legacy_dual_text_tools_call_returns_valid_untruncated_redacted_json_on_dispat
         .expect("stdio content[0].text must be a string");
     let stdio_parsed: Value =
         serde_json::from_str(stdio_text).expect("stdio dual-text must be valid JSON");
-    assert_eq!(
-        stdio_parsed["payload"]["after_headers"],
-        "preserved_sentinel"
-    );
-    assert_eq!(stdio_parsed["payload"]["count"], 42);
+    assert_eq!(stdio_parsed["after_headers"], "preserved_sentinel");
+    assert_eq!(stdio_parsed["count"], 42);
 }
 
 #[test]

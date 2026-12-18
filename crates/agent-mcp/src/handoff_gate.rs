@@ -7,8 +7,9 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 /// Boxed `Send` future alias keeping async protocol traits object-safe with zero external
 /// runtime dependencies (matching `media-describer`).
@@ -74,6 +75,7 @@ struct GateInner {
 #[derive(Debug, Clone)]
 pub struct HandoffWaitGate {
     inner: Arc<Mutex<GateInner>>,
+    condvar: Arc<Condvar>,
 }
 
 impl Default for HandoffWaitGate {
@@ -103,6 +105,7 @@ impl HandoffWaitGate {
                 next_waiter_id: 1,
                 waiters: BTreeMap::new(),
             })),
+            condvar: Arc::new(Condvar::new()),
         }
     }
 
@@ -142,6 +145,7 @@ impl HandoffWaitGate {
         for waker in wakers {
             waker.wake();
         }
+        self.condvar.notify_all();
     }
 
     /// Permanently closes the gate for a torn-down tab and wakes every registered waiter
@@ -161,6 +165,7 @@ impl HandoffWaitGate {
         for waker in wakers {
             waker.wake();
         }
+        self.condvar.notify_all();
     }
 
     /// Returns `true` if the gate is currently suspended in `WaitingForHuman`.
@@ -193,6 +198,36 @@ impl HandoffWaitGate {
             waiter_id: None,
             suspended_epoch: None,
             resolved: None,
+        }
+    }
+
+    /// Synchronously parks the calling thread on a [`Condvar`] until the gate resumes, closes,
+    /// or `timeout` elapses — with zero polling loops and zero orchestrator locks held.
+    ///
+    /// Returns `Some(HandoffGateEvent::Resumed)` or `Some(HandoffGateEvent::TabClosed)` when the
+    /// gate is no longer suspended, or `None` if `timeout` elapsed while still suspended.
+    #[must_use]
+    pub fn wait_until_resumed_sync_timeout(&self, timeout: Duration) -> Option<HandoffGateEvent> {
+        let guard = self.lock_inner();
+        match guard.state {
+            GateState::Open => return Some(HandoffGateEvent::Resumed),
+            GateState::Closed => return Some(HandoffGateEvent::TabClosed),
+            GateState::Suspended => {}
+        }
+        let observed_epoch = guard.epoch;
+        let (guard, _) = self
+            .condvar
+            .wait_timeout_while(guard, timeout, |st| {
+                st.state == GateState::Suspended && st.epoch == observed_epoch
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        match guard.state {
+            GateState::Open => Some(HandoffGateEvent::Resumed),
+            GateState::Closed => Some(HandoffGateEvent::TabClosed),
+            GateState::Suspended if guard.epoch != observed_epoch => {
+                Some(HandoffGateEvent::Resumed)
+            }
+            GateState::Suspended => None,
         }
     }
 }

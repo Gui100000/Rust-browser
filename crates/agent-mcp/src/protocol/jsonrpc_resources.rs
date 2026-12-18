@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use browser_core::action_log::redact_action_log_text_cow;
-use browser_core::{CoreError, TabId, TrustLevel};
+use browser_core::{ActorIdentity, CoreError, TabId, TrustLevel};
 use serde_json::{Value, json};
 use web_engine::SemanticGraph;
 
@@ -296,6 +296,7 @@ pub(crate) enum ParsedBrowserResourceUri {
     Tabs,
     TabSemanticGraph(TabId),
     TabSemanticDiff(TabId),
+    HandoffTicket(String),
 }
 
 /// Validates and parses a `browser://` URI for `resources/read`.
@@ -317,6 +318,17 @@ pub(crate) fn parse_browser_resource_uri(
         && let Ok(id) = id_str.parse::<u64>()
     {
         return Ok(ParsedBrowserResourceUri::TabSemanticDiff(TabId(id)));
+    }
+    if let Some(handoff_id) = uri.strip_prefix("browser://session/handoff/")
+        && !handoff_id.is_empty()
+        && !handoff_id.contains('/')
+        && handoff_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Ok(ParsedBrowserResourceUri::HandoffTicket(
+            handoff_id.to_owned(),
+        ));
     }
     Err(AgentError::Protocol(format!(
         "unsupported or unknown browser resource URI: {uri}"
@@ -369,10 +381,37 @@ pub(crate) fn tab_not_found_err(tab_id: TabId) -> AgentError {
     AgentError::Core(CoreError::TabNotFound(tab_id))
 }
 
+const fn actor_meets_trust_floor(actor: &ActorIdentity, effective_trust: TrustLevel) -> bool {
+    match actor {
+        ActorIdentity::Human => effective_trust as u8 >= TrustLevel::UserDirect as u8,
+        ActorIdentity::AutonomousAgent { .. } | ActorIdentity::HeadlessGrounding { .. } => {
+            effective_trust as u8 >= TrustLevel::ExternalToolOutput as u8
+        }
+        ActorIdentity::AnonymousUntrusted => false,
+    }
+}
+
+fn resolve_wire_actor(
+    bound_actor: Option<&ActorIdentity>,
+    wire_actor: Option<ActorIdentity>,
+    effective_trust: TrustLevel,
+) -> Option<ActorIdentity> {
+    if let Some(configured) = bound_actor {
+        return actor_meets_trust_floor(configured, effective_trust).then(|| configured.clone());
+    }
+    match wire_actor {
+        Some(ActorIdentity::Human) if effective_trust >= TrustLevel::UserDirect => {
+            Some(ActorIdentity::Human)
+        }
+        _ => None,
+    }
+}
+
 /// Parses `tools/call` JSON-RPC params with fail-closed trust clamping and actor stripping.
 pub(crate) fn parse_tools_call_params(
     params: Option<&Value>,
     max_trust_level: TrustLevel,
+    bound_actor: Option<&ActorIdentity>,
 ) -> Result<McpToolCall, JsonRpcError> {
     let Some(obj) = params.and_then(Value::as_object) else {
         return Err(JsonRpcError::invalid_params(
@@ -419,7 +458,8 @@ pub(crate) fn parse_tools_call_params(
     };
 
     // Fail-closed: default to UntrustedWebContent and clamp strictly to <= max_trust_level.
-    // Accept both `trust_level` and `trust` keys; always strip spoofed wire `actor` descriptors.
+    // Accept both `trust_level` and `trust` keys; validate wire `actor` syntax and strip spoofed
+    // descriptors unless authorized by `bound_actor` or `UserDirect` human trust floor.
     let requested_trust = match obj.get("trust_level").or_else(|| obj.get("trust")) {
         None | Some(Value::Null) => TrustLevel::UntrustedWebContent,
         Some(val) => serde_json::from_value::<TrustLevel>(val.clone()).map_err(|_| {
@@ -429,6 +469,19 @@ pub(crate) fn parse_tools_call_params(
         })?,
     };
     let effective_trust = requested_trust.min(max_trust_level);
+
+    let wire_actor = match obj.get("actor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("human") => Some(ActorIdentity::Human),
+        Some(val) => Some(
+            serde_json::from_value::<ActorIdentity>(val.clone()).map_err(|_| {
+                JsonRpcError::invalid_params(
+                    "`tools/call` parameter `actor` must be a valid ActorIdentity",
+                )
+            })?,
+        ),
+    };
+    let actor = resolve_wire_actor(bound_actor, wire_actor, effective_trust);
 
     let correlation_id = match obj.get("correlation_id") {
         None | Some(Value::Null) => None,
@@ -445,7 +498,7 @@ pub(crate) fn parse_tools_call_params(
         arguments,
         trust: effective_trust,
         tab_id,
-        actor: None,
+        actor,
         correlation_id,
     })
 }

@@ -460,7 +460,7 @@ fn stdio_initialize_client_capabilities_respects_boolean_false_and_empty_object(
         .expect("tools/call response");
     let parsed_false: Value = serde_json::from_str(&call_false).expect("valid JSON");
     assert_eq!(
-        parsed_false["result"]["structuredContent"]["outcome"],
+        parsed_false["result"]["outcome"],
         "waiting_for_human_fallback"
     );
 
@@ -499,8 +499,5 @@ fn stdio_initialize_client_capabilities_respects_boolean_false_and_empty_object(
         )
         .expect("tools/call response");
     let parsed_obj: Value = serde_json::from_str(&call_obj).expect("valid JSON");
-    assert_eq!(
-        parsed_obj["result"]["structuredContent"]["outcome"],
-        "input_required"
-    );
+    assert_eq!(parsed_obj["result"]["outcome"], "input_required");
 }

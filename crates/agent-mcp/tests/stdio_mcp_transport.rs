@@ -152,11 +152,7 @@ fn full_mcp_round_trip_over_ndjson_framing() {
     // 4. tools/call navigate
     assert_eq!(responses[3]["id"], 4);
     assert_eq!(responses[3]["result"]["isError"], false);
-    assert_eq!(
-        responses[3]["result"]["structuredContent"]["outcome"],
-        "complete"
-    );
-    assert_eq!(responses[3]["result"]["structuredContent"]["success"], true);
+    assert_eq!(responses[3]["result"]["outcome"], "complete");
 }
 
 #[test]
@@ -447,11 +443,8 @@ fn adversarial_untrusted_taint_denial_redacts_secrets_and_sets_is_error() {
 
     let resp: Value = serde_json::from_str(&raw_resp).expect("valid JSON");
     assert_eq!(resp["id"], 7);
-    assert_eq!(resp["result"]["isError"], true);
-    assert_eq!(
-        resp["result"]["structuredContent"]["error_code"],
-        "taint_denied"
-    );
+    assert_eq!(resp["error"]["code"], -32002);
+    assert_eq!(resp["error"]["data"]["kind"], "taint_denied");
 
     // 2. Verify secret-bearing error strings from any McpServerInterface are redacted.
     let mut mock = SecretLeakingTaintServer;
@@ -480,11 +473,8 @@ fn adversarial_untrusted_taint_denial_redacts_secrets_and_sets_is_error() {
         "query api_key secret must be redacted from stdio response: {redacted_raw}"
     );
     let redacted_val: Value = serde_json::from_str(&redacted_raw).expect("valid JSON");
-    assert_eq!(redacted_val["result"]["isError"], true);
-    assert_eq!(
-        redacted_val["result"]["structuredContent"]["error_code"],
-        "taint_denied"
-    );
+    assert_eq!(redacted_val["error"]["code"], -32002);
+    assert_eq!(redacted_val["error"]["data"]["kind"], "taint_denied");
 }
 
 #[test]
@@ -512,11 +502,8 @@ fn zero_token_sleep_waiting_for_human_serializes_handoff_ticket_for_minimal_and_
     let fallback: Value = serde_json::from_str(&fallback_raw).expect("valid JSON");
     assert_eq!(fallback["id"], 20);
     assert_eq!(fallback["result"]["isError"], false);
-    assert_eq!(
-        fallback["result"]["structuredContent"]["outcome"],
-        "waiting_for_human_fallback"
-    );
-    let ticket = &fallback["result"]["structuredContent"]["ticket"];
+    assert_eq!(fallback["result"]["outcome"], "waiting_for_human_fallback");
+    let ticket = &fallback["result"]["ticket"];
     assert!(!ticket["handoff_id"].as_str().unwrap_or("").is_empty());
     assert!(!ticket["request_state"].as_str().unwrap_or("").is_empty());
     assert_eq!(ticket["tab_id"], 1);
@@ -544,11 +531,11 @@ fn zero_token_sleep_waiting_for_human_serializes_handoff_ticket_for_minimal_and_
     let status: Value = serde_json::from_str(&status_raw).expect("valid JSON");
     assert_eq!(status["result"]["isError"], false);
     assert_eq!(
-        status["result"]["structuredContent"]["payload"]["status"],
+        status["result"]["structuredContent"]["status"],
         "waiting_for_human"
     );
     assert_eq!(
-        status["result"]["structuredContent"]["payload"]["effective_wait_secs"],
+        status["result"]["structuredContent"]["effective_wait_secs"],
         MAX_HANDOFF_WAIT_CAP_SECS
     );
 
@@ -599,18 +586,15 @@ fn zero_token_sleep_waiting_for_human_serializes_handoff_ticket_for_minimal_and_
     let input_req: Value = serde_json::from_str(&input_req_raw).expect("valid JSON");
     assert_eq!(input_req["id"], 31);
     assert_eq!(input_req["result"]["isError"], false);
-    assert_eq!(
-        input_req["result"]["structuredContent"]["outcome"],
-        "input_required"
-    );
+    assert_eq!(input_req["result"]["outcome"], "input_required");
     assert!(
-        !input_req["result"]["structuredContent"]["ticket"]["handoff_id"]
+        !input_req["result"]["ticket"]["handoff_id"]
             .as_str()
             .unwrap_or("")
             .is_empty()
     );
     assert_eq!(
-        input_req["result"]["structuredContent"]["input_requests"][0]["mode"],
+        input_req["result"]["inputRequests"][0]["mode"],
         "local_ui_handoff"
     );
 }
@@ -764,11 +748,11 @@ fn adversarial_default_stdio_ceiling_denies_spoofed_trust_and_actor_on_privilege
             let resp: Value = serde_json::from_str(&raw_resp).expect("valid JSON-RPC response");
             assert_eq!(resp["id"], req_id);
             assert_eq!(
-                resp["result"]["isError"], true,
+                resp["error"]["code"], -32002,
                 "{tool_name} with spoofed trust={spoofed_trust} must be denied: {raw_resp}"
             );
             assert_eq!(
-                resp["result"]["structuredContent"]["error_code"], "taint_denied",
+                resp["error"]["data"]["kind"], "taint_denied",
                 "{tool_name} with spoofed trust={spoofed_trust} must return taint_denied: {raw_resp}"
             );
         }
@@ -796,7 +780,7 @@ fn adversarial_default_stdio_ceiling_denies_spoofed_trust_and_actor_on_privilege
     let check_resp: Value = serde_json::from_str(&check_raw).expect("valid JSON");
     assert_eq!(check_resp["result"]["isError"], false);
     assert_ne!(
-        check_resp["result"]["structuredContent"]["payload"]["decision"], "allow",
+        check_resp["result"]["structuredContent"]["decision"], "allow",
         "spoofed pre_auth_grant must never mint an active grant: {check_raw}"
     );
 }
@@ -938,11 +922,11 @@ fn adversarial_untrusted_stdio_cannot_spoof_registered_agent_or_trigger_spam_ban
             .expect("response frame expected");
         let resp: Value = serde_json::from_str(&raw_resp).expect("valid JSON response");
         assert_eq!(
-            resp["result"]["isError"], true,
+            resp["error"]["code"], -32002,
             "untrusted stdio frame #{req_id} spoofing planner-1 must fail closed: {raw_resp}"
         );
         assert_eq!(
-            resp["result"]["structuredContent"]["error_code"], "taint_denied",
+            resp["error"]["data"]["kind"], "taint_denied",
             "spoofed bridge_send_message must return taint_denied: {raw_resp}"
         );
     }
@@ -1084,11 +1068,8 @@ fn stdio_bound_actor_ignores_wire_override_and_enforces_trust_floor() {
         )
         .expect("spoof response expected");
     let spoof_resp: Value = serde_json::from_str(&spoof_raw).expect("valid JSON");
-    assert_eq!(spoof_resp["result"]["isError"], true);
-    assert_eq!(
-        spoof_resp["result"]["structuredContent"]["error_code"],
-        "taint_denied"
-    );
+    assert_eq!(spoof_resp["error"]["code"], -32002);
+    assert_eq!(spoof_resp["error"]["data"]["kind"], "taint_denied");
     assert!(
         !orchestrator
             .multi_agent_bridge()
@@ -1180,7 +1161,7 @@ fn stdio_compact_summary_cuts_wire_bytes_over_50_percent_and_supports_legacy_opt
     let compact_val: Value = serde_json::from_str(&compact_wire).expect("valid compact JSON");
     assert_eq!(compact_val["result"]["content"][0]["text"], "ok");
     assert_eq!(
-        compact_val["result"]["structuredContent"]["payload"]["url"],
+        compact_val["result"]["structuredContent"]["url"],
         "https://example.org/benchmark"
     );
 

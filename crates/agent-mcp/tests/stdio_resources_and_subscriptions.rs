@@ -135,10 +135,7 @@ fn stdio_supports_resources_templates_read_and_subscriptions_listen_with_zero_to
             }
         }),
     );
-    assert_eq!(
-        untrusted["result"]["structuredContent"]["outcome"],
-        "input_required"
-    );
+    assert_eq!(untrusted["result"]["outcome"], "input_required");
 
     let blocked_read = send_stdio(
         &mut server,

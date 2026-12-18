@@ -194,14 +194,9 @@ fn assert_no_secrets(haystack: &str, secrets: &[&str], surface: &str) {
 
 fn assert_stdio_taint_denied(line: &str, label: &str) {
     let val: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{label}: {e}"));
-    let res = val
-        .get("result")
-        .unwrap_or_else(|| panic!("{label}: {val}"));
-    assert_eq!(res["isError"], true, "{label}: {val}");
-    assert_eq!(
-        res["structuredContent"]["error_code"], "taint_denied",
-        "{label}"
-    );
+    let err = val.get("error").unwrap_or_else(|| panic!("{label}: {val}"));
+    assert_eq!(err["code"], -32002, "{label}: {val}");
+    assert_eq!(err["data"]["kind"], "taint_denied", "{label}: {val}");
 }
 
 // ============================================================================

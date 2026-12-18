@@ -24,12 +24,20 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     }
 
     /// Reads a `browser://` MCP resource URI for `resources/read`, enforcing Zero-Token Sleep.
+    ///
+    /// Non-secret handoff ticket status resources (`browser://session/handoff/{handoff_id}`)
+    /// remain readable during Zero-Token Sleep so callers can inspect active handoff metadata.
     pub fn read_mcp_resource(&mut self, resource_uri: &str) -> Result<Value, AgentError> {
+        let parsed = parse_browser_resource_uri(resource_uri)?;
+        if let ParsedBrowserResourceUri::HandoffTicket(ref handoff_id) = parsed {
+            let payload = self.core.read_handoff_ticket_resource(handoff_id)?;
+            return Ok(encode_resource_read_content(resource_uri, payload));
+        }
         if !self.handoff.can_emit_agent_updates() {
             return Err(AgentError::ZeroTokenSleepActive);
         }
-        let parsed = parse_browser_resource_uri(resource_uri)?;
         let payload = match parsed {
+            ParsedBrowserResourceUri::HandoffTicket(_) => unreachable!(),
             ParsedBrowserResourceUri::Tabs => {
                 let tabs = self.tab_targets_snapshot();
                 encode_tabs_resource(&tabs)

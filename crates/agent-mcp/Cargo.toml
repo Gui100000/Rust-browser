@@ -17,14 +17,17 @@ categories = ["artificial-intelligence", "web-programming", "asynchronous"]
 [features]
 default = []
 wasmi = ["web-engine/wasmi"]
+rmcp-transport = ["dep:rmcp", "dep:tokio"]
 
 [dependencies]
 browser-core.workspace = true
 file-normalizer.workspace = true
 getrandom.workspace = true
+rmcp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
 web-engine.workspace = true
 
 [lints]

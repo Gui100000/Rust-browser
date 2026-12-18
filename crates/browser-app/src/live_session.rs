@@ -185,6 +185,33 @@ impl OrchestratorHost for BrowserAppSession {
         }
     }
 
+    fn poll_subscription_events_since(
+        &self,
+        cursor: &mut u64,
+        filter: &SubscriptionFilter,
+    ) -> Option<(bool, Vec<SubscriptionEvent>)> {
+        let app = self.app.lock().ok()?;
+        let orch = app.orchestrator();
+        if !orch.handoff().can_emit_agent_updates() {
+            Some((true, Vec::new()))
+        } else {
+            let events = orch.read_subscription_events_since(cursor, filter);
+            Some((false, events))
+        }
+    }
+
+    fn handoff_gate(&self, tab_id: Option<TabId>) -> Option<Arc<agent_mcp::HandoffWaitGate>> {
+        let app = self.app.lock().ok()?;
+        let orch = app.orchestrator();
+        let target = tab_id.unwrap_or_else(|| orch.active_tab_id());
+        orch.tab_handoff_gate(target).ok()
+    }
+
+    fn subscription_event_notifier(&self) -> Option<Arc<agent_mcp::SubscriptionEventNotifier>> {
+        let app = self.app.lock().ok()?;
+        Some(app.orchestrator().subscription_event_notifier())
+    }
+
     fn tab_targets_snapshot(&self) -> Option<Vec<TabTargetSnapshot>> {
         let app = self.app.lock().ok()?;
         Some(app.orchestrator().tab_targets_snapshot())

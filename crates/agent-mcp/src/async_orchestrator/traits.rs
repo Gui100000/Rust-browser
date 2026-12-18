@@ -150,9 +150,9 @@ impl<F: WebEngineFactory> AsyncMcpServerInterface for AsyncSharedStateOrchestrat
             for session in sessions {
                 let mut state = session.lock_state();
                 let before = state.subscriptions.len();
-                state
-                    .subscriptions
-                    .retain(|sub| sub.subscription_id != subscription_id);
+                state.subscriptions.retain(|sub| {
+                    sub.subscription_id != subscription_id && sub.resource_uri != subscription_id
+                });
                 if state.subscriptions.len() < before {
                     return Ok(true);
                 }

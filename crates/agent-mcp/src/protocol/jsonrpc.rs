@@ -355,6 +355,14 @@ pub struct McpElicitationCapability {
     pub credential_form_mode: bool,
 }
 
+/// Advertised MCP `2026-07-28` `subscriptions` capability object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSubscriptionsCapability {
+    /// Whether `subscriptions/listen` is supported.
+    pub listen: bool,
+}
+
 /// MCP `2026-07-28` server capability advertisement returned by `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerCapabilities {
@@ -364,6 +372,8 @@ pub struct McpServerCapabilities {
     pub resources: McpResourcesCapability,
     /// Non-blocking human-in-the-loop elicitation capabilities.
     pub elicitation: McpElicitationCapability,
+    /// Filtered subscription listening capabilities (`subscriptions.listen = true`).
+    pub subscriptions: McpSubscriptionsCapability,
 }
 
 impl Default for McpServerCapabilities {
@@ -380,6 +390,7 @@ impl Default for McpServerCapabilities {
                 input_required: true,
                 credential_form_mode: false,
             },
+            subscriptions: McpSubscriptionsCapability { listen: true },
         }
     }
 }
@@ -409,8 +420,10 @@ pub struct McpToolDefinition {
 pub struct McpJsonRpcDispatcher {
     server_info: McpServerInfo,
     capabilities: McpServerCapabilities,
+    protocol_version: String,
     max_frame_bytes: usize,
     max_trust_level: TrustLevel,
+    bound_actor: Option<browser_core::ActorIdentity>,
     legacy_dual_text_content: bool,
 }
 
@@ -428,10 +441,26 @@ impl McpJsonRpcDispatcher {
         Self {
             server_info: McpServerInfo::default(),
             capabilities: McpServerCapabilities::default(),
+            protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             max_frame_bytes: DEFAULT_MAX_JSONRPC_FRAME_BYTES,
             max_trust_level: TrustLevel::UntrustedWebContent,
+            bound_actor: None,
             legacy_dual_text_content: false,
         }
+    }
+
+    /// Overrides the MCP protocol revision advertised during `initialize`.
+    #[must_use]
+    pub fn with_protocol_version(mut self, protocol_version: impl Into<String>) -> Self {
+        self.protocol_version = protocol_version.into();
+        self
+    }
+
+    /// Binds a server-side [`browser_core::ActorIdentity`] to this dispatcher connection.
+    #[must_use]
+    pub fn with_bound_actor(mut self, actor: Option<browser_core::ActorIdentity>) -> Self {
+        self.bound_actor = actor;
+        self
     }
 
     /// Overrides the server identity metadata advertised during `initialize`.
@@ -549,7 +578,11 @@ impl McpJsonRpcDispatcher {
             "ping" => JsonRpcResponse::ok(id, json!({})),
             "tools/list" => JsonRpcResponse::ok(id, build_tools_list_result()),
             "tools/call" => {
-                match parse_tools_call_params(req.params.as_ref(), self.max_trust_level) {
+                match parse_tools_call_params(
+                    req.params.as_ref(),
+                    self.max_trust_level,
+                    self.bound_actor.as_ref(),
+                ) {
                     Ok(call) => match server.call_tool_v2(call) {
                         Ok(outcome) => encode_tool_outcome_response(
                             id,
@@ -651,7 +684,11 @@ impl McpJsonRpcDispatcher {
                 "ping" => JsonRpcResponse::ok(id, json!({})),
                 "tools/list" => JsonRpcResponse::ok(id, build_tools_list_result()),
                 "tools/call" => {
-                    match parse_tools_call_params(req.params.as_ref(), self.max_trust_level) {
+                    match parse_tools_call_params(
+                        req.params.as_ref(),
+                        self.max_trust_level,
+                        self.bound_actor.as_ref(),
+                    ) {
                         Ok(call) => match orchestrator.call_tool_v2(call).await {
                             Ok(outcome) => encode_tool_outcome_response(
                                 id,
@@ -822,7 +859,7 @@ impl McpJsonRpcDispatcher {
 
     fn build_initialize_result(&self) -> Value {
         json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "protocolVersion": self.protocol_version,
             "capabilities": self.capabilities,
             "serverInfo": self.server_info,
         })
@@ -859,7 +896,16 @@ fn parse_initialize_params(params: Option<&Value>) -> Result<ClientCapabilities,
     let supports_input_required = caps
         .get("supports_input_required")
         .and_then(Value::as_bool)
-        .or_else(|| caps.get("inputRequired").and_then(Value::as_bool))
+        .or_else(|| {
+            caps.get("inputRequired")
+                .map(|v| matches!(v, Value::Bool(true) | Value::Object(_)))
+        })
+        .or_else(|| {
+            caps.get("experimental")
+                .and_then(Value::as_object)
+                .and_then(|exp| exp.get("inputRequired"))
+                .map(|v| matches!(v, Value::Bool(true) | Value::Object(_)))
+        })
         .or_else(|| {
             caps.get("elicitation").map(|v| match v {
                 Value::Bool(b) => *b,

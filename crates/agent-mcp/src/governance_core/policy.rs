@@ -139,6 +139,7 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "get_semantic_diff"
         | "get_url"
         | "screenshot"
+        | "capture_page"
         | "list_skills"
         | "get_skill"
         | "list_byok_providers"

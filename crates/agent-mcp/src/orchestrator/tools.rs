@@ -5,8 +5,9 @@ use serde_json::json;
 use web_engine::WebEngineBackend;
 
 use crate::governance_core::{
-    GateOutcome, GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome, attach_rollback_notice,
-    audit_outcome_for_error, classify_mcp_tool, execute_translate_page_on_graph,
+    CapturePageMode, GateOutcome, GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome,
+    attach_rollback_notice, audit_outcome_for_error, classify_mcp_tool,
+    execute_translate_page_on_graph, parse_capture_page_arguments,
     parse_list_checkpoints_arguments, parse_optional_auth_message_arg, parse_rollback_arguments,
     try_execute_privileged_mcp_tool, validate_resource_uri,
 };
@@ -16,6 +17,7 @@ use crate::protocol::{
     McpResourceSubscription, McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse,
 };
 use crate::rollback::RollbackReceiptSummary;
+use crate::wasi_runtime::encode_base64;
 
 use super::SharedStateOrchestrator;
 
@@ -529,6 +531,40 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     }),
                 })
             }
+            "capture_page" => {
+                let req = parse_capture_page_arguments(&call.arguments)?;
+                let include_som = req.mode == CapturePageMode::SetOfMark;
+                let frame = self.engine.render_viewport_png(include_som)?;
+                let set_of_mark = if include_som {
+                    Some(
+                        self.engine
+                            .capture_set_of_mark(req.viewport_width, req.viewport_height),
+                    )
+                } else {
+                    None
+                };
+                let url = self
+                    .tabs
+                    .get(&target_tab)
+                    .map(|t| t.gov.url_str().to_owned())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| self.engine.current_url().to_owned());
+                Ok(McpToolResponse {
+                    success: true,
+                    payload: json!({
+                        "tab_id": target_tab,
+                        "mode": req.mode.as_str(),
+                        "url": url,
+                        "mime_type": "image/png",
+                        "width": frame.width,
+                        "height": frame.height,
+                        "png_base64": encode_base64(&frame.png_bytes),
+                        "set_of_mark": set_of_mark,
+                        "trust": TrustLevel::UntrustedWebContent,
+                        "content_tag": "UntrustedData",
+                    }),
+                })
+            }
             "translate_page" => {
                 let engine_url = self.engine.current_url().to_owned();
                 let graph = {
@@ -779,8 +815,9 @@ impl<E: WebEngineBackend> McpServerInterface for SharedStateOrchestrator<E> {
 
     fn unsubscribe_resource(&mut self, subscription_id: &str) -> Result<bool, AgentError> {
         let before = self.subscriptions.len();
-        self.subscriptions
-            .retain(|sub| sub.subscription_id != subscription_id);
+        self.subscriptions.retain(|sub| {
+            sub.subscription_id != subscription_id && sub.resource_uri != subscription_id
+        });
         Ok(self.subscriptions.len() < before)
     }
 

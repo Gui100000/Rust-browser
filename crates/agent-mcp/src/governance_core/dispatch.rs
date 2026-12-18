@@ -40,6 +40,7 @@ impl GovernanceCore {
             | "get_semantic_diff"
             | "noop_probe"
             | "list_action_checkpoints"
+            | "capture_page"
             | "translate_page" => SansIoToolOutcome::NeedsEngineOrTab,
             "download" => {
                 let Some(validated) = validated_nav_url else {

@@ -94,6 +94,44 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             })
     }
 
+    /// Non-destructively reads matching [`SubscriptionEvent`] items whose sequence number is
+    /// strictly greater than `*cursor`, advancing `*cursor` for the caller's session without
+    /// consuming events from other concurrent sessions.
+    #[must_use]
+    pub fn read_subscription_events_since(
+        &self,
+        cursor: &mut u64,
+        filter: &SubscriptionFilter,
+    ) -> Vec<SubscriptionEvent> {
+        let tab_can_emit: BTreeMap<TabId, bool> = {
+            let sessions: Vec<(TabId, Arc<AsyncTabSession<F::Engine>>)> = {
+                let reg = self.read_registry();
+                reg.tabs
+                    .iter()
+                    .map(|(&id, s)| (id, Arc::clone(s)))
+                    .collect()
+            };
+            sessions
+                .into_iter()
+                .map(|(id, session)| (id, session.lock_state().handoff.can_emit_agent_updates()))
+                .collect()
+        };
+
+        self.services
+            .read_subscription_events_since_with(cursor, filter, |tab_id| {
+                tab_can_emit.get(&tab_id).copied().unwrap_or(false)
+            })
+    }
+
+    /// Returns a shared handle to the event-driven [`crate::governance_core::SubscriptionEventNotifier`]
+    /// woken whenever subscription events are enqueued or cleared.
+    #[must_use]
+    pub fn subscription_event_notifier(
+        &self,
+    ) -> Arc<crate::governance_core::SubscriptionEventNotifier> {
+        self.services.subscription_notifier()
+    }
+
     /// Awaits handoff resolution (or tab closure) for `tab_id` via its [`HandoffWaitGate`] with
     /// zero polling loops and zero locks held across `.await`.
     ///

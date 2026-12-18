@@ -76,8 +76,8 @@ fn map_export_format(option: MediaExportFormatOption) -> MediaFormat {
         MediaExportFormatOption::RawRgba => MediaFormat::RawRgba,
         MediaExportFormatOption::AviPng => MediaFormat::AviPng,
         MediaExportFormatOption::PngFrameSequence => MediaFormat::PngFrameSequence,
-        MediaExportFormatOption::Jpeg => MediaFormat::ExternalMedia("jpeg".to_owned()),
-        MediaExportFormatOption::Webp => MediaFormat::ExternalMedia("webp".to_owned()),
+        MediaExportFormatOption::Jpeg => MediaFormat::Jpeg,
+        MediaExportFormatOption::Webp => MediaFormat::Webp,
         MediaExportFormatOption::Mp4 => MediaFormat::ExternalMedia("mp4".to_owned()),
         MediaExportFormatOption::Webm => MediaFormat::ExternalMedia("webm".to_owned()),
     }

@@ -1,5 +1,6 @@
 use crate::bundle::NormalizedBundle;
 use crate::converter::{ConversionLimits, MediaFormat, MediaMetadata, parse_wav_header};
+use crate::format_sniff::{PNG_SIGNATURE as PNG_SIG, sniff_binary_magic_format};
 use crate::video::{VideoExtractionLimits, inspect_video_container};
 
 use super::embedded::find_subslice;
@@ -8,66 +9,14 @@ use super::{
     MetadataInspectionConfig, VideoMetadata,
 };
 
-const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-
 /// Detects a [`MediaFormat`] strictly from payload magic bytes or structural header sniffing
 /// (ignoring filename extensions so spoofing can be detected independently).
 pub(super) fn sniff_magic_format(bytes: &[u8]) -> Option<MediaFormat> {
-    if bytes.starts_with(&PNG_SIG) {
-        return Some(MediaFormat::Png);
-    }
-    if bytes.starts_with(web_engine::recorder::PFS_MAGIC) {
-        return Some(MediaFormat::PngFrameSequence);
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" {
-        if &bytes[8..12] == b"WAVE" {
-            return Some(MediaFormat::Wav);
-        }
-        if &bytes[8..12] == b"AVI " {
-            return Some(MediaFormat::AviPng);
-        }
-        if &bytes[8..12] == b"WEBP" {
-            return Some(MediaFormat::ExternalMedia("webp".to_owned()));
-        }
-    }
-    if bytes.len() >= 3 && &bytes[0..2] == b"P6" && bytes[2].is_ascii_whitespace() {
-        return Some(MediaFormat::Ppm);
-    }
-    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return Some(MediaFormat::ExternalMedia("jpeg".to_owned()));
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some(MediaFormat::ExternalMedia("gif".to_owned()));
+    if let Some(fmt) = sniff_binary_magic_format(bytes) {
+        return Some(fmt);
     }
     if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
         return Some(MediaFormat::ExternalMedia("bmp".to_owned()));
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        return Some(MediaFormat::ExternalMedia("mp4".to_owned()));
-    }
-    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        let head = &bytes[..bytes.len().min(64)];
-        if head.windows(8).any(|w| w == b"matroska") {
-            return Some(MediaFormat::ExternalMedia("mkv".to_owned()));
-        }
-        return Some(MediaFormat::ExternalMedia("webm".to_owned()));
-    }
-    if bytes.starts_with(b"%PDF-") {
-        return Some(MediaFormat::ExternalMedia("pdf".to_owned()));
-    }
-    if bytes.starts_with(b"fLaC") {
-        return Some(MediaFormat::ExternalMedia("flac".to_owned()));
-    }
-    if bytes.starts_with(b"OggS") {
-        return Some(MediaFormat::ExternalMedia("ogg".to_owned()));
-    }
-    if bytes.starts_with(b"ID3")
-        || (bytes.len() >= 2
-            && bytes[0] == 0xFF
-            && matches!(bytes[1] & 0xE0, 0xE0)
-            && matches!(bytes[1], 0xFB | 0xF3 | 0xF2 | 0xFA))
-    {
-        return Some(MediaFormat::ExternalMedia("mp3".to_owned()));
     }
     if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
         let scan = &bytes[..bytes.len().min(4096)];

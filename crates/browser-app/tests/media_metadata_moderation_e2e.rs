@@ -230,7 +230,7 @@ fn post_capture_media_editor_video_fps_retime_and_mobile_fail_closed() {
         MediaEditorCommandOutcome::Reset { .. } => panic!("expected Exported outcome"),
     }
 
-    // Mobile Android must fail closed on external codec export even if UserDirect!
+    // Mobile Android exports native JPEG in-process without external fallback...
     let mut mobile = mobile_android_app();
     let meta = MediaMetadata {
         width: Some(4),
@@ -245,7 +245,7 @@ fn post_capture_media_editor_video_fps_retime_and_mobile_fail_closed() {
         TrustLevel::UntrustedWebContent,
         "mobile:capture",
     );
-    let mobile_err = mobile
+    let mobile_jpeg = mobile
         .handle_media_editor_command(
             PostCaptureMediaEditCommand::ApplyAndExport {
                 capture_id: "mob-shot".to_owned(),
@@ -257,6 +257,35 @@ fn post_capture_media_editor_video_fps_retime_and_mobile_fail_closed() {
                 resize_mode: MediaResizeModeOption::Exact,
                 target_fps: None,
                 export_format: MediaExportFormatOption::Jpeg,
+                intended_trust: TrustLevel::UserDirect,
+            },
+            TrustLevel::UserDirect,
+        )
+        .expect("mobile native JPEG export should succeed in-process");
+    match mobile_jpeg {
+        MediaEditorCommandOutcome::Exported { result, .. } => {
+            assert_eq!(result.route, ConversionRoute::PureRustInProcess);
+            assert_eq!(
+                result.metadata_report.detected_format,
+                Some(MediaFormat::Jpeg)
+            );
+        }
+        MediaEditorCommandOutcome::Reset { .. } => panic!("expected Exported outcome"),
+    }
+
+    // ...and must still fail closed on external codec export (MP4) even if UserDirect!
+    let mobile_err = mobile
+        .handle_media_editor_command(
+            PostCaptureMediaEditCommand::ApplyAndExport {
+                capture_id: "mob-shot".to_owned(),
+                zoom_factor: 1.0,
+                focal_x: 0.5,
+                focal_y: 0.5,
+                target_width: 4,
+                target_height: 4,
+                resize_mode: MediaResizeModeOption::Exact,
+                target_fps: None,
+                export_format: MediaExportFormatOption::Mp4,
                 intended_trust: TrustLevel::UserDirect,
             },
             TrustLevel::UserDirect,

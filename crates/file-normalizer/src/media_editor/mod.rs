@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 //! 100% Pure-Rust **Post-Capture Screenshot & Video Editing + Universal Export** pipeline.
 //!
-//! Operates directly on already-captured screenshots ([`MediaFormat::Png`], [`MediaFormat::Ppm`],
-//! [`MediaFormat::RawRgba`]) and recorded video containers ([`MediaFormat::AviPng`],
-//! [`MediaFormat::PngFrameSequence`] `PFS1`) — including zoomed captures — and applies:
+//! Operates directly on already-captured screenshots ([`MediaFormat::Png`], [`MediaFormat::Jpeg`],
+//! [`MediaFormat::Webp`], [`MediaFormat::Gif`], [`MediaFormat::Ppm`], [`MediaFormat::RawRgba`])
+//! and recorded video containers ([`MediaFormat::AviPng`], [`MediaFormat::PngFrameSequence`]
+//! `PFS1`) — including zoomed captures — and applies:
 //!
 //! - **Post-capture Zoom & Crop ([`ZoomAdjustment`]):** zoom in (`1.0..=8.0`) onto a named or
 //!   normalized focal anchor, zoom out (`0.25..1.0`) with clean letterboxing, or apply a strictly
@@ -132,9 +133,12 @@ impl PostCaptureMediaEditor {
         }
 
         match request.source_format {
-            MediaFormat::Png | MediaFormat::Ppm | MediaFormat::RawRgba => {
-                self.edit_still_image(request, limits)
-            }
+            MediaFormat::Png
+            | MediaFormat::Jpeg
+            | MediaFormat::Webp
+            | MediaFormat::Gif
+            | MediaFormat::Ppm
+            | MediaFormat::RawRgba => self.edit_still_image(request, limits),
             MediaFormat::AviPng | MediaFormat::PngFrameSequence => self.edit_video(request, limits),
             ref other => Err(MediaEditError::UnsupportedSourceFormat(other.clone())),
         }
@@ -214,7 +218,12 @@ impl PostCaptureMediaEditor {
         }
 
         let exported = match request.target_format {
-            MediaFormat::Png | MediaFormat::Ppm | MediaFormat::RawRgba => {
+            MediaFormat::Png
+            | MediaFormat::Jpeg
+            | MediaFormat::Webp
+            | MediaFormat::Gif
+            | MediaFormat::Ppm
+            | MediaFormat::RawRgba => {
                 let mut conv_req = ConversionRequest::new(
                     MediaFormat::RawRgba,
                     request.target_format.clone(),
@@ -228,7 +237,7 @@ impl PostCaptureMediaEditor {
             }
             _ => {
                 // Encode to PNG first so video containers (AviPng/PFS1) or external codecs
-                // (WebP/JPEG/MP4) route cleanly through BidirectionalFormatConverter.
+                // (MP4/WebM) route cleanly through BidirectionalFormatConverter.
                 let png_bytes = encode_rgba_png_for_internal(cur_w, cur_h, &cur_rgba, limits)?;
                 let mut conv_req = ConversionRequest::new(
                     MediaFormat::Png,
@@ -420,7 +429,11 @@ impl PostCaptureMediaEditor {
                     .ok_or(MediaEditError::EmptyVideoFrames)?;
                 (first.png_bytes, ConversionRoute::PureRustInProcess, 1, None)
             }
-            MediaFormat::Ppm | MediaFormat::RawRgba => {
+            MediaFormat::Ppm
+            | MediaFormat::RawRgba
+            | MediaFormat::Jpeg
+            | MediaFormat::Webp
+            | MediaFormat::Gif => {
                 let first = edited_frames
                     .into_iter()
                     .next()
@@ -438,7 +451,7 @@ impl PostCaptureMediaEditor {
                 (res.output_bytes, res.route, 1, None)
             }
             _ => {
-                // External codec (e.g. mp4, webm, gif): delegate to BidirectionalFormatConverter
+                // External codec (e.g. mp4, webm): delegate to BidirectionalFormatConverter
                 // so Phone/Tablet fail closed and Desktop returns a safe HITL fallback descriptor.
                 let intermediate_avi = encode_avi_png_for_internal(
                     final_w,

@@ -1,0 +1,334 @@
+name: Stale Branch Cleanup
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview verified merged stale branches without deleting them"
+        required: false
+        type: boolean
+        default: true
+      min_age_hours:
+        description: "Minimum age in hours since a branch's last commit before deletion"
+        required: false
+        type: number
+        default: 24
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup-stale-branches:
+    name: Sweep Verified Merged Stale Branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Checkout repository on main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+
+      - name: Fetch all remote branch heads for ancestry verification
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --prune origin "+refs/heads/*:refs/remotes/origin/*"
+
+      - name: Scan and clean up verified merged stale branches
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          MIN_AGE_HOURS_INPUT: ${{ inputs.min_age_hours }}
+        with:
+          script: |
+            const fs = require("fs");
+            const { execFileSync } = require("child_process");
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const repoFullName = `${owner}/${repo}`;
+            const eventName = String(process.env.EVENT_NAME || "");
+
+            const dryRun =
+              eventName === "schedule"
+                ? false
+                : String(process.env.DRY_RUN_INPUT || "true").trim().toLowerCase() !== "false";
+
+            const rawMinAge = String(process.env.MIN_AGE_HOURS_INPUT || "").trim();
+            const parsedMinAge = rawMinAge === "" ? 24 : Number(rawMinAge);
+            if (!Number.isFinite(parsedMinAge) || parsedMinAge < 0 || !Number.isInteger(parsedMinAge)) {
+              core.setFailed(`Invalid min_age_hours input '${rawMinAge}': must be a non-negative integer.`);
+              return;
+            }
+            const minAgeHours = parsedMinAge;
+
+            const isPreservedBranch = (name) =>
+              name === "gh-pages" ||
+              name === "stitch/pr-assets" ||
+              name.startsWith("release/") ||
+              name.startsWith("refs/tags/");
+
+            const escapeCell = (value) =>
+              String(value || "")
+                .replace(/\|/g, "\\|")
+                .replace(/`/g, "\\`")
+                .replace(/\r?\n/g, " ");
+
+            const isStrictAncestorOfMain = (sha) => {
+              if (!sha) return false;
+              try {
+                execFileSync("git", ["cat-file", "-e", `${sha}^{commit}`], { stdio: "ignore" });
+                execFileSync("git", ["merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], {
+                  stdio: "ignore",
+                });
+                return true;
+              } catch {
+                return false;
+              }
+            };
+
+            const getCommitTimestampMs = async (sha) => {
+              if (!sha) return null;
+              try {
+                const iso = execFileSync("git", ["show", "-s", "--format=%cI", sha], {
+                  encoding: "utf8",
+                }).trim();
+                const parsed = Date.parse(iso);
+                if (!Number.isNaN(parsed)) {
+                  return parsed;
+                }
+              } catch {
+                // Fall back to GitHub API when commit object is not present locally.
+              }
+              try {
+                const { data } = await github.rest.repos.getCommit({ owner, repo, ref: sha });
+                const iso = data.commit?.committer?.date || data.commit?.author?.date || "";
+                const parsed = Date.parse(iso);
+                return Number.isNaN(parsed) ? null : parsed;
+              } catch {
+                return null;
+              }
+            };
+
+            const branches = await github.paginate(github.rest.repos.listBranches, {
+              owner,
+              repo,
+              per_page: 100,
+            });
+
+            const openPrs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              per_page: 100,
+            });
+
+            const openPrBranches = new Map();
+            for (const pr of openPrs) {
+              if (pr.base?.ref && !openPrBranches.has(pr.base.ref)) {
+                openPrBranches.set(pr.base.ref, pr.number);
+              }
+              if (
+                pr.head?.ref &&
+                pr.head?.repo?.full_name === repoFullName &&
+                !openPrBranches.has(pr.head.ref)
+              ) {
+                openPrBranches.set(pr.head.ref, pr.number);
+              }
+            }
+
+            const closedPrs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "closed",
+              sort: "updated",
+              direction: "desc",
+              per_page: 100,
+            });
+
+            const mergedPrByBranchAndSha = new Map();
+            for (const pr of closedPrs) {
+              if (!pr.merged_at) continue;
+              if (pr.head?.repo?.full_name !== repoFullName) continue;
+              const headRef = pr.head?.ref;
+              const headSha = pr.head?.sha;
+              if (!headRef || !headSha) continue;
+              const key = `${headRef}\0${headSha}`;
+              if (!mergedPrByBranchAndSha.has(key)) {
+                mergedPrByBranchAndSha.set(key, {
+                  number: pr.number,
+                  mergedAt: pr.merged_at,
+                });
+              }
+            }
+
+            const nowMs = Date.now();
+            const deleted = [];
+            const skipped = [];
+
+            for (const branch of branches) {
+              const name = String(branch.name || "");
+              const sha = String(branch.commit?.sha || "");
+              const shortSha = sha ? sha.slice(0, 8) : "-";
+
+              if (name === "main") {
+                skipped.push({ name, shortSha, reason: "default branch (`main`)" });
+                continue;
+              }
+              if (branch.protected) {
+                skipped.push({ name, shortSha, reason: "protected branch" });
+                continue;
+              }
+              if (isPreservedBranch(name)) {
+                skipped.push({ name, shortSha, reason: "preserved allowlist" });
+                continue;
+              }
+              if (openPrBranches.has(name)) {
+                skipped.push({
+                  name,
+                  shortSha,
+                  reason: `referenced by open PR #${openPrBranches.get(name)}`,
+                });
+                continue;
+              }
+
+              const commitTimeMs = await getCommitTimestampMs(sha);
+              if (commitTimeMs === null) {
+                skipped.push({ name, shortSha, reason: "unable to resolve tip commit timestamp" });
+                continue;
+              }
+              const ageHours = Math.max(0, (nowMs - commitTimeMs) / 3600000);
+              if (ageHours < minAgeHours) {
+                skipped.push({
+                  name,
+                  shortSha,
+                  reason: `newer than min_age_hours (${ageHours.toFixed(1)}h < ${minAgeHours}h)`,
+                });
+                continue;
+              }
+
+              const mergedPr = mergedPrByBranchAndSha.get(`${name}\0${sha}`);
+              let verifiedReason = "";
+              if (mergedPr) {
+                verifiedReason = `merged PR #${mergedPr.number} (head SHA match)`;
+              } else if (isStrictAncestorOfMain(sha)) {
+                verifiedReason = "strict ancestor of `origin/main`";
+              } else {
+                skipped.push({
+                  name,
+                  shortSha,
+                  reason: "not verified as merged (no merged PR SHA match or origin/main ancestry)",
+                });
+                continue;
+              }
+
+              if (dryRun) {
+                deleted.push({
+                  name,
+                  shortSha,
+                  ageHours: ageHours.toFixed(1),
+                  reason: verifiedReason,
+                  status: "dry-run (eligible)",
+                });
+                core.info(
+                  `[dry-run] Would delete branch '${name}' (${shortSha}, age=${ageHours.toFixed(1)}h): ${verifiedReason}`
+                );
+                continue;
+              }
+
+              try {
+                await github.rest.git.deleteRef({
+                  owner,
+                  repo,
+                  ref: `heads/${name}`,
+                });
+                deleted.push({
+                  name,
+                  shortSha,
+                  ageHours: ageHours.toFixed(1),
+                  reason: verifiedReason,
+                  status: "deleted",
+                });
+                core.info(
+                  `Deleted branch '${name}' (${shortSha}, age=${ageHours.toFixed(1)}h): ${verifiedReason}`
+                );
+              } catch (err) {
+                const msg = String(err.message || "");
+                if (
+                  err.status === 404 ||
+                  (err.status === 422 && /reference does not exist|not found/i.test(msg))
+                ) {
+                  deleted.push({
+                    name,
+                    shortSha,
+                    ageHours: ageHours.toFixed(1),
+                    reason: verifiedReason,
+                    status: "already deleted",
+                  });
+                  core.info(`Branch '${name}' was already removed (${err.status}); continuing.`);
+                } else {
+                  throw err;
+                }
+              }
+            }
+
+            const lines = [];
+            lines.push("## Stale Branch Cleanup Summary");
+            lines.push("");
+            lines.push(`- **Event:** \`${eventName}\``);
+            lines.push(`- **Mode:** \`dry_run=${dryRun}\``);
+            lines.push(`- **Minimum Age:** \`${minAgeHours}h\``);
+            lines.push(`- **Scanned Branches:** ${branches.length}`);
+            lines.push(
+              `- **${dryRun ? "Eligible for Deletion (Dry Run)" : "Deleted Branches"}:** ${deleted.length}`
+            );
+            lines.push(`- **Skipped Branches:** ${skipped.length}`);
+            lines.push("");
+
+            lines.push(`### ${dryRun ? "Eligible Branches (Dry Run)" : "Deleted Branches"}`);
+            lines.push("");
+            if (deleted.length === 0) {
+              lines.push("No verified merged stale branches matched the cleanup criteria.");
+            } else {
+              lines.push("| Branch | Tip SHA | Age (h) | Verification | Status |");
+              lines.push("| --- | --- | --- | --- | --- |");
+              for (const item of deleted) {
+                lines.push(
+                  `| \`${escapeCell(item.name)}\` | \`${escapeCell(item.shortSha)}\` | ${item.ageHours} | ${escapeCell(item.reason)} | ${escapeCell(item.status)} |`
+                );
+              }
+            }
+            lines.push("");
+
+            lines.push("### Skipped Branches");
+            lines.push("");
+            if (skipped.length === 0) {
+              lines.push("No branches were skipped.");
+            } else {
+              lines.push("| Branch | Tip SHA | Skip Reason |");
+              lines.push("| --- | --- | --- |");
+              for (const item of skipped) {
+                lines.push(
+                  `| \`${escapeCell(item.name)}\` | \`${escapeCell(item.shortSha)}\` | ${escapeCell(item.reason)} |`
+                );
+              }
+            }
+            lines.push("");
+
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            if (summaryPath) {
+              fs.appendFileSync(summaryPath, lines.join("\n"), "utf8");
+            }
+            core.info(
+              `Branch cleanup complete: scanned=${branches.length}, ${dryRun ? "eligible" : "deleted"}=${deleted.length}, skipped=${skipped.length}.`
+            );

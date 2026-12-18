@@ -447,4 +447,196 @@ mod gui_wgpu_e2e {
             }
         }
     }
+
+    #[test]
+    fn safety_prompt_modal_suppresses_central_viewport_scroll_bleed() {
+        use browser_core::{ActionRiskLevel, AuthorizationRiskAssessment, TrustLevel};
+        use browser_ui::SafetyPromptModel;
+
+        let vp = ViewportSize::new(1280, 800, 1.0);
+        let mut shell = HeadlessUiShell::new(
+            vp,
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+        );
+        let mut host = WgpuEguiUiHost::new(WgpuHostConfig {
+            initial_viewport: vp,
+            ..WgpuHostConfig::default()
+        });
+        let _ = host
+            .apply_command(UiHostCommand::AttachSurface {
+                viewport: vp,
+                stack: browser_ui::GraphicsStackProfile::UnifiedWgpu30Egui,
+            })
+            .expect("attach surface");
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let (mut out1, res1) = host.render_chrome_frame(
+            &mut shell,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+        );
+        out1.textures_delta.clear();
+        let vp_rect = res1.viewport_rect_points.expect("viewport rect computed");
+        let center = egui::pos2(vp_rect[0] + vp_rect[2] * 0.5, vp_rect[1] + vp_rect[3] * 0.5);
+
+        // Open an active safety prompt modal.
+        let assessment = AuthorizationRiskAssessment {
+            level: ActionRiskLevel::High,
+            score: 85,
+            source_trust: TrustLevel::UntrustedWebContent,
+            origin: "https://example.org".to_owned(),
+            action_kind: "form.submit".to_owned(),
+            reasons: vec!["Untrusted submit".to_owned()],
+        };
+        shell.open_safety_prompt(SafetyPromptModel::from_pre_authorization(
+            &assessment,
+            "Confirm sensitive action",
+            Some("dom:form#pay".to_owned()),
+            1,
+        ));
+
+        let wheel_input = || egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -120.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (mut modal_out, modal_res) = host.render_chrome_frame(&mut shell, wheel_input());
+        modal_out.textures_delta.clear();
+        assert!(modal_res.safety_prompt_visible);
+        assert!(
+            !modal_res
+                .actions
+                .iter()
+                .any(|a| matches!(a, ChromeRenderAction::ScrollViewport { .. })),
+            "mouse wheel must not leak ScrollViewport while a safety prompt modal is active"
+        );
+
+        // Dismiss the safety prompt, settle egui's area hit-test map, and confirm normal viewport
+        // scrolling resumes.
+        shell.dismiss_safety_prompt();
+        let (mut settle_out, settle_res) = host.render_chrome_frame(
+            &mut shell,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+        );
+        settle_out.textures_delta.clear();
+        assert!(!settle_res.safety_prompt_visible);
+        let (mut after_out, after_res) = host.render_chrome_frame(&mut shell, wheel_input());
+        after_out.textures_delta.clear();
+        assert!(!after_res.safety_prompt_visible);
+        assert!(
+            after_res
+                .actions
+                .iter()
+                .any(|a| matches!(a, ChromeRenderAction::ScrollViewport { .. })),
+            "mouse wheel must resume emitting ScrollViewport once safety prompt is dismissed"
+        );
+    }
+
+    #[test]
+    fn cpu_rgba_dimension_cap_rejects_oversized_frames_and_preserves_zero_fallback() {
+        use browser_ui::{
+            FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, UiHost, UiHostError, ViewportTextureStore,
+            WgpuHostProxy,
+        };
+
+        let vp = ViewportSize::new(800, 600, 1.0);
+        let proxy = WgpuHostProxy::recording();
+        let mut store = ViewportTextureStore::new();
+        let egui_ctx = egui::Context::default();
+        let mut host = WgpuEguiUiHost::default();
+        let _ = host.attach_surface(vp).expect("attach surface");
+
+        let oversized_exact_cases: &[(u32, u32, usize)] = &[
+            (
+                MAX_CPU_RGBA_DIMENSION + 1,
+                1,
+                (MAX_CPU_RGBA_DIMENSION as usize + 1) * 4,
+            ),
+            (
+                1,
+                MAX_CPU_RGBA_DIMENSION + 1,
+                (MAX_CPU_RGBA_DIMENSION as usize + 1) * 4,
+            ),
+            (u32::MAX, 0, 0),
+            (0, u32::MAX, 0),
+        ];
+
+        for &(width, height, byte_len) in oversized_exact_cases {
+            let expected_err = UiHostError::FrameDimensionsExceedLimit {
+                width,
+                height,
+                max_dimension: MAX_CPU_RGBA_DIMENSION,
+            };
+            let bytes = vec![0u8; byte_len];
+
+            assert_eq!(
+                proxy.present_cpu_rgba_frame(vp, width, height, bytes.clone(), Some(1)),
+                Err(expected_err.clone()),
+                "WgpuHostProxy must reject oversized CPU RGBA frame {width}x{height}"
+            );
+
+            let update =
+                FrameSurfaceUpdate::cpu_rgba(vp, width, height, &bytes, Vec::new(), Some(1));
+            assert_eq!(
+                store.apply_frame_update(&egui_ctx, &update),
+                Err(expected_err.clone()),
+                "ViewportTextureStore must reject oversized CPU RGBA frame {width}x{height}"
+            );
+            assert_eq!(
+                host.present_frame(&update),
+                Err(expected_err),
+                "WgpuEguiUiHost::present_frame must reject oversized CPU RGBA frame {width}x{height}"
+            );
+        }
+
+        // Non-zero u32::MAX overflow frames with empty slices are also safely rejected without panic.
+        for (width, height) in [(u32::MAX, 1), (u32::MAX, u32::MAX)] {
+            assert!(matches!(
+                proxy.present_cpu_rgba_frame(vp, width, height, Vec::new(), Some(1)),
+                Err(UiHostError::InvalidFramePayloadLength { .. })
+            ));
+            let update = FrameSurfaceUpdate::cpu_rgba(vp, width, height, &[], Vec::new(), Some(1));
+            assert!(matches!(
+                store.apply_frame_update(&egui_ctx, &update),
+                Err(UiHostError::InvalidFramePayloadLength { .. })
+            ));
+            assert!(matches!(
+                host.present_frame(&update),
+                Err(UiHostError::InvalidFramePayloadLength { .. })
+            ));
+        }
+
+        assert_eq!(store.cpu_upload_count(), 0);
+        assert_eq!(host.viewport_textures().cpu_upload_count(), 0);
+
+        // 0x0 CPU RGBA frames continue to work via the 1x1 fallback.
+        proxy
+            .present_cpu_rgba_frame(vp, 0, 0, Vec::new(), Some(2))
+            .expect("0x0 proxy frame should remain valid");
+        let zero_update = FrameSurfaceUpdate::cpu_rgba(vp, 0, 0, &[], Vec::new(), Some(2));
+        store
+            .apply_frame_update(&egui_ctx, &zero_update)
+            .expect("0x0 store update should use 1x1 fallback");
+        host.present_frame(&zero_update)
+            .expect("0x0 host present_frame should use 1x1 fallback");
+        assert_eq!(store.cpu_upload_count(), 1);
+        assert_eq!(host.viewport_textures().cpu_upload_count(), 1);
+    }
 }

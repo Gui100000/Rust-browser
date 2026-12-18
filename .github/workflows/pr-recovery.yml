@@ -212,14 +212,14 @@ jobs:
               ;;
 
             enable-auto-merge)
-              echo "Enabling auto-merge (squash) on PR #$PR_NUMBER..."
+              echo "Enabling auto-merge (squash, delete-branch) on PR #$PR_NUMBER..."
               set +e
-              output="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash 2>&1)"
+              output="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash --delete-branch 2>&1)"
               status=$?
               set -e
 
               if [ "$status" -eq 0 ]; then
-                echo "Auto-merge (squash) enabled for PR #$PR_NUMBER."
+                echo "Auto-merge (squash, delete-branch) enabled for PR #$PR_NUMBER."
               else
                 echo "$output"
                 echo "::notice::Could not enable auto-merge for PR #$PR_NUMBER. Verify 'Settings -> General -> Pull Requests -> Allow auto-merge' is enabled."

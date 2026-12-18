@@ -121,8 +121,8 @@ pub use handoff_ui::{
 };
 pub use host::{
     DEFAULT_MAX_PENDING_COMMANDS, DirtyRect, FramePayloadRef, FrameSurfaceUpdate,
-    GraphicsStackProfile, HeadlessStubUiHost, HostBridgeState, SurfaceAttachmentState,
-    TextureHandleId, UiHost, UiHostCommand, UiHostError, UiHostEvent,
+    GraphicsStackProfile, HeadlessStubUiHost, HostBridgeState, MAX_CPU_RGBA_DIMENSION,
+    SurfaceAttachmentState, TextureHandleId, UiHost, UiHostCommand, UiHostError, UiHostEvent,
 };
 pub use input::{
     AccessibilityActionKind, ArrowDirection, FocusExitDirection, InputEvent, InputOutcome,

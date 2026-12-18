@@ -1,8 +1,5 @@
 use crate::adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
-use crate::capture::{
-    CaptureError, GranularScreenshotRequest, GranularScreenshotResult, GranularVideoRequest,
-    ResolvedCaptureGeometry, render_granular_screenshot,
-};
+use crate::capture::GranularVideoRequest;
 use crate::diagnostics::{CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity};
 use crate::dom::{
     DEFAULT_ROOT_FONT_SIZE_PX, DomDocument, MediaOrientation, MediaQueryContext,
@@ -14,9 +11,7 @@ use crate::net::{
     FetchCancellation, FetchedPageMetadata, HttpFetchError, HttpFetcher, origin_robots_txt_url,
     redact_url_for_error,
 };
-use crate::recorder::{
-    CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecorder, ViewportRecording,
-};
+use crate::recorder::ViewportRecorder;
 use crate::render::{CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderedFrame};
 use crate::semantic::{
     NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_from_dom,
@@ -33,21 +28,13 @@ use crate::wasm::WasmiRuntime;
 use crate::wasm::{WasmExecutionLimits, WasmRuntime, WasmRuntimeKind};
 
 use super::policy::{ValidatedTarget, escape_html};
+use super::pure_rust_capture::GranularCaptureCacheKey;
 use super::robots_cache::{RobotsTxtCache, shared_robots_txt_cache};
 use super::{
     DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal, MutationJournal,
-    SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay,
-    build_set_of_mark_overlay_with_scroll, push_diagnostic_dedup,
+    SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay_with_scroll,
+    fold_viewport_frame_hash, push_diagnostic_dedup,
 };
-
-/// Cached granular video capture key enabling zero-layout static-frame deduplication.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct GranularCaptureCacheKey {
-    dom_revision: u64,
-    geometry: ResolvedCaptureGeometry,
-    include_set_of_mark: bool,
-    semantic_root_hash: u64,
-}
 
 fn validate_network_target(
     policy: &EngineNavigationPolicy,
@@ -105,7 +92,7 @@ fn cancelled_navigation_error(url: &str) -> EngineError {
 /// `taffy` layout bounding boxes, `boa_engine` JavaScript execution, optional `adblock`
 /// filtering, recursive Merkle `SemanticDiff` tracking, and explicit compatibility diagnostics.
 pub struct PureRustWebEngine {
-    url: String,
+    pub(super) url: String,
     pub(super) viewport_width: u32,
     pub(super) viewport_height: u32,
     scale_factor: f32,
@@ -115,7 +102,7 @@ pub struct PureRustWebEngine {
     pub(super) scroll_y: f32,
     media_query_context: MediaQueryContext,
     dom: DomDocument,
-    dom_revision: u64,
+    pub(super) dom_revision: u64,
     pub(super) graph: SemanticGraph,
     last_snapshot: Option<SemanticGraph>,
     node_id_registry: NodeIdRegistry,
@@ -130,9 +117,9 @@ pub struct PureRustWebEngine {
     http_fetcher: Option<Box<dyn HttpFetcher>>,
     robots_txt_cache: RobotsTxtCache,
     last_page_metadata: Option<FetchedPageMetadata>,
-    viewport_recorder: ViewportRecorder,
-    active_granular_video: Option<GranularVideoRequest>,
-    last_granular_capture: Option<GranularCaptureCacheKey>,
+    pub(super) viewport_recorder: ViewportRecorder,
+    pub(super) active_granular_video: Option<GranularVideoRequest>,
+    pub(super) last_granular_capture: Option<GranularCaptureCacheKey>,
 }
 
 impl Default for PureRustWebEngine {
@@ -612,7 +599,7 @@ impl PureRustWebEngine {
         self.dom_revision = self.dom_revision.wrapping_add(1);
     }
 
-    fn extract_graph_for_viewport(&self, viewport: LayoutViewport) -> SemanticGraph {
+    pub(super) fn extract_graph_for_viewport(&self, viewport: LayoutViewport) -> SemanticGraph {
         if self.dom.stylesheets.is_empty() {
             let bounds = compute_layout_with_scale(&self.dom, viewport);
             return extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
@@ -743,170 +730,6 @@ impl PureRustWebEngine {
     pub fn take_semantic_diff(&mut self) -> Option<SemanticDiff> {
         let prev = self.last_snapshot.replace(self.graph.clone())?;
         Some(prev.diff(&self.graph))
-    }
-
-    /// Starts an agent-requested GPU-free viewport video recording session on this engine.
-    pub fn start_viewport_recording(
-        &mut self,
-        config: VideoRecordingConfig,
-    ) -> Result<(), RecordingError> {
-        self.viewport_recorder.start(config)?;
-        self.last_granular_capture = None;
-        Ok(())
-    }
-
-    /// Returns `true` if a viewport video recording session is currently active on this engine.
-    #[must_use]
-    pub const fn is_recording_viewport(&self) -> bool {
-        self.viewport_recorder.is_active()
-    }
-
-    /// Captures the current viewport state as a video frame at `elapsed_ms` milliseconds into the
-    /// engine's active recording session.
-    pub fn capture_recording_frame(
-        &mut self,
-        elapsed_ms: u64,
-    ) -> Result<CaptureOutcome, RecordingError> {
-        let include_som = self
-            .viewport_recorder
-            .active_config()
-            .ok_or(RecordingError::NotActive)?
-            .include_set_of_mark;
-        let (width, height) = self.viewport_dimensions();
-        let semantic_root_hash = self.graph.merkle_root_hash();
-        if let Some(outcome) = self.viewport_recorder.try_deduplicate_before_render(
-            &self.url,
-            semantic_root_hash,
-            width,
-            height,
-            elapsed_ms,
-        )? {
-            return Ok(outcome);
-        }
-        let frame = self.render_viewport_png(include_som)?;
-        self.viewport_recorder.capture_rendered_frame(
-            &self.url,
-            semantic_root_hash,
-            frame,
-            elapsed_ms,
-        )
-    }
-
-    /// Stops the active viewport video recording session and returns the finalized
-    /// [`ViewportRecording`].
-    pub fn stop_viewport_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
-        let recording = self.viewport_recorder.stop()?;
-        self.active_granular_video = None;
-        self.last_granular_capture = None;
-        Ok(recording)
-    }
-
-    /// Captures a granular Pure-Rust PNG screenshot with the requested device profile,
-    /// orientation, aspect ratio, dimensions, quality, optional Set-of-Mark overlay, crop region,
-    /// and zoom scale without mutating the engine's active viewport metrics.
-    pub fn capture_granular_screenshot(
-        &self,
-        request: &GranularScreenshotRequest,
-    ) -> Result<GranularScreenshotResult, CaptureError> {
-        let geometry = request.resolve_geometry()?;
-        let (screenshot, _root_hash) =
-            self.render_granular_for_geometry(&geometry, request.include_set_of_mark)?;
-        Ok(screenshot)
-    }
-
-    /// Starts a granular viewport video recording session configured with device profile,
-    /// orientation, aspect ratio, quality, crop, zoom, FPS (`1..=60`), and container format.
-    pub fn start_granular_video_recording(
-        &mut self,
-        request: GranularVideoRequest,
-    ) -> Result<ResolvedCaptureGeometry, CaptureError> {
-        let geometry = request.resolve_geometry()?;
-        let config = request.to_recording_config()?;
-        self.viewport_recorder.start(config)?;
-        self.active_granular_video = Some(request);
-        self.last_granular_capture = None;
-        Ok(geometry)
-    }
-
-    /// Captures a single granular video frame at `elapsed_ms` milliseconds using the active
-    /// [`GranularVideoRequest`] started via [`Self::start_granular_video_recording`].
-    pub fn record_granular_video_frame(
-        &mut self,
-        elapsed_ms: u64,
-    ) -> Result<CaptureOutcome, CaptureError> {
-        let request = self
-            .active_granular_video
-            .ok_or(RecordingError::NotActive)?;
-        let geometry = request.resolve_geometry()?;
-        if let Some(cached) = self.last_granular_capture
-            && cached.dom_revision == self.dom_revision
-            && cached.geometry == geometry
-            && cached.include_set_of_mark == request.include_set_of_mark
-            && let Some(outcome) = self.viewport_recorder.try_deduplicate_before_render(
-                &self.url,
-                cached.semantic_root_hash,
-                geometry.output_width,
-                geometry.output_height,
-                elapsed_ms,
-            )?
-        {
-            return Ok(outcome);
-        }
-
-        let (screenshot, semantic_root_hash) =
-            self.render_granular_for_geometry(&geometry, request.include_set_of_mark)?;
-        let outcome = self.viewport_recorder.capture_granular_screenshot(
-            &self.url,
-            semantic_root_hash,
-            screenshot,
-            elapsed_ms,
-        )?;
-        self.last_granular_capture = Some(GranularCaptureCacheKey {
-            dom_revision: self.dom_revision,
-            geometry,
-            include_set_of_mark: request.include_set_of_mark,
-            semantic_root_hash,
-        });
-        Ok(outcome)
-    }
-
-    /// Stops the active granular video recording session and returns the encoded
-    /// [`ViewportRecording`].
-    pub fn stop_granular_video_recording(&mut self) -> Result<ViewportRecording, RecordingError> {
-        self.stop_viewport_recording()
-    }
-
-    /// Returns the active [`GranularVideoRequest`] if a granular video recording is running.
-    #[must_use]
-    pub const fn active_granular_video_request(&self) -> Option<&GranularVideoRequest> {
-        self.active_granular_video.as_ref()
-    }
-
-    fn render_granular_for_geometry(
-        &self,
-        geometry: &ResolvedCaptureGeometry,
-        include_som: bool,
-    ) -> Result<(GranularScreenshotResult, u64), CaptureError> {
-        let renderer = CpuSoftwareRenderer::new();
-        if geometry.viewport == self.viewport_metrics() {
-            let som = include_som.then(|| {
-                build_set_of_mark_overlay(
-                    &self.graph,
-                    geometry.viewport.width,
-                    geometry.viewport.height,
-                )
-            });
-            let result =
-                render_granular_screenshot(&renderer, &self.graph, som.as_ref(), geometry)?;
-            Ok((result, self.graph.merkle_root_hash()))
-        } else {
-            let graph = self.extract_graph_for_viewport(geometry.viewport);
-            let som = include_som.then(|| {
-                build_set_of_mark_overlay(&graph, geometry.viewport.width, geometry.viewport.height)
-            });
-            let result = render_granular_screenshot(&renderer, &graph, som.as_ref(), geometry)?;
-            Ok((result, graph.merkle_root_hash()))
-        }
     }
 
     /// Translates the engine's current [`SemanticGraph`] via `translation_engine`, enforcing
@@ -1150,6 +973,15 @@ impl WebEngineBackend for PureRustWebEngine {
 
     fn semantic_root_hash(&self) -> u64 {
         self.graph.merkle_root_hash()
+    }
+
+    fn viewport_frame_hash(&self) -> u64 {
+        fold_viewport_frame_hash(
+            self.graph.merkle_root_hash(),
+            self.scroll_x,
+            self.scroll_y,
+            self.viewport_zoom,
+        )
     }
 
     fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {

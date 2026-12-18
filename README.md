@@ -2,51 +2,54 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Gui100000/Rust-browser/ci.yml?branch=main&label=CI&logo=github)](https://github.com/Gui100000/Rust-browser/actions/workflows/ci.yml)
 [![Docs CI](https://img.shields.io/github/actions/workflow/status/Gui100000/Rust-browser/docs.yml?branch=main&label=Docs%20CI&logo=github)](https://github.com/Gui100000/Rust-browser/actions/workflows/docs.yml)
+[![Pre-release](https://img.shields.io/github/v/release/Gui100000/Rust-browser?include_prereleases&label=Pre-release)](https://github.com/Gui100000/Rust-browser/releases)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Gui100000/Rust-browser)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE)
 [![Rust 2024 | 1.100.1](https://img.shields.io/badge/Rust-2024%20%7C%201.100.1-orange.svg?logo=rust)](./rust-toolchain.toml)
 [![100% Pure Rust | Zero -sys](https://img.shields.io/badge/100%25%20Pure%20Rust-Zero%20--sys-brightgreen.svg)](./deny.toml)
 
 A **100% Pure Rust** (Rust 2024, zero C/C++ `-sys` crates) AI-native hybrid browser engineered for **Desktop, Tablet, and Phone** with triple-mode shared-state orchestration (**Human GUI**, **Autonomous MCP/CDP Agent**, and **Headless LLM Grounding**), **Zero-Token Sleep** human handoff, fail-closed taint security, and strict permissive licensing.
 
+![Rust-browser — 100% Pure-Rust AI-native hybrid browser for Desktop, Tablet, and Phone featuring triple-mode orchestration, Pure-Rust web engine, and fail-closed security](./.github/social-preview.png)
+
+> **Pre-Built Downloads (No Compilation Required):** Grab ready-to-run [Windows x86_64 (`v0.1.0-pre.3-windows`)](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.3-windows) or [Android ARM64 (`v0.1.0-pre.3-android`)](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.3-android) prereleases on [GitHub Releases](https://github.com/Gui100000/Rust-browser/releases).
+> Or launch a zero-install cloud workspace in [GitHub Codespaces](https://codespaces.new/Gui100000/Rust-browser) ([`.devcontainer/devcontainer.json`](./.devcontainer/devcontainer.json): Rust `1.100.1`, ports `8787` & `9222` pre-forwarded).
+
+### Quickstart (Runnable Today on `main`)
+
+```bash
+# 1. Launch the desktop GUI (opt-in Pure-Rust wgpu + egui host)
+cargo run -p browser-app --features gui-wgpu -- --gui
+
+# 2. Start the MCP 2026-07-28 stdio JSON-RPC 2.0 server (Headless mode)
+cargo run -p browser-app -- --mcp-stdio
+
+# 3. Run the full 9-crate workspace test suite (Rust 2024 / 1.100.1)
+cargo test --workspace
+```
+
+See [Local Verification Commands](#local-verification-commands) for all CLI flags, opt-in Cargo features, and governance checks.
+
+### MCP Client Configuration (Claude Desktop / Cursor)
+
+Point any MCP stdio client at the compiled `browser-app` binary:
+
+```json
+{
+  "mcpServers": {
+    "rust-browser": {
+      "command": "browser-app",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
 ### 9-Crate Architecture at a Glance
 
 - **Core & Engine Leaves:** `browser-core` (policies, taint firewall, Zero-Token Sleep, BYOK vault, pre-auth/OAuth, dual tab context, action logs, browsing stores, rights, WASI/terminal HITL) and `web-engine` (`html5ever`, CSS `@media`, `taffy`, worker-thread `boa_engine`, `wasmi 2.0`, optional `adblock`/`net`, CPU PNG/SoM, video capture, Pure-Rust translation).
 - **Domain & Orchestration:** `file-normalizer` (4-channel bundles, 100% indentation, `exact_copy`, converter/editor, metadata inspector, `tantivy` BM25), `media-describer` (site description & Phase 6 ML boundary), `agent-mcp` (sans-I/O `GovernanceCore`, sync/async MCP/CDP/grounding, stdio transport, rollback, multi-agent bridge), `browser-migrator` (SQLite B-tree, encrypted JSON, HTML/CSV, `desktop/`), and `browser-ui` (controls, drawers, AccessKit `0.25.2`, opt-in `gui-wgpu`).
 - **App & Mobile FFI:** `browser-app` (embeddable runtime consolidating engine and subsystems into `SharedStateOrchestrator<PureRustWebEngine>` with `HostBridgeState`, opt-in `gui-wgpu` desktop loop, `--mcp-stdio`/`--mcp-http`/`--remote-debugging-port` CLI, opt-in `net`/`persistence`/`desktop-keyring`/`media` features, `DesktopOsTerminalRunner`, and TLS policy) and `browser-app-ffi` (panic-safe C-ABI FFI bridge & C99 header for Desktop, Android APK shell, and iOS).
-
-### Quickstart (Runnable Today on `main`)
-
-```bash
-# 1. Type-check and test all 9 workspace crates (Rust 2024 / 1.100.1)
-cargo check --workspace
-cargo test --workspace
-
-# 2. Run the unified CLI entrypoint (add `--features gui-wgpu` for the persistent desktop event loop)
-cargo run -p browser-app -- --help
-cargo run -p browser-app -- --version
-cargo run -p browser-app --features gui-wgpu -- --gui
-cargo run -p browser-app --features gui-wgpu -- --dry-run
-cargo run -p browser-app -- --headless
-cargo run -p browser-app -- --profile-dir <PATH> --dry-run
-cargo run -p browser-app -- --mcp-stdio
-cargo run -p browser-app -- --mcp-stdio --mcp-framing auto
-cargo run -p browser-app -- --mcp-stdio --mcp-framing ndjson
-cargo run -p browser-app -- --mcp-stdio --mcp-framing content-length
-cargo run -p browser-app -- --mcp-http 127.0.0.1:8787 --dry-run
-cargo run -p browser-app -- --remote-debugging-port 9222 --dry-run
-cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
-cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
-cargo run -p browser-app --features updater,net -- --apply-update --update-channel prerelease
-cargo run -p browser-app --features updater -- --rollback-update
-
-# 3. Enable opt-in Pure-Rust runtime features (`net`, `persistence`, `desktop-keyring`, `media`, `updater`)
-cargo run -p browser-app --features net,persistence,desktop-keyring,media,updater -- --headless --dry-run
-
-# 4. Verify mobile/portable builds (--no-default-features) and governance sync
-cargo test -p browser-app-ffi --no-default-features
-cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
-cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
-```
 
 > **Current Workspace Status (Phases 1–2 Implemented; Phases 3–5 Foundations Merged on `main`; Phase 6 Planned):**
 > - **Implemented on `main`:** 9-crate Rust 2024 (`1.100.1`) Pure-Rust workspace (`<1,000` lines/mod, zero prod panics, `Cargo Deny` green, Pure-Rust `tools/repo-tool`), `PureRustWebEngine` (`vello_cpu`+`parley` CSS, Brotli/`encoding_rs`, AccName), `file-normalizer`, `agent-mcp`, `browser-app` live MCP/CDP & opt-in `net`/`persistence`/`desktop-keyring`/`media`, `gui-wgpu`+AccessKit, FFI+Android shell, `v3.0.0` skills, and live Red-Team QA. See [`CHANGELOG.md`](./CHANGELOG.md).
@@ -248,6 +251,7 @@ cargo run -p browser-app --features persistence -- --profile-dir <PATH> --headle
 #   Selects `stable` (default) or `prerelease` channel via `--update-channel <CHANNEL>`:
 cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
 cargo run -p browser-app --features updater,net -- --apply-update --update-channel prerelease
+cargo run -p browser-app --features updater -- --rollback-update
 
 # - Opt-in desktop HITL terminal allowlisted working directory (--terminal-workdir <PATH>, requires desktop-profiles):
 cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run

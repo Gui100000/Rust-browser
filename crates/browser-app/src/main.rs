@@ -728,6 +728,17 @@ fn run_with_options(
     }
 
     if options.check_update || options.apply_update {
+        if options.offline {
+            let flag = if options.apply_update {
+                "--apply-update"
+            } else {
+                "--check-update"
+            };
+            eprintln!(
+                "Rust-browser updater error: {flag} cannot run while --offline is enabled because checking or downloading updates requires network access. Re-run without --offline, or use --rollback-update for local rollback."
+            );
+            return ExitCode::FAILURE;
+        }
         return match updater::handle_cli_update_command(
             options.apply_update,
             options.update_channel,

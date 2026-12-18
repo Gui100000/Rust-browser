@@ -56,12 +56,14 @@ struct BackgroundFetchRequest {
     wakeup_proxy: Option<WgpuHostProxy>,
 }
 
+struct CompletedBackgroundFetch {
+    html: String,
+    metadata: FetchedPageMetadata,
+    subresources: FetchedSubresourceBundle,
+}
+
 enum BackgroundFetchOutcome {
-    Completed {
-        html: String,
-        metadata: FetchedPageMetadata,
-        subresources: FetchedSubresourceBundle,
-    },
+    Completed(Box<CompletedBackgroundFetch>),
     Cancelled,
     Failed(EngineError),
 }
@@ -98,11 +100,11 @@ fn execute_background_fetch(
             req.subresource_budget,
         ) {
             Ok((html, metadata, subresources)) if !req.cancellation.is_cancelled() => {
-                BackgroundFetchOutcome::Completed {
+                BackgroundFetchOutcome::Completed(Box::new(CompletedBackgroundFetch {
                     html,
                     metadata,
                     subresources,
-                }
+                }))
             }
             Ok(_) => BackgroundFetchOutcome::Cancelled,
             Err(_) if req.cancellation.is_cancelled() => BackgroundFetchOutcome::Cancelled,
@@ -464,11 +466,12 @@ impl BackgroundNavigationCoordinator {
                         &core_err,
                     ));
                 }
-                BackgroundFetchOutcome::Completed {
-                    html,
-                    metadata,
-                    subresources,
-                } => {
+                BackgroundFetchOutcome::Completed(completed) => {
+                    let CompletedBackgroundFetch {
+                        html,
+                        metadata,
+                        subresources,
+                    } = *completed;
                     match app.commit_background_page(
                         result.tab_id,
                         &result.requested_url,

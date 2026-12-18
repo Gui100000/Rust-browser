@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #386 (`2ac0fcdd`, covering PRs #284–#386); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #400 (`46419a70`, covering PRs #284–#400); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -80,6 +80,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Expanded release & prerelease automation with full desktop features, `v0.1.0-pre.2`, optional Android APK signing, and `docs/pure-rust-web-compatibility.md` (PR #264), added CodeQL Advanced Setup (`.github/workflows/codeql.yml`; PR #265), added declarative labels/milestones, issue triage, wiki sync, and Pure-Rust DevContainer CI (PR #268), and added `updater` CI matrix parity and Docs CI CLI sync (PR #269, #271).
   - Added `CI Required Gate` aggregator and cross-workflow parity audit (PR #316), Pure-Rust `stage-wiki` subcommand with declarative wiki manifest (PR #326), Android JNI C sanitizer & Kotlin JUnit CI gates (PR #345), Pure-Rust `audit-workflows` PR gate (PR #360), and zero-secret post-merge orchestrator with `branch=main` README badges and staggered daily schedules (PR #381).
   - Added Priority #2 real end-to-end test harnesses across Android UI/screenshots (`androidTest`; PR #368), live HTTP/layout/hit-test & C-ABI/FFI (PR #369), and Windows/Linux desktop (`desktop_e2e_harness`; PR #370), wired into `workspace-matrix` and `android-tests` CI (PR #375).
+  - Enforced a FIFO audit ring buffer with unified secret redaction in `browser-core` (PR #395), added a per-origin `robots.txt` TTL cache and SSRF-safe HTTP/1.1 keep-alive pool in `web-engine` (PR #397), added GitHub issue-form & crate dropdown parity validation in `tools/repo-tool` (PR #398), and added automated active milestone assignment on PRs with merged-PR backfill mode in CI (PR #399).
 
 ### Changed
 
@@ -102,6 +103,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Optimized `web-engine` and `file-normalizer` hot paths: single-pass vector traversal with shaping cache (PR #329), partial hash overlay and lean Merkle diff (PR #334), header-only WAV/AVI inspection (PR #340), pooled scrolled rasterization (PR #356), and offloaded blocking work with TLS caching and lazy Boa workers (PR #363).
 - Optimized `browser-core`, `agent-mcp`, `browser-app-ffi`, and `android/` hot paths: store revision tracking in action log viewer (PR #347), coalesced FFI UI snapshots and off-thread Android a11y parsing (PR #348), compact `Cow`-redacted MCP summaries (PR #350), and incremental atomic `redb` delta commits (PR #354).
 - Aligned `.cargo/audit.toml` with `deny.toml` and auto-labeled `RUSTSEC` issues (PR #385), and gated wiki/label sync workflows off `PR Automation` with preflight and `workflow_call` (PR #386).
+- Synced `repo-state.json`/`CHANGELOG.md` to PR #386 and enforced commit-lag freshness checks in `tools/repo-tool` (PR #392).
+- Optimized `web-engine` and `agent-mcp` hot paths: offloaded viewport rendering and contended `SyncToAsyncEngine` reads (PR #389), precomputed O(1) CSS sibling lookup (PR #391), optimized CSS cascade, 7-field inheritance, and cached layout sizing (PR #396), and cached `stability_root_hash` with pre-lock hash handoff (PR #400).
 
 ### Fixed
 
@@ -122,6 +125,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed `file-normalizer` streaming CSV/JSON through `BoundedWriter` (PR #305), DRM/encrypted PDF/legacy Office diagnostics (PR #309), preformatted text/editor line extraction (PR #314), and CommonMark fences, lenient code queries, and heading indexing (PR #357).
 - Fixed desktop and Android UX/accessibility: mounted GUI viewport tree and AccessKit updates (PR #318), synced viewport a11y bounds on scroll/resize/HiDPI (PR #321), offloaded Android UI FFI calls and resolved a11y snapshot regressions (PR #317, #353), kept `MODE_GUI` for TalkBack with 48dp targets and plain-language copy (PR #351), wired live adblock toggle and fail-closed settings validation (PR #352), and guarded cross-tab background navigations (PR #377).
 - Fixed Priority #3 Wave 1 real-device bugs across Android, FFI, and desktop: viewport touch hit-testing, link activation, and mobile phantom-chrome isolation (PR #376), desktop Headless window persistence, omnibox search, Google default startup, and AI Agent mode visual differentiation (PR #379), and Android real-device fixes plus omnibox search parity, tap URL sync, and tab-close zoom bringing Android E2E to 54/54 with 0 `@Ignore` (PR #374, #380).
+- Bounded Markdown heading bytes with cached heading tokenization in `file-normalizer` (PR #390), and bounded bookmark extraction memory while eliminating quadratic HTML scans in `browser-migrator` (PR #393).
 
 ### Security
 
@@ -142,3 +146,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Enforced fail-closed HTTP redirect hardening and RFC 6265bis cookie isolation in `web-engine` (`crates/web-engine/src/net/{client.rs,cookies.rs,mod.rs,tests.rs}`, `crates/web-engine/tests/adversarial_http_net.rs`; PR #291).
 - Enforced HTTPS downgrade policy and `NavigationPolicy` (PR #295), HTTP/CDP deadlines, SSE/WS liveness, bound-port `Origin`, and CSPRNG sessions (PR #307), `RedbTabManager` URL/error secret redaction and audit fallback/row caps (PR #308, #349), fail-closed navigation/skill config validation (PR #312), and owner-only Unix permissions on profile data (PR #320).
 - Hardened updater Ed25519 manifest policy and HTTPS-only redirects (PR #319), restricted local HTTP translation endpoints to loopback hosts (PR #322), added stateful RFC 6455 CDP WebSocket validation (PR #323), rejected trailing-dot TLD and HTTP Secure cookie shadowing (PR #324), unified fail-closed path validation and audit FD holding (PR #327), stripped/zeroized sensitive redirect headers (PR #330), and redacted MCP JSON payloads pre-serialize with hardened audit scanner (PR #382).
+- Migrated `file-normalizer` exact-copy export to `secure_fs` helpers (PR #387), validated and redacted URLs in outbound `browser-migrator` exports (PR #388), capped `Content-Encoding` decompression layers in `web-engine` (PR #391), and capped retained HTML5 parse errors and byte budgets in `ArenaTreeSink` (PR #394).

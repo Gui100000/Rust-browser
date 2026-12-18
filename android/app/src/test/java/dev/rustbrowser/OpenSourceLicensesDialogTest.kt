@@ -71,10 +71,11 @@ class OpenSourceLicensesDialogTest {
                 )
             }
 
-            val scrollView = collectViews<ScrollView>(root).firstOrNull()
-            assertNotNull("Dialog must contain a ScrollView", scrollView)
-            val bodyText = collectViews<TextView>(scrollView!!).firstOrNull()
-            assertNotNull("ScrollView must contain a TextView", bodyText)
+            val scrollView = root.findViewWithTag<ScrollView>(MainActivity.LEGAL_DOCUMENT_SCROLL_TAG)
+            assertNotNull("Dialog must contain the tagged legal document ScrollView", scrollView)
+            val bodyText =
+                scrollView!!.findViewWithTag<TextView>(MainActivity.LEGAL_DOCUMENT_BODY_TAG)
+            assertNotNull("ScrollView must contain the tagged legal document TextView", bodyText)
 
             val initialText = bodyText!!.text.toString()
             assertTrue("Initial LICENSE text should be non-empty", initialText.isNotBlank())
@@ -90,6 +91,14 @@ class OpenSourceLicensesDialogTest {
             noticesBtn.performClick()
             val noticesText = bodyText.text.toString()
             assertTrue("NOTICE text should be non-empty", noticesText.isNotBlank())
+            assertFalse(
+                "Switching to Notices should update displayed content",
+                noticesText == thirdPartyText
+            )
+            assertFalse(
+                "NOTICE text should differ from LICENSE text",
+                noticesText == initialText
+            )
 
             dialog.dismiss()
         }

@@ -1557,6 +1557,7 @@ class MainActivity : Activity() {
         }
 
         val documentBody = TextView(this).apply {
+            tag = LEGAL_DOCUMENT_BODY_TAG
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(palette.inkPrimary)
@@ -1566,6 +1567,7 @@ class MainActivity : Activity() {
         }
 
         val scrollView = ScrollView(this).apply {
+            tag = LEGAL_DOCUMENT_SCROLL_TAG
             isFillViewport = true
             setBackgroundColor(palette.navPillBg)
             setPadding(dpToPx(10), dpToPx(10), dpToPx(10), dpToPx(10))
@@ -1952,6 +1954,8 @@ class MainActivity : Activity() {
     companion object {
         private const val DEFAULT_HOME_URL = DEFAULT_ANDROID_HOME_URL
         internal const val EXTRA_STARTUP_URL = "dev.rustbrowser.EXTRA_STARTUP_URL"
+        internal const val LEGAL_DOCUMENT_SCROLL_TAG = "legal_document_scroll"
+        internal const val LEGAL_DOCUMENT_BODY_TAG = "legal_document_body"
 
         @Volatile
         internal var testStartupUrlOverride: String? = null

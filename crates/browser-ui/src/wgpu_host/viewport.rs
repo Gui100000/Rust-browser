@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::host::{FramePayloadRef, FrameSurfaceUpdate, TextureHandleId, UiHostError};
+use crate::host::{
+    FramePayloadRef, FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, TextureHandleId, UiHostError,
+};
 
 /// Active frame binding displayed inside the central web content viewport.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,6 +208,15 @@ impl ViewportTextureStore {
                     .expected_rgba_byte_len()
                     .unwrap_or(usize::MAX),
                 actual: update.payload.byte_len(),
+            });
+        }
+        if let FramePayloadRef::CpuRgba { width, height, .. } = update.payload
+            && (width > MAX_CPU_RGBA_DIMENSION || height > MAX_CPU_RGBA_DIMENSION)
+        {
+            return Err(UiHostError::FrameDimensionsExceedLimit {
+                width,
+                height,
+                max_dimension: MAX_CPU_RGBA_DIMENSION,
             });
         }
 

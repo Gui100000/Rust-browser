@@ -37,7 +37,7 @@ pub use capture::{
     GranularScreenshotRequest, GranularScreenshotResult, GranularVideoRequest, HumanZoomRegion,
     MAX_CAPTURE_DIMENSION, MAX_CAPTURE_TOTAL_PIXELS, MAX_CAPTURE_ZOOM_SCALE,
     MIN_CAPTURE_ZOOM_SCALE, PixelCropRect, ResolvedCaptureGeometry, ViewportOrientation,
-    crop_and_zoom_rgba, render_granular_screenshot,
+    crop_and_zoom_rgba, render_granular_screenshot, render_granular_screenshot_with_scroll,
 };
 pub use diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,

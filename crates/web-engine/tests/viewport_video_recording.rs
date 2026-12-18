@@ -680,3 +680,194 @@ fn static_frames_deduplicate_before_rendering_in_capture_frame_and_granular_vide
     assert_eq!(granular_rec.frame_count, 2);
     assert_eq!(granular_rec.deduplicated_frame_count, 20);
 }
+
+#[test]
+fn scrolled_and_zoomed_static_pages_record_distinct_frames_while_stationary_frames_deduplicate() {
+    use web_engine::{
+        CaptureDeviceProfile, GranularVideoRequest, ViewportOrientation,
+    };
+
+    let tall_html = concat!(
+        r#"<html><body><main style="width: 600px; height: 1200px;">"#,
+        r#"<button style="width: 140px; height: 40px;">Top Action</button>"#,
+        r#"<div style="width: 600px; height: 220px;">Spacer 1</div>"#,
+        r#"<button style="width: 160px; height: 44px;">Middle Action</button>"#,
+        r#"<div style="width: 600px; height: 420px;">Spacer 2</div>"#,
+        r#"<button style="width: 180px; height: 44px;">Bottom Action</button>"#,
+        r#"</main></body></html>"#,
+    );
+
+    // 1. PureRustWebEngine::capture_recording_frame
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(640, 360);
+    engine.load_html("https://example.org/scroll-rec", tall_html);
+    let initial_hash = engine.viewport_frame_hash();
+    assert_eq!(initial_hash, engine.semantic_root_hash());
+
+    engine
+        .start_viewport_recording(
+            VideoRecordingConfig::default()
+                .with_fps(10)
+                .with_max_frames(16)
+                .with_max_duration_ms(10_000)
+                .with_deduplicate_unchanged_frames(true),
+        )
+        .expect("start recording");
+
+    assert!(matches!(
+        engine.capture_recording_frame(0).expect("frame 0"),
+        CaptureOutcome::Captured { frame_index: 0, .. }
+    ));
+    // Stationary + -0.0 / non-finite scroll deltas must still deduplicate.
+    assert!(matches!(
+        engine.capture_recording_frame(100).expect("stationary 0"),
+        CaptureOutcome::Deduplicated { frame_index: 0, .. }
+    ));
+    let _ = engine.scroll_by(-0.0, -0.0);
+    let _ = engine.scroll_by(f32::NAN, f32::INFINITY);
+    assert_eq!(engine.viewport_frame_hash(), initial_hash);
+    assert!(matches!(
+        engine
+            .capture_recording_frame(200)
+            .expect("normalized stationary"),
+        CaptureOutcome::Deduplicated { frame_index: 0, .. }
+    ));
+
+    // Scrolling a static page must produce a new viewport_frame_hash and capture a new frame.
+    let (_, sy) = engine.scroll_by(0.0, 220.0);
+    assert!(sy > 0.0, "tall page must allow vertical scrolling");
+    let scrolled_hash = engine.viewport_frame_hash();
+    assert_ne!(scrolled_hash, initial_hash);
+    assert!(matches!(
+        engine.capture_recording_frame(300).expect("scrolled frame"),
+        CaptureOutcome::Captured { frame_index: 1, .. }
+    ));
+    // Stationary at scrolled position deduplicates.
+    assert!(matches!(
+        engine
+            .capture_recording_frame(400)
+            .expect("stationary scrolled"),
+        CaptureOutcome::Deduplicated { frame_index: 1, .. }
+    ));
+
+    // Zooming a static page must produce a new viewport_frame_hash and capture a new frame.
+    let _ = engine.set_viewport_zoom(1.5);
+    let zoomed_hash = engine.viewport_frame_hash();
+    assert_ne!(zoomed_hash, scrolled_hash);
+    assert!(matches!(
+        engine.capture_recording_frame(500).expect("zoomed frame"),
+        CaptureOutcome::Captured { frame_index: 2, .. }
+    ));
+    // Invalid zoom (NaN / negative) is ignored and keeps deduplicating.
+    let _ = engine.set_viewport_zoom(f32::NAN);
+    let _ = engine.set_viewport_zoom(-2.0);
+    assert!(matches!(
+        engine
+            .capture_recording_frame(600)
+            .expect("stationary zoomed"),
+        CaptureOutcome::Deduplicated { frame_index: 2, .. }
+    ));
+
+    let rec = engine.stop_viewport_recording().expect("stop recording");
+    assert_eq!(rec.frame_count, 3);
+    assert_eq!(rec.deduplicated_frame_count, 4);
+    assert_ne!(rec.frames[0].pixel_hash, rec.frames[1].pixel_hash);
+    assert_ne!(rec.frames[1].pixel_hash, rec.frames[2].pixel_hash);
+    assert_ne!(
+        rec.frames[0].semantic_root_hash,
+        rec.frames[1].semantic_root_hash
+    );
+    assert_ne!(
+        rec.frames[1].semantic_root_hash,
+        rec.frames[2].semantic_root_hash
+    );
+
+    // 2. ViewportRecorder::capture_frame directly
+    let mut engine2 = PureRustWebEngine::new();
+    engine2.set_viewport(640, 360);
+    engine2.load_html("https://example.org/scroll-rec-2", tall_html);
+    let mut recorder = ViewportRecorder::new();
+    recorder
+        .start(
+            VideoRecordingConfig::default()
+                .with_fps(10)
+                .with_max_frames(16)
+                .with_max_duration_ms(10_000)
+                .with_deduplicate_unchanged_frames(true),
+        )
+        .expect("start recorder");
+
+    assert!(matches!(
+        recorder.capture_frame(&mut engine2, 0).expect("rec 0"),
+        CaptureOutcome::Captured { frame_index: 0, .. }
+    ));
+    assert!(matches!(
+        recorder.capture_frame(&mut engine2, 100).expect("rec dedup 0"),
+        CaptureOutcome::Deduplicated { frame_index: 0, .. }
+    ));
+    let _ = engine2.scroll_by(0.0, 240.0);
+    assert!(matches!(
+        recorder.capture_frame(&mut engine2, 200).expect("rec scroll"),
+        CaptureOutcome::Captured { frame_index: 1, .. }
+    ));
+    assert!(matches!(
+        recorder.capture_frame(&mut engine2, 300).expect("rec dedup 1"),
+        CaptureOutcome::Deduplicated { frame_index: 1, .. }
+    ));
+    let _ = engine2.set_viewport_zoom(1.75);
+    assert!(matches!(
+        recorder.capture_frame(&mut engine2, 400).expect("rec zoom"),
+        CaptureOutcome::Captured { frame_index: 2, .. }
+    ));
+    let rec2 = recorder.stop().expect("stop recorder");
+    assert_eq!(rec2.frame_count, 3);
+    assert_eq!(rec2.deduplicated_frame_count, 2);
+    assert_ne!(rec2.frames[0].pixel_hash, rec2.frames[1].pixel_hash);
+    assert_ne!(rec2.frames[1].pixel_hash, rec2.frames[2].pixel_hash);
+
+    // 3. PureRustWebEngine::record_granular_video_frame
+    let mut engine3 = PureRustWebEngine::new();
+    engine3.set_viewport(640, 360);
+    engine3.load_html("https://example.org/scroll-granular", tall_html);
+    let granular_req = GranularVideoRequest::for_device(CaptureDeviceProfile::Phone)
+        .with_orientation(ViewportOrientation::Portrait)
+        .with_fps(10)
+        .with_deduplicate_unchanged_frames(true);
+    engine3
+        .start_granular_video_recording(granular_req)
+        .expect("start granular");
+
+    assert!(matches!(
+        engine3.record_granular_video_frame(0).expect("g0"),
+        CaptureOutcome::Captured { frame_index: 0, .. }
+    ));
+    assert!(matches!(
+        engine3.record_granular_video_frame(100).expect("g0 dedup"),
+        CaptureOutcome::Deduplicated { frame_index: 0, .. }
+    ));
+    let _ = engine3.scroll_by(0.0, 200.0);
+    assert!(matches!(
+        engine3.record_granular_video_frame(200).expect("g1 scroll"),
+        CaptureOutcome::Captured { frame_index: 1, .. }
+    ));
+    assert!(matches!(
+        engine3.record_granular_video_frame(300).expect("g1 dedup"),
+        CaptureOutcome::Deduplicated { frame_index: 1, .. }
+    ));
+    let _ = engine3.set_viewport_zoom(1.5);
+    assert!(matches!(
+        engine3.record_granular_video_frame(400).expect("g2 zoom"),
+        CaptureOutcome::Captured { frame_index: 2, .. }
+    ));
+    assert!(matches!(
+        engine3.record_granular_video_frame(500).expect("g2 dedup"),
+        CaptureOutcome::Deduplicated { frame_index: 2, .. }
+    ));
+    let rec3 = engine3
+        .stop_granular_video_recording()
+        .expect("stop granular");
+    assert_eq!(rec3.frame_count, 3);
+    assert_eq!(rec3.deduplicated_frame_count, 3);
+    assert_ne!(rec3.frames[0].pixel_hash, rec3.frames[1].pixel_hash);
+    assert_ne!(rec3.frames[1].pixel_hash, rec3.frames[2].pixel_hash);
+}

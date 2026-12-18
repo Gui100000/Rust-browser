@@ -86,6 +86,12 @@ pub use self::stub::HeadlessStubUiHost;
 /// Default maximum number of queued [`UiHostCommand`] entries retained by [`HostBridgeState`].
 pub const DEFAULT_MAX_PENDING_COMMANDS: usize = 64;
 
+/// Maximum permitted width or height in pixels for a CPU RGBA8 viewport frame (`4096px`).
+///
+/// Mirrors `web_engine::MAX_RENDER_DIMENSION` so oversized untrusted CPU RGBA frames are rejected
+/// before allocating texture upload buffers.
+pub const MAX_CPU_RGBA_DIMENSION: u32 = 4096;
+
 /// Maximum number of [`DirtyRect`] entries expanded verbatim in [`FrameSurfaceUpdate`]'s
 /// [`fmt::Debug`] output before truncating.
 const MAX_DEBUG_DIRTY_RECTS: usize = 8;
@@ -499,6 +505,19 @@ pub enum UiHostError {
     /// Attempted to present a frame while no surface is attached.
     #[error("cannot present frame while surface is detached")]
     SurfaceDetached,
+    /// Attempted to present a CPU RGBA frame whose width or height exceeds
+    /// [`MAX_CPU_RGBA_DIMENSION`].
+    #[error(
+        "CPU RGBA frame dimensions {width}x{height} exceed maximum allowed dimension {max_dimension}px"
+    )]
+    FrameDimensionsExceedLimit {
+        /// Requested frame width in pixels.
+        width: u32,
+        /// Requested frame height in pixels.
+        height: u32,
+        /// Maximum permitted single edge in pixels ([`MAX_CPU_RGBA_DIMENSION`]).
+        max_dimension: u32,
+    },
     /// Attempted to present a CPU RGBA frame whose byte length does not match `width * height * 4`.
     #[error("invalid CPU RGBA frame payload length: expected {expected} bytes, got {actual}")]
     InvalidFramePayloadLength {

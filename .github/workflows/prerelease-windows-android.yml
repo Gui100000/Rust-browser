@@ -9,6 +9,7 @@ on:
       - '.github/workflows/prerelease-windows-android.yml'
       - '.github/actions/smoke-test-desktop/**'
       - '.github/actions/generate-compliance-bundle/**'
+      - '.github/actions/prerelease-cleanup-renumber/**'
   workflow_dispatch:
     inputs:
       publish_windows:
@@ -29,6 +30,7 @@ on:
       - '.github/workflows/prerelease-windows-android.yml'
       - '.github/actions/smoke-test-desktop/**'
       - '.github/actions/generate-compliance-bundle/**'
+      - '.github/actions/prerelease-cleanup-renumber/**'
   workflow_run:
     workflows:
       - "CI"
@@ -58,9 +60,19 @@ jobs:
       (github.event_name != 'workflow_run' ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
-    uses: ./.github/workflows/prerelease-cleanup-renumber.yml
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run idempotent prerelease cleanup and pre.3 -> pre.1 migration
+        uses: ./.github/actions/prerelease-cleanup-renumber
+        with:
+          dry-run: "false"
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
   validate-manifest:
     name: Validate Prerelease Manifest

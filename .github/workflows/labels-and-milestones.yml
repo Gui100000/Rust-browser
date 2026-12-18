@@ -15,6 +15,7 @@ on:
       - ".github/workflows/issue-triage.yml"
       - ".github/workflows/pr-automation.yml"
       - ".github/workflows/pr-recovery.yml"
+      - ".github/workflows/security-watch.yml"
       - ".github/workflows/labels-and-milestones.yml"
   push:
     branches:
@@ -30,6 +31,7 @@ on:
       - ".github/workflows/issue-triage.yml"
       - ".github/workflows/pr-automation.yml"
       - ".github/workflows/pr-recovery.yml"
+      - ".github/workflows/security-watch.yml"
       - ".github/workflows/labels-and-milestones.yml"
   workflow_run:
     workflows:
@@ -124,6 +126,7 @@ jobs:
               ".github/workflows/issue-triage.yml",
               ".github/workflows/pr-automation.yml",
               ".github/workflows/pr-recovery.yml",
+              ".github/workflows/security-watch.yml",
               ".github/workflows/labels-and-milestones.yml",
             ]);
             const isWatchedPath = (p) =>
@@ -415,8 +418,17 @@ jobs:
               for pattern in (
                   r'contains\(\s*github\.event\.pull_request\.labels\.\*\.name\s*,\s*["\']([^"\']+)["\']\s*\)',
                   r'github\.event\.pull_request\.label\.name\s*==\s*["\']([^"\']+)["\']',
+                  r'removeLabelIfPresent\(\s*[^,]+,\s*["\']([^"\']+)["\']\s*\)',
+                  r'existingLabels\.has\(\s*["\']([^"\']+)["\']\s*\)',
               ):
                   pr_auto_labels.extend(re.findall(pattern, pr_auto_text))
+              for set_body in re.findall(
+                  r'\bpriorityOrTerminalLabels\s*=\s*new\s+Set\(\s*\[([^\]]+)\]\s*\)',
+                  pr_auto_text,
+              ):
+                  pr_auto_labels.extend(re.findall(r'["\']([^"\']+)["\']', set_body))
+              for array_body in re.findall(r'\blabels\s*:\s*\[([^\]]+)\]', pr_auto_text):
+                  pr_auto_labels.extend(re.findall(r'["\']([^"\']+)["\']', array_body))
               if not pr_auto_labels:
                   errors.append(
                       f"Failed to extract any literal labels from {pr_automation_path}; "
@@ -458,6 +470,29 @@ jobs:
               else:
                   for label_name in pr_recovery_labels:
                       add_referenced_label(label_name, str(pr_recovery_path))
+
+          security_watch_path = Path(".github/workflows/security-watch.yml")
+          if not security_watch_path.is_file():
+              errors.append(f"Missing monitored workflow: {security_watch_path}")
+          else:
+              security_watch_text = security_watch_path.read_text(encoding="utf-8")
+              security_watch_labels = []
+              for set_body in re.findall(
+                  r'\b(?:triagedLabels|desired)\s*=\s*new\s+Set\(\s*\[([^\]]+)\]\s*\)',
+                  security_watch_text,
+              ):
+                  security_watch_labels.extend(re.findall(r'["\']([^"\']+)["\']', set_body))
+              security_watch_labels.extend(
+                  re.findall(r'\bdesired\.add\(\s*["\']([^"\']+)["\']\s*\)', security_watch_text)
+              )
+              if not security_watch_labels:
+                  errors.append(
+                      f"Failed to extract any literal labels from {security_watch_path}; "
+                      "update the validator parser if workflow syntax changed."
+                  )
+              else:
+                  for label_name in security_watch_labels:
+                      add_referenced_label(label_name.strip(), str(security_watch_path))
 
           for ref_label, sources in sorted(referenced.items()):
               if ref_label.strip().lower() not in defined_labels_lower:

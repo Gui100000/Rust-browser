@@ -79,6 +79,7 @@ jobs:
             );
 
             const wikiExactPaths = new Set([
+              "android/README.md",
               "README.md",
               "CHANGELOG.md",
               "CONTRIBUTING.md",
@@ -108,6 +109,7 @@ jobs:
               ".github/workflows/issue-triage.yml",
               ".github/workflows/pr-automation.yml",
               ".github/workflows/pr-recovery.yml",
+              ".github/workflows/security-watch.yml",
               ".github/workflows/labels-and-milestones.yml",
             ]);
             const runLabelsAndMilestones = paths.some(

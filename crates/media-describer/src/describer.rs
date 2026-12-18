@@ -284,7 +284,7 @@ impl MediaDescriber for OcrsMediaDescriber {
 
 /// Opt-in Pure-Rust `candle-core` local multimodal captioning seam reserved for Phase 6 models.
 ///
-/// Validates URIs via [`NavigationPolicy`], enforces [`MAX_MEDIA_PAYLOAD_BYTES`], prepares
+/// Validates URIs via [`NavigationPolicy`], enforces [`crate::MAX_MEDIA_PAYLOAD_BYTES`], prepares
 /// normalized `[height, width, 3]` CPU `F32` tensors via `candle-core`, and preserves
 /// [`TrustLevel::UntrustedWebContent`] taint provenance on every returned description.
 #[cfg(feature = "candle")]

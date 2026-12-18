@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -73,6 +73,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
+          cache: "false"
 
       - name: Run workspace tests
         run: cargo test --workspace
@@ -186,6 +187,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-linux-android
+          cache: "false"
 
       - name: Validate C99 FFI header
         run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
@@ -283,6 +285,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-apple-ios
+          cache: "false"
 
       - name: Validate C99 FFI header
         run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
@@ -376,6 +379,7 @@ jobs:
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           validate-wrappers: true
+          cache-disabled: true
 
       - name: Ensure Android SDK 35, Build-Tools, and CMake are installed
         shell: bash
@@ -515,6 +519,8 @@ jobs:
       - android-apk
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

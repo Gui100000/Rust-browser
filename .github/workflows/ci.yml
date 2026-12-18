@@ -19,9 +19,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
-  checks: write
-  statuses: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -305,6 +302,9 @@ jobs:
     name: Cargo Audit (Security Advisories)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -332,6 +332,9 @@ jobs:
 
       - name: Run repo-tool unit tests
         run: cargo test --manifest-path tools/repo-tool/Cargo.toml
+
+      - name: Verify workflow hygiene and least-privilege policy
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
 
       - name: Verify THIRD_PARTY_LICENSES.md freshness
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check

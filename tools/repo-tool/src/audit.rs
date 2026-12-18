@@ -97,12 +97,20 @@ pub fn run_audit_repo_state(opts: AuditOptions) -> i32 {
         .unwrap_or_else(|| repo_root.join("repo-state.json"));
 
     if opts.self_test {
-        return run_self_test(
+        let code = run_self_test(
             &repo_root,
             &manifest_path,
             opts.max_commit_lag,
             opts.require_git_history,
         );
+        if code != 0 {
+            return code;
+        }
+        if let Err(err) = run_workflow_policy_self_test() {
+            eprintln!("Workflow policy self-test FAILED: {err}");
+            return 1;
+        }
+        return 0;
     }
 
     let mut all_issues = validate_repo_state(
@@ -2425,6 +2433,17 @@ const APPROVED_THIRD_PARTY_ACTIONS: &[&str] = &[
     "Swatinem/rust-cache",
 ];
 
+const READ_ONLY_TOP_LEVEL_PERMISSION_WORKFLOWS: &[&str] = &[
+    "ci.yml",
+    "release.yml",
+    "pr-automation.yml",
+    "prerelease-windows-android.yml",
+    "security-watch.yml",
+    "build-artifacts.yml",
+];
+
+const NO_CACHE_RELEASE_WORKFLOWS: &[&str] = &["release.yml", "prerelease-windows-android.yml"];
+
 const MIN_ACTION_MAJOR_VERSIONS: &[(&str, u32, &str)] = &[
     ("actions/setup-java", 6, "actions/setup-java@v6"),
     (
@@ -2836,6 +2855,342 @@ fn check_workflow_job_timeouts(rel_path: &str, text: &str, errors: &mut Vec<Stri
     }
 }
 
+fn iter_non_block_raw_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut in_run_block = false;
+    let mut run_indent = 0usize;
+
+    for (idx, raw) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let raw_line = raw.trim_end_matches('\r');
+        let stripped = raw_line.trim();
+        let indent = leading_spaces(raw_line);
+
+        if in_run_block {
+            if stripped.is_empty() || indent > run_indent {
+                continue;
+            }
+            in_run_block = false;
+        }
+
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+
+        if is_run_block_start(stripped) {
+            in_run_block = true;
+            run_indent = indent;
+            continue;
+        }
+
+        out.push((lineno, raw_line));
+    }
+
+    out
+}
+
+fn check_workflow_top_level_read_only_permissions(
+    rel_path: &str,
+    text: &str,
+    errors: &mut Vec<String>,
+) {
+    let mut found_permissions = false;
+    let mut in_permissions = false;
+
+    for (lineno, raw_line) in iter_non_block_raw_lines(text) {
+        let indent = leading_spaces(raw_line);
+        let trimmed = raw_line.trim();
+
+        if indent == 0 {
+            in_permissions = false;
+            if let Some((key, val)) = parse_yaml_kv(raw_line)
+                && key == "permissions"
+            {
+                found_permissions = true;
+                let inline_val = strip_yaml_inline_comment_and_unquote(val);
+                if inline_val.is_empty() {
+                    in_permissions = true;
+                } else if inline_val.eq_ignore_ascii_case("write-all") {
+                    errors.push(format!(
+                        "{rel_path}:{lineno}: top-level `permissions: {inline_val}` grants broad write access; declare `contents: read` at workflow root and scope writes per job."
+                    ));
+                } else if inline_val != "{}" && !inline_val.eq_ignore_ascii_case("read-all") {
+                    errors.push(format!(
+                        "{rel_path}:{lineno}: unexpected top-level `permissions: {inline_val}`; declare `contents: read` at workflow root."
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if in_permissions && let Some((scope, val)) = parse_yaml_kv(trimmed) {
+            let level = strip_yaml_inline_comment_and_unquote(val);
+            if level.eq_ignore_ascii_case("write") {
+                errors.push(format!(
+                    "{rel_path}:{lineno}: top-level permission `{scope}: {level}` grants write access across all jobs; keep top-level permissions read-only and scope writes to individual jobs."
+                ));
+            }
+        }
+    }
+
+    if !found_permissions {
+        errors.push(format!(
+            "{rel_path}: missing explicit top-level `permissions:` block; declare `contents: read` at workflow root."
+        ));
+    }
+}
+
+fn check_release_publish_only_contents_write(rel_path: &str, text: &str, errors: &mut Vec<String>) {
+    let mut in_jobs = false;
+    let mut current_job: Option<&str> = None;
+    let mut in_job_permissions = false;
+    let mut job_permissions_indent = 0usize;
+
+    for (lineno, raw_line) in iter_non_block_raw_lines(text) {
+        let indent = leading_spaces(raw_line);
+        let trimmed = raw_line.trim();
+
+        if !in_jobs {
+            if indent == 0
+                && let Some((key, val)) = parse_yaml_kv(raw_line)
+                && key == "jobs"
+                && strip_yaml_inline_comment_and_unquote(val).is_empty()
+            {
+                in_jobs = true;
+            }
+            continue;
+        }
+
+        if indent == 0 {
+            break;
+        }
+
+        if let Some(job_name) = parse_job_header_key(raw_line) {
+            current_job = Some(job_name);
+            in_job_permissions = false;
+            continue;
+        }
+
+        let Some(job_name) = current_job else {
+            continue;
+        };
+
+        if in_job_permissions && indent <= job_permissions_indent {
+            in_job_permissions = false;
+        }
+
+        if indent == 4
+            && let Some((key, val)) = parse_yaml_kv(trimmed)
+            && key == "permissions"
+        {
+            let inline_val = strip_yaml_inline_comment_and_unquote(val);
+            if inline_val.is_empty() {
+                in_job_permissions = true;
+                job_permissions_indent = indent;
+            } else if job_name != "release" && inline_val.eq_ignore_ascii_case("write-all") {
+                errors.push(format!(
+                    "{rel_path}:{lineno}: non-publish job `{job_name}` grants `permissions: {inline_val}`; restrict `contents: write` to the `release` job."
+                ));
+            }
+            continue;
+        }
+
+        if in_job_permissions
+            && job_name != "release"
+            && let Some((scope, val)) = parse_yaml_kv(trimmed)
+            && scope == "contents"
+            && strip_yaml_inline_comment_and_unquote(val).eq_ignore_ascii_case("write")
+        {
+            errors.push(format!(
+                "{rel_path}:{lineno}: non-publish job `{job_name}` grants `contents: write`; restrict `contents: write` to the `release` job."
+            ));
+        }
+    }
+}
+
+fn validate_release_step_caching(
+    rel_path: &str,
+    step_lines: &[(usize, &str)],
+    errors: &mut Vec<String>,
+) {
+    let mut uses_entry: Option<(usize, String)> = None;
+    let mut with_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut in_with = false;
+    let mut with_indent = 0usize;
+
+    for &(lineno, raw_line) in step_lines {
+        let indent = leading_spaces(raw_line);
+        let trimmed = raw_line.trim();
+        let effective_indent = if trimmed.starts_with("- ") {
+            indent + 2
+        } else {
+            indent
+        };
+
+        if in_with && effective_indent <= with_indent {
+            in_with = false;
+        }
+
+        if in_with {
+            if let Some((key, val)) = parse_yaml_kv(trimmed) {
+                with_map.insert(
+                    key.to_ascii_lowercase(),
+                    strip_yaml_inline_comment_and_unquote(val),
+                );
+            }
+            continue;
+        }
+
+        if let Some(action_ref) = extract_uses_ref(trimmed) {
+            uses_entry = Some((lineno, action_ref));
+            continue;
+        }
+
+        let stripped_item = strip_list_item_prefix(trimmed);
+        if let Some((key, val)) = parse_yaml_kv(stripped_item)
+            && key == "with"
+            && strip_yaml_inline_comment_and_unquote(val).is_empty()
+        {
+            in_with = true;
+            with_indent = effective_indent;
+        }
+    }
+
+    let Some((lineno, action_ref)) = uses_entry else {
+        return;
+    };
+
+    if action_ref == "./.github/actions/setup-rust" {
+        let cache_disabled = with_map
+            .get("cache")
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+        if !cache_disabled {
+            errors.push(format!(
+                "{rel_path}:{lineno}: release workflow invokes `./.github/actions/setup-rust` without `cache: \"false\"`; disable Cargo caching in release builds to prevent cache poisoning."
+            ));
+        }
+    } else if action_ref == "gradle/actions/setup-gradle"
+        || action_ref.starts_with("gradle/actions/setup-gradle@")
+    {
+        let cache_disabled = with_map
+            .get("cache-disabled")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if !cache_disabled {
+            errors.push(format!(
+                "{rel_path}:{lineno}: release workflow invokes `gradle/actions/setup-gradle` without `cache-disabled: true`; disable Gradle caching in release builds to prevent cache poisoning."
+            ));
+        }
+    } else if action_ref == "Swatinem/rust-cache"
+        || action_ref.starts_with("Swatinem/rust-cache@")
+        || action_ref == "actions/cache"
+        || action_ref.starts_with("actions/cache@")
+        || action_ref.starts_with("actions/cache/")
+    {
+        errors.push(format!(
+            "{rel_path}:{lineno}: release workflow directly invokes caching action `{action_ref}`; caching is disallowed in release builds to prevent cache poisoning."
+        ));
+    }
+}
+
+fn check_release_workflow_caches_disabled(rel_path: &str, text: &str, errors: &mut Vec<String>) {
+    let mut in_steps = false;
+    let mut steps_indent = 0usize;
+    let mut step_dash_indent: Option<usize> = None;
+    let mut current_step: Vec<(usize, &str)> = Vec::new();
+
+    for (lineno, raw_line) in iter_non_block_raw_lines(text) {
+        let indent = leading_spaces(raw_line);
+        let trimmed = raw_line.trim();
+
+        if in_steps && indent <= steps_indent {
+            if !current_step.is_empty() {
+                validate_release_step_caching(rel_path, &current_step, errors);
+                current_step.clear();
+            }
+            in_steps = false;
+            step_dash_indent = None;
+        }
+
+        if !in_steps {
+            if let Some((key, val)) = parse_yaml_kv(trimmed)
+                && key == "steps"
+                && strip_yaml_inline_comment_and_unquote(val).is_empty()
+            {
+                in_steps = true;
+                steps_indent = indent;
+                step_dash_indent = None;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("- ") {
+            let target_dash_indent = *step_dash_indent.get_or_insert(indent);
+            if indent == target_dash_indent {
+                if !current_step.is_empty() {
+                    validate_release_step_caching(rel_path, &current_step, errors);
+                    current_step.clear();
+                }
+                current_step.push((lineno, raw_line));
+                continue;
+            }
+        }
+
+        if !current_step.is_empty() {
+            current_step.push((lineno, raw_line));
+        }
+    }
+
+    if !current_step.is_empty() {
+        validate_release_step_caching(rel_path, &current_step, errors);
+    }
+}
+
+fn run_workflow_policy_self_test() -> Result<(), String> {
+    let mut top_level_write_errors = Vec::new();
+    check_workflow_top_level_read_only_permissions(
+        ".github/workflows/release.yml",
+        "name: Release\npermissions:\n  contents: write\njobs:\n  build:\n    timeout-minutes: 30\n",
+        &mut top_level_write_errors,
+    );
+    if top_level_write_errors.is_empty() {
+        return Err("failed to catch simulated top-level `contents: write` in release.yml".into());
+    }
+
+    let mut build_job_write_errors = Vec::new();
+    check_release_publish_only_contents_write(
+        ".github/workflows/release.yml",
+        "name: Release\npermissions:\n  contents: read\njobs:\n  build:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+        &mut build_job_write_errors,
+    );
+    if build_job_write_errors.is_empty() {
+        return Err(
+            "failed to catch simulated non-publish job `contents: write` in release.yml".into(),
+        );
+    }
+
+    let mut rust_cache_errors = Vec::new();
+    check_release_workflow_caches_disabled(
+        ".github/workflows/release.yml",
+        "name: Release\njobs:\n  build:\n    steps:\n      - uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n",
+        &mut rust_cache_errors,
+    );
+    if rust_cache_errors.is_empty() {
+        return Err("failed to catch simulated unguarded setup-rust cache in release.yml".into());
+    }
+
+    let mut gradle_cache_errors = Vec::new();
+    check_release_workflow_caches_disabled(
+        ".github/workflows/release.yml",
+        "name: Release\njobs:\n  android-apk:\n    steps:\n      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb\n        with:\n          validate-wrappers: true\n",
+        &mut gradle_cache_errors,
+    );
+    if gradle_cache_errors.is_empty() {
+        return Err("failed to catch simulated unguarded setup-gradle cache in release.yml".into());
+    }
+
+    Ok(())
+}
+
 pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
     let workflows_dir = repo_root.join(".github/workflows");
     let actions_dir = repo_root.join(".github/actions");
@@ -2896,6 +3251,16 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
         }
 
         check_workflow_job_timeouts(&rel_path, &text, &mut errors);
+
+        if READ_ONLY_TOP_LEVEL_PERMISSION_WORKFLOWS.contains(&wf_name.as_str()) {
+            check_workflow_top_level_read_only_permissions(&rel_path, &text, &mut errors);
+        }
+        if wf_name == "release.yml" {
+            check_release_publish_only_contents_write(&rel_path, &text, &mut errors);
+        }
+        if NO_CACHE_RELEASE_WORKFLOWS.contains(&wf_name.as_str()) {
+            check_release_workflow_caches_disabled(&rel_path, &text, &mut errors);
+        }
 
         workflow_uses.insert(wf_name.clone(), uses_list);
         workflow_texts.insert(wf_name, text);
@@ -3325,19 +3690,19 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
 
         let _ = fs::write(
             root.join(".github/workflows/ci.yml"),
-            "name: CI\nenv:\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  test:\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3\n      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0\n      - run: |\n          # browser-app updater,net\n          # browser-app-ffi net,vector-render,layout\n          echo --features net,vector-render,layout --target \"$TARGET\"\n          uses: actions/checkout@v3\n",
+            "name: CI\npermissions:\n  contents: read\nenv:\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  test:\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3\n      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0\n      - run: |\n          # browser-app updater,net\n          # browser-app-ffi net,vector-render,layout\n          echo --features net,vector-render,layout --target \"$TARGET\"\n          uses: actions/checkout@v3\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/release.yml"),
-            "name: Release\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: ./.github/actions/smoke-test-desktop\n",
+            "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/build-artifacts.yml"),
-            "name: Build\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: ./.github/actions/smoke-test-desktop\n",
+            "name: Build\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: ./.github/actions/smoke-test-desktop\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/prerelease-windows-android.yml"),
-            "name: Prerelease\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n",
+            "name: Prerelease\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/codeql.yml"),
@@ -3483,6 +3848,120 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
             report.errors.is_empty(),
             "expected reusable workflow caller job to pass hygiene audit without job-level timeout-minutes, got: {:?}",
             report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_hygiene_rejects_top_level_write_permissions_in_core_workflows() {
+        let (root, _guard) = make_synthetic_workflow_repo("top_level_write_perms");
+        let _ = fs::write(
+            root.join(".github/workflows/ci.yml"),
+            "name: CI\npermissions:\n  contents: read\n  pull-requests: write\nenv:\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  test:\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - run: |\n          # browser-app updater,net\n          # browser-app-ffi net,vector-render,layout\n          echo --features net,vector-render,layout --target \"$TARGET\"\n",
+        );
+        let _ = fs::write(
+            root.join(".github/workflows/pr-automation.yml"),
+            "name: PR Automation\npermissions:\n  contents: write\njobs:\n  label:\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/ci.yml")
+                    && e.contains("pull-requests: write")),
+            "expected top-level write permission error for ci.yml, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/pr-automation.yml")
+                    && e.contains("contents: write")),
+            "expected top-level write permission error for pr-automation.yml, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_hygiene_rejects_missing_permissions_and_non_publish_release_write() {
+        let (root, _guard) = make_synthetic_workflow_repo("release_write_scope");
+        let _ = fs::write(
+            root.join(".github/workflows/release.yml"),
+            "name: Release\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/release.yml")
+                    && e.contains("missing explicit top-level `permissions:`")),
+            "expected missing top-level permissions error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/release.yml")
+                    && e.contains("non-publish job `build`")
+                    && e.contains("contents: write")),
+            "expected non-publish job contents: write error, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_hygiene_rejects_cached_release_setup_rust_and_setup_gradle() {
+        let (root, _guard) = make_synthetic_workflow_repo("release_cached_steps");
+        let _ = fs::write(
+            root.join(".github/workflows/release.yml"),
+            "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - name: Setup Rust without cache false\n        uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n      - name: Setup Gradle without cache-disabled\n        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0\n        with:\n          validate-wrappers: true\n      - uses: ./.github/actions/smoke-test-desktop\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/release.yml")
+                    && e.contains("./.github/actions/setup-rust")
+                    && e.contains("cache: \"false\"")),
+            "expected setup-rust cache error in release.yml, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/release.yml")
+                    && e.contains("gradle/actions/setup-gradle")
+                    && e.contains("cache-disabled: true")),
+            "expected setup-gradle cache-disabled error in release.yml, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_hygiene_allows_release_with_disabled_caches_and_ignores_run_blocks() {
+        let (root, _guard) = make_synthetic_workflow_repo("release_clean_caches");
+        let _ = fs::write(
+            root.join(".github/workflows/release.yml"),
+            "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - name: Setup Rust\n        uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n          cache: \"false\"\n      - name: Setup Gradle\n        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0\n        with:\n          validate-wrappers: true\n          cache-disabled: true\n      - name: Script mentioning setup-rust\n        run: |\n          echo \"uses: ./.github/actions/setup-rust\"\n          echo \"uses: actions/cache@v4\"\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report.errors.is_empty(),
+            "expected hardened release.yml to pass, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_policy_self_test_passes() {
+        assert!(
+            run_workflow_policy_self_test().is_ok(),
+            "expected workflow policy self-test to pass"
         );
     }
 

@@ -262,7 +262,7 @@ jobs:
 
           metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
           description = str(metadata.get("description", "")).strip()
-          homepage = str(metadata.get("homepage", "")).strip()
+          homepage = str(metadata.get("homepage", "")).strip() or "https://gui100000.github.io/Rust-browser/"
           if not description:
               print("ERROR: Missing description in .github/repo-metadata.json.", file=sys.stderr)
               sys.exit(1)
@@ -528,7 +528,8 @@ jobs:
 
           doc_root = Path("target/doc")
           metadata = json.loads(Path(".github/repo-metadata.json").read_text(encoding="utf-8"))
-          base_url = str(metadata["homepage"]).strip().rstrip("/") + "/"
+          homepage = str(metadata.get("homepage", "")).strip() or "https://gui100000.github.io/Rust-browser/"
+          base_url = homepage.rstrip("/") + "/"
 
           root_manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           members = root_manifest.get("workspace", {}).get("members", [])

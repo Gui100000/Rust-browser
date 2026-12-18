@@ -18,6 +18,12 @@ on:
       - ".github/social-preview.svg"
       - ".github/workflows/repo-metadata-sync.yml"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview live-vs-manifest drift, homepage reachability, and manual gh api commands without mutating GitHub settings"
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       ref:
@@ -29,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_call' && 'refs/heads/main' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -37,11 +43,14 @@ jobs:
     name: Validate Repo Metadata & Social Preview
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.event_name == 'workflow_call' && 'refs/heads/main' || '' }}
+          persist-credentials: false
 
       - name: Validate .github/repo-metadata.json and social preview assets
         run: |
@@ -190,74 +199,279 @@ jobs:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.event_name == 'workflow_call' && 'refs/heads/main' || '' }}
+          persist-credentials: false
 
       - name: Sync description, homepage, and topics via GitHub API
         env:
-          GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+          ADMIN_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+          DEFAULT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          DRY_RUN: ${{ (inputs.dry_run == true || inputs.dry_run == 'true') && 'true' || 'false' }}
         run: |
-          set -euo pipefail
-
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::notice::REPO_ADMIN_TOKEN secret is not configured; skipping GitHub repository metadata sync. Configure a fine-grained PAT with Administration (Read and write) permission as documented in docs/github-automation.md."
-            exit 0
-          fi
-
-          repo_payload="$(python3 - <<'PY'
+          python3 - <<'PY'
           import json
+          import os
+          import shlex
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
           from pathlib import Path
 
-          meta = json.loads(Path(".github/repo-metadata.json").read_text(encoding="utf-8"))
-          payload = {
-              "description": meta["description"],
-              "homepage": meta.get("homepage") or "",
-          }
-          print(json.dumps(payload))
-          PY
-          )"
-
-          topics_payload="$(python3 - <<'PY'
-          import json
-          from pathlib import Path
+          repo = os.environ.get("REPO", "").strip()
+          admin_token = os.environ.get("ADMIN_TOKEN", "").strip()
+          default_token = os.environ.get("DEFAULT_TOKEN", "").strip()
+          dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
 
           meta = json.loads(Path(".github/repo-metadata.json").read_text(encoding="utf-8"))
-          print(json.dumps({"names": meta["topics"]}))
+          manifest_desc = str(meta["description"]).strip()
+          manifest_homepage = str(meta.get("homepage") or "").strip()
+          manifest_topics = [str(t) for t in meta["topics"]]
+
+          def probe_homepage(url: str) -> tuple[bool, str]:
+              headers = {"User-Agent": "rust-browser-repo-metadata-sync"}
+              for method in ("HEAD", "GET"):
+                  req = urllib.request.Request(url, headers=headers, method=method)
+                  try:
+                      with urllib.request.urlopen(req, timeout=10) as resp:
+                          status = getattr(resp, "status", resp.getcode())
+                          if method == "GET":
+                              resp.read(1)
+                          if 200 <= status < 300:
+                              return True, f"HTTP {status}"
+                          return False, f"HTTP {status}"
+                  except urllib.error.HTTPError as exc:
+                      if method == "HEAD" and exc.code in (405, 501):
+                          continue
+                      return False, f"HTTP {exc.code}"
+                  except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                      reason = getattr(exc, "reason", exc)
+                      return False, f"unreachable ({reason})"
+              return False, "unreachable"
+
+          patch_payload: dict[str, str] = {"description": manifest_desc}
+          homepage_omitted = False
+          if manifest_homepage:
+              homepage_reachable, homepage_probe_status = probe_homepage(manifest_homepage)
+              if homepage_reachable:
+                  patch_payload["homepage"] = manifest_homepage
+              else:
+                  homepage_omitted = True
+                  print(
+                      f"::warning::Configured homepage URL '{manifest_homepage}' is not reachable "
+                      f"({homepage_probe_status}); omitting homepage from PATCH repos/{repo} while "
+                      "still syncing description and topics. Enable GitHub Pages "
+                      "(Settings -> Pages -> Source: GitHub Actions) before publishing homepage."
+                  )
+          else:
+              homepage_reachable = False
+              homepage_probe_status = "empty (cleared until GitHub Pages is enabled)"
+              patch_payload["homepage"] = ""
+
+          topics_payload = {"names": manifest_topics}
+
+          def run_gh(args: list[str], token: str, stdin_text: str | None = None) -> subprocess.CompletedProcess:
+              env = os.environ.copy()
+              if token:
+                  env["GH_TOKEN"] = token
+              else:
+                  env.pop("GH_TOKEN", None)
+              return subprocess.run(
+                  ["gh", *args],
+                  input=stdin_text,
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=False,
+              )
+
+          def fetch_live_repo() -> dict | None:
+              read_token = default_token or admin_token
+              res = run_gh(["api", f"repos/{repo}"], read_token)
+              if res.returncode != 0:
+                  return None
+              try:
+                  data = json.loads(res.stdout)
+                  return data if isinstance(data, dict) else None
+              except json.JSONDecodeError:
+                  return None
+
+          def md_cell(value: str) -> str:
+              cleaned = value.replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+              return cleaned if cleaned else "_(empty)_"
+
+          def write_summary(content: str) -> None:
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(content)
+                      if not content.endswith("\n"):
+                          fh.write("\n")
+
+          def build_drift_report(heading: str, reason: str, live: dict | None) -> str:
+              lines = [f"## Repo Metadata Sync — {heading}", "", reason, ""]
+              lines.append("### Live vs. Manifest Drift")
+              lines.append("")
+              lines.append("| Field | Live on GitHub | Manifest (`.github/repo-metadata.json`) | Status |")
+              lines.append("| --- | --- | --- | --- |")
+
+              if live is None:
+                  lines.append(
+                      f"| `description` | _(unavailable)_ | {md_cell(manifest_desc)} | unknown |"
+                  )
+                  lines.append(
+                      f"| `homepage` | _(unavailable)_ | {md_cell(manifest_homepage)} | {md_cell(homepage_probe_status)} |"
+                  )
+                  lines.append(
+                      f"| `topics` | _(unavailable)_ | {md_cell(', '.join(manifest_topics))} | unknown |"
+                  )
+                  lines.append("| `has_pages` | _(unavailable)_ | `true` (owner UI) | unknown |")
+              else:
+                  live_desc = str(live.get("description") or "").strip()
+                  live_home = str(live.get("homepage") or "").strip()
+                  live_topics = [str(t) for t in (live.get("topics") or [])]
+                  live_pages = live.get("has_pages")
+
+                  desc_status = "in sync" if live_desc == manifest_desc else "drift"
+                  if homepage_omitted:
+                      home_status = f"skipped ({homepage_probe_status})"
+                  elif live_home == manifest_homepage:
+                      home_status = f"in sync ({homepage_probe_status})"
+                  else:
+                      home_status = f"drift ({homepage_probe_status})"
+                  topics_status = (
+                      "in sync" if sorted(live_topics) == sorted(manifest_topics) else "drift"
+                  )
+                  pages_status = "enabled" if live_pages is True else "disabled (owner UI required)"
+
+                  lines.append(
+                      f"| `description` | {md_cell(live_desc)} | {md_cell(manifest_desc)} | {desc_status} |"
+                  )
+                  lines.append(
+                      f"| `homepage` | {md_cell(live_home)} | {md_cell(manifest_homepage)} | {md_cell(home_status)} |"
+                  )
+                  lines.append(
+                      f"| `topics` | {md_cell(', '.join(live_topics))} | {md_cell(', '.join(manifest_topics))} | {topics_status} |"
+                  )
+                  lines.append(
+                      f"| `has_pages` | `{str(live_pages).lower()}` | `true` (enable Pages) | {pages_status} |"
+                  )
+
+              patch_cmd_parts = [
+                  "gh", "api", "--method", "PATCH", f"repos/{repo}",
+                  "-f", f"description={manifest_desc}",
+              ]
+              if "homepage" in patch_payload:
+                  patch_cmd_parts.extend(["-f", f"homepage={patch_payload['homepage']}"])
+              patch_cmd = " ".join(shlex.quote(part) for part in patch_cmd_parts)
+              topics_json = json.dumps(topics_payload, indent=2)
+
+              lines.extend([
+                  "",
+                  "### Manual `gh api` Fallback Commands",
+                  "",
+                  "```bash",
+                  patch_cmd,
+                  "",
+                  f"gh api --method PUT {shlex.quote(f'repos/{repo}/topics')} --input - <<'JSON'",
+                  topics_json,
+                  "JSON",
+                  "```",
+                  "",
+                  "### Remaining One-Time Owner UI Steps",
+                  "",
+                  "1. **Enable GitHub Pages:** **Settings -> Pages -> Build and deployment -> Source: GitHub Actions**. "
+                  "Once `https://gui100000.github.io/Rust-browser/` returns HTTP 200, restore `\"homepage\": \"https://gui100000.github.io/Rust-browser/\"` in `.github/repo-metadata.json`.",
+                  "2. **Upload Social Preview Image:** **Settings -> General -> Social preview -> Edit -> Upload an image...** "
+                  "and upload `.github/social-preview.png` (`1280x640` px, < 1 MB).",
+                  "3. **Optional Automation Secret:** Configure `REPO_ADMIN_TOKEN` (fine-grained PAT with **Administration: Read and write**) "
+                  "under **Settings -> Secrets and variables -> Actions** so merges to `main` sync automatically.",
+                  "",
+              ])
+              return "\n".join(lines)
+
+          if dry_run or not admin_token:
+              live_repo = fetch_live_repo()
+              if dry_run:
+                  print(
+                      f"::warning::Repo Metadata Sync is running in dry_run mode for {repo}; "
+                      "no GitHub repository settings were modified. Review the drift report and manual gh api commands in the workflow summary."
+                  )
+                  report = build_drift_report(
+                      "Dry Run",
+                      "Dry-run mode is enabled (`dry_run=true`). No write API calls were sent.",
+                      live_repo,
+                  )
+              else:
+                  print(
+                      f"::warning::REPO_ADMIN_TOKEN secret is not configured; skipping GitHub repository metadata sync for {repo}. "
+                      "Review the live-vs-manifest drift report and manual gh api commands in the workflow summary, "
+                      "or configure a fine-grained PAT with Administration (Read and write) permission (see docs/github-automation.md)."
+                  )
+                  report = build_drift_report(
+                      "Skipped (`REPO_ADMIN_TOKEN` Unset)",
+                      "`REPO_ADMIN_TOKEN` is not configured. Live repository state was compared with `.github/repo-metadata.json` using `GITHUB_TOKEN`.",
+                      live_repo,
+                  )
+              write_summary(report)
+              print(report)
+              sys.exit(0)
+
+          patch_res = run_gh(
+              ["api", "--method", "PATCH", f"repos/{repo}", "--input", "-"],
+              admin_token,
+              stdin_text=json.dumps(patch_payload),
+          )
+          if patch_res.returncode != 0:
+              combined = (patch_res.stdout + "\n" + patch_res.stderr).strip()
+              if combined:
+                  print(combined)
+              print(
+                  f"::warning::Could not update repository metadata on {repo} via PATCH repos/{repo}; "
+                  "verify REPO_ADMIN_TOKEN has Administration (Read and write) permission (see docs/github-automation.md). "
+                  "Exiting cleanly without failing main."
+              )
+              write_summary(
+                  build_drift_report(
+                      "PATCH Warning (Non-Blocking)",
+                      f"`PATCH repos/{repo}` returned exit code {patch_res.returncode}. Use the fallback commands below if needed.",
+                      fetch_live_repo(),
+                  )
+              )
+              sys.exit(0)
+
+          topics_res = run_gh(
+              ["api", "--method", "PUT", f"repos/{repo}/topics", "--input", "-"],
+              admin_token,
+              stdin_text=json.dumps(topics_payload),
+          )
+          if topics_res.returncode != 0:
+              combined = (topics_res.stdout + "\n" + topics_res.stderr).strip()
+              if combined:
+                  print(combined)
+              print(
+                  f"::warning::Could not update repository topics on {repo} via PUT repos/{repo}/topics; "
+                  "verify REPO_ADMIN_TOKEN has Administration (Read and write) permission (see docs/github-automation.md). "
+                  "Exiting cleanly without failing main."
+              )
+              write_summary(
+                  build_drift_report(
+                      "Topics PUT Warning (Non-Blocking)",
+                      f"`PUT repos/{repo}/topics` returned exit code {topics_res.returncode}. Use the fallback commands below if needed.",
+                      fetch_live_repo(),
+                  )
+              )
+              sys.exit(0)
+
+          synced_fields = "description, homepage, and topics" if "homepage" in patch_payload else "description and topics (homepage omitted due to reachability check)"
+          msg = f"Successfully synced GitHub About {synced_fields} for {repo} from .github/repo-metadata.json."
+          print(msg)
+          write_summary(f"## Repo Metadata Sync — Applied\n\n{msg}\n\n- **Homepage probe:** {homepage_probe_status}\n")
           PY
-          )"
-
-          set +e
-          patch_output="$(printf '%s' "$repo_payload" | gh api --method PATCH "repos/$REPO" --input - 2>&1)"
-          patch_status=$?
-          set -e
-
-          if [ "$patch_status" -ne 0 ]; then
-            echo "$patch_output"
-            if printf '%s' "$patch_output" | grep -qiE '401|403|404|Bad credentials|Resource not accessible|Must have admin rights|permission'; then
-              echo "::notice::REPO_ADMIN_TOKEN lacks permission to update repository settings on $REPO. Ensure the fine-grained PAT has Administration (Read and write) permission (see docs/github-automation.md). Exiting cleanly."
-              exit 0
-            fi
-            echo "::notice::Could not update repository description/homepage on $REPO right now (output logged above). Exiting cleanly without failing main."
-            exit 0
-          fi
-
-          set +e
-          topics_output="$(printf '%s' "$topics_payload" | gh api --method PUT "repos/$REPO/topics" --input - 2>&1)"
-          topics_status=$?
-          set -e
-
-          if [ "$topics_status" -ne 0 ]; then
-            echo "$topics_output"
-            if printf '%s' "$topics_output" | grep -qiE '401|403|404|Bad credentials|Resource not accessible|Must have admin rights|permission'; then
-              echo "::notice::REPO_ADMIN_TOKEN lacks permission to update repository topics on $REPO. Ensure the fine-grained PAT has Administration (Read and write) permission (see docs/github-automation.md). Exiting cleanly."
-              exit 0
-            fi
-            echo "::notice::Could not update repository topics on $REPO right now (output logged above). Exiting cleanly without failing main."
-            exit 0
-          fi
-
-          echo "Successfully synced GitHub About description, homepage, and topics for $REPO from .github/repo-metadata.json."

@@ -396,3 +396,75 @@ fn converter_convenience_helpers_attach_metadata_report() {
     );
     assert_eq!(direct.sha256_hex, report.sha256_hex);
 }
+
+#[test]
+fn inspects_native_image_and_audio_magic_bytes_without_external_drift() {
+    let inspector = FileMetadataInspector::new();
+
+    // JPEG magic bytes with `.jpg` filename -> native MediaFormat::Jpeg and no mismatch.
+    let jpeg = [
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x20, 0x03, 0x01, 0x11, 0x00,
+        0xFF, 0xD9,
+    ];
+    let jpg_rep = inspector.inspect(&jpeg, Some("photo.jpg"), TrustLevel::UserDirect, "local");
+    assert_eq!(jpg_rep.detected_format, Some(MediaFormat::Jpeg));
+    assert_eq!(
+        jpg_rep.filename_extension_format,
+        Some(MediaFormat::ExternalMedia("jpg".to_owned()))
+    );
+    assert!(!jpg_rep.extension_mismatch);
+    assert_eq!(jpg_rep.mime_type, "image/jpeg");
+
+    // WebP magic bytes -> native MediaFormat::Webp.
+    let webp =
+        b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x03\x00\x00";
+    let webp_rep = inspector.inspect(webp, Some("shot.webp"), TrustLevel::UserDirect, "local");
+    assert_eq!(webp_rep.detected_format, Some(MediaFormat::Webp));
+    assert!(!webp_rep.extension_mismatch);
+    assert_eq!(webp_rep.mime_type, "image/webp");
+
+    // GIF89a magic bytes -> native MediaFormat::Gif.
+    let gif = b"GIF89a\x04\x00\x04\x00";
+    let gif_rep = inspector.inspect(gif, Some("anim.gif"), TrustLevel::UserDirect, "local");
+    assert_eq!(gif_rep.detected_format, Some(MediaFormat::Gif));
+    assert!(!gif_rep.extension_mismatch);
+    assert_eq!(gif_rep.mime_type, "image/gif");
+
+    // FLAC magic bytes -> native MediaFormat::Flac.
+    let flac = b"fLaC\x80\x00\x00\x22";
+    let flac_rep = inspector.inspect(flac, Some("track.flac"), TrustLevel::UserDirect, "local");
+    assert_eq!(flac_rep.detected_format, Some(MediaFormat::Flac));
+    assert!(!flac_rep.extension_mismatch);
+    assert_eq!(flac_rep.mime_type, "audio/flac");
+
+    // OGG magic bytes -> native MediaFormat::Ogg.
+    let ogg = b"OggS\x00\x02";
+    let ogg_rep = inspector.inspect(ogg, Some("voice.ogg"), TrustLevel::UserDirect, "local");
+    assert_eq!(ogg_rep.detected_format, Some(MediaFormat::Ogg));
+    assert!(!ogg_rep.extension_mismatch);
+    assert_eq!(ogg_rep.mime_type, "audio/ogg");
+
+    // MP3 ID3 and raw MPEG sync frame -> native MediaFormat::Mp3.
+    let mp3_id3 = b"ID3\x03\x00\x00\x00\x00\x00\x00";
+    let mp3_rep = inspector.inspect(mp3_id3, Some("song.mp3"), TrustLevel::UserDirect, "local");
+    assert_eq!(mp3_rep.detected_format, Some(MediaFormat::Mp3));
+    assert!(!mp3_rep.extension_mismatch);
+    assert_eq!(mp3_rep.mime_type, "audio/mpeg");
+
+    let mp3_sync = [0xFF, 0xFB, 0x90, 0x00];
+    let mp3_sync_rep = inspector.inspect(
+        &mp3_sync,
+        Some("frame.mp3"),
+        TrustLevel::UserDirect,
+        "local",
+    );
+    assert_eq!(mp3_sync_rep.detected_format, Some(MediaFormat::Mp3));
+    assert!(!mp3_sync_rep.extension_mismatch);
+
+    // AAC ADTS sync frame -> native MediaFormat::Aac.
+    let aac = [0xFF, 0xF1, 0x50, 0x40, 0x01, 0xDF, 0xFC];
+    let aac_rep = inspector.inspect(&aac, Some("clip.aac"), TrustLevel::UserDirect, "local");
+    assert_eq!(aac_rep.detected_format, Some(MediaFormat::Aac));
+    assert!(!aac_rep.extension_mismatch);
+    assert_eq!(aac_rep.mime_type, "audio/aac");
+}

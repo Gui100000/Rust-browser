@@ -26,6 +26,7 @@ pub mod diagnostics;
 /// Exact copy/selection extraction with 100% indentation preservation, explicit non-rendering
 /// character markers, and automatic untruncated artifact export above 10,000 characters.
 pub mod exact_copy;
+pub(crate) mod format_sniff;
 pub mod html;
 /// 100% Pure-Rust post-capture screenshot & video editing (zoom/crop, resize, FPS retiming) and
 /// universal format export pipeline.

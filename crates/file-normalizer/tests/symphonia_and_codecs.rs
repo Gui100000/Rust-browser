@@ -7,8 +7,9 @@ use browser_core::TrustLevel;
 use file_normalizer::{
     AudioDecodeLimits, AudioDecoder, BidirectionalFormatConverter, ConversionError,
     ConversionLimits, ConversionRequest, ConversionRoute, DeviceClass, DocumentNormalizer,
-    MediaFormat, UniversalNormalizer, VideoDiagnosticCode, VideoNormalizer,
-    WavFallbackAudioDecoder, decode_wav_pcm, default_audio_decoder, encode_wav_pcm,
+    FileMetadataInspector, MediaFormat, MediaMetadata, UniversalNormalizer, VideoDiagnosticCode,
+    VideoNormalizer, WavFallbackAudioDecoder, decode_wav_pcm, default_audio_decoder,
+    encode_wav_pcm,
 };
 
 // ---------------------------------------------------------------------------
@@ -815,4 +816,96 @@ fn universal_normalizer_normalizes_local_flac_file_via_symphonia() {
     assert_eq!(fc.manifests.audios[0].mime_type, "audio/flac");
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn inspected_jpeg_webp_and_gif_convert_in_process_on_desktop_and_mobile() {
+    let inspector = FileMetadataInspector::new();
+    let converter = BidirectionalFormatConverter::new();
+    let rgba = [200u8, 120, 60, 255].repeat(16); // 4x4 opaque
+    let rgba_meta = MediaMetadata {
+        width: Some(4),
+        height: Some(4),
+        ..MediaMetadata::default()
+    };
+
+    for (expected_fmt, filename) in [
+        (MediaFormat::Jpeg, "photo.jpg"),
+        (MediaFormat::Webp, "photo.webp"),
+        (MediaFormat::Gif, "photo.gif"),
+    ] {
+        let mut encode_req =
+            ConversionRequest::new(MediaFormat::RawRgba, expected_fmt.clone(), rgba.clone());
+        encode_req.metadata = rgba_meta.clone();
+        let encoded = converter.convert(&encode_req).expect("encode test image");
+        assert_eq!(encoded.route, ConversionRoute::PureRustInProcess);
+
+        let report = inspector.inspect(
+            &encoded.output_bytes,
+            Some(filename),
+            TrustLevel::UntrustedWebContent,
+            "download:test",
+        );
+        assert_eq!(report.detected_format, Some(expected_fmt.clone()));
+        assert!(!report.extension_mismatch);
+
+        let detected = report.detected_format.expect("detected format");
+        for device in [
+            DeviceClass::Desktop,
+            DeviceClass::Tablet,
+            DeviceClass::Phone,
+        ] {
+            let mut conv_req = ConversionRequest::new(
+                detected.clone(),
+                MediaFormat::Png,
+                encoded.output_bytes.clone(),
+            );
+            conv_req.device_class = device;
+            let converted = converter
+                .convert(&conv_req)
+                .unwrap_or_else(|e| panic!("{expected_fmt:?} -> Png on {device:?} failed: {e}"));
+            assert_eq!(converted.route, ConversionRoute::PureRustInProcess);
+            assert!(converted.output_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+    }
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn inspected_flac_ogg_mp3_and_aac_convert_in_process_on_desktop_and_mobile() {
+    let inspector = FileMetadataInspector::new();
+    let converter = BidirectionalFormatConverter::new();
+    let fixtures: [(&str, MediaFormat, Vec<u8>); 4] = [
+        ("track.flac", MediaFormat::Flac, build_minimal_flac()),
+        ("track.ogg", MediaFormat::Ogg, build_minimal_ogg_flac()),
+        ("track.mp3", MediaFormat::Mp3, build_minimal_mp3()),
+        ("track.aac", MediaFormat::Aac, build_minimal_aac_adts()),
+    ];
+
+    for (filename, expected_fmt, bytes) in fixtures {
+        let report = inspector.inspect(
+            &bytes,
+            Some(filename),
+            TrustLevel::UntrustedWebContent,
+            "download:audio",
+        );
+        assert_eq!(report.detected_format, Some(expected_fmt.clone()));
+        assert!(!report.extension_mismatch);
+
+        let detected = report.detected_format.expect("detected audio format");
+        for device in [
+            DeviceClass::Desktop,
+            DeviceClass::Tablet,
+            DeviceClass::Phone,
+        ] {
+            let mut conv_req =
+                ConversionRequest::new(detected.clone(), MediaFormat::Wav, bytes.clone());
+            conv_req.device_class = device;
+            let converted = converter
+                .convert(&conv_req)
+                .unwrap_or_else(|e| panic!("{filename} -> Wav on {device:?} failed: {e}"));
+            assert_eq!(converted.route, ConversionRoute::PureRustInProcess);
+            assert!(converted.output_bytes.starts_with(b"RIFF"));
+        }
+    }
 }

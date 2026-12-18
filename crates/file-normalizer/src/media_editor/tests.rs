@@ -340,3 +340,102 @@ fn unsupported_source_format_error_omits_debug_syntax() {
         assert!(!formatted.contains("ExternalMedia("));
     }
 }
+
+#[test]
+fn still_image_editor_accepts_and_exports_jpeg_webp_and_gif_in_process() {
+    use crate::converter::{BidirectionalFormatConverter, ConversionRequest};
+
+    let converter = BidirectionalFormatConverter::new();
+    let editor = PostCaptureMediaEditor::new();
+    let rgba = build_quadrant_rgba(16, 16);
+    let meta = MediaMetadata {
+        width: Some(16),
+        height: Some(16),
+        ..MediaMetadata::default()
+    };
+
+    for source_fmt in [MediaFormat::Jpeg, MediaFormat::Webp, MediaFormat::Gif] {
+        let mut encode_req =
+            ConversionRequest::new(MediaFormat::RawRgba, source_fmt.clone(), rgba.clone());
+        encode_req.metadata = meta.clone();
+        let encoded = converter
+            .convert(&encode_req)
+            .expect("encode still source fixture");
+
+        for target_fmt in [
+            MediaFormat::Png,
+            MediaFormat::Jpeg,
+            MediaFormat::Webp,
+            MediaFormat::Gif,
+        ] {
+            let req = MediaEditRequest::new(
+                source_fmt.clone(),
+                target_fmt.clone(),
+                encoded.output_bytes.clone(),
+            )
+            .with_zoom(ZoomAdjustment::zoom(2.0, FocalAnchor::Center))
+            .with_resize(ResizeSpec::new(12, 8, ResizeMode::Exact))
+            .with_device_class(DeviceClass::Phone);
+
+            let res = editor
+                .edit(&req)
+                .unwrap_or_else(|e| panic!("{source_fmt:?} -> {target_fmt:?} edit failed: {e}"));
+            assert_eq!(res.route, ConversionRoute::PureRustInProcess);
+            assert_eq!((res.original_width, res.original_height), (16, 16));
+            assert_eq!((res.final_width, res.final_height), (12, 8));
+            assert_eq!(res.final_frame_count, 1);
+            assert_eq!(res.metadata_report.detected_format, Some(target_fmt));
+        }
+    }
+}
+
+#[test]
+fn video_editor_exports_avi_png_and_pfs1_to_jpeg_webp_and_gif_first_frame() {
+    let editor = PostCaptureMediaEditor::new();
+    let frames = vec![
+        ExtractedMediaFrame {
+            timestamp_ms: 0,
+            duration_ms: 100,
+            semantic_root_hash: 1,
+            pixel_hash: 1,
+            width: 8,
+            height: 8,
+            som_marker_count: 0,
+            png_bytes: build_solid_png(8, 8, [220, 40, 40, 255]),
+        },
+        ExtractedMediaFrame {
+            timestamp_ms: 100,
+            duration_ms: 100,
+            semantic_root_hash: 2,
+            pixel_hash: 2,
+            width: 8,
+            height: 8,
+            som_marker_count: 0,
+            png_bytes: build_solid_png(8, 8, [40, 220, 40, 255]),
+        },
+    ];
+    let avi =
+        encode_avi_png_for_internal(8, 8, 10, &frames, ConversionLimits::default()).expect("avi");
+    let pfs1 =
+        encode_pfs1_for_internal(8, 8, 10, 0, &frames, ConversionLimits::default()).expect("pfs1");
+
+    for (source_fmt, payload) in [
+        (MediaFormat::AviPng, avi),
+        (MediaFormat::PngFrameSequence, pfs1),
+    ] {
+        for target_fmt in [MediaFormat::Jpeg, MediaFormat::Webp, MediaFormat::Gif] {
+            let req =
+                MediaEditRequest::new(source_fmt.clone(), target_fmt.clone(), payload.clone())
+                    .with_resize(ResizeSpec::new(12, 10, ResizeMode::Exact))
+                    .with_device_class(DeviceClass::Phone);
+            let res = editor.edit(&req).unwrap_or_else(|e| {
+                panic!("{source_fmt:?} -> {target_fmt:?} video export failed: {e}")
+            });
+            assert_eq!(res.route, ConversionRoute::PureRustInProcess);
+            assert_eq!(res.final_frame_count, 1);
+            assert_eq!(res.final_fps, None);
+            assert_eq!((res.final_width, res.final_height), (12, 10));
+            assert_eq!(res.metadata_report.detected_format, Some(target_fmt));
+        }
+    }
+}

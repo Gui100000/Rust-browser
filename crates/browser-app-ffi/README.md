@@ -34,6 +34,7 @@ All 42 functions are declared in [`include/browser_app_ffi.h`](./include/browser
 | --- | --- |
 | `browser_app_create` | Allocates an opaque `BrowserAppHandle` for `Desktop` (`0`), `Android` (`1`), or `Ios` (`2`). |
 | `browser_app_destroy` | Destroys a `BrowserAppHandle` created by `browser_app_create`. |
+| `browser_app_enable_experimental_tls` | Explicitly opts a handle into experimental Pure-Rust TLS on non-production builds compiled with `net` (ADR 0005 fail-closed). |
 | `browser_app_hot_swap_mode` | Hot-swaps between `Headless` (`0`) and `Gui` (`1`) without losing tabs. |
 | `browser_app_handle_viewport_resize` | Updates logical viewport dimensions, scale factor, and mobile `SafeAreaInsets`. |
 | `browser_app_update_viewport_geometry_json` | Validates and updates viewport dimensions, DPR, safe-area insets, and orientation, returning layout geometry JSON. |

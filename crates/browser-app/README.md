@@ -49,6 +49,7 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `--gui` | Launch in desktop GUI mode (default; requires `--features gui-wgpu`). |
 | `--headless` | Launch in Headless Grounding mode. |
 | `--offline` | Disable live HTTP/HTTPS fetching and use offline fallback pages. |
+| `--experimental-pure-rust-tls` | Explicitly opt into experimental Pure-Rust TLS (`rustls-rustcrypto`) on non-production builds compiled with `net` (fail-closed in production under ADR 0005). |
 | `--dry-run` | Initialize `BrowserApp` without entering GUI or transport server loops. |
 | `--profile-dir <PATH>` | Use a custom profile directory for `config.toml`, `tabs.redb`, and `audit.redb` (requires `persistence`). |
 | `--mcp-stdio` | Serve MCP `2026-07-28` JSON-RPC 2.0 over `stdin`/`stdout` (combinable with `--gui`, `--mcp-http`, and `--remote-debugging-port`). |

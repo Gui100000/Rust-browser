@@ -3932,18 +3932,35 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
         desktop_sets.insert(label, fset);
     }
 
-    if desktop_sets.len() == 3
-        && let Some(ref_set) = desktop_sets.get("release.yml")
-    {
-        for (label, fset) in &desktop_sets {
-            if fset != ref_set {
-                let got: Vec<&String> = fset.iter().collect();
-                let expected: Vec<&String> = ref_set.iter().collect();
+    if let Some(release_desktop) = desktop_sets.get("release.yml") {
+        if release_desktop.contains("net") {
+            errors.push(
+                ".github/workflows/release.yml: ADR 0005 violation — `net` must not be enabled in tagged production DESKTOP_FEATURES."
+                    .to_string(),
+            );
+        }
+        if let Some(build_desktop) = desktop_sets.get("build-artifacts.yml") {
+            let mut expected_release_desktop = build_desktop.clone();
+            expected_release_desktop.remove("net");
+            if release_desktop != &expected_release_desktop {
+                let got: Vec<&String> = release_desktop.iter().collect();
+                let expected: Vec<&String> = expected_release_desktop.iter().collect();
                 errors.push(format!(
-                    ".github/workflows/{label}: DESKTOP_FEATURES ({got:?}) diverges from release.yml ({expected:?})."
+                    ".github/workflows/release.yml: DESKTOP_FEATURES ({got:?}) must match non-production DESKTOP_FEATURES without `net` ({expected:?})."
                 ));
             }
         }
+    }
+    if let (Some(build_desktop), Some(prerelease_desktop)) = (
+        desktop_sets.get("build-artifacts.yml"),
+        desktop_sets.get("prerelease-windows-android.yml"),
+    ) && prerelease_desktop != build_desktop
+    {
+        let got: Vec<&String> = prerelease_desktop.iter().collect();
+        let expected: Vec<&String> = build_desktop.iter().collect();
+        errors.push(format!(
+            ".github/workflows/prerelease-windows-android.yml: DESKTOP_FEATURES ({got:?}) diverges from build-artifacts.yml ({expected:?})."
+        ));
     }
 
     let mut nonprod_mobile_sets: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();

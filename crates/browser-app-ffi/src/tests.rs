@@ -922,16 +922,15 @@ fn navigate_tab_syncs_viewport_subtree_and_renders_scrollable_rgba_pixels() {
     );
     assert!(!handle.is_null());
 
-    // Under the `net` feature, browser_app_create must attach the live PureRustHttpFetcher.
-    #[cfg(feature = "net")]
+    // ADR 0005: browser_app_create stays strictly offline by default even when `net` is compiled.
     assert!(
-        unsafe { &*handle }.app.has_http_fetcher(),
-        "browser_app_create must attach live PureRustHttpFetcher when `net` feature is enabled"
+        !unsafe { &*handle }.app.has_http_fetcher(),
+        "browser_app_create must keep HttpFetcher detached by default even when `net` feature is enabled"
     );
-
-    // Detach live network transport for deterministic offline test execution while keeping
-    // the full navigation, accessibility sync, and RGBA rasterizer pipeline active.
-    unsafe { &mut *handle }.app.clear_http_fetcher();
+    assert_eq!(
+        unsafe { &*handle }.app.tls_provider_profile(),
+        browser_app::TlsProviderProfile::PureRustOfflineDefault
+    );
 
     let take_snapshot = |h: *const BrowserAppHandle| -> serde_json::Value {
         let mut snap_ptr: *mut c_char = ptr::null_mut();
@@ -2018,4 +2017,104 @@ fn viewport_zoom_resets_to_1x_across_reload_same_url_tab_switch_and_offline_acti
         unsafe { browser_app_destroy(offline_handle) },
         FfiStatus::Ok as i32
     );
+}
+
+#[test]
+fn browser_app_enable_experimental_tls_enforces_adr_0005_fail_closed_guard() {
+    use browser_app::{TlsBuildChannel, TlsProviderProfile};
+    use browser_core::{AuditEventKind, AuditOutcome};
+
+    // Null handle fails closed.
+    assert_eq!(
+        unsafe { crate::browser_app_enable_experimental_tls(ptr::null_mut(), 1) },
+        FfiStatus::NullPointer as i32
+    );
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_HEADLESS,
+                390,
+                844,
+                3.0,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!handle.is_null());
+
+    // Newly created handle stays offline by default even under `--features net`.
+    assert!(!unsafe { &*handle }.app.has_http_fetcher());
+    assert_eq!(
+        unsafe { &*handle }.app.tls_provider_profile(),
+        TlsProviderProfile::PureRustOfflineDefault
+    );
+
+    // Invalid opt-in discriminant fails closed.
+    assert_eq!(
+        unsafe { crate::browser_app_enable_experimental_tls(handle, 2) },
+        FfiStatus::InvalidArgument as i32
+    );
+
+    // Missing explicit opt-in (0) returns PolicyDenied and records denied AuditRecord.
+    assert_eq!(
+        unsafe { crate::browser_app_enable_experimental_tls(handle, 0) },
+        FfiStatus::PolicyDenied as i32
+    );
+    assert!(!unsafe { &*handle }.app.has_http_fetcher());
+
+    // Production build channel rejects explicit opt-in with PolicyDenied and records denied AuditRecord.
+    unsafe { &mut *handle }.set_tls_build_channel_for_testing(TlsBuildChannel::Production);
+    assert_eq!(
+        unsafe { crate::browser_app_enable_experimental_tls(handle, 1) },
+        FfiStatus::PolicyDenied as i32
+    );
+    assert!(!unsafe { &*handle }.app.has_http_fetcher());
+    assert_eq!(
+        unsafe { &*handle }.app.tls_provider_profile(),
+        TlsProviderProfile::PureRustOfflineDefault
+    );
+
+    // Non-production build channel with explicit opt-in succeeds iff `net` is compiled.
+    unsafe { &mut *handle }.set_tls_build_channel_for_testing(TlsBuildChannel::NonProduction);
+    let enable_status = unsafe { crate::browser_app_enable_experimental_tls(handle, 1) };
+    #[cfg(feature = "net")]
+    {
+        assert_eq!(enable_status, FfiStatus::Ok as i32);
+        assert!(unsafe { &*handle }.app.has_http_fetcher());
+        assert_eq!(
+            unsafe { &*handle }.app.tls_provider_profile(),
+            TlsProviderProfile::PureRustRustCryptoExperimental
+        );
+        let records = unsafe { &*handle }.app.audit_sink().snapshot();
+        assert!(records.iter().any(|rec| {
+            rec.event == AuditEventKind::SensitiveAction
+                && matches!(rec.outcome, AuditOutcome::Denied { .. })
+                && rec.summary.contains("channel=production")
+        }));
+        assert!(records.iter().any(|rec| {
+            rec.event == AuditEventKind::SensitiveAction
+                && rec.outcome == AuditOutcome::Allowed
+                && rec.summary.contains("enabled experimental Pure-Rust TLS")
+        }));
+    }
+    #[cfg(not(feature = "net"))]
+    {
+        assert_eq!(enable_status, FfiStatus::FeatureDisabled as i32);
+        assert!(!unsafe { &*handle }.app.has_http_fetcher());
+        assert_eq!(
+            unsafe { &*handle }.app.tls_provider_profile(),
+            TlsProviderProfile::PureRustOfflineDefault
+        );
+        let records = unsafe { &*handle }.app.audit_sink().snapshot();
+        assert!(records.iter().any(|rec| {
+            rec.event == AuditEventKind::SensitiveAction
+                && matches!(rec.outcome, AuditOutcome::Denied { .. })
+        }));
+    }
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }

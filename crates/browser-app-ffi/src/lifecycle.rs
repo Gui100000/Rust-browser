@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_char;
 use std::ptr;
 
-use browser_app::BrowserApp;
+use browser_app::{BrowserApp, ExperimentalTlsOptIn, TlsGuardError, TlsProviderProfile};
 use browser_core::{BrowserConfig, TabManager, ViewportSize};
 use browser_ui::UiShell;
 use serde_json::{Map, Value, json};
@@ -64,10 +64,6 @@ pub unsafe extern "C" fn browser_app_create(
             BROWSER_APP_ORIENTATION_PORTRAIT
         };
         let mut app = BrowserApp::new(target, config, viewport);
-        #[cfg(feature = "net")]
-        {
-            app = app.with_live_http_fetcher();
-        }
         app.sync_viewport_accessibility();
         let boxed = Box::new(BrowserAppHandle {
             app,
@@ -102,6 +98,57 @@ pub unsafe extern "C" fn browser_app_destroy(handle: *mut BrowserAppHandle) -> i
         let boxed = unsafe { Box::from_raw(handle) };
         drop(boxed);
         FfiStatus::Ok
+    })
+}
+
+/// Explicitly opts a [`BrowserAppHandle`] into experimental Pure-Rust TLS (`rustls-rustcrypto`)
+/// on non-production builds compiled with `feature = "net"` under ADR 0005.
+///
+/// Fail-closed status codes:
+/// - [`FfiStatus::NullPointer`] if `handle` is null.
+/// - [`FfiStatus::InvalidArgument`] if `explicit_non_production_opt_in` is not `0` or `1`.
+/// - [`FfiStatus::PolicyDenied`] if `explicit_non_production_opt_in == 0` or the binary was
+///   compiled for the production release channel (records a denied `AuditRecord` and keeps
+///   `PureRustOfflineDefault` active).
+/// - [`FfiStatus::FeatureDisabled`] if `feature = "net"` is not compiled into this binary
+///   (records a denied `AuditRecord`).
+/// - [`FfiStatus::Ok`] on success (attaches `PureRustHttpFetcher`, activates
+///   `PureRustRustCryptoExperimental`, and records an allowed `AuditRecord`).
+///
+/// # Safety
+///
+/// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+/// exclusively borrowed pointer returned by [`browser_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_enable_experimental_tls(
+    handle: *mut BrowserAppHandle,
+    explicit_non_production_opt_in: u32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        let explicit_opt_in = match explicit_non_production_opt_in {
+            0 => false,
+            1 => true,
+            _ => return FfiStatus::InvalidArgument,
+        };
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        let opt_in = ExperimentalTlsOptIn::new(
+            TlsProviderProfile::PureRustRustCryptoExperimental,
+            explicit_opt_in,
+        );
+        match handle_ref.app.try_enable_experimental_pure_rust_tls(opt_in) {
+            Ok(_) => FfiStatus::Ok,
+            Err(TlsGuardError::NetFeatureDisabled) => FfiStatus::FeatureDisabled,
+            Err(
+                TlsGuardError::OfflineProfileRequested
+                | TlsGuardError::NonPureRustProfileDisallowed { .. }
+                | TlsGuardError::MissingExplicitOptIn { .. }
+                | TlsGuardError::ProductionReleaseDisallowed { .. },
+            ) => FfiStatus::PolicyDenied,
+        }
     })
 }
 

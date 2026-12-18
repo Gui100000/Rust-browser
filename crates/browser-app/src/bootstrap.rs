@@ -136,7 +136,10 @@ use crate::privacy_migration::load_skills_from_dir_into;
 use crate::tab_manager::BrowserTabManager;
 #[cfg(feature = "desktop-profiles")]
 use crate::terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
-use crate::tls_policy::TlsProviderProfile;
+use crate::tls_policy::{
+    ExperimentalTlsOptIn, TlsBuildChannel, TlsGuardError, TlsProviderProfile,
+    evaluate_live_tls_guard,
+};
 use crate::vault::ByokVaultBackend;
 use crate::{AppHostTarget, AppStatusSummary, BrowserApp};
 
@@ -348,6 +351,7 @@ impl BrowserApp {
             host_bridge,
             wasi_limits: WasiResourceLimits::default(),
             tls_provider_profile: TlsProviderProfile::PureRustOfflineDefault,
+            tls_build_channel: TlsBuildChannel::current(),
             migrator: JsonPortableMigrator,
             media_describer: MetadataFallbackDescriber,
             oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
@@ -452,17 +456,89 @@ impl BrowserApp {
             .with_cookie_jar(Arc::clone(&self.cookie_jar))
     }
 
-    /// Attaches a live Pure-Rust [`web_engine::PureRustHttpFetcher`] configured with the
-    /// compiled-in `rustls-rustcrypto` TLS provider, the active [`BrowserConfig::navigation`]
-    /// policy, and the shared [`CookieJar`], updates [`TlsProviderProfile`] to reflect active
-    /// Pure-Rust TLS, and emits a compliance [`AuditRecord`].
-    #[cfg(feature = "net")]
-    #[must_use]
-    pub fn with_live_http_fetcher(mut self) -> Self {
-        let fetcher: Arc<dyn HttpFetcher> = Arc::new(self.build_live_http_fetcher());
-        self.with_http_fetcher(fetcher);
-        self.tls_provider_profile = TlsProviderProfile::compiled_net_profile();
-        self
+    /// Attempts to activate experimental Pure-Rust TLS (`rustls-rustcrypto`) and attach
+    /// [`web_engine::PureRustHttpFetcher`] after enforcing the ADR 0005 fail-closed runtime guard.
+    ///
+    /// Always emits a structured compliance [`AuditRecord`] to [`AuditSink`] for both allowed and
+    /// denied activation requests. On denial, leaves [`Self::tls_provider_profile`] at
+    /// [`TlsProviderProfile::PureRustOfflineDefault`] and keeps [`Self::has_http_fetcher`] `false`.
+    ///
+    /// # Errors
+    /// Returns [`TlsGuardError`] when the requested profile is offline, non-Pure-Rust, missing
+    /// explicit non-production opt-in, disallowed in production releases by
+    /// [`TlsProviderProfile::is_production_release_allowed`], or compiled without `feature = "net"`.
+    pub fn try_enable_experimental_pure_rust_tls(
+        &mut self,
+        opt_in: ExperimentalTlsOptIn,
+    ) -> Result<TlsProviderProfile, TlsGuardError> {
+        match evaluate_live_tls_guard(self.tls_build_channel, opt_in) {
+            Ok(profile) => {
+                #[cfg(feature = "net")]
+                {
+                    let fetcher: Arc<dyn HttpFetcher> = Arc::new(self.build_live_http_fetcher());
+                    self.http_fetcher = Some(fetcher);
+                    self.reattach_http_fetcher();
+                    self.tls_provider_profile = profile;
+                    self.orchestrator.audit_sink().record(AuditRecord::new(
+                        ActorIdentity::Human,
+                        TrustLevel::TrustedSystem,
+                        AuditEventKind::SensitiveAction,
+                        AuditOutcome::Allowed,
+                        format!(
+                            "enabled experimental Pure-Rust TLS and attached PureRustHttpFetcher (profile={}, channel={}, explicit_opt_in={}, production_release_allowed={})",
+                            profile.provider_name(),
+                            self.tls_build_channel.as_str(),
+                            opt_in.explicit_non_production_opt_in,
+                            profile.is_production_release_allowed(),
+                        ),
+                    ));
+                    Ok(profile)
+                }
+                #[cfg(not(feature = "net"))]
+                {
+                    let _ = profile;
+                    let err = TlsGuardError::NetFeatureDisabled;
+                    self.record_denied_tls_activation(opt_in, &err);
+                    Err(err)
+                }
+            }
+            Err(err) => {
+                self.record_denied_tls_activation(opt_in, &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn record_denied_tls_activation(&self, opt_in: ExperimentalTlsOptIn, err: &TlsGuardError) {
+        self.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::TrustedSystem,
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Denied {
+                reason: err.to_string(),
+            },
+            format!(
+                "denied experimental TLS activation (requested_profile={}, channel={}, explicit_opt_in={}, production_release_allowed={})",
+                opt_in.requested_profile.provider_name(),
+                self.tls_build_channel.as_str(),
+                opt_in.explicit_non_production_opt_in,
+                opt_in.requested_profile.is_production_release_allowed(),
+            ),
+        ));
+    }
+
+    /// Builder wrapper around [`Self::try_enable_experimental_pure_rust_tls`] that enforces the
+    /// ADR 0005 fail-closed runtime TLS guard before attaching a live
+    /// [`web_engine::PureRustHttpFetcher`].
+    ///
+    /// # Errors
+    /// Returns [`TlsGuardError`] if the ADR 0005 runtime guard rejects activation.
+    pub fn with_live_http_fetcher(
+        mut self,
+        opt_in: ExperimentalTlsOptIn,
+    ) -> Result<Self, TlsGuardError> {
+        self.try_enable_experimental_pure_rust_tls(opt_in)?;
+        Ok(self)
     }
 
     /// Detaches any configured [`HttpFetcher`] from [`PureRustWebEngine`], restoring offline
@@ -693,6 +769,25 @@ impl BrowserApp {
         self
     }
 
+    /// Configures the [`TlsBuildChannel`] enforced by the ADR 0005 runtime TLS guard
+    /// (defaults to [`TlsBuildChannel::current`]).
+    #[must_use]
+    pub const fn with_tls_build_channel(mut self, channel: TlsBuildChannel) -> Self {
+        self.tls_build_channel = channel;
+        self
+    }
+
+    /// Updates the [`TlsBuildChannel`] enforced by the ADR 0005 runtime TLS guard.
+    pub fn set_tls_build_channel(&mut self, channel: TlsBuildChannel) {
+        self.tls_build_channel = channel;
+    }
+
+    /// Returns the active [`TlsBuildChannel`] enforced by the ADR 0005 runtime TLS guard.
+    #[must_use]
+    pub const fn tls_build_channel(&self) -> TlsBuildChannel {
+        self.tls_build_channel
+    }
+
     /// Returns the configured [`WasiResourceLimits`] applied to [`Self::run_wasi_tool`].
     #[must_use]
     pub const fn wasi_limits(&self) -> &WasiResourceLimits {
@@ -806,6 +901,7 @@ impl BrowserApp {
             desktop_profiles_enabled: browser_migrator::DESKTOP_PROFILES_ENABLED,
             handoff_badge: self.ui.handoff_switch().status_badge.clone(),
             unsupported_drm_notice_count: self.ui.compatibility_notices().len(),
+            tls_provider_profile: self.tls_provider_profile,
         }
     }
 }

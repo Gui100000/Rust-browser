@@ -293,10 +293,13 @@ fn dual_live_transports_share_orchestrator_cleanly() {
 #[cfg(feature = "net")]
 #[test]
 fn net_feature_attaches_live_http_fetcher_and_updates_tls_profile() {
+    use browser_app::{ExperimentalTlsOptIn, TlsBuildChannel, TlsGuardError};
+    use browser_core::{AuditEventKind, AuditOutcome};
+
     assert!(TlsProviderProfile::is_live_tls_compiled());
     assert!(TlsProviderProfile::verify_compiled_tls_provider().is_ok());
 
-    let mut app = headless_app();
+    let mut app = headless_app().with_tls_build_channel(TlsBuildChannel::NonProduction);
     assert!(!app.has_http_fetcher());
     assert_eq!(
         app.tls_provider_profile(),
@@ -304,13 +307,53 @@ fn net_feature_attaches_live_http_fetcher_and_updates_tls_profile() {
     );
     assert!(!app.tls_provider_profile().live_tls_active());
 
-    app = app.with_live_http_fetcher();
+    // Reject offline profile even when `net` feature is compiled.
+    let offline_err = app
+        .try_enable_experimental_pure_rust_tls(ExperimentalTlsOptIn::new(
+            TlsProviderProfile::PureRustOfflineDefault,
+            true,
+        ))
+        .expect_err("offline profile must reject live HTTPS attachment");
+    assert_eq!(offline_err, TlsGuardError::OfflineProfileRequested);
+    assert!(!app.has_http_fetcher());
+
+    // Reject missing explicit opt-in.
+    let missing_opt_in_err = app
+        .try_enable_experimental_pure_rust_tls(ExperimentalTlsOptIn::new(
+            TlsProviderProfile::PureRustRustCryptoExperimental,
+            false,
+        ))
+        .expect_err("missing explicit opt-in must be denied");
+    assert_eq!(
+        missing_opt_in_err,
+        TlsGuardError::MissingExplicitOptIn {
+            profile: TlsProviderProfile::PureRustRustCryptoExperimental,
+        }
+    );
+    assert!(!app.has_http_fetcher());
+
+    // Allow explicit non-production opt-in on a non-production build channel.
+    app = app
+        .with_live_http_fetcher(ExperimentalTlsOptIn::pure_rust_experimental())
+        .expect("explicit non-production opt-in should succeed on non-production channel");
     assert!(app.has_http_fetcher());
     assert_eq!(
         app.tls_provider_profile(),
         TlsProviderProfile::PureRustRustCryptoExperimental
     );
     assert!(app.tls_provider_profile().live_tls_active());
+
+    let records = app.audit_sink().snapshot();
+    assert!(records.iter().any(|rec| {
+        rec.event == AuditEventKind::SensitiveAction
+            && matches!(rec.outcome, AuditOutcome::Denied { .. })
+            && rec.summary.contains("denied experimental TLS activation")
+    }));
+    assert!(records.iter().any(|rec| {
+        rec.event == AuditEventKind::SensitiveAction
+            && rec.outcome == AuditOutcome::Allowed
+            && rec.summary.contains("enabled experimental Pure-Rust TLS")
+    }));
 
     app.clear_http_fetcher();
     assert!(!app.has_http_fetcher());
@@ -319,6 +362,47 @@ fn net_feature_attaches_live_http_fetcher_and_updates_tls_profile() {
         TlsProviderProfile::PureRustOfflineDefault
     );
     assert!(!app.tls_provider_profile().live_tls_active());
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn production_channel_rejects_experimental_tls_and_records_denied_audit() {
+    use browser_app::{ExperimentalTlsOptIn, TlsBuildChannel, TlsGuardError};
+    use browser_core::{AuditEventKind, AuditOutcome};
+
+    let mut app = headless_app().with_tls_build_channel(TlsBuildChannel::Production);
+    assert!(!app.has_http_fetcher());
+    assert_eq!(
+        app.tls_provider_profile(),
+        TlsProviderProfile::PureRustOfflineDefault
+    );
+
+    let err = app
+        .try_enable_experimental_pure_rust_tls(ExperimentalTlsOptIn::pure_rust_experimental())
+        .expect_err("production channel must reject experimental TLS");
+    assert_eq!(
+        err,
+        TlsGuardError::ProductionReleaseDisallowed {
+            profile: TlsProviderProfile::PureRustRustCryptoExperimental,
+        }
+    );
+    assert!(err.to_string().contains("ADR 0005"));
+    assert!(!app.has_http_fetcher());
+    assert_eq!(
+        app.tls_provider_profile(),
+        TlsProviderProfile::PureRustOfflineDefault
+    );
+
+    let records = app.audit_sink().snapshot();
+    assert!(
+        records.iter().any(|rec| {
+            rec.event == AuditEventKind::SensitiveAction
+                && matches!(rec.outcome, AuditOutcome::Denied { .. })
+                && rec.summary.contains("channel=production")
+                && rec.summary.contains("production_release_allowed=false")
+        }),
+        "denied experimental TLS attempt in production must emit structured AuditRecord"
+    );
 }
 
 #[cfg(feature = "net")]
@@ -339,11 +423,14 @@ fn net_feature_attaches_shared_cookie_jar_and_preserves_wiring_across_erasure() 
         AppHostTarget::Desktop,
         config,
         ViewportSize::new(1280, 720, 1.0),
-    );
+    )
+    .with_tls_build_channel(browser_app::TlsBuildChannel::NonProduction);
     let jar = app.cookie_jar();
     let count_before_live = Arc::strong_count(&jar);
 
-    app = app.with_live_http_fetcher();
+    app = app
+        .with_live_http_fetcher(browser_app::ExperimentalTlsOptIn::pure_rust_experimental())
+        .expect("explicit non-production opt-in should attach live fetcher");
     assert!(app.has_http_fetcher());
     assert!(
         Arc::strong_count(&jar) > count_before_live,

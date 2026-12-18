@@ -11,7 +11,7 @@ use std::time::Duration;
 
 #[cfg(feature = "desktop-profiles")]
 use browser_app::DesktopTerminalRunnerConfig;
-use browser_app::{BrowserApp, DEFAULT_DESKTOP_STARTUP_URL};
+use browser_app::{BrowserApp, DEFAULT_DESKTOP_STARTUP_URL, ExperimentalTlsOptIn};
 use browser_core::BrowserConfig;
 
 pub(crate) const fn is_bidi_or_control_char(ch: char) -> bool {
@@ -199,20 +199,18 @@ pub(crate) fn resolve_desktop_startup_homepage(
     }
 }
 
-pub(crate) fn configure_http_fetcher(app: BrowserApp, offline: bool) -> BrowserApp {
-    if offline {
-        return app;
+pub(crate) fn configure_http_fetcher(
+    mut app: BrowserApp,
+    offline: bool,
+    experimental_pure_rust_tls: bool,
+) -> Result<BrowserApp, String> {
+    if offline || !experimental_pure_rust_tls {
+        return Ok(app);
     }
 
-    #[cfg(feature = "net")]
-    {
-        app.with_live_http_fetcher()
-    }
-
-    #[cfg(not(feature = "net"))]
-    {
-        app
-    }
+    app.try_enable_experimental_pure_rust_tls(ExperimentalTlsOptIn::pure_rust_experimental())
+        .map_err(|err| err.to_string())?;
+    Ok(app)
 }
 
 pub(crate) fn configure_desktop_subsystems(

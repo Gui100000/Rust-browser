@@ -171,6 +171,10 @@ pub enum FfiStatus {
     InternalError = 7,
     /// Navigation failed due to a non-policy transport, DNS, TLS, or rendering error (`about:error` loaded).
     NavigationFailed = 8,
+    /// Operation was denied by runtime security or ADR 0005 TLS policy.
+    PolicyDenied = 9,
+    /// Required Cargo feature (such as `net`) is not compiled into this binary.
+    FeatureDisabled = 10,
     /// A Rust panic was caught at the FFI boundary.
     Panic = 255,
 }
@@ -226,6 +230,13 @@ impl BrowserAppHandle {
         fetcher: std::sync::Arc<dyn browser_app::HttpFetcher>,
     ) {
         self.app.with_http_fetcher(fetcher);
+    }
+
+    /// Overrides the ADR 0005 [`browser_app::TlsBuildChannel`] for integration tests
+    /// (Rust-only integration-test helper; not exported over the C ABI).
+    #[doc(hidden)]
+    pub fn set_tls_build_channel_for_testing(&mut self, channel: browser_app::TlsBuildChannel) {
+        self.app.set_tls_build_channel(channel);
     }
 }
 

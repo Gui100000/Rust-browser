@@ -1056,7 +1056,10 @@ fn browser_app_propagates_navigation_policy_to_engine_and_live_fetcher() {
         assert!(!fetcher_policy.block_https_downgrades);
         assert_eq!(fetcher_policy.allowed_file_roots, custom_roots);
 
-        let app = app.with_live_http_fetcher();
+        let app = app
+            .with_tls_build_channel(crate::TlsBuildChannel::NonProduction)
+            .with_live_http_fetcher(crate::ExperimentalTlsOptIn::pure_rust_experimental())
+            .expect("non-production explicit opt-in should attach live fetcher");
         let live_fetcher = app.http_fetcher().expect("live fetcher attached");
         let err = live_fetcher
             .get("http://example.org/plain?token=SECRET")

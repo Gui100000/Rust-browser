@@ -292,6 +292,7 @@ impl BrowserApp {
             }
             self.tabs.activate_tab(id)?;
             let _ = self.orchestrator.set_active_tab(id);
+            self.orchestrator.engine_mut().set_viewport_zoom(1.0);
             self.sync_viewport_accessibility_if_needed();
             self.ui.sync_tabs(&self.tabs.list_tabs());
             self.sync_active_tab_navigation_state();
@@ -300,6 +301,7 @@ impl BrowserApp {
         }
         self.tabs.activate_tab(id)?;
         let _ = self.orchestrator.set_active_tab(id);
+        self.orchestrator.engine_mut().set_viewport_zoom(1.0);
         if !url.trim().is_empty() {
             let final_url = self.orchestrator.engine().current_url().to_owned();
             if !final_url.is_empty() && final_url != url {

@@ -557,6 +557,8 @@ impl BrowserApp {
                 {
                     let _ = self.tabs.update_tab_url(active_id, &committed);
                 }
+                self.orchestrator.engine_mut().set_viewport_zoom(1.0);
+                self.sync_viewport_accessibility_if_needed();
                 self.ui.sync_tabs(&self.tabs.list_tabs());
                 self.sync_active_tab_navigation_state();
                 self.sync_active_tab_context_panel();

@@ -80,6 +80,9 @@ class MainActivity : Activity() {
     @Volatile
     private var currentViewportZoom: Float = 1.0f
 
+    @Volatile
+    private var viewportZoomGeneration: Long = 0L
+
     private var predictiveBackCallback: OnBackInvokedCallback? = null
     private lateinit var backNavigationController: BackNavigationController
     private val uiSnapshotRevisionTracker = UiSnapshotRevisionTracker()
@@ -1105,6 +1108,7 @@ class MainActivity : Activity() {
     }
 
     private fun performReloadActiveTab() {
+        resetViewportZoomState()
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
         hideStatusBanner()
 
@@ -1233,12 +1237,22 @@ class MainActivity : Activity() {
 
     private fun resetViewportZoomState() {
         syncViewportZoomState(1.0f)
+        if (bridge.isInitialized) {
+            runOnFfiThread {
+                if (bridge.isInitialized) {
+                    bridge.setViewportZoom(1.0f)
+                }
+            }
+        }
     }
 
     private fun syncViewportZoomState(zoomFactor: Float) {
         val clamped = AccessibleViewportView.clampViewportZoom(zoomFactor)
         synchronized(viewportMotionLock) {
             pendingZoomFactor = null
+            pendingZoomFocusXDp = 0f
+            pendingZoomFocusYDp = 0f
+            viewportZoomGeneration++
         }
         currentViewportZoom = clamped
         if (::viewportSurface.isInitialized) {
@@ -1291,15 +1305,19 @@ class MainActivity : Activity() {
             var targetZoom: Float?
             var focusX: Float
             var focusY: Float
+            var motionGeneration: Long
             synchronized(viewportMotionLock) {
                 dx = pendingScrollDeltaXDp
                 dy = pendingScrollDeltaYDp
                 targetZoom = pendingZoomFactor
                 focusX = pendingZoomFocusXDp
                 focusY = pendingZoomFocusYDp
+                motionGeneration = viewportZoomGeneration
                 pendingScrollDeltaXDp = 0f
                 pendingScrollDeltaYDp = 0f
                 pendingZoomFactor = null
+                pendingZoomFocusXDp = 0f
+                pendingZoomFocusYDp = 0f
                 viewportMotionTaskQueued = false
             }
 
@@ -1309,7 +1327,9 @@ class MainActivity : Activity() {
                 val previousZoom = currentViewportZoom
                 val appliedZoom = bridge.setViewportZoom(zoomRequest)
                 if (appliedZoom != null) {
-                    currentViewportZoom = appliedZoom
+                    if (viewportZoomGeneration == motionGeneration) {
+                        currentViewportZoom = appliedZoom
+                    }
                     updated = true
                     if (previousZoom > 0f && focusX.isFinite() && focusY.isFinite()) {
                         val ratioDelta = (appliedZoom / previousZoom) - 1f
@@ -1325,7 +1345,7 @@ class MainActivity : Activity() {
                 }
             }
 
-            if (updated) {
+            if (updated && viewportZoomGeneration == motionGeneration) {
                 val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
                 val isA11yActive = viewportSurface.isAccessibilityActive()
                 var parsedA11y: AccessibleViewportView.ParsedA11ySnapshot? = null
@@ -1362,6 +1382,9 @@ class MainActivity : Activity() {
                 }
                 val syncedZoom = currentViewportZoom
                 postToUi {
+                    if (viewportZoomGeneration != motionGeneration) {
+                        return@postToUi
+                    }
                     viewportSurface.setViewportZoom(syncedZoom)
                     viewportSurface.updateBitmapFrame(frame)
                     if (isA11yActive) {
@@ -1378,6 +1401,8 @@ class MainActivity : Activity() {
                 pendingScrollDeltaXDp = 0f
                 pendingScrollDeltaYDp = 0f
                 pendingZoomFactor = null
+                pendingZoomFocusXDp = 0f
+                pendingZoomFocusYDp = 0f
                 viewportMotionTaskQueued = false
             }
         }

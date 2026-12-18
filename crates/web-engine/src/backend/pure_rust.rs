@@ -666,9 +666,7 @@ impl PureRustWebEngine {
         self.graph = graph;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
-        if !same_url {
-            self.viewport_zoom = 1.0;
-        }
+        self.viewport_zoom = 1.0;
         let _ = self.mutation_journal.drain();
         self.js_runtime.reset();
         self.diagnostics = diagnostics;

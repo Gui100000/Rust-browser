@@ -2,37 +2,58 @@
 
 > A 100% Pure Rust, cross-device (Desktop, Tablet, Phone) AI-native hybrid browser with triple-mode shared-state orchestration (Human GUI, Autonomous MCP/CDP Agent, Headless LLM Grounding), Zero-Token Sleep handoff, and strict permissive licensing.
 
-Rust-browser is organized as a strict 9-crate Directed Acyclic Graph (DAG) workspace targeting Rust 2024 (`rust-toolchain.toml`: `1.100.1`) with zero C/C++ `-sys` crates enforced by `deny.toml`. Phases 1–2 and core Phases 3–5 foundations are implemented on `main`; concrete network transports, live GPU/GUI chrome, desktop profile scrapers, and Phase 6 local ML backends remain planned behind clean traits.
+Rust-browser is a strict 9-crate Directed Acyclic Graph (DAG) workspace targeting Rust 2024 (`rust-toolchain.toml`: `1.100.1`) with zero C/C++ `-sys` crates enforced by `deny.toml`.
+
+**Implemented on `main` (Engine, UI & Transports):** Phases 1–2 and Phases 3–5 core foundations are merged: opt-in `web-engine/net` HTTP/HTTPS with Brotli/`encoding_rs`, bounded subresource/script loading, `vello_cpu`/`parley` rendering, `AdblockContentBlocker`, opt-in `gui-wgpu` desktop host (`egui 0.38`/`wgpu 30`/`winit 0.30`/AccessKit `0.25.2`) with light/dark/high-contrast themes + OS sync, stdio/Streamable-HTTP MCP `2026-07-28` with pre-serialize redaction, and CDP WebSocket.
+
+**Implemented on `main` (Runtime, Mobile & Tooling):** Desktop `SubprocessJsRuntime`, Android `arm64-v8a` APK shell with `AccessibilityNodeProvider` virtual tree, Desktop/Android/Web-Engine E2E harnesses, Ed25519 self-updater with atomic swaps and early boot rollback, versioned `redb` persistence, DevContainer `rust-src` parity, zero-secret post-merge orchestration, and Pure-Rust `tools/repo-tool`.
+
+**Planned (behind clean traits):** Concrete `rmcp` transport (Phase 3), `anyrender_vello`/`blitz-dom` GPU web viewport rendering and live Headless <-> GUI attach/detach (Phase 4), TOML/desktop profile scrapers, OS keyring decryption, and iOS Swift/VoiceOver host shell wrapper (Phase 5), plus Phase 6 local multimodal ML backends (`candle`/`symphonia`).
 
 ## Core Documentation
 
-- [README](./README.md): Workspace overview, 9-crate dependency DAG, implemented vs. planned status, and local verification commands.
+- [README](./README.md): Workspace overview, 9-crate dependency DAG, Quickstart CLI commands, implemented vs. planned status, and local verification commands.
 - [Architecture](./docs/architecture.md): Expanded 9-crate DAG, trait boundaries, `#![forbid(unsafe_code)]` invariants, and triple-mode orchestration.
-- [Security Model](./docs/security.md): Fail-closed taint firewall, 3-action anti-loop circuit breaker, Zero-Token Sleep (`WaitingForHuman`), audit/disclosure, BYOK vault, WASI/terminal HITL boundaries, and supply-chain governance.
+- [Security Model](./docs/security.md): Fail-closed taint firewall, 3-action anti-loop circuit breaker, Zero-Token Sleep (`WaitingForHuman`), audit/disclosure, BYOK vault, WASI/terminal HITL boundaries, IPv6 SSRF protection, and supply-chain governance.
 - [Roadmap](./docs/roadmap.md): 6-phase roadmap with entry/exit gates separating implemented `main` features from planned work.
-- [GitHub Automation](./docs/github-automation.md): CI/CD workflows (`ci.yml`, `docs.yml`, `pr-automation.yml`, `pr-recovery.yml`, `release.yml`), release targets/SBOMs, and repository settings.
+- [Pure-Rust Web Compatibility](./docs/pure-rust-web-compatibility.md): Honest guide to what works today in the 100% Pure-Rust web stack and remaining real-world SPA limitations.
+- [Cross-Device Strategy](./docs/cross-device.md): Desktop/Tablet/Phone breakpoints, embeddable `BrowserApp` / C-ABI FFI boundary, Android APK shell, and `--no-default-features` portability.
+- [GitHub Automation](./docs/github-automation.md): CI/CD workflows, release targets/SBOMs, and repository governance:
+  - Core CI & Security: `ci.yml`, `docs.yml`, `codeql.yml`, `security-watch.yml`, `devcontainer-ci.yml`, `alignment-audit.yml`, `build-artifacts.yml`, `prerelease-windows-android.yml`, `release.yml`.
+  - PR, Repo & Community Automation: `pr-automation.yml`, `pr-recovery.yml`, `cancel-closed-pr-runs.yml`, `post-merge-orchestrator.yml`, `branch-cleanup.yml`, `issue-triage.yml`, `labels-and-milestones.yml`, `repo-metadata-sync.yml`, `wiki-sync.yml`.
+- [DevContainer Configuration](./.devcontainer/devcontainer.json): Reproducible Pure-Rust GitHub Codespaces and DevContainer setup with pinned `1.100.1` toolchain, `rust-src`, `cargo-deny`, `cargo-audit`, and forwarded MCP/CDP ports.
 - [Contributing](./CONTRIBUTING.md): Rust toolchain setup, `deny.toml` Pure-Rust/license rules, local verification commands, and PR expectations.
-- [Changelog](./CHANGELOG.md): Keep a Changelog summary of implemented milestones on `main`.
-- [Agents Guide](./AGENTS.md): Mandatory navigation order, workspace boundary rules, and security invariants for AI coding agents.
-- [Cross-Device Strategy](./docs/cross-device.md): Desktop/Tablet/Phone breakpoints, embeddable `BrowserApp` boundary, and `--no-default-features` portability.
+- [Changelog](./CHANGELOG.md): Keep a Changelog history of merged milestones on `main`.
+- [Agents Guide](./AGENTS.md): Mandatory navigation order, verified 9-crate DAG boundary rules, and security invariants for AI coding agents.
+
+## Architecture Decision Records (ADRs)
+
+- [ADR 0001: Pure-Rust Workspace Boundaries](./docs/adr/0001-pure-rust-workspace-boundaries.md): Acyclic 9-crate workspace structure and module ownership boundaries.
+- [ADR 0002: Four-Channel Bundle Contract](./docs/adr/0002-four-channel-bundle-contract.md): Two-layer 4-channel normalization bundle contract (on-disk layout vs. in-memory enrichment).
+- [ADR 0003: Pure-Rust Policy & Exception Registry](./docs/adr/0003-pure-rust-policy-and-exception-registry.md): Canonical Pure-Rust and `deny.toml` policy ownership and formal ADR exception registry.
+- [ADR 0004: GUI/GPU Stack Alignment](./docs/adr/0004-gui-gpu-stack-alignment.md): `wgpu 30`, `winit 0.30`, `egui 0.38`, `blitz-dom` alignment and main-thread `UiHost` boundary.
+- [ADR 0005: TLS Crypto Provider Policy](./docs/adr/0005-tls-crypto-provider-policy.md): Pure-Rust TLS crypto provider policy (`TlsProviderProfile`, `rustls-no-provider` seam) and post-quantum governance.
+- [ADR 0006: Live Transport & Async Orchestrator Contract](./docs/adr/0006-live-transport-and-orchestrator-contract.md): Shared-session `AsyncSharedStateOrchestrator` and layered opt-in MCP/CDP transport feature contract.
 
 ## Workspace Crates
 
-- [browser-core](./crates/browser-core/README.md): Domain types, TOML config, tab/session manager, Handoff controller (Zero-Token Sleep), circuit breaker, taint firewall, audit sink, BYOK vault, WASI/terminal sandbox boundaries, rights policy, action logs, pre-authorizations, and `DeviceFormFactor`.
-- [web-engine](./crates/web-engine/README.md): `WebEngineBackend` & `AsyncWebEngineBackend`, `PureRustWebEngine` (`html5ever`, `taffy`, worker-thread `BoaJsRuntime`, optional `adblock`), `wasmi` `WasmRuntime`, CPU PNG/SoM rasterizer, viewport video recording, translation engine, and Merkle semantic diffing.
-- [file-normalizer](./crates/file-normalizer/README.md): Two-layer 4-channel document normalization (`PlainTextNormalizer`, `HtmlNormalizer`, optional `yolowdoc`/`yolowpdf`/`ocrs`, `tantivy` BM25 search) with 100% code indentation preservation and Pure-Rust bidirectional media format conversion.
-- [media-describer](./crates/media-describer/README.md): Async `MediaDescriber` trait, `MetadataFallbackDescriber`, and functional/visual site text description (ready for Phase 6 local ML).
-- [agent-mcp](./crates/agent-mcp/README.md): `SharedStateOrchestrator` & per-tab `AsyncSharedStateOrchestrator`, MCP `2026-07-28` handoff tickets, `HandoffWaitGate`, action checkpointing/rollback, multi-agent & non-agentic LLM bridge, `CdpBridge`, and headless LLM `GroundingEndpoint`.
-- [browser-migrator](./crates/browser-migrator/README.md): Portable JSON migration (`JsonPortableMigrator`), Argon2id+XChaCha20Poly1305 encrypted exports, Netscape HTML & CSV formats, read-only Pure-Rust SQLite 3 B-tree parser, and desktop-gated `desktop-profiles` scaffolding.
-- [browser-ui](./crates/browser-ui/README.md): Responsive PC/Tablet/Phone layout breakpoints, unified input, HiDPI/WCAG 2.2 preferences, opt-in AccessKit `0.25.2` bridge, main-thread `UiHost` boundary, and `HeadlessUiShell`.
-- [browser-app](./crates/browser-app/README.md): Embeddable `BrowserApp` library and unified desktop CLI entrypoint (`--headless`), desktop-gated `FileAuditSink` & `DesktopOsTerminalRunner`, and Pure-Rust TLS provider policy.
-- [browser-app-ffi](./crates/browser-app-ffi/README.md): Panic-safe Pure-Rust C-ABI FFI bridge (`rlib`, `staticlib`, `cdylib`) and C99 header (`include/browser_app_ffi.h`) for Desktop, Android, and iOS host shells.
+- [browser-core](./crates/browser-core/README.md): Domain types, TOML config, tab/session & dual-context isolation, hardened browsing stores, IPv6 SSRF policy, Handoff controller (Zero-Token Sleep), circuit breaker, taint firewall, audit sink, BYOK vault, granular pre-auth/OAuth, segmented action logs, built-in `SKILL.md` profiles, WASI/terminal HITL boundaries, and `DeviceFormFactor`.
+- [web-engine](./crates/web-engine/README.md): `WebEngineBackend` & `AsyncWebEngineBackend`, `PureRustWebEngine` (`html5ever`, CSS `@media`, `taffy`, worker-thread `boa_engine`, `wasmi 2.0`, opt-in `net` HTTP/HTTPS with Brotli/`encoding_rs` and bounded subresource/script loading, `vector-render` `vello_cpu`/`parley`, optional `adblock` with `AdblockContentBlocker`), CPU PNG/SoM capture, video recording, translation, and Merkle diffing.
+- [file-normalizer](./crates/file-normalizer/README.md): Two-layer 4-channel document normalization (`PlainTextNormalizer`, `HtmlNormalizer`, `exact_copy`, optional `yolowdoc`/`yolowpdf`/`ocrs`, `tantivy` BM25 search) with 100% code indentation preservation, bidirectional media converter, `PostCaptureMediaEditor`, and `FileMetadataInspector`.
+- [media-describer](./crates/media-describer/README.md): Async `MediaDescriber` trait, `MetadataFallbackDescriber`, and functional/visual `site_description` with taint provenance (ready for Phase 6 local ML).
+- [agent-mcp](./crates/agent-mcp/README.md): Sans-I/O `GovernanceCore`, `SharedStateOrchestrator` & 100%-parity per-tab `AsyncSharedStateOrchestrator`, zero-dep JSON-RPC 2.0 / MCP `2026-07-28` stdio server with pre-serialize redaction, `WasmiWasiSandbox`, handoff tickets & `HandoffWaitGate`, rollback journal, `MultiAgentBridge`, `SessionHandoffWorkspace`, `CdpBridge`, and headless `GroundingEndpoint`.
+- [browser-migrator](./crates/browser-migrator/README.md): Portable JSON migration (`JsonPortableMigrator`), Argon2id+XChaCha20Poly1305 encrypted exports, Netscape HTML & CSV formats, read-only Pure-Rust SQLite 3 B-tree parser, and opt-in `desktop-profiles` scraping.
+- [browser-ui](./crates/browser-ui/README.md): Browsing controls, unified light/dark/high-contrast themes with OS sync, pre-auth prompts, dual tab context, AI inspector/rollback, action log viewer, responsive PC/Tablet/Phone layouts, AccessKit `0.25.2` bridge, main-thread `UiHost` boundary, opt-in `gui-wgpu` `WgpuEguiUiHost`, and `HeadlessUiShell`.
+- [browser-app](./crates/browser-app/README.md): Embeddable `BrowserApp` library (`SharedStateOrchestrator`, `HostBridgeState`), `SubprocessJsRuntime`, opt-in `gui-wgpu`/`net`/`persistence`/`desktop-keyring`/`media`/`updater` (Ed25519 self-updater with atomic swaps & boot rollback), `FileAuditSink`, `DesktopOsTerminalRunner`, and Pure-Rust TLS policy.
+  - Unified desktop CLI flags: `--gui`, `--headless`, `--dry-run`, `--help`, `--version`, `--mcp-stdio`, `--mcp-framing`, `--mcp-http`, `--remote-debugging-port`, `--profile-dir`, `--terminal-workdir`, `--js-worker`, `--check-update`, `--apply-update`, `--rollback-update`, `--update-channel`, `--offline`.
+- [browser-app-ffi](./crates/browser-app-ffi/README.md): Panic-safe Pure-Rust C-ABI FFI bridge (`rlib`, `staticlib`, `cdylib`), C99 header (`include/browser_app_ffi.h`), and Android `arm64-v8a` APK shell (`android/`) with `AccessibilityNodeProvider` virtual tree and WCAG 2.2 `AccessibilitySnapshot` for Desktop, Android, and iOS host shells.
 
 ## Optional
 
+- [Windows & Android Prereleases](https://github.com/Gui100000/Rust-browser/releases): Published desktop Windows binaries and Android `arm64-v8a` APK prereleases built by `prerelease-windows-android.yml`.
 - [Security Policy](./SECURITY.md): Private vulnerability disclosure policy and response SLAs.
 - [Privacy Policy](./PRIVACY.md): Zero-telemetry disclosure, GDPR/CCPA data flows, and external LLM data-sharing boundaries.
-- [Accessibility](./ACCESSIBILITY.md): WCAG 2.2 settings and AccessKit native accessibility roadmap.
+- [Accessibility](./ACCESSIBILITY.md): WCAG 2.2 settings and native AccessKit / Android virtual-tree accessibility documentation.
 - [Support](./SUPPORT.md): Support, troubleshooting, and Q&A routing.
 - [Code of Conduct](./CODE_OF_CONDUCT.md): Contributor Covenant v2.1 community standards.
 - [Third-Party Licenses](./THIRD_PARTY_LICENSES.md): Auto-generated crate license inventory and `MPL-2.0` source-availability notices.

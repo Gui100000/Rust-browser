@@ -44,6 +44,7 @@ changelog:
         - browser-app-ffi
         - mobile
         - ffi
+        - android
     - title: Docs & Governance
       labels:
         - docs

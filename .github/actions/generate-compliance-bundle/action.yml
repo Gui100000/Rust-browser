@@ -1,0 +1,152 @@
+name: Generate Unified Compliance Bundle
+description: >-
+  Installs pinned cargo-about (0.9.3) and cargo-cyclonedx (0.5.10) and invokes
+  tools/repo-tool generate-compliance-bundle to emit unified THIRD_PARTY_LICENSES.txt,
+  deduplicated upstream NOTICE, and a merged/validated CycloneDX 1.5 .cdx.json SBOM.
+
+inputs:
+  target:
+    description: Target triple (e.g. x86_64-unknown-linux-gnu, aarch64-linux-android, aarch64-apple-ios)
+    required: true
+  manifest-1:
+    description: Primary Cargo.toml manifest path (e.g. crates/browser-app/Cargo.toml)
+    required: true
+  features-1:
+    description: Optional comma-separated Cargo features for manifest-1
+    required: false
+    default: ""
+  no-default-features-1:
+    description: Pass --no-default-features for manifest-1 ("true" or "false")
+    required: false
+    default: "false"
+  describe-1:
+    description: cargo-cyclonedx --describe mode for manifest-1 (binaries, crate, or all-cargo-targets)
+    required: false
+    default: "crate"
+  manifest-2:
+    description: Optional secondary Cargo.toml manifest path (e.g. crates/browser-app-ffi/Cargo.toml)
+    required: false
+    default: ""
+  features-2:
+    description: Optional comma-separated Cargo features for manifest-2
+    required: false
+    default: ""
+  no-default-features-2:
+    description: Pass --no-default-features for manifest-2 ("true" or "false")
+    required: false
+    default: "false"
+  describe-2:
+    description: cargo-cyclonedx --describe mode for manifest-2 (binaries, crate, or all-cargo-targets)
+    required: false
+    default: "crate"
+  output-dir:
+    description: Directory where THIRD_PARTY_LICENSES.txt and NOTICE will be written
+    required: false
+    default: "dist"
+  sbom-path:
+    description: Destination path for the merged CycloneDX 1.5 .cdx.json SBOM
+    required: true
+  label:
+    description: Distribution label used in generated THIRD_PARTY_LICENSES.txt and NOTICE headers
+    required: false
+    default: "Rust-browser"
+  expected-crates:
+    description: Optional comma-separated crate names required to appear in the merged SBOM
+    required: false
+    default: ""
+  forbidden-crates:
+    description: Optional comma-separated crate names forbidden from appearing in the merged SBOM
+    required: false
+    default: ""
+  cargo-about-version:
+    description: Pinned cargo-about version
+    required: false
+    default: "0.9.3"
+  cargo-cyclonedx-version:
+    description: Pinned cargo-cyclonedx version
+    required: false
+    default: "0.5.10"
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned cargo-about and cargo-cyclonedx
+      shell: bash
+      env:
+        CARGO_ABOUT_VERSION: ${{ inputs.cargo-about-version }}
+        CARGO_CYCLONEDX_VERSION: ${{ inputs.cargo-cyclonedx-version }}
+      run: |
+        set -euo pipefail
+        if ! cargo about --version 2>/dev/null | grep -qF "${CARGO_ABOUT_VERSION}"; then
+          cargo install --locked --version "${CARGO_ABOUT_VERSION}" --features cli cargo-about
+        fi
+        if ! cargo cyclonedx --version 2>/dev/null | grep -qF "${CARGO_CYCLONEDX_VERSION}"; then
+          cargo install --locked --version "${CARGO_CYCLONEDX_VERSION}" cargo-cyclonedx
+        fi
+
+    - name: Generate unified THIRD_PARTY_LICENSES.txt, NOTICE, and CycloneDX 1.5 SBOM
+      shell: bash
+      env:
+        BUNDLE_TARGET: ${{ inputs.target }}
+        MANIFEST_1: ${{ inputs.manifest-1 }}
+        FEATURES_1: ${{ inputs.features-1 }}
+        NO_DEFAULT_1: ${{ inputs.no-default-features-1 }}
+        DESCRIBE_1: ${{ inputs.describe-1 }}
+        MANIFEST_2: ${{ inputs.manifest-2 }}
+        FEATURES_2: ${{ inputs.features-2 }}
+        NO_DEFAULT_2: ${{ inputs.no-default-features-2 }}
+        DESCRIBE_2: ${{ inputs.describe-2 }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+        SBOM_PATH: ${{ inputs.sbom-path }}
+        BUNDLE_LABEL: ${{ inputs.label }}
+        EXPECTED_CRATES: ${{ inputs.expected-crates }}
+        FORBIDDEN_CRATES: ${{ inputs.forbidden-crates }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${OUTPUT_DIR}"
+
+        args=(
+          generate-compliance-bundle
+          --target "${BUNDLE_TARGET}"
+          --output-dir "${OUTPUT_DIR}"
+          --sbom-out "${SBOM_PATH}"
+          --label "${BUNDLE_LABEL}"
+          --manifest "${MANIFEST_1}"
+          --describe "${DESCRIBE_1}"
+        )
+
+        if [ "${NO_DEFAULT_1}" = "true" ]; then
+          args+=(--no-default-features)
+        fi
+        if [ -n "${FEATURES_1}" ]; then
+          args+=(--features "${FEATURES_1}")
+        fi
+
+        if [ -n "${MANIFEST_2}" ]; then
+          args+=(--manifest "${MANIFEST_2}" --describe "${DESCRIBE_2}")
+          if [ "${NO_DEFAULT_2}" = "true" ]; then
+            args+=(--no-default-features)
+          fi
+          if [ -n "${FEATURES_2}" ]; then
+            args+=(--features "${FEATURES_2}")
+          fi
+        fi
+
+        if [ -n "${EXPECTED_CRATES}" ]; then
+          args+=(--expect-crate "${EXPECTED_CRATES}")
+        fi
+        if [ -n "${FORBIDDEN_CRATES}" ]; then
+          args+=(--forbid-crate "${FORBIDDEN_CRATES}")
+        fi
+
+        cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- "${args[@]}"
+
+        for artifact in \
+          "${OUTPUT_DIR}/THIRD_PARTY_LICENSES.txt" \
+          "${OUTPUT_DIR}/NOTICE" \
+          "${SBOM_PATH}"; do
+          if [ ! -s "${artifact}" ]; then
+            echo "ERROR: Expected non-empty compliance artifact not found at ${artifact}" >&2
+            exit 1
+          fi
+        done

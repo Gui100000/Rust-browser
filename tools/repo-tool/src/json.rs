@@ -78,6 +78,62 @@ impl JsonValue {
         out
     }
 
+    pub fn to_json_string_pretty(&self) -> String {
+        let mut out = String::new();
+        self.write_json_pretty(&mut out, 0);
+        out.push('\n');
+        out
+    }
+
+    fn write_json_pretty(&self, out: &mut String, indent: usize) {
+        match self {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(true) => out.push_str("true"),
+            JsonValue::Bool(false) => out.push_str("false"),
+            JsonValue::Int(n) => out.push_str(&n.to_string()),
+            JsonValue::Float(f) => out.push_str(&f.to_string()),
+            JsonValue::String(s) => write_escaped_string(s, out),
+            JsonValue::Array(items) => {
+                if items.is_empty() {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push_str("[\n");
+                let child_indent = indent + 2;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    push_indent(out, child_indent);
+                    item.write_json_pretty(out, child_indent);
+                }
+                out.push('\n');
+                push_indent(out, indent);
+                out.push(']');
+            }
+            JsonValue::Object(map) => {
+                if map.is_empty() {
+                    out.push_str("{}");
+                    return;
+                }
+                out.push_str("{\n");
+                let child_indent = indent + 2;
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    push_indent(out, child_indent);
+                    write_escaped_string(k, out);
+                    out.push_str(": ");
+                    v.write_json_pretty(out, child_indent);
+                }
+                out.push('\n');
+                push_indent(out, indent);
+                out.push('}');
+            }
+        }
+    }
+
     fn write_json(&self, out: &mut String) {
         match self {
             JsonValue::Null => out.push_str("null"),
@@ -109,6 +165,12 @@ impl JsonValue {
                 out.push('}');
             }
         }
+    }
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push(' ');
     }
 }
 

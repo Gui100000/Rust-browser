@@ -678,30 +678,65 @@ impl<T> VaultAccessOutcome<T> {
 #[derive(Debug)]
 pub struct TaintGuardedVault<V: ApiKeyVault, F: TaintFirewall> {
     vault: V,
-    firewall: F,
+    firewall: RwLock<F>,
 }
 
 impl<V: ApiKeyVault, F: TaintFirewall> TaintGuardedVault<V, F> {
     /// Wraps `vault` with `firewall` so every credential operation is taint-checked.
     #[must_use]
     pub const fn new(vault: V, firewall: F) -> Self {
-        Self { vault, firewall }
+        Self {
+            vault,
+            firewall: RwLock::new(firewall),
+        }
     }
 
-    /// Returns a shared reference to the configured [`TaintFirewall`].
+    /// Replaces the active [`TaintFirewall`] policy in place without disturbing stored keys or
+    /// invalidating existing shared handles to this vault.
+    pub fn set_firewall(&self, firewall: F) {
+        match self.firewall.write() {
+            Ok(mut guard) => *guard = firewall,
+            Err(poisoned) => *poisoned.into_inner() = firewall,
+        }
+    }
+
+    /// Evaluates `f` against a shared reference to the currently configured [`TaintFirewall`],
+    /// returning `None` fail-closed if the internal lock is poisoned.
+    pub fn with_firewall<R>(&self, f: impl FnOnce(&F) -> R) -> Option<R> {
+        self.firewall.read().ok().map(|guard| f(&*guard))
+    }
+
+    /// Returns a cloned snapshot of the currently configured [`TaintFirewall`], or `None`
+    /// fail-closed if the internal lock is poisoned.
     #[must_use]
-    pub const fn firewall(&self) -> &F {
-        &self.firewall
+    pub fn firewall_snapshot(&self) -> Option<F>
+    where
+        F: Clone,
+    {
+        self.with_firewall(Clone::clone)
+    }
+
+    /// Evaluates the currently configured [`TaintFirewall`] against `trust` and `sensitivity`,
+    /// failing closed with [`TaintDecision::Deny`] if the internal lock is poisoned.
+    #[must_use]
+    pub fn evaluate_taint(
+        &self,
+        trust: TrustLevel,
+        sensitivity: ActionSensitivity,
+    ) -> TaintDecision {
+        match self.firewall.read() {
+            Ok(firewall) => firewall.evaluate(trust, sensitivity),
+            Err(_) => TaintDecision::Deny {
+                reason: "taint firewall state unavailable; failing closed".to_owned(),
+            },
+        }
     }
 
     fn guard<T, Op>(&self, trust: TrustLevel, op: Op) -> Result<VaultAccessOutcome<T>, CoreError>
     where
         Op: FnOnce(&V) -> Result<T, CoreError>,
     {
-        match self
-            .firewall
-            .evaluate(trust, ActionSensitivity::CredentialAccess)
-        {
+        match self.evaluate_taint(trust, ActionSensitivity::CredentialAccess) {
             TaintDecision::Allow => op(&self.vault).map(VaultAccessOutcome::Allowed),
             TaintDecision::RequireHumanApproval { reason } => {
                 Ok(VaultAccessOutcome::RequireHumanApproval { reason })

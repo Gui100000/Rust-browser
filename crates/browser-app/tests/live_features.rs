@@ -442,3 +442,135 @@ fn desktop_keyring_feature_attaches_os_keyring_and_rejects_mobile_and_invalid_se
     );
     assert!(mobile.with_default_os_keyring_vault().is_err());
 }
+
+#[cfg(feature = "persistence")]
+#[test]
+fn live_transports_retain_redb_tab_manager_and_persist_mcp_navigation_across_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "rust-browser-live-transport-persist-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let tabs_db = dir.join("tabs.redb");
+
+    {
+        let mut app = headless_app()
+            .with_redb_tab_manager(&tabs_db, "live-session")
+            .expect("attach redb tab manager");
+        let _tab = app
+            .open_tab("https://example.org/start")
+            .expect("open initial persisted tab");
+
+        let mcp_cfg = StreamableHttpConfig::default()
+            .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .with_max_trust_level(TrustLevel::UserDirect);
+        let cdp_cfg = CdpServerConfig::default()
+            .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+        let handles = app
+            .start_live_transports(Some(mcp_cfg), Some(cdp_cfg))
+            .expect("start live transports");
+        let mcp_addr = handles.mcp_http().expect("mcp handle").local_addr();
+
+        // Initialize MCP session.
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"persist-test","version":"0.1"}}}"#;
+        let init_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+            init_body.len()
+        );
+        let init_resp = send_raw_http(mcp_addr, &init_req);
+        assert!(init_resp.starts_with("HTTP/1.1 200 OK"));
+        let session_id = init_resp
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("Mcp-Session-Id")
+                    .then(|| v.trim().to_owned())
+            })
+            .expect("Mcp-Session-Id header returned");
+
+        // Perform a trusted navigation over live MCP HTTP.
+        let nav_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"navigate","arguments":{"url":"https://www.rust-lang.org"},"trust":"user_direct"}}"#;
+        let nav_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nMcp-Session-Id: {session_id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{nav_body}",
+            nav_body.len()
+        );
+        let nav_resp = send_raw_http(mcp_addr, &nav_req);
+        assert!(
+            nav_resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected navigate response: {nav_resp}"
+        );
+
+        // Shared BrowserApp session retains tabs, UI, and persistence live.
+        {
+            let locked = handles.app().lock().expect("lock shared BrowserApp");
+            assert!(locked.tabs().is_persistent());
+            assert_eq!(
+                locked.tabs().active_tab().map(|t| t.url.as_str()),
+                Some("https://www.rust-lang.org")
+            );
+            assert_eq!(locked.ui().url_bar().value, "https://www.rust-lang.org");
+        }
+
+        handles.shutdown();
+        handles.wait_until_shutdown();
+    }
+
+    // Reopen tabs.redb in a fresh manager and confirm the navigated URL persisted.
+    let reopened =
+        browser_core::RedbTabManager::open(&tabs_db, "live-session").expect("reopen tabs.redb");
+    let tabs = reopened.list_tabs();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].url, "https://www.rust-lang.org");
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "persistence")]
+#[test]
+fn with_attached_redb_tab_manager_removes_ghost_tab1_and_syncs_engine_url() {
+    use web_engine::WebEngineBackend as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rust-browser-redb-hydration-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let tabs_db = dir.join("tabs.redb");
+
+    let restored_tab_id = {
+        let mut manager =
+            browser_core::RedbTabManager::open(&tabs_db, "hydration-session").expect("open redb");
+        let first = manager
+            .create_tab("https://example.org/temp")
+            .expect("create TabId(1)");
+        let second = manager
+            .create_tab("https://www.rust-lang.org")
+            .expect("create TabId(2)");
+        manager.close_tab(first).expect("close TabId(1)");
+        assert_ne!(second, browser_core::TabId(1));
+        second
+    };
+
+    let opened =
+        browser_core::RedbTabManager::open(&tabs_db, "hydration-session").expect("reopen redb");
+    let app = headless_app().with_attached_redb_tab_manager(opened);
+
+    let targets = app.orchestrator().tab_targets_snapshot();
+    assert_eq!(
+        targets.len(),
+        1,
+        "orchestrator must contain only restored tabs (no ghost TabId(1)): {targets:?}"
+    );
+    assert_eq!(targets[0].tab_id, restored_tab_id);
+    assert_eq!(targets[0].url, "https://www.rust-lang.org");
+    assert!(targets[0].active);
+    assert_eq!(app.web_engine().current_url(), "https://www.rust-lang.org");
+    assert_eq!(app.ui().url_bar().value, "https://www.rust-lang.org");
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

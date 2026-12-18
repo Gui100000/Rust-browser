@@ -88,9 +88,9 @@ pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWa
 pub use http_transport::{
     DEFAULT_HTTP_SESSION_TTL, DEFAULT_MAX_HTTP_CONCURRENT_CONNECTIONS, DEFAULT_MAX_HTTP_SESSIONS,
     DEFAULT_SSE_KEEPALIVE_INTERVAL, HARD_MAX_HTTP_FRAME_BYTES, HARD_MAX_HTTP_SESSIONS,
-    HttpTransportError, McpHttpSession, McpSessionStore, SessionCreateError, StreamableHttpConfig,
-    StreamableHttpHandle, StreamableHttpServer, validate_loopback_host_header,
-    validate_loopback_origin, validate_loopback_origin_for_port,
+    HttpTransportError, McpHttpSession, McpSessionStore, OrchestratorHost, SessionCreateError,
+    StreamableHttpConfig, StreamableHttpHandle, StreamableHttpServer,
+    validate_loopback_host_header, validate_loopback_origin, validate_loopback_origin_for_port,
 };
 pub use multi_agent_bridge::{
     BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest,

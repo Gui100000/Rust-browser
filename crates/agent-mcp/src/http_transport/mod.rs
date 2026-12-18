@@ -30,11 +30,13 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use web_engine::WebEngineBackend;
 
+use crate::governance_core::TabTargetSnapshot;
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::protocol::jsonrpc_resources::parse_subscription_filter;
 use crate::protocol::{
-    DEFAULT_MAX_JSONRPC_FRAME_BYTES, JsonRpcNotification, MCP_PROTOCOL_VERSION,
-    McpJsonRpcDispatcher, McpServerInfo,
+    AgentError, CdpBridge, CdpCommand, CdpResponse, DEFAULT_MAX_JSONRPC_FRAME_BYTES,
+    JsonRpcNotification, JsonRpcResponse, MCP_PROTOCOL_VERSION, McpJsonRpcDispatcher,
+    McpServerInfo, SubscriptionEvent, SubscriptionFilter,
 };
 
 pub use http_codec::{
@@ -231,6 +233,101 @@ impl Drop for StreamableHttpHandle {
     }
 }
 
+/// Object-safe host boundary allowing live loopback MCP HTTP and CDP servers to
+/// dispatch against any shared orchestrator owner (such as a detached
+/// `Arc<Mutex<SharedStateOrchestrator<E>>>` or a full `BrowserApp` session wrapper).
+///
+/// Implementations must acquire any internal mutex only for the synchronous
+/// dispatch and reconciliation step and never hold locks across blocking socket I/O.
+pub trait OrchestratorHost: Send + Sync {
+    /// Dispatches a raw JSON-RPC 2.0 MCP request frame using `dispatcher`.
+    ///
+    /// Returns `None` if the underlying host state is unavailable (for example,
+    /// due to a poisoned mutex).
+    fn dispatch_mcp_json_sync(
+        &self,
+        dispatcher: &McpJsonRpcDispatcher,
+        raw_body: &str,
+    ) -> Option<Option<JsonRpcResponse>>;
+
+    /// Polls subscription events for `GET /mcp` SSE streams while honoring Zero-Token Sleep.
+    ///
+    /// Returns `Some((true, Vec::new()))` when agent updates are paused for human control,
+    /// `Some((false, events))` when active, or `None` if the host state is unavailable.
+    fn poll_subscription_events(
+        &self,
+        filter: &SubscriptionFilter,
+    ) -> Option<(bool, Vec<SubscriptionEvent>)>;
+
+    /// Returns a snapshot of live tab targets for CDP discovery (`/json/list` and
+    /// `/devtools/page/{tab_id}` validation), or `None` if the host state is unavailable.
+    fn tab_targets_snapshot(&self) -> Option<Vec<TabTargetSnapshot>>;
+
+    /// Dispatches a single CDP command, returning `None` if the host state is unavailable.
+    fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>>;
+}
+
+impl<E: WebEngineBackend + Send + 'static> OrchestratorHost for Mutex<SharedStateOrchestrator<E>> {
+    fn dispatch_mcp_json_sync(
+        &self,
+        dispatcher: &McpJsonRpcDispatcher,
+        raw_body: &str,
+    ) -> Option<Option<JsonRpcResponse>> {
+        self.lock()
+            .ok()
+            .map(|mut orch| dispatcher.handle_raw_json_sync(&mut *orch, raw_body))
+    }
+
+    fn poll_subscription_events(
+        &self,
+        filter: &SubscriptionFilter,
+    ) -> Option<(bool, Vec<SubscriptionEvent>)> {
+        self.lock().ok().map(|mut orch| {
+            if !orch.handoff().can_emit_agent_updates() {
+                (true, Vec::new())
+            } else {
+                let events = orch.drain_subscription_events(filter);
+                (false, events)
+            }
+        })
+    }
+
+    fn tab_targets_snapshot(&self) -> Option<Vec<TabTargetSnapshot>> {
+        self.lock().ok().map(|orch| orch.tab_targets_snapshot())
+    }
+
+    fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>> {
+        self.lock().ok().map(|mut orch| orch.dispatch_cdp(command))
+    }
+}
+
+impl<E: WebEngineBackend + Send + 'static> OrchestratorHost
+    for Arc<Mutex<SharedStateOrchestrator<E>>>
+{
+    fn dispatch_mcp_json_sync(
+        &self,
+        dispatcher: &McpJsonRpcDispatcher,
+        raw_body: &str,
+    ) -> Option<Option<JsonRpcResponse>> {
+        (**self).dispatch_mcp_json_sync(dispatcher, raw_body)
+    }
+
+    fn poll_subscription_events(
+        &self,
+        filter: &SubscriptionFilter,
+    ) -> Option<(bool, Vec<SubscriptionEvent>)> {
+        (**self).poll_subscription_events(filter)
+    }
+
+    fn tab_targets_snapshot(&self) -> Option<Vec<TabTargetSnapshot>> {
+        (**self).tab_targets_snapshot()
+    }
+
+    fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>> {
+        (**self).dispatch_cdp(command)
+    }
+}
+
 /// Zero-dependency loopback Streamable-HTTP MCP `2026-07-28` server.
 pub struct StreamableHttpServer;
 
@@ -243,6 +340,20 @@ impl StreamableHttpServer {
     /// - Returns [`HttpTransportError::Io`] if binding or spawning the accept thread fails.
     pub fn bind<E: WebEngineBackend + Send + 'static>(
         orchestrator: Arc<Mutex<SharedStateOrchestrator<E>>>,
+        config: StreamableHttpConfig,
+    ) -> Result<StreamableHttpHandle, HttpTransportError> {
+        Self::bind_host(orchestrator, config)
+    }
+
+    /// Binds and starts the loopback Streamable-HTTP MCP server against an arbitrary
+    /// [`OrchestratorHost`] (such as a shared `BrowserApp` session wrapper).
+    ///
+    /// # Errors
+    /// - Returns [`HttpTransportError::NonLoopbackBindDenied`] if `config.bind_addr` is not
+    ///   loopback (`127.0.0.1` or `[::1]`).
+    /// - Returns [`HttpTransportError::Io`] if binding or spawning the accept thread fails.
+    pub fn bind_host(
+        host: Arc<dyn OrchestratorHost>,
         config: StreamableHttpConfig,
     ) -> Result<StreamableHttpHandle, HttpTransportError> {
         if !config.bind_addr.ip().is_loopback() {
@@ -286,7 +397,7 @@ impl StreamableHttpServer {
                                 close_http_gracefully(&mut stream);
                                 continue;
                             }
-                            let orch = Arc::clone(&orchestrator);
+                            let orch = Arc::clone(&host);
                             let sess = Arc::clone(&sessions);
                             let stop = Arc::clone(&accept_shutdown);
                             let conns = Arc::clone(&active_connections);
@@ -327,10 +438,10 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn handle_connection<E: WebEngineBackend + Send + 'static>(
+fn handle_connection(
     mut stream: TcpStream,
     local_addr: SocketAddr,
-    orchestrator: Arc<Mutex<SharedStateOrchestrator<E>>>,
+    host: Arc<dyn OrchestratorHost>,
     sessions: Arc<Mutex<McpSessionStore>>,
     shutdown: Arc<AtomicBool>,
     config: StreamableHttpConfig,
@@ -445,13 +556,13 @@ fn handle_connection<E: WebEngineBackend + Send + 'static>(
 
     match req.method.as_str() {
         "POST" => {
-            handle_post_mcp(&mut stream, &req, &orchestrator, &sessions, &config);
+            handle_post_mcp(&mut stream, &req, host.as_ref(), &sessions, &config);
             close_http_gracefully(&mut stream);
         }
         "GET" => handle_get_mcp_sse(
             &mut stream,
             &req,
-            &orchestrator,
+            host.as_ref(),
             &sessions,
             &shutdown,
             &config,
@@ -500,10 +611,10 @@ fn is_json_content_type(header_val: Option<&str>) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
-fn handle_post_mcp<E: WebEngineBackend>(
+fn handle_post_mcp(
     stream: &mut TcpStream,
     req: &HttpRequest,
-    orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
+    host: &dyn OrchestratorHost,
     sessions: &Arc<Mutex<McpSessionStore>>,
     config: &StreamableHttpConfig,
 ) {
@@ -570,19 +681,16 @@ fn handle_post_mcp<E: WebEngineBackend>(
         .with_max_frame_bytes(config.effective_max_frame_bytes())
         .with_max_trust_level(config.effective_max_trust_level());
 
-    let response = match orchestrator.lock() {
-        Ok(mut orch) => dispatcher.handle_raw_json_sync(&mut *orch, raw_body),
-        Err(_) => {
-            let _ = write_http_response(
-                stream,
-                500,
-                "Internal Server Error",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                br#"{"error":"orchestrator state unavailable"}"#,
-            );
-            return;
-        }
+    let Some(response) = host.dispatch_mcp_json_sync(&dispatcher, raw_body) else {
+        let _ = write_http_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
+            "application/json",
+            br#"{"error":"orchestrator state unavailable"}"#,
+        );
+        return;
     };
 
     let mut assigned_session_id = if is_initialize {
@@ -689,10 +797,10 @@ fn is_tcp_peer_closed(stream: &TcpStream) -> bool {
     closed
 }
 
-fn handle_get_mcp_sse<E: WebEngineBackend>(
+fn handle_get_mcp_sse(
     stream: &mut TcpStream,
     req: &HttpRequest,
-    orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
+    host: &dyn OrchestratorHost,
     sessions: &Arc<Mutex<McpSessionStore>>,
     shutdown: &Arc<AtomicBool>,
     config: &StreamableHttpConfig,
@@ -758,19 +866,7 @@ fn handle_get_mcp_sse<E: WebEngineBackend>(
             Err(_) => break,
         };
 
-        let poll_result = match orchestrator.lock() {
-            Ok(mut orch) => {
-                if !orch.handoff().can_emit_agent_updates() {
-                    Ok((true, Vec::new()))
-                } else {
-                    let events = orch.drain_subscription_events(&filter);
-                    Ok((false, events))
-                }
-            }
-            Err(_) => Err(()),
-        };
-
-        let Ok((paused, events)) = poll_result else {
+        let Some((paused, events)) = host.poll_subscription_events(&filter) else {
             break;
         };
 

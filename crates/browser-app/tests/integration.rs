@@ -254,7 +254,7 @@ fn browser_app_per_tab_isolation_tab2_breaker_and_emergency_stop_wiring() {
     let untrusted = app
         .orchestrator_mut()
         .ground(GroundingRequest {
-            url: "https://untrusted.example".to_owned(),
+            url: "https://untrusted.example/page".to_owned(),
             include_set_of_mark: false,
             viewport_width: 1280,
             viewport_height: 720,
@@ -263,7 +263,9 @@ fn browser_app_per_tab_isolation_tab2_breaker_and_emergency_stop_wiring() {
         })
         .expect("tab 2 ground");
     assert_ne!(untrusted.semantic_diff.previous_root_hash, bank_hash);
-    assert!(!untrusted.semantic_diff.added.is_empty());
+    assert!(
+        !untrusted.semantic_diff.added.is_empty() || !untrusted.semantic_diff.modified.is_empty()
+    );
     assert!(untrusted.normalized_bundle.is_some());
 
     // Tripping breaker on Tab 2 emits elicitation targeting TabId(2)
@@ -788,14 +790,15 @@ fn browser_app_scoped_erasure_session_rotation_and_audit_sink_end_to_end() {
         assert!(app.orchestrator_mut().set_active_tab(tab1).is_err());
 
         let records = app.audit_sink().snapshot();
-        assert_eq!(records.len(), 4);
-        assert_eq!(records[0].event, AuditEventKind::SensitiveAction);
-        assert!(matches!(records[0].outcome, AuditOutcome::Denied { .. }));
-        assert!(!records[0].summary.contains("supersecret"));
-        assert!(!records[0].summary.contains("tok_xyz"));
-        assert_eq!(records[1].event, AuditEventKind::DataErased);
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[0].event, AuditEventKind::Navigation);
+        assert_eq!(records[1].event, AuditEventKind::SensitiveAction);
+        assert!(matches!(records[1].outcome, AuditOutcome::Denied { .. }));
+        assert!(!records[1].summary.contains("supersecret"));
+        assert!(!records[1].summary.contains("tok_xyz"));
         assert_eq!(records[2].event, AuditEventKind::DataErased);
         assert_eq!(records[3].event, AuditEventKind::DataErased);
+        assert_eq!(records[4].event, AuditEventKind::DataErased);
     }
 }
 

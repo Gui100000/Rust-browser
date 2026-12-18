@@ -354,6 +354,11 @@ impl HeadlessUiShell {
         self.emergency_stop_triggered
     }
 
+    /// Synchronizes the latched emergency stop indicator to `triggered`.
+    pub fn set_emergency_stop_triggered(&mut self, triggered: bool) {
+        self.emergency_stop_triggered = triggered;
+    }
+
     /// Resets the latched emergency stop indicator after human acknowledgement.
     pub fn reset_emergency_stop(&mut self) {
         self.emergency_stop_triggered = false;

@@ -508,28 +508,37 @@ impl BrowserApp {
         self
     }
 
-    /// Opens or creates a durable ACID [`browser_core::RedbTabManager`] at `path`, attaches it
-    /// to this application with the active [`browser_core::NavigationPolicy`], registers any
-    /// restored tabs in [`SharedStateOrchestrator`], and synchronizes the UI shell.
-    ///
-    /// # Errors
-    /// Returns [`CoreError`] if opening or validating the `redb` database path fails.
+    /// Attaches an already-opened durable ACID [`browser_core::RedbTabManager`] to this
+    /// application with the active [`browser_core::NavigationPolicy`], registers restored tabs in
+    /// [`SharedStateOrchestrator`], closes any stale initial tabs (such as unpersisted `TabId(1)`)
+    /// absent from the restored tab set, synchronizes the web engine to the restored active tab
+    /// URL, and updates the UI shell.
     #[cfg(feature = "persistence")]
-    pub fn with_redb_tab_manager(
-        mut self,
-        path: impl AsRef<Path>,
-        session_id: impl Into<String>,
-    ) -> Result<Self, CoreError> {
-        let manager = browser_core::RedbTabManager::open(path, session_id)?
-            .with_navigation_policy(self.config.navigation.clone());
+    #[must_use]
+    pub fn with_attached_redb_tab_manager(mut self, manager: browser_core::RedbTabManager) -> Self {
+        let manager = manager.with_navigation_policy(self.config.navigation.clone());
         let restored_tabs = manager.list_tabs();
-        let active_id = manager.active_tab().map(|tab| tab.id);
+        let active_tab = manager.active_tab().map(|tab| (tab.id, tab.url.clone()));
+        let restored_ids: std::collections::BTreeSet<browser_core::TabId> =
+            restored_tabs.iter().map(|tab| tab.id).collect();
+
         self.tabs = BrowserTabManager::Redb(manager);
         for tab in &restored_tabs {
             self.orchestrator.register_tab(tab.id);
         }
-        if let Some(id) = active_id {
-            let _ = self.orchestrator.set_active_tab(id);
+        for existing in self.orchestrator.tab_targets_snapshot() {
+            if !restored_ids.contains(&existing.tab_id) {
+                let _ = self.orchestrator.close_tab(existing.tab_id);
+            }
+        }
+        if let Some((active_id, active_url)) = active_tab {
+            let _ = self.orchestrator.set_active_tab(active_id);
+            if let Ok(final_url) = self.sync_engine_to_url_for_tab(Some(active_id), &active_url)
+                && !final_url.is_empty()
+                && final_url != active_url
+            {
+                let _ = self.tabs.update_tab_url(active_id, &final_url);
+            }
         }
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
@@ -544,7 +553,24 @@ impl BrowserApp {
                 restored_tabs.len()
             ),
         ));
-        Ok(self)
+        self
+    }
+
+    /// Opens or creates a durable ACID [`browser_core::RedbTabManager`] at `path`, attaches it
+    /// to this application with the active [`browser_core::NavigationPolicy`], registers any
+    /// restored tabs in [`SharedStateOrchestrator`], closes stale initial tabs, and synchronizes
+    /// the web engine and UI shell.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if opening or validating the `redb` database path fails.
+    #[cfg(feature = "persistence")]
+    pub fn with_redb_tab_manager(
+        self,
+        path: impl AsRef<Path>,
+        session_id: impl Into<String>,
+    ) -> Result<Self, CoreError> {
+        let manager = browser_core::RedbTabManager::open(path, session_id)?;
+        Ok(self.with_attached_redb_tab_manager(manager))
     }
 
     /// Opens or creates a durable ACID [`browser_core::RedbAuditSink`] at `path` and attaches it

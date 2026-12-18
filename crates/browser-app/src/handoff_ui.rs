@@ -70,6 +70,9 @@ impl BrowserApp {
             .set_taint_firewall(DefaultTaintFirewall::new(
                 self.config.privacy.strict_taint_firewall,
             ));
+        self.byok_vault.set_firewall(DefaultTaintFirewall::new(
+            self.config.privacy.strict_taint_firewall,
+        ));
         self.orchestrator
             .engine_mut()
             .set_adblock_enabled(self.config.privacy.adblock_enabled);

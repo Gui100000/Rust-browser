@@ -4042,3 +4042,61 @@ fn desktop_chrome_detach_to_background_emits_detach_surface_while_preserving_in_
         "explicit DetachToBackground must emit UiHostCommand::DetachSurface"
     );
 }
+
+#[test]
+fn sync_shell_from_app_propagates_emergency_stop_drawers_sidebar_and_focus() {
+    use browser_ui::{BrowserDrawerKind, ChromeFocusTarget};
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+
+    // 1. Trigger emergency stop on app.ui(), open a drawer, collapse sidebar, and move focus.
+    let _ = app.handle_input_command(InputEvent::EmergencyStopHotkey);
+    app.ui_mut().open_drawer(BrowserDrawerKind::Bookmarks);
+    app.ui_mut().set_tab_sidebar_collapsed(true);
+    app.ui_mut().set_focus(ChromeFocusTarget::UrlBar);
+
+    assert!(app.ui().emergency_stop_triggered());
+    assert!(!live_shell.emergency_stop_triggered());
+
+    sync_shell_from_app(&app, &mut live_shell);
+
+    assert!(
+        live_shell.emergency_stop_triggered(),
+        "sync_shell_from_app must propagate emergency_stop_triggered = true"
+    );
+    assert_eq!(
+        live_shell.active_drawer(),
+        Some(BrowserDrawerKind::Bookmarks),
+        "sync_shell_from_app must propagate active_drawer"
+    );
+    assert!(
+        live_shell.is_tab_sidebar_collapsed(),
+        "sync_shell_from_app must propagate tab_sidebar_collapsed = true"
+    );
+    assert_eq!(
+        live_shell.focus_state().active_target,
+        ChromeFocusTarget::UrlBar,
+        "sync_shell_from_app must propagate focus_state"
+    );
+
+    // 2. Clear emergency stop, expand sidebar, and shift focus to WebViewport.
+    app.reset_emergency_stop();
+    app.ui_mut().set_tab_sidebar_collapsed(false);
+    app.ui_mut().set_focus(ChromeFocusTarget::WebViewport);
+
+    sync_shell_from_app(&app, &mut live_shell);
+
+    assert!(
+        !live_shell.emergency_stop_triggered(),
+        "sync_shell_from_app must propagate emergency_stop_triggered = false"
+    );
+    assert!(
+        !live_shell.is_tab_sidebar_collapsed(),
+        "sync_shell_from_app must propagate tab_sidebar_collapsed = false"
+    );
+    assert_eq!(
+        live_shell.focus_state().active_target,
+        ChromeFocusTarget::WebViewport,
+        "sync_shell_from_app must propagate updated focus_state"
+    );
+}

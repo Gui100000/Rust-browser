@@ -1345,3 +1345,112 @@ fn non_adblock_build_reports_unavailable_accepts_config_and_audits_enable_reques
         "non-adblock build must record a clear diagnostic/audit notice when adblock_enabled = true is requested"
     );
 }
+
+#[test]
+fn settings_propagate_adblock_and_strict_taint_firewall_to_engine_orchestrator_and_byok_vault() {
+    use browser_core::{PrivacyConfig, SecretApiKey, VaultAccessOutcome, VaultKeyHandle};
+
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        privacy: PrivacyConfig {
+            adblock_enabled: true,
+            strict_taint_firewall: true,
+            ..PrivacyConfig::default()
+        },
+        ..BrowserConfig::default()
+    };
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1280, 800, 1.0),
+    );
+    assert!(app.web_engine().adblock_enabled());
+    assert_eq!(
+        app.byok_vault()
+            .firewall_snapshot()
+            .map(|fw| fw.is_strict()),
+        Some(true)
+    );
+
+    let handle = VaultKeyHandle::new("byok:openai:settings-test").expect("valid handle");
+    let stored = app
+        .store_byok_api_key(
+            TrustLevel::UserDirect,
+            &handle,
+            SecretApiKey::new("sk-settings-preserve-1234").expect("valid secret"),
+        )
+        .expect("store key");
+    assert_eq!(stored, VaultAccessOutcome::Allowed(()));
+
+    // Attempting to disable strict_taint_firewall must fail closed via config validation
+    // without mutating adblock, firewall state, or stored credentials.
+    let mut invalid = app.settings().clone();
+    invalid.adblock_enabled = false;
+    invalid.strict_taint_firewall = false;
+    assert!(app.update_settings(invalid).is_err());
+    assert!(app.web_engine().adblock_enabled());
+    assert!(app.config().privacy.strict_taint_firewall);
+    assert_eq!(
+        app.byok_vault()
+            .firewall_snapshot()
+            .map(|fw| fw.is_strict()),
+        Some(true)
+    );
+
+    // Toggle adblock_enabled off via update_settings while keeping strict firewall enabled.
+    let mut updated = app.settings().clone();
+    updated.adblock_enabled = false;
+    app.update_settings(updated)
+        .expect("update_settings disabling adblock");
+
+    assert!(!app.web_engine().adblock_enabled());
+    assert!(app.config().privacy.strict_taint_firewall);
+    assert_eq!(
+        app.byok_vault()
+            .firewall_snapshot()
+            .map(|fw| fw.is_strict()),
+        Some(true)
+    );
+    // Stored key must remain intact after settings + firewall policy sync.
+    assert_eq!(
+        app.has_byok_api_key(TrustLevel::UserDirect, &handle)
+            .expect("contains_key"),
+        VaultAccessOutcome::Allowed(true)
+    );
+
+    // Verify in-place vault firewall update preserves stored keys without recreating the vault.
+    app.byok_vault()
+        .set_firewall(browser_core::DefaultTaintFirewall::new(false));
+    assert_eq!(
+        app.byok_vault()
+            .firewall_snapshot()
+            .map(|fw| fw.is_strict()),
+        Some(false)
+    );
+    assert_eq!(
+        app.has_byok_api_key(TrustLevel::UserDirect, &handle)
+            .expect("contains_key after set_firewall"),
+        VaultAccessOutcome::Allowed(true)
+    );
+
+    // Toggle adblock back on via update_settings and verify firewall re-syncs to strict=true
+    // while preserving the stored BYOK key.
+    let mut reenabled = app.settings().clone();
+    reenabled.adblock_enabled = true;
+    reenabled.strict_taint_firewall = true;
+    app.update_settings(reenabled)
+        .expect("update_settings re-enabling adblock and syncing strict firewall");
+
+    assert!(app.web_engine().adblock_enabled());
+    assert_eq!(
+        app.byok_vault()
+            .firewall_snapshot()
+            .map(|fw| fw.is_strict()),
+        Some(true)
+    );
+    assert_eq!(
+        app.has_byok_api_key(TrustLevel::UserDirect, &handle)
+            .expect("contains_key still true"),
+        VaultAccessOutcome::Allowed(true)
+    );
+}

@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::audit::{
-    ADR_0001_REL_PATH, DEFAULT_MAX_COMMIT_LAG, extract_crate_count_mentions,
-    extract_doc_crate_table_names, extract_milestone_pr_commit,
+    ADR_0001_REL_PATH, DEFAULT_MAX_COMMIT_LAG, check_issue_template_sync,
+    extract_crate_count_mentions, extract_doc_crate_table_names, extract_milestone_pr_commit,
 };
 use crate::compliance_sync::{check_compliance_docs, check_markdown_readability};
 #[cfg(test)]
@@ -716,6 +716,8 @@ fn check_repo_state_and_doc_counts(
             }
         }
     }
+
+    errors.extend(check_issue_template_sync(repo_root, expected_crate_names));
 }
 
 fn check_git_milestone_lag(

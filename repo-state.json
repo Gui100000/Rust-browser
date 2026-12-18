@@ -27,7 +27,12 @@
     "docs/adr/0003-pure-rust-policy-and-exception-registry.md",
     "docs/adr/0004-gui-gpu-stack-alignment.md",
     "docs/adr/0005-tls-crypto-provider-policy.md",
-    "docs/adr/0006-live-transport-and-orchestrator-contract.md"
+    "docs/adr/0006-live-transport-and-orchestrator-contract.md",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/ISSUE_TEMPLATE/platform_compatibility.yml",
+    ".github/ISSUE_TEMPLATE/security_or_compat_regression.yml"
   ],
   "pure_rust_policy": {
     "zero_sys_crates_default": true,

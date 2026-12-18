@@ -464,11 +464,12 @@ impl BrowserApp {
         requested_url: &str,
         html: &str,
         page_metadata: web_engine::FetchedPageMetadata,
+        subresources: web_engine::FetchedSubresourceBundle,
     ) -> Result<String, CoreError> {
         match self
             .orchestrator
             .engine_mut()
-            .commit_fetched_page(requested_url, html, page_metadata)
+            .commit_fetched_page_with_subresources(requested_url, html, page_metadata, subresources)
         {
             Ok(_) => {
                 let final_url = self.orchestrator.engine().current_url().to_owned();

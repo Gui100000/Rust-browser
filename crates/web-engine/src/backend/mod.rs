@@ -11,6 +11,7 @@ mod pure_rust;
 mod pure_rust_capture;
 mod pure_rust_viewport;
 mod robots_cache;
+mod subresources;
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,10 @@ pub use self::async_adapter::{
 pub use self::mock::MockWebEngine;
 pub use self::policy::EngineNavigationPolicy;
 pub use self::pure_rust::PureRustWebEngine;
+pub use self::subresources::{
+    DEFAULT_MAX_SUBRESOURCE_BYTES, DEFAULT_MAX_SUBRESOURCES, DEFAULT_MAX_TOTAL_SUBRESOURCE_BYTES,
+    FetchedImageAsset, FetchedSubresourceBundle, SubresourceBudget, SubresourceKind,
+};
 
 /// Errors produced by a [`WebEngineBackend`] implementation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

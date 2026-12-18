@@ -102,6 +102,8 @@ impl TreeSink for ArenaTreeSink {
             nodes: st.nodes,
             stylesheets: Vec::new(),
             scripts: Vec::new(),
+            resources: super::DocumentResources::default(),
+            image_intrinsic_sizes: BTreeMap::new(),
             parse_errors: st.parse_errors,
         }
     }

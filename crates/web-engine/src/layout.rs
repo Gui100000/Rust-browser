@@ -441,7 +441,13 @@ fn intrinsic_size(
                 }
                 "input" | "select" => (220.0 * font_scale).min(max_width),
                 "textarea" => (320.0 * font_scale).min(max_width),
-                "img" => parse_img_dimension(el.attr("width"), 160.0).min(max_width),
+                "img" => {
+                    let fallback_w = doc
+                        .image_intrinsic_sizes
+                        .get(&node.id)
+                        .map_or(160.0, |(w, _)| (*w as f32).min(MAX_LAYOUT_DIMENSION_PX));
+                    parse_img_dimension(el.attr("width"), fallback_w).min(max_width)
+                }
                 _ if is_out_of_flow => {
                     // Shrink-to-fit width for out-of-flow positioned badges/overlays so they do
                     // not span 100% of their containing block and collide with in-flow headings.
@@ -501,7 +507,13 @@ fn intrinsic_size(
                         .max(24.0 * font_scale)
                         .max(WCAG_MIN_CONTROL_HEIGHT_PX)
                 }
-                "img" => parse_img_dimension(el.attr("height"), 120.0),
+                "img" => {
+                    let fallback_h = doc
+                        .image_intrinsic_sizes
+                        .get(&node.id)
+                        .map_or(120.0, |(_, h)| (*h as f32).min(MAX_LAYOUT_DIMENSION_PX));
+                    parse_img_dimension(el.attr("height"), fallback_h)
+                }
                 "pre" => {
                     let text = get_visible_text();
                     let inner_w = (default_w - pad_x).max(char_width);

@@ -1062,3 +1062,81 @@ fn general_sibling_combinator_handles_two_thousand_siblings_without_quadratic_sc
     assert_eq!(find_by_id("b500").computed_style.height_px, None);
     assert_eq!(find_by_id("b1999").computed_style.height_px, None);
 }
+
+#[test]
+fn html5_parse_errors_are_capped_on_malformed_payload_while_preserving_dom() {
+    // 100,000 bytes of repeated `<>` tokens previously produced 50,001 owned String errors
+    // totaling ~2.3 MB.
+    let malformed_only = "<>".repeat(50_000);
+    let raw_doc = DomDocument::parse_html(&malformed_only);
+    assert!(!raw_doc.parse_errors.is_empty());
+    assert!(raw_doc.parse_errors.len() <= parser::MAX_PARSE_ERRORS);
+    let raw_error_bytes: usize = raw_doc.parse_errors.iter().map(String::len).sum();
+    assert!(raw_error_bytes <= parser::MAX_PARSE_ERROR_BYTES);
+
+    // Valid HTML around a malformed flood must still parse cleanly.
+    let mixed = format!(
+        "<!doctype html><html><head><title>Resilient Page</title></head><body>\
+         <div id=\"before\">Before</div>{malformed_only}<p id=\"after\">After flood</p>\
+         </body></html>"
+    );
+    let doc = DomDocument::parse_html(&mixed);
+    assert!(!doc.parse_errors.is_empty());
+    assert!(doc.parse_errors.len() <= parser::MAX_PARSE_ERRORS);
+    let total_error_bytes: usize = doc.parse_errors.iter().map(String::len).sum();
+    assert!(total_error_bytes <= parser::MAX_PARSE_ERROR_BYTES);
+
+    assert_eq!(doc.title().as_deref(), Some("Resilient Page"));
+    let before = doc
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("before")))
+        .expect("before div should be parsed");
+    assert_eq!(doc.collect_text(before.id), "Before");
+    let after = doc
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("after")))
+        .expect("after paragraph should be parsed");
+    assert_eq!(doc.collect_text(after.id), "After flood");
+}
+
+#[test]
+fn arena_tree_sink_enforces_parse_error_count_and_byte_budget_caps() {
+    use std::borrow::Cow;
+
+    use html5ever::interface::TreeSink;
+
+    // Count cap: many short errors stop at MAX_PARSE_ERRORS.
+    let count_sink = parser::ArenaTreeSink::new();
+    for _ in 0..(parser::MAX_PARSE_ERRORS + 64) {
+        count_sink.parse_error(Cow::Borrowed("err"));
+    }
+    let count_doc = count_sink.finish();
+    assert_eq!(count_doc.parse_errors.len(), parser::MAX_PARSE_ERRORS);
+    let count_bytes: usize = count_doc.parse_errors.iter().map(String::len).sum();
+    assert_eq!(count_bytes, parser::MAX_PARSE_ERRORS * 3);
+
+    // Byte budget cap: large errors stop before exceeding MAX_PARSE_ERROR_BYTES even when
+    // fewer than MAX_PARSE_ERRORS have been recorded.
+    let byte_sink = parser::ArenaTreeSink::new();
+    let chunk_len = 1_000;
+    let expected_fit = parser::MAX_PARSE_ERROR_BYTES / chunk_len;
+    assert!(expected_fit < parser::MAX_PARSE_ERRORS);
+    for _ in 0..(expected_fit + 10) {
+        byte_sink.parse_error(Cow::Owned("e".repeat(chunk_len)));
+    }
+    let byte_doc = byte_sink.finish();
+    assert_eq!(byte_doc.parse_errors.len(), expected_fit);
+    let byte_total: usize = byte_doc.parse_errors.iter().map(String::len).sum();
+    assert_eq!(byte_total, expected_fit * chunk_len);
+    assert!(byte_total <= parser::MAX_PARSE_ERROR_BYTES);
+
+    // Oversized single error (> MAX_PARSE_ERROR_BYTES) is dropped without panicking, and
+    // subsequent small diagnostics that fit within the budget are still retained.
+    let oversize_sink = parser::ArenaTreeSink::new();
+    oversize_sink.parse_error(Cow::Owned("x".repeat(parser::MAX_PARSE_ERROR_BYTES + 1)));
+    oversize_sink.parse_error(Cow::Borrowed("small error"));
+    let oversize_doc = oversize_sink.finish();
+    assert_eq!(oversize_doc.parse_errors, vec!["small error".to_owned()]);
+}

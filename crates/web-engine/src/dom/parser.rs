@@ -25,10 +25,17 @@ impl ElemName for OwnedElemName {
     }
 }
 
+/// Maximum number of HTML5 parse error diagnostics retained per document.
+pub(super) const MAX_PARSE_ERRORS: usize = 256;
+
+/// Maximum total UTF-8 byte budget of retained HTML5 parse error messages per document.
+pub(super) const MAX_PARSE_ERROR_BYTES: usize = 16_384;
+
 struct SinkState {
     nodes: Vec<DomNode>,
     qual_names: Vec<Option<QualName>>,
     parse_errors: Vec<String>,
+    parse_error_bytes: usize,
 }
 
 pub(super) struct ArenaTreeSink {
@@ -49,6 +56,7 @@ impl ArenaTreeSink {
                 nodes: vec![root_node],
                 qual_names: vec![None],
                 parse_errors: Vec::new(),
+                parse_error_bytes: 0,
             }),
         }
     }
@@ -99,7 +107,16 @@ impl TreeSink for ArenaTreeSink {
     }
 
     fn parse_error(&self, msg: Cow<'static, str>) {
-        self.state.borrow_mut().parse_errors.push(msg.into_owned());
+        let mut st = self.state.borrow_mut();
+        if st.parse_errors.len() >= MAX_PARSE_ERRORS {
+            return;
+        }
+        let next_bytes = st.parse_error_bytes.saturating_add(msg.len());
+        if next_bytes > MAX_PARSE_ERROR_BYTES {
+            return;
+        }
+        st.parse_error_bytes = next_bytes;
+        st.parse_errors.push(msg.into_owned());
     }
 
     fn get_document(&self) -> Self::Handle {

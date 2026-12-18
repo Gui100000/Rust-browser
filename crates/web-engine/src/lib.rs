@@ -27,10 +27,12 @@ pub use adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
 pub use backend::{
     AsyncMockWebEngine, AsyncMockWebEngineFactory, AsyncPureRustWebEngine,
     AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BlockingOffloadPool, BlockingSpawner,
-    BoxFuture, DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal,
-    MockWebEngine, MutationJournal, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay,
-    SyncToAsyncEngine, WasmExecutionResult, WebEngineBackend, WebEngineError, WebEngineFactory,
-    default_blocking_pool,
+    BoxFuture, DEFAULT_MAX_SUBRESOURCE_BYTES, DEFAULT_MAX_SUBRESOURCES,
+    DEFAULT_MAX_TOTAL_SUBRESOURCE_BYTES, DomMutation, EngineError, EngineNavigationPolicy,
+    FetchedImageAsset, FetchedSubresourceBundle, InMemoryMutationJournal, MockWebEngine,
+    MutationJournal, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay, SubresourceBudget,
+    SubresourceKind, SyncToAsyncEngine, WasmExecutionResult, WebEngineBackend, WebEngineError,
+    WebEngineFactory, default_blocking_pool,
 };
 pub use capture::{
     AspectRatioPreset, CaptureCropSpec, CaptureDeviceProfile, CaptureError, CaptureQuality,
@@ -44,10 +46,11 @@ pub use diagnostics::{
 };
 pub use dom::{
     ComputedStyle, CssDisplay, CssPosition, CssRule, CssTextAlign, CssWhiteSpace,
-    DEFAULT_ROOT_FONT_SIZE_PX, DomDocument, DomNode, DomNodeData, DomNodeId, ElementData,
-    MAX_MEDIA_CSS_BYTES, MAX_MEDIA_NESTING_DEPTH, MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH,
-    MediaOrientation, MediaQueryContext, NodeVisualStyle, PreferredColorScheme, PreferredContrast,
-    PreferredReducedMotion, evaluate_media_query_list, is_element_hidden,
+    DEFAULT_ROOT_FONT_SIZE_PX, DocumentResources, DomDocument, DomNode, DomNodeData, DomNodeId,
+    ElementData, ImageResource, MAX_MEDIA_CSS_BYTES, MAX_MEDIA_NESTING_DEPTH,
+    MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation, MediaQueryContext,
+    NodeVisualStyle, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+    ScriptResource, StylesheetResource, evaluate_media_query_list, is_element_hidden,
     parse_stylesheet_for_media,
 };
 #[cfg(feature = "js")]

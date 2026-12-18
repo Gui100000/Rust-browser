@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use crate::adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
 use crate::capture::GranularVideoRequest;
 use crate::diagnostics::{CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity};
 use crate::dom::{
-    DEFAULT_ROOT_FONT_SIZE_PX, DomDocument, MediaOrientation, MediaQueryContext,
+    DEFAULT_ROOT_FONT_SIZE_PX, DomDocument, DomNodeId, MediaOrientation, MediaQueryContext,
     PreferredColorScheme, PreferredContrast, PreferredReducedMotion, apply_dom_mutations,
 };
 use crate::js::{JsPageContext, JsRuntime};
@@ -30,63 +33,15 @@ use crate::wasm::{WasmExecutionLimits, WasmRuntime, WasmRuntimeKind};
 use super::policy::{ValidatedTarget, escape_html};
 use super::pure_rust_capture::GranularCaptureCacheKey;
 use super::robots_cache::{RobotsTxtCache, shared_robots_txt_cache};
+use super::subresources::{
+    FetchedImageAsset, FetchedSubresourceBundle, SubresourceBudget, cancelled_navigation_error,
+    validate_network_target, validate_post_redirect_target,
+};
 use super::{
     DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal, MutationJournal,
     SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay_with_scroll,
     fold_viewport_frame_hash, push_diagnostic_dedup,
 };
-
-fn validate_network_target(
-    policy: &EngineNavigationPolicy,
-    url: &str,
-) -> Result<String, EngineError> {
-    match policy.validate_url(url)? {
-        ValidatedTarget::Network(net_url) => Ok(net_url),
-        ValidatedTarget::AboutBlank | ValidatedTarget::LocalFile { .. } => {
-            Err(EngineError::NavigationFailed {
-                url: "<redacted>".to_owned(),
-                reason: "fetch_and_load_url only accepts http:// and https:// URLs".to_owned(),
-            })
-        }
-    }
-}
-
-fn validate_post_redirect_target(
-    policy: &EngineNavigationPolicy,
-    requested_url: &str,
-    final_url: &str,
-) -> Result<String, EngineError> {
-    let validated_final_url = match policy.validate_url(final_url)? {
-        ValidatedTarget::Network(net_url) => net_url,
-        ValidatedTarget::AboutBlank | ValidatedTarget::LocalFile { .. } => {
-            return Err(EngineError::NavigationFailed {
-                url: redact_url_for_error(final_url),
-                reason: "redirect final_url must remain an allowed http:// or https:// URL"
-                    .to_owned(),
-            });
-        }
-    };
-    if policy.block_https_downgrades
-        && requested_url.len() >= 8
-        && requested_url[..8].eq_ignore_ascii_case("https://")
-        && validated_final_url.len() >= 7
-        && validated_final_url[..7].eq_ignore_ascii_case("http://")
-    {
-        return Err(EngineError::NavigationFailed {
-            url: redact_url_for_error(&validated_final_url),
-            reason: "HTTPS-to-HTTP downgrade redirect is blocked by navigation policy".to_owned(),
-        });
-    }
-    Ok(validated_final_url)
-}
-
-fn cancelled_navigation_error(url: &str) -> EngineError {
-    let redacted_url = redact_url_for_error(url);
-    EngineError::NavigationFailed {
-        url: redacted_url.clone(),
-        reason: HttpFetchError::Cancelled { redacted_url }.to_string(),
-    }
-}
 
 /// Concrete 100% Pure-Rust [`WebEngineBackend`] combining `html5ever` DOM/CSS parsing,
 /// `taffy` layout bounding boxes, `boa_engine` JavaScript execution, optional `adblock`
@@ -101,22 +56,24 @@ pub struct PureRustWebEngine {
     pub(super) scroll_x: f32,
     pub(super) scroll_y: f32,
     media_query_context: MediaQueryContext,
-    dom: DomDocument,
+    pub(super) dom: DomDocument,
     pub(super) dom_revision: u64,
     pub(super) graph: SemanticGraph,
     last_snapshot: Option<SemanticGraph>,
     node_id_registry: NodeIdRegistry,
-    mutation_journal: InMemoryMutationJournal,
-    diagnostics: Vec<CompatibilityDiagnostic>,
-    js_runtime: Box<dyn JsRuntime>,
+    pub(super) mutation_journal: InMemoryMutationJournal,
+    pub(super) diagnostics: Vec<CompatibilityDiagnostic>,
+    pub(super) js_runtime: Box<dyn JsRuntime>,
     wasm_runtime: Box<dyn WasmRuntime>,
     wasm_limits: WasmExecutionLimits,
-    content_blocker: Box<dyn ContentBlocker>,
-    adblock_enabled: bool,
-    navigation_policy: EngineNavigationPolicy,
-    http_fetcher: Option<Box<dyn HttpFetcher>>,
-    robots_txt_cache: RobotsTxtCache,
-    last_page_metadata: Option<FetchedPageMetadata>,
+    pub(super) content_blocker: Arc<dyn ContentBlocker>,
+    pub(super) adblock_enabled: bool,
+    pub(super) navigation_policy: EngineNavigationPolicy,
+    pub(super) subresource_budget: SubresourceBudget,
+    pub(super) fetched_images: BTreeMap<DomNodeId, FetchedImageAsset>,
+    pub(super) http_fetcher: Option<Box<dyn HttpFetcher>>,
+    pub(super) robots_txt_cache: RobotsTxtCache,
+    pub(super) last_page_metadata: Option<FetchedPageMetadata>,
     pub(super) viewport_recorder: ViewportRecorder,
     pub(super) active_granular_video: Option<GranularVideoRequest>,
     pub(super) last_granular_capture: Option<GranularCaptureCacheKey>,
@@ -177,9 +134,11 @@ impl PureRustWebEngine {
             js_runtime,
             wasm_runtime,
             wasm_limits: WasmExecutionLimits::default(),
-            content_blocker: Box::new(NoopContentBlocker),
+            content_blocker: Arc::new(NoopContentBlocker),
             adblock_enabled: true,
             navigation_policy: EngineNavigationPolicy::default(),
+            subresource_budget: SubresourceBudget::default(),
+            fetched_images: BTreeMap::new(),
             http_fetcher: None,
             robots_txt_cache: RobotsTxtCache::new(),
             last_page_metadata: None,
@@ -207,6 +166,33 @@ impl PureRustWebEngine {
     #[must_use]
     pub const fn navigation_policy(&self) -> &EngineNavigationPolicy {
         &self.navigation_policy
+    }
+
+    /// Configures the per-navigation [`SubresourceBudget`] enforced when loading external
+    /// stylesheets, scripts, and images.
+    #[must_use]
+    pub const fn with_subresource_budget(mut self, budget: SubresourceBudget) -> Self {
+        self.subresource_budget = budget;
+        self
+    }
+
+    /// Returns the active per-navigation [`SubresourceBudget`].
+    #[must_use]
+    pub const fn subresource_budget(&self) -> SubresourceBudget {
+        self.subresource_budget
+    }
+
+    /// Returns the active [`ContentBlocker`] handle when adblocking is enabled.
+    #[must_use]
+    pub fn active_content_blocker(&self) -> Option<Arc<dyn ContentBlocker>> {
+        self.adblock_enabled
+            .then(|| Arc::clone(&self.content_blocker))
+    }
+
+    /// Returns the fetched [`FetchedImageAsset`] map attached to `<img>` nodes in the active document.
+    #[must_use]
+    pub const fn fetched_images(&self) -> &BTreeMap<DomNodeId, FetchedImageAsset> {
+        &self.fetched_images
     }
 
     /// Configures a pluggable [`HttpFetcher`] (for example [`crate::PureRustHttpFetcher`] or
@@ -280,7 +266,7 @@ impl PureRustWebEngine {
         )
     }
 
-    fn fetch_remote_document_cancellable_inner(
+    pub(super) fn fetch_remote_document_cancellable_inner(
         fetcher: &dyn HttpFetcher,
         navigation_policy: &EngineNavigationPolicy,
         url: &str,
@@ -378,50 +364,12 @@ impl PureRustWebEngine {
         html: &str,
         page_metadata: FetchedPageMetadata,
     ) -> Result<FetchedPageMetadata, EngineError> {
-        let validated_final_url = validate_post_redirect_target(
-            &self.navigation_policy,
+        self.commit_fetched_page_with_subresources(
             requested_url,
-            &page_metadata.response.final_url,
-        )?;
-        if self.adblock_enabled && validated_final_url != requested_url {
-            let decision =
-                self.content_blocker
-                    .check_request(&validated_final_url, &self.url, "document");
-            if decision.blocked {
-                return Err(EngineError::NavigationFailed {
-                    url: redact_url_for_error(&validated_final_url),
-                    reason: format!(
-                        "redirect target blocked by content blocker ({})",
-                        decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
-                    ),
-                });
-            }
-        }
-        self.load_html(&page_metadata.response.final_url, html);
-        self.last_page_metadata = Some(page_metadata.clone());
-        Ok(page_metadata)
-    }
-
-    /// Fetches `url` via the configured [`HttpFetcher`], loads the HTML response through the full
-    /// `html5ever` + CSS `@media` + `taffy` + [`SemanticGraph`] pipeline, and surfaces
-    /// `robots.txt`, `X-Robots-Tag`, `TDM-Reservation`, and content headers as
-    /// [`FetchedPageMetadata`].
-    pub fn fetch_and_load_url(&mut self, url: &str) -> Result<FetchedPageMetadata, EngineError> {
-        let validated_url = self.check_remote_document_url(url)?;
-        let Some(fetcher) = self.http_fetcher.as_deref() else {
-            return Err(EngineError::NavigationFailed {
-                url: redact_url_for_error(&validated_url),
-                reason: "no HttpFetcher configured on PureRustWebEngine".to_owned(),
-            });
-        };
-        let (html, page_metadata) = Self::fetch_remote_document_cancellable_inner(
-            fetcher,
-            &self.navigation_policy,
-            &validated_url,
-            &FetchCancellation::new(),
-            Some(&mut self.robots_txt_cache),
-        )?;
-        self.commit_fetched_page(&validated_url, &html, page_metadata)
+            html,
+            page_metadata,
+            FetchedSubresourceBundle::default(),
+        )
     }
 
     /// Test-only helper configuring custom `robots.txt` cache TTLs and entry cap on this engine.
@@ -441,7 +389,7 @@ impl PureRustWebEngine {
     /// Configures a custom [`ContentBlocker`] (e.g., `AdblockContentBlocker` when `adblock` feature is enabled).
     #[must_use]
     pub fn with_content_blocker(mut self, blocker: Box<dyn ContentBlocker>) -> Self {
-        self.content_blocker = blocker;
+        self.content_blocker = Arc::from(blocker);
         self
     }
 
@@ -628,13 +576,48 @@ impl PureRustWebEngine {
     }
 
     /// Loads raw HTML directly for `url`, updating DOM, computed styles, layout bounds,
-    /// semantic graph (reconciling stable [`crate::semantic::NodeId`] values on same-URL updates), and
-    /// compatibility diagnostics.
+    /// semantic graph (reconciling stable [`crate::semantic::NodeId`] values on same-URL updates),
+    /// load-time inline scripts, and compatibility diagnostics.
     pub fn load_html(&mut self, url: &str, html: &str) {
+        self.load_html_with_subresources(url, html, FetchedSubresourceBundle::default());
+    }
+
+    pub(super) fn load_html_with_subresources(
+        &mut self,
+        url: &str,
+        html: &str,
+        subresources: FetchedSubresourceBundle,
+    ) {
         let same_url = self.url == url;
         self.url = url.to_owned();
-        let dom = DomDocument::parse_html_with_media(html, &self.media_query_context);
-        let diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
+        let mut dom = DomDocument::parse_html_with_media(html, &self.media_query_context);
+
+        if !subresources.stylesheets.is_empty() {
+            let external_css: BTreeMap<DomNodeId, String> = subresources
+                .stylesheets
+                .iter()
+                .map(|(&node_id, (_, css))| (node_id, css.clone()))
+                .collect();
+            dom.apply_fetched_stylesheets(&external_css);
+            dom.compute_styles_with_media(&self.media_query_context);
+        }
+
+        for (&node_id, asset) in &subresources.images {
+            if let Some(dims) = asset.intrinsic_dimensions {
+                dom.image_intrinsic_sizes.insert(node_id, dims);
+            }
+        }
+
+        let mut diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
+        for (_, js) in subresources.scripts.values() {
+            for diag in CompatibilityAnalyzer::analyze_script(js) {
+                push_diagnostic_dedup(&mut diagnostics, diag);
+            }
+        }
+        for diag in subresources.diagnostics {
+            push_diagnostic_dedup(&mut diagnostics, diag);
+        }
+
         let bounds = compute_layout_with_scale(&dom, self.viewport_metrics());
         let (mut extracted, dom_map) =
             extract_semantic_graph_with_dom_map_unhashed(url, &dom, &bounds);
@@ -651,12 +634,15 @@ impl PureRustWebEngine {
         self.dom = dom;
         self.dom_revision = self.dom_revision.wrapping_add(1);
         self.graph = graph;
+        self.fetched_images = subresources.images;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.viewport_zoom = 1.0;
         let _ = self.mutation_journal.drain();
         self.js_runtime.reset();
         self.diagnostics = diagnostics;
+
+        self.execute_document_scripts_best_effort(&subresources.scripts);
     }
 
     /// Executes inline `<script>` blocks from the currently loaded document in best-effort,

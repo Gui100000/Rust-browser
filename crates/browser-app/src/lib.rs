@@ -150,7 +150,10 @@ pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_c
 pub use tab_manager::BrowserTabManager;
 #[cfg(feature = "desktop-profiles")]
 pub use terminal_runner::{DesktopOsTerminalRunner, DesktopTerminalRunnerConfig};
-pub use tls_policy::TlsProviderProfile;
+pub use tls_policy::{
+    ExperimentalTlsOptIn, TlsBuildChannel, TlsGuardError, TlsProviderProfile,
+    evaluate_live_tls_guard,
+};
 pub use ui_controls::{ChatModerationOutcome, TranslationOverrideOutcome};
 pub use vault::ByokVaultBackend;
 pub use web_engine::{
@@ -191,6 +194,9 @@ pub struct AppStatusSummary {
     pub handoff_badge: String,
     /// Number of active unsupported proprietary DRM compatibility notices for the current page.
     pub unsupported_drm_notice_count: usize,
+    /// Active Pure-Rust TLS cryptography provider profile (ADR 0005).
+    #[serde(default)]
+    pub tls_provider_profile: TlsProviderProfile,
 }
 
 /// Unified hybrid browser application supporting Headless <-> GUI hot-swap and cross-device embedding.
@@ -208,6 +214,7 @@ pub struct BrowserApp {
     host_bridge: HostBridgeState,
     wasi_limits: WasiResourceLimits,
     tls_provider_profile: TlsProviderProfile,
+    tls_build_channel: TlsBuildChannel,
     migrator: JsonPortableMigrator,
     media_describer: MetadataFallbackDescriber,
     oauth_cookie_vault: ZeroizingOAuthCookieVault,

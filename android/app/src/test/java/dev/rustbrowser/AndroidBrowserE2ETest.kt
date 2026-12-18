@@ -522,4 +522,105 @@ class AndroidBrowserE2ETest {
             )
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 9. Android Blank Page Regression: Experimental TLS, Offline Notice & AI Agent State
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun startupActivatesExperimentalTlsAndExposesLiveWebStatus() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            assertEquals(
+                "Android non-production startup must call enableExperimentalTls(true)",
+                listOf(true),
+                harness.bridge.enableExperimentalTlsCalls.toList()
+            )
+            assertEquals(BrowserFfiBridge.FFI_OK, harness.activity.experimentalTlsStatusForTesting)
+            assertTrue("Expected live TLS to be active on prerelease startup", harness.bridge.liveTlsActive)
+            assertEquals(null, harness.activity.offlineStatusNoticeForTesting)
+            assertEquals(
+                "Offline notice banner should remain hidden when live TLS is active",
+                View.GONE,
+                harness.activity.statusBanner.visibility
+            )
+        }
+    }
+
+    @Test
+    fun offlineTlsPolicyDeniedDisplaysPlainLanguageNoticeInsteadOfSilentBlankPage() {
+        val bridge = FakeBrowserBridge().apply {
+            enableExperimentalTlsResult = BrowserFfiBridge.FFI_ERR_POLICY_DENIED
+            tlsBuildChannel = "production"
+        }
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT, bridge = bridge).use { harness ->
+            assertEquals(listOf(true), harness.bridge.enableExperimentalTlsCalls.toList())
+            assertEquals(
+                BrowserFfiBridge.FFI_ERR_POLICY_DENIED,
+                harness.activity.experimentalTlsStatusForTesting
+            )
+            assertFalse(harness.bridge.liveTlsActive)
+            assertEquals(
+                "Offline notice banner must be visible when live TLS is denied",
+                View.VISIBLE,
+                harness.activity.statusBanner.visibility
+            )
+            val bannerText = harness.activity.statusBanner.text.toString()
+            assertTrue(
+                "Banner should clearly explain offline mode, got: $bannerText",
+                bannerText.contains("Offline mode", ignoreCase = true)
+            )
+            assertFalse(bannerText.contains("ERR_"))
+            assertFalse(bannerText.contains("FFI"))
+
+            // Navigating to a search query still preserves the plain-language offline notice banner.
+            harness.enterUrlAndSubmit("wikipedia", useImeGo = false)
+            assertEquals(View.VISIBLE, harness.activity.statusBanner.visibility)
+
+            val offlineReport = harness.auditLayout(
+                captureBitmap = true,
+                screenshotOutFile = screenshotFile("offline-notice-${DeviceProfile.PHONE_PORTRAIT.label}")
+            )
+            assertTrue(
+                "Offline notice layout audit failed:\n${offlineReport.formatViolations()}",
+                offlineReport.passed
+            )
+        }
+    }
+
+    @Test
+    fun aiAgentModeShowsDistinctViewportFrameSemanticSummaryAndInspectDialog() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            assertFalse(harness.activity.viewportSurface.isAiAgentModeForTesting)
+
+            // Switch to AI Agent mode
+            harness.tapModeBadge()
+            assertTrue(harness.activity.isAiModeActive)
+            assertTrue(harness.activity.viewportSurface.isAiAgentModeForTesting)
+            assertEquals(View.VISIBLE, harness.activity.agentModePanel.visibility)
+            assertTrue(
+                "AI Agent status text should reflect headless live TLS state, got: ${harness.activity.agentModeStatusText.text}",
+                harness.activity.agentModeStatusText.text.toString().contains("Headless")
+            )
+            assertTrue(
+                "AI Agent semantic summary should reflect interactive element counts, got: ${harness.activity.agentSemanticSummaryText.text}",
+                harness.activity.agentSemanticSummaryText.text.toString().contains("interactive")
+            )
+
+            // Audit layout across phone portrait with populated AI Agent semantic summary
+            val aiSummaryReport = harness.auditLayout(
+                captureBitmap = true,
+                screenshotOutFile = screenshotFile("ai-agent-semantic-${DeviceProfile.PHONE_PORTRAIT.label}")
+            )
+            assertTrue(
+                "AI Agent semantic panel layout audit failed:\n${aiSummaryReport.formatViolations()}",
+                aiSummaryReport.passed
+            )
+
+            // Returning to Human mode clears AI viewport indicator
+            harness.activity.agentTakeControlButton.performClick()
+            harness.settleAndLayout()
+            assertFalse(harness.activity.isAiModeActive)
+            assertFalse(harness.activity.viewportSurface.isAiAgentModeForTesting)
+        }
+    }
 }

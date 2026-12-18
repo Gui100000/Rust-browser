@@ -504,8 +504,17 @@ pub unsafe extern "C" fn browser_app_render_viewport_rgba(
             handle_ref.bump_accessibility_revision();
         }
 
-        let (rendered_w, rendered_h, rgba) =
-            handle_ref.app.web_engine().render_viewport_rgba(false);
+        let include_som = handle_ref.app.config().execution_mode
+            == browser_core::ExecutionMode::Headless
+            || handle_ref
+                .app
+                .orchestrator()
+                .handoff()
+                .can_emit_agent_updates();
+        let (rendered_w, rendered_h, rgba) = handle_ref
+            .app
+            .web_engine()
+            .render_viewport_rgba(include_som);
         let boxed = rgba.into_boxed_slice();
         let len = boxed.len();
         let raw_ptr = Box::into_raw(boxed).cast::<u8>();

@@ -106,6 +106,7 @@ internal class AccessibleViewportView(
     private var renderedBitmap: Bitmap? = null
     private var isLoadingPage: Boolean = false
     private var overlayErrorMessage: String? = null
+    private var isAiAgentMode: Boolean = false
 
     private val viewConfig: ViewConfiguration = ViewConfiguration.get(context)
     private val touchSlopPx: Int = viewConfig.scaledTouchSlop
@@ -245,6 +246,12 @@ internal class AccessibleViewportView(
         color = Color.parseColor("#3525CD")
         style = Paint.Style.STROKE
         strokeWidth = 2f * resources.displayMetrics.density
+    }
+
+    private val aiFrameBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#7C3AED")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * resources.displayMetrics.density
     }
 
     init {
@@ -486,6 +493,24 @@ internal class AccessibleViewportView(
         invalidate()
     }
 
+    /**
+     * Updates whether the viewport is currently presenting AI Agent (Headless) mode so the
+     * surface visually frames the active agentic viewport and updates TalkBack description.
+     */
+    fun setAiAgentMode(enabled: Boolean) {
+        if (isAiAgentMode == enabled) return
+        isAiAgentMode = enabled
+        contentDescription = if (enabled) {
+            "AI Agent headless viewport surface"
+        } else {
+            "Browser viewport surface"
+        }
+        invalidate()
+    }
+
+    internal val isAiAgentModeForTesting: Boolean
+        get() = isAiAgentMode
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
@@ -689,6 +714,17 @@ internal class AccessibleViewportView(
                 canvas.drawRect(0f, 0f, width.toFloat(), 3f * density, loadingBarPaint)
             }
 
+            if (isAiAgentMode) {
+                val inset = aiFrameBorderPaint.strokeWidth * 0.5f
+                canvas.drawRect(
+                    inset,
+                    inset,
+                    (width.toFloat() - inset).coerceAtLeast(inset + 1f),
+                    (height.toFloat() - inset).coerceAtLeast(inset + 1f),
+                    aiFrameBorderPaint
+                )
+            }
+
             val focusedNode = a11yTreeState.focusedNodeForOutline()
             if (focusedNode != null) {
                 val screenLoc = IntArray(2)
@@ -709,10 +745,22 @@ internal class AccessibleViewportView(
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), emptyBgPaint)
         val margin = 24f * density
         val cardPad = 20f * density
-        val cardTop = (height * 0.28f).coerceAtLeast(margin)
-        val cardBottom = (cardTop + 132f * density).coerceAtMost(height - margin)
+        val cardTop = (height * 0.24f).coerceAtLeast(margin)
+        val cardRight = (width - margin).coerceAtLeast(margin + 1f)
+        val maxTextWidth = (cardRight - margin - cardPad * 2f).coerceAtLeast(40f * density)
+        val subtitleText = err ?: displayUrl.ifEmpty { "Enter a URL in the address bar above" }
+        val wrappedLines = mutableListOf<String>()
+        var start = 0
+        while (start < subtitleText.length && wrappedLines.size < 4) {
+            val count = bodyPaint.breakText(subtitleText, start, subtitleText.length, true, maxTextWidth, null)
+            if (count <= 0) break
+            wrappedLines.add(subtitleText.substring(start, start + count).trim())
+            start += count
+        }
+        val extraLinesHeight = (wrappedLines.size.coerceAtLeast(1) - 1) * (18f * density)
+        val cardBottom = (cardTop + 132f * density + extraLinesHeight).coerceAtMost(height - margin)
         val corner = 16f * density
-        cardRect.set(margin, cardTop, (width - margin).coerceAtLeast(margin + 1f), cardBottom)
+        cardRect.set(margin, cardTop, cardRight, cardBottom)
         canvas.drawRoundRect(cardRect, corner, corner, cardPaint)
         canvas.drawRoundRect(cardRect, corner, corner, cardBorderPaint)
 
@@ -726,10 +774,12 @@ internal class AccessibleViewportView(
         canvas.drawText(titleText, textX, textY, if (err != null) errorHeaderPaint else headerPaint)
         textY += 26f * density
 
-        val subtitleText = err ?: displayUrl.ifEmpty { "Enter a URL in the address bar above" }
-        canvas.drawText(subtitleText, textX, textY, bodyPaint)
+        for (line in wrappedLines) {
+            canvas.drawText(line, textX, textY, bodyPaint)
+            textY += 18f * density
+        }
         if (displayHandoff.isNotEmpty()) {
-            textY += 22f * density
+            textY += 6f * density
             canvas.drawText(displayHandoff, textX, textY, bodyPaint)
         }
     }

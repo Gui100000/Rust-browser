@@ -20,6 +20,8 @@ internal interface BrowserBridge : Closeable {
 
     fun destroy(): Int
 
+    fun enableExperimentalTls(explicitNonProductionOptIn: Boolean = true): Int
+
     fun hotSwapMode(executionMode: Int): Int
 
     fun updateViewportGeometryJson(

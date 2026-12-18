@@ -20,6 +20,8 @@ class AndroidUiFormattersTest {
             FFI_STATUS_ERR_INTERNAL,
             FFI_STATUS_ERR_NAVIGATION_FAILED,
             FFI_STATUS_ERR_PANIC,
+            FFI_STATUS_ERR_POLICY_DENIED,
+            FFI_STATUS_ERR_FEATURE_DISABLED,
             999
         )
         val forbiddenTokens = listOf(
@@ -261,5 +263,62 @@ class AndroidUiFormattersTest {
         // Empty and control-character inputs stay verbatim for fail-closed validation.
         assertEquals("", normalizeOmniboxUrl("   "))
         assertEquals("foo\nbar", normalizeOmniboxUrl("foo\nbar"))
+    }
+
+    @Test
+    fun offlineTlsNoticeAndAgentModeFormattersUsePlainLanguage() {
+        assertEquals(
+            null,
+            formatOfflineTlsNotice(
+                tlsStatus = FFI_STATUS_OK,
+                liveTlsActive = true
+            )
+        )
+
+        val deniedNotice = formatOfflineTlsNotice(
+            tlsStatus = FFI_STATUS_ERR_POLICY_DENIED,
+            liveTlsActive = false
+        )
+        assertTrue(deniedNotice != null && deniedNotice.contains("Offline mode", ignoreCase = true))
+        assertTrue(deniedNotice != null && deniedNotice.contains("TLS policy", ignoreCase = true))
+        assertFalse(deniedNotice!!.contains("FFI"))
+        assertFalse(deniedNotice.contains("ERR_"))
+
+        val featureDisabledNotice = formatOfflineTlsNotice(
+            tlsStatus = FFI_STATUS_ERR_FEATURE_DISABLED,
+            liveTlsActive = false
+        )
+        assertTrue(featureDisabledNotice != null && featureDisabledNotice.contains("Offline mode", ignoreCase = true))
+        assertFalse(featureDisabledNotice!!.contains("FFI"))
+
+        assertEquals(
+            "AI Agent • Headless • Live TLS",
+            formatAgentModeStatus(
+                executionMode = "headless",
+                liveTlsActive = true
+            )
+        )
+        assertEquals(
+            "AI Agent • GUI • Offline",
+            formatAgentModeStatus(
+                executionMode = "gui",
+                liveTlsActive = false
+            )
+        )
+
+        assertEquals(
+            "Semantic tree: 12 elements (5 interactive)",
+            formatAgentSemanticSummary(
+                totalNodes = 12,
+                interactiveNodes = 5
+            )
+        )
+        assertEquals(
+            "Semantic tree: ready (0 elements)",
+            formatAgentSemanticSummary(
+                totalNodes = 0,
+                interactiveNodes = 0
+            )
+        )
     }
 }

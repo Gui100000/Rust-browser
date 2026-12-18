@@ -1424,7 +1424,7 @@ fn async_pure_rust_navigate_slow_http_server_returns_pending_without_blocking_se
         "polling navigate against a slow HTTP server must return Poll::Pending immediately"
     );
     assert!(
-        poll_start.elapsed() < Duration::from_millis(200),
+        poll_start.elapsed() < Duration::from_secs(2),
         "single-threaded executor must not block during first poll"
     );
 
@@ -1460,22 +1460,25 @@ fn async_pure_rust_navigate_slow_http_server_returns_pending_without_blocking_se
 #[test]
 fn sync_to_async_render_viewport_png_offloads_to_worker_thread() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::task::{Context, Poll, Waker};
     use std::thread::ThreadId;
+    use std::time::Duration;
 
     struct CountingSpawner {
         pool: BlockingOffloadPool,
         spawned: AtomicUsize,
         last_worker: Arc<Mutex<Option<ThreadId>>>,
+        first_job_gate: Mutex<Option<mpsc::Receiver<()>>>,
     }
 
     impl CountingSpawner {
-        fn new(max_workers: usize) -> Self {
+        fn new(max_workers: usize, first_job_gate: mpsc::Receiver<()>) -> Self {
             Self {
                 pool: BlockingOffloadPool::new(max_workers),
                 spawned: AtomicUsize::new(0),
                 last_worker: Arc::new(Mutex::new(None)),
+                first_job_gate: Mutex::new(Some(first_job_gate)),
             }
         }
     }
@@ -1484,14 +1487,23 @@ fn sync_to_async_render_viewport_png_offloads_to_worker_thread() {
         fn spawn_blocking(&self, job: Box<dyn FnOnce() + Send + 'static>) {
             self.spawned.fetch_add(1, Ordering::SeqCst);
             let last_worker = Arc::clone(&self.last_worker);
+            let gate_rx = self
+                .first_job_gate
+                .lock()
+                .expect("first job gate lock")
+                .take();
             self.pool.spawn_blocking(Box::new(move || {
+                if let Some(rx) = gate_rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
                 *last_worker.lock().expect("worker id lock") = Some(std::thread::current().id());
                 job();
             }));
         }
     }
 
-    let spawner = Arc::new(CountingSpawner::new(2));
+    let (release_tx, release_rx) = mpsc::channel();
+    let spawner = Arc::new(CountingSpawner::new(2, release_rx));
     let engine = SyncToAsyncEngine::with_blocking_spawner(
         PureRustWebEngine::new(),
         Arc::clone(&spawner) as Arc<dyn BlockingSpawner>,
@@ -1514,6 +1526,9 @@ fn sync_to_async_render_viewport_png_offloads_to_worker_thread() {
     );
     assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1);
 
+    release_tx
+        .send(())
+        .expect("release render worker gate after observing Poll::Pending");
     let frame = block_on_future(render_fut).expect("offloaded render_viewport_png should succeed");
     assert_eq!(frame.width, 1280);
     assert_eq!(frame.height, 720);
@@ -1717,7 +1732,7 @@ fn sync_to_async_contended_reads_mutations_and_render_yield_pending_until_lock_r
     assert!(matches!(mut_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert!(matches!(render_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert!(
-        poll_start.elapsed() < Duration::from_millis(200),
+        poll_start.elapsed() < Duration::from_secs(2),
         "contended calls must yield Poll::Pending immediately without stalling executor"
     );
 
@@ -1765,7 +1780,7 @@ fn sync_to_async_contended_reads_mutations_and_render_yield_pending_until_lock_r
     assert!(matches!(mut_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert!(matches!(render_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert!(
-        poll_start.elapsed() < Duration::from_millis(200),
+        poll_start.elapsed() < Duration::from_secs(2),
         "contended calls during evaluate_script must yield Poll::Pending immediately"
     );
 

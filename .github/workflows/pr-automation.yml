@@ -240,6 +240,57 @@ jobs:
 
           echo "PR title and description hygiene checks passed."
 
+      - name: Check for closing issue reference
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr) {
+              return;
+            }
+
+            const authorLogin = String(pr.user?.login || "");
+            const isBot = pr.user?.type === "Bot" || authorLogin.endsWith("[bot]");
+            if (isBot) {
+              core.info(`Skipping closing-issue reference notice for bot PR #${pr.number} (${authorLogin}).`);
+              return;
+            }
+
+            const stripNonProse = (markdown) => {
+              const lines = String(markdown || "").split(/\r?\n/);
+              const out = [];
+              let fenceChar = null;
+              let fenceLen = 0;
+              for (const line of lines) {
+                if (fenceChar !== null) {
+                  const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+                  if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+                    fenceChar = null;
+                    fenceLen = 0;
+                  }
+                  continue;
+                }
+                const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+                if (openMatch) {
+                  fenceChar = openMatch[1][0];
+                  fenceLen = openMatch[1].length;
+                  continue;
+                }
+                out.push(line);
+              }
+              return out.join("\n").replace(/<!--[\s\S]*?-->/g, "");
+            };
+
+            const prose = stripNonProse(pr.body);
+            const hasClosingRef = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b/i.test(prose);
+            if (!hasClosingRef) {
+              core.notice(
+                `PR #${pr.number} does not include a closing issue reference (e.g., Closes #123, Fixes #123, or Resolves #123). If this PR addresses a tracked issue, add one so triage labels update automatically.`
+              );
+            } else {
+              core.info(`Closing issue reference detected in PR #${pr.number}.`);
+            }
+
       - name: Pure-Rust dependency compliance reminder
         if: github.event.pull_request.head.repo.full_name == github.repository
         env:
@@ -462,4 +513,228 @@ jobs:
                 return;
               }
               throw err;
+            }
+
+  issue-linkage:
+    name: Issue Linkage & Triage Transitions
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Sync linked issue triage labels and status comment
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const action = String(context.payload.action || "");
+            if (!pr) {
+              core.info("No pull_request payload present; skipping issue linkage.");
+              return;
+            }
+
+            const activeActions = new Set(["opened", "edited", "reopened", "ready_for_review"]);
+            const isCloseAction = action === "closed";
+            if (!activeActions.has(action) && !isCloseAction) {
+              core.info(`PR action '${action}' does not trigger issue-linkage transitions; skipping.`);
+              return;
+            }
+
+            if (activeActions.has(action) && pr.draft === true) {
+              core.info(`PR #${pr.number} is a draft; skipping active issue-linkage transitions until ready for review.`);
+              return;
+            }
+
+            const stripNonProse = (markdown) => {
+              const lines = String(markdown || "").split(/\r?\n/);
+              const out = [];
+              let fenceChar = null;
+              let fenceLen = 0;
+              for (const line of lines) {
+                if (fenceChar !== null) {
+                  const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+                  if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+                    fenceChar = null;
+                    fenceLen = 0;
+                  }
+                  continue;
+                }
+                const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+                if (openMatch) {
+                  fenceChar = openMatch[1][0];
+                  fenceLen = openMatch[1].length;
+                  continue;
+                }
+                out.push(line);
+              }
+              return out.join("\n").replace(/<!--[\s\S]*?-->/g, "");
+            };
+
+            const prose = stripNonProse(pr.body);
+            const refPattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b/gi;
+            const linkedIssueNumbers = [];
+            const seen = new Set();
+            let match;
+            while ((match = refPattern.exec(prose)) !== null) {
+              const num = Number.parseInt(match[1], 10);
+              if (Number.isInteger(num) && num > 0 && num !== pr.number && !seen.has(num)) {
+                seen.add(num);
+                linkedIssueNumbers.push(num);
+              }
+            }
+
+            if (linkedIssueNumbers.length === 0) {
+              core.info(`No closing issue references found in PR #${pr.number}.`);
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const marker = "<!-- linked-pr-status -->";
+            const priorityOrTerminalLabels = new Set([
+              "priority:critical",
+              "priority:high",
+              "priority:medium",
+              "priority:low",
+              "duplicate",
+              "invalid",
+              "wontfix",
+            ]);
+
+            const removeLabelIfPresent = async (issueNumber, labelName) => {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  name: labelName,
+                });
+                core.info(`Removed label '${labelName}' from issue #${issueNumber}.`);
+              } catch (err) {
+                if (err.status === 404) {
+                  return;
+                }
+                throw err;
+              }
+            };
+
+            for (const issueNumber of linkedIssueNumbers) {
+              let targetIssue;
+              try {
+                const resp = await github.rest.issues.get({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                });
+                targetIssue = resp.data;
+              } catch (err) {
+                if (err.status === 404) {
+                  core.info(`Referenced #${issueNumber} not found; skipping.`);
+                  continue;
+                }
+                throw err;
+              }
+
+              if (targetIssue.pull_request) {
+                core.info(`Referenced #${issueNumber} is a pull request, not an issue; skipping.`);
+                continue;
+              }
+
+              const existingLabels = new Set(
+                (targetIssue.labels || []).map((l) => String(l.name || "").toLowerCase())
+              );
+
+              if (isCloseAction) {
+                await removeLabelIfPresent(issueNumber, "in-progress");
+
+                const hasPriorityOrTerminal = [...existingLabels].some((name) =>
+                  priorityOrTerminalLabels.has(name)
+                );
+                if (pr.merged === false && !hasPriorityOrTerminal && !existingLabels.has("needs-triage")) {
+                  await github.rest.issues.addLabels({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    labels: ["needs-triage"],
+                  });
+                  core.info(`Restored 'needs-triage' on issue #${issueNumber} after unmerged PR #${pr.number} closed.`);
+                }
+
+                const existingComments = await github.paginate(
+                  github.rest.issues.listComments,
+                  {
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    per_page: 100,
+                  }
+                );
+                const statusComment = existingComments.find(
+                  (c) => typeof c.body === "string" && c.body.includes(marker)
+                );
+                if (statusComment) {
+                  const closedBody = pr.merged === true
+                    ? `${marker}\nLinked pull request #${pr.number} was merged.`
+                    : `${marker}\nLinked pull request #${pr.number} was closed without merging.`;
+                  if (statusComment.body !== closedBody) {
+                    await github.rest.issues.updateComment({
+                      owner,
+                      repo,
+                      comment_id: statusComment.id,
+                      body: closedBody,
+                    });
+                  }
+                }
+                continue;
+              }
+
+              // Active non-draft PR: remove needs-triage, add in-progress, and upsert status comment.
+              await removeLabelIfPresent(issueNumber, "needs-triage");
+
+              if (!existingLabels.has("in-progress")) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: ["in-progress"],
+                });
+                core.info(`Added 'in-progress' to issue #${issueNumber} for PR #${pr.number}.`);
+              }
+
+              const existingComments = await github.paginate(
+                github.rest.issues.listComments,
+                {
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  per_page: 100,
+                }
+              );
+              const statusComment = existingComments.find(
+                (c) => typeof c.body === "string" && c.body.includes(marker)
+              );
+              const activeBody = `${marker}\nPull request #${pr.number} is linked to this issue (\`in-progress\`).`;
+
+              if (statusComment) {
+                if (statusComment.body !== activeBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: statusComment.id,
+                    body: activeBody,
+                  });
+                  core.info(`Updated linked-PR status comment on issue #${issueNumber}.`);
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  body: activeBody,
+                });
+                core.info(`Created linked-PR status comment on issue #${issueNumber}.`);
+              }
             }

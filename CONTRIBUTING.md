@@ -185,6 +185,7 @@ Technical builds alone are not sufficient for merge readiness. Every pull reques
 ## 7. Pull Request Expectations
 
 - **PR Template:** Follow [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) and complete every technical and human-centric checklist item.
+- **Issue Linkage & Automated Triage Transitions:** Cite tracked issues in the PR description using `Closes #N`, `Fixes #N`, or `Resolves #N` (outside HTML comments and code fences). On ready-for-review same-repo PRs, automation removes `needs-triage`, applies `in-progress`, and maintains one status notice on each linked issue; closing an unmerged PR removes `in-progress` and restores `needs-triage` unless a priority or terminal label is set.
 - **Title & Description:** Provide a clear, descriptive PR title (at least 5 characters, no `WIP`/`TODO` prefix on ready-for-review PRs) and a non-empty description summarizing what changed and how it was verified.
 - **Truthful Documentation:** Update `README.md`, `docs/`, and the affected `crates/*/README.md` whenever public APIs, Cargo features, CLI flags, or workspace dependencies change. Always distinguish implemented behavior on `main` from planned Phase 3–6 work.
 - **CI Checks:** Ensure all required workflows in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) and [`.github/workflows/docs.yml`](./.github/workflows/docs.yml) pass cleanly. See [`docs/github-automation.md`](./docs/github-automation.md) for details on automated labeling and merge checks.

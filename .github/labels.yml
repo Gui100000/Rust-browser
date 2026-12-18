@@ -139,6 +139,14 @@
   color: "ededed"
   description: "Newly opened or reopened issue awaiting initial triage"
 
+- name: "needs-info"
+  color: "d4c5f9"
+  description: "Additional reproduction steps, logs, or context requested from the reporter"
+
+- name: "in-progress"
+  color: "10b981"
+  description: "A linked pull request is actively addressing this issue"
+
 - name: "compatibility"
   color: "f59e0b"
   description: "Website rendering, CSS/JS/TLS, or cross-platform compatibility issue"

@@ -41,12 +41,14 @@ jobs:
 
             const desired = new Set();
 
-            // Apply needs-triage unless a priority or terminal triage label is already assigned.
+            // Apply needs-triage unless a priority, active-triage, or terminal label is already assigned.
             const alreadyTriaged =
               existingLabels.has("priority:critical") ||
               existingLabels.has("priority:high") ||
               existingLabels.has("priority:medium") ||
               existingLabels.has("priority:low") ||
+              existingLabels.has("in-progress") ||
+              existingLabels.has("needs-info") ||
               existingLabels.has("duplicate") ||
               existingLabels.has("invalid") ||
               existingLabels.has("wontfix");
@@ -288,3 +290,119 @@ jobs:
               issue_number: issue.number,
               labels: toAdd,
             });
+
+      - name: Suggest potential duplicate issues on newly opened issues
+        if: github.event.action == 'opened'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const issue = context.payload.issue;
+            if (!issue || context.payload.action !== "opened") {
+              core.info("Not a newly opened issue; skipping duplicate-similarity search.");
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const marker = "<!-- duplicate-similarity-hint -->";
+
+            const stopWords = new Set([
+              "the", "and", "for", "with", "that", "this", "from", "into",
+              "when", "does", "not", "are", "was", "were", "has", "have",
+              "had", "can", "will", "its", "our", "your", "but", "after",
+              "before", "over", "under", "about", "more", "also", "only",
+              "very", "some", "such", "than", "then", "them", "they", "what",
+              "which", "where", "while", "should", "would", "could", "been",
+              "being", "each", "other", "there", "their", "these", "those",
+            ]);
+
+            const rawTitle = String(issue.title || "");
+            const strippedTitle = rawTitle.replace(
+              /^\s*(?:\[(?:bug|feature|compat|compatibility|regression)\]\s*:?\s*)+/i,
+              ""
+            );
+            const cleanedTitle = strippedTitle.replace(/[^\p{L}\p{N}\s]+/gu, " ");
+            const seenTerms = new Set();
+            const terms = [];
+            for (const token of cleanedTitle.split(/\s+/)) {
+              const lower = token.toLowerCase();
+              if (lower.length < 3 || stopWords.has(lower) || seenTerms.has(lower)) {
+                continue;
+              }
+              seenTerms.add(lower);
+              terms.push(lower);
+              if (terms.length >= 6) {
+                break;
+              }
+            }
+
+            if (terms.length < 2) {
+              core.info(`Insufficient title keywords (${terms.length}) on issue #${issue.number}; skipping duplicate search.`);
+              return;
+            }
+
+            const query = `repo:${owner}/${repo} is:issue ${terms.join(" ")}`;
+            let searchItems = [];
+            try {
+              const response = await github.rest.search.issuesAndPullRequests({
+                q: query,
+                per_page: 10,
+              });
+              searchItems = Array.isArray(response.data?.items) ? response.data.items : [];
+            } catch (err) {
+              if (err.status === 403 || err.status === 422 || err.status === 429) {
+                core.warning(
+                  `Duplicate-similarity search skipped for issue #${issue.number} due to GitHub Search API status ${err.status}: ${err.message}`
+                );
+                return;
+              }
+              throw err;
+            }
+
+            const candidates = searchItems
+              .filter((item) => item && item.number !== issue.number && !item.pull_request)
+              .slice(0, 3);
+
+            if (candidates.length === 0) {
+              core.info(`No similar issues found for issue #${issue.number}.`);
+              return;
+            }
+
+            const existingComments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner,
+                repo,
+                issue_number: issue.number,
+                per_page: 100,
+              }
+            );
+            if (existingComments.some((c) => typeof c.body === "string" && c.body.includes(marker))) {
+              core.info(`Duplicate-similarity hint already exists on issue #${issue.number}; skipping.`);
+              return;
+            }
+
+            const lines = candidates.map((item) => {
+              const safeTitle = String(item.title || "").replace(/\s+/g, " ").trim();
+              const state = String(item.state || "open");
+              return `- #${item.number} — ${safeTitle} (${state})`;
+            });
+
+            const commentBody = [
+              marker,
+              "### Potential Duplicate / Related Issues",
+              "",
+              "Thanks for opening this issue! Before triage begins, please check whether one of these existing reports already covers it:",
+              "",
+              ...lines,
+              "",
+              "If this is a duplicate, feel free to close this issue and add your details to the existing thread.",
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issue.number,
+              body: commentBody,
+            });
+            core.info(`Posted duplicate-similarity hint with ${candidates.length} candidate(s) on issue #${issue.number}.`);

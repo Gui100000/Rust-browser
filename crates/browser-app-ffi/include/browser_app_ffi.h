@@ -106,6 +106,8 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_FFI_ERR_SERIALIZATION      ((int32_t)6)
 #define BROWSER_APP_FFI_ERR_INTERNAL           ((int32_t)7)
 #define BROWSER_APP_FFI_ERR_NAVIGATION_FAILED  ((int32_t)8)
+#define BROWSER_APP_FFI_ERR_POLICY_DENIED      ((int32_t)9)
+#define BROWSER_APP_FFI_ERR_FEATURE_DISABLED   ((int32_t)10)
 #define BROWSER_APP_FFI_ERR_PANIC              ((int32_t)255)
 
 /**
@@ -129,6 +131,29 @@ int32_t browser_app_create(
  * Destroys a BrowserAppHandle allocated by browser_app_create().
  */
 int32_t browser_app_destroy(BrowserAppHandle *handle);
+
+/**
+ * Explicitly opts a BrowserAppHandle into experimental Pure-Rust TLS
+ * (rustls-rustcrypto) on non-production builds compiled with the `net` feature.
+ *
+ * Fail-closed under ADR 0005:
+ * - Returns BROWSER_APP_FFI_ERR_NULL_POINTER if handle is NULL.
+ * - Returns BROWSER_APP_FFI_ERR_INVALID_ARGUMENT if
+ *   explicit_non_production_opt_in is neither 0 nor 1.
+ * - Returns BROWSER_APP_FFI_ERR_POLICY_DENIED if
+ *   explicit_non_production_opt_in is 0 or if this binary was built for the
+ *   production release channel (records a denied AuditRecord and keeps
+ *   PureRustOfflineDefault active).
+ * - Returns BROWSER_APP_FFI_ERR_FEATURE_DISABLED if the `net` feature is not
+ *   compiled into this binary (records a denied AuditRecord).
+ * - Returns BROWSER_APP_FFI_OK on success (attaches PureRustHttpFetcher,
+ *   activates PureRustRustCryptoExperimental, and records an allowed
+ *   AuditRecord).
+ */
+int32_t browser_app_enable_experimental_tls(
+    BrowserAppHandle *handle,
+    uint32_t explicit_non_production_opt_in
+);
 
 /**
  * Hot-swaps the execution mode (BROWSER_APP_MODE_HEADLESS or

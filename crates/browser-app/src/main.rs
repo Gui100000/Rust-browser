@@ -41,9 +41,9 @@ use std::sync::Arc;
 
 use agent_mcp::JsonRpcFraming;
 use browser_app::{
-    AppHostTarget, BrowserApp, default_cdp_server_config, default_mcp_http_config,
-    default_mcp_stdio_config, parse_loopback_socket_addr, parse_mcp_framing,
-    parse_remote_debugging_port, parse_transport_trust_ceiling,
+    AppHostTarget, BrowserApp, TlsProviderProfile, default_cdp_server_config,
+    default_mcp_http_config, default_mcp_stdio_config, parse_loopback_socket_addr,
+    parse_mcp_framing, parse_remote_debugging_port, parse_transport_trust_ceiling,
 };
 use browser_core::{BrowserConfig, ExecutionMode, TrustLevel, ViewportSize};
 use browser_ui::LayoutMode;
@@ -61,6 +61,7 @@ Options:
   --gui                              Launch in desktop GUI mode (default; requires --features gui-wgpu)
   --headless                         Launch in Headless Grounding mode
   --offline                          Disable live HTTP/HTTPS fetching and use offline fallback pages
+  --experimental-pure-rust-tls       Opt into experimental Pure-Rust TLS (rustls-rustcrypto) on non-production builds (requires net)
   --dry-run                          Initialize BrowserApp without entering GUI or transport server loops
   --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, and audit.redb (requires persistence)
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (combinable with --gui, --mcp-http, and --remote-debugging-port)
@@ -100,6 +101,14 @@ const fn format_layout_mode(mode: LayoutMode) -> &'static str {
     }
 }
 
+const fn format_tls_profile(profile: TlsProviderProfile) -> &'static str {
+    match profile {
+        TlsProviderProfile::PureRustOfflineDefault => "PureRustOfflineDefault",
+        TlsProviderProfile::PureRustRustCryptoExperimental => "PureRustRustCryptoExperimental",
+        TlsProviderProfile::AuditedPostQuantumExternal => "AuditedPostQuantumExternal",
+    }
+}
+
 fn emit_status_line(use_stderr: bool, line: &str) {
     if use_stderr {
         eprintln!("{line}");
@@ -114,6 +123,7 @@ struct CliOptions {
     mode: ExecutionMode,
     mode_explicit: bool,
     offline: bool,
+    experimental_pure_rust_tls: bool,
     dry_run: bool,
     show_help: bool,
     show_version: bool,
@@ -140,6 +150,7 @@ impl CliOptions {
         let mut mode = ExecutionMode::Gui;
         let mut mode_explicit = false;
         let mut offline = false;
+        let mut experimental_pure_rust_tls = false;
         let mut dry_run = false;
         let mut show_help = false;
         let mut show_version = false;
@@ -197,6 +208,7 @@ impl CliOptions {
                     mode_explicit = true;
                 }
                 "--offline" => offline = true,
+                "--experimental-pure-rust-tls" => experimental_pure_rust_tls = true,
                 "--dry-run" => dry_run = true,
                 "--help" | "-h" => show_help = true,
                 "--version" | "-V" => show_version = true,
@@ -276,6 +288,13 @@ impl CliOptions {
             }
         }
 
+        if offline && experimental_pure_rust_tls {
+            return Err(
+                "--experimental-pure-rust-tls cannot be combined with --offline; choose either offline mode or explicit experimental TLS opt-in on a non-production build"
+                    .to_owned(),
+            );
+        }
+
         if js_worker && (mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some()) {
             return Err(
                 "--js-worker cannot be combined with --mcp-stdio, --mcp-http, or --remote-debugging-port"
@@ -292,6 +311,7 @@ impl CliOptions {
             mode,
             mode_explicit,
             offline,
+            experimental_pure_rust_tls,
             dry_run,
             show_help,
             show_version,
@@ -398,6 +418,7 @@ fn run_with_options(
         return match updater::handle_cli_update_command(
             options.apply_update,
             options.update_channel,
+            options.experimental_pure_rust_tls,
         ) {
             Ok(message) => {
                 println!("{message}");
@@ -527,7 +548,6 @@ fn run_with_options(
     if let Some(path) = config_path {
         app = app.with_config_path(path);
     }
-    let app = configure_http_fetcher(app, options.offline);
     #[cfg(feature = "persistence")]
     let (configured_subsystems, migrated_store_backups) =
         browser_core::persistence::capture_migration_backups(|| {
@@ -564,6 +584,14 @@ fn run_with_options(
             return ExitCode::FAILURE;
         }
     };
+    let app = match configure_http_fetcher(app, options.offline, options.experimental_pure_rust_tls)
+    {
+        Ok(configured) => configured,
+        Err(err) => {
+            eprintln!("Rust-browser TLS policy error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
         Ok(configured) => configured,
         Err(err) => {
@@ -580,12 +608,13 @@ fn run_with_options(
         emit_status_line(
             true,
             &format!(
-                "Rust-browser MCP stdio initialized | host={} mode={} framing={:?} tabs={} desktop_profiles={} handoff=\"{}\"",
+                "Rust-browser MCP stdio initialized | host={} mode={} framing={:?} tabs={} desktop_profiles={} tls={} handoff=\"{}\"",
                 format_host_target(summary.host_target),
                 format_execution_mode(summary.execution_mode),
                 options.mcp_framing,
                 summary.active_tab_count,
                 summary.desktop_profiles_enabled,
+                format_tls_profile(summary.tls_provider_profile),
                 summary.handoff_badge,
             ),
         );
@@ -602,12 +631,13 @@ fn run_with_options(
         emit_status_line(
             use_stderr,
             &format!(
-                "Rust-browser live loopback transports initialized | host={} mode={} mcp_http=\"{}\" cdp=\"{}\" tabs={} handoff=\"{}\"",
+                "Rust-browser live loopback transports initialized | host={} mode={} mcp_http=\"{}\" cdp=\"{}\" tabs={} tls={} handoff=\"{}\"",
                 format_host_target(summary.host_target),
                 format_execution_mode(summary.execution_mode),
                 mcp_http_label,
                 cdp_label,
                 summary.active_tab_count,
+                format_tls_profile(summary.tls_provider_profile),
                 summary.handoff_badge,
             ),
         );
@@ -616,12 +646,13 @@ fn run_with_options(
         emit_status_line(
             false,
             &format!(
-                "Rust-browser initialized | host={} mode={} layout=\"{}\" tabs={} desktop_profiles={} handoff=\"{}\"",
+                "Rust-browser initialized | host={} mode={} layout=\"{}\" tabs={} desktop_profiles={} tls={} handoff=\"{}\"",
                 format_host_target(summary.host_target),
                 format_execution_mode(summary.execution_mode),
                 format_layout_mode(summary.layout_mode),
                 summary.active_tab_count,
                 summary.desktop_profiles_enabled,
+                format_tls_profile(summary.tls_provider_profile),
                 summary.handoff_badge,
             ),
         );
@@ -840,6 +871,7 @@ mod tests {
                 mode: ExecutionMode::Gui,
                 mode_explicit: false,
                 offline: false,
+                experimental_pure_rust_tls: false,
                 dry_run: false,
                 show_help: false,
                 show_version: false,
@@ -959,6 +991,7 @@ mod tests {
                 mode: ExecutionMode::Headless,
                 mode_explicit: true,
                 offline: false,
+                experimental_pure_rust_tls: false,
                 dry_run: false,
                 show_help: false,
                 show_version: false,
@@ -985,6 +1018,7 @@ mod tests {
                 mode: ExecutionMode::Gui,
                 mode_explicit: true,
                 offline: false,
+                experimental_pure_rust_tls: false,
                 dry_run: false,
                 show_help: false,
                 show_version: false,
@@ -1011,6 +1045,7 @@ mod tests {
                 mode: ExecutionMode::Headless,
                 mode_explicit: true,
                 offline: false,
+                experimental_pure_rust_tls: false,
                 dry_run: true,
                 show_help: false,
                 show_version: false,
@@ -1089,6 +1124,7 @@ mod tests {
                 mode: ExecutionMode::Headless,
                 mode_explicit: true,
                 offline: false,
+                experimental_pure_rust_tls: false,
                 dry_run: true,
                 show_help: false,
                 show_version: false,
@@ -1233,10 +1269,23 @@ mod tests {
 
     #[test]
     fn cli_offline_flag_and_http_fetcher_wiring_respect_net_feature() {
+        use browser_app::TlsBuildChannel;
+
         let offline_opts = CliOptions::from_args(["--offline", "--dry-run"])
             .expect("--offline should parse cleanly");
         assert!(offline_opts.offline);
+        assert!(!offline_opts.experimental_pure_rust_tls);
         assert!(CLI_USAGE.contains("--offline"));
+        assert!(CLI_USAGE.contains("--experimental-pure-rust-tls"));
+
+        let exp_opts = CliOptions::from_args(["--experimental-pure-rust-tls", "--dry-run"])
+            .expect("--experimental-pure-rust-tls should parse cleanly");
+        assert!(exp_opts.experimental_pure_rust_tls);
+        assert!(!exp_opts.offline);
+
+        let conflict_err = CliOptions::from_args(["--offline", "--experimental-pure-rust-tls"])
+            .expect_err("--offline and --experimental-pure-rust-tls must conflict");
+        assert!(conflict_err.contains("--experimental-pure-rust-tls"));
 
         let viewport = ViewportSize::new(1440, 900, 1.0);
         let config = BrowserConfig {
@@ -1247,26 +1296,69 @@ mod tests {
         let offline_app = configure_http_fetcher(
             BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport),
             true,
-        );
+            false,
+        )
+        .expect("--offline should succeed");
         assert!(
             !offline_app.has_http_fetcher(),
             "--offline must keep HttpFetcher detached"
         );
+        assert_eq!(
+            offline_app.tls_provider_profile(),
+            TlsProviderProfile::PureRustOfflineDefault
+        );
 
+        // Default startup (no --experimental-pure-rust-tls) stays offline even with `--features net`.
         let default_app = configure_http_fetcher(
-            BrowserApp::new(AppHostTarget::Desktop, config, viewport),
+            BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport),
             false,
-        );
-        #[cfg(feature = "net")]
-        assert!(
-            default_app.has_http_fetcher(),
-            "live PureRustHttpFetcher must be wired when `net` feature is enabled"
-        );
-        #[cfg(not(feature = "net"))]
+            false,
+        )
+        .expect("default startup must stay offline without error");
         assert!(
             !default_app.has_http_fetcher(),
-            "HttpFetcher remains detached when `net` feature is disabled"
+            "default startup must keep HttpFetcher detached even when `net` feature is enabled"
         );
+        assert_eq!(
+            default_app.tls_provider_profile(),
+            TlsProviderProfile::PureRustOfflineDefault
+        );
+
+        // Production build rejects --experimental-pure-rust-tls fail-closed.
+        let prod_err = configure_http_fetcher(
+            BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport)
+                .with_tls_build_channel(TlsBuildChannel::Production),
+            false,
+            true,
+        )
+        .err()
+        .expect("production build must reject --experimental-pure-rust-tls");
+        assert!(prod_err.contains("ADR 0005"));
+
+        // Non-production build with explicit --experimental-pure-rust-tls attaches fetcher iff `net` is compiled.
+        let opt_in_res = configure_http_fetcher(
+            BrowserApp::new(AppHostTarget::Desktop, config, viewport)
+                .with_tls_build_channel(TlsBuildChannel::NonProduction),
+            false,
+            true,
+        );
+        #[cfg(feature = "net")]
+        {
+            let opt_in_app = opt_in_res
+                .expect("non-production --experimental-pure-rust-tls should attach fetcher");
+            assert!(opt_in_app.has_http_fetcher());
+            assert_eq!(
+                opt_in_app.tls_provider_profile(),
+                TlsProviderProfile::PureRustRustCryptoExperimental
+            );
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            let err = opt_in_res
+                .err()
+                .expect("--experimental-pure-rust-tls must fail closed when `net` is disabled");
+            assert!(err.contains("without the 'net'"));
+        }
     }
 
     #[cfg(all(

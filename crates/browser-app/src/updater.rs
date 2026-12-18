@@ -17,6 +17,10 @@ use std::time::Duration;
 use browser_core::{VerifiedUpdate, verify_reader_sha256};
 
 #[cfg(all(feature = "updater", feature = "net"))]
+use browser_app::{
+    ExperimentalTlsOptIn, TlsBuildChannel, TlsProviderProfile, evaluate_live_tls_guard,
+};
+#[cfg(all(feature = "updater", feature = "net"))]
 use browser_core::{
     UpdateChannel, UpdateCheckOutcome, UpdateKeyRing, checked_current_utc_timestamp_ms,
     parse_and_verify_manifest, validate_https_update_url,
@@ -242,12 +246,18 @@ struct UpdaterHttpFetcher {
 
 #[cfg(all(feature = "updater", feature = "net"))]
 impl UpdaterHttpFetcher {
-    fn new() -> Self {
-        Self {
+    fn try_new(experimental_tls_opt_in: bool) -> Result<Self, String> {
+        let opt_in = ExperimentalTlsOptIn::new(
+            TlsProviderProfile::PureRustRustCryptoExperimental,
+            experimental_tls_opt_in,
+        );
+        evaluate_live_tls_guard(TlsBuildChannel::current(), opt_in)
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
             manifest: build_updater_http_fetcher_with_limits(updater_manifest_http_limits()),
             signature: build_updater_http_fetcher_with_limits(updater_signature_http_limits()),
             artifact: build_updater_http_fetcher(),
-        }
+        })
     }
 
     fn select_fetcher(
@@ -372,11 +382,15 @@ pub(crate) fn download_verified_artifact_with_fetcher(
     Ok(artifact_resp.body)
 }
 
-/// Checks for an update against the remote signed manifest over Pure-Rust HTTPS.
+/// Checks for an update against the remote signed manifest over Pure-Rust HTTPS after enforcing
+/// the ADR 0005 fail-closed runtime TLS guard.
 #[cfg(all(feature = "updater", feature = "net"))]
-pub fn check_remote_update(channel: CliUpdateChannel) -> Result<UpdateCheckOutcome, String> {
+pub fn check_remote_update(
+    channel: CliUpdateChannel,
+    experimental_tls_opt_in: bool,
+) -> Result<UpdateCheckOutcome, String> {
+    let fetcher = UpdaterHttpFetcher::try_new(experimental_tls_opt_in)?;
     let key_ring = UpdateKeyRing::default_pinned().map_err(|err| err.to_string())?;
-    let fetcher = UpdaterHttpFetcher::new();
     check_remote_update_with_fetcher(channel, &fetcher, &key_ring)
 }
 
@@ -418,13 +432,16 @@ pub fn apply_remote_update_with_fetcher(
 }
 
 /// Downloads, cryptographically verifies, stages, and atomically swaps the current desktop
-/// binary using a verified update descriptor.
+/// binary using a verified update descriptor after enforcing the ADR 0005 runtime TLS guard.
 #[cfg(all(feature = "updater", feature = "net"))]
-pub fn apply_remote_update(channel: CliUpdateChannel) -> Result<String, String> {
+pub fn apply_remote_update(
+    channel: CliUpdateChannel,
+    experimental_tls_opt_in: bool,
+) -> Result<String, String> {
+    let fetcher = UpdaterHttpFetcher::try_new(experimental_tls_opt_in)?;
     let key_ring = UpdateKeyRing::default_pinned().map_err(|err| err.to_string())?;
     let current_exe = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable path: {err}"))?;
-    let fetcher = UpdaterHttpFetcher::new();
     apply_remote_update_with_fetcher(channel, &current_exe, &fetcher, &key_ring)
 }
 
@@ -1557,13 +1574,17 @@ pub fn handle_cli_rollback_command() -> Result<String, String> {
 }
 
 /// Entrypoint for `--check-update` and `--apply-update` CLI commands.
-pub fn handle_cli_update_command(apply: bool, channel: CliUpdateChannel) -> Result<String, String> {
+pub fn handle_cli_update_command(
+    apply: bool,
+    channel: CliUpdateChannel,
+    experimental_tls_opt_in: bool,
+) -> Result<String, String> {
     #[cfg(all(feature = "updater", feature = "net"))]
     {
         if apply {
-            apply_remote_update(channel)
+            apply_remote_update(channel, experimental_tls_opt_in)
         } else {
-            match check_remote_update(channel)? {
+            match check_remote_update(channel, experimental_tls_opt_in)? {
                 UpdateCheckOutcome::UpToDate {
                     current_version,
                     key_id,
@@ -1590,7 +1611,7 @@ pub fn handle_cli_update_command(apply: bool, channel: CliUpdateChannel) -> Resu
         } else {
             "--check-update"
         };
-        let _ = channel;
+        let _ = (channel, experimental_tls_opt_in);
         Err(format!(
             "{flag} requires both the `updater` and `net` Cargo features; rebuild with: cargo build -p browser-app --features \"updater,net\""
         ))

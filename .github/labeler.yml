@@ -65,3 +65,8 @@ dependencies:
           - "Cargo.lock"
           - "deny.toml"
           - "crates/**/Cargo.toml"
+
+codespaces:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".devcontainer/**"

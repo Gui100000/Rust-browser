@@ -249,6 +249,19 @@ impl UpdaterHttpFetcher {
             artifact: build_updater_http_fetcher(),
         }
     }
+
+    fn select_fetcher(
+        &self,
+        request: &web_engine::HttpRequest,
+    ) -> &web_engine::PureRustHttpFetcher {
+        if request.url.ends_with(".sig") {
+            &self.signature
+        } else if request.url.ends_with(".json") {
+            &self.manifest
+        } else {
+            &self.artifact
+        }
+    }
 }
 
 #[cfg(all(feature = "updater", feature = "net"))]
@@ -257,13 +270,16 @@ impl web_engine::HttpFetcher for UpdaterHttpFetcher {
         &self,
         request: &web_engine::HttpRequest,
     ) -> Result<web_engine::HttpResponse, web_engine::HttpFetchError> {
-        if request.url.ends_with(".sig") {
-            self.signature.fetch(request)
-        } else if request.url.ends_with(".json") {
-            self.manifest.fetch(request)
-        } else {
-            self.artifact.fetch(request)
-        }
+        self.select_fetcher(request).fetch(request)
+    }
+
+    fn fetch_cancellable(
+        &self,
+        request: &web_engine::HttpRequest,
+        cancellation: &web_engine::net::FetchCancellation,
+    ) -> Result<web_engine::HttpResponse, web_engine::HttpFetchError> {
+        self.select_fetcher(request)
+            .fetch_cancellable(request, cancellation)
     }
 }
 
@@ -2578,5 +2594,106 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "updater", feature = "net"))]
+    #[test]
+    fn updater_http_fetcher_forwards_midflight_cancellation_across_all_routes() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+        use web_engine::HttpFetcher;
+        use web_engine::net::FetchCancellation;
+
+        let loopback_policy = web_engine::EngineNavigationPolicy {
+            allowed_schemes: vec!["http".to_owned()],
+            allow_about_blank: false,
+            block_private_networks: false,
+            block_https_downgrades: false,
+            https_only: false,
+            allowed_file_roots: Vec::new(),
+        };
+        let make_fetcher = |limits| {
+            web_engine::PureRustHttpFetcher::new()
+                .with_navigation_policy(loopback_policy.clone())
+                .with_limits(limits)
+        };
+        let updater_fetcher = UpdaterHttpFetcher {
+            manifest: make_fetcher(updater_manifest_http_limits()),
+            signature: make_fetcher(updater_signature_http_limits()),
+            artifact: make_fetcher(updater_http_limits()),
+        };
+
+        // Verify shared helper routes `.sig`, `.json`, and artifact URLs to their dedicated fetchers.
+        assert!(std::ptr::eq(
+            updater_fetcher.select_fetcher(&web_engine::HttpRequest::get(
+                "https://updates.example.com/manifest.json.sig",
+            )),
+            &updater_fetcher.signature,
+        ));
+        assert!(std::ptr::eq(
+            updater_fetcher.select_fetcher(&web_engine::HttpRequest::get(
+                "https://updates.example.com/manifest.json",
+            )),
+            &updater_fetcher.manifest,
+        ));
+        assert!(std::ptr::eq(
+            updater_fetcher.select_fetcher(&web_engine::HttpRequest::get(
+                "https://updates.example.com/browser-app.bin",
+            )),
+            &updater_fetcher.artifact,
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().expect("accept");
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let _ = arrived_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            }
+        });
+
+        let routes = ["/manifest.json.sig", "/manifest.json", "/browser-app.bin"];
+        for path in routes {
+            let cancel = FetchCancellation::new();
+            let cancel_trigger = cancel.clone();
+            let url = format!("http://127.0.0.1:{}{path}", addr.port());
+
+            let req_result = thread::scope(|scope| {
+                let fetch_handle = scope.spawn(|| {
+                    updater_fetcher.fetch_cancellable(&web_engine::HttpRequest::get(&url), &cancel)
+                });
+                arrived_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("server accepted updater request");
+                cancel_trigger.cancel();
+                let res = fetch_handle.join().expect("fetch thread");
+                let _ = release_tx.send(());
+                res
+            });
+
+            let err = req_result
+                .expect_err("mid-flight cancel through UpdaterHttpFetcher must abort request");
+            assert!(
+                matches!(err, web_engine::HttpFetchError::Cancelled { .. }),
+                "expected HttpFetchError::Cancelled for {path}, got {err:?}"
+            );
+        }
+
+        server.join().expect("server thread");
     }
 }

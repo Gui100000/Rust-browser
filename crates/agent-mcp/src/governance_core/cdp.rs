@@ -253,6 +253,7 @@ impl GovernanceCore {
         can_emit: bool,
         current_url: String,
         current_graph: SemanticGraph,
+        stability_hash: u64,
         actor: &ActorIdentity,
         trust: TrustLevel,
         correlation_id: Option<&str>,
@@ -288,7 +289,6 @@ impl GovernanceCore {
                 trigger_handoff,
             };
         }
-        let stability_hash = current_graph.stability_root_hash();
         if let GateOutcome::Reject {
             error,
             trigger_handoff,

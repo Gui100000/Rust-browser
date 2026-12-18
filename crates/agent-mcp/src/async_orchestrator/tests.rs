@@ -762,3 +762,263 @@ fn grounding_runs_document_normalizer_with_zero_orchestrator_locks_held() {
     assert!(r1.normalized_bundle.is_some());
     assert!(r2.normalized_bundle.is_some());
 }
+
+struct RecordingBreakerHook {
+    trips: Arc<std::sync::Mutex<Vec<(TabId, u32, u64)>>>,
+}
+
+impl browser_core::LifecycleHook for RecordingBreakerHook {
+    fn name(&self) -> &'static str {
+        "recording-breaker"
+    }
+
+    fn on_event(&self, event: &browser_core::LifecycleEvent) -> browser_core::HookDecision {
+        if let browser_core::LifecycleEvent::OnCircuitBreakerTrip {
+            tab_id,
+            consecutive_repeats,
+            root_hash,
+        } = *event
+            && let Ok(mut guard) = self.trips.lock()
+        {
+            guard.push((tab_id, consecutive_repeats, root_hash));
+        }
+        browser_core::HookDecision::Continue
+    }
+}
+
+#[test]
+fn sync_and_async_circuit_breaker_rollback_and_hook_parity_across_navigate_cdp_and_ground() {
+    use crate::{CdpBridge, GroundingEndpoint, McpServerInterface, SharedStateOrchestrator};
+    use browser_core::AgentConfig;
+    use web_engine::MockWebEngine;
+
+    let cfg = AgentConfig {
+        circuit_breaker_max_repeats: 2,
+        ..AgentConfig::default()
+    };
+
+    let checkpoint_summary = |cps: &[crate::ActionCheckpoint]| -> Vec<(String, u64)> {
+        cps.iter()
+            .map(|cp| (cp.url.clone(), cp.semantic_root_hash))
+            .collect()
+    };
+    let assert_checkpoint_parity =
+        |sync_cps: &[crate::ActionCheckpoint],
+         async_cps: &[crate::ActionCheckpoint],
+         expected_stability_hash: u64| {
+            assert_eq!(sync_cps.len(), 2);
+            assert_eq!(checkpoint_summary(sync_cps), checkpoint_summary(async_cps));
+            assert_eq!(
+                sync_cps[1].pre_action_snapshot.stability_root_hash,
+                expected_stability_hash
+            );
+            assert_eq!(
+                async_cps[1].pre_action_snapshot.stability_root_hash,
+                expected_stability_hash
+            );
+        };
+
+    // 1. MCP navigate parity.
+    let sync_nav_trips = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut sync_nav = SharedStateOrchestrator::with_config(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+        cfg.clone(),
+    );
+    sync_nav.register_hook(RecordingBreakerHook {
+        trips: Arc::clone(&sync_nav_trips),
+    });
+    sync_nav.register_tab(TabId(1));
+
+    let async_nav_trips = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let async_nav =
+        AsyncSharedStateOrchestrator::with_config(AsyncMockWebEngineFactory::new(), cfg.clone());
+    async_nav.register_hook(RecordingBreakerHook {
+        trips: Arc::clone(&async_nav_trips),
+    });
+    async_nav
+        .register_tab(TabId(1), StoragePartitionId("p1".to_owned()))
+        .expect("async nav tab");
+
+    for _ in 0..2 {
+        assert!(
+            sync_nav
+                .handle_tool_call(
+                    McpToolCall::navigate("https://repeat.example.org", TrustLevel::UserDirect)
+                        .with_tab_id(TabId(1)),
+                )
+                .is_ok()
+        );
+        assert!(
+            poll_ready(
+                async_nav.handle_tool_call(
+                    McpToolCall::navigate("https://repeat.example.org", TrustLevel::UserDirect)
+                        .with_tab_id(TabId(1)),
+                ),
+            )
+            .is_ok()
+        );
+    }
+    let sync_err = sync_nav
+        .handle_tool_call(
+            McpToolCall::navigate("https://repeat.example.org", TrustLevel::UserDirect)
+                .with_tab_id(TabId(1)),
+        )
+        .expect_err("sync nav trips breaker");
+    let async_err = poll_ready(
+        async_nav.handle_tool_call(
+            McpToolCall::navigate("https://repeat.example.org", TrustLevel::UserDirect)
+                .with_tab_id(TabId(1)),
+        ),
+    )
+    .expect_err("async nav trips breaker");
+    assert!(matches!(sync_err, AgentError::CircuitBreakerTripped));
+    assert!(matches!(async_err, AgentError::CircuitBreakerTripped));
+    assert_eq!(
+        *sync_nav_trips.lock().expect("sync nav trips"),
+        *async_nav_trips.lock().expect("async nav trips")
+    );
+    assert_eq!(sync_nav_trips.lock().expect("sync nav trips").len(), 1);
+    let nav_trip_hash = sync_nav_trips.lock().expect("sync nav trips")[0].2;
+    assert_checkpoint_parity(
+        &sync_nav
+            .list_action_checkpoints(TabId(1))
+            .expect("sync nav cps"),
+        &async_nav
+            .resolve_session(Some(TabId(1)))
+            .expect("async nav session")
+            .action_checkpoints(),
+        nav_trip_hash,
+    );
+
+    // 2. CDP Page.navigate + Page.reload parity.
+    let sync_cdp_trips = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut sync_cdp = SharedStateOrchestrator::with_config(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+        cfg.clone(),
+    );
+    sync_cdp.register_hook(RecordingBreakerHook {
+        trips: Arc::clone(&sync_cdp_trips),
+    });
+    sync_cdp.register_tab(TabId(1));
+
+    let async_cdp_trips = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let async_cdp =
+        AsyncSharedStateOrchestrator::with_config(AsyncMockWebEngineFactory::new(), cfg.clone());
+    async_cdp.register_hook(RecordingBreakerHook {
+        trips: Arc::clone(&async_cdp_trips),
+    });
+    async_cdp
+        .register_tab(TabId(1), StoragePartitionId("p1".to_owned()))
+        .expect("async cdp tab");
+
+    let nav_cmd = CdpCommand {
+        id: 1,
+        method: "Page.navigate".to_owned(),
+        params: serde_json::json!({ "url": "https://cdp-repeat.example.org" }),
+        trust: TrustLevel::UserDirect,
+        actor: None,
+        correlation_id: None,
+        tab_id: Some(TabId(1)),
+    };
+    let reload_cmd = CdpCommand {
+        id: 2,
+        method: "Page.reload".to_owned(),
+        params: serde_json::json!({}),
+        trust: TrustLevel::UserDirect,
+        actor: None,
+        correlation_id: None,
+        tab_id: Some(TabId(1)),
+    };
+    for _ in 0..2 {
+        assert!(sync_cdp.dispatch_cdp(nav_cmd.clone()).is_ok());
+        assert!(poll_ready(async_cdp.send_command(nav_cmd.clone())).is_ok());
+    }
+    assert!(matches!(
+        sync_cdp.dispatch_cdp(reload_cmd.clone()),
+        Err(AgentError::CircuitBreakerTripped)
+    ));
+    assert!(matches!(
+        poll_ready(async_cdp.send_command(reload_cmd)),
+        Err(AgentError::CircuitBreakerTripped)
+    ));
+    assert_eq!(
+        *sync_cdp_trips.lock().expect("sync cdp trips"),
+        *async_cdp_trips.lock().expect("async cdp trips")
+    );
+    assert_eq!(sync_cdp_trips.lock().expect("sync cdp trips").len(), 1);
+    let cdp_trip_hash = sync_cdp_trips.lock().expect("sync cdp trips")[0].2;
+    assert_checkpoint_parity(
+        &sync_cdp
+            .list_action_checkpoints(TabId(1))
+            .expect("sync cdp cps"),
+        &async_cdp
+            .resolve_session(Some(TabId(1)))
+            .expect("async cdp session")
+            .action_checkpoints(),
+        cdp_trip_hash,
+    );
+
+    // 3. Grounding parity.
+    let sync_ground_trips = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut sync_ground = SharedStateOrchestrator::with_config(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+        cfg.clone(),
+    );
+    sync_ground.register_hook(RecordingBreakerHook {
+        trips: Arc::clone(&sync_ground_trips),
+    });
+    sync_ground.register_tab(TabId(1));
+
+    let async_ground_trips = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let async_ground =
+        AsyncSharedStateOrchestrator::with_config(AsyncMockWebEngineFactory::new(), cfg);
+    async_ground.register_hook(RecordingBreakerHook {
+        trips: Arc::clone(&async_ground_trips),
+    });
+    async_ground
+        .register_tab(TabId(1), StoragePartitionId("p1".to_owned()))
+        .expect("async ground tab");
+
+    let req = GroundingRequest {
+        url: "https://ground-repeat.example.org".to_owned(),
+        tab_id: Some(TabId(1)),
+        trust: TrustLevel::UserDirect,
+        include_set_of_mark: false,
+        viewport_width: 800,
+        viewport_height: 600,
+    };
+    for _ in 0..2 {
+        assert!(sync_ground.ground(req.clone()).is_ok());
+        assert!(poll_ready(async_ground.ground(req.clone())).is_ok());
+    }
+    assert!(matches!(
+        sync_ground.ground(req.clone()),
+        Err(AgentError::CircuitBreakerTripped)
+    ));
+    assert!(matches!(
+        poll_ready(async_ground.ground(req)),
+        Err(AgentError::CircuitBreakerTripped)
+    ));
+    assert_eq!(
+        *sync_ground_trips.lock().expect("sync ground trips"),
+        *async_ground_trips.lock().expect("async ground trips")
+    );
+    assert_eq!(
+        sync_ground_trips.lock().expect("sync ground trips").len(),
+        1
+    );
+    let ground_trip_hash = sync_ground_trips.lock().expect("sync ground trips")[0].2;
+    assert_checkpoint_parity(
+        &sync_ground
+            .list_action_checkpoints(TabId(1))
+            .expect("sync ground cps"),
+        &async_ground
+            .resolve_session(Some(TabId(1)))
+            .expect("async ground session")
+            .action_checkpoints(),
+        ground_trip_hash,
+    );
+}

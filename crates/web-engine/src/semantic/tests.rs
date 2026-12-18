@@ -139,6 +139,7 @@ fn diff_preserves_ordering_cache_invalidation_and_uncached_fallback() {
         subtree_hash_cache: HashMap::new(),
         parent_links: HashMap::new(),
         dirty_nodes: BTreeSet::new(),
+        stability_root_hash_cache: OnceLock::new(),
     };
     let mut uncached_next = SemanticGraph {
         url: next.url.clone(),
@@ -152,6 +153,7 @@ fn diff_preserves_ordering_cache_invalidation_and_uncached_fallback() {
         subtree_hash_cache: HashMap::new(),
         parent_links: HashMap::new(),
         dirty_nodes: BTreeSet::new(),
+        stability_root_hash_cache: OnceLock::new(),
     };
     assert_eq!(prev, uncached_prev);
     assert_eq!(next, uncached_next);
@@ -1882,4 +1884,210 @@ fn bench_2000_node_diff_and_reconciliation() {
     println!("2000-node warm 1-diff median:   {med_warm_1:.4} ms");
     println!("2000-node dirty 1-diff median:  {med_dirty_1:.4} ms");
     println!("2000-node reconcile_owned med:  {med_reconcile:.4} ms");
+}
+
+#[test]
+fn stability_root_hash_cache_hits_and_invalidates_on_mutations() {
+    fn assert_send_sync_clone_eq<T: Send + Sync + Clone + PartialEq>() {}
+    assert_send_sync_clone_eq::<SemanticGraph>();
+
+    let mut graph = SemanticGraph::new("https://cache.example.org", "Cache Test");
+    let mut root = sample_node(1, AriaRole::Document, "Root");
+    root.children = vec![NodeId(2), NodeId(3), NodeId(4)];
+    let mut btn = sample_node(2, AriaRole::Button, "Submit");
+    btn.attributes
+        .insert("  StYlE ".to_owned(), "color: red".to_owned());
+    btn.attributes.insert(
+        "class".to_owned(),
+        "  btn   ANIMATE-pulse  primary  Transition-All  spin ".to_owned(),
+    );
+    let mut timer = sample_node(3, AriaRole::Region, "12:00:01");
+    timer
+        .attributes
+        .insert("role".to_owned(), "  TiMeR ".to_owned());
+    let mut canvas = sample_node(4, AriaRole::Generic, "Chart");
+    canvas
+        .attributes
+        .insert("tag".to_owned(), " CANVAS ".to_owned());
+
+    graph.upsert_node(btn);
+    graph.upsert_node(timer);
+    graph.upsert_node(canvas);
+    graph.upsert_node(root);
+    graph.root_id = Some(NodeId(1));
+    graph.rebuild_hash_cache();
+
+    let default_filter = VolatilityFilter::default();
+    let expected = graph.stability_root_hash_with_filter(&default_filter);
+
+    // First call populates OnceLock cache; subsequent calls and clones hit cache in O(1).
+    reset_stability_hash_compute_count();
+    assert_eq!(graph.stability_root_hash(), expected);
+    assert_eq!(stability_hash_compute_count(), 1);
+
+    assert_eq!(graph.stability_root_hash(), expected);
+    assert_eq!(stability_hash_compute_count(), 1);
+
+    let cloned = graph.clone();
+    assert_eq!(cloned.stability_root_hash(), expected);
+    assert_eq!(stability_hash_compute_count(), 1);
+
+    // Serde round-trip skips the cache field and still computes the exact hash.
+    #[cfg(feature = "js")]
+    {
+        let json = serde_json::to_string(&graph).expect("serialize graph");
+        let deserialized: SemanticGraph = serde_json::from_str(&json).expect("deserialize graph");
+        assert_eq!(deserialized, graph);
+        assert_eq!(deserialized.stability_root_hash(), expected);
+    }
+
+    // 1. upsert_node invalidates cache.
+    graph.upsert_node(sample_node(2, AriaRole::Button, "Submit Updated"));
+    reset_stability_hash_compute_count();
+    let after_upsert = graph.stability_root_hash();
+    assert_eq!(stability_hash_compute_count(), 1);
+    assert_ne!(after_upsert, expected);
+    assert_eq!(
+        after_upsert,
+        graph.stability_root_hash_with_filter(&default_filter)
+    );
+
+    // 2. mark_dirty invalidates cache.
+    graph.mark_dirty(NodeId(2));
+    reset_stability_hash_compute_count();
+    let after_mark_dirty = graph.stability_root_hash();
+    assert_eq!(stability_hash_compute_count(), 1);
+    assert_eq!(after_mark_dirty, after_upsert);
+
+    // 3. recompute_dirty_hashes invalidates cache.
+    let _ = graph.recompute_dirty_hashes();
+    reset_stability_hash_compute_count();
+    let after_recompute = graph.stability_root_hash();
+    assert_eq!(stability_hash_compute_count(), 1);
+    assert_eq!(after_recompute, after_upsert);
+
+    // 4. rebuild_hash_cache invalidates cache.
+    graph.rebuild_hash_cache();
+    reset_stability_hash_compute_count();
+    let after_rebuild = graph.stability_root_hash();
+    assert_eq!(stability_hash_compute_count(), 1);
+    assert_eq!(after_rebuild, after_upsert);
+
+    // 5. remove_node invalidates cache.
+    let _ = graph.remove_node(NodeId(2));
+    reset_stability_hash_compute_count();
+    let after_remove = graph.stability_root_hash();
+    assert_eq!(stability_hash_compute_count(), 1);
+    assert_ne!(after_remove, after_upsert);
+    assert_eq!(
+        after_remove,
+        graph.stability_root_hash_with_filter(&default_filter)
+    );
+
+    // 6. Direct mutation to `nodes` bypasses cache when `node_hashes.len() != nodes.len()`.
+    graph
+        .nodes
+        .insert(NodeId(99), sample_node(99, AriaRole::Link, "Direct"));
+    reset_stability_hash_compute_count();
+    let after_direct = graph.stability_root_hash();
+    assert_eq!(stability_hash_compute_count(), 1);
+    assert_ne!(after_direct, after_remove);
+    assert_eq!(
+        after_direct,
+        graph.stability_root_hash_with_filter(&default_filter)
+    );
+    // Repeated call while unsynced still bypasses cache.
+    let _ = graph.stability_root_hash();
+    assert_eq!(stability_hash_compute_count(), 3);
+}
+
+#[test]
+fn stability_root_hash_streaming_class_and_mixed_case_equivalence() {
+    let mut filter = VolatilityFilter::default();
+    let long_attr_lower = format!("data-{}", "x".repeat(140));
+    let long_attr_mixed = format!("  DaTa-{}  ", "X".repeat(140));
+    filter.excluded_attributes.insert(long_attr_lower);
+
+    assert!(filter.is_volatile_attribute("  STYLE  "));
+    assert!(filter.is_volatile_attribute("Data-Timestamp"));
+    assert!(filter.is_volatile_attribute(&long_attr_mixed));
+    assert!(!filter.is_volatile_attribute("data-testid"));
+
+    // Animation-only class vs no class must produce identical stability hash.
+    let mut g_anim_only = SemanticGraph::new("https://anim.example", "Anim");
+    let mut n1 = sample_node(1, AriaRole::Button, "Go");
+    n1.attributes.insert(
+        "class".to_owned(),
+        "  ANIMATE  animate-spin  Transition-Opacity  FADE-in  Pulse  BOUNCE  ".to_owned(),
+    );
+    n1.attributes
+        .insert("  NoNcE ".to_owned(), "abc123".to_owned());
+    n1.attributes
+        .insert(long_attr_mixed.clone(), "ephemeral".to_owned());
+    g_anim_only.upsert_node(n1);
+
+    let mut g_no_class = SemanticGraph::new("https://anim.example", "Anim");
+    g_no_class.upsert_node(sample_node(1, AriaRole::Button, "Go"));
+
+    assert_eq!(
+        g_anim_only.stability_root_hash_with_filter(&filter),
+        g_no_class.stability_root_hash_with_filter(&filter)
+    );
+
+    // Mixed stable + animation classes must hash identically to pre-filtered joined class string.
+    let mut g_mixed = SemanticGraph::new("https://anim.example", "Anim");
+    let mut n_mixed = sample_node(1, AriaRole::Button, "Go");
+    n_mixed.attributes.insert(
+        "CLASS".to_owned(),
+        "  card\tANIMATE-bounce  btn-primary   spin  active  ".to_owned(),
+    );
+    g_mixed.upsert_node(n_mixed);
+
+    let mut g_clean = SemanticGraph::new("https://anim.example", "Anim");
+    let mut n_clean = sample_node(1, AriaRole::Button, "Go");
+    n_clean
+        .attributes
+        .insert("CLASS".to_owned(), "card btn-primary active".to_owned());
+    g_clean.upsert_node(n_clean);
+
+    assert_eq!(
+        filter.filter_class_value("  card\tANIMATE-bounce  btn-primary   spin  active  "),
+        "card btn-primary active"
+    );
+    assert_eq!(g_mixed.stability_root_hash(), g_clean.stability_root_hash());
+    assert_eq!(
+        g_mixed.stability_root_hash(),
+        g_mixed.stability_root_hash_with_filter(&VolatilityFilter::default())
+    );
+}
+
+#[test]
+fn stability_root_hash_2000_node_cached_lookup_is_o1() {
+    let mut graph = build_wide_tree(20, 99);
+    assert_eq!(graph.nodes.len(), 2001);
+    for (idx, node) in graph.nodes.values_mut().enumerate() {
+        node.attributes
+            .insert("style".to_owned(), format!("opacity: 0.{}", idx % 10));
+        node.attributes.insert(
+            "class".to_owned(),
+            format!("item-{idx} animate-pulse transition-colors"),
+        );
+    }
+    graph.rebuild_hash_cache();
+
+    let expected = graph.stability_root_hash_with_filter(&VolatilityFilter::default());
+
+    reset_stability_hash_compute_count();
+    let first = graph.stability_root_hash();
+    assert_eq!(first, expected);
+    assert_eq!(stability_hash_compute_count(), 1);
+
+    for _ in 0..100 {
+        assert_eq!(graph.stability_root_hash(), expected);
+    }
+    assert_eq!(
+        stability_hash_compute_count(),
+        1,
+        "repeated stability_root_hash calls on a 2001-node graph must return from OnceLock in O(1)"
+    );
 }

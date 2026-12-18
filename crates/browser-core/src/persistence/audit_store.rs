@@ -470,6 +470,14 @@ impl RedbAuditSink {
     }
 
     fn append_redacted_record(&self, redacted: &mut AuditRecord) -> Result<(), AppendRecordError> {
+        self.append_redacted_record_with_cap(redacted, MAX_PERSISTED_AUDIT_ROWS)
+    }
+
+    fn append_redacted_record_with_cap(
+        &self,
+        redacted: &mut AuditRecord,
+        max_rows: usize,
+    ) -> Result<(), AppendRecordError> {
         let db = self
             .db
             .lock()
@@ -517,6 +525,26 @@ impl RedbAuditSink {
                     "failed to insert audit record: {err}"
                 )))
             })?;
+
+            // Enforce bounded FIFO ring buffer atomically within the same write transaction,
+            // also self-healing any pre-existing store seeded above `max_rows`.
+            let max_rows_u64 = u64::try_from(max_rows).unwrap_or(u64::MAX);
+            let mut row_count = records_table.len().map_err(|err| {
+                AppendRecordError::Other(CoreError::ConfigError(format!(
+                    "failed to count audit records: {err}"
+                )))
+            })?;
+            while row_count > max_rows_u64 {
+                let popped = records_table.pop_first().map_err(|err| {
+                    AppendRecordError::Other(CoreError::ConfigError(format!(
+                        "failed to evict oldest audit record: {err}"
+                    )))
+                })?;
+                if popped.is_none() {
+                    break;
+                }
+                row_count = row_count.saturating_sub(1);
+            }
 
             meta_table
                 .insert(NEXT_SEQUENCE_KEY, seq.saturating_add(1))
@@ -648,10 +676,10 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
 }
 
 fn bound_identifier(input: &str) -> String {
-    if input.len() <= FALLBACK_IDENTIFIER_MAX_BYTES {
-        return input.to_owned();
-    }
     let redacted = redact_sensitive_text(input);
+    if redacted.len() <= FALLBACK_IDENTIFIER_MAX_BYTES {
+        return redacted;
+    }
     let prefix = truncate_utf8_bytes(&redacted, FALLBACK_IDENTIFIER_MAX_BYTES);
     format!("{prefix}{FALLBACK_FIELD_SUFFIX}")
 }
@@ -1266,6 +1294,309 @@ mod tests {
             snap[1].outcome,
             AuditOutcome::Error { ref message } if message.contains("audit_records_dropped") && message.contains('3')
         ));
+
+        drop(sink);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn redb_audit_sink_fifo_ring_buffer_evicts_oldest_with_small_cap_and_preserves_sequence() {
+        let path = temp_audit_path("fifo-small-cap");
+        let _ = std::fs::remove_file(&path);
+
+        {
+            let sink = RedbAuditSink::open(&path).expect("open audit sink");
+            for idx in 1..=7_u64 {
+                let mut record = AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    AuditEventKind::Navigation,
+                    AuditOutcome::Allowed,
+                    format!("event-{idx}"),
+                )
+                .redacted();
+                sink.append_redacted_record_with_cap(&mut record, 3)
+                    .map_err(AppendRecordError::into_core_error)
+                    .expect("append with cap=3");
+            }
+
+            assert_eq!(sink.len().expect("len capped at 3"), 3);
+            assert_eq!(sink.next_sequence().expect("next seq monotonic"), 8);
+
+            let snap = sink.try_snapshot().expect("try_snapshot succeeds");
+            let seqs: Vec<u64> = snap.iter().map(|r| r.sequence).collect();
+            assert_eq!(seqs, vec![5, 6, 7]);
+            assert_eq!(snap[0].summary, "event-5");
+            assert_eq!(snap[2].summary, "event-7");
+
+            let jsonl = sink.export_jsonl().expect("export_jsonl succeeds");
+            assert_eq!(jsonl.lines().count(), 3);
+            assert!(!jsonl.contains("event-4"));
+            assert!(jsonl.contains("event-5"));
+            assert!(jsonl.contains("event-7"));
+        }
+
+        // Reopen and confirm monotonic sequence never reuses evicted sequence numbers.
+        let reopened = RedbAuditSink::open(&path).expect("reopen");
+        assert_eq!(reopened.len().expect("len after reopen"), 3);
+        assert_eq!(reopened.next_sequence().expect("next seq after reopen"), 8);
+        let mut record = AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            "event-8",
+        )
+        .redacted();
+        reopened
+            .append_redacted_record_with_cap(&mut record, 3)
+            .map_err(AppendRecordError::into_core_error)
+            .expect("append post-reopen");
+        let snap = reopened.try_snapshot().expect("try_snapshot post-reopen");
+        let seqs: Vec<u64> = snap.iter().map(|r| r.sequence).collect();
+        assert_eq!(seqs, vec![6, 7, 8]);
+        assert_eq!(reopened.next_sequence().expect("next seq"), 9);
+
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn redb_audit_sink_fifo_eviction_past_max_persisted_audit_rows_keeps_exports_working() {
+        let path = temp_audit_path("fifo-max-rows");
+        let _ = std::fs::remove_file(&path);
+
+        let cap = MAX_PERSISTED_AUDIT_ROWS as u64;
+        // Seed exactly MAX_PERSISTED_AUDIT_ROWS rows in one write transaction.
+        {
+            let db = Database::create(&path).expect("create db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(AUDIT_META_TABLE).expect("meta");
+                meta.insert(NEXT_SEQUENCE_KEY, cap + 1).expect("seq");
+                meta.insert(SCHEMA_VERSION_KEY, u64::from(AUDIT_STORE_SCHEMA_VERSION))
+                    .expect("ver");
+
+                let mut records = write_txn.open_table(AUDIT_RECORDS_TABLE).expect("records");
+                for seq in 1..=cap {
+                    let row = format!(
+                        r#"{{"schema_version":1,"sequence":{seq},"timestamp_utc_ms":1700000000000,"actor":{{"kind":"human"}},"trust":"user_direct","correlation_id":null,"tab_id":null,"event":"navigation","outcome":{{"status":"allowed"}},"summary":"seed-{seq}"}}"#
+                    );
+                    records.insert(seq, row.as_str()).expect("insert seed row");
+                }
+            }
+            write_txn.commit().expect("commit seed");
+        }
+
+        let sink = RedbAuditSink::open(&path).expect("open seeded store");
+        assert_eq!(sink.len().expect("len at cap"), MAX_PERSISTED_AUDIT_ROWS);
+
+        // Append 5 more records past MAX_PERSISTED_AUDIT_ROWS via both record() and try_record().
+        for extra in 1..=3_u64 {
+            sink.record(AuditRecord::new(
+                ActorIdentity::Human,
+                TrustLevel::UserDirect,
+                AuditEventKind::Navigation,
+                AuditOutcome::Allowed,
+                format!("extra-record-{extra}"),
+            ));
+        }
+        for extra in 4..=5_u64 {
+            sink.try_record(AuditRecord::new(
+                ActorIdentity::Human,
+                TrustLevel::UserDirect,
+                AuditEventKind::Navigation,
+                AuditOutcome::Allowed,
+                format!("extra-record-{extra}"),
+            ))
+            .expect("try_record past cap succeeds via FIFO eviction");
+        }
+
+        assert_eq!(
+            sink.len().expect("len remains capped"),
+            MAX_PERSISTED_AUDIT_ROWS
+        );
+        assert_eq!(
+            sink.next_sequence()
+                .expect("next_sequence strictly monotonic"),
+            cap + 6
+        );
+
+        let snap = sink
+            .try_snapshot()
+            .expect("try_snapshot succeeds after FIFO eviction");
+        assert_eq!(snap.len(), MAX_PERSISTED_AUDIT_ROWS);
+        assert_eq!(snap.first().map(|r| r.sequence), Some(6));
+        assert_eq!(snap.last().map(|r| r.sequence), Some(cap + 5));
+        assert_eq!(
+            snap.last().map(|r| r.summary.as_str()),
+            Some("extra-record-5")
+        );
+
+        let infallible_snap = sink.snapshot();
+        assert_eq!(infallible_snap.len(), MAX_PERSISTED_AUDIT_ROWS);
+        assert_eq!(infallible_snap.last().map(|r| r.sequence), Some(cap + 5));
+
+        let jsonl = sink
+            .export_jsonl()
+            .expect("export_jsonl succeeds after FIFO eviction");
+        assert_eq!(jsonl.lines().count(), MAX_PERSISTED_AUDIT_ROWS);
+        assert!(jsonl.contains("extra-record-5"));
+
+        drop(sink);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn redb_audit_sink_self_heals_pre_seeded_oversized_store_on_next_append() {
+        let path = temp_audit_path("self-heal-oversized");
+        let _ = std::fs::remove_file(&path);
+
+        let seeded_rows = (MAX_PERSISTED_AUDIT_ROWS + 5) as u64;
+        {
+            let db = Database::create(&path).expect("create oversized db");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = write_txn.open_table(AUDIT_META_TABLE).expect("meta");
+                meta.insert(NEXT_SEQUENCE_KEY, seeded_rows + 1)
+                    .expect("seq");
+                meta.insert(SCHEMA_VERSION_KEY, u64::from(AUDIT_STORE_SCHEMA_VERSION))
+                    .expect("ver");
+
+                let mut records = write_txn.open_table(AUDIT_RECORDS_TABLE).expect("records");
+                for seq in 1..=seeded_rows {
+                    let row = format!(
+                        r#"{{"schema_version":1,"sequence":{seq},"timestamp_utc_ms":1700000000000,"actor":{{"kind":"human"}},"trust":"user_direct","correlation_id":null,"tab_id":null,"event":"navigation","outcome":{{"status":"allowed"}},"summary":"legacy-{seq}"}}"#
+                    );
+                    records.insert(seq, row.as_str()).expect("insert row");
+                }
+            }
+            write_txn.commit().expect("commit oversized");
+        }
+
+        let sink = RedbAuditSink::open(&path).expect("open oversized v1 store");
+        assert!(
+            sink.try_snapshot().is_err(),
+            "oversized store fails try_snapshot before self-heal"
+        );
+
+        // Next append atomically prunes all excess oldest rows down to MAX_PERSISTED_AUDIT_ROWS.
+        sink.record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            "self-heal-trigger",
+        ));
+
+        assert_eq!(
+            sink.len().expect("len healed to cap"),
+            MAX_PERSISTED_AUDIT_ROWS
+        );
+        assert_eq!(
+            sink.next_sequence().expect("next_sequence preserved"),
+            seeded_rows + 2
+        );
+
+        let snap = sink
+            .try_snapshot()
+            .expect("try_snapshot recovers after self-heal");
+        assert_eq!(snap.len(), MAX_PERSISTED_AUDIT_ROWS);
+        assert_eq!(snap.first().map(|r| r.sequence), Some(7));
+        assert_eq!(snap.last().map(|r| r.sequence), Some(seeded_rows + 1));
+        assert_eq!(
+            snap.last().map(|r| r.summary.as_str()),
+            Some("self-heal-trigger")
+        );
+
+        let jsonl = sink
+            .export_jsonl()
+            .expect("export_jsonl recovers after self-heal");
+        assert_eq!(jsonl.lines().count(), MAX_PERSISTED_AUDIT_ROWS);
+        assert!(jsonl.contains("self-heal-trigger"));
+
+        drop(sink);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn redb_audit_sink_and_bound_identifier_redact_all_secret_classes_across_fields() {
+        let path = temp_audit_path("unified-redaction");
+        let _ = std::fs::remove_file(&path);
+
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sigSecret98765";
+        let sk_secret = "sk-proj-secret123456789";
+        let ghp_secret = "ghp_abcdef1234567890";
+        let xoxb_secret = "xoxb-1234567890-abcdef";
+        let aiza_secret = "AIzaSyD1234567890abcdef";
+        let oauth_val = "ot_secret_value_42";
+        let sess_val = "jsess_secret_99";
+
+        // Short identifiers must also be redacted by bound_identifier.
+        let short_bound = bound_identifier(&format!("id {sk_secret} oauth_token={oauth_val}"));
+        assert!(!short_bound.contains(sk_secret));
+        assert!(!short_bound.contains(oauth_val));
+        assert!(short_bound.contains("[REDACTED]"));
+
+        let sink = RedbAuditSink::open(&path).expect("open audit sink");
+
+        // Construct records with raw fields (bypassing constructors to verify sink-side redaction too).
+        let mut agent_rec = AuditRecord::new(
+            ActorIdentity::AutonomousAgent {
+                agent_id: format!("agent {sk_secret} jsessionid={sess_val}"),
+            },
+            TrustLevel::ExternalToolOutput,
+            AuditEventKind::McpToolCall,
+            AuditOutcome::Denied {
+                reason: format!("denied {ghp_secret} oauth_token={oauth_val}"),
+            },
+            format!("summary {xoxb_secret} {jwt}"),
+        )
+        .with_correlation_id(format!("corr {aiza_secret} {jwt}"));
+        // Mutate directly after construction to verify RedbAuditSink::try_record redacts all fields.
+        agent_rec.correlation_id = Some(format!("late {aiza_secret} {jwt}"));
+        agent_rec.actor = ActorIdentity::AutonomousAgent {
+            agent_id: format!("late-agent {sk_secret}"),
+        };
+        sink.try_record(agent_rec).expect("try_record agent");
+
+        let mut grounding_rec = AuditRecord::new(
+            ActorIdentity::HeadlessGrounding {
+                client_id: format!("client {ghp_secret} oauth_secret={oauth_val}"),
+            },
+            TrustLevel::ExternalToolOutput,
+            AuditEventKind::GroundingRequest,
+            AuditOutcome::Error {
+                message: format!("err {aiza_secret} phpsessid={sess_val}"),
+            },
+            format!("grounding {sk_secret} x-api-key={oauth_val}"),
+        )
+        .with_correlation_id(format!("corr2 {xoxb_secret}"));
+        grounding_rec.actor = ActorIdentity::HeadlessGrounding {
+            client_id: format!("late-client {ghp_secret}"),
+        };
+        sink.record(grounding_rec);
+
+        let snap = sink.try_snapshot().expect("try_snapshot");
+        assert_eq!(snap.len(), 2);
+
+        let jsonl = sink.export_jsonl().expect("export_jsonl");
+        let debug_dump = format!("{snap:?}");
+        for (label, value) in [
+            ("jwt", jwt),
+            ("jwt_header", "eyJhbGciOiJIUzI1NiJ9"),
+            ("jwt_sig", "sigSecret98765"),
+            ("sk_secret", sk_secret),
+            ("ghp_secret", ghp_secret),
+            ("xoxb_secret", xoxb_secret),
+            ("aiza_secret", aiza_secret),
+            ("oauth_val", oauth_val),
+            ("sess_val", sess_val),
+        ] {
+            assert!(!jsonl.contains(value), "export_jsonl leaked {label}");
+            assert!(!debug_dump.contains(value), "Debug leaked {label}");
+        }
+        assert!(jsonl.contains("[REDACTED]"));
 
         drop(sink);
         let _ = std::fs::remove_file(&path);

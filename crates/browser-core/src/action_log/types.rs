@@ -5,10 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::serialization::push_entry_json;
-use crate::audit::{
-    MAX_DEBUG_SUMMARY_CHARS, current_utc_timestamp_ms, find_token_value_end,
-    redact_sensitive_text_cow,
-};
+use crate::audit::{MAX_DEBUG_SUMMARY_CHARS, current_utc_timestamp_ms, redact_sensitive_text_cow};
 use crate::taint::TrustLevel;
 
 /// Current schema version for JSON export/import bundles.
@@ -22,9 +19,6 @@ pub const DEFAULT_MAX_IMPORT_ENTRIES: usize = 10_000;
 
 /// Default maximum file size in bytes read by [`super::BrowserActionLogStore::import_from_file`].
 pub const DEFAULT_MAX_IMPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Redaction placeholder inserted whenever a secret or credential is scrubbed.
-const REDACTED_MARKER: &str = "[REDACTED]";
 
 /// Errors returned by action log export, import, and file I/O operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -279,29 +273,15 @@ impl fmt::Display for ActionOutcome {
 /// ```
 #[must_use]
 pub fn redact_action_log_text_cow(input: &str) -> Cow<'_, str> {
-    let step1 = redact_sensitive_text_cow(input);
-    let step2 = match step1 {
-        Cow::Borrowed(s) => redact_extra_sensitive_assignments_cow(s),
-        Cow::Owned(owned) => match redact_extra_sensitive_assignments_cow(&owned) {
-            Cow::Borrowed(_) => Cow::Owned(owned),
-            Cow::Owned(updated) => Cow::Owned(updated),
-        },
-    };
-    match step2 {
-        Cow::Borrowed(s) => redact_known_secret_prefixes_cow(s),
-        Cow::Owned(owned) => match redact_known_secret_prefixes_cow(&owned) {
-            Cow::Borrowed(_) => Cow::Owned(owned),
-            Cow::Owned(updated) => Cow::Owned(updated),
-        },
-    }
+    redact_sensitive_text_cow(input)
 }
 
 /// Redacts sensitive credentials, API keys, OAuth secrets, cookies, bearer tokens, JWTs,
 /// URL userinfo, and auth query parameters from action log strings.
 ///
-/// Builds on [`crate::audit::redact_sensitive_text`] and adds coverage for additional
-/// OAuth/API-key assignments and well-known secret token prefixes (`sk-`, `ghp_`, `xoxb-`,
-/// `AIza`, and 3-part `eyJ...` JWTs).
+/// Shares the unified [`crate::audit::redact_sensitive_text`] implementation covering
+/// OAuth/API-key assignments, cookies, bearer tokens, URL userinfo, well-known secret
+/// token prefixes (`sk-`, `ghp_`, `xoxb-`, `AIza`), and 3-part `eyJ...` JWTs.
 ///
 /// # Examples
 ///
@@ -320,206 +300,6 @@ pub fn redact_action_log_text_cow(input: &str) -> Cow<'_, str> {
 #[must_use]
 pub fn redact_action_log_text(input: &str) -> String {
     redact_action_log_text_cow(input).into_owned()
-}
-
-fn redact_extra_sensitive_assignments_cow(input: &str) -> Cow<'_, str> {
-    const EXTRA_SENSITIVE_KEYS: &[&str] = &[
-        "aws_secret_access_key",
-        "aws_access_key_id",
-        "oauth_verifier",
-        "oauth_secret",
-        "oauth_token",
-        "session_secret",
-        "private_key",
-        "signing_key",
-        "csrf_token",
-        "xsrf_token",
-        "x-api-key",
-        "x_api_key",
-        "auth_code",
-        "jsessionid",
-        "phpsessid",
-        "jwt",
-    ];
-
-    let bytes = input.as_bytes();
-    let mut output: Option<String> = None;
-    let mut copied_up_to = 0;
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let rest = &input[i..];
-        let at_word_boundary = i == 0 || !is_key_char(bytes[i - 1]);
-
-        if at_word_boundary
-            && let Some((prefix_len, value_end)) = match_extra_key_value(rest, EXTRA_SENSITIVE_KEYS)
-        {
-            if &rest[prefix_len..value_end] != REDACTED_MARKER {
-                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
-                out.push_str(&input[copied_up_to..i + prefix_len]);
-                out.push_str(REDACTED_MARKER);
-                copied_up_to = i + value_end;
-            }
-            i += value_end;
-            continue;
-        }
-
-        let ch = rest.chars().next().unwrap_or('\0');
-        i += ch.len_utf8();
-    }
-
-    match output {
-        None => Cow::Borrowed(input),
-        Some(mut out) => {
-            out.push_str(&input[copied_up_to..]);
-            Cow::Owned(out)
-        }
-    }
-}
-
-fn redact_known_secret_prefixes_cow(input: &str) -> Cow<'_, str> {
-    const SECRET_PREFIXES: &[&str] = &[
-        "github_pat_",
-        "sk-ant-",
-        "sk-proj-",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "AIza",
-    ];
-
-    let bytes = input.as_bytes();
-    let mut output: Option<String> = None;
-    let mut copied_up_to = 0;
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let rest = &input[i..];
-        let at_boundary = i == 0 || !is_token_body_char(bytes[i - 1]);
-
-        if at_boundary {
-            if let Some(token_len) = match_jwt_token(rest) {
-                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
-                out.push_str(&input[copied_up_to..i]);
-                out.push_str(REDACTED_MARKER);
-                i += token_len;
-                copied_up_to = i;
-                continue;
-            }
-            if let Some(token_len) = match_prefixed_secret(rest, SECRET_PREFIXES) {
-                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
-                out.push_str(&input[copied_up_to..i]);
-                out.push_str(REDACTED_MARKER);
-                i += token_len;
-                copied_up_to = i;
-                continue;
-            }
-        }
-
-        let ch = rest.chars().next().unwrap_or('\0');
-        i += ch.len_utf8();
-    }
-
-    match output {
-        None => Cow::Borrowed(input),
-        Some(mut out) => {
-            out.push_str(&input[copied_up_to..]);
-            Cow::Owned(out)
-        }
-    }
-}
-
-fn is_key_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-}
-
-fn is_token_body_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-}
-
-fn starts_with_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    haystack
-        .get(..needle.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
-}
-
-fn match_extra_key_value(rest: &str, keys: &[&str]) -> Option<(usize, usize)> {
-    for key in keys {
-        if !starts_with_ascii_ignore_case(rest, key) {
-            continue;
-        }
-        let after_key = &rest[key.len()..];
-        let mut sep_len = 0;
-        for ch in after_key.chars() {
-            if ch == ' ' || ch == '\t' {
-                sep_len += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let after_ws = &after_key[sep_len..];
-        let sep = after_ws.chars().next()?;
-        if sep != '=' && sep != ':' {
-            continue;
-        }
-        let mut value_start = key.len() + sep_len + sep.len_utf8();
-        while let Some(ch) = rest[value_start..].chars().next() {
-            if ch == ' ' || ch == '\t' {
-                value_start += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let value_slice = &rest[value_start..];
-        let value_len = find_token_value_end(value_slice, false);
-        if value_len == 0 {
-            return None;
-        }
-        return Some((value_start, value_start + value_len));
-    }
-    None
-}
-
-fn match_prefixed_secret(rest: &str, prefixes: &[&str]) -> Option<usize> {
-    for prefix in prefixes {
-        if rest.starts_with(prefix) {
-            let token_len = rest
-                .as_bytes()
-                .iter()
-                .take_while(|&&b| is_token_body_char(b))
-                .count();
-            if token_len >= prefix.len() + 6 {
-                return Some(token_len);
-            }
-        }
-    }
-    None
-}
-
-fn match_jwt_token(rest: &str) -> Option<usize> {
-    if !rest.starts_with("eyJ") {
-        return None;
-    }
-    let token_len = rest
-        .as_bytes()
-        .iter()
-        .take_while(|&&b| is_token_body_char(b))
-        .count();
-    let candidate = &rest[..token_len];
-    let mut parts = candidate.split('.');
-    let header = parts.next()?;
-    let payload = parts.next()?;
-    let signature = parts.next()?;
-    if parts.next().is_none() && header.len() >= 4 && payload.len() >= 4 && !signature.is_empty() {
-        Some(token_len)
-    } else {
-        None
-    }
 }
 
 fn truncate_for_debug(text: &str, max_chars: usize) -> String {

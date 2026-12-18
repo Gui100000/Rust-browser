@@ -308,6 +308,16 @@ pub fn run_check_docs_sync(
     // -----------------------------------------------------------------------
     check_crate_readmes_parity(repo_root, &workspace_packages, &parsed_flags, &mut errors);
 
+    // -----------------------------------------------------------------------
+    // 14. Verify llms.txt coverage, workflow/ADR links, and freshness
+    // -----------------------------------------------------------------------
+    check_llms_txt_sync(
+        repo_root,
+        expected_crate_count,
+        &expected_crate_names,
+        &mut errors,
+    );
+
     if !errors.is_empty() {
         eprintln!("Documentation sync check FAILED:");
         for err in &errors {
@@ -317,7 +327,7 @@ pub fn run_check_docs_sync(
     }
 
     println!(
-        "Documentation sync check PASSED ({} workspace crates, CLI flags={:?}, browser-migrator toml_dep={}, compliance_docs={}, registry_metadata=verified, readability_and_ux_guards=verified, crate_readmes=verified).",
+        "Documentation sync check PASSED ({} workspace crates, CLI flags={:?}, browser-migrator toml_dep={}, compliance_docs={}, registry_metadata=verified, readability_and_ux_guards=verified, crate_readmes=verified, llms_txt=verified).",
         actual_internal_deps.len(),
         parsed_flags.iter().collect::<Vec<_>>(),
         has_toml_dep,
@@ -1018,13 +1028,15 @@ fn check_doc_readability(repo_root: &Path, readme: &str, errors: &mut Vec<String
     let roadmap = fs::read_to_string(repo_root.join("docs/roadmap.md")).ok();
     let contributing = fs::read_to_string(repo_root.join("CONTRIBUTING.md")).ok();
     let changelog = fs::read_to_string(repo_root.join("CHANGELOG.md")).ok();
+    let llms = fs::read_to_string(repo_root.join("llms.txt")).ok();
 
-    let targets: [(&str, Option<&str>, bool); 5] = [
+    let targets: [(&str, Option<&str>, bool); 6] = [
         ("README.md", Some(readme), true),
         ("AGENTS.md", agents.as_deref(), true),
         ("docs/roadmap.md", roadmap.as_deref(), true),
         ("CONTRIBUTING.md", contributing.as_deref(), false),
         ("CHANGELOG.md", changelog.as_deref(), false),
+        ("llms.txt", llms.as_deref(), true),
     ];
 
     for (doc_name, doc_opt, enforce_pr_limit) in targets {
@@ -1815,6 +1827,179 @@ fn extract_c_abi_symbols(header: &str) -> BTreeSet<String> {
     symbols
 }
 
+const STALE_LLMS_PHRASES: &[&str] = &[
+    "concrete network transports",
+    "live gpu/gui chrome",
+    "network transports remain planned",
+    "gpu/gui chrome remain planned",
+    "remain planned behind clean traits",
+];
+
+fn check_llms_txt_sync(
+    repo_root: &Path,
+    expected_crate_count: usize,
+    expected_crate_names: &[String],
+    errors: &mut Vec<String>,
+) {
+    let llms_path = repo_root.join("llms.txt");
+    let llms_text = match fs::read_to_string(&llms_path) {
+        Ok(s) => s,
+        Err(e) => {
+            errors.push(format!(
+                "Missing or unreadable `llms.txt` at repository root: {e}"
+            ));
+            return;
+        }
+    };
+
+    let expected_adrs = collect_adr_rel_paths(repo_root);
+    let expected_workflows = collect_workflow_filenames(repo_root);
+
+    validate_llms_txt_sync(
+        &llms_text,
+        expected_crate_count,
+        expected_crate_names,
+        &expected_adrs,
+        &expected_workflows,
+        errors,
+    );
+}
+
+fn collect_adr_rel_paths(repo_root: &Path) -> Vec<String> {
+    let adr_dir = repo_root.join("docs/adr");
+    let Ok(entries) = fs::read_dir(&adr_dir) else {
+        return Vec::new();
+    };
+    let mut adrs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with("000")
+            && name.ends_with(".md")
+        {
+            adrs.push(format!("docs/adr/{name}"));
+        }
+    }
+    adrs.sort();
+    adrs
+}
+
+fn collect_workflow_filenames(repo_root: &Path) -> Vec<String> {
+    let workflows_dir = repo_root.join(".github/workflows");
+    let Ok(entries) = fs::read_dir(&workflows_dir) else {
+        return Vec::new();
+    };
+    let mut workflows = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".yml") || lower.ends_with(".yaml") {
+                workflows.push(name.to_string());
+            }
+        }
+    }
+    workflows.sort();
+    workflows
+}
+
+fn contains_filename_token(haystack: &str, filename: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let is_token_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.';
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(filename) {
+        let pos = start + rel;
+        let end = pos + filename.len();
+        let prev_ok = pos == 0 || !is_token_byte(bytes[pos - 1]);
+        let next_ok = end == bytes.len() || !is_token_byte(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn validate_llms_txt_sync(
+    llms_text: &str,
+    expected_crate_count: usize,
+    expected_crate_names: &[String],
+    expected_adrs: &[String],
+    expected_workflows: &[String],
+    errors: &mut Vec<String>,
+) {
+    for (matched_text, count) in extract_crate_count_mentions(llms_text) {
+        if count != expected_crate_count {
+            errors.push(format!(
+                "`llms.txt` references stale crate count `{matched_text}` (workspace has {expected_crate_count} crates)."
+            ));
+        }
+    }
+
+    for crate_name in expected_crate_names {
+        let rel_path = format!("crates/{crate_name}/README.md");
+        if !has_markdown_link_to(llms_text, &rel_path) {
+            errors.push(format!(
+                "`llms.txt` is missing a Markdown link to `{rel_path}`."
+            ));
+        }
+    }
+
+    for required_doc in [
+        "docs/pure-rust-web-compatibility.md",
+        ".devcontainer/devcontainer.json",
+    ] {
+        if !has_markdown_link_to(llms_text, required_doc) {
+            errors.push(format!(
+                "`llms.txt` is missing a Markdown link to `{required_doc}`."
+            ));
+        }
+    }
+
+    for adr_rel in expected_adrs {
+        if !has_markdown_link_to(llms_text, adr_rel) {
+            errors.push(format!(
+                "`llms.txt` is missing a Markdown link to `{adr_rel}`."
+            ));
+        }
+    }
+
+    for workflow in expected_workflows {
+        if !contains_filename_token(llms_text, workflow) {
+            errors.push(format!(
+                "`llms.txt` is missing active GitHub workflow `{workflow}` from `.github/workflows/`."
+            ));
+        }
+    }
+
+    let mut in_code_fence = false;
+    for (idx, line) in llms_text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+        let lower = line.to_lowercase();
+        for phrase in STALE_LLMS_PHRASES {
+            if lower.contains(phrase) {
+                errors.push(format!(
+                    "`llms.txt:{line_no}` contains stale status claim `{phrase}`; update `llms.txt` to reflect implemented features on `main`."
+                ));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2253,5 +2438,144 @@ FFI: `browser_app_create`, `browser_app_destroy`.
         assert!(errors.iter().any(|e| {
             e.contains("example-crate") && e.contains("browser_app_edit_captured_media_json")
         }));
+    }
+
+    #[test]
+    fn llms_txt_sync_passes_for_aligned_fixture() {
+        let llms = "\
+# Rust-browser
+
+Strict 2-crate workspace on `main`.
+
+- [Web Compat](./docs/pure-rust-web-compatibility.md)
+- [DevContainer](./.devcontainer/devcontainer.json)
+- [ADR 0001](./docs/adr/0001-pure-rust-workspace-boundaries.md)
+- [GitHub Automation](./docs/github-automation.md): `ci.yml`, `devcontainer-ci.yml`, `docs.yml`.
+- [browser-core](./crates/browser-core/README.md)
+- [web-engine](./crates/web-engine/README.md)
+";
+        let crates = vec!["browser-core".to_string(), "web-engine".to_string()];
+        let adrs = vec!["docs/adr/0001-pure-rust-workspace-boundaries.md".to_string()];
+        let workflows = vec![
+            "ci.yml".to_string(),
+            "devcontainer-ci.yml".to_string(),
+            "docs.yml".to_string(),
+        ];
+        let mut errors = Vec::new();
+        validate_llms_txt_sync(llms, crates.len(), &crates, &adrs, &workflows, &mut errors);
+        assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+    }
+
+    #[test]
+    fn llms_txt_sync_catches_missing_links_workflows_and_stale_claims() {
+        let llms = "\
+# Rust-browser
+
+Strict 8-crate workspace; concrete network transports and live GPU/GUI chrome remain planned behind clean traits.
+
+- [GitHub Automation](./docs/github-automation.md): `devcontainer-ci.yml`, `docs.yml`.
+- [browser-core](./crates/browser-core/README.md)
+";
+        let crates = vec!["browser-core".to_string(), "web-engine".to_string()];
+        let adrs = vec![
+            "docs/adr/0001-pure-rust-workspace-boundaries.md".to_string(),
+            "docs/adr/0006-live-transport-and-orchestrator-contract.md".to_string(),
+        ];
+        let workflows = vec![
+            "ci.yml".to_string(),
+            "devcontainer-ci.yml".to_string(),
+            "docs.yml".to_string(),
+        ];
+        let mut errors = Vec::new();
+        validate_llms_txt_sync(llms, crates.len(), &crates, &adrs, &workflows, &mut errors);
+
+        assert!(
+            errors.iter().any(|e| e.contains("8-crate")),
+            "expected stale crate count error, got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("crates/web-engine/README.md")),
+            "expected missing crate link error, got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("docs/pure-rust-web-compatibility.md")),
+            "expected missing web-compatibility link error, got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(".devcontainer/devcontainer.json")),
+            "expected missing devcontainer link error, got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("docs/adr/0001-pure-rust-workspace-boundaries.md")),
+            "expected missing ADR 0001 link error, got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("docs/adr/0006-live-transport-and-orchestrator-contract.md")),
+            "expected missing ADR 0006 link error, got: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("`ci.yml`")),
+            "expected missing ci.yml error (must not match devcontainer-ci.yml), got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("concrete network transports")),
+            "expected stale network transports claim error, got: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("live gpu/gui chrome")),
+            "expected stale GPU/GUI chrome claim error, got: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn llms_txt_directory_scanners_ignore_non_yaml_and_template_files() {
+        let base = std::env::temp_dir().join(format!(
+            "repo_tool_llms_scan_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let adr_dir = base.join("docs/adr");
+        let wf_dir = base.join(".github/workflows");
+        fs::create_dir_all(&adr_dir).unwrap();
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::create_dir_all(wf_dir.join("nested.yml")).unwrap();
+
+        fs::write(adr_dir.join("template.md"), "# template\n").unwrap();
+        fs::write(adr_dir.join("0001-first.md"), "# 1\n").unwrap();
+        fs::write(adr_dir.join("0002-second.md"), "# 2\n").unwrap();
+        fs::write(adr_dir.join("notes.txt"), "ignore\n").unwrap();
+
+        fs::write(wf_dir.join("ci.yml"), "name: CI\n").unwrap();
+        fs::write(wf_dir.join("docs.yaml"), "name: Docs\n").unwrap();
+        fs::write(wf_dir.join("README.md"), "ignore\n").unwrap();
+
+        assert_eq!(
+            collect_adr_rel_paths(&base),
+            vec![
+                "docs/adr/0001-first.md".to_string(),
+                "docs/adr/0002-second.md".to_string(),
+            ]
+        );
+        assert_eq!(
+            collect_workflow_filenames(&base),
+            vec!["ci.yml".to_string(), "docs.yaml".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

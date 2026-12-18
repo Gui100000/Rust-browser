@@ -47,10 +47,48 @@ jobs:
           - language: actions
             build-mode: none
           - language: c-cpp
-            build-mode: none
+            build-mode: manual
+          - language: java-kotlin
+            build-mode: manual
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        if: matrix.language == 'java-kotlin'
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          validate-wrappers: true
+
+      - name: Ensure Android SDK 35 is installed
+        if: matrix.language == 'java-kotlin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="${sdk_root}"
+          export ANDROID_SDK_ROOT="${sdk_root}"
+          echo "ANDROID_HOME=${sdk_root}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${sdk_root}" >> "$GITHUB_ENV"
+
+          sdkmanager_bin="$(command -v sdkmanager || ls "${sdk_root}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -n "${sdkmanager_bin}" ] && [ -x "${sdkmanager_bin}" ]; then
+            yes | "${sdkmanager_bin}" --sdk_root="${sdk_root}" --licenses >/dev/null || true
+            missing_pkgs=()
+            [ -d "${sdk_root}/platforms/android-35" ] || missing_pkgs+=("platforms;android-35")
+            [ -d "${sdk_root}/build-tools/35.0.0" ] || missing_pkgs+=("build-tools;35.0.0")
+            if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+              echo "Installing missing Android SDK packages: ${missing_pkgs[*]}"
+              "${sdkmanager_bin}" --sdk_root="${sdk_root}" "${missing_pkgs[@]}"
+            fi
+          fi
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
@@ -58,6 +96,38 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           config-file: ./.github/codeql/codeql-config.yml
+
+      - name: Build Android Kotlin sources for CodeQL
+        if: matrix.language == 'java-kotlin'
+        shell: bash
+        working-directory: android
+        run: ./gradlew --no-daemon --max-workers=2 :app:compileDebugKotlin
+
+      - name: Compile Android JNI C bridge for CodeQL
+        if: matrix.language == 'c-cpp'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${ndk_dir}" ] || [ ! -d "${ndk_dir}" ]; then
+            sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            ndk_dir="$(ls -d "${sdk_root}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          android_clang=""
+          if [ -n "${ndk_dir}" ] && [ -d "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            android_clang="$(ls "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin"/aarch64-linux-android*-clang 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "${android_clang}" ] || [ ! -x "${android_clang}" ]; then
+            echo "ERROR: Android NDK aarch64-linux-android clang compiler not found on runner" >&2
+            exit 1
+          fi
+          obj_out="${RUNNER_TEMP:-/tmp}/browser_jni.o"
+          echo "Compiling android/app/src/main/cpp/browser_jni.c with ${android_clang}"
+          "${android_clang}" -c -std=c99 -Wall -Wextra -Werror \
+            -I crates/browser-app-ffi/include \
+            android/app/src/main/cpp/browser_jni.c \
+            -o "${obj_out}"
+          rm -f "${obj_out}"
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4

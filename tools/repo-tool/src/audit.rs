@@ -3151,7 +3151,12 @@ fn check_release_workflow_caches_disabled(rel_path: &str, text: &str, errors: &m
     }
 }
 
-const REQUIRED_CODEQL_LANGUAGES: &[&str] = &["rust", "actions", "c-cpp"];
+const REQUIRED_CODEQL_LANGUAGES: &[(&str, &str)] = &[
+    ("rust", "none"),
+    ("actions", "none"),
+    ("c-cpp", "manual"),
+    ("java-kotlin", "manual"),
+];
 const REQUIRED_CODEQL_PERMISSIONS: &[(&str, &str)] = &[
     ("contents", "read"),
     ("actions", "read"),
@@ -3450,20 +3455,20 @@ fn check_codeql_workflow(rel_path: &str, text: &str, errors: &mut Vec<String>) {
         }
     }
 
-    for &required_lang in REQUIRED_CODEQL_LANGUAGES {
+    for &(required_lang, expected_build_mode) in REQUIRED_CODEQL_LANGUAGES {
         match found_languages.get(required_lang) {
             None => {
                 errors.push(format!(
-                    "{rel_path}: CodeQL matrix `include` is missing required language `{required_lang}` with `build-mode: none`."
+                    "{rel_path}: CodeQL matrix `include` is missing required language `{required_lang}` with `build-mode: {expected_build_mode}`."
                 ));
             }
             Some((lineno, build_mode)) => {
                 if !build_mode
                     .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case("none"))
+                    .is_some_and(|m| m.eq_ignore_ascii_case(expected_build_mode))
                 {
                     errors.push(format!(
-                        "{rel_path}:{lineno}: CodeQL matrix language `{required_lang}` must set `build-mode: none` (found `{}`).",
+                        "{rel_path}:{lineno}: CodeQL matrix language `{required_lang}` must set `build-mode: {expected_build_mode}` (found `{}`).",
                         build_mode.as_deref().unwrap_or("<missing>")
                     ));
                 }
@@ -3544,7 +3549,8 @@ fn check_codeql_config(rel_path: &str, text: &str, errors: &mut Vec<String>) {
                 if inline.is_empty() {
                     in_paths_ignore = true;
                     paths_ignore_indent = indent;
-                } else if let Some(inner) = inline.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                } else if let Some(inner) =
+                    inline.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                 {
                     for part in inner.split(',') {
                         let item = strip_yaml_inline_comment_and_unquote(part);
@@ -3653,11 +3659,19 @@ fn run_workflow_policy_self_test() -> Result<(), String> {
     {
         return Err("failed to catch simulated missing `c-cpp` language in codeql.yml".into());
     }
+    if !codeql_missing_lang_errors
+        .iter()
+        .any(|e| e.contains("java-kotlin"))
+    {
+        return Err(
+            "failed to catch simulated missing `java-kotlin` language in codeql.yml".into(),
+        );
+    }
 
     let mut codeql_missing_config_errors = Vec::new();
     check_codeql_workflow(
         CODEQL_WORKFLOW_REL_PATH,
-        "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: none\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          languages: ${{ matrix.language }}\n      - uses: github/codeql-action/analyze@v4\n",
+        "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: manual\n          - language: java-kotlin\n            build-mode: manual\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          languages: ${{ matrix.language }}\n      - uses: github/codeql-action/analyze@v4\n",
         &mut codeql_missing_config_errors,
     );
     if !codeql_missing_config_errors
@@ -3670,7 +3684,7 @@ fn run_workflow_policy_self_test() -> Result<(), String> {
     let mut codeql_missing_perm_errors = Vec::new();
     check_codeql_workflow(
         CODEQL_WORKFLOW_REL_PATH,
-        "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: none\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          config-file: ./.github/codeql/codeql-config.yml\n      - uses: github/codeql-action/analyze@v4\n",
+        "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: manual\n          - language: java-kotlin\n            build-mode: manual\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          config-file: ./.github/codeql/codeql-config.yml\n      - uses: github/codeql-action/analyze@v4\n",
         &mut codeql_missing_perm_errors,
     );
     if !codeql_missing_perm_errors
@@ -4240,7 +4254,7 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
         let _ = fs::create_dir_all(root.join(".github/codeql"));
         let _ = fs::write(
             root.join(".github/workflows/codeql.yml"),
-            "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    strategy:\n      fail-fast: false\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: none\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          languages: ${{ matrix.language }}\n          build-mode: ${{ matrix.build-mode }}\n          config-file: ./.github/codeql/codeql-config.yml\n      - uses: github/codeql-action/analyze@v4\n",
+            "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    strategy:\n      fail-fast: false\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: manual\n          - language: java-kotlin\n            build-mode: manual\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          languages: ${{ matrix.language }}\n          build-mode: ${{ matrix.build-mode }}\n          config-file: ./.github/codeql/codeql-config.yml\n      - uses: github/codeql-action/analyze@v4\n",
         );
         let _ = fs::write(
             root.join(".github/codeql/codeql-config.yml"),
@@ -4564,7 +4578,7 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
         let (root, _guard) = make_synthetic_workflow_repo("codeql_missing_lang");
         let _ = fs::write(
             root.join(".github/workflows/codeql.yml"),
-            "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: autobuild\n          - language: actions\n            build-mode: none\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          config-file: ./.github/codeql/codeql-config.yml\n      - uses: github/codeql-action/analyze@v4\n",
+            "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: autobuild\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: none\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          config-file: ./.github/codeql/codeql-config.yml\n      - uses: github/codeql-action/analyze@v4\n",
         );
         let report = audit_workflows(&root);
         assert!(
@@ -4583,8 +4597,18 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
                 .iter()
                 .any(|e| e.contains(".github/workflows/codeql.yml")
                     && e.contains("c-cpp")
+                    && e.contains("build-mode: manual")),
+            "expected wrong build-mode error for c-cpp, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/codeql.yml")
+                    && e.contains("java-kotlin")
                     && e.contains("missing required language")),
-            "expected missing c-cpp language error, got: {:?}",
+            "expected missing java-kotlin language error, got: {:?}",
             report.errors
         );
     }
@@ -4594,7 +4618,7 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
         let (root, _guard) = make_synthetic_workflow_repo("codeql_missing_config_perm");
         let _ = fs::write(
             root.join(".github/workflows/codeql.yml"),
-            "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: none\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          languages: ${{ matrix.language }}\n      - uses: github/codeql-action/analyze@v4\n",
+            "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: manual\n          - language: java-kotlin\n            build-mode: manual\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          languages: ${{ matrix.language }}\n      - uses: github/codeql-action/analyze@v4\n",
         );
         let report = audit_workflows(&root);
         assert!(
@@ -4633,11 +4657,9 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
         );
         let report = audit_workflows(&root);
         assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| e.contains(".github/codeql/codeql-config.yml")
-                    && e.contains("**/tests/**")),
+            report.errors.iter().any(
+                |e| e.contains(".github/codeql/codeql-config.yml") && e.contains("**/tests/**")
+            ),
             "expected missing **/tests/** exclusion error, got: {:?}",
             report.errors
         );

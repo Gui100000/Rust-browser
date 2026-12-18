@@ -101,10 +101,7 @@ fn render_clear_browsing_data_section(
     }
 }
 
-fn render_detached_background_mode_section(
-    ui: &mut egui::Ui,
-    result: &mut ChromeRenderResult,
-) {
+fn render_detached_background_mode_section(ui: &mut egui::Ui, result: &mut ChromeRenderResult) {
     ui.strong("Detached Background Mode");
     ui.small(
         "Top-bar Headless mode keeps this window open. Detach closes the window while keeping tabs alive behind a local 127.0.0.1 recovery bridge.",

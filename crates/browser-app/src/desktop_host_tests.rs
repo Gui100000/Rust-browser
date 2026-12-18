@@ -3904,7 +3904,8 @@ fn desktop_chrome_toggle_bookmark_and_cancel_download_route_end_to_end() {
         app.action_log_store()
             .snapshot()
             .iter()
-            .any(|e| e.action_kind == "desktop.cancel_download" && e.severity == ActionSeverity::Error)
+            .any(|e| e.action_kind == "desktop.cancel_download"
+                && e.severity == ActionSeverity::Error)
     );
 }
 
@@ -3934,7 +3935,10 @@ fn desktop_chrome_syncs_and_revokes_pre_auth_grants_and_clears_browsing_data() {
     sync_shell_from_app(&app, &mut live_shell);
     assert_eq!(live_shell.pre_auth_grants().len(), 1);
     assert_eq!(live_shell.pre_auth_grants()[0].grant_id, grant.grant_id);
-    assert_eq!(live_shell.pre_auth_grants()[0].origin, "https://api.example.org");
+    assert_eq!(
+        live_shell.pre_auth_grants()[0].origin,
+        "https://api.example.org"
+    );
     assert_eq!(live_shell.pre_auth_grants()[0].duration_label, "Permanent");
 
     // 2. RevokePreAuthorization revokes the grant and clears it from live_shell.
@@ -4038,4 +4042,3 @@ fn desktop_chrome_detach_to_background_emits_detach_surface_while_preserving_in_
         "explicit DetachToBackground must emit UiHostCommand::DetachSurface"
     );
 }
-

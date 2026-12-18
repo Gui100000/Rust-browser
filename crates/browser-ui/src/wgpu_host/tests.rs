@@ -2616,9 +2616,7 @@ fn desktop_chrome_renders_bookmark_toggle_download_cancel_and_settings_privacy_c
     let (mut cd_out, _) = host.render_chrome_frame(&mut shell, cancel_down);
     cd_out.textures_delta.clear();
     let mut cancel_up = desktop_raw_input(1280.0, 800.0);
-    cancel_up
-        .events
-        .push(egui::Event::PointerMoved(cancel_pos));
+    cancel_up.events.push(egui::Event::PointerMoved(cancel_pos));
     cancel_up.events.push(egui::Event::PointerButton {
         pos: cancel_pos,
         button: egui::PointerButton::Primary,
@@ -2628,7 +2626,9 @@ fn desktop_chrome_renders_bookmark_toggle_download_cancel_and_settings_privacy_c
     let (mut cu_out, cu_res) = host.render_chrome_frame(&mut shell, cancel_up);
     cu_out.textures_delta.clear();
     assert!(
-        cu_res.actions.contains(&ChromeRenderAction::CancelDownload(42)),
+        cu_res
+            .actions
+            .contains(&ChromeRenderAction::CancelDownload(42)),
         "clicking Cancel must emit ChromeRenderAction::CancelDownload(42)"
     );
 
@@ -2663,4 +2663,3 @@ fn desktop_chrome_renders_bookmark_toggle_download_cancel_and_settings_privacy_c
         "Settings drawer must render Detach Window to Background button"
     );
 }
-
